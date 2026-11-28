@@ -57,29 +57,28 @@ def _check_evidence_patterns_stay_inside(
     """
     test_case.assertTrue(evidence.entries)
     for pattern, kind in evidence.entries:
-        with test_case.subTest(pattern=pattern.pattern):
-            # The pattern source itself must describe a relative path.
-            source = pattern.pattern
-            test_case.assertFalse(os.path.isabs(source))
-            joined = os.path.normpath(
-                os.path.join(context.canonical_root, source))
-            test_case.assertEqual(
-                os.path.commonpath((joined, context.canonical_root)),
-                context.canonical_root)
-            test_case.assertNotEqual(joined, context.canonical_root)
+        # The pattern source itself must describe a relative path.
+        source = pattern.pattern
+        test_case.assertFalse(os.path.isabs(source))
+        joined = os.path.normpath(
+            os.path.join(context.canonical_root, source))
+        test_case.assertEqual(
+            os.path.commonpath((joined, context.canonical_root)),
+            context.canonical_root)
+        test_case.assertNotEqual(joined, context.canonical_root)
 
-            # And a concrete path it matches must resolve inside the root.
-            matches = [path for path in samples
-                       if pattern.fullmatch(path) is not None]
-            test_case.assertTrue(matches)
-            relative = matches[0]
-            test_case.assertEqual(evidence.kind_for(relative), kind)
-            resolved = os.path.normpath(
-                os.path.join(context.canonical_root, relative))
-            test_case.assertEqual(
-                os.path.commonpath((resolved, context.canonical_root)),
-                context.canonical_root)
-            test_case.assertNotEqual(resolved, context.canonical_root)
+        # And a concrete path it matches must resolve inside the root.
+        matches = [path for path in samples
+                   if pattern.fullmatch(path) is not None]
+        test_case.assertTrue(matches)
+        relative = matches[0]
+        test_case.assertEqual(evidence.kind_for(relative), kind)
+        resolved = os.path.normpath(
+            os.path.join(context.canonical_root, relative))
+        test_case.assertEqual(
+            os.path.commonpath((resolved, context.canonical_root)),
+            context.canonical_root)
+        test_case.assertNotEqual(resolved, context.canonical_root)
 
 
 def _check_ci_names_are_distinct_and_plain(test_case, ci):
@@ -204,13 +203,12 @@ class A13ContractTests(unittest.TestCase):
     def test_evidence_patterns_outside_canonical_root_fail(self):
         evidence = _outside_root_test_profile()
         for pattern, kind in evidence.entries:
-            with self.subTest(pattern=pattern.pattern):
-                # Each pattern is checked on its own single-entry profile so
-                # that every entry is exercised, not just the first.
-                single = TestProfile(((pattern, kind),))
-                with self.assertRaises(AssertionError):
-                    _check_evidence_patterns_stay_inside(
-                        self, self.context, single, OUTSIDE_ROOT_SAMPLES)
+            # Each pattern is checked on its own single-entry profile so
+            # that every entry is exercised, not just the first.
+            single = TestProfile(((pattern, kind),))
+            with self.assertRaises(AssertionError):
+                _check_evidence_patterns_stay_inside(
+                    self, self.context, single, OUTSIDE_ROOT_SAMPLES)
 
 
 if __name__ == "__main__":
