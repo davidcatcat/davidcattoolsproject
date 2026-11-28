@@ -465,12 +465,14 @@ def _record_claude_claim_usage(store, task_id, *, executor_task, pr_number, vers
                 try:
                     usage, transcript_reason = review_transcript.transcript_usage(
                         session_id, config_dir, reviewer_task)
-                    if (usage is None and
-                            transcript_reason in ('TRANSCRIPT_UNAVAILABLE', 'USAGE_ABSENT')):
+                    if type(usage) is dict:
+                        patch = {'usage': usage}
+                    elif transcript_reason in ('TRANSCRIPT_UNAVAILABLE', 'USAGE_ABSENT'):
                         reason = transcript_reason
                 except Exception:
                     pass
-            patch = {'usage_unknown': {'reason': reason}}
+            if patch is None:
+                patch = {'usage_unknown': {'reason': reason}}
         stored = task.get('review_dispatch_claim')
         claims = [stored] if type(stored) is dict else stored
         updated = [dict(claim, **patch) if item is claim else item for item in claims]

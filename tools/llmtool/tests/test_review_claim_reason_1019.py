@@ -368,23 +368,45 @@ class SessionEndedWithoutVerdictTests(unittest.TestCase):
         return _make_store(Path(self.temp.name) / name, provider_profile='codex', claims=[claim])
 
     def test_session_ended_without_verdict_keeps_readable_usage(self):
-        store = self._dispatched_store('with_usage')
-        _write_transcript(self.home, [
-            _assistant_entry('msg_1', usage={
-                'input_tokens': 100, 'cache_creation_input_tokens': 20,
-                'cache_read_input_tokens': 30, 'output_tokens': 15}),
-        ])
-        res = review_result.record_review_result(
-            store=store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
-            reviewer_session_done=True, github_get=lambda _p: [], config_dir=self.home)
-        self.assertEqual(res['state'], 'REVIEW_BLOCKED')
-        claim = store.get(TASK)['review_dispatch_claim'][0]
-        self.assertEqual(claim['state'], 'DISPATCHED')
-        self.assertEqual(claim['usage'], {
-            'prompt_tokens': 150, 'completion_tokens': 15,
-            'total_tokens': 165, 'cached_prompt_tokens': 30,
-        })
-        self.assertNotIn('usage_unknown', claim)
+        cases = (
+            ('complete_transcript', [
+                _assistant_entry('msg_1', usage={
+                    'input_tokens': 100, 'cache_creation_input_tokens': 20,
+                    'cache_read_input_tokens': 30, 'output_tokens': 15}),
+            ], {
+                'prompt_tokens': 150, 'completion_tokens': 15,
+                'total_tokens': 165, 'cached_prompt_tokens': 30,
+            }),
+            ('incomplete_transcript', [
+                _assistant_entry(
+                    'msg_1', stop_reason='tool_use',
+                    content=[{'type': 'tool_use', 'id': 't1', 'name': 'Read'}],
+                    usage={'input_tokens': 10, 'output_tokens': 5}),
+            ], {
+                'prompt_tokens': 10, 'completion_tokens': 5,
+                'total_tokens': 15, 'cached_prompt_tokens': 0,
+            }),
+        )
+        for name, entries, expected_usage in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as sub_dir:
+                home = os.path.join(sub_dir, 'home')
+                os.makedirs(home)
+                _write_transcript(home, entries)
+                store = _make_store(Path(sub_dir) / 'store', provider_profile='codex', claims=[{
+                    'executor_task': EXECUTOR, 'pr': PR, 'head_sha': HEAD, 'version': 1,
+                    'state': 'DISPATCHED', 'reviewer_task': REVIEWER,
+                    'native_session_id': SESSION, 'account_mode': 'ROLES',
+                    'claimed_at': '2026-11-28T00:00:00Z',
+                    'updated_at': '2026-11-28T00:00:00Z',
+                }])
+                res = review_result.record_review_result(
+                    store=store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
+                    reviewer_session_done=True, github_get=lambda _p: [], config_dir=home)
+                self.assertEqual(res['state'], 'REVIEW_BLOCKED')
+                claim = store.get(TASK)['review_dispatch_claim'][0]
+                self.assertEqual(claim['state'], 'DISPATCHED')
+                self.assertEqual(claim['usage'], expected_usage)
+                self.assertNotIn('usage_unknown', claim)
 
     def test_session_ended_without_verdict_and_no_usage_records_reason_never_zero(self):
         cases = (
@@ -393,10 +415,6 @@ class SessionEndedWithoutVerdictTests(unittest.TestCase):
             ('zero_usage', [_assistant_entry('msg_1', usage={
                 'input_tokens': 0, 'cache_creation_input_tokens': 0,
                 'cache_read_input_tokens': 0, 'output_tokens': 0})], 'USAGE_ABSENT'),
-            ('incomplete_transcript', [_assistant_entry(
-                'msg_1', stop_reason='tool_use',
-                content=[{'type': 'tool_use', 'id': 't1', 'name': 'Read'}],
-                usage={'input_tokens': 10, 'output_tokens': 5})], 'CAUSE_NOT_ESTABLISHED'),
         )
         for name, entries, expected_reason in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as sub_dir:
