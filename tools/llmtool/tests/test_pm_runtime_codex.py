@@ -292,6 +292,68 @@ class CodexRuntimeTests(unittest.TestCase):
         self.assertEqual(turns[2]['usage'], {})
         self.assertEqual(turns[3]['usage'], fourth['usage'])
 
+    def test_resumed_turn_clears_stored_baseline_before_launch(self):
+        self.write_fake(modes=['ok', 'interrupt', 'ok', 'ok'], usages=[
+            {'input_tokens': 10, 'output_tokens': 3},
+            {'input_tokens': 22, 'output_tokens': 9},
+            {'input_tokens': 30, 'output_tokens': 14},
+            {'input_tokens': 45, 'output_tokens': 20},
+        ])
+        runtime = self.make_runtime()
+        first = list(runtime.send('first'))[-1]
+        self.assertEqual(first['usage'], {'input_tokens': 10, 'output_tokens': 3})
+        events = runtime.send('second')
+        counter = self.root / 'usage-counter'
+        deadline = time.monotonic() + 5
+        while counter.read_text(encoding='utf-8') != '2':
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        # While the resumed turn is in flight, disk no longer offers the earlier
+        # total as a baseline. A process exit here cannot leave it for a later
+        # turn to subtract.
+        state_path = pm_runtime._runtime_state_path(runtime._root, runtime._key)
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        self.assertIsNone(state.get('codex_usage_total'))
+        self.assertEqual(state.get('codex_usage_thread_id'), THREAD)
+        runtime.interrupt()
+        self.assertEqual(list(events)[-1]['status'], 'INTERRUPTED')
+
+    def test_failed_completion_save_keeps_baseline_unusable_across_restart(self):
+        self.write_fake(usages=[
+            {'input_tokens': 10, 'output_tokens': 3},
+            {'input_tokens': 22, 'output_tokens': 9},
+            {'input_tokens': 30, 'output_tokens': 14},
+            {'input_tokens': 45, 'output_tokens': 20},
+        ])
+        runtime = self.make_runtime()
+        first = list(runtime.send('first'))[-1]
+        self.assertEqual(first['usage'], {'input_tokens': 10, 'output_tokens': 3})
+        driver = runtime._codex_driver
+        saved = driver._save_state
+
+        def failing_save(**fields):
+            if fields.get('codex_usage_total') is not None:
+                raise LLMToolError('PM_STATE_INVALID')
+            return saved(**fields)
+
+        driver._save_state = failing_save
+        try:
+            second = list(runtime.send('second'))[-1]
+            self.assertEqual(second['usage'], {'input_tokens': 12, 'output_tokens': 6})
+        finally:
+            driver._save_state = saved
+        runtime.close()
+        restarted = pm_runtime.PMRuntime(runtime.pm_session_id, cwd=str(self.cwd),
+                                         state_root=self.state, environ=self.environ)
+        restarted.open()
+        self.addCleanup(restarted.close)
+        third = list(restarted.send('third'))[-1]
+        fourth = list(restarted.send('fourth'))[-1]
+        # The unpersisted completion total must stay unknown, not let the third
+        # turn subtract the first turn's stale total.
+        self.assertEqual(third['usage'], {})
+        self.assertEqual(fourth['usage'], {'input_tokens': 15, 'output_tokens': 6})
+
     def test_malformed_output_and_process_exit_return_runtime_error_then_turn_end(self):
         expected_codes = {
             'malformed': ['PM_STREAM_INVALID'],

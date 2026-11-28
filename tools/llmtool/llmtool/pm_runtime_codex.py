@@ -214,6 +214,19 @@ class CodexRuntime:
             # persistence is best effort.
             pass
 
+    def _begin_turn(self):
+        """Persist an unusable baseline before this turn can consume tokens.
+
+        A crash during the turn, or a failed write of its completion total, must
+        not leave the previous turn's total on disk for a later turn to subtract.
+        The in-memory total stays available so the current process still computes
+        this turn's own usage.
+        """
+        if self._thread_id is None:
+            return
+        self._save_state(codex_usage_total=None,
+                         codex_usage_thread_id=self._thread_id)
+
     def _read_state(self):
         path = self._state_path()
         self._usage_total = None
@@ -338,6 +351,7 @@ class CodexRuntime:
             self._active = True
             self._interrupted = False
             try:
+                self._begin_turn()
                 process = self._launch(text)
             except Exception:
                 self._active = False
