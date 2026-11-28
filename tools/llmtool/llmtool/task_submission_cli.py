@@ -5,6 +5,7 @@ import contextlib
 import copy
 from functools import wraps
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -4264,6 +4265,29 @@ class _DeveloperSourceFiles(dict):
 DEVELOPER_TASK_MAX_PATHS = 1024
 
 
+def _lifecycle_bootstrap_sources():
+    """Load BOOTSTRAP_SOURCES from scripts/d6_worktree_lifecycle.py; fail closed."""
+    lifecycle_path = Path(__file__).resolve().parents[1] / 'scripts' / 'd6_worktree_lifecycle.py'
+    try:
+        spec = importlib.util.spec_from_file_location(
+            '_llmtool_d6_worktree_lifecycle', lifecycle_path)
+        if spec is None or spec.loader is None:
+            raise ValueError('lifecycle spec unavailable')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sources = getattr(module, 'BOOTSTRAP_SOURCES', None)
+    except Exception:
+        raise _prelaunch_error(
+            'developer assignment scope is invalid: BOOTSTRAP_SOURCES_UNAVAILABLE',
+            'BOOTSTRAP_SOURCES_UNAVAILABLE') from None
+    if (not isinstance(sources, (frozenset, set)) or not sources or
+            any(type(path) is not str or not path for path in sources)):
+        raise _prelaunch_error(
+            'developer assignment scope is invalid: BOOTSTRAP_SOURCES_UNAVAILABLE',
+            'BOOTSTRAP_SOURCES_UNAVAILABLE')
+    return sources
+
+
 def _assignment_paths(read_paths, write_paths, *, route=None):
     def valid(path):
         return (type(path) is str and 0 < len(path) <= 512 and
@@ -4299,6 +4323,9 @@ def _assignment_paths(read_paths, write_paths, *, route=None):
         invalid('DUPLICATE_PATH')
     if not set(write_paths).issubset(read_paths):
         invalid('WRITE_PATH_NOT_IN_READ_PATHS')
+    bootstrap_sources = _lifecycle_bootstrap_sources()
+    if any(path in bootstrap_sources for path in write_paths):
+        invalid('BOOTSTRAP_SOURCE_WRITE_REFUSED')
     return sorted(read_paths), sorted(write_paths)
 
 
