@@ -25,6 +25,7 @@ SESSION = '01234567-89ab-cdef-0123-456789abcdef'
 PR = 42
 CODEX_REVIEW_MODEL = load_route_config()['roles']['codex-reviewer']['allowed_models'][0]
 CLAUDE_REVIEW_MODEL = load_route_config()['roles']['claude-reviewer']['allowed_models'][0]
+AGY_REVIEW_MODEL = load_route_config()['roles']['agy-reviewer']['allowed_models'][0]
 _STUB_RULES_PREFIX = 'RULES stub for claim reason tests\nRULES_END\n\n'
 _STUB_RULES_SHA256 = hashlib.sha256(_STUB_RULES_PREFIX.encode('utf-8')).hexdigest()
 
@@ -130,6 +131,37 @@ class DispatchUnknownClaimReasonTests(unittest.TestCase):
             'provider': 'claude', 'config_dir': '/private/reviewer-account',
             'model': CLAUDE_REVIEW_MODEL, 'effort': 'medium', 'source': 'roles',
         }
+
+    def _agy_role(self):
+        return {
+            'provider': 'agy', 'config_dir': None,
+            'model': AGY_REVIEW_MODEL, 'effort': 'high', 'source': 'roles',
+        }
+
+    def _dispatch_agy_expecting_unknown(self, store, *, proc):
+        preflight = (store.get(TASK), self.executor, HEAD, 'd' * 40, 'agy-reviewer')
+        with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+                patch.object(review_dispatch.worker_dispatch, 'evaluate',
+                             return_value=SimpleNamespace(allowed=True, reason_code='')), \
+                patch.object(review_dispatch, '_resolve_github_login',
+                             return_value='reviewer-user'), \
+                patch.object(review_dispatch, '_review_rules',
+                             return_value=(_STUB_RULES_PREFIX, _STUB_RULES_SHA256)), \
+                patch.object(review_dispatch.role_config, 'resolve_role',
+                             return_value=self._agy_role()), \
+                patch.object(review_dispatch.task_completion, 'read_d6_registration',
+                             return_value=self.reviewer), \
+                patch.object(review_dispatch.shutil, 'which', return_value='/bin/agy'), \
+                patch.object(review_dispatch.subprocess, 'run', return_value=proc), \
+                patch.object(review_dispatch.developer_routes.AgyRoute, 'verified_model',
+                             return_value=AGY_REVIEW_MODEL):
+            with self.assertRaises(LLMToolError) as raised:
+                review_dispatch.dispatch_review(
+                    store=store, task_id=TASK, executor_task=EXECUTOR,
+                    pr_number=PR, version=1, reviewer='agy-reviewer',
+                    create_d6=lambda **_: None,
+                    bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt')
+        return raised.exception, store.get(TASK)['review_dispatch_claim'][0]
 
     def _dispatch_codex_expecting_unknown(self, store, *, preflights=None,
                                           which_path='/bin/codex', proc=None,
@@ -333,6 +365,69 @@ class DispatchUnknownClaimReasonTests(unittest.TestCase):
                 store = _make_store(Path(sub_dir) / 'store', provider_profile='agy')
                 proc = SimpleNamespace(returncode=rc, stdout=stdout_bytes, stderr=b'')
                 _, claim = self._dispatch_codex_expecting_unknown(store, proc=proc)
+                self.assertEqual(claim['state'], 'UNKNOWN')
+                self.assertNotIn('usage_unknown', claim)
+                if exp_failure is not None:
+                    self.assertEqual(claim['failure_reason'], exp_failure)
+                    self.assertNotIn('unknown_reason', claim)
+                else:
+                    self.assertEqual(claim['unknown_reason'], exp_unknown)
+                    self.assertNotIn('failure_reason', claim)
+                if exp_usage is not None:
+                    self.assertEqual(claim['usage'], exp_usage)
+                else:
+                    self.assertNotIn('usage', claim)
+
+    def test_agy_failed_verdict_and_nonzero_exit_retain_readable_usage_on_unknown_claim(self):
+        raw_usage = {
+            'input_tokens': 120,
+            'output_tokens': 25,
+            'total_tokens': 145,
+            'cache_read_tokens': 30,
+            'thinking_tokens': 5,
+        }
+        expected_usage = {
+            'prompt_tokens': 120,
+            'completion_tokens': 25,
+            'total_tokens': 145,
+            'cached_prompt_tokens': 30,
+            'reasoning_tokens': 5,
+        }
+        invalid_verdict_envelope = json.dumps({
+            'status': 'SUCCESS',
+            'conversation_id': SESSION,
+            'response': 'not json',
+            'usage': raw_usage,
+        }).encode('utf-8')
+        nonzero_usage_envelope = json.dumps({
+            'status': 'ERROR',
+            'usage': raw_usage,
+        }).encode('utf-8')
+        zero_usage_envelope = json.dumps({
+            'status': 'SUCCESS',
+            'conversation_id': SESSION,
+            'response': 'not json',
+            'usage': {
+                'input_tokens': 0,
+                'output_tokens': 0,
+                'total_tokens': 0,
+                'cache_read_tokens': 0,
+                'thinking_tokens': 0,
+            },
+        }).encode('utf-8')
+        cases = (
+            ('invalid_verdict_keeps_usage', 0, invalid_verdict_envelope,
+             'VERDICT_NOT_JSON', None, expected_usage),
+            ('nonzero_exit_keeps_usage', 1, nonzero_usage_envelope,
+             None, 'CAUSE_NOT_ESTABLISHED', expected_usage),
+            ('invalid_verdict_zero_usage_never_stored', 0, zero_usage_envelope,
+             'VERDICT_NOT_JSON', None, None),
+        )
+        for name, rc, stdout_bytes, exp_failure, exp_unknown, exp_usage in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as sub_dir:
+                store = _make_store(Path(sub_dir) / 'store', provider_profile='codex')
+                proc = SimpleNamespace(returncode=rc, stdout=stdout_bytes, stderr=b'')
+                _, claim = self._dispatch_agy_expecting_unknown(store, proc=proc)
                 self.assertEqual(claim['state'], 'UNKNOWN')
                 self.assertNotIn('usage_unknown', claim)
                 if exp_failure is not None:

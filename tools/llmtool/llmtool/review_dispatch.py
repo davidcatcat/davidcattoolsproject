@@ -1235,6 +1235,8 @@ def _agy_usage(usage):
     for value in (prompt, completion, total, reasoning, cached):
         if type(value) is not int or isinstance(value, bool) or value < 0:
             return None
+    if total <= 0:
+        return None
     value = {'prompt_tokens': prompt, 'completion_tokens': completion,
              'total_tokens': total, 'cached_prompt_tokens': cached,
              'reasoning_tokens': reasoning}
@@ -1243,6 +1245,22 @@ def _agy_usage(usage):
     except Exception:
         return None
     return value
+
+
+def _agy_envelope_usage(raw):
+    """Return (usage, usage_unknown_reason) parsed from an AGY JSON envelope."""
+    if type(raw) is not bytes or len(raw) > _AGY_REVIEW_MAX_OUTPUT:
+        return None, 'USAGE_ABSENT'
+    try:
+        obj = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_json_object)
+    except (UnicodeError, ValueError, TypeError, RecursionError):
+        return None, 'USAGE_ABSENT'
+    if type(obj) is not dict:
+        return None, 'USAGE_ABSENT'
+    usage = _agy_usage(obj.get('usage'))
+    if usage is None:
+        return None, 'USAGE_ABSENT'
+    return usage, None
 
 
 def _parse_agy_review(raw, *, task, head, version=1):
@@ -1362,6 +1380,12 @@ def _dispatch_agy(*, reviewer_root, prompt, task, head, version=1,
             _refuse('REVIEWER_TIMEOUT')
         except OSError:
             _refuse('REVIEWER_RUNTIME_UNAVAILABLE')
+        if usage_out is not None:
+            usage, reason = _agy_envelope_usage(result.stdout)
+            if usage is not None:
+                usage_out['usage'] = usage
+            else:
+                usage_out['usage_unknown'] = {'reason': reason}
         if result.returncode:
             # Fixed words only; stderr text never reaches the message.
             _refuse('REVIEW_NOT_POSTED',
@@ -1384,11 +1408,12 @@ def _dispatch_agy(*, reviewer_root, prompt, task, head, version=1,
         parsed = parser(result.stdout, task=task, head=head, version=version)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    if usage_out is not None:
+    if usage_out is not None and 'usage' not in usage_out:
         usage = parsed.get('usage')
         if usage is not None:
+            usage_out.pop('usage_unknown', None)
             usage_out['usage'] = usage
-        else:
+        elif 'usage_unknown' not in usage_out:
             usage_out['usage_unknown'] = {'reason': 'USAGE_ABSENT'}
     return parsed
 
