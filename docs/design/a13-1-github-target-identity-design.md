@@ -59,12 +59,13 @@ Repository metadata (`gh api repos/{owner}/{repo}`) reports only role flags (`ad
 | AI login identity | `gh api user --jq .login` under `ai_github_env` | Exact match to project `ai_login` | `AI_GH_CONFIG_MISSING`, `AI_GH_LOGIN_MISMATCH`, `REVIEWER_GITHUB_LOGIN_MISMATCH` |
 | Owner login identity | `gh api user --jq .login` under separate Owner env | Exact match to project `owner_login` | **Proposed** `OWNER_GH_CONFIG_MISSING`, `OWNER_GH_LOGIN_MISMATCH` |
 | AI repository role | `gh api repos/{owner}/{repo} --jq .permissions` under AI env | `pull` and `push` true; `admin` false | **Proposed** `AI_PERMISSION_MISSING` (if `push` false); `AI_PERMISSION_EXCESSIVE` (if `admin` true) |
-| Owner repository role | `gh api repos/{owner}/{repo} --jq .permissions` under Owner env | `admin` and `push` (merge) true | **Proposed** `OWNER_PERMISSION_MISSING` |
+| Owner repository role | `gh api repos/{owner}/{repo} --jq .permissions` under Owner env | `admin` and `push` true (role flags only; does **not** prove target-branch mergeability) | **Proposed** `OWNER_PERMISSION_MISSING` |
+| Owner effective merge permission on `target_branch` | `gh api repos/{owner}/{repo}/branches/{target_branch}/protection` and `gh api repos/{owner}/{repo}/rules/branches/{target_branch}` (plus rulesets) under Owner env, combined with Owner role and token scopes | Effective merge permission for `owner_login` into `target_branch` under applicable protection/rulesets is inspectable and permitted | **Proposed** `OWNER_PERMISSION_MISSING` if blocked by role or branch rules; **Proposed** `GITHUB_PERMISSIONS_UNVERIFIABLE` when rules, rulesets, or token merge scopes cannot be inspected |
 | Classic OAuth scopes | Response headers (`X-OAuth-Scopes`) from `gh api -i user` | Coarse scopes present; no excessive org/admin/delete scopes | **Proposed** `AI_PERMISSION_EXCESSIVE`, `OWNER_PERMISSION_EXCESSIVE` |
 | Branch-protection bypass authority | `gh api repos/{owner}/{repo}/branches/{target_branch}/protection` / rulesets (if readable; `repos/{owner}/{repo}` role flags do not report bypass) | Token/actor bypass authority is inspectable and conforms to project policy | **Proposed** `GITHUB_PERMISSIONS_UNVERIFIABLE` when uninspectable; `AI_PERMISSION_EXCESSIVE` if unauthorized AI bypass is present |
 | Fine-grained PR / issue / checks / Actions permissions & cross-repo write isolation | **No universal read-only API** for arbitrary PATs; GitHub App installation tokens can list `/installation/repositories` | Cannot be established for arbitrary PATs via `repos/{owner}/{repo}` | **Proposed** fail closed with `GITHUB_PERMISSIONS_UNVERIFIABLE` (never report as passing) |
 
-- **Fail-closed rule**: Whenever required permissions (pull requests, issues, checks, Actions), branch-protection bypass authority, or absence of cross-repository write access cannot be inspected by the available probe, the check **refuses** (**Proposed** `GITHUB_PERMISSIONS_UNVERIFIABLE`) and never reports PASS.
+- **Fail-closed rule**: Whenever required permissions (pull requests, issues, checks, Actions), effective Owner merge permission on `target_branch`, branch-protection bypass authority, or absence of cross-repository write access cannot be inspected by the available probe, the check **refuses** (**Proposed** `GITHUB_PERMISSIONS_UNVERIFIABLE`) and never reports PASS.
 - **Open**:
   1. Which token mechanism (e.g., GitHub App installation token with inspectable repository/permission grants vs. Owner-attested fine-grained PAT) is required to satisfy PR, issue, checks, Actions, and single-repo write verification.
   2. What constitutes an excessive Owner permission beyond `admin` on the target repository (e.g., org-wide/cross-repo scope thresholds).
@@ -101,17 +102,19 @@ Moving self-development from `<home>/.config/gh-ai` (`github_identity.py`, `ai_g
 
 ## 6. Author and Reviewer Guard and Reviewer Root Change
 
-Currently, `review_exchange.py` hardcodes `AUTHOR`, `REVIEWER`, `author_root()` (`workspace_root + '/codex'`), and `review_root()` (`canonical_root`) in `_context` and `prepare_request` (`EXCHANGE_RECIPIENT_INVALID`). Existing D6 registration records (`task_completion.read_d6_registration`) hold **no `role` field**.
+Currently, `review_exchange.py` hardcodes `AUTHOR`, `REVIEWER`, `author_root()` (`workspace_root + '/codex'`), and `review_root()` (`canonical_root`) in `_context` and `prepare_request` (`EXCHANGE_RECIPIENT_INVALID`). Existing D6 registration records (read via `task_completion.read_d6_registration` in `review_dispatch.py` `dispatch_review`) hold **no `role` field**.
 
 ### Authoritative records for replacement guard
 
 To replace the hardcoded `AUTHOR`/`REVIEWER` constants and fixed roots, the guard must bind against existing authoritative records:
 
-1. **Task record** (`task_store.py`, `TaskStore.get`): `task_id`, `run_id`, `developer` (`executor_task_id`, `session_id`, `provider_profile`), and `review_dispatch_claim` (`reviewer_task`, `native_session_id`, `reviewer`, `state`).
-2. **D6 registration record** (`task_completion.py`, `read_d6_registration`): `task_id`, `root`, `common_dir`, `branch`, `state`, `session_ref` (noting that `role` is absent today).
-3. **Host registration and expectations** (`review_authority.py`, `HostRegistration`, `RegisteredAgent`, `HostAuthorshipObserver.observe`; `task_lifecycle.py`, `Expectations`): `agents` (`agent_id`, `root`, `common_dir`, `branch_prefix`), `reviewer_role`, and `expect.authored_by` (`Role.DEVELOPER` vs. `Role.REVIEWER`).
+1. **Task record** (`task_store.py`, `TaskStore.get`, `_REVIEW_DISPATCH_CLAIM_FIELDS`; `review_dispatch.py`, `dispatch_review`, `dispatch_arbiter`):
+   - **Author (Developer)**: `task_id`, `run_id`, and `developer` (`executor_task_id`, `session_id`, `provider_profile`).
+   - **Reviewer**: `review_dispatch_claim[]` (`executor_task`, `reviewer_task`, `native_session_id`, `account_mode`, `state`). Normal formal review claims created by `review_dispatch.dispatch_review` do **not** store `reviewer`; `reviewer` is only present on dispute ruling claims (`purpose == 'dispute_ruling'`) created by `review_dispatch.dispatch_arbiter`.
+2. **D6 registration record** (`review_dispatch.py`, `dispatch_review` calling `task_completion.read_d6_registration`): `task_id` (matching `developer.executor_task_id` for Author or `review_dispatch_claim[].reviewer_task` for Reviewer), `root`, `common_dir`, `branch`, `state`, `session_ref` (noting that `role` is absent today).
+3. **Host registration and expectations** (`review_authority.py`, `HostRegistration`, `RegisteredAgent`, `HostAuthorshipObserver.observe`; `review_exchange.py`, `_context`): `agents` (`agent_id`, `root`, `common_dir`, `branch_prefix`), `reviewer_role`, and `expect.authored_by`.
 
 ### Declared changes and open item
 
 - **Declared change**: `review_exchange.py` (`author_root`, `review_root`, `_context`, `prepare_request`) changes from fixed `workspace_root + '/codex'` and `canonical_root` to project-registered Developer and Reviewer D6 worktree roots.
-- **Open**: Whether to add an explicit `role` field to D6 registration records (requiring a D6 schema update in `d6_worktree_lifecycle.py` and `task_completion.read_d6_registration`) or derive Developer vs. Reviewer role strictly from the Task record (`developer.executor_task_id` vs. `review_dispatch_claim[].reviewer_task`) and `HostRegistration`.
+- **Open**: Whether to add an explicit `role` field to D6 registration records or derive Developer vs. Reviewer role strictly from the Task record (`developer.executor_task_id` vs. `review_dispatch_claim[].reviewer_task`) and `HostRegistration`.
