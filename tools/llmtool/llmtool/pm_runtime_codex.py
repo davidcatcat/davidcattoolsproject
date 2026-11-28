@@ -91,7 +91,11 @@ class CodexRuntime:
             if binding.get('session_started') or self._thread_id is not None:
                 if self._thread_id is None:
                     raise _error('PM_SESSION_INVALID')
-                active_pm_inbox.observe_codex_session(self._thread_id, cwd,
+                # Codex records the child process's physical working directory, which
+                # differs from a symlinked path (for example macOS /var). Compare the
+                # session against the canonical directory so a resumed thread is not
+                # refused as bound to another directory.
+                active_pm_inbox.observe_codex_session(self._thread_id, os.path.realpath(cwd),
                                                       self._environment())
                 if self._live_elsewhere(self._thread_id):
                     raise _error('PM_SESSION_LIVE_ELSEWHERE')
