@@ -17,6 +17,9 @@ class PublishLifecycleCodeTests(unittest.TestCase):
     # inheriting would run every TaskAdvancePublishTests case again.
     _FIXTURE = test_task_advance.TaskAdvancePublishTests
     TASK_ID = _FIXTURE.TASK_ID
+    EXECUTOR_TASK = _FIXTURE.EXECUTOR_TASK
+    BRANCH = _FIXTURE.BRANCH
+    WRITE_PATHS = _FIXTURE.WRITE_PATHS
     setUp = _FIXTURE.setUp
     git = staticmethod(_FIXTURE.git)
     git_runner = staticmethod(_FIXTURE.git_runner)
