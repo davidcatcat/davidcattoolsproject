@@ -3001,6 +3001,19 @@ def label_mac_ci_for_skipped_check(*, task_id, store=None, pr_number=None,
     return {'step': 'WAITING_CI', 'codes': [], 'result': {'pr': number, 'head': head}}
 
 
+# #2960: the lifecycle tool reports a coded refusal. Publish keeps that code
+# as bounded metadata; the exception message, path and process output never are.
+_LIFECYCLE_CODE = re.compile(r'[A-Z0-9_]{1,64}(?::[A-Z0-9_]{1,64})?\Z')
+
+
+def _lifecycle_error_code(exc):
+    """Return exc's bounded upper-case code (with optional sub-code), or None."""
+    code = getattr(exc, 'code', None)
+    if type(code) is not str or _LIFECYCLE_CODE.fullmatch(code) is None:
+        return None
+    return code
+
+
 def _record_d6_result(*, task_id, canonical_root, root, write_paths=None):
     lifecycle_path = Path(__file__).resolve().parents[1] / 'scripts' / 'd6_worktree_lifecycle.py'
     spec = importlib.util.spec_from_file_location('_llmtool_d6_worktree_lifecycle', lifecycle_path)
@@ -3443,8 +3456,11 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
             record_result_call = _record_d6_result if record_result_call is None else record_result_call
             recorded = record_result_call(task_id=executor_task, canonical_root=canonical_root,
                                           root=root, write_paths=write_paths)
-        except Exception:
-            raise _PublishRefusal('PUBLISH_RESULT_RECORD_FAILED') from None
+        except Exception as exc:
+            code = _lifecycle_error_code(exc)
+            raise _PublishRefusal(
+                'PUBLISH_RESULT_RECORD_FAILED',
+                details=None if code is None else {'lifecycle_code': code}) from None
         if recorded not in (None, local_head):
             raise _PublishRefusal('PUBLISH_RESULT_RECORD_FAILED')
 
