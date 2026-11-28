@@ -146,13 +146,15 @@ closure is claimed; closure stays pending on R1 and R2):
 - [PR #2955](https://github.com/davidcatcat/davidcattoolsproject/pull/2955),
   merged as `a2cf0ea3`, titled "Read scope advice searches the
   TestProfile test locations": the module
-  `read_scope_advice.py`; the regression test module
-  `test_a13_read_scope_profile.py`.
+  `read_scope_advice.py`, function `referencing_tests`; the regression
+  test module `test_a13_read_scope_profile.py`, function
+  `test_non_default_profile_directory_is_searched`.
 - [PR #2956](https://github.com/davidcatcat/davidcattoolsproject/pull/2956),
   merged as `b26a297e`, titled "Executor test evidence paths come from
   the TestProfile": the module
-  `executor_test_evidence.py`; the regression test module
-  `test_executor_test_evidence.py`.
+  `executor_test_evidence.py`, function `expected_remote_modules`; the
+  regression test module `test_executor_test_evidence.py`, function
+  `test_remote_paths_come_from_the_default_test_profile`.
 
 ## Status
 
