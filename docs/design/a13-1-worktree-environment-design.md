@@ -21,7 +21,7 @@ In `d6_worktree_lifecycle.py` (`_load_trust`) and `d6_worktree_env.py` (`_load_t
 - `d6_worktree_lifecycle.py` (`create_worktree`, `record_result`, `bind_native_session`, `rebind_device_tasks`, `retire_worktrees`, `reconcile_registry`, `lease_status_report`, `release_expired_lease`, `release_retained_records`, `owner_approved_retain_release`, `_main`) binds operations to `trust["canonical_root"]` and `trust["tasks_root"]`.
 - `resume_worktree` in `d6_worktree_lifecycle.py` derives `common_dir` from `trust["canonical_root"]` and checks `_require_trust_binding`.
 - `_rotated_record_root` in `d6_worktree_lifecycle.py` enforces that a worktree root is named after `task_id`, belongs to `common_dir`, and is outside `canonical_root` (neither equal to, inside, nor an ancestor of `canonical_root`).
-- `validate_registered_worktree` in `d6_worktree_env.py` verifies `root` realpath, `rev-parse --show-toplevel`, `--git-common-dir`, owner-only `0o700` permissions, `physical_identity` (`device`, `inode`, `uid`, `mode`), `LOCKED` worktree registration, and `common_dir / "llmtool-worktrees"` registry consistency.
+- `validate_registered_worktree` in `d6_worktree_env.py` verifies `root` realpath, `rev-parse --show-toplevel`, `--git-common-dir`, no group/world write bits (`mode & 0o022 == 0`) matching `physical_identity` (`device`, `inode`, `uid`, `mode`), `LOCKED` worktree registration, and `common_dir / "llmtool-worktrees"` registry consistency (`_read_record` enforces `0o700` on the registry directory and `0o600` on the record file, while `create_worktree` in `d6_worktree_lifecycle.py` sets `0o700` on the created worktree root).
 
 ### Proposed A13.1 boundary
 
@@ -72,6 +72,7 @@ In `d6_worktree_lifecycle.py` (`_load_trust`) and `d6_worktree_env.py` (`_load_t
 
 - `d6_worktree_lifecycle.py` verifies `rev-parse --show-toplevel` (`D6_REPOSITORY_INVALID`), `.git` common-dir (`D6_COMMON_DIR_INVALID`), and `remote get-url origin in trust["origins"]` (`D6_ORIGIN_INVALID` in `create_worktree`, `rebind_device_tasks`, `retire_worktrees`, `release_retained_records`, `owner_approved_retain_release`; `D6_COMMON_DIR_INVALID` in `reconcile_registry`, `_lease_registry`).
 - `d6_worktree_env.py` (`validate_registered_worktree`) verifies `rev-parse --show-toplevel` (`D6_ROOT_MISMATCH`), `.git` common-dir (`D6_COMMON_DIR_INVALID`), `origin in trust["origins"]`, `branch`, `head_sha`, and `base_sha` ancestry (`D6_SOURCE_BINDING_MISMATCH`).
+- Neither `trust.json` nor the D6 scripts currently record or verify a **stable repository identity** for the project itself (such as an immutable remote repository ID, root-commit anchor, or `.git` common-dir `physical_identity`); a repository replaced at the same `canonical_root`, `slug`, and `origin` URL is not detected by these checks alone.
 - `_publication` and `_check_merge_evidence` in `d6_worktree_lifecycle.py` hardcode `refs/remotes/origin/main` and `refs/remotes/origin/`.
 - `OWNER_APPROVED_RETAIN_RELEASE_RE` and `OWNER_APPROVED_DISCARD_RE` in `d6_worktree_lifecycle.py` hardcode `davidcatcat/davidcattoolsproject`, whereas `_retain_release_re` derives the repository slug from `trust["slug"]`.
 
@@ -80,6 +81,7 @@ In `d6_worktree_lifecycle.py` (`_load_trust`) and `d6_worktree_env.py` (`_load_t
 - **Unchanged:** Fail-closed refusal on foreign or mismatched `origin` (`D6_ORIGIN_INVALID` / `D6_SOURCE_BINDING_MISMATCH`), mismatched Git toplevel (`D6_REPOSITORY_INVALID` / `D6_ROOT_MISMATCH`), invalid common-dir (`D6_COMMON_DIR_INVALID`), rotated or mismatched trust binding (`D6_TRUST_ROTATED`), and cross-project registry access.
 - **Proposed changes:**
   - Validate `canonical_root`, `origin`, `slug`, and registry `trust_binding_sha256` against the **selected registered project** on every mutating D6 operation and in `d6_worktree_env.py` `validate_registered_worktree`.
+  - **Stable repository identity binding (proposed):** Record a stable repository identity at project registration (the exact identity tuple—such as immutable remote repository ID, root-commit anchor, and/or `.git` common-dir `physical_identity`—is marked **open** below) and validate the live repository at `canonical_root` / `common_dir` against that registered identity on registration checks, every mutating D6 operation, and `validate_registered_worktree`. Refuse registration and mutation fail-closed whenever the stable repository identity is missing, unverified, or stale/mismatched (e.g., a repository replaced at the same `canonical_root`, `slug`, and `origin` URL) (proposed refusal code: `D6_REPOSITORY_IDENTITY_MISMATCH`).
   - Parameterize `_publication` and `_check_merge_evidence` by the registered project's configured target branch (refusing if the target branch is missing or unconfigured) instead of assuming `origin/main`.
   - Parameterize `OWNER_APPROVED_RETAIN_RELEASE_RE` and `OWNER_APPROVED_DISCARD_RE` by the selected project's `slug` (matching `_retain_release_re`), or refuse when unconfigured.
 
@@ -87,7 +89,7 @@ In `d6_worktree_lifecycle.py` (`_load_trust`) and `d6_worktree_env.py` (`_load_t
 
 ## 4. Open Questions
 
-1. **OPEN — Project registration schema and digest binding:** Exact schema, storage path, and migration path for per-project registration/trust records (and how `trust_binding_sha256` and proposed `--project-trust-sha256` bind to it).
+1. **OPEN — Project registration schema, stable repository identity, and digest binding:** Exact schema, storage path, and migration path for per-project registration/trust records (including how `trust_binding_sha256` and proposed `--project-trust-sha256` bind to it), and the exact stable repository identity mechanism (e.g., immutable remote repository ID, root-commit anchor, and/or `.git` common-dir `physical_identity`); registration and mutation refuse fail-closed until verified.
 2. **OPEN — Installed llmtool tooling trust (A13.4+):** How `_trusted_dispatcher_git` (or its replacement) verifies `d6_worktree_lifecycle.py` and `d6_worktree_env.py` when llmtool is run from an installed npm/Python package rather than a clean Integrator Git checkout.
 3. **OPEN — External-project ENV-2 mode and report/retention paths:** Whether external projects use a project-configured environment bootstrapper or an explicit no-llmtool-venv mode, and where `.d6-bootstrap-report.json` and `RETENTION_PATHS` are placed when `tools/llmtool/` is absent from the external repository.
 4. **OPEN — `.git` common-dir layout parity:** Whether `.git` basename enforcement (`D6_COMMON_DIR_INVALID` / `REVIEW_REGISTRATION_INVALID`) stays unchanged or is extended with coordinated parity across D6 and review registration.
