@@ -40,6 +40,8 @@ class CodexRuntime:
         self._interrupted = False
         self._mutex = threading.RLock()
         self._closed = False
+        self._usage_total = None
+        self._usage_total_thread = None
 
     def open(self):
         from . import pm_runtime
@@ -89,7 +91,11 @@ class CodexRuntime:
             if binding.get('session_started') or self._thread_id is not None:
                 if self._thread_id is None:
                     raise _error('PM_SESSION_INVALID')
-                active_pm_inbox.observe_codex_session(self._thread_id, cwd,
+                # Codex records the child process's physical working directory, which
+                # differs from a symlinked path (for example macOS /var). Compare the
+                # session against the canonical directory so a resumed thread is not
+                # refused as bound to another directory.
+                active_pm_inbox.observe_codex_session(self._thread_id, os.path.realpath(cwd),
                                                       self._environment())
                 if self._live_elsewhere(self._thread_id):
                     raise _error('PM_SESSION_LIVE_ELSEWHERE')
@@ -133,8 +139,102 @@ class CodexRuntime:
         from . import pm_runtime
         return pm_runtime._runtime_state_path(self.owner._root, self.owner._key)
 
+    @staticmethod
+    def _usage_total_value(usage):
+        """A cumulative usage total, or None when the value is not usable."""
+        if type(usage) is not dict or not usage:
+            return None
+        if any(type(key) is not str or type(value) is not int or value < 0
+               for key, value in usage.items()):
+            return None
+        return dict(usage)
+
+    @staticmethod
+    def _turn_usage_delta(usage, earlier):
+        """This turn's own usage: the current total minus the earlier thread total."""
+        if type(usage) is not dict or type(earlier) is not dict or not usage:
+            return {}
+        own = {}
+        for key, value in usage.items():
+            if type(key) is not str or type(value) is not int or value < 0:
+                return {}
+            previous = earlier.get(key)
+            if type(previous) is not int or previous < 0 or value < previous:
+                return {}
+            own[key] = value - previous
+        return own
+
+    def _turn_usage(self, usage, resumed):
+        """Usage of just this turn, persisting the thread total for the next turn."""
+        total = self._usage_total_value(usage)
+        if not resumed:
+            own = dict(usage)
+        elif self._usage_total is None or self._usage_total_thread != self._thread_id:
+            own = {}
+        else:
+            own = self._turn_usage_delta(usage, self._usage_total)
+        if total is None or self._thread_id is None:
+            # The current total is unusable, so no baseline can be trusted for
+            # the next turn. Clear the last usable total; otherwise a later
+            # turn would subtract it and attribute this turn's tokens there.
+            self._usage_total = None
+            self._usage_total_thread = None
+            if self._thread_id is not None:
+                try:
+                    self._save_state(codex_usage_total=None,
+                                     codex_usage_thread_id=self._thread_id)
+                except LLMToolError:
+                    # In-memory invalidation still protects later turns in this
+                    # process; persistence is best effort.
+                    pass
+        else:
+            self._usage_total = total
+            self._usage_total_thread = self._thread_id
+            try:
+                self._save_state(codex_usage_total=total,
+                                 codex_usage_thread_id=self._thread_id)
+            except LLMToolError:
+                # The turn's own usage is still known; a later turn treats the
+                # unpersisted total as missing rather than subtracting a stale one.
+                pass
+        return own
+
+    def _invalidate_usage_total(self):
+        """Forget the stored thread total after a turn without a usable total.
+
+        A turn that ends without turn.completed may still have consumed tokens. Its
+        cumulative total was never observed, so the earlier total can no longer be
+        subtracted from a later turn without attributing those tokens there.
+        """
+        self._usage_total = None
+        self._usage_total_thread = None
+        if self._thread_id is None:
+            return
+        try:
+            self._save_state(codex_usage_total=None,
+                             codex_usage_thread_id=self._thread_id)
+        except LLMToolError:
+            # In-memory invalidation still protects later turns in this process;
+            # persistence is best effort.
+            pass
+
+    def _begin_turn(self):
+        """Persist an unusable baseline before this turn can consume tokens.
+
+        A crash during the turn, or a failed write of its completion total, must
+        not leave the previous turn's total on disk for a later turn to subtract.
+        The in-memory total stays available so the current process still computes
+        this turn's own usage.
+        """
+        if self._thread_id is None:
+            return
+        self._save_state(codex_usage_total=None,
+                         codex_usage_thread_id=self._thread_id)
+
     def _read_state(self):
         path = self._state_path()
+        self._usage_total = None
+        self._usage_total_thread = None
         try:
             fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
         except FileNotFoundError:
@@ -153,6 +253,10 @@ class CodexRuntime:
                 if type(thread_id) is not str or not _THREAD_ID.fullmatch(thread_id):
                     raise _error('PM_STATE_INVALID')
                 self._thread_id = thread_id
+                total = self._usage_total_value(value.get('codex_usage_total'))
+                if value.get('codex_usage_thread_id') == thread_id and total is not None:
+                    self._usage_total = total
+                    self._usage_total_thread = thread_id
         except (ValueError, UnicodeError, OSError):
             raise _error('PM_STATE_INVALID') from None
         finally:
@@ -251,6 +355,7 @@ class CodexRuntime:
             self._active = True
             self._interrupted = False
             try:
+                self._begin_turn()
                 process = self._launch(text)
             except Exception:
                 self._active = False
@@ -291,8 +396,10 @@ class CodexRuntime:
         seq = 0
         result_text = ''
         thread_id = self._thread_id
+        resumed = thread_id is not None
         tools = set()
         error = None
+        completed = False
 
         def event(kind, **fields):
             nonlocal seq
@@ -358,10 +465,13 @@ class CodexRuntime:
                 elif kind == 'turn.completed':
                     usage_value = item.get('usage')
                     usage = usage_value if type(usage_value) is dict else {}
+                    own_usage = self._turn_usage(usage, resumed)
                     status = 'INTERRUPTED' if self._interrupted else 'COMPLETED'
-                    self.owner._finish(record, status, result_text, usage)
+                    self.owner._finish(record, status, result_text, own_usage)
+                    completed = True
                     yield event('TURN_END', status=status,
-                                result_text=pm_runtime._safe_result_text(result_text), usage=usage)
+                                result_text=pm_runtime._safe_result_text(result_text),
+                                usage=own_usage)
                     return
                 elif kind == 'item.failed':
                     failed = item.get('item')
@@ -410,6 +520,8 @@ class CodexRuntime:
                     self.owner._finish(record, 'ERROR')
                 if self.owner._turn is record:
                     self.owner._turn = None
+                if not completed:
+                    self._invalidate_usage_total()
         if error and self._interrupted:
             status = 'INTERRUPTED'
             self.owner._finish(record, status, result_text, {})
@@ -462,6 +574,7 @@ class CodexRuntime:
                     self.owner._finish(self.owner._turn, 'INTERRUPTED')
                 except Exception:
                     pass
+                self._invalidate_usage_total()
             self._active = False
             self._child = None
             self.owner._child = None

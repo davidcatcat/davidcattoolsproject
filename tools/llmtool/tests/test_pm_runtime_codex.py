@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -42,7 +43,9 @@ class CodexRuntimeTests(unittest.TestCase):
         config.write_text('accounts:\n  codex-pm:\n    kind: codex\n    config_dir: ' +
                           str(self.account_dir) + '\n', encoding='utf-8')
 
-    def write_fake(self, mode='ok'):
+    def write_fake(self, mode='ok', usages=None, modes=None):
+        if usages is None:
+            usages = [{'input_tokens': 2, 'output_tokens': 3}]
         fake = self.bin / 'codex'
         script = textwrap.dedent('''\
             #!__INTERPRETER__
@@ -64,13 +67,26 @@ class CodexRuntimeTests(unittest.TestCase):
             session = sessions / ('0000-' + __THREAD__ + '.jsonl')
             session.write_text(json.dumps({'type':'session_meta','payload':
                 {'id':__THREAD__,'cwd':os.getcwd()}}) + '\\n', encoding='utf-8')
-            if __MODE__ == 'malformed':
+            usage_values = __USAGES__
+            counter_path = pathlib.Path(__COUNTER__)
+            try:
+                usage_index = int(counter_path.read_text(encoding='utf-8'))
+            except (FileNotFoundError, ValueError):
+                usage_index = 0
+            counter_path.write_text(str(usage_index + 1), encoding='utf-8')
+            usage = usage_values[min(usage_index, len(usage_values) - 1)]
+            mode_values = __MODES__
+            if mode_values:
+                mode = mode_values[min(usage_index, len(mode_values) - 1)]
+            else:
+                mode = __MODE__
+            if mode == 'malformed':
                 print('{', flush=True)
                 sys.exit(3)
-            elif __MODE__ == 'exit':
+            elif mode == 'exit':
                 print(json.dumps({'type':'thread.started','thread_id':__THREAD__}), flush=True)
                 sys.exit(3)
-            elif __MODE__ == 'interrupt':
+            elif mode == 'interrupt':
                 print(json.dumps({'type':'thread.started','thread_id':__THREAD__}), flush=True)
                 time.sleep(10)
             else:
@@ -81,12 +97,14 @@ class CodexRuntimeTests(unittest.TestCase):
                     'type':'command_execution'}}), flush=True)
                 print(json.dumps({'type':'item.completed','item':{'type':'agent_message',
                     'text':'Codex answer'}}), flush=True)
-                print(json.dumps({'type':'turn.completed','usage':{'input_tokens':2,
-                    'output_tokens':3}}), flush=True)
+                print(json.dumps({'type':'turn.completed','usage':usage}), flush=True)
         ''')
         script = (script.replace('__INTERPRETER__', sys.executable)
                   .replace('__LOG__', repr(str(self.log)))
-                  .replace('__THREAD__', repr(THREAD)).replace('__MODE__', repr(mode)))
+                  .replace('__THREAD__', repr(THREAD)).replace('__MODE__', repr(mode))
+                  .replace('__USAGES__', repr(usages))
+                  .replace('__MODES__', repr(list(modes or [])))
+                  .replace('__COUNTER__', repr(str(self.root / 'usage-counter'))))
         fake.write_text(script, encoding='utf-8')
         fake.chmod(0o700)
 
@@ -141,6 +159,200 @@ class CodexRuntimeTests(unittest.TestCase):
                             'workspace-write' in call['args'] and
                             '--ask-for-approval' in call['args'] and
                             'never' in call['args'] for call in calls))
+
+    def test_fresh_and_resumed_turns_store_only_their_own_usage(self):
+        self.write_fake(usages=[
+            {'input_tokens': 10, 'cached_input_tokens': 4, 'output_tokens': 3},
+            {'input_tokens': 25, 'cached_input_tokens': 9, 'output_tokens': 8},
+            {'input_tokens': 40, 'cached_input_tokens': 15, 'output_tokens': 12},
+        ])
+        runtime = self.make_runtime()
+        first = list(runtime.send('first'))[-1]
+        second = list(runtime.send('second'))[-1]
+        third = list(runtime.send('third'))[-1]
+        self.assertEqual(first['usage'],
+                         {'input_tokens': 10, 'cached_input_tokens': 4, 'output_tokens': 3})
+        self.assertEqual(second['usage'],
+                         {'input_tokens': 15, 'cached_input_tokens': 5, 'output_tokens': 5})
+        self.assertEqual(third['usage'],
+                         {'input_tokens': 15, 'cached_input_tokens': 6, 'output_tokens': 4})
+        turns = pm_runtime.read_history(runtime.pm_session_id,
+                                        state_root=self.state)['turns']
+        self.assertEqual(turns[-1]['usage'], third['usage'])
+
+    def test_resumed_turn_usage_survives_runtime_restart(self):
+        self.write_fake(usages=[
+            {'input_tokens': 10, 'output_tokens': 3},
+            {'input_tokens': 22, 'output_tokens': 9},
+            {'input_tokens': 30, 'output_tokens': 14},
+        ])
+        runtime = self.make_runtime()
+        first = list(runtime.send('first'))[-1]
+        second = list(runtime.send('second'))[-1]
+        self.assertEqual(first['usage'], {'input_tokens': 10, 'output_tokens': 3})
+        self.assertEqual(second['usage'], {'input_tokens': 12, 'output_tokens': 6})
+        runtime.close()
+        restarted = pm_runtime.PMRuntime(runtime.pm_session_id, cwd=str(self.cwd),
+                                         state_root=self.state, environ=self.environ)
+        restarted.open()
+        self.addCleanup(restarted.close)
+        third = list(restarted.send('third'))[-1]
+        self.assertEqual(third['usage'], {'input_tokens': 8, 'output_tokens': 5})
+
+    def test_resumed_turn_without_earlier_total_records_no_usage(self):
+        self.write_fake(usages=[
+            {'input_tokens': 10, 'output_tokens': 3},
+            {'input_tokens': 22, 'output_tokens': 9},
+            {'input_tokens': 30, 'output_tokens': 14},
+        ])
+        runtime = self.make_runtime()
+        list(runtime.send('first'))
+        state_path = pm_runtime._runtime_state_path(runtime._root, runtime._key)
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        state.pop('codex_usage_total', None)
+        state.pop('codex_usage_thread_id', None)
+        pm_runtime._write_json_atomic(runtime._root, state_path, state)
+        runtime.close()
+        restarted = pm_runtime.PMRuntime(runtime.pm_session_id, cwd=str(self.cwd),
+                                         state_root=self.state, environ=self.environ)
+        restarted.open()
+        self.addCleanup(restarted.close)
+        second = list(restarted.send('second'))[-1]
+        third = list(restarted.send('third'))[-1]
+        self.assertEqual(second['usage'], {})
+        self.assertEqual(third['usage'], {'input_tokens': 8, 'output_tokens': 5})
+
+    def test_unusable_resumed_usage_invalidates_baseline_across_restart(self):
+        self.write_fake(usages=[
+            {'input_tokens': 10, 'output_tokens': 3},
+            None,
+            {'input_tokens': 30, 'output_tokens': 14},
+            {'input_tokens': 45, 'output_tokens': 20},
+        ])
+        runtime = self.make_runtime()
+        first = list(runtime.send('first'))[-1]
+        second = list(runtime.send('second'))[-1]
+        self.assertEqual(first['usage'], {'input_tokens': 10, 'output_tokens': 3})
+        self.assertEqual(second['usage'], {})
+        runtime.close()
+        restarted = pm_runtime.PMRuntime(runtime.pm_session_id, cwd=str(self.cwd),
+                                         state_root=self.state, environ=self.environ)
+        restarted.open()
+        self.addCleanup(restarted.close)
+        third = list(restarted.send('third'))[-1]
+        fourth = list(restarted.send('fourth'))[-1]
+        # The turn after the unusable total must stay unknown, not become
+        # 30 - 10 (which would attribute the missing turn's tokens here).
+        self.assertEqual(third['usage'], {})
+        self.assertEqual(fourth['usage'], {'input_tokens': 15, 'output_tokens': 6})
+        turns = pm_runtime.read_history(restarted.pm_session_id,
+                                        state_root=self.state)['turns']
+        self.assertEqual(turns[1]['usage'], {})
+        self.assertEqual(turns[2]['usage'], {})
+        self.assertEqual(turns[3]['usage'], fourth['usage'])
+
+    def test_interrupted_resumed_turn_invalidates_baseline_across_restart(self):
+        self.write_fake(modes=['ok', 'interrupt', 'ok', 'ok'], usages=[
+            {'input_tokens': 10, 'output_tokens': 3},
+            {'input_tokens': 22, 'output_tokens': 9},
+            {'input_tokens': 30, 'output_tokens': 14},
+            {'input_tokens': 45, 'output_tokens': 20},
+        ])
+        runtime = self.make_runtime()
+        first = list(runtime.send('first'))[-1]
+        self.assertEqual(first['usage'], {'input_tokens': 10, 'output_tokens': 3})
+        events = runtime.send('second')
+        # Wait until the fake has recorded this invocation so its mode and usage index
+        # are fixed before the interrupt kills it.
+        counter = self.root / 'usage-counter'
+        deadline = time.monotonic() + 5
+        while counter.read_text(encoding='utf-8') != '2':
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        runtime.interrupt()
+        interrupted = list(events)[-1]
+        self.assertEqual(interrupted['type'], 'TURN_END')
+        self.assertEqual(interrupted['status'], 'INTERRUPTED')
+        self.assertEqual(interrupted['usage'], {})
+        runtime.close()
+        restarted = pm_runtime.PMRuntime(runtime.pm_session_id, cwd=str(self.cwd),
+                                         state_root=self.state, environ=self.environ)
+        restarted.open()
+        self.addCleanup(restarted.close)
+        third = list(restarted.send('third'))[-1]
+        fourth = list(restarted.send('fourth'))[-1]
+        # The interrupted turn may have consumed tokens, but its cumulative total was
+        # never observed. The next turn must stay unknown instead of subtracting the
+        # stale baseline, which would record both turns' tokens as its own.
+        self.assertEqual(third['usage'], {})
+        self.assertEqual(fourth['usage'], {'input_tokens': 15, 'output_tokens': 6})
+        turns = pm_runtime.read_history(restarted.pm_session_id,
+                                        state_root=self.state)['turns']
+        self.assertEqual(turns[1]['usage'], {})
+        self.assertEqual(turns[2]['usage'], {})
+        self.assertEqual(turns[3]['usage'], fourth['usage'])
+
+    def test_resumed_turn_clears_stored_baseline_before_launch(self):
+        self.write_fake(modes=['ok', 'interrupt', 'ok', 'ok'], usages=[
+            {'input_tokens': 10, 'output_tokens': 3},
+            {'input_tokens': 22, 'output_tokens': 9},
+            {'input_tokens': 30, 'output_tokens': 14},
+            {'input_tokens': 45, 'output_tokens': 20},
+        ])
+        runtime = self.make_runtime()
+        first = list(runtime.send('first'))[-1]
+        self.assertEqual(first['usage'], {'input_tokens': 10, 'output_tokens': 3})
+        events = runtime.send('second')
+        counter = self.root / 'usage-counter'
+        deadline = time.monotonic() + 5
+        while counter.read_text(encoding='utf-8') != '2':
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        # While the resumed turn is in flight, disk no longer offers the earlier
+        # total as a baseline. A process exit here cannot leave it for a later
+        # turn to subtract.
+        state_path = pm_runtime._runtime_state_path(runtime._root, runtime._key)
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        self.assertIsNone(state.get('codex_usage_total'))
+        self.assertEqual(state.get('codex_usage_thread_id'), THREAD)
+        runtime.interrupt()
+        self.assertEqual(list(events)[-1]['status'], 'INTERRUPTED')
+
+    def test_failed_completion_save_keeps_baseline_unusable_across_restart(self):
+        self.write_fake(usages=[
+            {'input_tokens': 10, 'output_tokens': 3},
+            {'input_tokens': 22, 'output_tokens': 9},
+            {'input_tokens': 30, 'output_tokens': 14},
+            {'input_tokens': 45, 'output_tokens': 20},
+        ])
+        runtime = self.make_runtime()
+        first = list(runtime.send('first'))[-1]
+        self.assertEqual(first['usage'], {'input_tokens': 10, 'output_tokens': 3})
+        driver = runtime._codex_driver
+        saved = driver._save_state
+
+        def failing_save(**fields):
+            if fields.get('codex_usage_total') is not None:
+                raise LLMToolError('PM_STATE_INVALID')
+            return saved(**fields)
+
+        driver._save_state = failing_save
+        try:
+            second = list(runtime.send('second'))[-1]
+            self.assertEqual(second['usage'], {'input_tokens': 12, 'output_tokens': 6})
+        finally:
+            driver._save_state = saved
+        runtime.close()
+        restarted = pm_runtime.PMRuntime(runtime.pm_session_id, cwd=str(self.cwd),
+                                         state_root=self.state, environ=self.environ)
+        restarted.open()
+        self.addCleanup(restarted.close)
+        third = list(restarted.send('third'))[-1]
+        fourth = list(restarted.send('fourth'))[-1]
+        # The unpersisted completion total must stay unknown, not let the third
+        # turn subtract the first turn's stale total.
+        self.assertEqual(third['usage'], {})
+        self.assertEqual(fourth['usage'], {'input_tokens': 15, 'output_tokens': 6})
 
     def test_malformed_output_and_process_exit_return_runtime_error_then_turn_end(self):
         expected_codes = {
