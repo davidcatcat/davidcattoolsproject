@@ -195,6 +195,25 @@ class CodexRuntime:
                 pass
         return own
 
+    def _invalidate_usage_total(self):
+        """Forget the stored thread total after a turn without a usable total.
+
+        A turn that ends without turn.completed may still have consumed tokens. Its
+        cumulative total was never observed, so the earlier total can no longer be
+        subtracted from a later turn without attributing those tokens there.
+        """
+        self._usage_total = None
+        self._usage_total_thread = None
+        if self._thread_id is None:
+            return
+        try:
+            self._save_state(codex_usage_total=None,
+                             codex_usage_thread_id=self._thread_id)
+        except LLMToolError:
+            # In-memory invalidation still protects later turns in this process;
+            # persistence is best effort.
+            pass
+
     def _read_state(self):
         path = self._state_path()
         self._usage_total = None
@@ -362,6 +381,7 @@ class CodexRuntime:
         resumed = thread_id is not None
         tools = set()
         error = None
+        completed = False
 
         def event(kind, **fields):
             nonlocal seq
@@ -430,6 +450,7 @@ class CodexRuntime:
                     own_usage = self._turn_usage(usage, resumed)
                     status = 'INTERRUPTED' if self._interrupted else 'COMPLETED'
                     self.owner._finish(record, status, result_text, own_usage)
+                    completed = True
                     yield event('TURN_END', status=status,
                                 result_text=pm_runtime._safe_result_text(result_text),
                                 usage=own_usage)
@@ -481,6 +502,8 @@ class CodexRuntime:
                     self.owner._finish(record, 'ERROR')
                 if self.owner._turn is record:
                     self.owner._turn = None
+                if not completed:
+                    self._invalidate_usage_total()
         if error and self._interrupted:
             status = 'INTERRUPTED'
             self.owner._finish(record, status, result_text, {})
@@ -533,6 +556,7 @@ class CodexRuntime:
                     self.owner._finish(self.owner._turn, 'INTERRUPTED')
                 except Exception:
                     pass
+                self._invalidate_usage_total()
             self._active = False
             self._child = None
             self.owner._child = None

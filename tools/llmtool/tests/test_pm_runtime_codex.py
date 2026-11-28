@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -42,7 +43,7 @@ class CodexRuntimeTests(unittest.TestCase):
         config.write_text('accounts:\n  codex-pm:\n    kind: codex\n    config_dir: ' +
                           str(self.account_dir) + '\n', encoding='utf-8')
 
-    def write_fake(self, mode='ok', usages=None):
+    def write_fake(self, mode='ok', usages=None, modes=None):
         if usages is None:
             usages = [{'input_tokens': 2, 'output_tokens': 3}]
         fake = self.bin / 'codex'
@@ -74,13 +75,18 @@ class CodexRuntimeTests(unittest.TestCase):
                 usage_index = 0
             counter_path.write_text(str(usage_index + 1), encoding='utf-8')
             usage = usage_values[min(usage_index, len(usage_values) - 1)]
-            if __MODE__ == 'malformed':
+            mode_values = __MODES__
+            if mode_values:
+                mode = mode_values[min(usage_index, len(mode_values) - 1)]
+            else:
+                mode = __MODE__
+            if mode == 'malformed':
                 print('{', flush=True)
                 sys.exit(3)
-            elif __MODE__ == 'exit':
+            elif mode == 'exit':
                 print(json.dumps({'type':'thread.started','thread_id':__THREAD__}), flush=True)
                 sys.exit(3)
-            elif __MODE__ == 'interrupt':
+            elif mode == 'interrupt':
                 print(json.dumps({'type':'thread.started','thread_id':__THREAD__}), flush=True)
                 time.sleep(10)
             else:
@@ -97,6 +103,7 @@ class CodexRuntimeTests(unittest.TestCase):
                   .replace('__LOG__', repr(str(self.log)))
                   .replace('__THREAD__', repr(THREAD)).replace('__MODE__', repr(mode))
                   .replace('__USAGES__', repr(usages))
+                  .replace('__MODES__', repr(list(modes or [])))
                   .replace('__COUNTER__', repr(str(self.root / 'usage-counter'))))
         fake.write_text(script, encoding='utf-8')
         fake.chmod(0o700)
@@ -236,6 +243,47 @@ class CodexRuntimeTests(unittest.TestCase):
         fourth = list(restarted.send('fourth'))[-1]
         # The turn after the unusable total must stay unknown, not become
         # 30 - 10 (which would attribute the missing turn's tokens here).
+        self.assertEqual(third['usage'], {})
+        self.assertEqual(fourth['usage'], {'input_tokens': 15, 'output_tokens': 6})
+        turns = pm_runtime.read_history(restarted.pm_session_id,
+                                        state_root=self.state)['turns']
+        self.assertEqual(turns[1]['usage'], {})
+        self.assertEqual(turns[2]['usage'], {})
+        self.assertEqual(turns[3]['usage'], fourth['usage'])
+
+    def test_interrupted_resumed_turn_invalidates_baseline_across_restart(self):
+        self.write_fake(modes=['ok', 'interrupt', 'ok', 'ok'], usages=[
+            {'input_tokens': 10, 'output_tokens': 3},
+            {'input_tokens': 22, 'output_tokens': 9},
+            {'input_tokens': 30, 'output_tokens': 14},
+            {'input_tokens': 45, 'output_tokens': 20},
+        ])
+        runtime = self.make_runtime()
+        first = list(runtime.send('first'))[-1]
+        self.assertEqual(first['usage'], {'input_tokens': 10, 'output_tokens': 3})
+        events = runtime.send('second')
+        # Wait until the fake has recorded this invocation so its mode and usage index
+        # are fixed before the interrupt kills it.
+        counter = self.root / 'usage-counter'
+        deadline = time.monotonic() + 5
+        while counter.read_text(encoding='utf-8') != '2':
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        runtime.interrupt()
+        interrupted = list(events)[-1]
+        self.assertEqual(interrupted['type'], 'TURN_END')
+        self.assertEqual(interrupted['status'], 'INTERRUPTED')
+        self.assertEqual(interrupted['usage'], {})
+        runtime.close()
+        restarted = pm_runtime.PMRuntime(runtime.pm_session_id, cwd=str(self.cwd),
+                                         state_root=self.state, environ=self.environ)
+        restarted.open()
+        self.addCleanup(restarted.close)
+        third = list(restarted.send('third'))[-1]
+        fourth = list(restarted.send('fourth'))[-1]
+        # The interrupted turn may have consumed tokens, but its cumulative total was
+        # never observed. The next turn must stay unknown instead of subtracting the
+        # stale baseline, which would record both turns' tokens as its own.
         self.assertEqual(third['usage'], {})
         self.assertEqual(fourth['usage'], {'input_tokens': 15, 'output_tokens': 6})
         turns = pm_runtime.read_history(restarted.pm_session_id,
