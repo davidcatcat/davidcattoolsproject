@@ -3875,6 +3875,12 @@ def derive_repair_state(repair_record):
     if state == 'DEVELOPER_OUTPUT_REJECTED':
         return 'OUTPUT_REJECTED'
     if state == 'DEVELOPER_RESPONDED':
+        # #2974: a direct-route answer whose recorded diff is empty changed
+        # nothing (for example a SPEC_MISMATCH answer). Publishing it re-reviews
+        # the same head forever, so it is a no-change answer like Claude's.
+        if (developer.get('artifact_format') == 'unified_diff' and
+                developer.get('artifact') == ''):
+            return 'BLOCKED'
         return 'RESPONDED'
     if state == 'DEVELOPER_OUTCOME_UNKNOWN':
         execution = developer.get('execution') if type(developer) is dict else None

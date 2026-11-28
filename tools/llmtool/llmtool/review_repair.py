@@ -993,6 +993,23 @@ def _review_gate(task, attempts, packet, family, policy, counts=None, *, body=No
 _LIVE_CLAIM_STATES = ('CLAIMED', 'DISPATCHED', 'UNKNOWN')
 
 
+def _repair_answered_without_change(store, claim):
+    """True only when the claim's repair Task is read and its Developer answered BLOCKED.
+
+    #2974: task_advance.derive_repair_state gives BLOCKED for a no-change answer
+    (Claude CLAUDE_NO_CHANGES, a Codex BLOCKED outcome, or a direct-route answer
+    with an empty diff). Any read doubt is False, which keeps the replay.
+    """
+    from . import task_advance
+    try:
+        record = store.get(claim.get('repair_task_id'))
+    except (LLMToolError, KeyError, TypeError):
+        return False
+    if type(record) is not dict or record.get('task_id') != claim.get('repair_task_id'):
+        return False
+    return task_advance.derive_repair_state(record) == 'BLOCKED'
+
+
 def _auto_replay_claim(store, task, task_id, existing):
     """Admit an auto replay of a live review claim only when it is the chain's only one.
 
@@ -1219,6 +1236,15 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                         claim.get('state') == 'DISPATCHED'), None)
     if retry_claim_id is not None and retry_claim is None:
         _refuse('REPAIR_CLAIM_UNAVAILABLE')
+    if (retry_claim is None and not auto and not test_failure and existing is not None and
+            existing.get('state') == 'DISPATCHED' and
+            _repair_answered_without_change(store, existing)):
+        # #2974: a manual repair of the same verdict retries a repair whose
+        # Developer answered without a change (BLOCKED); a replay would leave the
+        # head with no Developer and no legal next repair. The old claim becomes
+        # FAILED and the retry is a new counted claim, as on the REPAIR_RETRY path.
+        retry_claim = existing
+        retry_claim_id = existing.get('repair_task_id')
     if existing is not None and existing is not retry_claim:
         # #2438: an already-counted direct repair can continue on a replacement
         # assignment. The delegate serializes the old controller and handoff,
