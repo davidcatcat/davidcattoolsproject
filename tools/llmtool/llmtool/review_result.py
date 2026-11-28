@@ -189,9 +189,56 @@ def blocking_findings(body):
                   key=lambda fid: int(fid[1:]))
 
 
+def verdict_event_id(task_id, run_id, head, version, outcome, comment_id):
+    """Hash the identity of one REVIEWER completion event."""
+    identity = {'task': task_id, 'run': run_id, 'head': head,
+                'version': version, 'outcome': outcome, 'comment_id': comment_id}
+    return hashlib.sha256(json.dumps(
+        identity, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()[:32]
+
+
+def _comment_result_text(task, claim):
+    """#2970: the stored Claude FAIL text of a DISPATCHED claim, or None.
+
+    The text counts only while it matches this Task, run, contract, head and
+    claim version, and the REVIEWER completion event recorded with it exists.
+    """
+    result = claim.get('comment_result')
+    binding = task.get('task_binding')
+    if (claim.get('state') != 'DISPATCHED' or 'purpose' in claim or
+            type(result) is not dict or type(binding) is not dict or
+            result.get('verdict') not in ('FAIL', 'FIX') or
+            result.get('head') != claim.get('head_sha') or
+            result.get('task_id') != task.get('task_id') or
+            result.get('run_id') != task.get('run_id') or
+            result.get('contract_digest') != binding.get('contract_digest')):
+        return None
+    event_id = verdict_event_id(
+        task.get('task_id'), task.get('run_id'), claim.get('head_sha'),
+        claim.get('version'), 'REVIEW_FAIL', result.get('comment_id'))
+    if result.get('event_id') != event_id:
+        return None
+    # An acknowledged event may be compacted to a tombstone, which keeps no
+    # source_sha; the event ID itself binds the head.
+    recorded = any(
+        type(event) is dict and event.get('event_id') == event_id and
+        event.get('source') == 'REVIEWER' and
+        event.get('source_sha') == claim.get('head_sha')
+        for event in task.get('completion_events') or ()) or any(
+        type(event) is dict and event.get('event_id') == event_id and
+        event.get('source') == 'REVIEWER'
+        for event in task.get('completion_event_tombstones') or ())
+    text = result.get('review_text')
+    return text if recorded and type(text) is str else None
+
+
 def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version=None,
                           excerpt=None):
-    """Return the completed formal FAIL's bound text, if it matches the target."""
+    """Return the formal FAIL's bound text, if it matches the target.
+
+    The text comes from a COMPLETED claim's stored verdict, or (#2970) from the
+    comment that review-result bound to a DISPATCHED Claude claim.
+    """
     claims = task.get('review_dispatch_claim', [])
     if type(claims) is dict:
         claims = [claims]
@@ -212,13 +259,23 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
     if not matching:
         return None
     latest = max(matching, key=lambda item: (item['updated_at'], item['version']))
-    result = latest.get('review_result') or {}
-    # A Codex Reviewer stores its JSON verdict word: FIX is posted as "Verdict: FAIL"
-    # and classified REVIEW_FAIL (review_dispatch), so it is a formal FAIL here too.
-    if (latest.get('state') != 'COMPLETED' or result.get('verdict') not in ('FAIL', 'FIX') or
-            result.get('head') != head or result.get('task_id') != task.get('task_id')):
-        return None
-    text = result.get('review_text')
+    if 'comment_result' in latest:
+        # #2970: the claim keeps its dispatch time, so ``before`` also bounds
+        # the time the text was bound to it.
+        held = latest['comment_result']
+        bound_at = held.get('recorded_at') if type(held) is dict else None
+        if before is not None and (type(bound_at) is not str or bound_at > before):
+            return None
+        text = _comment_result_text(task, latest)
+    else:
+        result = latest.get('review_result') or {}
+        # A Codex Reviewer stores its JSON verdict word: FIX is posted as "Verdict: FAIL"
+        # and classified REVIEW_FAIL (review_dispatch), so it is a formal FAIL here too.
+        if (latest.get('state') != 'COMPLETED' or
+                result.get('verdict') not in ('FAIL', 'FIX') or
+                result.get('head') != head or result.get('task_id') != task.get('task_id')):
+            return None
+        text = result.get('review_text')
     if excerpt is not None:
         from .review_repair import MAX_EXCERPT_CHARS
         if type(text) is not str or text[:MAX_EXCERPT_CHARS] != excerpt:
@@ -484,6 +541,91 @@ def _record_claude_claim_usage(store, task_id, *, executor_task, pr_number, vers
             continue
 
 
+def _claude_fail_result(task, claim, comment, *, head, version, event_id):
+    """#2970: the claim copy of one classified formal Claude FAIL comment, or None.
+
+    Only an unedited Claude FAIL or FIX whose binding lines all name this Task,
+    run, contract and head qualifies, and only for a cross-family Developer. A
+    comment the sensitive screen refuses is never stored.
+    """
+    if (claim.get('account_mode') == 'CODEX_CLI' or type(comment) is not dict or
+            not task_completion._review_family_compatible(
+                task.get('developer'), 'claude-reviewer')):
+        return None
+    verdict = _comment_verdict(comment, head=head, version=version, task=task)
+    if verdict is None or verdict[2] != 'REVIEW_FAIL':
+        return None
+    created_at = comment.get('created_at')
+    if comment.get('updated_at', created_at) != created_at:
+        return None
+    body = comment['body']
+    lines = [line for line in body.splitlines() if line.strip()]
+    marker = task_completion._VERDICT_MARKER.fullmatch(lines[0])
+    status = _VERDICT_VERSION_HEAD.fullmatch(lines[1])
+    if (marker is None or marker.group(1) != 'Claude' or
+            marker.group(2) not in ('FAIL', 'FIX') or
+            status.group(1) not in ('FAIL', 'FIX')):
+        return None
+    expected = (task['task_id'], task['run_id'],
+                task['task_binding']['contract_digest'], head)
+    bindings = [match.groups() for line in lines[1:]
+                if (match := _CODEX_BINDING.fullmatch(line.strip())) is not None]
+    if not bindings or any(item != expected for item in bindings):
+        return None
+    from .task_submission_cli import _screen_text
+    try:
+        text = _screen_text(body, 65536)
+    except LLMToolError:
+        return None
+    return {'task_id': expected[0], 'run_id': expected[1],
+            'contract_digest': expected[2], 'head': head,
+            'verdict': status.group(1), 'review_text': text,
+            'comment_id': verdict[1], 'event_id': event_id}
+
+
+def _hold_claude_fail(store, task_id, *, executor_task, pr_number, version, kind,
+                      comment, event_id):
+    """#2970: keep a DISPATCHED claim's stored FAIL equal to the latest classification.
+
+    The claim gains the text of a qualifying FAIL comment and loses any earlier
+    text when the latest classified result is something else. A stale text that
+    cannot be replaced refuses; the recorded event stays and a rerun retries.
+    """
+    from .task_store import TaskStoreConflict
+    for _ in range(3):
+        task = store.get(task_id)
+        claim, head = _claim_for(task, executor_task=executor_task,
+                                 pr_number=pr_number, version=version, kind=kind)
+        if 'purpose' in claim or claim.get('state') != 'DISPATCHED':
+            return
+        held = claim.get('comment_result')
+        wanted = _claude_fail_result(task, claim, comment, head=head,
+                                     version=version, event_id=event_id)
+        if wanted is None:
+            if held is None:
+                return
+            updated_claim = {key: value for key, value in claim.items()
+                             if key != 'comment_result'}
+        else:
+            if held is not None and dict(wanted, recorded_at=held.get('recorded_at')) == held:
+                return
+            from .review_dispatch import _now
+            updated_claim = dict(claim, comment_result=dict(wanted, recorded_at=_now()))
+        stored = task.get('review_dispatch_claim')
+        claims = [stored] if type(stored) is dict else stored
+        updated = [updated_claim if item is claim else item for item in claims]
+        try:
+            store.compare_and_update(task_id, expected={'review_dispatch_claim': stored},
+                                     review_dispatch_claim=updated)
+            return
+        except TaskStoreConflict:
+            continue
+        except Exception:
+            _refuse('REVIEW_RESULT_CLAIM_RECONCILE_FAILED')
+    if held is not None:
+        _refuse('REVIEW_RESULT_CLAIM_RECONCILE_FAILED')
+
+
 def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
                          reviewer_session_done=False, github_get=None, inline_io=None,
                          common_dir=None, kind='formal', config_dir=None):
@@ -520,6 +662,7 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
 
     latest = None
     latest_body = None
+    latest_comment = None
     event_id = None
     if claim.get('state') == 'COMPLETED':
         latest, event_id = _completed_claim_result(task, claim, version=version)
@@ -536,6 +679,7 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
             if current is not None and (latest is None or current[:2] > latest[:2]):
                 latest = current
                 latest_body = comment.get('body')
+                latest_comment = comment
 
     if latest is None:
         if not reviewer_session_done:
@@ -551,10 +695,8 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
         _refuse('REVIEW_RESULT_INVALID')
     payload_sha256 = hashlib.sha256(payload_bytes).hexdigest()
     if event_id is None:
-        identity = {'task': task_id, 'run': task['run_id'], 'head': head,
-                    'version': version, 'outcome': outcome, 'comment_id': comment_id}
-        event_id = hashlib.sha256(json.dumps(
-            identity, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()[:32]
+        event_id = verdict_event_id(task_id, task['run_id'], head, version,
+                                    outcome, comment_id)
     settle = (claim.get('state') == 'UNKNOWN' and
               _settle_candidate(task, claim, comments, head=head, version=version))
     if settle and not _reviewer_session_bound(claim, common_dir):
@@ -568,6 +710,11 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
         review_kind=kind)
     if settle:
         _settle_unknown_claim(store, task, claim, comments, head=head, version=version)
+    # Before the usage write, so a usage error never leaves a superseded FAIL.
+    if claim.get('state') == 'DISPATCHED':
+        _hold_claude_fail(
+            store, task_id, executor_task=executor_task, pr_number=pr_number,
+            version=version, kind=kind, comment=latest_comment, event_id=event_id)
     _record_claude_claim_usage(
         store, task_id, executor_task=executor_task, pr_number=pr_number,
         version=version, kind=kind, config_dir=config_dir,

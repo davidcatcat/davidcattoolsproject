@@ -159,6 +159,9 @@ _REVIEW_DISPATCH_CLAIM_ACCOUNT_FIELDS = (
     _REVIEW_DISPATCH_CLAIM_FIELDS | frozenset(('account',)))
 _REVIEW_DISPATCH_RESULT_FIELDS = frozenset((
     'task_id', 'run_id', 'contract_digest', 'head', 'verdict', 'review_text'))
+# #2970: the classified Claude FAIL comment a DISPATCHED claim holds.
+_REVIEW_COMMENT_RESULT_FIELDS = _REVIEW_DISPATCH_RESULT_FIELDS | frozenset((
+    'comment_id', 'event_id', 'recorded_at'))
 _REVIEW_USAGE_UNKNOWN_REASONS = frozenset((
     'TRANSCRIPT_UNAVAILABLE', 'USAGE_ABSENT', 'STREAM_USAGE_ABSENT',
     'CAUSE_NOT_ESTABLISHED'))
@@ -1609,6 +1612,66 @@ def _valid_binding_mismatch_keys(item):
             len(set(keys)) == len(keys))
 
 
+def _valid_review_comment_result(record, item):
+    """#2970: only a DISPATCHED formal non-Codex claim holds its own FAIL comment."""
+    result = item.get('comment_result')
+    binding = record.get('task_binding')
+    if (item.get('state') != 'DISPATCHED' or 'purpose' in item or
+            item.get('review_kind') == 'security' or
+            item.get('account_mode') == 'CODEX_CLI' or
+            type(result) is not dict or set(result) != _REVIEW_COMMENT_RESULT_FIELDS or
+            type(binding) is not dict):
+        return False
+    text = result['review_text']
+    return (result['task_id'] == record.get('task_id') and
+            result['run_id'] == record.get('run_id') and
+            result['contract_digest'] == binding.get('contract_digest') and
+            result['head'] == item.get('head_sha') and
+            result['verdict'] in ('FAIL', 'FIX') and
+            type(text) is str and bool(text) and
+            len(text.encode('utf-8', 'replace')) <= 65536 and
+            type(result['comment_id']) is int and result['comment_id'] >= 0 and
+            type(result['event_id']) is str and
+            re.fullmatch(r'[0-9a-f]{32}', result['event_id']) is not None and
+            _valid_utc_seconds(result['recorded_at']))
+
+
+def _review_comment_result_transition(current, before, after):
+    """#2970: whether one claim change only sets or drops its stored FAIL comment.
+
+    Dropping is always allowed. Setting needs the REVIEWER completion event
+    recorded for this head, version and comment; nothing else may change.
+    """
+    if (type(before) is not dict or type(after) is not dict or
+            'purpose' in before or 'purpose' in after or
+            before.get('state') != 'DISPATCHED' or after.get('state') != 'DISPATCHED' or
+            before.get('review_kind') == 'security' or
+            before.get('comment_result') == after.get('comment_result') or
+            ({key: value for key, value in before.items() if key != 'comment_result'} !=
+             {key: value for key, value in after.items() if key != 'comment_result'})):
+        return False
+    if 'comment_result' not in after:
+        return True
+    result = after['comment_result']
+    if type(result) is not dict:
+        return False
+    # Imported here: the store must not load the collector at import time.
+    from .review_result import verdict_event_id
+    event_id = verdict_event_id(
+        current.get('task_id'), current.get('run_id'), before.get('head_sha'),
+        before.get('version'), 'REVIEW_FAIL', result.get('comment_id'))
+    if result.get('event_id') != event_id:
+        return False
+    return any(
+        type(event) is dict and event.get('event_id') == event_id and
+        event.get('source') == 'REVIEWER' and
+        event.get('source_sha') == before.get('head_sha')
+        for event in current.get('completion_events') or ()) or any(
+        type(event) is dict and event.get('event_id') == event_id and
+        event.get('source') == 'REVIEWER'
+        for event in current.get('completion_event_tombstones') or ())
+
+
 def _valid_review_exception_file(item):
     return (type(item) in (list, tuple) and len(item) == 3 and
             type(item[0]) is str and 0 < len(item[0]) <= 1024 and
@@ -2878,7 +2941,8 @@ def _validate(record, *, strict=True, repository_pattern=None):
                                            'unknown_reason',
                                            'review_kind', 'purpose', 'dispute',
                                            'reviewer', 'launch_refusal',
-                                           'usage', 'usage_unknown')) not in (
+                                           'usage', 'usage_unknown',
+                                           'comment_result')) not in (
                         _REVIEW_DISPATCH_CLAIM_FIELDS,
                         _REVIEW_DISPATCH_CLAIM_FIELDS | frozenset(('review_result',)),
                         _REVIEW_DISPATCH_CLAIM_ACCOUNT_FIELDS,
@@ -2950,6 +3014,8 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     (item['state'] != 'COMPLETED' and 'review_result' in item)):
                 _fail('REVIEW_DISPATCH_CLAIM_INVALID')
             if 'usage' in item and 'usage_unknown' in item:
+                _fail('REVIEW_DISPATCH_CLAIM_INVALID')
+            if 'comment_result' in item and not _valid_review_comment_result(record, item):
                 _fail('REVIEW_DISPATCH_CLAIM_INVALID')
             if 'usage' in item:
                 try:
@@ -7075,6 +7141,7 @@ class TaskStore:
                                     'purpose', 'dispute', 'reviewer')) and
                                 (after.get('state') == 'COMPLETED' or
                                  'review_result' not in after) and
+                                'comment_result' not in after and
                                 ('purpose' not in before or after.get('state') != 'COMPLETED' or
                                  (before.get('reviewer') == 'codex-reviewer' and
                                   type(after.get('review_result')) is dict and
@@ -7150,6 +7217,10 @@ class TaskStore:
                                     all(before.get(key) == after.get(key) for key in before) and
                                     all(old == new for i, (old, new) in
                                         enumerate(zip(old_claims, new_claims)) if i != index))
+                            if not allowed_claim_transition and not ruled_entry:
+                                # #2970: only this claim's stored FAIL comment changes.
+                                allowed_claim_transition = _review_comment_result_transition(
+                                    current, before, after)
                 if not allowed_claim_transition:
                     _fail('REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID')
             if 'review_repair_claims' in changes:
