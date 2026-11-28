@@ -125,14 +125,18 @@ class ManualRetryTests(unittest.TestCase):
         self.assertEqual(len(self.calls), calls)
 
     def test_auto_repair_is_unchanged(self):
-        self._answered(artifact='')
+        # An auto repair never takes the new retry: with this chain's only
+        # claim it keeps the existing auto replay and opens no new attempt.
+        first = self._answered(artifact='')
         before = self.store.get(base.TASK)['review_repair_claims']
+        calls = len(self.calls)
         with patch.object(review_repair, '_delegate_repair') as delegate:
-            with self.assertRaises(LLMToolError) as caught:
-                self.dispatch(auto=True)
+            result = self.dispatch(auto=True)
             delegate.assert_not_called()
-        self.assertEqual(caught.exception.review_repair_code, 'REVIEW_REPAIR_PM_REQUIRED')
+        self.assertTrue(result['replayed'])
+        self.assertEqual(result['repair_task_id'], first['repair_task_id'])
         self.assertEqual(self.store.get(base.TASK)['review_repair_claims'], before)
+        self.assertEqual(len(self.calls), calls)
 
 
 if __name__ == '__main__':
