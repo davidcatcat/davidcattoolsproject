@@ -77,7 +77,7 @@ password database:
 <home>/.config/llmtool/
   trust.json                    legacy file, format unchanged
   registry.json                 proposed: project index and migration marker
-  registry.lock                 proposed: writer lock
+  registry.lock                 proposed: registry lock
   projects/<key>/trust.json     proposed: project-scoped trust and policy
 ```
 
@@ -135,7 +135,7 @@ Proposed command name: `llmtool project register`.
    one.
 3. Validate the content (section 4, including construction of a
    `ProjectContext`), the repository identity (section 3.2), uniqueness
-   (section 3.3) and the legacy boundary (section 5.1).
+   (section 3.3) and the legacy separation check (section 5.1).
 4. Show the proposed file and require explicit confirmation.
 5. Repeat the checks of step 3, then write as in section 2.3.
 
@@ -290,15 +290,35 @@ Proposed:
   trust file.
 - A legacy entry point proceeds only when either the registry is absent with
   `projects/` absent or empty, or a valid registry has `legacy_migration`
-  equal to `null`.
-- While a legacy file exists and is not migrated, ordinary registration must
-  load it successfully and prove that the new project is separate from it:
-  different repository ID (resolved from the legacy slug) and slug, and
-  roots separate as in section 3.3. The legacy repository enters the
-  registry only through migration.
+  equal to `null` and the per-operation check below passes.
+- Each legacy operation, read-only ones included, takes a shared lock on
+  `registry.lock` (file rules of section 2.3) before reading the registry and
+  holds it until the operation ends, so no writer commits during it.
+
+The **legacy separation check** compares the legacy file with a project:
+
+1. Load the legacy file with every check of `load_trust`, then run
+   `verify_repository`.
+2. Resolve the legacy repository ID from the legacy slug with a fresh
+   authenticated GitHub query. The returned slug must equal the legacy slug,
+   compared ignoring ASCII case.
+3. Require a different repository ID and slug (ignoring ASCII case), and
+   roots separate under the root relations of section 3.3. A registered
+   project's file is read and checked as in the second bullet of section 2.5.
+
+It runs at these times:
+
+- Ordinary registration runs it for the new project while a legacy file
+  exists and is not migrated. The legacy repository enters the registry only
+  through migration.
+- Per operation: every legacy operation runs it against each registered
+  project, because the legacy file may have changed since registration. No
+  earlier result is reused. The operation acts only on the legacy values that
+  were checked; values loaded again are checked again before use.
 
 Which entry points call `load_trust` or still use built-in anchors was not
-verified; migration depends on each one applying these rules (O8).
+verified. Registration, migration and the per-operation check depend on each
+one applying these rules (O8).
 
 ### 5.2 Migration marker
 
@@ -320,8 +340,9 @@ Proposed: **the marker lives only in `registry.json`**, in
   migrated.
 - The marker and the project record are committed by the same registry
   replacement.
-- A build that predates the marker does not consult it, and removing both
-  the registry and `projects/` removes it (O10).
+- A build without the rules of this section consults neither the marker nor
+  the legacy separation check, and removing both the registry and
+  `projects/` removes the marker and the records the check needs (O10).
 
 ### 5.3 Migration steps
 
@@ -339,7 +360,7 @@ with a user-chosen key. No other command triggers it.
 4. Take `target_branch`, `github_identity` and `permissions` from explicit
    user input, with no defaults. Obtain the identity parts as in section 3.2.
 5. Validate as registration does (section 2.4, step 3, except the legacy
-   separation rule).
+   separation check).
 6. Show the proposed file and require explicit confirmation.
 7. Read the legacy bytes again, bypassing the process cache. Their digest
    must equal the one from step 2. Repeat step 5.
@@ -368,7 +389,7 @@ may leave only the orphan or temporary file of section 2.3.
 | N3 | Registry absent for a project-scoped operation, or absent while `projects/` has entries (legacy entry points included) | `PROJECT_REGISTRY_MISSING` (P) |
 | N4 | Registry has wrong keys or types, a project key failing section 2.1, or a marker naming no record (duplicate JSON keys fall under N5) | `PROJECT_REGISTRY_INVALID` (P) |
 | N5 | Unsafe, oversized, malformed or changing registry or trust file, or an unsafe directory | the matching `TRUST_*` reader or parser code (E) |
-| N6 | Writer lock cannot be safely opened or acquired | `PROJECT_REGISTRY_LOCKED` (P) |
+| N6 | Registry lock cannot be safely opened or acquired, by a writer (exclusive) or a legacy operation (shared) | `PROJECT_REGISTRY_LOCKED` (P) |
 | N7 | No project key supplied | `PROJECT_SELECTION_REQUIRED` (P) |
 | N8 | Well-formed key with no record | `PROJECT_NOT_REGISTERED` (P) |
 
@@ -398,19 +419,19 @@ may leave only the orphan or temporary file of section 2.3.
 | N23 | Observed repository ID or slug differs (rename, transfer, or deletion and re-creation under the same name) | `PROJECT_IDENTITY_STALE` (P) |
 | N24 | GitHub query fails, is unauthorized, times out, is offline or returns incomplete data | `PROJECT_IDENTITY_UNVERIFIED` (P) |
 | N25 | Authenticated user differs from `github_identity` | `PROJECT_GITHUB_IDENTITY_MISMATCH` (P) |
-| N26 | Repository ID, slug or roots collide with another project, by string or by device and inode | `PROJECT_IDENTITY_COLLISION` (P) |
-| N27 | Another registered file prevents the uniqueness check | `PROJECT_UNIQUENESS_UNVERIFIED` (P) |
+| N26 | Repository ID, slug or roots collide with another project, or those of the legacy file collide with a registered project during a legacy operation, by string or by device and inode | `PROJECT_IDENTITY_COLLISION` (P) |
+| N27 | A registered trust file or its roots cannot be verified for the uniqueness or legacy separation check, or a legacy operation would act on a repository or root value that was not checked | `PROJECT_UNIQUENESS_UNVERIFIED` (P) |
 
 ### 6.4 Migration
 
 | ID | Case | Code |
 |---|---|---|
-| N28 | Legacy file missing at migration; or an existing legacy file that is invalid or fails repository verification, at migration or during the separation check of ordinary registration | the matching `TRUST_*` code (E) |
+| N28 | Legacy file missing at migration or for a legacy operation; or an existing legacy file that is invalid or fails repository verification, at migration or during a legacy separation check | the matching `TRUST_*` code (E) |
 | N29 | Ordinary registration targets, or overlaps, the unmigrated legacy repository | `PROJECT_LEGACY_MIGRATION_REQUIRED` (P) |
 | N30 | Migration requested when a marker is already set; or a legacy entry point runs after it | `PROJECT_LEGACY_ALREADY_MIGRATED` (P) |
 | N31 | Legacy bytes change between load and commit | `TRUST_CHANGED_DURING_RUN` (P; name taken from the legacy design) |
 | N32 | A required new value or the confirmation is absent | `PROJECT_INPUT_REQUIRED` (P) |
-| N33 | Migration requested before the entry point inventory is complete (O8) | `PROJECT_OPERATION_UNSUPPORTED` (P) |
+| N33 | Registration or migration requested before the entry point inventory is complete (O8) | `PROJECT_OPERATION_UNSUPPORTED` (P) |
 | N34 | Project-scoped mutation of a worktree record or Task state with no project binding (O9) | `PROJECT_RECORD_UNBOUND` (P) |
 
 ## 7. Open questions
@@ -422,13 +443,13 @@ reviewed decision replaces that refusal.
 |---|---|---|
 | O1 | Which root rule applies (section 4.1)? Recommendation: change `ProjectContext` to require `canonical_root` separate from `workspace_root` and `tasks_root` strictly inside it, which keeps the legacy layout. This changes behaviour the handoff note passes on unchanged, so it needs a recorded decision | No registration or migration (N15) |
 | O2 | Are device numbers stable across reboot and remount on each supported platform? | A mismatch refuses (N22) |
-| O3 | May identity results be cached or local mutations run offline, and how is the interval between check and remote write closed? | No cache or offline mutation (N24); the interval is an unclosed risk that must be decided before external writes are enabled |
+| O3 | May identity results be cached or local mutations run offline, and how is the interval between check and remote write closed? | No cache or offline mutation, and no offline legacy operation once a project is registered (N24); the interval, also after the legacy separation check, is an unclosed risk that must be decided before external writes are enabled |
 | O4 | Which local Git settings can redirect transport despite matching URLs, and how are they excluded? | External writes stay refused |
 | O5 | What record proves Owner authorization for an external write, and its scope and expiry? | Refused (N17) |
 | O6 | Format of required checks, execution modes and manual acceptance, and whether `ci_trust` may omit a code or docs check (A13.2) | Dependent operations refused (N19) |
 | O7 | Design of trust update and re-validation, unregistration, key reuse and migration rollback | Refused (N20); stale or mismatched projects stay refused |
-| O8 | Which entry points consume legacy trust or built-in anchors, and do embedded copies of the existing reader block exist that a shared reader must change? | Migration refused (N33) |
+| O8 | Which entry points consume legacy trust or built-in anchors, and do embedded copies of the existing reader block exist that a shared reader must change? | Registration and migration refused (N33) |
 | O9 | How are existing worktree records and Task state bound to the migrated project, including legacy digest stamps? | Refused (N34) |
-| O10 | Does the marker need a second anchor against older builds or removal of the registry? | Downgrade or removal is unsupported; no claim that the marker prevents it |
+| O10 | Do the marker and the legacy separation check need a second anchor against older builds or removal of the registry? | Downgrade or removal is unsupported; no claim that either prevents it |
 | O11 | Are GitHub App or bot identities supported? | Not accepted (N13) |
 | O12 | Is 16 KiB enough for the registry, and what do macOS ACLs and filesystem case behaviour require? macOS behaviour is unverified | Oversize refuses (N5); no macOS support claim |
