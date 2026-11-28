@@ -20,6 +20,8 @@ Currently, llmtool hardcodes `main` as the target/base branch across PR creation
   - `collect_local_facts` and `Observation.validate` reject `branch == 'main'` with `REVIEW_BRANCH_INVALID`.
 - `review_authority.py`:
   - `RegisteredAgent.__post_init__` rejects `branch_prefix == 'main'` (`REVIEW_REGISTRATION_INVALID`), and `HostAuthorshipObserver.observe` rejects `branch == 'main'` (`REVIEW_IDENTITY_NOT_ATTESTED`).
+- `review_dispatch.py`:
+  - `_review_rules` calls `task_completion.read_authenticated_main_sha` and `task_completion.ensure_main_commit` to load rule cards from `main`.
 
 ### Proposed design
 
@@ -28,8 +30,10 @@ Currently, llmtool hardcodes `main` as the target/base branch across PR creation
    - `task_advance.py`: `_publish_created_pr` passes `--base <target_branch>`; `_merge_main_gate` and `_acceptance_carry_code` read `branches/<target_branch>`; `_publish_base_commits` and `_publish_task_scope_bases` query `refs/heads/<target_branch>`.
    - `merge_train_build.py`: `build_train` reads the authenticated tip of `<target_branch>` and passes `--base <target_branch>` to `gh pr create`.
    - `task_review_collector.py` (`collect_local_facts`, `Observation.validate`) and `review_authority.py` (`RegisteredAgent.__post_init__`, `HostAuthorshipObserver.observe`): forbid `branch == target_branch` and `branch_prefix == target_branch` instead of only `'main'`.
-3. **Fail-closed refusals (Proposed)**: If `target_branch` is missing, malformed, or absent on `origin` / GitHub, refuse with `PROJECT_TARGET_BRANCH_INVALID`, `PUBLISH_TARGET_BRANCH_UNAVAILABLE`, or `TRAIN_TARGET_BRANCH_UNAVAILABLE`. Never fall back to `main`.
-4. **Open**: Whether `task_completion.read_authenticated_main_sha` is parameterized to accept `target_branch` or replaced by a project-scoped helper, and how legacy self-development explicitly migrates `target_branch` to `main`.
+3. **Fail-closed refusals (Proposed)**: If `target_branch` is missing, malformed, or absent on `origin` / GitHub, refuse with `PROJECT_TARGET_BRANCH_INVALID`, `PUBLISH_TARGET_BRANCH_UNAVAILABLE`, or `TRAIN_TARGET_BRANCH_UNAVAILABLE`. Never fall back to `main`. Any action or caller outside the verified consumer set above that still pins `refs/heads/main` or calls `task_completion.read_authenticated_main_sha` (including `review_dispatch.py` `_review_rules`, and unaudited submission, merge-train, or debug callers) must **refuse** non-`main` `target_branch` projects fail-closed (`PROJECT_TARGET_BRANCH_UNSUPPORTED`, **Proposed**) until audited and updated.
+4. **Open**:
+   - Whether `task_completion.read_authenticated_main_sha` is parameterized to accept `target_branch` or replaced by a project-scoped helper, and how legacy self-development explicitly migrates `target_branch` to `main`.
+   - Whether `review_dispatch.py` (`_review_rules`) and remaining callers outside the verified consumer set resolve rule cards and base SHAs from `target_branch` or from a dedicated llmtool manifest ref; non-`main` projects remain unsupported and refusing in those paths until resolved.
 
 ---
 
@@ -55,11 +59,12 @@ Repository metadata (`gh api repos/{owner}/{repo}`) reports only role flags (`ad
 | AI login identity | `gh api user --jq .login` under `ai_github_env` | Exact match to project `ai_login` | `AI_GH_CONFIG_MISSING`, `AI_GH_LOGIN_MISMATCH`, `REVIEWER_GITHUB_LOGIN_MISMATCH` |
 | Owner login identity | `gh api user --jq .login` under separate Owner env | Exact match to project `owner_login` | **Proposed** `OWNER_GH_CONFIG_MISSING`, `OWNER_GH_LOGIN_MISMATCH` |
 | AI repository role | `gh api repos/{owner}/{repo} --jq .permissions` under AI env | `pull` and `push` true; `admin` false | **Proposed** `AI_PERMISSION_MISSING` (if `push` false); `AI_PERMISSION_EXCESSIVE` (if `admin` true) |
-| Owner repository role | `gh api repos/{owner}/{repo} --jq .permissions` under Owner env | `admin` true | **Proposed** `OWNER_PERMISSION_MISSING` |
+| Owner repository role | `gh api repos/{owner}/{repo} --jq .permissions` under Owner env | `admin` and `push` (merge) true | **Proposed** `OWNER_PERMISSION_MISSING` |
 | Classic OAuth scopes | Response headers (`X-OAuth-Scopes`) from `gh api -i user` | Coarse scopes present; no excessive org/admin/delete scopes | **Proposed** `AI_PERMISSION_EXCESSIVE`, `OWNER_PERMISSION_EXCESSIVE` |
+| Branch-protection bypass authority | `gh api repos/{owner}/{repo}/branches/{target_branch}/protection` / rulesets (if readable; `repos/{owner}/{repo}` role flags do not report bypass) | Token/actor bypass authority is inspectable and conforms to project policy | **Proposed** `GITHUB_PERMISSIONS_UNVERIFIABLE` when uninspectable; `AI_PERMISSION_EXCESSIVE` if unauthorized AI bypass is present |
 | Fine-grained PR / issue / checks / Actions permissions & cross-repo write isolation | **No universal read-only API** for arbitrary PATs; GitHub App installation tokens can list `/installation/repositories` | Cannot be established for arbitrary PATs via `repos/{owner}/{repo}` | **Proposed** fail closed with `GITHUB_PERMISSIONS_UNVERIFIABLE` (never report as passing) |
 
-- **Fail-closed rule**: Whenever required permissions (pull requests, issues, checks, Actions) or absence of cross-repository write access cannot be inspected by the available probe, the check **refuses** (**Proposed** `GITHUB_PERMISSIONS_UNVERIFIABLE`) and never reports PASS.
+- **Fail-closed rule**: Whenever required permissions (pull requests, issues, checks, Actions), branch-protection bypass authority, or absence of cross-repository write access cannot be inspected by the available probe, the check **refuses** (**Proposed** `GITHUB_PERMISSIONS_UNVERIFIABLE`) and never reports PASS.
 - **Open**:
   1. Which token mechanism (e.g., GitHub App installation token with inspectable repository/permission grants vs. Owner-attested fine-grained PAT) is required to satisfy PR, issue, checks, Actions, and single-repo write verification.
   2. What constitutes an excessive Owner permission beyond `admin` on the target repository (e.g., org-wide/cross-repo scope thresholds).
