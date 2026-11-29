@@ -134,7 +134,7 @@ def check_registry(document):
         raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
 
     version = document["schema_version"]
-    if type(version) is not int or version is not 1:
+    if type(version) is not int or version != 1:
         raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
 
     projects = document["projects"]
