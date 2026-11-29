@@ -4515,8 +4515,215 @@ def _pr_snapshot(number, github_get):
     return value if type(value) is dict else None
 
 
+_REMOTE_TEST_EVENT_SOURCES = ('EC2_REMOTE_TEST', 'GITHUB_REMOTE_TEST')
+# #1019: steps that say this call refused or failed, so it handled no outcome.
+_ADVANCE_REFUSAL_STEPS = frozenset((
+    'REFUSED', 'MERGE_REFUSED', 'D6_BINDING_UNAVAILABLE', 'REVIEWER_UNAVAILABLE',
+    'RUNTIME_NOT_ON_PATH', 'NEEDS_CWD', REVIEW_SECURITY_NOT_PASS,
+    REVIEW_SECURITY_UNKNOWN, PR_CHANGED_TESTS_UNAVAILABLE))
+# #1019: outcome results that name no tested commit; UNKNOWN only without one.
+_NO_COMMIT_OUTCOMES = ('ADMISSION_DENIED', 'TIMEOUT', 'UNAVAILABLE')
+
+
+def _event_payload_digest(value):
+    """The payload digest active_pm_inbox gives a remote-test event, or None."""
+    try:
+        payload = json.dumps(value, ensure_ascii=True, sort_keys=True,
+                             separators=(',', ':')).encode('utf-8')
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _outcome_digests(record):
+    """Payload digests of the remote-test outcomes this Task read contains."""
+    outcomes = record.get('remote_test_outcomes') if type(record) is dict else None
+    if type(outcomes) is not list:
+        return frozenset()
+    return frozenset(_event_payload_digest(item) for item in outcomes
+                     if type(item) is dict) - {None}
+
+
+def _remote_event_entry(record, key, event):
+    """The one stored receipt or outcome whose digest this event carries, or None."""
+    items = record.get(key)
+    digest = event.get('payload_sha256')
+    if type(items) is not list or type(digest) is not str:
+        return None
+    matches = [item for item in items
+               if type(item) is dict and _event_payload_digest(item) == digest]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _formal_claim_on(record, head):
+    """True when a formal review claim on exactly head is dispatched or completed."""
+    return any(type(claim) is dict and review_result.review_kind(claim) == 'formal' and
+               claim.get('head_sha') == head and
+               claim.get('state') in ('DISPATCHED', 'COMPLETED')
+               for claim in _non_ruling_claims(record))
+
+
+def _failed_head_superseded(record, store, receipt):
+    """True when this Task published its own newer result over the failed head.
+
+    Needs a durably recorded published head, other than the failed one, that
+    has the failed head in its history, adds more than clean merges of
+    authenticated main to it (the no-commit merge check of the task submission
+    code), and is this Task's recorded Developer result or the end of its
+    verified repair chain. Any doubt is False.
+    """
+    failed = receipt['source_sha']
+    published = record.get('published_pr')
+    head = published.get('head_sha') if type(published) is dict else None
+    completion = record.get('completion')
+    developer = record.get('developer')
+    if (type(head) is not str or _HEX40.fullmatch(head) is None or head == failed or
+            type(completion) is not dict or type(developer) is not dict or
+            completion.get('executor_task_id') != receipt['executor_task']):
+        return False
+    executor_task = receipt['executor_task']
+    evidence = completion.get('evidence')
+    if not (type(evidence) is dict and evidence.get('common_dir')):
+        callback = developer.get('direct_result_callback')
+        if type(callback) is dict and type(callback.get('evidence')) is dict:
+            evidence = callback['evidence']
+    root = evidence.get('root') if type(evidence) is dict else None
+    if type(root) is not str or not root:
+        return False
+    try:
+        main_sha = task_completion.read_authenticated_main_sha()
+        if not task_completion.ensure_main_commit(root, main_sha):
+            return False
+        # A graft file could rewrite the parents the checks below trust.
+        task_completion._reject_legacy_grafts(root)
+        if not task_completion._is_ancestor(root, failed, head):
+            return False
+        # The no-commit check answers False on a git error too, so a developer
+        # commit is also read directly: there an error raises (not superseded).
+        if (task_submission_cli._repair_made_no_commit(root, failed, head, main_sha) or
+                task_completion._developer_tip(root, failed, head, main_sha) == failed):
+            return False
+        result = evidence.get('result')
+        claude = developer.get('claude_result')
+        recorded = [
+            result.get('result_head') if type(result) is dict else None,
+            claude.get('head_sha') if type(claude) is dict and
+            claude.get('executor_task_id') == executor_task else None]
+        recorded = [sha for sha in recorded
+                    if type(sha) is str and _HEX40.fullmatch(sha)]
+        if not recorded:
+            return task_submission_cli._repair_head_admitted(
+                record, store, evidence, executor_task=executor_task, head=head) is True
+        return any(task_submission_cli.result_head_admitted(
+            record, store, evidence, executor_task=executor_task, root=root,
+            recorded_head=sha, head=head) is True for sha in recorded)
+    except Exception:
+        return False
+
+
+def _remote_receipt_handled(event, record, store, receipt):
+    """PASS: a formal claim on its head. Any other result: supersession only."""
+    source = ('GITHUB_REMOTE_TEST' if type(receipt.get('actions')) is dict
+              else 'EC2_REMOTE_TEST')
+    head, executor_task = receipt.get('source_sha'), receipt.get('executor_task')
+    unsigned = dict(receipt)
+    claimed = unsigned.pop('receipt_digest', None)
+    if (receipt.get('task_id') != record.get('task_id') or
+            receipt.get('run_id') != record.get('run_id') or
+            type(head) is not str or _HEX40.fullmatch(head) is None or
+            event.get('source_sha') != head or event.get('source') != source or
+            type(executor_task) is not str or
+            event.get('session_id') != 'remote-test-' + executor_task or
+            claimed != hashlib.sha256(_json_bytes(unsigned)).hexdigest()):
+        return False
+    if receipt.get('result') == 'PASS':
+        return _formal_claim_on(record, head)
+    if receipt.get('result') in ('FAIL', 'TIMEOUT', 'SHA_MISMATCH'):
+        return _failed_head_superseded(record, store, receipt)
+    return False
+
+
+def _remote_outcome_handled(event, outcome, normal, read_outcomes):
+    """An outcome that names no tested commit: a normal call that had read it."""
+    result = outcome.get('result')
+    if not (result in _NO_COMMIT_OUTCOMES or
+            (result == 'UNKNOWN' and outcome.get('sha') is None)):
+        return False
+    return (normal and event.get('source') == 'EC2_REMOTE_TEST' and
+            event.get('session_id') ==
+            'remote-test-' + (outcome.get('executor_task') or 'unknown') and
+            event.get('payload_sha256') in read_outcomes)
+
+
+def _ack_remote_test_events(result, store, task_id, context):
+    """#1019: ACK this Task's remote-test events whose action is durably recorded.
+
+    Receipt events are judged on the freshly read record alone. An outcome event
+    needs this call to have read its outcome at the start and to have ended in a
+    normal step result. Nothing depends on inbox position, list index or time.
+    A call refused before its Task was admitted touches nothing.
+    """
+    if type(result) is not dict or 'read_outcomes' not in context:
+        return result
+    try:
+        record = store.get(task_id)
+    except Exception:
+        return result
+    if type(record) is not dict or record.get('task_id') != task_id:
+        return result
+    session_id = record.get('pm_session_id')
+    events = record.get('completion_events')
+    if type(session_id) is not str or type(events) is not list:
+        return result
+    step = result.get('step')
+    normal = (not context.get('failed') and
+              'LINEAGE_CLOSE_FAILED' not in result.get('codes', []) and
+              (context.get('published') is True or
+               (type(step) is str and step not in _ADVANCE_REFUSAL_STEPS)))
+    acked = []
+    skipped = False
+    for event in events:
+        if (type(event) is not dict or event.get('state') == 'ACKED' or
+                event.get('source') not in _REMOTE_TEST_EVENT_SOURCES or
+                event.get('pm_session_id') != session_id or
+                event.get('task_id') != task_id or
+                event.get('run_id') != record.get('run_id')):
+            continue
+        try:
+            receipt = _remote_event_entry(record, 'remote_test_receipts', event)
+            if receipt is not None:
+                handled = _remote_receipt_handled(event, record, store, receipt)
+            else:
+                outcome = _remote_event_entry(record, 'remote_test_outcomes', event)
+                handled = outcome is not None and _remote_outcome_handled(
+                    event, outcome, normal, context['read_outcomes'])
+        except Exception:
+            handled = False
+        if not handled:
+            continue
+        try:
+            active_pm_inbox.ack(store, event.get('event_id'), session_id,
+                                task_id=task_id)
+            acked.append(event['event_id'])
+        except Exception:
+            skipped = True
+    if acked:
+        result['acked'] = list(result.get('acked', [])) + acked
+    if skipped and 'ACK_SKIPPED' not in result.get('codes', []):
+        result.setdefault('codes', []).append('ACK_SKIPPED')
+    return result
+
+
+def _ci_route_refused(routed):
+    """True when a routed CI failure carries the refusal of its repair dispatch."""
+    return routed[0] == 'CI_FAILED' and bool(routed[1])
+
+
 def _ack_consumed_events(result, record, store, result_head):
-    """Best-effort ACK of completion events consumed by this advance decision."""
+    """Best-effort ACK of completion events consumed by this advance decision.
+
+    Remote-test events have their own rules (_ack_remote_test_events).
+    """
     acked = []
     skipped = False
     closed = result.get('step') == 'CLOSED'
@@ -4529,7 +4736,8 @@ def _ack_consumed_events(result, record, store, result_head):
     events = latest_record.get('completion_events', [])
     if type(events) is list:
         for event in events:
-            if type(event) is not dict or event.get('state') == 'ACKED':
+            if (type(event) is not dict or event.get('state') == 'ACKED' or
+                    event.get('source') in _REMOTE_TEST_EVENT_SOURCES):
                 continue
             source_sha = event.get('source_sha')
             eligible = closed or (
@@ -5095,9 +5303,11 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                                         if code == 'TASK_ADVANCE_LEASE_BUSY'
                                         else 'TASK_RECORD_UNAVAILABLE')
         guard = _external_action_guard(store, task_id)
+        ack_context = {}
         try:
-            return _advance_step(
+            result = _advance_step(
                 task_id=task_id, store=store, merge=merge, guard=guard,
+                ack_context=ack_context,
                 owner_acceptance=owner_acceptance, owner_exception=owner_exception,
                 executor_task=executor_task,
                 dispatch_review_call=_guarded_call(
@@ -5116,6 +5326,8 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 **options)
         except _ExternalActionRefused as refused:
             return _advance_refused(task_id, refused.code)
+        # Still under the advance lease.
+        return _ack_remote_test_events(result, store, task_id, ack_context)
 
 
 def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
@@ -5126,8 +5338,13 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                   record_result_call=None, merge_gh_runner, label_gh_runner=None,
                   owner_acceptance=None, owner_exception=None, executor_task=None,
                   sleep_fn=None, sleep=None, ci_job_log_fetch=None, job_log_fetch=None,
-                  profile=_UNSET):
-    """One advance step; the caller holds the advance lease and passes guarded runners."""
+                  profile=_UNSET, ack_context=None):
+    """One advance step; the caller holds the advance lease and passes guarded runners.
+
+    ack_context carries to _ack_remote_test_events what this call read at its
+    start and whether it published or failed.
+    """
+    ack_context = {} if ack_context is None else ack_context
     if ci_job_log_fetch is None:
         ci_job_log_fetch = job_log_fetch
     # #2793 A13.0 slice 6: resolve the CI profile once per step. None (invalid)
@@ -5140,6 +5357,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         record = store.get(task_id)
     except Exception:
         return _advance_refused(task_id, 'TASK_RECORD_UNAVAILABLE')
+    # #1019: taken now, so an outcome stored during this call is not in it.
+    read_outcomes = _outcome_digests(record)
     lineage = record.get('lineage') if isinstance(record, dict) else None
     lineage_refusal = external_action_refusal(record)
     if lineage_refusal == 'TASK_LINEAGE_PENDING':
@@ -5166,6 +5385,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # read. A CLOSED Task keeps its read-only record path; the per-action
         # guard refuses its every external action.
         return _advance_refused(task_id, lineage_refusal)
+    ack_context['read_outcomes'] = read_outcomes
     recovered = _recorded_merge_lineage_close(record, store, task_id, pr_number, github_get)
     if recovered is not None:
         return recovered
@@ -5318,6 +5538,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 repair_review_call=repair_review_call, job_log_fetch=ci_job_log_fetch,
                 profile=ci)
             if routed is not None:
+                if _ci_route_refused(routed):
+                    ack_context['failed'] = True
                 merge_result = {'step': routed[0], 'codes': list(routed[1]),
                                 'result': routed[2]}
         merge_result.update(task_id=task_id, next=merge_result['step'])
@@ -5418,6 +5640,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             check_run = _read_check_run(d6['result_head'], failed_name,
                                         gate_latest.get('id'), get)
             if check_run is None:
+                ack_context['failed'] = True
                 codes.append('CI_CHECK_RUN_UNAVAILABLE')
             else:
                 routed = _route_ci_failure(
@@ -5427,6 +5650,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     repair_review_call=repair_review_call, job_log_fetch=ci_job_log_fetch,
                     profile=ci)
                 if routed is not None:
+                    if _ci_route_refused(routed):
+                        ack_context['failed'] = True
                     step, codes, result = routed[0], list(routed[1]), routed[2]
                     ci_routed = True
         # #2491: after the exact-head CI read, before any formal review, the EC2
@@ -5475,6 +5700,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             code = remote_result.get('code') if type(remote_result) is dict else None
             if type(code) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', code):
                 codes.append(code)
+            if (type(remote_result) is dict and
+                    remote_result.get('result') in ('ADMISSION_DENIED', 'UNKNOWN')):
+                ack_context['failed'] = True
             result = {'task_id': task_id, 'executor_task': executor_task,
                       'head': d6['result_head']}
             try:
@@ -5491,8 +5719,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             d6.get('root') or cwd or os.getcwd(), number, task_id,
                             d6, d6['result_head'], summary)
                     except Exception:
+                        ack_context['failed'] = True
                         codes.append('REMOTE_TEST_COMMENT_FAILED')
         except Exception as exc:
+            ack_context['failed'] = True
             codes.append(_refusal(exc, 'remote_test_code'))
     if ci_routed:
         pass   # _route_ci_failure already set the step, codes and result.
@@ -5505,6 +5735,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 store=store, task_id=task_id, claim=rerun_claim,
                 contract_digest=rerun_contract, rerun_version=rerun_version)
         if not rerun_recorded:
+            ack_context['failed'] = True
             step = 'REVIEW_UNUSABLE_STOPPED'
             codes.append(REVIEW_RERUN_RECORD_FAILED)
         else:
@@ -5565,6 +5796,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         step = 'REVIEWER_UNAVAILABLE'
                         codes.append('REVIEWER_UNAVAILABLE')
             except Exception as exc:
+                ack_context['failed'] = True
                 codes.append(_refusal(exc, 'review_dispatch_code'))
                 failure = _failure_reason(getattr(exc, 'review_failure_reason', None))
                 if failure is not None:
@@ -5580,6 +5812,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         _publish_run_gh if publish_gh_runner is None else publish_gh_runner,
                         d6.get('root') or cwd or os.getcwd(), number, review_text)
                 except Exception:
+                    ack_context['failed'] = True
                     codes.append('REVIEW_VERDICT_COMMENT_FAILED')
             if 'review_text' in result:
                 result = dict(result)
@@ -5597,6 +5830,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 store=store, task=record, task_id=task_id, claim=claim,
                 root=root, github_get=get)
         except Exception as exc:
+            ack_context['failed'] = True
             codes.append(_refusal(exc, 'review_dispatch_code'))
         if comment_id is None:
             step = 'REVIEW_NOT_POSTED'
@@ -5611,6 +5845,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 result = _record_completed_codex_result(
                     store=store, task=record, claim=claim, comment_id=comment_id)
             except Exception as exc:
+                ack_context['failed'] = True
                 codes.append(_refusal(exc, 'review_dispatch_code'))
     elif step == 'RECORD_REVIEW_RESULT':
         claim = _head_review_claim(record, number, d6['result_head'])
@@ -5637,6 +5872,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             _publish_run_gh if publish_gh_runner is None else publish_gh_runner,
                             d6.get('root') or cwd or os.getcwd(), number, block)
                     except _PublishRefusal:
+                        ack_context['failed'] = True
                         relay_codes = ['REVIEWER_VERDICT_UNPOSTED',
                                        'REVIEW_VERDICT_COMMENT_FAILED']
                     else:
@@ -5660,6 +5896,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                           'pr': claim.get('pr'), 'head_sha': claim.get('head_sha'),
                           'version': claim.get('version')}
         except Exception as exc:
+            ack_context['failed'] = True
             codes.append(_refusal(exc, 'review_dispatch_code'))
     elif step in ('REPAIR_REVIEW', 'REPAIR_RETRY'):
         # The repair dispatcher binds the provider cwd to the registered D6 root.
@@ -5710,6 +5947,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         except (TypeError, ValueError):
                             result = result_value
                     except Exception as exc:
+                        ack_context['failed'] = True
                         code = getattr(exc, 'task_store_error_code', None)
                         if (type(code) is not str or
                                 re.fullmatch(r'[A-Z0-9_]{1,64}', code) is None):
@@ -5764,14 +6002,17 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             step = 'WAITING_CI'
                             codes.append('MAC_CI_LABEL_READY')
                         elif label_result.get('step') == 'MERGE_REFUSED':
+                            ack_context['failed'] = True
                             step = 'WAITING_CI'
                             label_codes = label_result.get('codes', [])
                             if type(label_codes) is list:
                                 codes.extend(label_codes)
                 except Exception:
+                    ack_context['failed'] = True
                     step = 'WAITING_CI'
                     codes.append('MAC_CI_LABEL_FAILED')
         except Exception as exc:
+            ack_context['failed'] = True
             codes.append(_refusal(exc, 'completion_code'))
         if step == 'CI_FAILED' and ci is None:
             # #2793 A13.0 slice 6: never route under the default names.
@@ -5787,6 +6028,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 repair_review_call=repair_review_call, job_log_fetch=ci_job_log_fetch,
                 profile=ci)
             if routed is not None:
+                if _ci_route_refused(routed):
+                    ack_context['failed'] = True
                 step, codes, result = routed[0], list(routed[1]), routed[2]
     elif step == 'READY_FOR_INTEGRATION':
         try:
@@ -5809,6 +6052,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             integration_pr, publish_git_runner):
                         merged, delta_unverified = False, True
             if delta_unverified:
+                ack_context['failed'] = True
                 codes.append('INTEGRATION_DELTA_UNVERIFIED')
             elif merged and type(merge_sha) is str and re.fullmatch(r'[0-9a-f]{40}', merge_sha):
                 import hashlib
@@ -5861,6 +6105,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         except Exception:
             return dict(result, task_id=task_id, step='REFUSED',
                         codes=['PUBLISH_PR_RECORD_FAILED'])
+        ack_context['published'] = True
         return dict(result, task_id=task_id, codes=codes)
     elif step == 'DEVELOPER_ATTENTION':
         active_repair = next((item for item in reversed(related['repair_claims'])
@@ -5868,6 +6113,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                               (d6.get('result_head') if type(d6) is dict else None) and
                               item.get('state') == 'DISPATCHED'), None)
         if type(active_repair) is dict and active_repair.get('repair_state') == 'RECORD_UNAVAILABLE':
+            ack_context['failed'] = True
             codes.append('REPAIR_TASK_RECORD_UNAVAILABLE')
         else:
             codes.append('DEVELOPER_ATTENTION')
