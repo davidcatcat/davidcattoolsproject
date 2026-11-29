@@ -164,10 +164,21 @@ class ProjectTrustSchemaTest(unittest.TestCase):
                 mutate(doc)
                 self._assert_error(doc, "TRUST_SCHEMA_INVALID")
 
-        doc = copy.deepcopy(self.data)
-        doc["ci_trust"] = _sample_ci_trust()
-        doc["ci_trust"].update(extra=1)
-        self._assert_error(doc, "TRUST_SCHEMA_INVALID")
+        nested_mutations = [
+            lambda d: d["repository"]["approval_refs"].pop("worker_dispatch_issue"),
+            lambda d: d["repository"]["approval_refs"].update(extra=1),
+            lambda d: d["ci_trust"].pop("not_run_checks"),
+            lambda d: d["ci_trust"].update(extra=1),
+            lambda d: d["ci_trust"]["workflows"][0].pop("docs_check"),
+            lambda d: d["ci_trust"]["workflows"][0].update(extra=1),
+        ]
+        for mutate in nested_mutations:
+            with self.subTest(mutate=mutate):
+                doc = copy.deepcopy(self.data)
+                doc["repository"]["approval_refs"] = _sample_approval_refs()
+                doc["ci_trust"] = _sample_ci_trust()
+                mutate(doc)
+                self._assert_error(doc, "TRUST_SCHEMA_INVALID")
 
     def test_schema_version_rejects_bool_and_other_versions(self):
         for bad_version in (True, False, 0, 2, "1"):
