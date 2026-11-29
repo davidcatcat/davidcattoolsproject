@@ -78,7 +78,7 @@ class AssignmentRouteTests(fixture._Case):
     def test_every_allowed_route_is_listed_exactly_once(self):
         assigned_task = self._record_pm(self.other_session)
         self._assign(CLAUDE, 'synthetic-d6-live', task_id=assigned_task)
-        running_task, _developer = self._pending_task(CODEX)
+        running_task, _developer = self._pending_task('codex')
         self._observation(AGY, 'quota', 'FAIL')
         view = self._view()
         listed = (list(view['idle']) +

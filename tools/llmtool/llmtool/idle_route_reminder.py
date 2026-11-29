@@ -385,9 +385,8 @@ def _route_view(store, scan):
                 continue
             tasks = set(busy.get(route, ()))
             reason = 'RUNNING' if tasks else None
-            assigned_tasks = assigned.get(route, set())
-            if assigned_tasks:
-                tasks.update(assigned_tasks)
+            if route in assigned:
+                tasks.update(assigned[route])
                 reason = reason or 'ASSIGNED'
             if reason is not None:
                 busy_routes.append({'worker': route, 'reason': reason,
