@@ -80,6 +80,14 @@ TASK_ACTIONS = {
     'submit': ('run_task_submit', False),
 }
 
+# #1019: these long-running commands load the whole package right after any
+# fresh-source check here, so a checkout fast-forward mid-run cannot mix old and
+# new code. ``advance`` has no such check in this module.
+PRELOAD_TASK_ACTIONS = frozenset((
+    'advance', 'delegate', 'drive', 'high-debug', 'repair', 'retry-start',
+    'review-dispatch',
+))
+
 TASK_REFUSAL_ATTRIBUTES = {
     'delegate': 'completion_code',
     'high-debug': 'high_debug_code',
@@ -663,6 +671,9 @@ def main(argv=None):
                 if needs_fresh_source:
                     from .source_freshness import require_fresh_source
                     require_fresh_source()
+                if args.action in PRELOAD_TASK_ACTIONS:
+                    from .preload import preload_package
+                    preload_package()
                 return getattr(task_submission_cli, function_name)(args)
             if args.action in ('review-request','review-wait'):
                 from .review_exchange import run_exchange
@@ -676,6 +687,8 @@ def main(argv=None):
                     from .source_freshness import require_fresh_source
                     try:
                         require_fresh_source()
+                        from .preload import preload_package
+                        preload_package()
                     except LLMToolError as exc:
                         return merge_train_cli.source_refusal(args, exc)
                 return merge_train_cli.run_task_train(args)
