@@ -26,6 +26,7 @@ MONITOR_PATHS = {
     "scripts/llmtool_monitor.py",
     "scripts/test_llmtool_monitor.py",
     "scripts/test_llmtool_monitor_github_reads.py",
+    "scripts/test_llmtool_monitor_abandoned_2367.py",
 }
 TEST_ROOT = "tools/llmtool/tests/"
 
