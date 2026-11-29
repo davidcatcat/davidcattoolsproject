@@ -87,8 +87,8 @@ TASK_ACTIONS = {
 # #1019: long-running Task actions load the whole package before their handler
 # runs (right after the fresh-source check, where the action has one).
 PRELOAD_TASK_ACTIONS = frozenset((
-    'advance', 'delegate', 'drive', 'high-debug', 'repair', 'retry-start',
-    'review-dispatch',
+    'advance', 'delegate', 'drive', 'high-debug', 'remote-test', 'repair',
+    'retry-start', 'review-dispatch',
 ))
 
 TASK_REFUSAL_ATTRIBUTES = {
