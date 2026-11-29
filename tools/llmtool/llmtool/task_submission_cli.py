@@ -32,6 +32,7 @@ from .providers.cli_lifecycle import CLIHostTermination
 from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
                          _DIRECT_EXECUTION_FIELDS, _NO_CHANGES_MAX_TURNS,
                          _NO_CHANGES_REASON_MAX_CHARS, valid_provider_evidence,
+                         valid_quota_basis_value,
                          CLAUDE_FAILURE_EXIT_CODE_RANGE, valid_claude_failure_evidence,
                          valid_claude_failure_evidence_record, _valid_reported_text,
                          DEVELOPER_STDERR_EXCERPT_MAX_BYTES)
@@ -243,6 +244,84 @@ def _with_quota_observation(store, task_id, call):
                     worker_availability.observe(store, record)
         except Exception:
             pass
+
+
+def _capture_quota_basis(store, worker_key):
+    """#1019 A11c G2: capture the availability basis used at the dispatch decision."""
+    base = {
+        'worker_key': worker_key,
+        'layer': worker_availability.QUOTA_LAYER,
+        'status': 'UNKNOWN',
+        'observed_at': None,
+        'fresh_until': None,
+        'source': None,
+        'evidence_sha256': None,
+        'unknown_reason': 'AVAILABILITY_UNAVAILABLE',
+    }
+    reader = getattr(store, 'get_worker_observations', None)
+    if not callable(reader):
+        return base
+    try:
+        view = reader()
+    except Exception:
+        return base
+    if type(view) is not dict:
+        return base
+    worker_view = view.get(worker_key)
+    entry = (worker_view.get(worker_availability.QUOTA_LAYER)
+             if type(worker_view) is dict else None)
+    if type(entry) is not dict:
+        return base
+    status = entry.get('status')
+    observed_at = entry.get('observed_at')
+    fresh_until = entry.get('fresh_until')
+    source = entry.get('source')
+    evidence_sha256 = entry.get('evidence_sha256')
+    if status in ('PASS', 'FAIL'):
+        candidate = {
+            'worker_key': worker_key,
+            'layer': worker_availability.QUOTA_LAYER,
+            'status': status,
+            'observed_at': observed_at,
+            'fresh_until': fresh_until,
+            'source': source,
+            'evidence_sha256': evidence_sha256,
+            'unknown_reason': None,
+        }
+    elif status == 'UNKNOWN' and observed_at is None:
+        candidate = {
+            'worker_key': worker_key,
+            'layer': worker_availability.QUOTA_LAYER,
+            'status': 'NO_OBSERVATION',
+            'observed_at': None,
+            'fresh_until': None,
+            'source': None,
+            'evidence_sha256': None,
+            'unknown_reason': None,
+        }
+    elif status == 'UNKNOWN':
+        candidate = {
+            'worker_key': worker_key,
+            'layer': worker_availability.QUOTA_LAYER,
+            'status': 'UNKNOWN',
+            'observed_at': observed_at,
+            'fresh_until': fresh_until,
+            'source': source,
+            'evidence_sha256': evidence_sha256,
+            'unknown_reason': 'OBSERVATION_EXPIRED',
+        }
+    else:
+        return base
+    return candidate if valid_quota_basis_value(candidate) else base
+
+
+def _developer_quota_basis(args, store, worker_key):
+    """Return the pre-captured availability basis for worker_key, or capture it now."""
+    basis = getattr(args, '_quota_basis', None)
+    if (type(basis) is dict and basis.get('worker_key') == worker_key and
+            valid_quota_basis_value(basis)):
+        return copy.deepcopy(basis)
+    return _capture_quota_basis(store, worker_key)
 
 
 def _run_background_delegate(args, *, provider, store, d6_binding):
@@ -6523,6 +6602,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(),
         'timeout_seconds': timeout,
+        'quota_basis': _developer_quota_basis(args, store, 'opencode-developer'),
         'direct_result_callback': _direct_result_callback(
             task, registration, snapshot.head, test_policy=callback_policy),
     }
@@ -7117,6 +7197,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None):
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(), 'owner_assignment_ref': owner_ref,
         'timeout_seconds': timeout,
+        'quota_basis': _developer_quota_basis(args, store, 'agy'),
         'direct_result_callback': _direct_result_callback(
             task, registration, snapshot.head, test_policy=test_policy),
     }
@@ -7900,6 +7981,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(), 'owner_assignment_ref': owner_ref,
         'executor_task_id': registration.task_id, 'timeout_seconds': timeout,
+        'quota_basis': _developer_quota_basis(args, store, 'claude-developer'),
         'direct_result_callback': _direct_result_callback(
             task, registration, snapshot.head, test_policy=test_policy),
     }
@@ -8470,6 +8552,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
         'max_tokens': None, 'artifact_format': 'unified_diff', 'artifact': None,
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(), 'timeout_seconds': timeout,
+        'quota_basis': _developer_quota_basis(args, store, 'gw-agent'),
         'direct_result_callback': _direct_result_callback(
             task, registration, snapshot.head, test_policy=test_policy),
         # The --data-class validated above, kept so a review repair can reuse it.
@@ -9147,6 +9230,7 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         'max_tokens': None, 'artifact_format': 'unified_diff', 'artifact': None,
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(),
+        'quota_basis': _developer_quota_basis(args, store, 'codex-developer'),
         'direct_result_callback': _direct_result_callback(
             task, registration, task_source_sha,
             result_head=(snapshot.head if recovering_timeout else None),
@@ -10812,6 +10896,7 @@ def run_task_delegate(args, *, store=None):
         'artifact_format': 'unified_diff', 'artifact': None,
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'created_at': _timestamp(),
+        'quota_basis': _developer_quota_basis(args, store, 'codex-developer'),
     }
     completion = {
         'state': 'WAITING_EXECUTOR',
@@ -10982,6 +11067,9 @@ def run_task_delegate_checked(args, *, store=None):
     if code is not None:
         raise LLMToolError(f'{code}: a fresh quota observation for {worker} is FAIL; '
                            'no Task or D6 write was made')
+    if worker is not None:
+        args = copy.copy(args)
+        args._quota_basis = _capture_quota_basis(store, worker)
     return _delegate_with_scope_advice(
         args, store, lambda: run_task_delegate(args, store=store))
 
@@ -11176,6 +11264,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
     if code is not None:
         raise LLMToolError(f'{code}: a fresh quota observation for claude-developer is FAIL; '
                            'no Task or D6 write was made')
+    quota_basis = _capture_quota_basis(store, 'claude-developer')
     assignment = task.get('pm_assignment')
     acceptance = failed.get('acceptance')
     if type(assignment) is not dict or assignment.get('acceptance') != acceptance:
@@ -11193,7 +11282,8 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         acceptance=acceptance, egress_basis=failed.get('egress_basis'),
         owner_ref=owner_ref, repair_packet=packet,
         timeout=timeout if type(timeout) is int and not isinstance(timeout, bool) else None,
-        pm_session=getattr(args, 'pm_session', None))
+        pm_session=getattr(args, 'pm_session', None),
+        _quota_basis=quota_basis)
     _validate_acceptance_scope(acceptance)
     _check_delegate_repair_cap(delegate_args, store)
     return _with_quota_observation(

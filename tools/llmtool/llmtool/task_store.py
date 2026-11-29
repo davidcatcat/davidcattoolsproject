@@ -452,12 +452,61 @@ _CARD_DELIVERY_FIELDS = frozenset((
 _CARD_DELIVERY_EXEMPTION_FIELDS = frozenset(('route', 'state'))
 _CARD_DELIVERY_ROUTES = frozenset(('claude', 'agy', 'opencode'))
 _CARD_DELIVERY_STATES = ('PREPARED', 'DELIVERED')
+# #1019 A11c G2: optional per-run quota availability basis recorded at dispatch.
+_DEVELOPER_QUOTA_BASIS_FIELDS = frozenset(('quota_basis',))
+_QUOTA_BASIS_KEYS = frozenset((
+    'worker_key', 'layer', 'status', 'observed_at', 'fresh_until',
+    'source', 'evidence_sha256', 'unknown_reason',
+))
+_QUOTA_BASIS_STATUSES = frozenset(('PASS', 'FAIL', 'NO_OBSERVATION', 'UNKNOWN'))
+_PROFILE_TO_WORKER_KEY = {
+    'company-gw': 'company-gw',
+    'codex': 'codex-developer',
+    'opencode': 'opencode-developer',
+    'agy': 'agy',
+    'gw-agent': 'gw-agent',
+    'claude': 'claude-developer',
+}
 _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HANDOFF_HISTORY)) |
                               _DEVELOPER_DATA_CLASS_FIELDS | _DEVELOPER_NO_CHANGES_FIELDS |
                               _DEVELOPER_CLAUDE_FAILURE_EVIDENCE_FIELDS |
                               _DEVELOPER_STDERR_FIELDS | _DEVELOPER_ERROR_CAUSE_FIELDS |
                               _DEVELOPER_MODEL_PROVENANCE_FIELDS |
-                              _DEVELOPER_CARD_DELIVERY_FIELDS)
+                              _DEVELOPER_CARD_DELIVERY_FIELDS |
+                              _DEVELOPER_QUOTA_BASIS_FIELDS)
+
+
+def valid_quota_basis_value(basis):
+    """#1019 A11c G2: strict shape of developer.quota_basis."""
+    if type(basis) is not dict or set(basis) != _QUOTA_BASIS_KEYS:
+        return False
+    worker_key = basis['worker_key']
+    status = basis['status']
+    unknown_reason = basis['unknown_reason']
+    if (type(worker_key) is not str or worker_key not in WORKER_KEYS or
+            basis['layer'] != 'quota' or
+            type(status) is not str or status not in _QUOTA_BASIS_STATUSES):
+        return False
+    has_identity = (
+        _valid_utc_seconds(basis['observed_at']) and
+        _valid_utc_seconds(basis['fresh_until']) and
+        type(basis['source']) is str and
+        basis['source'] in WORKER_OBSERVATION_SOURCES and
+        _hex64(basis['evidence_sha256'])
+    )
+    no_identity = all(
+        basis[key] is None
+        for key in ('observed_at', 'fresh_until', 'source', 'evidence_sha256')
+    )
+    if status in ('PASS', 'FAIL'):
+        return unknown_reason is None and has_identity
+    if status == 'NO_OBSERVATION':
+        return unknown_reason is None and no_identity
+    if unknown_reason == 'AVAILABILITY_UNAVAILABLE':
+        return no_identity
+    if unknown_reason == 'OBSERVATION_EXPIRED':
+        return has_identity
+    return False
 
 
 def _model_text_ok(value):
@@ -3499,6 +3548,11 @@ def _validate(record, *, strict=True, repository_pattern=None):
                 _fail()
             if 'model_provenance' in developer and not valid_model_provenance(developer):
                 _fail()
+            if 'quota_basis' in developer:
+                basis = developer['quota_basis']
+                if (not valid_quota_basis_value(basis) or
+                        basis['worker_key'] != _PROFILE_TO_WORKER_KEY.get(developer['provider_profile'])):
+                    _fail()
             if ('data_class' in developer and
                     (developer.get('provider_profile') != 'gw-agent' or
                      type(developer['data_class']) is not str or
