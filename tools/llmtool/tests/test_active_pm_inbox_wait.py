@@ -52,6 +52,13 @@ class ActivePMInboxWaitTests(unittest.TestCase):
         })
         env.start()
         self.addCleanup(env.stop)
+        # #1019 idle routes read the dispatch policy: fixed here, never the live
+        # file. All routes PAUSED, so no route can change these inbox results.
+        gate = patch('llmtool.worker_dispatch.evaluate',
+                     side_effect=lambda worker_key, owner_assignment_ref=None, task_id=None:
+                     PolicyDecision(worker_key, False, 'OWNER_PAUSED', 'a' * 64))
+        gate.start()
+        self.addCleanup(gate.stop)
         self.session = self._claude_session()
         self.session_key = 'pm-' + self.session
         self.state_dir = self.base / 'state'
