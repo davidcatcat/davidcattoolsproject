@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 from llmtool import active_pm_inbox
 from llmtool import developer_assignment_inbox as inbox
+from llmtool import idle_route_notes, idle_route_reminder
 from llmtool import task_store as task_store_module
 from llmtool.cli import main
 from llmtool.errors import LLMToolError
@@ -129,6 +130,10 @@ class DeveloperAssignmentInboxTests(unittest.TestCase):
                            session_id=session,
                            environ={'CLAUDE_CONFIG_DIR': account or self.account_b},
                            now=now)
+
+    def remind_idle_routes(self):
+        """Every route was just reminded, so no idle route can end a PM wait."""
+        idle_route_notes.claim_reminders(self.store, idle_route_reminder.DEVELOPER_ROUTES)
 
     def assert_refused(self, code, call, *args, **kwargs):
         with self.assertRaises(LLMToolError) as raised:
@@ -481,6 +486,7 @@ class DeveloperAssignmentInboxTests(unittest.TestCase):
         past = datetime.now(timezone.utc) - timedelta(seconds=700)
         self.assign(now=past)
         self.register('claude-dev-367-b')
+        self.remind_idle_routes()
         calls = []
 
         def sleep(seconds):
@@ -498,6 +504,7 @@ class DeveloperAssignmentInboxTests(unittest.TestCase):
     def test_pm_wait_with_only_old_unclaimed_reports_timed_out(self):
         past = datetime.now(timezone.utc) - timedelta(seconds=700)
         self.assign(now=past)
+        self.remind_idle_routes()
         clock = iter(range(0, 1000, 5))
         result = active_pm_inbox.wait_inbox(self.store, PM, wait=True, timeout=12,
                                             clock=lambda: next(clock),

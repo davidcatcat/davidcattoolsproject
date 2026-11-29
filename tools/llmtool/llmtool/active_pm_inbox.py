@@ -25,7 +25,9 @@ Delivery rules:
 
 #1019: ``task inbox`` read and wait also report idle Developer routes under
 ``developer_routes`` (idle_route_reminder), computed on each read and never
-stored or acknowledged. A wait also returns when a route becomes idle during it.
+acknowledged, with the newest idle note of each (idle_route_notes). A wait also
+returns when an idle route has no valid note, listing it under ``reminders``, at
+most once per route per 30 minutes. Peek reports no routes.
 """
 
 import contextlib
@@ -36,7 +38,7 @@ import stat
 import time
 from pathlib import Path
 
-from . import idle_route_reminder
+from . import idle_route_notes
 from .errors import LLMToolError
 from .store_fingerprint import fingerprint_directory
 from .task_index import TaskStatusIndex
@@ -455,7 +457,7 @@ def _inbox(store, session_key, *, reconcile):
     events.sort(key=lambda event: (event['received_at'], event['task_id'], event['sequence']))
     unclaimed, claimed, assignments_code = _developer_assignments(store, session_key)
     # #1019: the idle Developer route reminder belongs to read and wait, not peek.
-    routes = (idle_route_reminder.observe(
+    routes = (idle_route_notes.read_view(
         store, unreadable_records=bool(unreadable or store_code)) if reconcile else None)
     routes_code = None if routes is None else routes.get('error_code')
     return {'pm_session_id': session_key,
@@ -485,7 +487,8 @@ def _developer_assignments(store, session_key):
 def read_inbox(store, session_key):
     """Reconcile READY Tasks, then return every unacknowledged event of this PM.
 
-    ``developer_routes`` also lists the idle Developer routes (idle_route_reminder).
+    ``developer_routes`` also lists the idle Developer routes (idle_route_reminder)
+    and their idle notes. It records no reminder.
     When the Tasks cannot be listed, ``store_error_code`` is present and the
     status is ATTENTION: no event was read, so the empty ``events`` and the zero
     ``unreadable_task_count`` say nothing about the store.
@@ -703,7 +706,33 @@ def _developer_routes_changed(store, last_inbox):
     the store fingerprint alone does not show either.
     """
     last = last_inbox.get('developer_routes')
-    return last is not None and idle_route_reminder.observe(store, rescan=False) != last
+    return last is not None and idle_route_notes.current_view(store) != last
+
+
+def _idle_reminder_due(store, last_inbox):
+    """True when time alone made a reminder due for a route of the last read."""
+    last = last_inbox.get('developer_routes')
+    return last is not None and bool(idle_route_notes.reminders_due(store, last['idle']))
+
+
+def _claim_idle_reminders(store, inbox):
+    """Record the due reminders in ``inbox``; True when it carries any.
+
+    A reminder that cannot be recorded never wakes the PM, because it would wake
+    every later wait too: the routes are reported unreadable instead.
+    """
+    routes = inbox.get('developer_routes')
+    if routes is None:
+        return False
+    try:
+        reminders = idle_route_notes.claim_reminders(store, routes['idle'])
+    except LLMToolError:
+        inbox['developer_routes'] = idle_route_notes.unreadable_view(routes)
+        inbox['status'] = 'ATTENTION'
+        return False
+    if reminders:
+        routes['reminders'] = reminders
+    return bool(reminders)
 
 
 def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
@@ -714,14 +743,13 @@ def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
     already_unclaimed = None
     last_fingerprint = None
     last_inbox = None
-    # Routes seen as definitely not idle during this wait; only these can wake it.
-    not_idle = set()
     while True:
         current_fingerprint = _store_fingerprint(store) if wait else None
         if (not wait or last_inbox is None or current_fingerprint is None or
                 last_fingerprint is None or current_fingerprint != last_fingerprint or
                 _has_newly_unclaimed_assignment(store, session_key, already_unclaimed) or
-                _developer_routes_changed(store, last_inbox)):
+                _developer_routes_changed(store, last_inbox) or
+                _idle_reminder_due(store, last_inbox)):
             inbox = read_inbox(store, session_key)
             unclaimed = {item['assignment_id'] for item in inbox['unclaimed_assignments']}
             # Wake for assignments that become UNCLAIMED during this wait only, so a
@@ -731,14 +759,10 @@ def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
             already_unclaimed = unclaimed if already_unclaimed is None else already_unclaimed
             last_fingerprint = current_fingerprint
             last_inbox = inbox
-            # A route already idle at the start is not in not_idle, so it never wakes.
-            routes = inbox.get('developer_routes')
-            became_idle = False
-            if routes is not None:
-                became_idle = bool(not_idle.intersection(routes['idle']))
-                not_idle |= idle_route_reminder.known_not_idle(routes)
+            # Only a wait records reminders; one ending for another reason carries them.
+            reminded = wait and _claim_idle_reminders(store, inbox)
             # A wait that cannot list the Tasks sees no events, so it ends at once.
-            if (inbox['events'] or inbox['blocked'] or newly_unclaimed or became_idle or
+            if (inbox['events'] or inbox['blocked'] or newly_unclaimed or reminded or
                     inbox.get('store_error_code') or not wait):
                 inbox['timed_out'] = False
                 return inbox

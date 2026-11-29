@@ -20,6 +20,7 @@ from unittest.mock import patch
 import unittest
 
 from llmtool import active_pm_inbox
+from llmtool import idle_route_notes, idle_route_reminder
 from llmtool import pm_runtime
 from llmtool import role_config
 from llmtool import task_store as task_store_module
@@ -147,6 +148,10 @@ class ActivePMInboxTests(unittest.TestCase):
         self.assertEqual(run_task_inbox(args, store=store or self.store, stdout=out,
                                         **kwargs), 0)
         return json.loads(out.getvalue())
+
+    def _remind_idle_routes(self):
+        """Every route was just reminded, so no idle route can end a wait."""
+        idle_route_notes.claim_reminders(self.store, idle_route_reminder.DEVELOPER_ROUTES)
 
     def _liveness_evidence_ready(self):
         """Give the liveness check the account config and registry it reads."""
@@ -577,6 +582,7 @@ class ActivePMInboxTests(unittest.TestCase):
     def test_wait_returns_when_the_event_arrives(self):
         task = self._ready_task()
         self.assertEqual(self._inbox()['events'], [])
+        self._remind_idle_routes()
         calls = []
 
         def sleep(seconds):
@@ -591,6 +597,7 @@ class ActivePMInboxTests(unittest.TestCase):
 
     def test_wait_timeout_returns_empty(self):
         self._ready_task()
+        self._remind_idle_routes()
         clock = iter(range(0, 1000, 5))
         result = active_pm_inbox.wait_inbox(
             self.store, 'pm-' + self.session, wait=True, timeout=12,

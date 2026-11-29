@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from llmtool import active_pm_inbox, developer_assignment_inbox, idle_route_reminder
+from llmtool import idle_route_notes
 from llmtool import task_store as task_store_module
 from llmtool import task_submission_cli, worker_availability, worker_dispatch
 from llmtool.errors import LLMToolError
@@ -198,6 +199,10 @@ class _Case(unittest.TestCase):
     def _read(self):
         return active_pm_inbox.read_inbox(self.store, self.key)
 
+    def _remind_idle_routes(self):
+        """The routes idle now were just reminded, so they cannot wake a wait."""
+        idle_route_notes.claim_reminders(self.store, self._view()['idle'])
+
 
 class IdleConditionTests(_Case):
     def test_every_allowed_route_of_an_empty_store_is_idle(self):
@@ -331,6 +336,7 @@ class ReadOnlyTests(_Case):
         task_id, developer = self._pending_task('codex')
         self._assign('claude-developer', 'synthetic-d6-open')
         self._observation('agy', 'quota', 'FAIL')
+        self._remind_idle_routes()
         before = self._files()
         fingerprint = fingerprint_directory(self.store.root)
         forbidden = AssertionError('the reminder never writes')
@@ -376,8 +382,16 @@ class ReadOnlyTests(_Case):
 
 
 class WaitWakeTests(_Case):
-    def _wait(self, *steps, timeout=12):
-        """Run a wait on a fake clock, applying one step during each sleep."""
+    def _wait(self, *steps, timeout=12, noted=True):
+        """Run a wait on a fake clock, applying one step during each sleep.
+
+        With ``noted`` every route first gets an idle note: it stays valid for a
+        route that is idle or unknown now, and not for one that is not idle.
+        """
+        if noted:
+            for route in ROUTES:
+                idle_route_notes.record(self.store, route, 'NO_ELIGIBLE_WORK',
+                                        'Synthetic note.')
         now = [0.0]
         pending = list(steps)
         sleeps = []
@@ -393,11 +407,12 @@ class WaitWakeTests(_Case):
             clock=lambda: now[0], sleep=sleep)
         return result, len(sleeps)
 
-    def test_routes_idle_at_the_start_do_not_wake_the_wait(self):
-        result, sleeps = self._wait()
-        self.assertIs(result['timed_out'], True)
-        self.assertEqual(sleeps, 6)
+    def test_routes_idle_at_the_start_without_a_note_wake_the_wait(self):
+        result, sleeps = self._wait(noted=False)
+        self.assertIs(result['timed_out'], False)
+        self.assertEqual(sleeps, 0)
         self.assertEqual(result['developer_routes']['idle'], ROUTES)
+        self.assertEqual(result['developer_routes']['reminders'], ROUTES)
 
     def test_wake_when_a_run_ends(self):
         task_id, developer = self._pending_task('codex')
@@ -568,6 +583,7 @@ class ConcurrentChangeTests(_Case):
     def test_a_run_starting_during_the_scan_does_not_wake_the_wait(self):
         first, developer = self._pending_task('codex')
         running = self._dispatch(first, developer)
+        self._remind_idle_routes()
         starting = {}
 
         def start(task_id):
@@ -676,6 +692,7 @@ class FailClosedTests(_Case):
 
     def test_a_store_that_becomes_unreadable_ends_the_wait(self):
         self.addCleanup(os.chmod, self.store.root, 0o700)
+        self._remind_idle_routes()
         sleeps = []
 
         def sleep(seconds):
