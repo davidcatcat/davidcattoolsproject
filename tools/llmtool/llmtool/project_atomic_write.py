@@ -1,8 +1,19 @@
 """Exclusive project-directory creation and atomic project-file writes.
 
 Implements the second and third bullets of section 2.3 of
-docs/design/a13-1-registration-trust-design.md. An existing directory or
-file is never adopted: a caller that finds one must resolve it itself.
+docs/design/a13-1-registration-trust-design.md.
+
+The existing helpers in ``trust_cli.py`` are not reused because they do not
+meet those bullets exactly:
+
+- ``_atomic_replace`` unconditionally unlinks its temporary path in a
+  ``finally`` block. If ``os.open(..., O_CREAT | O_EXCL)`` fails because that
+  path already exists, the pre-existing entry is deleted, so a name collision
+  removes a file the helper did not create.
+- ``_atomic_create`` links the temporary file into place instead of renaming
+  it, so it misses the rename rule.
+- ``_create_private_directory`` accepts an existing owner-only directory
+  instead of creating one exclusively, so it can adopt an orphan.
 """
 
 from __future__ import annotations
@@ -37,12 +48,17 @@ def create_project_directory(path):
 
     descriptor = None
     try:
+        # mkdir applies the process umask, so restore the required mode before
+        # opening the new directory without following links.
+        os.chmod(path, 0o700)
         flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
                  getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
         descriptor = os.open(path, flags)
         os.fchmod(descriptor, 0o700)
         info = os.fstat(descriptor)
-        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700:
+        if (not stat.S_ISDIR(info.st_mode) or
+                stat.S_IMODE(info.st_mode) != 0o700 or
+                info.st_uid != os.geteuid()):
             raise ProjectWriteError("PROJECT_DIRECTORY_NOT_PRIVATE")
     except ProjectWriteError:
         raise
@@ -58,9 +74,11 @@ def write_project_file(path, raw):
     """Write *raw* to *path* atomically through an exclusive 0600 temporary file.
 
     The temporary file is created in the destination directory, synced, and
-    renamed into place; the destination directory is then synced. On failure
-    the temporary file is removed and, unless the failure comes from the
-    final directory sync, the destination is left unchanged.
+    renamed into place; the destination directory is then synced. A temporary
+    path that already exists is never removed. On failure the temporary file
+    this call created is removed and, unless the failure comes from opening or
+    syncing the destination directory after the rename, the destination is
+    left unchanged.
     """
     path = Path(path)
     parent = path.parent
@@ -68,8 +86,10 @@ def write_project_file(path, raw):
     flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL |
              getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
     descriptor = None
+    created = False
     try:
         descriptor = os.open(temporary, flags, 0o600)
+        created = True
         os.fchmod(descriptor, 0o600)
         with os.fdopen(descriptor, "wb", closefd=True) as stream:
             descriptor = None
@@ -77,8 +97,10 @@ def write_project_file(path, raw):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
+        created = False
         directory_flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
-                           getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+                           getattr(os, "O_NOFOLLOW", 0) |
+                           getattr(os, "O_CLOEXEC", 0))
         directory_descriptor = os.open(parent, directory_flags)
         try:
             os.fsync(directory_descriptor)
@@ -89,8 +111,9 @@ def write_project_file(path, raw):
     finally:
         if descriptor is not None:
             os.close(descriptor)
-        try:
-            temporary.unlink()
-        except OSError:
-            pass
+        if created:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
     return path
