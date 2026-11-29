@@ -891,6 +891,10 @@ def add_task_submission_parsers(actions):
                        help='native PM session UUID (or stored pm- session ID)')
     inbox.add_argument('--wait', action='store_true',
                        help='block until an event exists or the timeout passes')
+    inbox.add_argument('--wake-on-new', action='store_true', default=False,
+                       help=('with --wait, block only until a new event, blocked entry, '
+                             'stale run, unclaimed assignment, newly idle route or '
+                             'invalid idle-route note appears, or the timeout passes'))
     inbox.add_argument('--timeout', type=int, default=540,
                        help='seconds to wait with --wait (0-3600, default 540)')
     github_events = actions.add_parser(
@@ -11366,8 +11370,9 @@ def run_task_inbox(args, *, store=None, stdout=None, sleep=None):
     store = TaskStore() if store is None else store
     key = active_pm_inbox.pm_session_key(args.pm_session)
     kwargs = {} if sleep is None else {'sleep': sleep}
-    _print(active_pm_inbox.wait_inbox(store, key, wait=args.wait, timeout=args.timeout,
-                                      **kwargs), stdout=stdout)
+    _print(active_pm_inbox.wait_inbox(
+        store, key, wait=args.wait, timeout=args.timeout,
+        wake_on_new=getattr(args, 'wake_on_new', False), **kwargs), stdout=stdout)
     return 0
 
 

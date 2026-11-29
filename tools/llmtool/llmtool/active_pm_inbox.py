@@ -784,10 +784,12 @@ def _inbox(store, session_key, *, reconcile):
         store, unreadable_records=bool(unreadable or store_code)) if reconcile
         else (None, [], []))
     routes_code = None if routes is None else routes.get('error_code')
+    # A stale run is an open Developer record the PM must close.
+    routes_attention = bool(routes is not None and routes.get('stale_runs'))
     view = _Inbox(
         {'pm_session_id': session_key,
          'status': ('ATTENTION' if blocked or unreadable or unclaimed or assignments_code
-                    or store_code or routes_code else 'OK'),
+                    or store_code or routes_code or routes_attention else 'OK'),
          'events': events, 'blocked': blocked,
          'unreadable_task_count': unreadable,
          'unclaimed_assignments': unclaimed,
@@ -1044,14 +1046,89 @@ def _developer_routes_changed(store, last_inbox):
     return bool(due) or routes != last or notes != last_inbox.get('idle_route_notes', [])
 
 
+def _wake_snapshot(inbox):
+    """The wake-on-new baseline of one inbox read."""
+    routes = inbox.get('developer_routes')
+    routes = routes if type(routes) is dict else {}
+    notes = inbox.get('idle_route_notes')
+    notes = notes if type(notes) is list else []
+    stale = set()
+    for entry in routes.get('stale_runs', []):
+        if type(entry) is dict and type(entry.get('worker')) is str:
+            for task_id in entry.get('task_ids', []):
+                if type(task_id) is str:
+                    stale.add((entry['worker'], task_id))
+    blocked = set()
+    for entry in inbox.get('blocked', []):
+        if type(entry) is dict:
+            blocked.add((entry.get('task_id'), entry.get('code')))
+    unclaimed = set()
+    for entry in inbox.get('unclaimed_assignments', []):
+        if type(entry) is dict and type(entry.get('assignment_id')) is str:
+            unclaimed.add(entry['assignment_id'])
+    return {
+        'event_ids': {event['event_id'] for event in inbox.get('events', [])
+                      if type(event) is dict and type(event.get('event_id')) is str},
+        'blocked': blocked,
+        'stale': stale,
+        'unclaimed': unclaimed,
+        'idle': set(routes.get('idle', ())),
+        'notes': {note.get('worker'): note.get('valid') is True
+                  for note in notes if type(note) is dict and
+                  type(note.get('worker')) is str},
+    }
+
+
+def _wake_reason(baseline, previous, snapshot):
+    """The one item that makes a --wake-on-new wait return, or None."""
+    new_events = snapshot['event_ids'] - baseline['event_ids']
+    if new_events:
+        return {'kind': 'EVENT', 'event_id': sorted(new_events)[0]}
+    new_blocked = snapshot['blocked'] - baseline['blocked']
+    if new_blocked:
+        task_id, code = sorted(new_blocked)[0]
+        return {'kind': 'BLOCKED', 'task_id': task_id, 'code': code}
+    new_stale = snapshot['stale'] - baseline['stale']
+    if new_stale:
+        worker, task_id = sorted(new_stale)[0]
+        return {'kind': 'STALE_RUN', 'worker': worker, 'task_id': task_id}
+    new_unclaimed = snapshot['unclaimed'] - baseline['unclaimed']
+    if new_unclaimed:
+        return {'kind': 'UNCLAIMED_ASSIGNMENT',
+                'assignment_id': sorted(new_unclaimed)[0]}
+    became_idle = sorted(snapshot['idle'] - previous['idle'])
+    if became_idle:
+        return {'kind': 'ROUTE_IDLE', 'worker': became_idle[0]}
+    invalid_notes = sorted(
+        worker for worker, valid in previous['notes'].items()
+        if valid and worker in snapshot['idle'] and
+        snapshot['notes'].get(worker) is not True)
+    if invalid_notes:
+        return {'kind': 'IDLE_ROUTE_NOTE_INVALID', 'worker': invalid_notes[0]}
+    return None
+
+
 def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
-               poll=POLL_SECONDS, clock=time.monotonic, sleep=time.sleep):
+               poll=POLL_SECONDS, clock=time.monotonic, sleep=time.sleep,
+               wake_on_new=False):
+    """Read the inbox, optionally waiting for a new item (--wake-on-new).
+
+    Without ``wake_on_new`` a wait returns at once for any unacknowledged event,
+    as before. With it the first read is a baseline: standing events, blocked
+    entries, stale runs, idle routes and unclaimed assignments do not wake the
+    wait, and it returns only for a new event ID, a newly blocked entry, a stale
+    run not listed at the start, a newly unclaimed assignment, a route that
+    became idle or an idle route whose note became invalid, or the timeout.
+    Every unacknowledged event is still returned; ``wake_reason`` names the item.
+    """
     if type(timeout) is not int or not 0 <= timeout <= MAX_WAIT_SECONDS:
         raise LLMToolError('inbox timeout must be 0 to %d seconds' % MAX_WAIT_SECONDS)
     deadline = clock() + timeout
     already_unclaimed = None
     last_fingerprint = None
     last_inbox = None
+    baseline = None
+    previous = None
     while True:
         current_fingerprint = _store_fingerprint(store) if wait else None
         if (not wait or last_inbox is None or current_fingerprint is None or
@@ -1070,19 +1147,39 @@ def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
             # Set only when this read stored a reminder, so it is at most once per
             # route per 30 minutes, whether or not the route was idle at the start.
             reminded = bool(getattr(inbox, 'idle_reminders', ()))
+            wake_reason = None
+            if wake_on_new:
+                snapshot = _wake_snapshot(inbox)
+                if baseline is not None:
+                    wake_reason = _wake_reason(baseline, previous, snapshot)
+                else:
+                    baseline = snapshot
+                previous = snapshot
+            if not wait:
+                inbox['timed_out'] = False
+                return inbox
+            if wake_on_new:
+                if wake_reason is not None:
+                    inbox['timed_out'] = False
+                    inbox['wake_reason'] = wake_reason
+                    return inbox
             # A wait that cannot list the Tasks sees no events, so it ends at once.
-            if (inbox['events'] or inbox['blocked'] or newly_unclaimed or reminded or
-                    inbox.get('store_error_code') or not wait):
+            elif (inbox['events'] or inbox['blocked'] or newly_unclaimed or reminded or
+                  inbox.get('store_error_code')):
                 inbox['timed_out'] = False
                 return inbox
             now = clock()
             if now >= deadline:
                 inbox['timed_out'] = True
+                if wake_on_new:
+                    inbox['wake_reason'] = {'kind': 'TIMEOUT'}
                 return inbox
         else:
             now = clock()
             if now >= deadline:
                 last_inbox['timed_out'] = True
+                if wake_on_new:
+                    last_inbox['wake_reason'] = {'kind': 'TIMEOUT'}
                 return last_inbox
         sleep(max(0.0, min(poll, deadline - now)))
 
