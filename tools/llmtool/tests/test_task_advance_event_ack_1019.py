@@ -1,0 +1,452 @@
+"""#1019: task advance acknowledges completion events whose action is recorded.
+
+Remote-test events are made by the real inbox producers. Most cases use an
+in-memory store and a stand-in for the ack call; one case uses a real TaskStore
+and the real ack. No provider, network or Git command is used.
+"""
+
+import copy
+import hashlib
+import io
+import json
+import os
+import tempfile
+import unittest
+import uuid
+from argparse import Namespace
+from pathlib import Path
+from unittest.mock import patch
+
+from llmtool import active_pm_inbox, review_result, task_advance, task_submission_cli
+from llmtool.errors import LLMToolError
+from llmtool.task_store import TaskStore, _json_bytes
+from review_trust_fixture import start_module as _start_trust_fixture
+from review_trust_fixture import stop_module as _stop_trust_fixture
+
+
+def setUpModule():
+    _start_trust_fixture()
+
+
+def tearDownModule():
+    _stop_trust_fixture()
+
+
+HEAD = 'a' * 40
+OLD = 'b' * 40
+START = 'c' * 40
+TASK = '1' * 32
+REPAIR = '3' * 32
+EARLIER = '4' * 32
+ROOT = '5' * 32
+REPLACED = '6' * 32
+SESSION = 'pm-session'
+EXECUTOR = 'executor-1'
+MODULE = 'test_task_advance'
+
+
+class Store:
+    def __init__(self, *records):
+        self.records = {record['task_id']: record for record in records}
+        self.refused = set()
+
+    def get(self, task_id):
+        return copy.deepcopy(self.records[task_id])
+
+    def record_completion_event(self, task_id, **event):
+        saved = dict(event, task_id=task_id, state='PENDING',
+                     pm_session_id=self.records[task_id]['pm_session_id'])
+        self.records[task_id]['completion_events'].append(saved)
+        return {'event': dict(saved), 'created': True}
+
+    def states(self, task_id=TASK):
+        return [event['state'] for event in self.records[task_id]['completion_events']]
+
+
+def fake_ack(store, event_id, session_key, task_id=None):
+    for key, record in store.records.items():
+        if task_id not in (None, key) or record['pm_session_id'] != session_key:
+            continue
+        for event in record['completion_events']:
+            if event['event_id'] == event_id and event_id not in store.refused:
+                event['state'] = 'ACKED'
+                return {'acknowledged_now': True}
+    raise LLMToolError('completion event not acknowledged')
+
+
+def event_id(number):
+    return f'{number:032x}'
+
+
+def event(number, source, source_sha):
+    return {'event_id': event_id(number), 'source': source, 'source_sha': source_sha,
+            'session_id': 'developer-session', 'state': 'PENDING'}
+
+
+def task(task_id=TASK, **changes):
+    record = {
+        'task_id': task_id, 'run_id': '2' * 32, 'pm_session_id': SESSION,
+        'developer': {'state': 'DEVELOPER_RESPONDED', 'source_sha': START},
+        'completion': {'executor_task_id': EXECUTOR, 'state': 'WAITING_REVIEW',
+                       'evidence': {'result': {'result_head': HEAD}}},
+        'review_dispatch_claim': [], 'review_repair_claims': [],
+        'completion_events': [], 'remote_test_receipts': [],
+    }
+    record.update(changes)
+    return record
+
+
+def repair_task(task_id=REPAIR, *, events=(), developer=None, **changes):
+    developer = developer or {'state': 'DEVELOPER_RESPONDED', 'source_sha': OLD}
+    return task(task_id, developer=developer, completion=None,
+                completion_events=list(events), **changes)
+
+
+def repair_claim(task_id=REPAIR, head=OLD, state='DISPATCHED'):
+    return {'repair_task_id': task_id, 'head_sha': head, 'state': state}
+
+
+def claim(version=1, head=HEAD, state='DISPATCHED'):
+    return {'pr': 17, 'head_sha': head, 'version': version, 'state': state,
+            'executor_task': EXECUTOR, 'reviewer_task': 'reviewer-1'}
+
+
+def ready_completion(head=HEAD):
+    return {'executor_task_id': EXECUTOR, 'state': 'PM_EVIDENCE_READY',
+            'evidence': {'result': {'result_head': head},
+                         'review_pr_ci': {'stage': 'READY'}}}
+
+
+def d6(head=HEAD, recorded=None):
+    return {'root': '/repo/task', 'task_id': EXECUTOR, 'result_head': head,
+            'recorded_result_head': head if recorded is None else recorded, 'dirty': False}
+
+
+def add_receipt(store, result, head=HEAD, task_id=TASK):
+    receipt = {'task_id': task_id, 'run_id': store.records[task_id]['run_id'],
+               'executor_task': EXECUTOR, 'pm_session': SESSION, 'source_sha': head,
+               'result': result, 'modules': [MODULE]}
+    receipt['receipt_digest'] = hashlib.sha256(_json_bytes(receipt)).hexdigest()
+    store.records[task_id]['remote_test_receipts'].append(receipt)
+    with patch.object(task_submission_cli, '_active_pm_runtime', return_value=True):
+        active_pm_inbox.record_remote_test_event(store, task_id, receipt)
+
+
+def add_timeout(store, head=HEAD):
+    outcome = {'result': 'TIMEOUT', 'code': 'SSH_TIMEOUT', 'executor_task': EXECUTOR,
+               'sha': head, 'modules': [MODULE]}
+    with patch.object(task_submission_cli, '_active_pm_runtime', return_value=True):
+        active_pm_inbox.record_remote_test_outcome_event(store, TASK, outcome, 0)
+
+
+def run_ack(store, step='WAITING_REPAIR', *, snapshot=None, identities=None, **result):
+    value = dict({'step': step, 'codes': []}, **result)
+    with patch.object(task_advance.active_pm_inbox, 'ack', side_effect=fake_ack):
+        return task_advance._ack_consumed_events(
+            value, store.get(TASK), store, d6() if snapshot is None else snapshot,
+            identities)
+
+
+class RemoteTestEventTests(unittest.TestCase):
+    def test_pass_at_current_head_needs_a_formal_claim_in_either_order(self):
+        for state in ('DISPATCHED', 'COMPLETED'):
+            with self.subTest(state=state, order='event first'):
+                store = Store(task())
+                add_receipt(store, 'PASS')
+                self.assertEqual(run_ack(store)['acked'], [])
+                store.records[TASK]['review_dispatch_claim'] = [claim(state=state)]
+                self.assertEqual(len(run_ack(store)['acked']), 1)
+                self.assertEqual(store.states(), ['ACKED'])
+            with self.subTest(state=state, order='claim first'):
+                store = Store(task(review_dispatch_claim=[claim(state=state)]))
+                add_receipt(store, 'PASS')
+                self.assertEqual(len(run_ack(store)['acked']), 1)
+
+    def test_pass_stays_pending_without_a_formal_claim_on_that_head(self):
+        claims = {'claimed': claim(state='CLAIMED'), 'unknown': claim(state='UNKNOWN'),
+                  'other head': claim(head=OLD), 'security': claim(version=91),
+                  'ruling': dict(claim(), purpose='ruling')}
+        for name, value in claims.items():
+            with self.subTest(name):
+                store = Store(task(review_dispatch_claim=[value]))
+                add_receipt(store, 'PASS')
+                self.assertEqual(run_ack(store)['acked'], [])
+                self.assertEqual(store.states(), ['PENDING'])
+
+    def test_failure_and_timeout_on_the_current_head_stay_pending(self):
+        store = Store(task(review_dispatch_claim=[claim()],
+                           review_repair_claims=[repair_claim(head=HEAD)]),
+                      repair_task())
+        add_receipt(store, 'FAIL')
+        add_timeout(store)
+        result = run_ack(store)
+        self.assertEqual((result['acked'], result['codes']), ([], []))
+        self.assertEqual(store.states(), ['PENDING', 'PENDING'])
+
+    def test_failure_is_handled_when_a_repair_result_moved_the_head(self):
+        store = Store(task(review_repair_claims=[repair_claim()]), repair_task())
+        add_receipt(store, 'FAIL', OLD)
+        add_timeout(store, OLD)
+        self.assertEqual(len(run_ack(store)['acked']), 2)
+        self.assertEqual(store.states(), ['ACKED', 'ACKED'])
+
+    def test_failure_stays_pending_without_a_repair_result(self):
+        unchanged = {'state': 'BLOCKED', 'error_code': 'CLAUDE_NO_CHANGES',
+                     'source_sha': OLD}
+        cases = {
+            'no repair claim': Store(task()),
+            'repair answered without a change': Store(
+                task(review_repair_claims=[repair_claim()]),
+                repair_task(developer=unchanged)),
+            'repair outcome unknown': Store(
+                task(review_repair_claims=[repair_claim(state='UNKNOWN')]),
+                repair_task()),
+        }
+        for name, store in cases.items():
+            with self.subTest(name):
+                add_receipt(store, 'FAIL', OLD)
+                self.assertEqual(run_ack(store)['acked'], [])
+                self.assertEqual(store.states(), ['PENDING'])
+
+    def test_an_unrecorded_head_move_acknowledges_nothing(self):
+        store = Store(task(review_repair_claims=[repair_claim()]), repair_task())
+        add_receipt(store, 'FAIL', OLD)
+        store.records[TASK]['completion_events'].append(event(9, 'REVIEWER', OLD))
+        for snapshot in (d6(HEAD, recorded=OLD), dict(d6(), dirty=True)):
+            with self.subTest(snapshot=snapshot):
+                self.assertEqual(run_ack(store, snapshot=snapshot)['acked'], [])
+        self.assertEqual(store.states(), ['PENDING', 'PENDING'])
+
+
+class ReviewEventTests(unittest.TestCase):
+    @staticmethod
+    def store(claims, count=1, **changes):
+        return Store(task(review_dispatch_claim=claims, completion_events=[
+            event(number, 'REVIEWER', HEAD) for number in range(1, count + 1)], **changes))
+
+    def test_pass_is_handled_only_once_completion_recorded_the_head(self):
+        identities = {event_id(1): (HEAD, 1, 'REVIEW_PASS')}
+        store = self.store([claim()])
+        self.assertEqual(run_ack(store, identities=identities)['acked'], [])
+        store.records[TASK]['completion'] = ready_completion(OLD)
+        self.assertEqual(run_ack(store, identities=identities)['acked'], [])
+        store.records[TASK]['completion'] = ready_completion()
+        self.assertEqual(run_ack(store, identities=identities)['acked'], [event_id(1)])
+
+    def test_newest_failure_stays_pending_while_its_repair_runs(self):
+        store = self.store([claim()], review_repair_claims=[repair_claim(head=HEAD)])
+        result = run_ack(store, identities={event_id(1): (HEAD, 1, 'REVIEW_FAIL')})
+        self.assertEqual(result['acked'], [])
+        self.assertEqual(store.states(), ['PENDING'])
+
+    def test_blocked_review_is_handled_by_a_newer_dispatched_claim(self):
+        identities = {event_id(1): (HEAD, 1, 'REVIEW_BLOCKED')}
+        store = self.store([claim()])
+        self.assertEqual(run_ack(store, identities=identities)['acked'], [])
+        store.records[TASK]['review_dispatch_claim'].append(claim(version=2))
+        self.assertEqual(run_ack(store, identities=identities)['acked'], [event_id(1)])
+
+    def test_failure_is_superseded_only_by_a_newer_recorded_verdict(self):
+        claims = [claim(), claim(version=2)]
+        first = {event_id(1): (HEAD, 1, 'REVIEW_FAIL')}
+        store = self.store(claims)
+        self.assertEqual(run_ack(store, identities=first)['acked'], [])
+        for outcome, expected in (('REVIEW_BLOCKED', []), ('REVIEW_FAIL', [event_id(1)])):
+            with self.subTest(outcome=outcome):
+                store = self.store(claims, count=2)
+                identities = dict(first, **{event_id(2): (HEAD, 2, outcome)})
+                self.assertEqual(
+                    run_ack(store, identities=identities)['acked'], expected)
+                self.assertEqual(store.states()[1], 'PENDING')
+
+    def test_review_outcomes_name_the_recognised_event(self):
+        record = task(review_dispatch_claim=[claim()])
+        blocked = review_result.verdict_event_id(
+            TASK, record['run_id'], HEAD, 1, 'REVIEW_BLOCKED', None)
+        record['completion_events'] = [
+            dict(event(1, 'REVIEWER', HEAD), event_id=blocked)]
+        outcomes = task_advance._review_outcomes(record, [claim()], lambda _path: [])
+        self.assertEqual(outcomes.identities, {blocked: (HEAD, 1, 'REVIEW_BLOCKED')})
+
+    def test_advance_acks_a_pass_in_the_step_that_completes_the_task(self):
+        store = self.store([claim()])
+        outcomes = task_advance._ReviewOutcomes()
+        outcomes.append({'source': 'REVIEWER', 'source_sha': HEAD, 'version': 1,
+                         'outcome': 'REVIEW_PASS'})
+        outcomes.identities[event_id(1)] = (HEAD, 1, 'REVIEW_PASS')
+
+        def complete(_args, **_kwargs):
+            store.records[TASK]['completion'] = ready_completion()
+            print('{}')
+            return 0
+
+        pr = {'number': 17, 'head': {'sha': HEAD}, 'merged': False}
+        with patch.object(task_advance, '_d6_snapshot', return_value=d6()), \
+                patch.object(task_advance, '_pr_snapshot', return_value=pr), \
+                patch.object(task_advance, '_review_outcomes', return_value=outcomes), \
+                patch.object(task_advance.active_pm_inbox, 'ack', side_effect=fake_ack):
+            result = task_advance.advance(
+                task_id=TASK, store=store, pr_number=17, github_get=lambda _path: [],
+                run_task_complete_call=complete)
+        self.assertEqual(result['step'], 'RUN_TASK_COMPLETE')
+        self.assertEqual(result['acked'], [event_id(1)])
+
+
+class LineageEventTests(unittest.TestCase):
+    def test_consumed_repair_events_are_acked_after_the_head_moved(self):
+        store = Store(
+            task(review_repair_claims=[
+                repair_claim(REPLACED, state='FAILED'), repair_claim()]),
+            repair_task(events=[event(1, 'DIRECT_D6_DEVELOPER', OLD),
+                                event(2, 'GITHUB', OLD)]),
+            repair_task(REPLACED, events=[event(3, 'DIRECT_D6_DEVELOPER', OLD)]))
+        self.assertEqual(run_ack(store, snapshot=d6(OLD))['acked'], [])
+        self.assertEqual(run_ack(store)['acked'], [event_id(1), event_id(3)])
+        self.assertEqual(store.states(REPAIR), ['ACKED', 'PENDING'])
+
+    def test_a_continuation_repair_on_this_d6_is_consumed(self):
+        member = repair_task(events=[event(1, 'DIRECT_D6_DEVELOPER', OLD)])
+        store = Store(task(), member)
+        add_receipt(store, 'FAIL', OLD)
+        with patch.object(task_submission_cli, '_continuation_repair_members',
+                          return_value=[member]):
+            self.assertEqual(len(run_ack(store)['acked']), 2)
+
+    @staticmethod
+    def correction(earlier_changes=None, **changes):
+        earlier = task(EARLIER, completion_events=[
+            event(1, 'REVIEWER', OLD), event(2, 'EC2_REMOTE_TEST', OLD),
+            event(3, 'REVIEWER', HEAD), event(4, 'GITHUB', OLD)],
+            **(earlier_changes or {}))
+        current = task(continues=EARLIER,
+                       developer={'state': 'DEVELOPER_RESPONDED', 'source_sha': OLD},
+                       **changes)
+        return Store(current, earlier)
+
+    def test_a_correction_takes_over_once_its_answer_moved_the_head(self):
+        store = self.correction()
+        self.assertEqual(run_ack(store, snapshot=d6(OLD))['acked'], [])
+        self.assertEqual(run_ack(store)['acked'], [event_id(1), event_id(2)])
+        self.assertEqual(store.states(EARLIER),
+                         ['ACKED', 'ACKED', 'PENDING', 'PENDING'])
+
+    def test_an_earlier_task_with_another_pr_and_d6_is_not_taken_over(self):
+        store = self.correction(
+            {'completion': {'executor_task_id': 'executor-2'},
+             'published_pr': {'pr': 16}}, published_pr={'pr': 17})
+        for step in ('WAITING_REPAIR', 'CLOSED'):
+            with self.subTest(step=step):
+                self.assertEqual(run_ack(store, step)['acked'], [])
+        self.assertEqual(store.states(EARLIER), ['PENDING'] * 4)
+
+    def test_a_merged_close_leaves_no_event_of_the_lineage_pending(self):
+        for step, changes in (('CLOSED', {}),
+                              ('MERGED', {'merge_attempt': {'state': 'MERGED'}})):
+            with self.subTest(step=step):
+                store = self.correction(
+                    review_repair_claims=[repair_claim(head=HEAD, state='UNKNOWN')],
+                    **changes)
+                store.records[REPAIR] = repair_task(
+                    events=[event(5, 'DIRECT_D6_DEVELOPER', OLD)])
+                store.records[TASK]['completion_events'] = [event(6, 'REVIEWER', HEAD)]
+                result = run_ack(store, step)
+                self.assertEqual(len(result['acked']), 6)
+                for task_id in (TASK, EARLIER, REPAIR):
+                    self.assertEqual(set(store.states(task_id)), {'ACKED'})
+
+    def test_merged_without_a_recorded_merge_attempt_does_not_close(self):
+        store = Store(task(completion_events=[event(1, 'REVIEWER', HEAD)]))
+        self.assertEqual(run_ack(store, 'MERGED')['acked'], [])
+        self.assertEqual(store.states(), ['PENDING'])
+
+    def test_a_rolled_up_root_is_closed_with_its_child(self):
+        for state, expected in (('FAILED_FINAL', []), ('CLOSED', [event_id(1)])):
+            with self.subTest(state=state):
+                store = Store(task(), task(ROOT, completion_events=[
+                    event(1, 'REVIEWER', HEAD)]))
+                result = run_ack(store, 'CLOSED', lineage={
+                    'root': {'task_id': ROOT, 'state': state}})
+                self.assertEqual(result['acked'], expected)
+
+
+class FailClosedTests(unittest.TestCase):
+    def test_another_pm_sessions_events_are_never_touched(self):
+        store = Store(task(review_repair_claims=[repair_claim()]),
+                      repair_task(events=[event(1, 'DIRECT_D6_DEVELOPER', OLD)],
+                                  pm_session_id='pm-other'))
+        self.assertEqual(run_ack(store, 'CLOSED')['acked'], [])
+        self.assertEqual(store.states(REPAIR), ['PENDING'])
+
+    def test_a_failed_ack_is_reported_and_a_repeat_is_idempotent(self):
+        store = Store(task(completion_events=[event(1, 'REVIEWER', OLD)]))
+        before = copy.deepcopy(store.records[TASK]['completion_events'][0])
+        store.refused.add(event_id(1))
+        failed = run_ack(store)
+        self.assertEqual((failed['step'], failed['acked'], failed['codes']),
+                         ('WAITING_REPAIR', [], ['ACK_SKIPPED']))
+        self.assertEqual(store.records[TASK]['completion_events'], [before])
+        store.refused.clear()
+        self.assertEqual(run_ack(store)['acked'], [event_id(1)])
+        self.assertEqual(store.records[TASK]['completion_events'],
+                         [dict(before, state='ACKED')])
+        again = run_ack(store)
+        self.assertEqual((again['acked'], again['codes']), ([], []))
+
+    def test_an_unreadable_repair_record_is_reported(self):
+        store = Store(task(review_repair_claims=[repair_claim()]))
+        add_receipt(store, 'FAIL', OLD)
+        result = run_ack(store)
+        self.assertEqual((result['acked'], result['codes']), ([], ['ACK_SKIPPED']))
+        self.assertEqual(store.states(), ['PENDING'])
+
+
+class RealStoreTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.cwd = self.home / 'repo'
+        self.cwd.mkdir()
+        self.config = self.home / 'claude-config'
+        self.config.mkdir(mode=0o700)
+        environment = patch.dict(os.environ, {
+            'HOME': str(self.home), 'CLAUDE_CONFIG_DIR': str(self.config),
+            'PATH': '/usr/bin:/bin'})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.store = TaskStore(self.home / 'tasks')
+
+    def test_a_superseded_event_is_acked_on_disk_and_a_current_one_stays(self):
+        native = str(uuid.uuid4())
+        transcript = active_pm_inbox.claude_session_file(
+            native, str(self.cwd), {'CLAUDE_CONFIG_DIR': str(self.config)})
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text('{}\n', encoding='utf-8')
+        response = json.dumps({
+            'schema_version': 1, 'summary': 'Active PM plan.',
+            'developer_assignment': {
+                'route': 'codex', 'risk': 'LOW', 'goal': 'Produce a proposal diff.',
+                'acceptance': ['the proposal is recorded']}})
+        record = task_submission_cli.run_task_record_pm(
+            Namespace(stdin_json=True, pm_session_id=native, pm_runtime='claude-code',
+                      pm_cwd=str(self.cwd)),
+            store=self.store, return_record=True,
+            input_stream=io.StringIO(json.dumps({
+                'request': 'Add a bounded test.', 'response': response})))
+        for sequence, source_sha in enumerate((OLD, HEAD)):
+            self.store.record_completion_event(
+                record['task_id'], event_id=event_id(sequence + 1),
+                run_id=record['run_id'], session_id='dev-test-session',
+                source='DIRECT_D6_DEVELOPER', source_sha=source_sha,
+                sequence=sequence, payload_sha256='d' * 64)
+
+        result = task_advance._ack_consumed_events(
+            {'step': 'WAITING_REPAIR', 'codes': []}, record, self.store, d6())
+
+        self.assertEqual((result['acked'], result['codes']), ([event_id(1)], []))
+        stored = self.store.get(record['task_id'])['completion_events']
+        self.assertEqual([item['state'] for item in stored], ['ACKED', 'PENDING'])
+
+
+if __name__ == '__main__':
+    unittest.main()
