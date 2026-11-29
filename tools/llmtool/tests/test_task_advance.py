@@ -4416,7 +4416,8 @@ class TaskAdvanceMergeCurrentMainTests(unittest.TestCase):
             return type('R', (), {'returncode': 0})()
 
         with patch.object(task_advance, '_d6_snapshot', return_value=d6()), \
-             patch.object(task_advance, '_review_outcomes', return_value=[]):
+             patch.object(task_advance, '_review_outcomes', return_value=[]), \
+             patch.object(task_advance, '_fast_forward_installed_checkout'):
             result = task_advance.advance(
                 task_id=record['task_id'], store=Store(), pr_number=17, merge=True,
                 github_get=github_get, merge_gh_runner=gh_runner)
@@ -6666,6 +6667,7 @@ class TaskAdvanceLineageCloseTests(unittest.TestCase):
 
         with patch.object(task_advance, '_d6_snapshot', return_value=d6()), \
              patch.object(task_advance, '_review_outcomes', return_value=[]), \
+             patch.object(task_advance, '_fast_forward_installed_checkout'), \
              patch.object(task_submission_cli, 'lineage_close_merged', side_effect=close):
             return task_advance.advance(task_id=task_id, store=ReviewedStore(), pr_number=17,
                                         merge=True, github_get=github_get,
@@ -7262,6 +7264,7 @@ class SplitVsAdvanceTests(unittest.TestCase):
             return real_gate(*args, **kwargs)
         with patch.object(task_advance, '_d6_snapshot', return_value=d6()), \
              patch.object(task_advance, '_review_outcomes', return_value=[]), \
+             patch.object(task_advance, '_fast_forward_installed_checkout'), \
              patch.object(task_advance, '_merge_main_gate', side_effect=gate):
             result = task_advance.advance(task_id=child, store=store, pr_number=17,
                                           merge=True, github_get=github_get,

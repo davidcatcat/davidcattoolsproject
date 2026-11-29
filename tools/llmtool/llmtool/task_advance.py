@@ -33,6 +33,7 @@ _MERGE_LINEAGE_CODES = {'TASK_LINEAGE_PENDING': 'TASK_LINEAGE_PENDING',
                         'TASK_LINEAGE_PARKED': 'MERGE_ROOT_PARKED',
                         'TASK_LINEAGE_ENDED': 'MERGE_LINEAGE_ENDED',
                         'TASK_LINEAGE_UNKNOWN': 'MERGE_LINEAGE_UNKNOWN'}
+INSTALLED_CHECKOUT_FAST_FORWARD_FAILED = 'INSTALLED_CHECKOUT_FAST_FORWARD_FAILED'
 
 class _PublishRefusal(Exception):
     def __init__(self, code, operation=None, *, message=None, details=None):
@@ -4943,6 +4944,110 @@ def _lineage_after_merge(result, store, task_id, record, *, merged_now=False):
     return result
 
 
+def _installed_checkout_root():
+    """Return the canonical repo root containing the installed llmtool package, or None."""
+    try:
+        import llmtool
+        package_file = Path(llmtool.__file__).resolve()
+        return package_file.parents[3]
+    except (OSError, RuntimeError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def _autoff_run_git(root, args):
+    """Run one git command for post-merge canonical checkout fast-forward."""
+    cmd = ['git', *args]
+    if args and args[0] == 'fetch':
+        try:
+            env = verified_ai_env()
+        except AiIdentityError:
+            return subprocess.CompletedProcess(cmd, 2, stdout='', stderr='')
+        env = dict(env)
+        env['GIT_TERMINAL_PROMPT'] = '0'
+        return subprocess.run(
+            cmd, cwd=str(root), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, check=False, timeout=30, env=env)
+    return subprocess.run(
+        cmd, cwd=str(root), stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, check=False, timeout=30)
+
+
+def _fast_forward_installed_checkout(result, *, repo_root=None, git_runner=None):
+    """Fast-forward the installed canonical checkout to origin/main after merge.
+
+    If the checkout is dirty, not on main, or cannot be fast-forwarded, it
+    changes nothing and appends INSTALLED_CHECKOUT_FAST_FORWARD_FAILED to
+    result['codes'] without altering the merge result or Task state.
+    """
+    def fail():
+        codes = result.setdefault('codes', [])
+        if INSTALLED_CHECKOUT_FAST_FORWARD_FAILED not in codes:
+            codes.append(INSTALLED_CHECKOUT_FAST_FORWARD_FAILED)
+
+    root = _installed_checkout_root() if repo_root is None else repo_root
+    if root is None:
+        fail()
+        return
+    try:
+        root_path = Path(root).resolve()
+    except (OSError, RuntimeError, ValueError):
+        fail()
+        return
+    if not root_path.is_dir():
+        fail()
+        return
+
+    run = _autoff_run_git if git_runner is None else git_runner
+
+    def git_ok(args):
+        try:
+            proc = run(str(root_path), args)
+        except Exception:
+            return None
+        if getattr(proc, 'returncode', 1) != 0:
+            return None
+        stdout = getattr(proc, 'stdout', None)
+        if type(stdout) is bytes:
+            try:
+                return stdout.decode('utf-8')
+            except UnicodeDecodeError:
+                return None
+        if type(stdout) is str:
+            return stdout
+        return ''
+
+    top = git_ok(['rev-parse', '--show-toplevel'])
+    if top is None:
+        fail()
+        return
+    try:
+        if Path(top.strip()).resolve() != root_path:
+            fail()
+            return
+    except (OSError, RuntimeError, ValueError):
+        fail()
+        return
+
+    branch = git_ok(['symbolic-ref', '--quiet', 'HEAD'])
+    if branch is None or branch.strip() != 'refs/heads/main':
+        fail()
+        return
+
+    status = git_ok(['status', '--porcelain'])
+    if status is None or status != '':
+        fail()
+        return
+
+    if git_ok(['fetch', '--quiet', '--no-tags', 'origin', 'main']) is None:
+        fail()
+        return
+    if git_ok(['merge', '--ff-only', 'FETCH_HEAD']) is None:
+        fail()
+        return
+
+
 def _recorded_merge_lineage_close(record, store, task_id, pr_number, github_get):
     """#2491: close an OPEN lineage member whose merge advance already recorded.
 
@@ -5323,6 +5428,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         merge_result.update(task_id=task_id, next=merge_result['step'])
         if merge_result.get('step') == 'MERGED':
             _lineage_after_merge(merge_result, store, task_id, record, merged_now=True)
+            _fast_forward_installed_checkout(merge_result)
         return _ack_consumed_events(merge_result, record, store, d6['result_head'])
     if type(d6) is dict and d6.get('state') == 'D6_BINDING_UNAVAILABLE':
         code = d6.get('code') if type(d6.get('code')) is str else 'D6_BINDING_UNAVAILABLE'

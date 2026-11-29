@@ -192,6 +192,7 @@ class TestTaskAdvanceOwnerException(unittest.TestCase):
         fake_evidence = {"exception_slot": "S2a", "verified_files": ["tools/foo.py"]}
         with patch.object(task_advance, "_d6_snapshot", return_value=_exception_d6(head)), \
              patch.object(owner_exception, "verify", return_value=(None, fake_evidence)), \
+             patch.object(task_advance, "_fast_forward_installed_checkout"), \
              patch.object(task_advance.mac_full_suite, "request_full_suite",
                           return_value=task_advance.mac_full_suite.MAC_FULL_SUITE_DISPATCHED):
             gh_runner = FakeGhRunner()
@@ -326,6 +327,7 @@ class TestTaskAdvanceOwnerException(unittest.TestCase):
         number = 42
 
         with patch.object(task_advance, "_d6_snapshot", return_value=_base_d6(head)), \
+             patch.object(task_advance, "_fast_forward_installed_checkout"), \
              patch.object(task_advance.mac_full_suite, "request_full_suite",
                           return_value=task_advance.mac_full_suite.MAC_FULL_SUITE_DISPATCHED):
             # 1. Ordinary merge without PASS refuses with MERGE_REVIEW_NOT_PASS

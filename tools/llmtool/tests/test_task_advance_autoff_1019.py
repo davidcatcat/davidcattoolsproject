@@ -1,0 +1,232 @@
+"""Tests for post-merge canonical checkout fast-forward in task_advance (#1019)."""
+
+import hashlib
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from llmtool import task_advance, task_submission_cli
+from llmtool.ai_github_exec import AiIdentityError
+from llmtool.task_store import TaskStore, new_id
+
+
+HEAD = 'a' * 40
+MAIN_SHA = 'e' * 40
+CODE = task_advance.INSTALLED_CHECKOUT_FAST_FORWARD_FAILED
+
+
+def _git(cwd, *args):
+    return subprocess.run(
+        ['git', *args], cwd=str(cwd), check=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
+
+
+def _make_record():
+    request = 'Synthetic post-merge auto-fast-forward test task.'
+    task_id, run_id = new_id(), new_id()
+    request_sha = hashlib.sha256(request.encode()).hexdigest()
+    task = task_submission_cli._record(
+        task_id, run_id, 'pm-' + new_id(), 'pm-profile', request,
+        state='PM_RESPONDED', provider_type='openai-compatible', model='pm-model',
+        backend='NO_NATIVE_SESSION_ID_EXPOSED', request_sha=request_sha)
+    task.update(
+        pm_route_binding={'type': 'openai-compatible', 'model': 'pm-model', 'base_url': None},
+        response='PM reply.',
+        completion={'executor_task_id': 'executor-1', 'state': 'WAITING_REVIEW',
+                    'evidence': {'result': {'result_head': HEAD}}},
+        review_dispatch_claim=[{
+            'pr': 17, 'head_sha': HEAD, 'version': 1, 'state': 'COMPLETED',
+            'review_result': {'verdict': 'PASS'}}],
+        completion_events=[{
+            'source': 'REVIEWER', 'source_sha': HEAD, 'version': 1,
+            'outcome': 'REVIEW_PASS'}],
+        review_repair_claims=[])
+    return task
+
+
+def _github_get(path):
+    if path == 'branches/main':
+        return {'commit': {'sha': MAIN_SHA}}
+    if path.startswith('compare/'):
+        return {'status': 'ahead'}
+    if path.startswith('commits/'):
+        return {'total_count': 2, 'check_runs': [
+            {'head_sha': HEAD, 'name': 'check (Linux 3.14)',
+             'status': 'completed', 'conclusion': 'success'},
+            {'head_sha': HEAD, 'name': 'check (macOS 3.13)',
+             'status': 'completed', 'conclusion': 'success'},
+        ]}
+    if path.endswith('/files?per_page=100'):
+        return [{'filename': 'tools/llmtool/llmtool/module.py'}]
+    if path == 'pulls/17':
+        return {'number': 17, 'head': {'sha': HEAD}, 'state': 'open', 'merged': False,
+                'mergeable': True, 'mergeable_state': 'clean', 'labels': [{'name': 'mac-ci'}]}
+    return []
+
+
+class TaskAdvanceAutoFastForwardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.bare = self.root / 'origin.git'
+        self.canonical = self.root / 'canonical'
+        self.pusher = self.root / 'pusher'
+        self.store = TaskStore(self.root / 'tasks')
+
+        _git(self.root, 'init', '--bare', str(self.bare))
+        _git(self.root, 'init', '-b', 'main', str(self.canonical))
+        _git(self.canonical, 'config', 'user.name', 'Test User')
+        _git(self.canonical, 'config', 'user.email', 'test-user@example.invalid')
+        _git(self.canonical, 'config', 'commit.gpgsign', 'false')
+        (self.canonical / 'README.md').write_text('base\n', encoding='utf-8')
+        _git(self.canonical, 'add', 'README.md')
+        _git(self.canonical, 'commit', '-m', 'base')
+        _git(self.canonical, 'remote', 'add', 'origin', str(self.bare))
+        _git(self.canonical, 'push', '-u', 'origin', 'main')
+        self.base_sha = _git(self.canonical, 'rev-parse', 'HEAD').strip()
+
+        _git(self.root, 'clone', str(self.bare), str(self.pusher))
+        _git(self.pusher, 'config', 'user.name', 'Test Pusher')
+        _git(self.pusher, 'config', 'user.email', 'test-pusher@example.invalid')
+        _git(self.pusher, 'config', 'commit.gpgsign', 'false')
+        _git(self.pusher, 'checkout', 'main')
+        (self.pusher / 'merged.txt').write_text('merged change\n', encoding='utf-8')
+        _git(self.pusher, 'add', 'merged.txt')
+        _git(self.pusher, 'commit', '-m', 'merged pr')
+        _git(self.pusher, 'push', 'origin', 'main')
+        self.merged_sha = _git(self.pusher, 'rev-parse', 'HEAD').strip()
+
+    def _run_merge_advance(self, *, merge=True, pr_override=None):
+        task = _make_record()
+        self.store.create(task)
+        task_id = task['task_id']
+        d6 = {'root': str(self.root / 'd6'), 'task_id': 'executor-1', 'result_head': HEAD,
+              'recorded_result_head': HEAD, 'registered_result_head': HEAD, 'dirty': False}
+
+        def gh_get(path):
+            if path == 'pulls/17' and pr_override is not None:
+                return pr_override
+            return _github_get(path)
+
+        def gh_runner(_root, args):
+            return subprocess.CompletedProcess(['gh', *args], 0, b'', b'')
+
+        with patch.object(task_advance, '_d6_snapshot', return_value=d6), \
+             patch.object(task_advance, '_review_outcomes', return_value=[]), \
+             patch.object(task_advance, '_installed_checkout_root', return_value=self.canonical), \
+             patch.object(task_advance, 'verified_ai_env',
+                          return_value=dict(os.environ, GIT_TERMINAL_PROMPT='0')):
+            result = task_advance.advance(
+                task_id=task_id, store=self.store, pr_number=17, merge=merge,
+                github_get=gh_get, merge_gh_runner=gh_runner)
+        return result, self.store.get(task_id)
+
+    def test_merge_success_fast_forwards_canonical_checkout_to_main(self):
+        result, stored = self._run_merge_advance()
+        self.assertEqual(result['step'], 'MERGED')
+        self.assertEqual(result['next'], 'MERGED')
+        self.assertEqual(result['codes'], [])
+        self.assertEqual(stored['merge_attempt']['state'], 'MERGED')
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.merged_sha)
+        self.assertEqual((self.canonical / 'merged.txt').read_text(encoding='utf-8'),
+                         'merged change\n')
+
+    def test_dirty_checkout_changes_nothing_and_keeps_merge_success(self):
+        (self.canonical / 'README.md').write_text('local edit\n', encoding='utf-8')
+        (self.canonical / 'untracked.txt').write_text('keep me\n', encoding='utf-8')
+
+        result, stored = self._run_merge_advance()
+        self.assertEqual(result['step'], 'MERGED')
+        self.assertEqual(result['next'], 'MERGED')
+        self.assertEqual(result['codes'], [CODE])
+        self.assertEqual(stored['merge_attempt']['state'], 'MERGED')
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
+        self.assertEqual((self.canonical / 'README.md').read_text(encoding='utf-8'),
+                         'local edit\n')
+        self.assertEqual((self.canonical / 'untracked.txt').read_text(encoding='utf-8'),
+                         'keep me\n')
+        self.assertFalse((self.canonical / 'merged.txt').exists())
+
+    def test_wrong_branch_and_detached_head_change_nothing(self):
+        _git(self.canonical, 'checkout', '-b', 'feature/local')
+        result, stored = self._run_merge_advance()
+        self.assertEqual(result['step'], 'MERGED')
+        self.assertEqual(result['codes'], [CODE])
+        self.assertEqual(stored['merge_attempt']['state'], 'MERGED')
+        self.assertEqual(_git(self.canonical, 'symbolic-ref', '--short', 'HEAD').strip(),
+                         'feature/local')
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'main').strip(), self.base_sha)
+
+        _git(self.canonical, 'checkout', '--detach', self.base_sha)
+        detached_result, detached_stored = self._run_merge_advance()
+        self.assertEqual(detached_result['step'], 'MERGED')
+        self.assertEqual(detached_result['codes'], [CODE])
+        self.assertEqual(detached_stored['merge_attempt']['state'], 'MERGED')
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
+
+    def test_diverged_main_not_fast_forwardable_changes_nothing(self):
+        (self.canonical / 'local_only.txt').write_text('diverged\n', encoding='utf-8')
+        _git(self.canonical, 'add', 'local_only.txt')
+        _git(self.canonical, 'commit', '-m', 'local diverged commit')
+        diverged_sha = _git(self.canonical, 'rev-parse', 'HEAD').strip()
+
+        result, stored = self._run_merge_advance()
+        self.assertEqual(result['step'], 'MERGED')
+        self.assertEqual(result['codes'], [CODE])
+        self.assertEqual(stored['merge_attempt']['state'], 'MERGED')
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), diverged_sha)
+        self.assertFalse((self.canonical / 'merged.txt').exists())
+        self.assertEqual(_git(self.canonical, 'status', '--porcelain'), '')
+
+    def test_command_failure_reports_fixed_code_and_preserves_merge_state(self):
+        def failing_runner(_root, _args):
+            raise OSError('git unavailable')
+
+        outcome = {'step': 'MERGED', 'codes': []}
+        task_advance._fast_forward_installed_checkout(
+            outcome, repo_root=self.canonical, git_runner=failing_runner)
+        self.assertEqual(outcome['step'], 'MERGED')
+        self.assertEqual(outcome['codes'], [CODE])
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
+
+        # AiIdentityError on fetch also fails closed without changing the merge result.
+        with patch.object(task_advance, '_installed_checkout_root', return_value=self.canonical), \
+             patch.object(task_advance, 'verified_ai_env',
+                          side_effect=AiIdentityError('GITHUB_AI_IDENTITY_INVALID')):
+            outcome_id = {'step': 'MERGED', 'codes': []}
+            task_advance._fast_forward_installed_checkout(outcome_id)
+        self.assertEqual(outcome_id['codes'], [CODE])
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
+
+        # Non-zero return code from git merge --ff-only reports the fixed code.
+        def non_zero_merge(root, args):
+            if args[:1] == ['merge']:
+                return subprocess.CompletedProcess(['git', *args], 1, '', 'cannot ff')
+            return subprocess.run(
+                ['git', *args], cwd=root, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+
+        outcome_rc = {'step': 'MERGED', 'codes': []}
+        task_advance._fast_forward_installed_checkout(
+            outcome_rc, repo_root=self.canonical, git_runner=non_zero_merge)
+        self.assertEqual(outcome_rc['codes'], [CODE])
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
+
+    def test_refused_merge_does_not_fast_forward_checkout(self):
+        refused_pr = {'number': 17, 'head': {'sha': HEAD}, 'state': 'open', 'merged': False,
+                      'mergeable': False, 'mergeable_state': 'dirty',
+                      'labels': [{'name': 'mac-ci'}]}
+        result, stored = self._run_merge_advance(pr_override=refused_pr)
+        self.assertEqual(result['step'], 'MERGE_REFUSED')
+        self.assertNotIn(CODE, result['codes'])
+        self.assertNotIn('merge_attempt', stored)
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
+
+
+if __name__ == '__main__':
+    unittest.main()
