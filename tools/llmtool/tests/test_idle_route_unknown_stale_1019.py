@@ -28,11 +28,27 @@ LIMIT = stale_fixture.LIMIT
 UNKNOWN = 'DEVELOPER_OUTCOME_UNKNOWN'
 
 
+def _execution(**changes):
+    """A stored execution shape for the synthetic outcome-unknown run."""
+    execution = {
+        'status': 'FAILED', 'native_session_id': None, 'process_exit_code': 1,
+        'stdout_sha256': None, 'elapsed_ms': None, 'cleanup_status': 'UNKNOWN',
+        'usage_source': 'UNKNOWN', 'source_bytes': None,
+        'source_file_count': None, 'source_manifest_sha256': None,
+    }
+    execution.update(changes)
+    return execution
+
+
 class _UnknownCase(stale_fixture._StaleCase):
     def _unknown(self, profile='codex', *, timeout=TIMEOUT, **changes):
         """An outcome-unknown run created now, with its own recorded timeout."""
         task_id, developer = self._run(profile, timeout=timeout)
-        developer.update(state=UNKNOWN, **changes)
+        execution = changes.pop('execution', None)
+        developer.update(state=UNKNOWN,
+                         provider_type=fixture.PROFILES[profile][2],
+                         error_code='SYNTHETIC_OUTCOME_UNKNOWN',
+                         execution=_execution(**(execution or {})), **changes)
         self._write_developer(task_id, developer)
         return task_id, developer
 
