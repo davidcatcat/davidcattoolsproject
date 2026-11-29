@@ -57,7 +57,8 @@ class _Store:
 
     def __init__(self):
         self.data = {'record_sha256': 'c' * 64, 'task_id': TASK, 'run_id': 'e' * 32,
-                     'task_binding': {'contract_digest': 'd' * 64}}
+                     'task_binding': {'contract_digest': 'd' * 64},
+                     **dispatch_fixtures._test_gate_evidence()}
 
     def get(self, task_id):
         assert task_id == TASK
@@ -123,6 +124,8 @@ class _CardsCase(unittest.TestCase):
         with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='')), \
+                patch.object(review_dispatch.task_completion, '_github_get',
+                             side_effect=dispatch_fixtures._stub_pr_github_get(HEAD)), \
                 patch.object(review_dispatch, '_resolve_github_login',
                              return_value='reviewer-user'), \
                 patch.object(review_dispatch.role_config, 'resolve_role',

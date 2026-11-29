@@ -60,6 +60,29 @@ def _stub_review_rules(_repo_root):
     return _STUB_RULES_PREFIX, _STUB_RULES_SHA256
 
 
+def _test_gate_evidence(executor_task='executor-d6', heads=(HEAD,)):
+    return {
+        'completion': {'executor_task_id': executor_task},
+        'remote_test_outcomes': [
+            {'result': 'ADMISSION_DENIED', 'code': 'MODULE_NOT_ADMITTED',
+             'executor_task': executor_task, 'sha': sha, 'modules': []}
+            for sha in heads
+        ],
+    }
+
+
+def _stub_pr_github_get(head=HEAD):
+    def get(path):
+        if path.endswith('/files?per_page=100'):
+            return [{'filename': 'src/module.py', 'status': 'modified'}]
+        if path.startswith('pulls/'):
+            number = int(path.split('/', 1)[1])
+            return {'number': number, 'head': {'sha': head},
+                    'state': 'open', 'merged': False, 'changed_files': 1}
+        return []
+    return get
+
+
 def setUpModule():
     review_trust_fixture.start_module()
     # #1705: verdict-post receipts go to a module temp directory, and no test
@@ -109,6 +132,7 @@ class ReviewDispatchTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.store = DurableFakeStore(Path(self.temp.name) / 'task.json')
+        self.store.data.update(_test_gate_evidence())
         self.executor = SimpleNamespace(root='/repo/worktree', common_dir='/repo/.git')
         self.preflight = (TASK, self.executor, HEAD, 'd' * 40, 'claude-reviewer')
         self.created, self.sent, self.bound = [], [], []
@@ -120,6 +144,11 @@ class ReviewDispatchTests(unittest.TestCase):
                 if role == 'reviewer' else self.real_resolve_role(role)))
         self.reviewer_role_patch.start()
         self.addCleanup(self.reviewer_role_patch.stop)
+        self.github_get_patch = patch.object(
+            review_dispatch.task_completion, '_github_get',
+            side_effect=_stub_pr_github_get())
+        self.github_get_patch.start()
+        self.addCleanup(self.github_get_patch.stop)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -783,12 +812,16 @@ class ReviewDispatchTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
 
     def test_new_head_and_version_get_a_separate_one_shot_claim(self):
+        self.store.data.update(_test_gate_evidence(heads=(HEAD, 'e' * 40)))
+
         def dispatch(head, version):
             executor = self.executor
             preflight = (TASK, executor, head, 'd' * 40, 'claude-reviewer')
             with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                     patch.object(review_dispatch.worker_dispatch, 'evaluate',
                                  return_value=SimpleNamespace(allowed=True, reason_code='')), \
+                    patch.object(review_dispatch.task_completion, '_github_get',
+                                 side_effect=_stub_pr_github_get(head)), \
                     patch.object(review_dispatch, '_resolve_github_login',
                                  return_value='reviewer-user'):
                 return review_dispatch.dispatch_review(
@@ -808,12 +841,20 @@ class ReviewDispatchTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 0)
 
     def test_used_version_on_another_head_is_refused_and_names_next_free_version(self):
+        self.store.data.update(_test_gate_evidence(
+            heads=(HEAD, 'c' * 40, 'd' * 40, 'e' * 40)))
+        self.store.data['remote_test_outcomes'].extend(
+            _test_gate_evidence('executor-other', heads=('c' * 40,))['remote_test_outcomes'])
+
         def dispatch(head, version, pr_number=42, executor_task='executor-d6'):
             executor = self.executor
             preflight = (TASK, executor, head, 'd' * 40, 'claude-reviewer')
+            self.store.data['completion'] = {'executor_task_id': executor_task}
             with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                     patch.object(review_dispatch.worker_dispatch, 'evaluate',
                                  return_value=SimpleNamespace(allowed=True, reason_code='')), \
+                    patch.object(review_dispatch.task_completion, '_github_get',
+                                 side_effect=_stub_pr_github_get(head)), \
                     patch.object(review_dispatch, '_resolve_github_login',
                                  return_value='reviewer-user'):
                 return review_dispatch.dispatch_review(
@@ -1774,6 +1815,8 @@ class RealTaskStoreReviewClaimTests(unittest.TestCase):
             with patch.object(review_dispatch, '_preflight', side_effect=preflights), \
                     patch.object(review_dispatch.worker_dispatch, 'evaluate',
                                  return_value=SimpleNamespace(allowed=True, reason_code='')), \
+                    patch.object(review_dispatch.task_completion, '_github_get',
+                                 side_effect=_stub_pr_github_get()), \
                     patch.object(review_dispatch, '_resolve_github_login',
                                  return_value='reviewer-user'), \
                     patch.object(review_dispatch.task_completion, 'read_d6_registration',
@@ -1786,6 +1829,9 @@ class RealTaskStoreReviewClaimTests(unittest.TestCase):
                         'thread_id': '0123456789abcdef', 'review_text': review_text,
                         'verdict': 'PASS'}))
 
+        self.store.compare_and_update(
+            self.task_id, expected={'record_sha256': task['record_sha256']},
+            **_test_gate_evidence())
         first = invoke(self.store, [preflight, preflight])
         reopened = task_store.TaskStore(Path(self.temp.name).resolve())
         second = invoke(reopened, [preflight])
@@ -1811,6 +1857,8 @@ class RealTaskStoreReviewClaimTests(unittest.TestCase):
             with patch.object(review_dispatch, '_preflight', side_effect=preflights), \
                     patch.object(review_dispatch.worker_dispatch, 'evaluate',
                                  return_value=SimpleNamespace(allowed=True, reason_code='')), \
+                    patch.object(review_dispatch.task_completion, '_github_get',
+                                 side_effect=_stub_pr_github_get()), \
                     patch.object(review_dispatch, '_resolve_github_login',
                                  return_value='reviewer-user'), \
                     patch.object(review_dispatch.task_completion, 'read_d6_registration',
@@ -1823,6 +1871,9 @@ class RealTaskStoreReviewClaimTests(unittest.TestCase):
                         'thread_id': '0123456789abcdef', 'review_text': review_text,
                         'verdict': 'PASS'}))
 
+        self.store.compare_and_update(
+            self.task_id, expected={'record_sha256': self.store.get(self.task_id)['record_sha256']},
+            **_test_gate_evidence())
         first = invoke(self.store, [preflight, preflight])
         reopened = task_store.TaskStore(Path(self.temp.name).resolve())
         second = invoke(reopened, [preflight])
@@ -1855,9 +1906,14 @@ class RealTaskStoreReviewClaimTests(unittest.TestCase):
                 raw, task_id=self.task_id, run_id=run_id,
                 contract_digest=digest, head=HEAD)
 
+        self.store.compare_and_update(
+            self.task_id, expected={'record_sha256': task['record_sha256']},
+            **_test_gate_evidence())
         with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='')), \
+                patch.object(review_dispatch.task_completion, '_github_get',
+                             side_effect=_stub_pr_github_get()), \
                 patch.object(review_dispatch, '_resolve_github_login',
                              return_value='reviewer-user'), \
                 patch.object(review_dispatch.task_completion, 'read_d6_registration',
@@ -2124,6 +2180,10 @@ class ReviewRefusalReceiptTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.store_dir = Path(self.temp.name).resolve() / 'tasks'
         self.store, self.task_id = _real_store(self.store_dir)
+        current = self.store.get(self.task_id)
+        self.store.compare_and_update(
+            self.task_id, expected={'record_sha256': current['record_sha256']},
+            **_test_gate_evidence())
         self.receipt_dir = self.store_dir.parent / 'review-refusals'
         self.executor = SimpleNamespace(root='/repo/executor', common_dir='/repo/.git')
         self.reviewer = SimpleNamespace(root='/repo/reviewer')
@@ -2138,6 +2198,8 @@ class ReviewRefusalReceiptTests(unittest.TestCase):
         with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='')), \
+                patch.object(review_dispatch.task_completion, '_github_get',
+                             side_effect=_stub_pr_github_get(head)), \
                 patch.object(review_dispatch, '_resolve_github_login',
                              return_value='reviewer-user'), \
                 patch.object(review_dispatch.task_completion, 'read_d6_registration',
@@ -2435,6 +2497,8 @@ class ReviewRefusalReceiptTests(unittest.TestCase):
         with patch.object(review_dispatch, '_preflight', side_effect=[preflight_first, preflight_moved]), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='')), \
+                patch.object(review_dispatch.task_completion, '_github_get',
+                             side_effect=_stub_pr_github_get()), \
                 patch.object(review_dispatch, '_resolve_github_login',
                              return_value='reviewer-user'), \
                 patch.object(review_dispatch.task_completion, 'read_d6_registration',
@@ -2897,7 +2961,8 @@ class AgyReviewerTests(unittest.TestCase):
         store = DurableFakeStore(Path(temp.name) / 'task.json')
         store.data.update({'developer': {'provider_profile': 'codex'},
                            'run_id': 'c' * 32,
-                           'task_binding': {'contract_digest': 'd' * 64}})
+                           'task_binding': {'contract_digest': 'd' * 64},
+                           **_test_gate_evidence()})
         executor = SimpleNamespace(root='/repo/worktree', common_dir='/repo/.git')
         preflight = (TASK, executor, HEAD, 'd' * 40, 'agy-reviewer')
         created, bound, runner_args = [], [], []
@@ -2911,6 +2976,8 @@ class AgyReviewerTests(unittest.TestCase):
         reviewer = SimpleNamespace(root='/repo/reviewer-d6')
         with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate', return_value=gate), \
+                patch.object(review_dispatch.task_completion, '_github_get',
+                             side_effect=_stub_pr_github_get()), \
                 patch.object(review_dispatch, '_resolve_github_login',
                              return_value='reviewer-user'), \
                 patch.object(review_dispatch.role_config, 'resolve_role',

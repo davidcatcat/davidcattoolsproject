@@ -83,7 +83,9 @@ def _make_store(root, *, provider_profile='codex', claims=None):
             'usage': None, 'error_code': None, 'created_at': stamp,
             **({'owner_assignment_ref': None} if provider_profile == 'agy' else {}),
         },
-        'pm_assignment': None, 'completion': None,
+        'pm_assignment': None, 'completion': {'executor_task_id': EXECUTOR},
+        'remote_test_outcomes': [{'result': 'ADMISSION_DENIED', 'code': 'MODULE_NOT_ADMITTED',
+                                  'executor_task': EXECUTOR, 'sha': HEAD, 'modules': []}],
     }
     if claims is not None:
         record['review_dispatch_claim'] = claims
@@ -143,6 +145,12 @@ class DispatchUnknownClaimReasonTests(unittest.TestCase):
         with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='')), \
+                patch.object(review_dispatch.task_completion, '_github_get',
+                             side_effect=lambda path: (
+                                 [{'filename': 'src/module.py', 'status': 'modified'}]
+                                 if path.endswith('/files?per_page=100') else
+                                 {'number': PR, 'head': {'sha': HEAD}, 'state': 'open',
+                                  'merged': False, 'changed_files': 1})), \
                 patch.object(review_dispatch, '_resolve_github_login',
                              return_value='reviewer-user'), \
                 patch.object(review_dispatch, '_review_rules',
@@ -175,6 +183,12 @@ class DispatchUnknownClaimReasonTests(unittest.TestCase):
                        else {'return_value': SimpleNamespace(allowed=True, reason_code='')})
         with patch.object(review_dispatch, '_preflight', side_effect=preflights), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate', **eval_kwargs), \
+                patch.object(review_dispatch.task_completion, '_github_get',
+                             side_effect=lambda path: (
+                                 [{'filename': 'src/module.py', 'status': 'modified'}]
+                                 if path.endswith('/files?per_page=100') else
+                                 {'number': PR, 'head': {'sha': HEAD}, 'state': 'open',
+                                  'merged': False, 'changed_files': 1})), \
                 patch.object(review_dispatch, '_resolve_github_login',
                              return_value='reviewer-user'), \
                 patch.object(review_dispatch, '_review_rules',

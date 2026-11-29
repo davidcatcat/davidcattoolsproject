@@ -92,7 +92,14 @@ class SessionAIIdentityTests(unittest.TestCase):
         fake_executor = type('Executor', (), {'common_dir': str(self.tmp_path / 'common')})()
 
         fake_store = type('Store', (), {
-            'get': lambda self, tid: {'record_sha256': 'sha-1'},
+            'get': lambda self, tid: {
+                'record_sha256': 'sha-1',
+                'completion': {'executor_task_id': 'exec-1'},
+                'remote_test_outcomes': [{'result': 'ADMISSION_DENIED',
+                                          'code': 'MODULE_NOT_ADMITTED',
+                                          'executor_task': 'exec-1',
+                                          'sha': 'head-1', 'modules': []}],
+            },
             'compare_and_update': lambda self, tid, **kw: True,
         })()
 
@@ -105,6 +112,12 @@ class SessionAIIdentityTests(unittest.TestCase):
                           lambda *args, **kwargs: (None, fake_executor, 'head-1', 'base-1', 'claude-reviewer')), \
              patch.object(review_dispatch, '_policy',
                           lambda *args, **kwargs: type('Gate', (), {'allowed': True})()), \
+             patch.object(review_dispatch.task_completion, '_github_get',
+                          side_effect=lambda path: (
+                              [{'filename': 'src/module.py', 'status': 'modified'}]
+                              if path.endswith('/files?per_page=100') else
+                              {'number': 1, 'head': {'sha': 'head-1'}, 'state': 'open',
+                               'merged': False, 'changed_files': 1})), \
              patch.object(review_dispatch.role_config, 'resolve_role',
                           lambda role, **kwargs: {'config_dir': fake_config_dir, 'source': 'roles', 'account': 'acc-1'}), \
              patch.object(review_dispatch, '_resolve_github_login',

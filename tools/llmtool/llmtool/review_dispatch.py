@@ -79,7 +79,9 @@ _PRE_START_DISPATCH_CODES = frozenset((
     'REVIEWER_NOT_ALLOWED', 'OWNER_PAUSED', 'OWNER_ASSIGNMENT_REQUIRED',
     'REVIEW_PROMPT_PR_HEAD_MISMATCH', 'REVIEW_PROMPT_PR_UNAVAILABLE',
     'REVIEW_PROMPT_D6_UNAVAILABLE', 'REVIEW_PROMPT_EXECUTOR_DIRTY',
-    'REVIEW_PROMPT_EXECUTOR_HEAD_MISMATCH', 'REVIEW_PROMPT_BINDING_MISSING'))
+    'REVIEW_PROMPT_EXECUTOR_HEAD_MISMATCH', 'REVIEW_PROMPT_BINDING_MISSING',
+    'REVIEW_REMOTE_TEST_REQUIRED'))
+REVIEW_REMOTE_TEST_REQUIRED = 'REVIEW_REMOTE_TEST_REQUIRED'
 _QUOTA_OR_USAGE_LIMIT_RE = re.compile(
     r'(?:\b(?:rate[ -]?limit|usage[ -]?limit|quota|too many requests|'
     r'resource[_ -]?exhausted)\b|(?:status|code|http|error)\s*[:=]?\s*429\b)',
@@ -2252,6 +2254,37 @@ def _refuse_version_used(claims, *, executor_task, pr_number, version, kind, mes
     _refuse('REVIEW_DISPATCH_VERSION_USED', message.format(next_version=next_version))
 
 
+def _pre_review_test_gate(task, pr_number, head, *, github_get=None):
+    """Refuse a new formal review unless task_advance would allow it on test evidence."""
+    from . import task_advance
+    get = task_completion._github_get if github_get is None else github_get
+    try:
+        if type(task) is not dict:
+            _refuse(REVIEW_REMOTE_TEST_REQUIRED)
+        if task_advance._pr_docs_only(pr_number, head, get):
+            return
+        pr = task_advance._pr_snapshot(pr_number, get)
+        if type(pr) is not dict:
+            _refuse(REVIEW_REMOTE_TEST_REQUIRED)
+        pr_test_modules, pr_test_modules_code = task_advance._pr_changed_test_modules(
+            pr_number, head, get, pr)
+        if pr_test_modules_code is not None or pr_test_modules is None:
+            _refuse(REVIEW_REMOTE_TEST_REQUIRED)
+        d6 = {'result_head': head}
+        related = {'repair_claims': task.get('review_repair_claims', [])}
+        action = task_advance._pre_review_action(
+            task, d6, pr, related, head, docs_only=False,
+            extra_modules=pr_test_modules)
+    except LLMToolError as exc:
+        if getattr(exc, 'review_dispatch_code', None) == REVIEW_REMOTE_TEST_REQUIRED:
+            raise
+        _refuse(REVIEW_REMOTE_TEST_REQUIRED)
+    except Exception:
+        _refuse(REVIEW_REMOTE_TEST_REQUIRED)
+    if action != 'DISPATCH_REVIEW':
+        _refuse(REVIEW_REMOTE_TEST_REQUIRED)
+
+
 def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                     create_d6=None, dispatch_session=None, bind_session=None,
                     prompt_renderer=None, codex_runner=None, agy_runner=None,
@@ -2345,6 +2378,7 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             version=version, kind=kind,
             message=f'Review version {version} is already used for PR {pr_number} '
                     'on another head; use version {next_version}.')
+    _pre_review_test_gate(task, pr_number, head)
     reviewer_role = _resolve_reviewer_role(reviewer_key)
     config_dir = reviewer_role['config_dir'] if reviewer_role is not None else None
     # #1777 (CWE-863): the Claude Reviewer never runs under another provider's

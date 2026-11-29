@@ -49,6 +49,7 @@ class ReviewBindFailureReasonDispatchTests(unittest.TestCase):
 
     def _dispatch_with_bind_error(self, exc):
         store = trd.DurableFakeStore(Path(self.temp.name) / f'task_{id(exc)}.json')
+        store.data.update(trd._test_gate_evidence())
         executor = SimpleNamespace(root='/repo/worktree', common_dir='/repo/.git')
         preflight = (trd.TASK, executor, trd.HEAD, 'd' * 40, 'claude-reviewer')
         with patch.object(
@@ -57,6 +58,8 @@ class ReviewBindFailureReasonDispatchTests(unittest.TestCase):
              patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
              patch.object(review_dispatch.worker_dispatch, 'evaluate',
                           return_value=SimpleNamespace(allowed=True, reason_code='')), \
+             patch.object(review_dispatch.task_completion, '_github_get',
+                          side_effect=trd._stub_pr_github_get()), \
              patch.object(review_dispatch, '_resolve_github_login', return_value='reviewer-user'):
             def _bind(**_kw):
                 raise exc

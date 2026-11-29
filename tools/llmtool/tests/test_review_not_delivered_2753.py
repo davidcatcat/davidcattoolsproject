@@ -132,6 +132,10 @@ class DispatchReviewNotDeliveredStoreTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
 
     def _run_dispatch_review(self, store, task_id, receipt):
+        current = store.get(task_id)
+        store.compare_and_update(
+            task_id, expected={'record_sha256': current['record_sha256']},
+            **trd._test_gate_evidence())
         executor = SimpleNamespace(root='/repo/worktree', common_dir='/repo/.git')
         preflight = (store.get(task_id), executor, trd.HEAD, 'd' * 40, 'claude-reviewer')
         bind_mock = Mock()
@@ -143,6 +147,8 @@ class DispatchReviewNotDeliveredStoreTests(unittest.TestCase):
              patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
              patch.object(review_dispatch.worker_dispatch, 'evaluate',
                           return_value=SimpleNamespace(allowed=True, reason_code='')), \
+             patch.object(review_dispatch.task_completion, '_github_get',
+                          side_effect=trd._stub_pr_github_get()), \
              patch.object(review_dispatch, '_resolve_github_login', return_value='reviewer-user'), \
              patch.object(review_dispatch, '_review_model', return_value='claude-sonnet-4-6'), \
              patch.object(review_dispatch, '_admit_review_model', return_value='claude-sonnet-4-6'), \
