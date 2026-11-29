@@ -73,6 +73,30 @@ class ProjectIdentityTest(unittest.TestCase):
         }
         self.assertTrue(verify_repository_identity(recorded, _observed(slug="example/project")))
 
+    def test_verify_repository_identity_invalid_recorded_schema(self) -> None:
+        observed = _observed()
+        invalid_recorded_cases = [
+            None,
+            {},
+            _recorded(host="github.example.invalid"),
+            _recorded(host=""),
+            _recorded(repository_id=0),
+            _recorded(repository_id=True),
+            _recorded(slug="invalid slug"),
+            _recorded(slug="example/.."),
+            _recorded(canonical_device=-1),
+            {
+                "host": "github.com",
+                "repository_id": 101,
+                "slug": "Example/Project",
+                "canonical_root": None,
+                "git_dir": {"device": 10, "inode": 201},
+            },
+        ]
+        for recorded in invalid_recorded_cases:
+            with self.subTest(recorded=recorded):
+                self._assert_error("TRUST_SCHEMA_INVALID", verify_repository_identity, recorded, observed)
+
     def test_verify_repository_identity_root_stale_n22(self) -> None:
         recorded = _recorded()
         stale_cases = [

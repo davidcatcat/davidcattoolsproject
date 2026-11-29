@@ -36,8 +36,43 @@ def _validate_int(value: object, minimum: int, code: str) -> int:
 
 
 def _validate_slug(value: object, code: str) -> str:
-    if (type(value) is not str or trust._SLUG.fullmatch(value) is None or
-            value.split("/", 1)[1] in (".", "..")):
+    payload = {
+        "schema_version": 1,
+        "canonical_root": "/a",
+        "workspace_root": "/b",
+        "tasks_root": "/c",
+        "repository": {
+            "slug": value,
+            "allowed_origins": [f"https://github.com/{value}.git"] if type(value) is str else [],
+            "approval_refs": {
+                "reviewer_host_policy_issue": 1,
+                "worker_dispatch_issue": 1,
+                "worker_dispatch_evidence_pr": 1,
+                "retain_release_issues": [1],
+            },
+        },
+        "ci_trust": {
+            "mode": "github-hosted",
+            "github_actions_app_id": 15368,
+            "workflows": [
+                {
+                    "path": ".github/workflows/ci.yml",
+                    "name": "ci",
+                    "runner_names": None,
+                    "runner_labels": ["ubuntu-latest"],
+                    "code_check": "code",
+                    "docs_check": "docs",
+                }
+            ],
+            "not_run_checks": [],
+        },
+        "tools": {"git": None, "gh_path": None, "lsof": None},
+    }
+    try:
+        trust._validate_schema(payload)
+    except TrustError:
+        raise TrustError(code) from None
+    if type(value) is not str:
         raise TrustError(code)
     return value
 
