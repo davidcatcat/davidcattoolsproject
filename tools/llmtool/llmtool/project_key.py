@@ -51,32 +51,36 @@ def _ascii_case_fold(value):
     return value.lower()
 
 
-def check_key_collision(key, registered_keys=(), entry_names=()):
+def check_key_collision(key, registered_keys=(), entry_names=(), existing=False):
     """Refuse ``key`` with :data:`PROJECT_KEY_COLLISION` on a case-folded
-    collision against any registered key or any entry name under the
-    projects directory, orphan entries included.
+    collision.
 
-    A key that already has its own entry is accepted only when that entry
-    equals it byte for byte and no other entry is a case-folded twin.
+    For a new key (``existing`` is false, the default) the check refuses
+    when the key equals, after ASCII case folding, any registered key or
+    any entry name under the projects directory, orphan entries included.
+
+    For an existing key (``existing`` is true) the check refuses unless
+    the key's own entry equals it byte for byte and no other entry is a
+    case-folded twin; registered keys are not consulted in that mode.
+
     ``registered_keys`` and ``entry_names`` are inputs; no filesystem
     access is made. Returns ``True`` when the key is collision-free.
     """
-    folded_key = _ascii_case_fold(key)
+    folded = _ascii_case_fold(key)
+    if existing:
+        # The key's own entry must be present, equal to the key byte for
+        # byte, and unique: any second case-folded twin is a collision.
+        matches = [name for name in entry_names
+                   if _ascii_case_fold(name) == folded]
+        if len(matches) != 1 or matches[0] != key:
+            raise ProjectKeyError(PROJECT_KEY_COLLISION)
+        return True
     for name in tuple(registered_keys):
-        if _ascii_case_fold(name) == folded_key:
+        if _ascii_case_fold(name) == folded:
             raise ProjectKeyError(PROJECT_KEY_COLLISION)
-    names = list(entry_names)
-    for index, name in enumerate(names):
-        if _ascii_case_fold(name) != folded_key:
-            continue
-        if key != name:
-            # Case-folded twin that is not the key's own entry.
+    for name in entry_names:
+        if _ascii_case_fold(name) == folded:
             raise ProjectKeyError(PROJECT_KEY_COLLISION)
-        # The key's own entry: refused if any other entry is a case-folded
-        # twin of it.
-        for other in names[:index] + names[index + 1:]:
-            if _ascii_case_fold(other) == folded_key and other != key:
-                raise ProjectKeyError(PROJECT_KEY_COLLISION)
     return True
 
 

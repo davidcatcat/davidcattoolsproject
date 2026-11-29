@@ -75,7 +75,7 @@ class KeyCheckTests(unittest.TestCase):
         self.assertEqual(check_key("abc"), "abc")
 
     def test_error_carries_code_not_value(self):
-        sentinel = "secret-shape-value"
+        sentinel = "bad value\n"
         with self.assertRaises(ProjectKeyError) as caught:
             check_key(sentinel)
         self.assertEqual(caught.exception.code, PROJECT_KEY_INVALID)
@@ -116,16 +116,29 @@ class CollisionCheckTests(unittest.TestCase):
         self.assert_refuses_collision("abc", entry_names=("AbC", "aBc"))
         self.assert_refuses_collision("abc", entry_names=("ABC", "abc"))
 
-    def test_own_entry_byte_for_byte_accepts(self):
-        self.assertIs(check_key_collision("abc", entry_names=("abc",)), True)
-        self.assertIs(
-            check_key_collision(
-                "abc", registered_keys=("other",), entry_names=("abc",)), True)
+    def test_existing_key_own_entry_byte_for_byte_accepts(self):
+        self.assertIs(check_key_collision("abc", entry_names=("abc",),
+                                          existing=True), True)
+        self.assertIs(check_key_collision(
+            "abc", registered_keys=("other",), entry_names=("abc",),
+            existing=True), True)
 
-    def test_own_entry_refused_when_other_entry_is_case_twin(self):
-        self.assert_refuses_collision("abc", entry_names=("abc", "AbC"))
-        self.assert_refuses_collision("abc", entry_names=("AbC", "abc"))
-        self.assert_refuses_collision("abc", entry_names=("abc", "abc"))
+    def test_existing_key_refused_when_other_entry_is_case_twin(self):
+        self.assert_refuses_collision(
+            "abc", entry_names=("abc", "AbC"), existing=True)
+        self.assert_refuses_collision(
+            "abc", entry_names=("AbC", "abc"), existing=True)
+        self.assert_refuses_collision(
+            "abc", entry_names=("abc", "abc"), existing=True)
+
+    def test_existing_key_refused_when_entry_differs_only_in_case(self):
+        self.assert_refuses_collision("abc", entry_names=("ABC",), existing=True)
+        self.assert_refuses_collision("ABC", entry_names=("abc",), existing=True)
+
+    def test_existing_key_refused_when_entry_missing(self):
+        self.assert_refuses_collision("abc", entry_names=(), existing=True)
+        self.assert_refuses_collision("abc", entry_names=("other",),
+                                      existing=True)
 
     def test_inputs_are_treated_as_data_no_filesystem_access(self):
         # Entry names may be any string, including names of existing files
