@@ -1,0 +1,89 @@
+"""Strict A13.1 project-key checks for the registration trust registry.
+
+Implements the design's two pre-join gates (registration-trust design,
+sections 2.1 and 6.1; cases N1 and N2). A key must pass both checks before
+it may be joined to a path. The raw key is checked: it is never trimmed,
+case-folded or normalized. No filesystem access is made; registered keys
+and entry names are caller-supplied inputs.
+"""
+
+from __future__ import annotations
+
+import re
+
+PROJECT_KEY_INVALID = "PROJECT_KEY_INVALID"
+PROJECT_KEY_COLLISION = "PROJECT_KEY_COLLISION"
+
+_MAX_KEY_LENGTH = 64
+# Whole-string match: only lowercase ASCII letters, digits and hyphens,
+# no leading or trailing hyphen. A fullmatch on a str with \A and \Z
+# anchors refuses any trailing newline or other extra character.
+_KEY = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,62})[a-z0-9]\Z|\A[a-z0-9]\Z")
+
+
+class ProjectKeyError(ValueError):
+    """Sanitized project-key refusal; ``code`` is the only detail."""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
+def check_key(value):
+    """Refuse ``value`` with :data:`PROJECT_KEY_INVALID` unless it is a strict
+    project key.
+
+    A strict key is exactly a ``str`` (no subclass) of 1 to 64 characters,
+    containing only lowercase ASCII letters, digits and hyphens, with no
+    leading or trailing hyphen. The value is matched against the whole
+    string, so a trailing newline is refused. The raw value is checked;
+    it is never trimmed, folded or normalized. Returns the value unchanged
+    when it is valid.
+    """
+    if (type(value) is not str or not 1 <= len(value) <= _MAX_KEY_LENGTH
+            or _KEY.fullmatch(value) is None):
+        raise ProjectKeyError(PROJECT_KEY_INVALID)
+    return value
+
+
+def _ascii_case_fold(value):
+    """ASCII case folding for a raw string input (input is never altered)."""
+    return value.lower()
+
+
+def check_key_collision(key, registered_keys=(), entry_names=()):
+    """Refuse ``key`` with :data:`PROJECT_KEY_COLLISION` on a case-folded
+    collision against any registered key or any entry name under the
+    projects directory, orphan entries included.
+
+    A key that already has its own entry is accepted only when that entry
+    equals it byte for byte and no other entry is a case-folded twin.
+    ``registered_keys`` and ``entry_names`` are inputs; no filesystem
+    access is made. Returns ``True`` when the key is collision-free.
+    """
+    folded_key = _ascii_case_fold(key)
+    for name in tuple(registered_keys):
+        if _ascii_case_fold(name) == folded_key:
+            raise ProjectKeyError(PROJECT_KEY_COLLISION)
+    names = list(entry_names)
+    for index, name in enumerate(names):
+        if _ascii_case_fold(name) != folded_key:
+            continue
+        if key != name:
+            # Case-folded twin that is not the key's own entry.
+            raise ProjectKeyError(PROJECT_KEY_COLLISION)
+        # The key's own entry: refused if any other entry is a case-folded
+        # twin of it.
+        for other in names[:index] + names[index + 1:]:
+            if _ascii_case_fold(other) == folded_key and other != key:
+                raise ProjectKeyError(PROJECT_KEY_COLLISION)
+    return True
+
+
+__all__ = [
+    "PROJECT_KEY_INVALID",
+    "PROJECT_KEY_COLLISION",
+    "ProjectKeyError",
+    "check_key",
+    "check_key_collision",
+]
