@@ -54,7 +54,7 @@ def _ascii_case_fold(value):
     characters such as K, is left unchanged, so a non-ASCII name can
     never produce a case-folded collision with an ASCII name.
     """
-    return "".join(chr(ord(c) - 64) if "A" <= c <= "Z" else c for c in value)
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in value)
 
 
 def check_key_collision(key, registered_keys=(), entry_names=(), existing=False):
