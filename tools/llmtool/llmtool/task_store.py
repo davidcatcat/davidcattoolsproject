@@ -1672,6 +1672,35 @@ def _review_comment_result_transition(current, before, after):
         for event in current.get('completion_event_tombstones') or ())
 
 
+def _review_comment_result_changes(current, changes):
+    """#2970: turn one targeted set or drop into a review_dispatch_claim change.
+
+    The caller names one claim and its new comment_result (None drops it). Every
+    other claim field comes from the record read under the task lock, never from
+    the caller's copy. The claim transition and record checks still apply.
+    """
+    item = changes['review_comment_result']
+    identity = ('executor_task', 'pr', 'version', 'head_sha')
+    stored = current.get('review_dispatch_claim')
+    claims = [stored] if type(stored) is dict else stored
+    if (set(changes) != {'review_comment_result'} or type(item) is not dict or
+            set(item) != {*identity, 'result'} or type(claims) is not list):
+        _fail('REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID')
+    matching = [index for index, claim in enumerate(claims)
+                if type(claim) is dict and 'purpose' not in claim and
+                claim.get('review_kind') != 'security' and
+                all(claim.get(key) == item[key] for key in identity)]
+    if len(matching) != 1:
+        _fail('REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID')
+    index = matching[0]
+    claim = {key: value for key, value in claims[index].items() if key != 'comment_result'}
+    if item['result'] is not None:
+        claim['comment_result'] = item['result']
+    updated = list(claims)
+    updated[index] = claim
+    return {'review_dispatch_claim': updated}
+
+
 def _valid_review_exception_file(item):
     return (type(item) in (list, tuple) and len(item) == 3 and
             type(item[0]) is str and 0 < len(item[0]) <= 1024 and
@@ -6881,6 +6910,9 @@ class TaskStore:
                                             for key, value in expected.items()
                                             if key != 'd6_unchanged'):
                 raise TaskStoreConflict() from None
+            if 'review_comment_result' in changes:
+                # #2970: the claim list is built from the record read under this lock.
+                changes = _review_comment_result_changes(current, changes)
             if claim_recovery is not None:
                 # #1928: E1-E5 on the record read under this lock; the change is built here.
                 from . import review_repair_recovery

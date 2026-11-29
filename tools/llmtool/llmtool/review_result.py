@@ -606,19 +606,19 @@ def _hold_claude_fail(store, task_id, *, executor_task, pr_number, version, kind
         if wanted is None:
             if held is None:
                 return
-            updated_claim = {key: value for key, value in claim.items()
-                             if key != 'comment_result'}
         else:
             if held is not None and dict(wanted, recorded_at=held.get('recorded_at')) == held:
                 return
             from .review_dispatch import _now
-            updated_claim = dict(claim, comment_result=dict(wanted, recorded_at=_now()))
-        stored = task.get('review_dispatch_claim')
-        claims = [stored] if type(stored) is dict else stored
-        updated = [updated_claim if item is claim else item for item in claims]
+            wanted = dict(wanted, recorded_at=_now())
+        # The store builds the claim from its own record: this write can only
+        # set or drop comment_result, never rewrite another claim field.
+        change = {'executor_task': executor_task, 'pr': pr_number, 'version': version,
+                  'head_sha': head, 'result': wanted}
         try:
-            store.compare_and_update(task_id, expected={'review_dispatch_claim': stored},
-                                     review_dispatch_claim=updated)
+            store.compare_and_update(
+                task_id, expected={'record_sha256': task.get('record_sha256')},
+                review_comment_result=change)
             return
         except TaskStoreConflict:
             continue

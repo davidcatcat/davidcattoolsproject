@@ -114,6 +114,21 @@ class ClaudeFailAcceptedTests(_Base):
         self.assertEqual(self.body(), second['body'])
         self.assertEqual(self.claim()['comment_result']['comment_id'], 8)
 
+    def test_write_ignores_other_claim_fields_in_the_callers_view(self):
+        class ViewStore(rr.FamilyStore):
+            def get(self, task_id):
+                record = super().get(task_id)
+                record['review_dispatch_claim'][0]['native_session_id'] = 'view-session'
+                return record
+
+        persisted = self.store.store
+        self.store = ViewStore(persisted, 'codex')
+        comment = self.comment()
+        self.assertEqual(self.record([comment])['state'], 'REVIEW_FAIL')
+        claim = persisted.get(rr.TASK)['review_dispatch_claim'][0]
+        self.assertEqual(claim['native_session_id'], 'review-session')
+        self.assertEqual(claim['comment_result']['review_text'], comment['body'])
+
     def test_compacted_event_still_proves_the_text(self):
         comment = self.comment()
         self.record([comment])
@@ -308,6 +323,27 @@ class StoreTransitionTests(_Base):
                 with self.assertRaises(LLMToolError):
                     self._write(self.store.store, **change)
                 self.assertEqual(self.claim()['comment_result'], held)
+
+    def test_targeted_write_refuses_a_wrong_target_or_a_second_change(self):
+        self.record([self.comment()])
+        claim = self.claim()
+        held = claim['comment_result']
+        drop = {'executor_task': rr.EXECUTOR, 'pr': rr.PR, 'version': 1,
+                'head_sha': rr.HEAD, 'result': None}
+        for changes in (
+                {'review_comment_result': dict(drop, executor_task='other-d6')},
+                {'review_comment_result': dict(drop, version=2)},
+                {'review_comment_result': dict(drop, head_sha='e' * 40)},
+                {'review_comment_result': dict(drop, extra='x')},
+                {'review_comment_result': dict(drop, result=dict(held, comment_id=99))},
+                {'review_comment_result': drop, 'review_dispatch_claim': [claim]}):
+            with self.subTest(changes=changes):
+                record = self.store.store.get(rr.TASK)
+                with self.assertRaises(LLMToolError):
+                    self.store.store.compare_and_update(
+                        rr.TASK, expected={'record_sha256': record['record_sha256']},
+                        **changes)
+                self.assertEqual(self.claim(), claim)
 
     def test_claimed_to_dispatched_cannot_bring_text(self):
         root = Path(self.root, 'claimed')
