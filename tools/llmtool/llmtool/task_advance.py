@@ -4516,13 +4516,18 @@ def _pr_snapshot(number, github_get):
 
 
 _REMOTE_TEST_SOURCES = ('EC2_REMOTE_TEST', 'GITHUB_REMOTE_TEST')
+_DEVELOPER_RESULT_SOURCES = ('DIRECT_D6_DEVELOPER', 'HOST_WORKER')
+_UTC_SECONDS = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
 
 
 def _durable_head(d6):
-    """The D6 head only when it is also the recorded result head, else None."""
+    """The head of a clean D6 that is also the recorded result head, else None.
+
+    A dirty D6 may hold a Developer result that is not published yet.
+    """
     head = d6.get('result_head') if type(d6) is dict else None
     if (type(head) is not str or _HEX40.fullmatch(head) is None or
-            d6.get('recorded_result_head') != head):
+            d6.get('recorded_result_head') != head or d6.get('dirty') is True):
         return None
     return head
 
@@ -4574,13 +4579,28 @@ def _formal_claim_taken(claim, head):
             claim.get('state') in ('DISPATCHED', 'COMPLETED'))
 
 
-def _test_repair_answered(record, store, head):
-    """True when a dispatched EC2 repair claim on head has a Developer result."""
+def _claimed_after(claim, event):
+    """True when the claim was made after the event was stored.
+
+    Both times have whole seconds. A missing or malformed time, or the same
+    second, does not prove the order, so the answer is False.
+    """
+    times = (event.get('received_at'), claim.get('claimed_at'))
+    return (all(type(value) is str and _UTC_SECONDS.fullmatch(value) is not None
+                for value in times) and times[0] < times[1])
+
+
+def _test_repair_answered(record, store, event, head):
+    """True when an EC2 repair claimed on head after event has a Developer result.
+
+    A claim made before the event cannot answer that later failure.
+    """
     claims = record.get('review_repair_claims')
     for claim in claims if type(claims) is list else []:
         if (type(claim) is not dict or claim.get('head_sha') != head or
                 claim.get('state') != 'DISPATCHED' or
-                not str(claim.get('family', '')).endswith(review_repair.EC2_FAMILY_SUFFIX)):
+                not str(claim.get('family', '')).endswith(review_repair.EC2_FAMILY_SUFFIX) or
+                not _claimed_after(claim, event)):
             continue
         try:
             repair = store.get(claim['repair_task_id'])
@@ -4597,8 +4617,9 @@ def _acted_remote_test(record, store, event, head):
     """True when advance's action on this exact-head remote result is recorded.
 
     A PASS is handled once a formal review is dispatched on the head. A FAIL is
-    handled once an EC2 repair on the head returned a Developer result. A
-    timeout or any other outcome without a receipt is never handled here.
+    handled once an EC2 repair on the head returned a Developer result. In both
+    cases the claim must be newer than the event. A timeout or any other outcome
+    without a receipt is never handled here.
     """
     receipts = record.get('remote_test_receipts')
     digest = event.get('payload_sha256')
@@ -4612,8 +4633,10 @@ def _acted_remote_test(record, store, event, head):
     if receipt is None:
         return False
     if receipt.get('result') == 'PASS':
-        return any(_formal_claim_taken(claim, head) for claim in _claims(record))
-    return receipt.get('result') == 'FAIL' and _test_repair_answered(record, store, head)
+        return any(_formal_claim_taken(claim, head) and _claimed_after(claim, event)
+                   for claim in _claims(record))
+    return (receipt.get('result') == 'FAIL' and
+            _test_repair_answered(record, store, event, head))
 
 
 def _acted_review(record, event, head, review_ids):
@@ -4699,16 +4722,19 @@ def _ack_related_tasks(store, record, head, finished, acked):
     """ACK the handled events of this Task's repair and earlier Tasks.
 
     With finished (the Task merged) every event of those Tasks is handled.
-    Otherwise head is the durably published result head: only events it
-    superseded are handled, and a repair claim counts once its result was
-    consumed, replaced by a retry or taken over by a continuation. Tasks of
-    another PM session are never touched. Returns True on any doubt.
+    Otherwise head is the durably published result head: events it superseded
+    are handled, and a repair claim of an older head counts once its result was
+    consumed, replaced by a retry or taken over by a continuation. The
+    Developer result events of such a repair Task, and of a Task taken over,
+    are handled even when they name head. Tasks of another PM session are never
+    touched. Returns True on any doubt.
     """
     doubt = False
     related = {}
     earlier, earlier_doubt = _earlier_tasks(store, record)
     doubt = doubt or earlier_doubt
     related.update((item['task_id'], item) for item in earlier)
+    consumed = set(related)
     members = []
     executor_task = (record.get('completion') or {}).get('executor_task_id')
     try:
@@ -4718,6 +4744,7 @@ def _ack_related_tasks(store, record, head, finished, acked):
         doubt = True
     related.update((item['task_id'], item) for item in members)
     taken_over = {item.get('continues') for item in members}
+    consumed.update(task_id for task_id in related if task_id in taken_over)
     claims = record.get('review_repair_claims')
     for claim in claims if type(claims) is list else []:
         if type(claim) is not dict:
@@ -4731,6 +4758,7 @@ def _ack_related_tasks(store, record, head, finished, acked):
             if (finished or state == 'FAILED' or task_id in taken_over or
                     derive_repair_state(repair) == 'RESPONDED'):
                 related[task_id] = repair
+                consumed.add(task_id)
         except Exception:
             doubt = True
     session_id = record.get('pm_session_id')
@@ -4740,8 +4768,10 @@ def _ack_related_tasks(store, record, head, finished, acked):
             continue
         doubt = _ack_events(
             store, other,
-            lambda event, other=other: _open_event(event) and (
-                finished or _superseded_event(other, event, head)),
+            lambda event, other=other, used=task_id in consumed: _open_event(event) and (
+                finished or
+                (used and event.get('source') in _DEVELOPER_RESULT_SOURCES) or
+                _superseded_event(other, event, head)),
             acked, task_id=task_id) or doubt
     return doubt
 
@@ -4796,15 +4826,20 @@ def _ack_consumed_events(result, record, store, result_head, review_ids=None):
     """Best-effort ACK of the completion events whose action is durably recorded.
 
     result_head is the durable D6 result head, or None when it is not proven.
-    A CLOSED step handles every event of the Task. Otherwise an event is handled
-    when result_head superseded it, when the Task merged, or when the action on
-    this exact-head remote-test or review result is stored. A merged Task, or a
-    published head, also settles the Task's repair and earlier Tasks.
+    record is the Task as read when the step began. A CLOSED step handles every
+    event of the Task. Otherwise an event is handled when result_head superseded
+    it, when the Task merged, or when the action on this exact-head remote-test
+    or review result is stored. A remote-test event stored after the step began
+    may name a later head, so result_head never supersedes it. A merged Task, or
+    a published head, also settles the Task's repair and earlier Tasks.
     """
     acked = []
     step = result.get('step')
     closed = step == 'CLOSED'
     merged = step in ('CLOSED', 'MERGED')
+    initial = record.get('completion_events')
+    initial_ids = [item.get('event_id') for item in
+                   (initial if type(initial) is list else []) if type(item) is dict]
     try:
         latest_record = store.get(record.get('task_id'))
         if type(latest_record) is not dict:
@@ -4816,7 +4851,10 @@ def _ack_consumed_events(result, record, store, result_head, review_ids=None):
         # A publish result gains no ACK_SKIPPED for an entry that is no event.
         if step == 'PUBLISH' and not _open_event(event):
             return False
-        if closed or _superseded_event(latest_record, event, result_head):
+        if closed or (
+                _superseded_event(latest_record, event, result_head) and
+                (event.get('source') not in _REMOTE_TEST_SOURCES or
+                 event.get('event_id') in initial_ids)):
             return True
         if not _open_event(event):
             return False

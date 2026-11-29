@@ -32,6 +32,9 @@ EARLIER = '4' * 32
 SUCCESSOR = '5' * 32
 ROOT = '6' * 32
 SIBLING = '7' * 32
+EVENT_AT = '2026-11-29T00:00:00Z'
+CLAIMED_AT = '2026-11-29T00:00:10Z'
+LATER_AT = '2026-11-29T00:00:20Z'
 
 
 def setUpModule():
@@ -70,11 +73,12 @@ def task(task_id, events=(), developer_state='DEVELOPER_RESPONDED', **changes):
 
 def claim(state='DISPATCHED', head=HEAD, repair=REPAIR, family='pr-17'):
     return {'repair_task_id': repair, 'head_sha': head, 'state': state,
-            'family': family, 'pr': 17}
+            'family': family, 'pr': 17, 'claimed_at': CLAIMED_AT}
 
 
 def review_claim(version=1, state='DISPATCHED', head=HEAD):
-    return {'pr': 17, 'head_sha': head, 'version': version, 'state': state}
+    return {'pr': 17, 'head_sha': head, 'version': version, 'state': state,
+            'claimed_at': CLAIMED_AT}
 
 
 def ready_completion(head=HEAD, stage='READY'):
@@ -90,6 +94,7 @@ class Store:
         self.records = {record['task_id']: record for record in records}
         self.ack_calls = []
         self.failing = set()
+        self.received_at = EVENT_AT
 
     def get(self, task_id):
         if task_id not in self.records:
@@ -105,7 +110,7 @@ class Store:
     def record_completion_event(self, task_id, **values):
         record = self.records[task_id]
         saved = dict(values, task_id=task_id, state='PENDING',
-                     pm_session_id=record['pm_session_id'])
+                     pm_session_id=record['pm_session_id'], received_at=self.received_at)
         record['completion_events'].append(saved)
         return {'event': saved, 'created': True}
 
@@ -193,6 +198,51 @@ class RemoteTestEventTests(AckCase):
                 self.assertEqual(result['acked'], [saved['event_id']] if handled else [])
                 self.assertEqual(store.states(PARENT),
                                  ['ACKED' if handled else 'PENDING'])
+
+    def test_a_later_fail_is_not_answered_by_an_earlier_repair(self):
+        store = self.store(
+            active_parent(review_repair_claims=[claim(family='pr-17-ec2')]),
+            task(REPAIR))
+        first = self.receipt_event(store, 'FAIL')
+        store.received_at = LATER_AT
+        later = self.receipt_event(store, 'FAIL', digest_text='2')
+        self.assertNotEqual(first['event_id'], later['event_id'])
+        self.assertEqual(self.settle(store)['acked'], [first['event_id']])
+        self.assertEqual(store.states(PARENT), ['ACKED', 'PENDING'])
+
+    def test_a_later_pass_is_not_handled_by_an_earlier_review(self):
+        store = self.store(active_parent(review_dispatch_claim=[review_claim()]))
+        store.received_at = LATER_AT
+        self.receipt_event(store, 'PASS')
+        self.assertEqual(self.settle(store)['acked'], [])
+        self.assertEqual(store.states(PARENT), ['PENDING'])
+
+    def test_an_unproven_order_leaves_the_result_pending(self):
+        for received_at, claimed_at in ((CLAIMED_AT, CLAIMED_AT), (None, CLAIMED_AT),
+                                        (EVENT_AT, None), ('earlier', CLAIMED_AT)):
+            for result, family in (('PASS', 'pr-17'), ('FAIL', 'pr-17-ec2')):
+                with self.subTest(received=received_at, claimed=claimed_at, result=result):
+                    review = dict(review_claim(), claimed_at=claimed_at)
+                    repair = dict(claim(family=family), claimed_at=claimed_at)
+                    store = self.store(
+                        active_parent(review_dispatch_claim=[review],
+                                      review_repair_claims=[repair]),
+                        task(REPAIR))
+                    store.received_at = received_at
+                    self.receipt_event(store, result)
+                    self.assertEqual(self.settle(store)['acked'], [])
+
+    def test_a_result_stored_after_the_step_began_is_not_superseded(self):
+        for source in ('EC2_REMOTE_TEST', 'GITHUB_REMOTE_TEST'):
+            with self.subTest(source=source):
+                began = parent(completion_events=[event(1, source, OLD_HEAD)])
+                latest = parent(completion_events=[
+                    event(1, source, OLD_HEAD), event(2, source, NEW_HEAD)])
+                store = self.store(latest)
+                result = task_advance._ack_consumed_events(
+                    {'step': 'WAITING_CI', 'codes': []}, began, store, HEAD)
+                self.assertEqual(result['acked'], [format(1, '032x')])
+                self.assertEqual(store.states(PARENT), ['ACKED', 'PENDING'])
 
     def test_fail_without_a_repair_stays_pending_even_with_a_review_claim(self):
         store = self.store(active_parent(review_dispatch_claim=[review_claim()]))
@@ -293,6 +343,7 @@ class ReviewEventTests(AckCase):
         self.assertEqual(task_advance._durable_head(fixtures.d6()), HEAD)
         self.assertIsNone(task_advance._durable_head(fixtures.d6(recorded=OLD_HEAD)))
         self.assertIsNone(task_advance._durable_head(None))
+        self.assertIsNone(task_advance._durable_head(fixtures.d6(clean=False)))
         store = self.store(parent(completion_events=[event(1, 'REVIEWER', OLD_HEAD)]))
         self.assertEqual(self.settle(store, head=None)['acked'], [])
 
@@ -314,11 +365,32 @@ class RelatedTaskTests(AckCase):
         store = self.repaired(task(REPAIR, [event(2), event(3, source_sha=NEW_HEAD)]))
         result = self.publish(store)
         self.assertEqual(result['codes'], [])
-        self.assertEqual(result['acked'], [format(1, '032x'), format(2, '032x')])
+        self.assertEqual(result['acked'],
+                         [format(number, '032x') for number in (1, 2, 3)])
         self.assertEqual(store.states(PARENT), ['ACKED'])
-        # The event bound to the new head is not consumed yet.
-        self.assertEqual(store.states(REPAIR), ['ACKED', 'PENDING'])
-        self.assertIn((format(2, '032x'), SESSION, REPAIR), store.ack_calls)
+        # The Developer result naming the new head is consumed too.
+        self.assertEqual(store.states(REPAIR), ['ACKED', 'ACKED'])
+        self.assertIn((format(3, '032x'), SESSION, REPAIR), store.ack_calls)
+
+    def test_only_developer_results_of_a_consumed_repair_ignore_the_head(self):
+        store = self.store(
+            parent(published_pr={'pr': 17, 'head_sha': NEW_HEAD},
+                   review_repair_claims=[claim()]),
+            task(REPAIR, [event(2, 'HOST_WORKER', NEW_HEAD),
+                          event(3, 'REVIEWER', NEW_HEAD),
+                          event(4, 'EC2_REMOTE_TEST', NEW_HEAD),
+                          event(5, 'HIGH_DEBUG', NEW_HEAD)]))
+        self.settle(store, head=NEW_HEAD)
+        self.assertEqual(store.states(REPAIR),
+                         ['ACKED', 'PENDING', 'PENDING', 'PENDING'])
+
+    def test_a_repair_claimed_on_the_published_head_stays_pending(self):
+        store = self.store(
+            parent(published_pr={'pr': 17, 'head_sha': NEW_HEAD},
+                   review_repair_claims=[claim(head=NEW_HEAD)]),
+            task(REPAIR, [event(2), event(3, source_sha=NEW_HEAD)]))
+        self.assertEqual(self.settle(store, head=NEW_HEAD)['acked'], [])
+        self.assertEqual(store.states(REPAIR), ['PENDING', 'PENDING'])
 
     def test_a_refused_publish_acks_nothing(self):
         store = self.repaired(task(REPAIR, [event(2)]))
@@ -356,11 +428,12 @@ class RelatedTaskTests(AckCase):
     def test_a_published_correction_settles_the_earlier_tasks(self):
         store = self.store(
             parent(published_pr={'pr': 17, 'head_sha': NEW_HEAD}, continues=EARLIER),
-            task(EARLIER, [event(2), event(3, source_sha=NEW_HEAD)], continues=ROOT),
+            task(EARLIER, [event(2), event(3, source_sha=NEW_HEAD),
+                           event(5, 'REVIEWER', NEW_HEAD)], continues=ROOT),
             task(ROOT, [event(4, 'REVIEWER', OLD_HEAD)]))
         result = self.settle(store, head=NEW_HEAD)
         self.assertEqual(result['codes'], [])
-        self.assertEqual(store.states(EARLIER), ['ACKED', 'PENDING'])
+        self.assertEqual(store.states(EARLIER), ['ACKED', 'ACKED', 'PENDING'])
         self.assertEqual(store.states(ROOT), ['ACKED'])
 
     def test_a_continuation_takes_over_a_repair_task(self):
