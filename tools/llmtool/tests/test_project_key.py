@@ -5,9 +5,11 @@ import unittest
 from llmtool.project_key import (
     PROJECT_KEY_COLLISION,
     PROJECT_KEY_INVALID,
+    PROJECT_REGISTRY_INVALID,
     ProjectKeyError,
     check_key,
     check_key_collision,
+    check_registry,
 )
 
 
@@ -167,6 +169,182 @@ class CollisionCheckTests(unittest.TestCase):
             check_key_collision("abc", entry_names=("ABC",))
         self.assertEqual(caught.exception.code, PROJECT_KEY_COLLISION)
         self.assertEqual(str(caught.exception), PROJECT_KEY_COLLISION)
+
+
+class RegistryCheckTests(unittest.TestCase):
+    # Synthetic fixtures; no real registry data.
+    DIGEST_A = "0123456789abcdef" * 4
+    DIGEST_B = "fedcba9876543210" * 4
+
+    def assert_refuses(self, document):
+        with self.assertRaises(ProjectKeyError) as caught:
+            check_registry(document)
+        self.assertEqual(caught.exception.code, PROJECT_REGISTRY_INVALID)
+        self.assertEqual(str(caught.exception), PROJECT_REGISTRY_INVALID)
+
+    def valid_document(self, legacy=None):
+        return {
+            "schema_version": 1,
+            "projects": {
+                "alpha": {"trust_sha256": self.DIGEST_A},
+                "beta-2": {"trust_sha256": self.DIGEST_B},
+            },
+            "legacy_migration": legacy,
+        }
+
+    def test_accepts_valid_document(self):
+        self.assertIs(check_registry(self.valid_document()), True)
+        self.assertIs(
+            check_registry(self.valid_document(
+                {"project_id": "alpha",
+                 "legacy_trust_sha256": self.DIGEST_B})), True)
+
+    def test_refuses_wrong_document_type(self):
+        for document in (None, 1, "registry", (), [], [self.valid_document()]):
+            with self.subTest(document=repr(document)):
+                self.assert_refuses(document)
+
+    def test_refuses_dict_subclass_and_mutablemapping(self):
+        class SubDict(dict):
+            pass
+        self.assert_refuses(SubDict(self.valid_document()))
+        from collections import UserDict
+        self.assert_refuses(UserDict(self.valid_document()))
+
+    def test_refuses_missing_extra_and_renamed_top_level_keys(self):
+        for missing in ("schema_version", "projects", "legacy_migration"):
+            doc = self.valid_document()
+            del doc[missing]
+            with self.subTest(missing=missing):
+                self.assert_refuses(doc)
+        for extra in ("trust", "extra", "schema_version_x"):
+            doc = self.valid_document()
+            doc[extra] = None
+            with self.subTest(extra=extra):
+                self.assert_refuses(doc)
+        doc = self.valid_document()
+        doc["projects_v2"] = doc.pop("projects")
+        self.assert_refuses(doc)
+
+    def test_refuses_wrong_schema_version(self):
+        for version in (0, 2, "1", True, False, 1.0, None, [1]):
+            doc = self.valid_document()
+            doc["schema_version"] = version
+            with self.subTest(version=repr(version)):
+                self.assert_refuses(doc)
+        # 1 as a bool is specifically refused.
+        doc = self.valid_document()
+        doc["schema_version"] = True
+        self.assert_refuses(doc)
+        self.assertIs(check_key("1"), "1")
+
+    def test_refuses_wrong_projects_type(self):
+        for projects in (None, 1, "projects", (), [], ["alpha"]):
+            doc = self.valid_document()
+            doc["projects"] = projects
+            with self.subTest(projects=repr(projects)):
+                self.assert_refuses(doc)
+        class SubDict(dict):
+            pass
+        doc = self.valid_document()
+        doc["projects"] = SubDict(doc["projects"])
+        self.assert_refuses(doc)
+
+    def test_refuses_invalid_project_keys(self):
+        for key in (None, 7, b"alpha", "", "Alpha", "a" * 65, "-abc",
+                    "abc ", "abc\n", "a_b", "a b"):
+            doc = self.valid_document()
+            doc["projects"][key] = {"trust_sha256": self.DIGEST_A}
+            with self.subTest(key=repr(key)):
+                self.assert_refuses(doc)
+
+    def test_refuses_wrong_entry_shape(self):
+        doc = self.valid_document()
+        doc["projects"]["alpha"] = None
+        self.assert_refuses(doc)
+        doc = self.valid_document()
+        doc["projects"]["alpha"] = [self.DIGEST_A]
+        self.assert_refuses(doc)
+        doc = self.valid_document()
+        doc["projects"]["alpha"] = {}
+        self.assert_refuses(doc)
+        doc = self.valid_document()
+        doc["projects"]["alpha"] = {"trust_sha256": self.DIGEST_A,
+                                    "name": "alpha"}
+        self.assert_refuses(doc)
+        doc = self.valid_document()
+        doc["projects"]["alpha"] = {"name": "alpha"}
+        self.assert_refuses(doc)
+        class SubDict(dict):
+            pass
+        doc = self.valid_document()
+        doc["projects"]["alpha"] = SubDict({"trust_sha256": self.DIGEST_A})
+        self.assert_refuses(doc)
+
+    def test_refuses_invalid_trust_digest(self):
+        for digest in (None, 1, b"0" * 64, "", "0" * 63, "0" * 65,
+                       "ABCDEF0123456789" * 4,
+                       "0" * 63 + "g",
+                       "0" * 31 + " " + "0" * 32,
+                       "0" * 63 + "\n",
+                       "0" * 63 + "\u00e9"):
+            doc = self.valid_document()
+            doc["projects"]["alpha"]["trust_sha256"] = digest
+            with self.subTest(digest=repr(digest)):
+                self.assert_refuses(doc)
+
+    def test_refuses_wrong_legacy_migration_type(self):
+        for legacy in (1, "alpha", [], "migrate", ()):
+            doc = self.valid_document(legacy)
+            with self.subTest(legacy=repr(legacy)):
+                self.assert_refuses(doc)
+        class SubDict(dict):
+            pass
+        doc = self.valid_document(
+            SubDict({"project_id": "alpha",
+                     "legacy_trust_sha256": self.DIGEST_B}))
+        self.assert_refuses(doc)
+
+    def test_refuses_wrong_legacy_migration_keys(self):
+        base = {"project_id": "alpha", "legacy_trust_sha256": self.DIGEST_B}
+        for missing in ("project_id", "legacy_trust_sha256"):
+            legacy = dict(base)
+            del legacy[missing]
+            with self.subTest(missing=missing):
+                self.assert_refuses(self.valid_document(legacy))
+        for extra in ("target", "project_id_v2", "note"):
+            legacy = dict(base)
+            legacy[extra] = None
+            with self.subTest(extra=extra):
+                self.assert_refuses(self.valid_document(legacy))
+
+    def test_refuses_legacy_project_id_not_in_projects(self):
+        for project_id in (None, 7, "", "unknown", "ALPHA", "alpha ",
+                           [1, 2]):
+            doc = self.valid_document(
+                {"project_id": project_id,
+                 "legacy_trust_sha256": self.DIGEST_B})
+            with self.subTest(project_id=repr(project_id)):
+                self.assert_refuses(doc)
+
+    def test_refuses_invalid_legacy_trust_digest(self):
+        for digest in (None, 1, "0" * 63, "0" * 65,
+                       "ABCDEF0123456789" * 4,
+                       "0" * 63 + "g",
+                       "0" * 63 + "\n"):
+            doc = self.valid_document(
+                {"project_id": "beta-2", "legacy_trust_sha256": digest})
+            with self.subTest(digest=repr(digest)):
+                self.assert_refuses(doc)
+
+    def test_error_carries_code_not_document(self):
+        doc = self.valid_document()
+        doc["schema_version"] = "1"
+        with self.assertRaises(ProjectKeyError) as caught:
+            check_registry(doc)
+        self.assertEqual(caught.exception.code, PROJECT_REGISTRY_INVALID)
+        self.assertEqual(str(caught.exception), PROJECT_REGISTRY_INVALID)
+        self.assertNotIn("alpha", str(caught.exception))
 
 
 if __name__ == "__main__":
