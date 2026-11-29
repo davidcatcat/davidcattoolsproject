@@ -64,18 +64,21 @@ class ProjectPolicyUnconfiguredTest(unittest.TestCase):
         )
 
     def test_configured_settings_pass(self):
+        # Values here are shape-valid but deliberately synthetic: the gate
+        # only checks that the settings exist, so obviously made-up numbers
+        # exercise the same behaviour without reusing real reference values.
         project = _project_document(
             ci_trust={
                 "mode": "github-hosted",
                 "github_actions_app_id": 15368,
                 "workflows": [
                     {
-                        "path": ".github/workflows/code.yml",
-                        "name": "Code CI",
+                        "path": ".github/workflows/synthetic.yml",
+                        "name": "Synthetic CI",
                         "runner_names": None,
                         "runner_labels": ["ubuntu-latest"],
                         "code_check": "check (code)",
-                        "docs_check": None,
+                        "docs_check": "check (docs)",
                     }
                 ],
                 "not_run_checks": [],
@@ -87,10 +90,10 @@ class ProjectPolicyUnconfiguredTest(unittest.TestCase):
                     "https://github.com/example/project.git",
                 ],
                 "approval_refs": {
-                    "reviewer_host_policy_issue": 120,
-                    "worker_dispatch_issue": 289,
-                    "worker_dispatch_evidence_pr": 283,
-                    "retain_release_issues": [289, 352],
+                    "reviewer_host_policy_issue": 90001,
+                    "worker_dispatch_issue": 90002,
+                    "worker_dispatch_evidence_pr": 90003,
+                    "retain_release_issues": [90002, 90004],
                 },
             },
         )
