@@ -32,7 +32,8 @@ class _Base(unittest.TestCase):
         self.clock = clock.start()
         self.addCleanup(clock.stop)
 
-    def comment(self, status='FAIL', **kwargs):
+    def comment(self, status='FIX', **kwargs):
+        # 'FIX' builds the formal non-PASS header: status=FIX with "Verdict: FAIL".
         kwargs.setdefault('extra', FINDING)
         comment = rr._comment(status, **kwargs)
         comment['body'] = comment['body'].replace(rr.CONTRACT, self.digest)
@@ -63,18 +64,18 @@ class _Base(unittest.TestCase):
 
 class ClaudeFailAcceptedTests(_Base):
     def test_recorded_fail_is_returned_and_high_debug_accepts_it(self):
-        for status in ('FAIL', 'FIX'):
-            with self.subTest(status=status):
-                self.setUp()
-                comment = self.comment(status)
-                self.assertEqual(self.record([comment])['state'], 'REVIEW_FAIL')
-                task = self.store.get(rr.TASK)
-                self.assertEqual(self.claim()['state'], 'DISPATCHED')
-                self.assertEqual(self.body(), comment['body'])
-                self.assertEqual(review_result.diagnosis_findings(
-                    task, rr.HEAD, rr.EXECUTOR, pr=rr.PR, version=1), EXPECTED)
-                high_debug._require_head_fail(
-                    task, rr.HEAD, rr.EXECUTOR, rr.PR, f'pr-{rr.PR}')
+        comment = self.comment()
+        self.assertEqual(comment['body'].splitlines()[:2], [
+            '<!-- activity: type=review_verdict actor=Claude target=PM status=FIX -->',
+            f'Verdict: FAIL | Version: v1 | HEAD: {rr.HEAD}'])
+        self.assertEqual(self.record([comment])['state'], 'REVIEW_FAIL')
+        task = self.store.get(rr.TASK)
+        self.assertEqual(self.claim()['state'], 'DISPATCHED')
+        self.assertEqual(self.body(), comment['body'])
+        self.assertEqual(review_result.diagnosis_findings(
+            task, rr.HEAD, rr.EXECUTOR, pr=rr.PR, version=1), EXPECTED)
+        high_debug._require_head_fail(
+            task, rr.HEAD, rr.EXECUTOR, rr.PR, f'pr-{rr.PR}')
 
     def test_repair_packet_excerpt_binds_the_same_text(self):
         comment = self.comment()
@@ -281,6 +282,25 @@ class ClaudeFailRefusedTests(_Base):
                     self.assertEqual(self.record(comments)['state'], 'REVIEW_FAIL', name)
                     self.assert_nothing_held()
 
+    def test_other_non_pass_headers_hold_nothing_and_drop_older_text(self):
+        for marker, verdict in (('FAIL', 'FAIL'), ('FIX', 'FIX'), ('FAIL', 'FIX'),
+                                ('PASS', 'FAIL')):
+            for held_before in (False, True):
+                with self.subTest(marker=marker, verdict=verdict, held_before=held_before):
+                    self.setUp()
+                    comment = self.comment(comment_id=8, created=BOUND_AT)
+                    comment['body'] = comment['body'].replace(
+                        'status=FIX', f'status={marker}').replace(
+                        'Verdict: FAIL', f'Verdict: {verdict}')
+                    comments = [comment]
+                    if held_before:
+                        older = self.comment()
+                        self.record([older])
+                        self.assertIsNotNone(self.body())
+                        comments = [older, comment]
+                    self.assertEqual(self.record(comments)['state'], 'REVIEW_FAIL')
+                    self.assert_nothing_held()
+
     def test_unknown_developer_family_holds_nothing(self):
         self.store = self.store.store
         self.assertEqual(self.record([self.comment()])['state'], 'REVIEW_FAIL')
@@ -292,28 +312,45 @@ class ClaudeFailRefusedTests(_Base):
         self.assert_nothing_held()
 
     def _record_screen_refused(self, comments):
-        with patch.object(task_submission_cli, '_screen_text',
-                          side_effect=LLMToolError('synthetic screen refusal')) as screen:
+        """Record with a refusing screen; return the store writes and screen calls in order."""
+        calls = []
+        persisted = self.store.store
+
+        def refuse(*_args):
+            calls.append('screen')
+            raise LLMToolError('synthetic screen refusal')
+
+        def spy(name):
+            write = getattr(persisted, name)
+
+            def run(*args, **kwargs):
+                calls.append(name)
+                return write(*args, **kwargs)
+            return patch.object(persisted, name, side_effect=run)
+
+        with patch.object(task_submission_cli, '_screen_text', side_effect=refuse), \
+                spy('compare_and_update'), spy('record_completion_event'):
             with self.assertRaises(LLMToolError) as caught:
                 self.record(comments)
-        screen.assert_called()
         self.assertEqual(caught.exception.review_dispatch_code,
                          'REVIEW_RESULT_TEXT_REFUSED')
+        return calls
 
     def test_screen_refusal_stops_before_any_event_or_text(self):
-        self._record_screen_refused([self.comment()])
+        self.assertEqual(self._record_screen_refused([self.comment()]), ['screen'])
         self.assertFalse(self.store.get(rr.TASK).get('completion_events'))
         self.assertNotIn('usage', self.claim())
         self.assertNotIn('usage_unknown', self.claim())
         self.assert_nothing_held()
 
-    def test_screen_refusal_drops_the_superseded_text(self):
+    def test_superseded_text_is_dropped_before_the_screen_and_nothing_after(self):
         older = self.comment()
         self.record([older])
         self.assertIsNotNone(self.body())
         events = self.store.get(rr.TASK)['completion_events']
         newer = self.comment(comment_id=8, created=BOUND_AT)
-        self._record_screen_refused([older, newer])
+        self.assertEqual(self._record_screen_refused([older, newer]),
+                         ['compare_and_update', 'screen'])
         self.assertEqual(self.store.get(rr.TASK)['completion_events'], events)
         self.assert_nothing_held()
 

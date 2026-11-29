@@ -561,7 +561,8 @@ def _record_claude_claim_usage(store, task_id, *, executor_task, pr_number, vers
 def _claude_fail_result(task, claim, comment, *, head, version, event_id):
     """#2970: the claim copy of one classified formal Claude FAIL comment, or None.
 
-    Only an unedited Claude FAIL or FIX whose binding lines all name this Task,
+    Only an unedited Claude comment with the formal non-PASS header (marker
+    status=FIX with "Verdict: FAIL") whose binding lines all name this Task,
     run, contract and head qualifies, and only for a cross-family Developer. A
     qualifying comment that the text screen refuses is never stored and raises
     REVIEW_RESULT_TEXT_REFUSED.
@@ -581,8 +582,7 @@ def _claude_fail_result(task, claim, comment, *, head, version, event_id):
     marker = task_completion._VERDICT_MARKER.fullmatch(lines[0])
     status = _VERDICT_VERSION_HEAD.fullmatch(lines[1])
     if (marker is None or marker.group(1) != 'Claude' or
-            marker.group(2) not in ('FAIL', 'FIX') or
-            status.group(1) not in ('FAIL', 'FIX')):
+            marker.group(2) != 'FIX' or status.group(1) != 'FAIL'):
         return None
     expected = (task['task_id'], task['run_id'],
                 task['task_binding']['contract_digest'], head)
@@ -606,9 +606,10 @@ def _hold_claude_fail(store, task_id, *, executor_task, pr_number, version, kind
     """#2970: keep a DISPATCHED claim's stored FAIL equal to the latest classification.
 
     The claim gains the text of a qualifying FAIL comment and loses any earlier
-    text when the latest classified result is something else. A needed change
-    that cannot be written, including after repeated update conflicts, refuses;
-    the recorded event stays and a rerun retries.
+    text when the latest classified result is something else (``comment=None``
+    only drops). A needed change that cannot be written, including after
+    repeated update conflicts, refuses; any recorded event stays and a rerun
+    retries.
     """
     from .task_store import TaskStoreConflict
     for _ in range(3):
@@ -724,16 +725,16 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
         _refuse('REVIEW_REVIEWER_SESSION_UNBOUND')
     text_binding = {}
     if claim.get('state') == 'DISPATCHED':
-        # #2970: screen before the event, so a refused text records no result.
-        try:
-            qualified = _claude_fail_result(task, claim, latest_comment, head=head,
-                                            version=version, event_id=event_id)
-        except LLMToolError:
-            # An earlier held FAIL is superseded: drop it, then stop.
+        # #2970: a held FAIL that this classification supersedes is dropped
+        # before the screen runs: a screen refusal stops with no later write.
+        held = claim.get('comment_result')
+        if held is not None and held.get('event_id') != event_id:
             _hold_claude_fail(
                 store, task_id, executor_task=executor_task, pr_number=pr_number,
                 version=version, kind=kind, comment=None, event_id=event_id)
-            raise
+        # Screen before the event, so a refused text records no result.
+        qualified = _claude_fail_result(task, claim, latest_comment, head=head,
+                                        version=version, event_id=event_id)
         if qualified is not None:
             # The event keeps the digest of the classified text, so the claim
             # can later hold that text and no other.
