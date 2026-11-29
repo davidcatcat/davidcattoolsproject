@@ -2516,6 +2516,11 @@ def run_task_review_dispatch(args, *, store=None):
     A refused caller gets one ``pm_caller.refusal`` line and exit 1, before any
     dispatch. ``task advance`` and ``task repair`` call ``dispatch_review``
     directly and are not checked here; advance already checked its caller.
+
+    #1019: after the caller check, a head that fails task advance's pre-review
+    test gate gets one refusal line with ``REVIEW_REMOTE_TEST_REQUIRED`` and
+    exit 1, before any claim, Reviewer D6 or session. A replay of a bound
+    verdict for the registered D6 head needs no test evidence.
     """
     from . import pm_caller
     store = TaskStore() if store is None else store
@@ -2523,6 +2528,13 @@ def run_task_review_dispatch(args, *, store=None):
         pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
         _print(pm_caller.refusal(args.task_id, exc.code))
+        return 1
+    from . import review_dispatch
+    if not review_dispatch.cli_test_gate_allows(
+            store=store, task_id=args.task_id, executor_task=args.executor_task,
+            pr_number=args.pr, version=getattr(args, 'version', 1)):
+        _print(pm_caller.refusal(args.task_id,
+                                 review_dispatch.REVIEW_REMOTE_TEST_REQUIRED))
         return 1
     from .review_dispatch import dispatch_review
     result = dispatch_review(store=store,
