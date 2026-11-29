@@ -140,6 +140,25 @@ class CollisionCheckTests(unittest.TestCase):
         self.assert_refuses_collision("abc", entry_names=("other",),
                                       existing=True)
 
+    def test_non_ascii_entry_names_never_collide(self):
+        # ASCII-only folding: K does not fold to k (Unicode
+        # lowercasing would), so a non-ASCII name must never produce
+        # a case-folded collision with an ASCII key.
+        self.assertIs(check_key_collision("k", entry_names=("\u012b",)), True)
+        self.assertIs(
+            check_key_collision("k", registered_keys=("\u012b",)), True)
+        self.assertIs(
+            check_key_collision(
+                "k", entry_names=("k", "\u012b"), existing=True), True)
+
+    def test_ascii_uppercase_folds_to_lower(self):
+        # Real ASCII twins still collide.
+        self.assert_refuses_collision("k", entry_names=("K",))
+        self.assert_refuses_collision("k", entry_names=("k", "K"),
+                                      existing=True)
+        self.assertIs(check_key_collision("k", entry_names=("k",),
+                                          existing=True), True)
+
     def test_inputs_are_treated_as_data_no_filesystem_access(self):
         # Entry names may be any string, including names of existing files
         # on this machine; the module must not touch the filesystem.
