@@ -1,6 +1,5 @@
 """Tests for post-merge canonical checkout fast-forward in task_advance (#1019)."""
 
-import hashlib
 import os
 import subprocess
 import tempfile
@@ -8,9 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from llmtool import task_advance, task_submission_cli
+from llmtool import task_advance
 from llmtool.ai_github_exec import AiIdentityError
-from llmtool.task_store import TaskStore, new_id
 
 
 HEAD = 'a' * 40
@@ -24,27 +22,44 @@ def _git(cwd, *args):
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
 
 
+class _FakeStore:
+    def __init__(self, record):
+        self.record = dict(record)
+
+    def get(self, task_id):
+        if task_id != self.record.get('task_id'):
+            raise KeyError(task_id)
+        return dict(self.record)
+
+    def compare_and_update(self, task_id, expected=None, **fields):
+        if task_id != self.record.get('task_id'):
+            raise KeyError(task_id)
+        self.record.update(fields)
+        return dict(self.record)
+
+    def update(self, task_id, **fields):
+        if task_id != self.record.get('task_id'):
+            raise KeyError(task_id)
+        self.record.update(fields)
+        return dict(self.record)
+
+
 def _make_record():
-    request = 'Synthetic post-merge auto-fast-forward test task.'
-    task_id, run_id = new_id(), new_id()
-    request_sha = hashlib.sha256(request.encode()).hexdigest()
-    task = task_submission_cli._record(
-        task_id, run_id, 'pm-' + new_id(), 'pm-profile', request,
-        state='PM_RESPONDED', provider_type='openai-compatible', model='pm-model',
-        backend='NO_NATIVE_SESSION_ID_EXPOSED', request_sha=request_sha)
-    task.update(
-        pm_route_binding={'type': 'openai-compatible', 'model': 'pm-model', 'base_url': None},
-        response='PM reply.',
-        completion={'executor_task_id': 'executor-1', 'state': 'WAITING_REVIEW',
-                    'evidence': {'result': {'result_head': HEAD}}},
-        review_dispatch_claim=[{
+    return {
+        'task_id': '1' * 32,
+        'run_id': '2' * 32,
+        'record_sha256': 'r' * 64,
+        'state': 'PM_RESPONDED',
+        'completion': {'executor_task_id': 'executor-1', 'state': 'WAITING_REVIEW',
+                       'evidence': {'result': {'result_head': HEAD}}},
+        'review_dispatch_claim': [{
             'pr': 17, 'head_sha': HEAD, 'version': 1, 'state': 'COMPLETED',
             'review_result': {'verdict': 'PASS'}}],
-        completion_events=[{
+        'completion_events': [{
             'source': 'REVIEWER', 'source_sha': HEAD, 'version': 1,
             'outcome': 'REVIEW_PASS'}],
-        review_repair_claims=[])
-    return task
+        'review_repair_claims': [],
+    }
 
 
 def _github_get(path):
@@ -75,7 +90,6 @@ class TaskAdvanceAutoFastForwardTests(unittest.TestCase):
         self.bare = self.root / 'origin.git'
         self.canonical = self.root / 'canonical'
         self.pusher = self.root / 'pusher'
-        self.store = TaskStore(self.root / 'tasks')
 
         _git(self.root, 'init', '--bare', str(self.bare))
         _git(self.root, 'init', '-b', 'main', str(self.canonical))
@@ -102,7 +116,7 @@ class TaskAdvanceAutoFastForwardTests(unittest.TestCase):
 
     def _run_merge_advance(self, *, merge=True, pr_override=None):
         task = _make_record()
-        self.store.create(task)
+        store = _FakeStore(task)
         task_id = task['task_id']
         d6 = {'root': str(self.root / 'd6'), 'task_id': 'executor-1', 'result_head': HEAD,
               'recorded_result_head': HEAD, 'registered_result_head': HEAD, 'dirty': False}
@@ -121,9 +135,9 @@ class TaskAdvanceAutoFastForwardTests(unittest.TestCase):
              patch.object(task_advance, 'verified_ai_env',
                           return_value=dict(os.environ, GIT_TERMINAL_PROMPT='0')):
             result = task_advance.advance(
-                task_id=task_id, store=self.store, pr_number=17, merge=merge,
+                task_id=task_id, store=store, pr_number=17, merge=merge,
                 github_get=gh_get, merge_gh_runner=gh_runner)
-        return result, self.store.get(task_id)
+        return result, store.get(task_id)
 
     def test_merge_success_fast_forwards_canonical_checkout_to_main(self):
         result, stored = self._run_merge_advance()
