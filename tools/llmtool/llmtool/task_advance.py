@@ -5181,15 +5181,62 @@ def _repair_consumed(store, parent_id, repair_id):
     return len(claims) == 1 and _repair_published(parent, store, claims[0])
 
 
+_DEVELOPER_RESULT_SOURCES = ('DIRECT_D6_DEVELOPER', 'HOST_WORKER')
+
+
+def _developer_result_events(record, session_id):
+    """This PM session's unacknowledged events of the Task's Developer result.
+
+    A completion event of the result carries the Developer record's own session
+    and source commit. Any other event of these sources, such as a terminal
+    event or one of another run, is not selected.
+    """
+    developer = record.get('developer')
+    if type(developer) is not dict:
+        return []
+    run_session, source_sha = developer.get('session_id'), developer.get('source_sha')
+    if type(run_session) is not str or type(source_sha) is not str:
+        return []
+    return [event for event in _own_unacked_events(record, session_id)
+            if event.get('source') in _DEVELOPER_RESULT_SOURCES and
+            event.get('session_id') == run_session and
+            event.get('source_sha') == source_sha]
+
+
+def _ack_repair_result_events(result, store, repair, session_id):
+    """#1019: ACK a consumed repair Task's Developer-result completion events.
+
+    The caller has proven that the parent published this repair Task's result.
+    repair is the record read before that proof, so an event recorded after the
+    read stays pending.
+    """
+    acked = []
+    skipped = False
+    for event in _developer_result_events(repair, session_id):
+        try:
+            active_pm_inbox.ack(store, event.get('event_id'), session_id,
+                                task_id=repair['task_id'])
+            acked.append(event['event_id'])
+        except Exception:
+            skipped = True
+    if acked:
+        result['acked'] = list(result.get('acked', [])) + acked
+    if skipped and 'ACK_SKIPPED' not in result.get('codes', []):
+        result.setdefault('codes', []).append('ACK_SKIPPED')
+    return result
+
+
 def _ack_lineage_events(result, store, task_id, context):
     """#1019: ACK the events of the other Tasks of this Task's lineage.
 
     An earlier Task a correction continues, and a repair Task whose result its
     parent published, are judged by the remote-test and REVIEWER rules on their
-    own records. The event identity (PM session, Task, Run) is checked before
-    any repair-head proof, and a repair Task must have exactly one owning claim
-    over the whole store (_sole_repair_owner), its parent's. Then a merged and
-    closed lineage is acknowledged (_ack_merged_lineage_events).
+    own records. Such a repair Task's Developer-result events are acknowledged
+    too (_ack_repair_result_events). The event identity (PM session, Task, Run)
+    is checked before any repair-head proof, and a repair Task must have exactly
+    one owning claim over the whole store (_sole_repair_owner), its parent's.
+    Then a merged and closed lineage is acknowledged
+    (_ack_merged_lineage_events).
     """
     if type(result) is not dict or 'read_outcomes' not in context:
         return result
@@ -5208,10 +5255,12 @@ def _ack_lineage_events(result, store, task_id, context):
             member = store.get(member_id)
             if (type(member) is not dict or member.get('task_id') != member_id or
                     member.get('pm_session_id') != session_id or
-                    not any(event.get('source') in _REMOTE_TEST_EVENT_SOURCES or
-                            (event.get('source') == 'REVIEWER' and
-                             event.get('event_id') in start['review_events'])
-                            for event in _own_unacked_events(member, session_id))):
+                    not (any(event.get('source') in _REMOTE_TEST_EVENT_SOURCES or
+                             (event.get('source') == 'REVIEWER' and
+                              event.get('event_id') in start['review_events'])
+                             for event in _own_unacked_events(member, session_id)) or
+                         (parent_id is not None and
+                          _developer_result_events(member, session_id)))):
                 continue
             if parent_id is not None:
                 # The walk saw one owner; the whole store must hold no other.
@@ -5225,6 +5274,8 @@ def _ack_lineage_events(result, store, task_id, context):
         member_context = dict(context, **start)
         result = _ack_remote_test_events(result, store, member_id, member_context)
         result = _ack_reviewer_events(result, store, member_id, member_context)
+        if parent_id is not None:
+            result = _ack_repair_result_events(result, store, member, session_id)
     return _ack_merged_lineage_events(result, store, record, context)
 
 
