@@ -5446,11 +5446,13 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         replay = _stored_merge_replay(record, number, d6['result_head'], pr)
         if replay is not None:
             # A stored MERGED attempt whose PR GitHub reports merged at that head:
-            # nothing merges again; only the lineage close is replayed (D10f2), so
-            # a close that failed after the merge (e.g. LINEAGE_LOCK_BUSY) can be
-            # retried. lineage_close_merged is idempotent.
+            # nothing merges again; only the lineage close (D10f2) and installed
+            # checkout fast-forward are replayed, so a close that failed after the
+            # merge (e.g. LINEAGE_LOCK_BUSY) or a fast-forward that was refused
+            # (e.g. dirty checkout or non-main branch) can be retried once cleared.
             replay.update(task_id=task_id, next=replay['step'])
             _lineage_after_merge(replay, store, task_id, record)
+            _fast_forward_installed_checkout(replay)
             return _ack_consumed_events(replay, record, store, d6['result_head'])
         merge_result = _merge_once(store=store, record=record, number=number,
             head=d6['result_head'], pr=pr, events=related['events'], github_get=get,
