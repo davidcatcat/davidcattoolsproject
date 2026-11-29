@@ -192,6 +192,23 @@ class RepairTaskEventTests(unittest.TestCase):
                     self.assertEqual(judge(store)['acked'], [])
                 reader.assert_not_called()
 
+    def test_a_repair_also_claimed_outside_the_lineage_stays_pending(self):
+        # The walk from CURRENT never reaches OTHER, which claims the same repair.
+        for state in ('DISPATCHED', 'FAILED'):
+            with self.subTest(state):
+                outside = task(OTHER, review_repair_claims=[claim(state=state)])
+                store = Store(parent(), copy.deepcopy(self.repair), outside)
+                with git_proof():
+                    self.assertEqual(judge(store)['acked'], [])
+                self.assertEqual(store.states(REPAIR), ['PENDING'] * 3)
+
+    def test_a_store_scan_in_doubt_keeps_the_repair_pending(self):
+        store = Store(parent(), self.repair)
+        with git_proof(), patch.object(task_advance.lineage_counts, 'store_records',
+                                       return_value=None):
+            self.assertEqual(judge(store)['acked'], [])
+        self.assertEqual(store.states(REPAIR), ['PENDING'] * 3)
+
     def test_a_repair_task_of_another_session_is_untouched(self):
         self.repair['pm_session_id'] = 'pm-synthetic-other'
         store = Store(parent(), self.repair)
@@ -590,6 +607,23 @@ class MergedLineageTests(unittest.TestCase):
             result = judge(store, step='CLOSED')
         self.assertEqual((result['acked'], result['codes']), ([], ['ACK_SKIPPED']))
         self.assertEqual(store.states(CURRENT), ['PENDING'])
+
+    def test_an_event_another_call_acked_first_is_not_counted(self):
+        store = self.store()
+        real = task_advance.active_pm_inbox.ack
+
+        def raced(store_, event_id, session_key, task_id=None):
+            if event_id == 'b' * 32:
+                # Another advance ACKs it after this call's lineage snapshot.
+                real(store_, event_id, session_key, task_id=task_id)
+            return real(store_, event_id, session_key, task_id=task_id)
+        with patch.object(task_advance.active_pm_inbox, 'ack', side_effect=raced):
+            result = judge(store, step='CLOSED')
+        self.assertEqual(sorted(result['acked']), ['a' * 32, 'c' * 32])
+        self.assertEqual(result['lineage_events_acked'], 2)
+        self.assertNotIn('ACK_SKIPPED', result['codes'])
+        for task_id in (CURRENT, EARLIER, REPAIR):
+            self.assertEqual(store.states(task_id), ['ACKED'])
 
     def test_advance_reports_the_closed_lineage(self):
         store = self.store()

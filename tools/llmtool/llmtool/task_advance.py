@@ -5153,6 +5153,24 @@ def _own_unacked_events(record, session_id):
             event.get('run_id') == record.get('run_id')]
 
 
+def _sole_repair_owner(records, repair_id):
+    """The one Task whose repair claim names repair_id over a whole snapshot, else None.
+
+    Owning claims are counted one by one, in any claim state, over every stored
+    Task, so an owner the lineage walk never reached counts too. A snapshot in
+    doubt (None) or a second owning claim is None.
+    """
+    if records is None:
+        return None
+    owners = []
+    for owner_id, owner in records.items():
+        claims = owner.get('review_repair_claims')
+        for claim in claims if type(claims) is list else ():
+            if type(claim) is dict and claim.get('repair_task_id') == repair_id:
+                owners.append(owner_id)
+    return owners[0] if len(owners) == 1 else None
+
+
 def _repair_consumed(store, parent_id, repair_id):
     """True when the parent published the result of its one claim on this repair Task."""
     parent = store.get(parent_id)
@@ -5169,8 +5187,9 @@ def _ack_lineage_events(result, store, task_id, context):
     An earlier Task a correction continues, and a repair Task whose result its
     parent published, are judged by the remote-test and REVIEWER rules on their
     own records. The event identity (PM session, Task, Run) is checked before
-    any repair-head proof. Then a merged and closed lineage is acknowledged
-    (_ack_merged_lineage_events).
+    any repair-head proof, and a repair Task must have exactly one owning claim
+    over the whole store (_sole_repair_owner), its parent's. Then a merged and
+    closed lineage is acknowledged (_ack_merged_lineage_events).
     """
     if type(result) is not dict or 'read_outcomes' not in context:
         return result
@@ -5183,6 +5202,7 @@ def _ack_lineage_events(result, store, task_id, context):
     session_id = record.get('pm_session_id')
     if type(session_id) is not str:
         return result
+    records = _UNSET
     for member_id, parent_id, start in context.get('lineage', ()):
         try:
             member = store.get(member_id)
@@ -5193,8 +5213,13 @@ def _ack_lineage_events(result, store, task_id, context):
                              event.get('event_id') in start['review_events'])
                             for event in _own_unacked_events(member, session_id))):
                 continue
-            if parent_id is not None and not _repair_consumed(store, parent_id, member_id):
-                continue
+            if parent_id is not None:
+                # The walk saw one owner; the whole store must hold no other.
+                if records is _UNSET:
+                    records = lineage_counts.store_records(store)
+                if (_sole_repair_owner(records, member_id) != parent_id or
+                        not _repair_consumed(store, parent_id, member_id)):
+                    continue
         except Exception:
             continue
         member_context = dict(context, **start)
@@ -5314,8 +5339,8 @@ def _ack_merged_lineage_events(result, store, record, context):
     Needs a call that ended CLOSED or MERGED without a failure, the Task's
     durably recorded merge and every Task of the lineage closed
     (_closed_lineage): the merge is the final recorded action. Only this PM
-    session's events are touched; their count is reported as
-    lineage_events_acked.
+    session's events are touched; the ACKs this call created (acknowledged_now)
+    are reported as lineage_events_acked.
     """
     codes = result.get('codes', [])
     if (result.get('step') not in ('CLOSED', 'MERGED') or context.get('failed') or
@@ -5337,11 +5362,14 @@ def _ack_merged_lineage_events(result, store, record, context):
             continue
         for event in _own_unacked_events(member, session_id):
             try:
-                active_pm_inbox.ack(store, event.get('event_id'), session_id,
-                                    task_id=member_id)
-                acked.append(event['event_id'])
+                done = active_pm_inbox.ack(store, event.get('event_id'), session_id,
+                                           task_id=member_id)
             except Exception:
                 skipped = True
+                continue
+            # Another call may have ACKed it after the snapshot: count only ours.
+            if type(done) is dict and done.get('acknowledged_now') is True:
+                acked.append(event['event_id'])
     if acked:
         result['acked'] = list(result.get('acked', [])) + acked
         result['lineage_events_acked'] = len(acked)
