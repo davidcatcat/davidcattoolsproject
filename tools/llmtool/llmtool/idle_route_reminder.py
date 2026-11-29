@@ -9,9 +9,17 @@ A route is idle only when all of these hold:
 - ``worker_dispatch.evaluate`` allows it (the policy is read on every call);
 - no Task of any PM session holds a non-terminal Developer run for it, profile
   aliases included (an abandoned Task holds none);
-- no stored Developer assignment names it: unclaimed (still open or expired)
-  or claimed;
+- no live Developer assignment names it: as
+  ``developer_assignment_inbox._live`` defines it, an assignment is live only
+  while its state is ASSIGNED and it has not expired, so a claimed or expired
+  assignment does not hold the route;
 - it has no live quota failure and no route pause or gw-agent hold.
+
+An allowed route held by a non-terminal Developer run or a live assignment is
+``busy`` (the list is present only when it has an entry). Each entry names the
+route, its reason ``RUNNING`` or ``ASSIGNED`` and the Task IDs; a run is the
+reason when a route has both. So every allowed route is in exactly one of
+``idle``, ``busy``, ``excused`` or ``unknown``.
 
 An allowed route that fails only the last condition is ``excused`` with its
 refusal code. When the policy or the store cannot be read, or the Task records
@@ -172,10 +180,10 @@ def _route_runs(finished):
 
 
 def _scan_pass(store, memo):
-    """One pass: (record keys taken before use, busy routes, gw-agent facts by Task ID,
-    finished-run identities by route, (route, age limit) of each pending or
-    dispatching run by Task ID)."""
-    keys, busy, gw_agent, finished, running = {}, set(), {}, {}, {}
+    """One pass: (record keys taken before use, busy routes and their Task IDs,
+    gw-agent facts by Task ID, finished-run identities by route, (route, age
+    limit) of each pending or dispatching run by Task ID)."""
+    keys, busy, gw_agent, finished, running = {}, {}, {}, {}, {}
     directory = None
     try:
         for task_id in store.task_ids():
@@ -196,7 +204,7 @@ def _scan_pass(store, memo):
                     memo.pop(task_id, None)
             route, facts, runs, age = summary
             if route is not None:
-                busy.add(route)
+                busy.setdefault(route, set()).add(task_id)
             if age is not None:
                 running[task_id] = (route, age)
             if facts is not None:
@@ -217,8 +225,9 @@ def _unchanged(store, keys):
 
 
 def _scan_records(store, memo):
-    """(busy routes, gw-agent facts by Task ID, finished-run identities by route,
-    pending or dispatching runs by Task ID) over every Task of every PM session.
+    """(busy routes and their Task IDs, gw-agent facts by Task ID, finished-run
+    identities by route, pending or dispatching runs by Task ID) over every Task
+    of every PM session.
 
     A pass counts only when no Task was added, removed or changed up to its
     final check, so a summary of a replaced record is never used. Raises when
@@ -301,8 +310,12 @@ def _stale_runs(running, routes, now):
             for route in routes if route in found]
 
 
-def _view(idle=(), excused=(), unknown=(), error_code=None, stale_runs=()):
-    view = {'idle': list(idle), 'excused': list(excused), 'unknown': list(unknown)}
+def _view(idle=(), busy=(), excused=(), unknown=(), error_code=None, stale_runs=()):
+    view = {'idle': list(idle)}
+    if busy:
+        view['busy'] = list(busy)
+    view['excused'] = list(excused)
+    view['unknown'] = list(unknown)
     if stale_runs:
         view['stale_runs'] = list(stale_runs)
     if error_code is not None:
@@ -311,8 +324,8 @@ def _view(idle=(), excused=(), unknown=(), error_code=None, stale_runs=()):
 
 
 def observe(store, *, unreadable_records=False, rescan=True):
-    """The Developer route view: ``idle``, ``excused`` and ``unknown`` routes,
-    plus ``stale_runs`` when an allowed route has a stale run.
+    """The Developer route view: ``idle``, ``busy``, ``excused`` and ``unknown``
+    routes, plus ``stale_runs`` when an allowed route has a stale run.
 
     ``unreadable_records`` says the caller already found an unreadable Task.
     ``rescan=False`` reuses this store instance's last record scan, for a caller
@@ -332,6 +345,25 @@ def observe_runs(store, *, unreadable_records=False, rescan=True):
     return _route_view(store, scan), runs
 
 
+def _live_assignments(store, now):
+    """Route -> Task IDs of its live (ASSIGNED, unexpired) assignments."""
+    # Imported here so this module does not join the inbox import cycle.
+    from . import developer_assignment_inbox
+
+    assigned = {}
+    for item in store.get_developer_assignments():
+        if not developer_assignment_inbox._live(item, now):
+            continue
+        route = worker_dispatch.stored_worker_id(item['worker'])
+        if route not in DEVELOPER_ROUTES:
+            continue
+        assigned.setdefault(route, set())
+        task_id = item.get('task_id')
+        if type(task_id) is str and task_id:
+            assigned[route].add(task_id)
+    return assigned
+
+
 def _route_view(store, scan):
     allowed = _allowed_routes()
     if allowed is None:
@@ -339,17 +371,26 @@ def _route_view(store, scan):
     if scan is None:
         return _view(unknown=allowed, error_code=STORE_UNREADABLE)
     busy, gw_agent, _finished, running = scan
-    stale_runs = _stale_runs(running, allowed, _now())
+    now = _now()
+    stale_runs = _stale_runs(running, allowed, now)
     stale = [item['worker'] for item in stale_runs]
     try:
-        assigned = {worker_dispatch.stored_worker_id(item['worker'])
-                    for item in store.get_developer_assignments()}
+        assigned = _live_assignments(store, now)
         snapshot = _Snapshot(getattr(store, 'root', None),
                              store.get_worker_observations(), gw_agent)
-        idle, excused = [], []
+        idle, busy_routes, excused = [], [], []
         for route in allowed:
             # A stale route is busy too; it is reported as unknown instead.
-            if route in busy or route in assigned:
+            if route in stale:
+                continue
+            tasks = set(busy.get(route, ()))
+            reason = 'RUNNING' if tasks else None
+            if route in assigned:
+                tasks.update(assigned[route])
+                reason = reason or 'ASSIGNED'
+            if reason is not None:
+                busy_routes.append({'worker': route, 'reason': reason,
+                                    'task_ids': sorted(tasks)})
                 continue
             code = _exclusion_code(snapshot, route)
             if code is None:
@@ -358,4 +399,4 @@ def _route_view(store, scan):
                 excused.append({'worker': route, 'code': code})
     except Exception:
         return _view(unknown=allowed, error_code=STORE_UNREADABLE)
-    return _view(idle, excused, stale, stale_runs=stale_runs)
+    return _view(idle, busy_routes, excused, stale, stale_runs=stale_runs)

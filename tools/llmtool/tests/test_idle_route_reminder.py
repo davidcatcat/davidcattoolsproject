@@ -227,8 +227,11 @@ class IdleConditionTests(_Case):
         for profile, (route, _semantics, _provider_type) in PROFILES.items():
             with self.subTest(profile=profile):
                 task_id, developer = self._pending_task(profile, session=self.other_session)
-                self.assertEqual(self._read()['developer_routes'],
-                                 {'idle': _without(route), 'excused': [], 'unknown': []})
+                self.assertEqual(self._read()['developer_routes'], {
+                    'idle': _without(route),
+                    'busy': [{'worker': route, 'reason': 'RUNNING',
+                              'task_ids': [task_id]}],
+                    'excused': [], 'unknown': []})
                 self.store.abandon(task_id, pm_session_id='pm-' + self.other_session,
                                    reason='Synthetic abandonment')
                 # An abandoned Task holds no run.
@@ -266,8 +269,8 @@ class IdleConditionTests(_Case):
                           'created_at': _stamp(_now()), 'timeout_seconds': 3600})
         self.assertEqual(self._view()['idle'], _without('gw-agent'))
 
-    def test_unclaimed_and_claimed_assignments_hold_their_routes(self):
-        self._assign('claude-developer', 'synthetic-d6-open')
+    def test_only_a_live_assignment_holds_its_route(self):
+        live = self._assign('claude-developer', 'synthetic-d6-open')
         self._assign('codex-developer', 'synthetic-d6-expired',
                      now=_now() - timedelta(seconds=700))
         claimed = self._assign('agy', 'synthetic-d6-claimed')
@@ -277,8 +280,11 @@ class IdleConditionTests(_Case):
             claimed['assignment_id'], worker='agy', d6_task_id='synthetic-d6-claimed',
             session_id=str(uuid.uuid4()), account_dir_label='0' * 16,
             clock=lambda: _stamp(_now()), gate=lambda item: (entry, None))
+        self.assertEqual(live['state'], 'ASSIGNED')
         self.assertEqual(self._view(), {
-            'idle': _without('agy', 'claude-developer', 'codex-developer'),
+            'idle': _without('claude-developer'),
+            'busy': [{'worker': 'claude-developer', 'reason': 'ASSIGNED',
+                      'task_ids': []}],
             'excused': [], 'unknown': []})
 
 
@@ -316,12 +322,14 @@ class ExcusedRouteTests(_Case):
             {'worker': 'gw-agent', 'code': 'WORKER_GW_AGENT_HOLD_UNRECORDED'}])
 
     def test_a_busy_or_not_allowed_route_is_not_listed_as_excused(self):
-        self._pending_task('codex')
+        task_id, _developer = self._pending_task('codex')
         self._observation('codex-developer', 'quota', 'FAIL')
         self._observation('claude-developer', 'quota', 'FAIL')
         self.policy = {'claude-developer': 'OWNER_PAUSED'}
         self.assertEqual(self._view(), {
             'idle': _without('claude-developer', 'codex-developer'),
+            'busy': [{'worker': 'codex-developer', 'reason': 'RUNNING',
+                      'task_ids': [task_id]}],
             'excused': [], 'unknown': []})
 
 
@@ -547,7 +555,10 @@ class ConcurrentChangeTests(_Case):
 
         reads = self._after_each_read(replace)
         self.assertEqual(self._view(), {
-            'idle': _without('codex-developer'), 'excused': [], 'unknown': []})
+            'idle': _without('codex-developer'),
+            'busy': [{'worker': 'codex-developer', 'reason': 'RUNNING',
+                      'task_ids': [path.stem]}],
+            'excused': [], 'unknown': []})
         self.assertEqual(len(reads), 2)
 
     def test_an_earlier_record_replaced_during_the_scan_is_read_again(self):
@@ -600,11 +611,13 @@ class ConcurrentChangeTests(_Case):
                 self._write_developer(task_id, starting.pop(task_id))
 
         self._after_each_read(start)
+        started = {}
 
         def hand_over():
             # The first run ends while another Task starts one just after its read.
             self._end(first, running)
-            starting[self._record_pm()] = self._developer('codex')
+            started['task_id'] = self._record_pm()
+            starting[started['task_id']] = self._developer('codex')
 
         now = [0.0]
         steps = [hand_over]
@@ -620,7 +633,10 @@ class ConcurrentChangeTests(_Case):
         self.assertEqual(starting, {})
         self.assertIs(result['timed_out'], True)
         self.assertEqual(result['developer_routes'], {
-            'idle': _without('codex-developer'), 'excused': [], 'unknown': []})
+            'idle': _without('codex-developer'),
+            'busy': [{'worker': 'codex-developer', 'reason': 'RUNNING',
+                      'task_ids': [started['task_id']]}],
+            'excused': [], 'unknown': []})
 
 
 class FailClosedTests(_Case):
