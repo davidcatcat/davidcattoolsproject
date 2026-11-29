@@ -90,7 +90,8 @@ class LoadStepTests(FixturePackageCase):
 
     def test_excluded_modules_are_never_loaded(self):
         excluded = ['__main__', 'entrypoint', 'owner_ask_stop_hook', 'remote_test_part1',
-                    'remote_test_part2', 'remote_test_part3', 'remote_test_part4']
+                    'remote_test_part2', 'remote_test_part3', 'remote_test_part4',
+                    'remote_test_part5']
         self.assertEqual(sorted(preload.EXCLUDED), excluded)
         files = {module + '.py': MUST_NOT_LOAD for module in excluded}
         files.update({'sub/__init__.py': '', 'sub/__main__.py': MUST_NOT_LOAD,
@@ -194,8 +195,14 @@ class LoadStepTests(FixturePackageCase):
 
 class RealPackageTests(unittest.TestCase):
     def test_remote_test_exclusions_match_the_part_loader(self):
-        loader = (PACKAGE_DIR / 'remote_test.py').read_text(encoding='utf-8')
-        loaded_as_parts = set(re.findall(r"'(remote_test_part[0-9]+)\.py'", loader))
+        # A loaded part can load further parts, so follow every nested load.
+        pending = ['remote_test']
+        loaded_as_parts = set()
+        while pending:
+            source = (PACKAGE_DIR / (pending.pop() + '.py')).read_text(encoding='utf-8')
+            named = set(re.findall(r"'(remote_test_part[0-9]+)\.py'", source))
+            pending.extend(sorted(named - loaded_as_parts))
+            loaded_as_parts.update(named)
         self.assertEqual(
             {module for module in preload.EXCLUDED
              if module.startswith('remote_test_part')},

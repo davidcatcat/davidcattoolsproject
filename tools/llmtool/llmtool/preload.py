@@ -38,6 +38,7 @@ EXCLUDED = {
     'remote_test_part2': _REMOTE_TEST_PART,
     'remote_test_part3': _REMOTE_TEST_PART,
     'remote_test_part4': _REMOTE_TEST_PART,
+    'remote_test_part5': _REMOTE_TEST_PART,
 }
 
 
