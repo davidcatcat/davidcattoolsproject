@@ -1395,7 +1395,9 @@ class TaskAdvanceTests(unittest.TestCase):
         self.assertEqual(result['result'], {'repair_task_id': 'repair-1'})
 
     def test_advance_acks_only_superseded_events_and_is_idempotent(self):
-        old_event = {'event_id': 'a' * 32, 'source': 'REVIEWER',
+        # #1019: a REVIEWER event is not superseded by a new head (see
+        # test_event_ack_reviewer_1019), so this rule is shown on another source.
+        old_event = {'event_id': 'a' * 32, 'source': 'HOST_WORKER',
                      'source_sha': 'b' * 40, 'state': 'PM_CONSUMED'}
         record = base_record(pm_session_id='pm-session', completion_events=[old_event])
         class Store:
@@ -1446,7 +1448,7 @@ class TaskAdvanceTests(unittest.TestCase):
         self.assertEqual(result['acked'], [])
         ack.assert_not_called()
 
-    def test_advance_closed_acks_every_unacked_event(self):
+    def test_advance_closed_acks_every_unacked_non_reviewer_event(self):
         claim = {'pr': 17, 'head_sha': HEAD, 'version': 1, 'state': 'DISPATCHED'}
         events = [
             {'event_id': 'a' * 32, 'source': 'REVIEWER', 'source_sha': HEAD,
@@ -1476,8 +1478,10 @@ class TaskAdvanceTests(unittest.TestCase):
                 pr_number=17, github_get=lambda _url: [],
                 record_github_event_call=lambda *_args, **_kwargs: None)
         self.assertEqual(result['step'], 'CLOSED')
-        self.assertEqual(result['acked'], ['a' * 32, 'b' * 32])
-        self.assertEqual(calls, ['a' * 32, 'b' * 32])
+        # #1019: CLOSED alone never ACKs a REVIEWER event ('a'); this one maps
+        # to no formal claim identity, so it stays pending.
+        self.assertEqual(result['acked'], ['b' * 32])
+        self.assertEqual(calls, ['b' * 32])
 
     def test_advance_closed_acks_newly_recorded_merge_event(self):
         claim = {'pr': 17, 'head_sha': HEAD, 'version': 1, 'state': 'DISPATCHED'}
@@ -1519,7 +1523,7 @@ class TaskAdvanceTests(unittest.TestCase):
         self.assertEqual(merge_event['state'], 'ACKED')
 
     def test_advance_ack_failure_adds_code_without_changing_step(self):
-        event = {'event_id': 'a' * 32, 'source': 'REVIEWER',
+        event = {'event_id': 'a' * 32, 'source': 'HOST_WORKER',
                  'source_sha': 'b' * 40, 'state': 'PM_CONSUMED'}
         record = base_record(pm_session_id='pm-session', completion_events=[event])
         class Store:
