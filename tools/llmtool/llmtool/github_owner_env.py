@@ -1,5 +1,6 @@
 """Build and verify an isolated Owner GitHub environment without caching."""
 
+from collections.abc import Mapping
 import os
 from pathlib import Path
 
@@ -14,6 +15,16 @@ class OwnerIdentityError(Exception):
     def __init__(self, code):
         super().__init__(code)
         self.code = str(code)
+
+
+def _is_same_dir(path_a, path_b):
+    """Return whether ``path_a`` and ``path_b`` refer to the same directory."""
+    try:
+        if os.path.samefile(path_a, path_b):
+            return True
+    except OSError:
+        pass
+    return os.path.realpath(path_a) == os.path.realpath(path_b)
 
 
 def _validate_owner_config_dir(owner_gh_config_dir, base_env, ai_config_dir=None):
@@ -33,25 +44,26 @@ def _validate_owner_config_dir(owner_gh_config_dir, base_env, ai_config_dir=None
     if not config_path.is_absolute() or not config_path.is_dir():
         raise OwnerIdentityError("OWNER_GH_CONFIG_MISSING")
 
-    resolved_owner = os.path.realpath(config_path)
     forbidden_ai_dirs = []
 
     if ai_config_dir is not None:
         try:
             ai_raw = os.fspath(ai_config_dir)
         except TypeError:
-            ai_raw = None
-        if isinstance(ai_raw, str) and ai_raw:
-            forbidden_ai_dirs.append(os.path.realpath(ai_raw))
+            raise OwnerIdentityError("OWNER_GH_CONFIG_MISSING") from None
+        if not isinstance(ai_raw, str) or not ai_raw or not Path(ai_raw).is_absolute():
+            raise OwnerIdentityError("OWNER_GH_CONFIG_MISSING")
+        forbidden_ai_dirs.append(ai_raw)
 
-    home = base_env.get("HOME") or str(Path.home())
     try:
-        forbidden_ai_dirs.append(os.path.realpath(ai_gh_config_dir(home)))
-    except ValueError:
-        pass
+        home = base_env.get("HOME") or str(Path.home())
+        forbidden_ai_dirs.append(ai_gh_config_dir(home))
+    except (RuntimeError, TypeError, ValueError):
+        raise OwnerIdentityError("OWNER_GH_CONFIG_MISSING") from None
 
-    if resolved_owner in forbidden_ai_dirs:
-        raise OwnerIdentityError("OWNER_GH_CONFIG_MISSING")
+    for forbidden_dir in forbidden_ai_dirs:
+        if _is_same_dir(config_path, forbidden_dir):
+            raise OwnerIdentityError("OWNER_GH_CONFIG_MISSING")
 
     return str(config_path)
 
@@ -59,6 +71,9 @@ def _validate_owner_config_dir(owner_gh_config_dir, base_env, ai_config_dir=None
 def owner_github_env(owner_gh_config_dir, base_env=None, ai_config_dir=None):
     """Return an environment configured for Owner ``gh`` operations."""
     source_env = os.environ if base_env is None else base_env
+    if not isinstance(source_env, Mapping):
+        raise OwnerIdentityError("OWNER_GH_CONFIG_MISSING")
+
     validated_dir = _validate_owner_config_dir(
         owner_gh_config_dir,
         source_env,
@@ -88,6 +103,17 @@ def verified_owner_env(
         ai_config_dir=ai_config_dir,
     )
 
+    target_owner = owner_login() if expected_owner_login is None else expected_owner_login
+    target_ai = ai_login() if expected_ai_login is None else expected_ai_login
+    if (
+        not isinstance(target_owner, str)
+        or not target_owner
+        or not isinstance(target_ai, str)
+        or not target_ai
+        or target_owner == target_ai
+    ):
+        raise OwnerIdentityError("OWNER_GH_LOGIN_MISMATCH")
+
     if not callable(login_probe):
         raise OwnerIdentityError("OWNER_GH_LOGIN_MISMATCH")
 
@@ -106,16 +132,7 @@ def verified_owner_env(
     else:
         raise OwnerIdentityError("OWNER_GH_LOGIN_MISMATCH")
 
-    target_owner = owner_login() if expected_owner_login is None else expected_owner_login
-    target_ai = ai_login() if expected_ai_login is None else expected_ai_login
-
-    if (
-        not login
-        or not isinstance(target_owner, str)
-        or not target_owner
-        or login == target_ai
-        or login != target_owner
-    ):
+    if not login or login == target_ai or login != target_owner:
         raise OwnerIdentityError("OWNER_GH_LOGIN_MISMATCH")
 
     return dict(env)
