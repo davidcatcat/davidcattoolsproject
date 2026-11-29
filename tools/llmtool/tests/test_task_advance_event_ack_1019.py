@@ -402,6 +402,36 @@ class LineageEventTests(unittest.TestCase):
                 self.assertEqual(run_ack(store, step)['acked'], [])
         self.assertEqual(store.states(EARLIER), ['PENDING'] * 4)
 
+    def stacked(self, result_head=OLD, state='PM_RETURNED'):
+        """A correction with its own PR and D6 over an earlier published Task."""
+        return self.correction(
+            {'developer': {'state': 'DEVELOPER_RESPONDED', 'source_sha': START,
+                           'write_paths': ['a.py']},
+             'completion': {'executor_task_id': 'executor-2', 'state': state,
+                            'evidence': {'result': {'result_head': result_head}}},
+             'published_pr': {'pr': 16}}, published_pr={'pr': 17})
+
+    def test_a_correction_from_the_result_head_takes_over_across_prs(self):
+        for state in ('PM_RETURNED', 'PM_EVIDENCE_READY'):
+            with self.subTest(state=state):
+                store = self.stacked(state=state)
+                self.assertEqual(run_ack(store, snapshot=d6(OLD))['acked'], [])
+                self.assertEqual(run_ack(store)['acked'], [event_id(1), event_id(2)])
+                self.assertEqual(store.states(EARLIER),
+                                 ['ACKED', 'ACKED', 'PENDING', 'PENDING'])
+                self.assertEqual(run_ack(store, 'CLOSED')['acked'],
+                                 [event_id(3), event_id(4)])
+                self.assertEqual(store.states(EARLIER), ['ACKED'] * 4)
+
+    def test_another_pr_without_a_verified_result_head_link_is_not_taken_over(self):
+        for name, changes in (('other result head', {'result_head': START}),
+                              ('result not returned', {'state': 'WAITING_REVIEW'})):
+            for step in ('WAITING_REPAIR', 'CLOSED'):
+                with self.subTest(name, step=step):
+                    store = self.stacked(**changes)
+                    self.assertEqual(run_ack(store, step)['acked'], [])
+                    self.assertEqual(store.states(EARLIER), ['PENDING'] * 4)
+
     def test_a_merged_close_leaves_no_event_of_the_lineage_pending(self):
         for step, changes in (('CLOSED', {}),
                               ('MERGED', {'merge_attempt': {'state': 'MERGED'}})):

@@ -4750,21 +4750,28 @@ def _completion_executor(task):
     return value if type(value) is str else None
 
 
-def _takes_over(current, successor, earlier):
+def _takes_over(current, successor, earlier, store):
     """Whether the correction ``current`` took over ``earlier``.
 
     ``successor`` is the Task of the chain that continues ``earlier`` directly.
-    They share a D6 or a published PR; an earlier Task without a PR is taken
-    over when it has no result or the successor started from its result.
+    They share a D6 or a published PR. An earlier Task with another published PR
+    is taken over only over the verified stacked result-head link: the successor
+    started from its recorded result. An earlier Task without a PR is taken over
+    when it has no result or the successor started from its result.
     """
     executor = _completion_executor(earlier)
     if executor is not None and executor == _completion_executor(current):
         return True
     published = earlier.get('published_pr')
     if published is not None:
+        if type(published) is not dict:
+            return False
         own = current.get('published_pr')
-        return (type(published) is dict and type(own) is dict and
-                type(own.get('pr')) is int and published.get('pr') == own['pr'])
+        if (type(own) is dict and type(own.get('pr')) is int and
+                published.get('pr') == own['pr']):
+            return True
+        # A chain exists only when the successor's direct link verifies.
+        return task_submission_cli._stacked_chain(successor, store) is not None
     completion = earlier.get('completion')
     evidence = completion.get('evidence') if type(completion) is dict else None
     result = evidence.get('result') if type(evidence) is dict else None
@@ -4852,7 +4859,7 @@ def _consumed_lineage(result, record, store, head, closed):
                 break
             seen.add(earlier_id)
             earlier = read(earlier_id)
-            if earlier is None or not _takes_over(record, successor, earlier):
+            if earlier is None or not _takes_over(record, successor, earlier, store):
                 break
             taken[earlier_id] = earlier
             take_repairs(earlier, True, taken)
