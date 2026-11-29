@@ -121,7 +121,9 @@ def check_registry(document):
     ``None`` or a ``dict`` (not a subclass) with exactly the keys
     ``project_id`` and ``legacy_trust_sha256``; ``project_id`` must name a
     key of ``projects`` and ``legacy_trust_sha256`` must be a string of
-    64 lower-case hexadecimal characters.
+    64 lower-case hexadecimal characters. Every refusal is reported under
+    :data:`PROJECT_REGISTRY_INVALID`, including a key refusal from
+    :func:`check_key`.
 
     ``document`` is a caller-supplied input; no filesystem access is made.
     Returns ``True`` when the document is valid.
@@ -139,7 +141,13 @@ def check_registry(document):
     if type(projects) is not dict:
         raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
     for key, entry in projects.items():
-        check_key(key)
+        # Each project key must pass the existing strict key check; a
+        # key refusal inside a registry document is reported under the
+        # registry refusal code.
+        try:
+            check_key(key)
+        except ProjectKeyError:
+            raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
         if type(entry) is not dict or set(entry) != {"trust_sha256"}:
             raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
         _check_digest(entry["trust_sha256"])
@@ -149,7 +157,13 @@ def check_registry(document):
         if type(legacy) is not dict \
                 or set(legacy) != {"project_id", "legacy_trust_sha256"}:
             raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
-        if legacy["project_id"] not in projects:
+        project_id = legacy["project_id"]
+        try:
+            known = project_id in projects
+        except TypeError:
+            # An unhashable project_id cannot name a key of projects.
+            known = False
+        if not known:
             raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
         _check_digest(legacy["legacy_trust_sha256"])
     return True

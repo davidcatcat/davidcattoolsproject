@@ -319,7 +319,8 @@ class RegistryCheckTests(unittest.TestCase):
                 self.assert_refuses(self.valid_document(legacy))
 
     def test_refuses_legacy_project_id_not_in_projects(self):
-        for project_id in (None, 7, "", "unknown", "ALPHA", "alpha "):
+        for project_id in (None, 7, "", "unknown", "ALPHA", "alpha ",
+                           [1, 2]):
             doc = self.valid_document(
                 {"project_id": project_id,
                  "legacy_trust_sha256": self.DIGEST_B})
