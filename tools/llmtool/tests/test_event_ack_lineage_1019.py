@@ -12,6 +12,7 @@ from unittest.mock import patch
 from llmtool import review_result, task_advance, task_completion, task_submission_cli
 
 CURRENT, EARLIER, REPAIR, OTHER = ('1' * 32, '2' * 32, '3' * 32, '4' * 32)
+SECOND = '0' * 31 + '1'
 RUN = '5' * 32
 SESSION = 'pm-synthetic-session'
 BASE, FAILED, NEWER = ('a' * 40, 'b' * 40, 'c' * 40)
@@ -102,8 +103,8 @@ def parent(task_id=CURRENT, **fields):
     return task(task_id, **values)
 
 
-def repair_task():
-    return task(REPAIR, developer={
+def repair_task(task_id=REPAIR):
+    return task(task_id, developer={
         'state': 'DEVELOPER_RESPONDED', 'source_sha': FAILED,
         'artifact': 'synthetic proposal', 'artifact_sha256': DIGEST})
 
@@ -196,6 +197,74 @@ class RepairTaskEventTests(unittest.TestCase):
         with git_proof() as reader:
             self.assertEqual(judge(store)['acked'], [])
         reader.assert_not_called()
+
+
+class NestedRepairEventTests(unittest.TestCase):
+    """A published repair Task owns a published repair Task of its own."""
+
+    def setUp(self):
+        self.middle = parent(REPAIR, review_repair_claims=[claim(SECOND)],
+                             developer=repair_task()['developer'])
+        self.first = read_outcome(self.middle)
+        self.last = repair_task(SECOND)
+        self.second = read_outcome(self.last)
+        self.second['event_id'] = '0' * 32
+
+    def store(self, *extra, **changes):
+        middle = dict(self.middle, **changes)
+        return Store(*copy.deepcopy((parent(), middle, self.last, *extra)))
+
+    def members(self, store):
+        return [(member, owner) for member, owner, _values in
+                task_advance._lineage_ack_start(store, store.get(CURRENT))]
+
+    def test_a_repair_of_a_repair_is_judged_before_merge(self):
+        store = self.store()
+        with git_proof():
+            first = judge(store)
+            second = judge(store)
+        self.assertEqual(first['acked'], [self.first['event_id'], self.second['event_id']])
+        self.assertEqual(second['acked'], [])
+        self.assertEqual(store.states(SECOND), ['ACKED'])
+
+    def test_an_unpublished_second_repair_stays_pending(self):
+        store = self.store(published_pr={'pr': 17, 'head_sha': FAILED})
+        with git_proof():
+            self.assertEqual(judge(store)['acked'], [self.first['event_id']])
+        self.assertEqual(store.states(SECOND), ['PENDING'])
+
+    def test_a_second_repair_of_another_identity_stays_pending(self):
+        self.second['run_id'] = '8' * 32
+        store = self.store()
+        with git_proof():
+            self.assertEqual(judge(store)['acked'], [self.first['event_id']])
+        self.assertEqual(store.states(SECOND), ['PENDING'])
+
+    def test_a_middle_record_with_another_id_is_not_walked(self):
+        store = self.store()
+        store.records[REPAIR]['task_id'] = OTHER
+        self.assertEqual(self.members(store), [])
+
+    def test_a_loop_between_repair_tasks_stays_pending(self):
+        self.last['review_repair_claims'] = [claim(REPAIR)]
+        store = self.store()
+        self.assertEqual(self.members(store), [])
+        with git_proof():
+            self.assertEqual(judge(store)['acked'], [])
+
+    def test_a_loop_below_the_first_repair_keeps_the_loop_pending(self):
+        self.last['review_repair_claims'] = [claim(OTHER)]
+        third = task(OTHER, review_repair_claims=[claim(SECOND)])
+        self.assertEqual(self.members(self.store(third)), [(REPAIR, CURRENT)])
+
+    def test_a_repair_claiming_the_advanced_task_is_doubt(self):
+        self.last['review_repair_claims'] = [claim(CURRENT)]
+        self.assertEqual(self.members(self.store()), [])
+
+    def test_a_second_repair_with_two_parents_is_doubt(self):
+        both = parent(review_repair_claims=[claim(), claim(SECOND)])
+        store = Store(both, self.middle, self.last)
+        self.assertEqual(self.members(store), [(REPAIR, CURRENT)])
 
 
 class EarlierTaskEventTests(unittest.TestCase):

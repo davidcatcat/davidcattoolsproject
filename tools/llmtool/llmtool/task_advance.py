@@ -5010,7 +5010,8 @@ def _review_event_ids(record):
 
 
 # #1019: the lineage of the advanced Task is that Task, the earlier Tasks its
-# corrections continue, and the repair Tasks those Tasks claim.
+# corrections continue, and the repair Tasks those Tasks claim, including the
+# repair Tasks that those repair Tasks claim in turn.
 
 
 def _repair_task_ids(record):
@@ -5061,14 +5062,60 @@ def _earlier_tasks(records, task_id):
         current = previous
 
 
+def _dispatched_repairs(store, record, covered):
+    """[(repair Task ID, parent ID, repair record)] reachable from covered.
+
+    Dispatched repair claims are followed from the covered Tasks and then from
+    each repair Task found, so a repair of a repair is included; every Task is
+    read and walked once. A Task whose record is unreadable or carries another
+    ID is not walked. A repair Task named by two parents is doubt, and so is
+    every repair Task reached only through it, which covers a loop between
+    repair Tasks. A repair Task that claims a covered Task closes a loop: then
+    no repair Task is returned.
+    """
+    task_id = record.get('task_id')
+    queue, parents, found = list(covered), {}, {}
+    index = 0
+    while index < len(queue):
+        owner_id = queue[index]
+        index += 1
+        try:
+            owner = record if owner_id == task_id else store.get(owner_id)
+            if type(owner) is not dict or owner.get('task_id') != owner_id:
+                continue
+            repairs = _repair_task_ids(owner)
+        except Exception:
+            continue
+        if owner_id not in covered:
+            found[owner_id] = owner
+        for repair_id, state in repairs or ():
+            if state != 'DISPATCHED':
+                continue
+            if repair_id in covered:
+                if owner_id not in covered:
+                    return []
+                continue
+            if repair_id not in parents:
+                queue.append(repair_id)
+            parents.setdefault(repair_id, set()).add(owner_id)
+    trusted, repairs = set(covered), []
+    # Queue order puts a repair Task's only parent before the repair Task.
+    for repair_id in queue[len(covered):]:
+        owners = parents[repair_id]
+        if len(owners) == 1 and owners <= trusted and repair_id in found:
+            trusted.add(repair_id)
+            repairs.append((repair_id, next(iter(owners)), found[repair_id]))
+    return repairs
+
+
 def _lineage_ack_start(store, record):
     """What this call read, at its start, of the other Tasks it may judge.
 
     One (Task ID, parent ID, context) per Task: parent ID is None for an earlier
     Task a correction continues, else the Task whose dispatched repair claim
-    names this repair Task. Anything unreadable or ambiguous is left out, so its
-    events stay pending. A Task with no continues and no dispatched repair
-    claim reads nothing.
+    names this repair Task (_dispatched_repairs). Anything unreadable or
+    ambiguous is left out, so its events stay pending. A Task with no continues
+    and no dispatched repair claim reads nothing.
     """
     try:
         task_id = record.get('task_id')
@@ -5077,27 +5124,15 @@ def _lineage_ack_start(store, record):
             records = lineage_counts.store_records(store)
             found = None if records is None else _earlier_tasks(records, task_id)
             earlier = found or []
-        covered = [task_id, *earlier]
-        parents = {}
-        for owner_id in covered:
-            try:
-                owner = record if owner_id == task_id else store.get(owner_id)
-                repairs = _repair_task_ids(owner)
-            except Exception:
-                continue
-            for repair_id, state in repairs or ():
-                if state == 'DISPATCHED' and repair_id not in covered:
-                    parents.setdefault(repair_id, set()).add(owner_id)
-        pairs = [(member_id, None) for member_id in earlier]
-        # Two parents naming one repair Task are doubt.
-        pairs.extend((repair_id, next(iter(owners)))
-                     for repair_id, owners in parents.items() if len(owners) == 1)
+        members = [(member_id, None, None) for member_id in earlier]
+        members.extend(_dispatched_repairs(store, record, [task_id, *earlier]))
     except Exception:
         return []
     start = []
-    for member_id, parent_id in pairs:
+    for member_id, parent_id, member in members:
         try:
-            member = store.get(member_id)
+            if member is None:
+                member = store.get(member_id)
             if type(member) is not dict or member.get('task_id') != member_id:
                 continue
             start.append((member_id, parent_id,
