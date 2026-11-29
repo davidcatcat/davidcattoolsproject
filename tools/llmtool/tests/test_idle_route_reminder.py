@@ -410,7 +410,8 @@ class WaitWakeTests(_Case):
         self.assertEqual(result['developer_routes']['idle'], ROUTES)
 
     def test_wake_when_a_run_ends(self):
-        task_id, developer = self._pending_task('codex')
+        # Another PM's Task: this PM gets no terminal event, only the reminder.
+        task_id, developer = self._pending_task('codex', session=self.other_session)
         running = self._dispatch(task_id, developer)
         self._read()  # reminds the routes that are idle now
         result, sleeps = self._wait(lambda: self._end(task_id, running))
@@ -420,7 +421,8 @@ class WaitWakeTests(_Case):
         self.assertIn('codex-developer', result['developer_routes']['idle'])
 
     def test_a_route_idle_again_within_the_reminder_limit_does_not_wake(self):
-        task_id = self._record_pm()
+        # Another PM's Task: this PM gets no terminal event, only the reminder.
+        task_id = self._record_pm(self.other_session)
         developer = self._developer('codex')
         self._read()
         result, sleeps = self._wait(
@@ -585,7 +587,8 @@ class ConcurrentChangeTests(_Case):
         self.assertEqual(len(reads), 3)
 
     def test_a_run_starting_during_the_scan_does_not_wake_the_wait(self):
-        first, developer = self._pending_task('codex')
+        # Another PM's Task, so its ended run is no terminal event of this PM.
+        first, developer = self._pending_task('codex', session=self.other_session)
         running = self._dispatch(first, developer)
         self._read()  # reminds the routes that are idle now
         starting = {}

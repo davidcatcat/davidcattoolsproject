@@ -77,7 +77,8 @@ class _NotesCase(fixture._Case):
         return idle_route_notes.pending(self.store, rescan=True)[2]
 
     def _finished_run(self, created_at=None):
-        task_id = self._record_pm()
+        # Another PM's Task: its ended run is no terminal event that would wake this PM.
+        task_id = self._record_pm(self.other_session)
         developer = self._developer('codex')
         if created_at is not None:
             developer['created_at'] = created_at
@@ -412,7 +413,7 @@ class ReminderTests(_NotesCase):
 
     def test_a_new_run_wakes_a_wait_despite_the_note(self):
         self._note_all()
-        task_id, developer = self._pending_task('codex')
+        task_id, developer = self._pending_task('codex', session=self.other_session)
         running = self._dispatch(task_id, developer)
         self.assertWoke(self._wait(lambda: self._end(task_id, running)), 1)
         self.assertEqual(list(self._stored()['reminders']), [CODEX])
