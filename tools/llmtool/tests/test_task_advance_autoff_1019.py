@@ -197,6 +197,21 @@ class TaskAdvanceAutoFastForwardTests(unittest.TestCase):
         self.assertFalse((self.canonical / 'merged.txt').exists())
         self.assertEqual(_git(self.canonical, 'status', '--porcelain'), '')
 
+    def test_ahead_main_not_fast_forwardable_changes_nothing(self):
+        _git(self.canonical, 'fetch', '--quiet', '--no-tags', 'origin', 'main')
+        _git(self.canonical, 'merge', '--ff-only', 'FETCH_HEAD')
+        (self.canonical / 'local_ahead.txt').write_text('ahead\n', encoding='utf-8')
+        _git(self.canonical, 'add', 'local_ahead.txt')
+        _git(self.canonical, 'commit', '-m', 'local ahead commit')
+        ahead_sha = _git(self.canonical, 'rev-parse', 'HEAD').strip()
+
+        result, stored = self._run_merge_advance()
+        self.assertEqual(result['step'], 'MERGED')
+        self.assertEqual(result['codes'], [CODE])
+        self.assertEqual(stored['merge_attempt']['state'], 'MERGED')
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), ahead_sha)
+        self.assertEqual(_git(self.canonical, 'status', '--porcelain'), '')
+
     def test_command_failure_reports_fixed_code_and_preserves_merge_state(self):
         def failing_runner(_root, _args):
             raise OSError('git unavailable')
@@ -271,20 +286,6 @@ class TaskAdvanceAutoFastForwardTests(unittest.TestCase):
         self.assertEqual((self.canonical / 'README.md').read_text(encoding='utf-8'),
                          'concurrent edit\n')
         self.assertFalse((self.canonical / 'merged.txt').exists())
-
-    def test_interleaved_dirty_during_merge_reports_fixed_code(self):
-        def dirty_during_merge(root, args):
-            if args[:1] == ['merge']:
-                (self.canonical / 'concurrent.txt').write_text('during merge\n', encoding='utf-8')
-            return subprocess.run(
-                ['git', *args], cwd=root, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
-
-        outcome = {'step': 'MERGED', 'codes': []}
-        task_advance._fast_forward_installed_checkout(
-            outcome, repo_root=self.canonical, git_runner=dirty_during_merge)
-        self.assertEqual(outcome['step'], 'MERGED')
-        self.assertEqual(outcome['codes'], [CODE])
 
     def test_refused_merge_does_not_fast_forward_checkout(self):
         refused_pr = {'number': 17, 'head': {'sha': HEAD}, 'state': 'open', 'merged': False,

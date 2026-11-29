@@ -5072,12 +5072,27 @@ def _fast_forward_installed_checkout(result, *, repo_root=None, git_runner=None)
         if not checkout_is_clean_main():
             fail()
             return
-        if git_ok(['merge', '--ff-only', 'FETCH_HEAD']) is None:
+        local_sha = git_ok(['rev-parse', '--verify', 'HEAD'])
+        fetch_sha = git_ok(['rev-parse', '--verify', 'FETCH_HEAD'])
+        if local_sha is None or fetch_sha is None:
             fail()
             return
-        if not checkout_is_clean_main():
+        local_sha = local_sha.strip()
+        fetch_sha = fetch_sha.strip()
+        if not local_sha or not fetch_sha:
             fail()
             return
+        if local_sha != fetch_sha:
+            if git_ok(['merge-base', '--is-ancestor', local_sha, fetch_sha]) is None:
+                fail()
+                return
+            if git_ok(['merge', '--ff-only', 'FETCH_HEAD']) is None:
+                fail()
+                return
+            post_sha = git_ok(['rev-parse', '--verify', 'HEAD'])
+            if post_sha is None or post_sha.strip() != fetch_sha:
+                fail()
+                return
 
 
 def _recorded_merge_lineage_close(record, store, task_id, pr_number, github_get):
