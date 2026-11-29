@@ -167,6 +167,32 @@ class ValidityTests(_NotesCase):
         self._end(task_id, self._dispatch(task_id, developer))
         self.assertIs(self._valid('codex-developer'), False)
 
+    def test_a_note_written_while_the_route_was_unknown_is_not_valid_and_wakes(self):
+        path = self.store.root / (self._record_pm(self.other_session) + '.json')
+        original = path.read_bytes()
+        # Parses, but fails the full record check of the inbox read.
+        invalid = json.dumps(dict(json.loads(original), record_sha256='0' * 64))
+        doubts = (
+            ('policy',
+             lambda: self.policy.update({route: 'WORKER_POLICY_INVALID' for route in ROUTES}),
+             self.policy.clear),
+            ('file mode', lambda: os.chmod(path, 0o644), lambda: os.chmod(path, 0o600)),
+            ('invalid record', lambda: path.write_bytes(invalid.encode('utf-8')),
+             lambda: path.write_bytes(original)))
+        for name, damage, repair in doubts:
+            with self.subTest(doubt=name):
+                self._advance(minutes=30)
+                self._note_all(*fixture._without('agy'))
+                damage()
+                self.assertIn('agy', self._read()['developer_routes']['unknown'])
+                self.assertEqual(self._note('agy')['route_state'], 'UNKNOWN')
+                repair()
+                self.assertIs(self._valid('agy'), False)
+                self.assert_woken(self._wait(), ['agy'])
+                # A note written once the route is seen idle is valid.
+                self.assertEqual(self._note('agy')['route_state'], 'IDLE')
+                self.assertIs(self._valid('agy'), True)
+
     def test_a_run_created_after_the_note_ends_it_without_any_read_between(self):
         self._advance(minutes=-5)
         self._note('codex-developer')

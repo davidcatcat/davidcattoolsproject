@@ -385,8 +385,8 @@ class WaitWakeTests(_Case):
     def _wait(self, *steps, timeout=12, noted=True):
         """Run a wait on a fake clock, applying one step during each sleep.
 
-        With ``noted`` every route first gets an idle note: it stays valid for a
-        route that is idle or unknown now, and not for one that is not idle.
+        With ``noted`` every route first gets an idle note: it is valid only for a
+        route that is idle now, not for one that is not idle or unknown.
         """
         if noted:
             for route in ROUTES:
@@ -477,8 +477,10 @@ class WaitWakeTests(_Case):
                 ({}, (lambda: self.policy.update(broken), self.policy.clear))):
             with self.subTest(start=bool(start)):
                 self.policy.clear()
+                # Only the doubt is under test: the idle routes were just reminded.
+                self._remind_idle_routes()
                 self.policy.update(start)
-                result, _sleeps = self._wait(*steps)
+                result, _sleeps = self._wait(*steps, noted=False)
                 self.assertIs(result['timed_out'], True)
                 self.assertEqual(result['status'], 'OK')
                 self.assertEqual(result['developer_routes']['idle'], ROUTES)
@@ -492,8 +494,9 @@ class WaitWakeTests(_Case):
 
     def test_store_doubt_never_wakes_the_wait(self):
         path = self.store.root / (self._record_pm(self.other_session) + '.json')
+        self._remind_idle_routes()
         os.chmod(path, 0o644)
-        result, _sleeps = self._wait(lambda: os.chmod(path, 0o600))
+        result, _sleeps = self._wait(lambda: os.chmod(path, 0o600), noted=False)
         self.assertIs(result['timed_out'], True)
         self.assertEqual(result['status'], 'OK')
         self.assertEqual(result['developer_routes']['idle'], ROUTES)

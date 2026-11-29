@@ -7,11 +7,13 @@ here is pending or acknowledged, chooses work, dispatches a Worker or grants
 dispatch authority. Peek never reads or writes it.
 
 A note is valid for less than ``WINDOW`` after it was written, and only when it
-was written after the route became idle. It stops being valid for good when it
-was written for a route that was not idle, or when an inbox read later sees the
-route not idle. It is also not valid when a Developer run of the route was
-created after it, so a run that no inbox read saw still counts. A pause, quota
-failure or assignment that starts and ends between two inbox reads is not seen.
+was written after the route became idle. It is never valid when the route was not
+seen idle as it was written (not idle, or unknown, including any Task that fails
+the full record check the inbox read applies). It stops being valid for good when
+an inbox read later sees the route not idle. It is also not valid when a
+Developer run of the route was created after it, so a run that no inbox read saw
+still counts. A pause, quota failure or assignment that starts and ends between
+two inbox reads is not seen.
 
 An inbox wait reminds about an idle route without a valid note at most once per
 ``WINDOW``, across every PM session of the store.
@@ -166,6 +168,16 @@ def _due(routes, idle, run_starts, now):
     return due
 
 
+def _unreadable_records(store):
+    """True when any Task fails the full read the inbox applies, or none can be listed."""
+    try:
+        for task_id in store.task_ids():
+            store.get(task_id)
+    except Exception:
+        return True
+    return False
+
+
 def record(store, worker, kind, reason, ref=None):
     """Store the newest idle note of one route; a refusal writes nothing."""
     if worker not in idle_route_reminder.DEVELOPER_ROUTES:
@@ -176,12 +188,13 @@ def record(store, worker, kind, reason, ref=None):
         raise _refusal(REASON_INVALID)
     if ref is not None and not _ref_ok(ref):
         raise _refusal(REF_INVALID)
-    view = idle_route_reminder.observe(store)
+    view = idle_route_reminder.observe(
+        store, unreadable_records=_unreadable_records(store))
     state = ('IDLE' if worker in view['idle'] else
              'UNKNOWN' if worker in view['unknown'] else 'NOT_IDLE')
     note = {'kind': kind, 'reason': reason, 'written_at': _utc_now().strftime(_UTC_SECONDS),
-            # Written before the route became idle, so it can never be valid.
-            'superseded': state == 'NOT_IDLE'}
+            # Only a route seen idle proves the note came after it became idle.
+            'superseded': state != 'IDLE'}
     if ref is not None:
         note['ref'] = ref
 
