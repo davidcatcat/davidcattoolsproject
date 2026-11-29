@@ -4515,27 +4515,234 @@ def _pr_snapshot(number, github_get):
     return value if type(value) is dict else None
 
 
-def _ack_consumed_events(result, record, store, result_head):
-    """Best-effort ACK of completion events consumed by this advance decision."""
+# #1019: remote-test events are acknowledged only on proof from the Task's own
+# durable records (_remote_event_handled), never by the head or CLOSED rule.
+_REMOTE_TEST_SOURCES = ('EC2_REMOTE_TEST', 'GITHUB_REMOTE_TEST')
+
+
+def _remote_payload_sha256(value):
+    """The payload digest active_pm_inbox stores for a receipt or outcome event."""
+    return hashlib.sha256(json.dumps(
+        value, ensure_ascii=True, sort_keys=True,
+        separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def _remote_receipt_for_event(record, event):
+    """The one intact receipt of this Task and run that the event delivers, or None."""
+    receipts = record.get('remote_test_receipts', [])
+    if type(receipts) is not list:
+        return None
+    matches = []
+    for receipt in receipts:
+        if (type(receipt) is not dict or
+                receipt.get('task_id') != record.get('task_id') or
+                receipt.get('run_id') != record.get('run_id') or
+                type(receipt.get('executor_task')) is not str or
+                receipt.get('result') not in ('PASS', 'FAIL', 'TIMEOUT', 'SHA_MISMATCH') or
+                type(receipt.get('source_sha')) is not str or
+                _HEX40.fullmatch(receipt['source_sha']) is None or
+                receipt['source_sha'] != event.get('source_sha') or
+                event.get('session_id') != 'remote-test-' + receipt['executor_task'] or
+                event.get('source') != ('GITHUB_REMOTE_TEST'
+                                        if isinstance(receipt.get('actions'), dict)
+                                        else 'EC2_REMOTE_TEST') or
+                event.get('payload_sha256') != _remote_payload_sha256(receipt)):
+            continue
+        digest_input = dict(receipt)
+        claimed = digest_input.pop('receipt_digest', None)
+        if claimed == hashlib.sha256(_json_bytes(digest_input)).hexdigest():
+            matches.append(receipt)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _remote_outcome_for_event(record, event):
+    """The position of the one stored no-receipt outcome the event delivers, or None."""
+    outcomes = record.get('remote_test_outcomes', [])
+    if type(outcomes) is not list or event.get('source') != 'EC2_REMOTE_TEST':
+        return None
+    matches = []
+    for index, outcome in enumerate(outcomes):
+        if (type(outcome) is not dict or
+                event.get('session_id') !=
+                'remote-test-' + (outcome.get('executor_task') or 'unknown') or
+                event.get('payload_sha256') != _remote_payload_sha256(outcome)):
+            continue
+        # An outcome without a commit is named by its payload (active_pm_inbox).
+        source_sha = outcome.get('sha') or hashlib.sha1(
+            json.dumps(outcome, ensure_ascii=True, sort_keys=True,
+                       separators=(',', ':')).encode('utf-8'),
+            usedforsecurity=False).hexdigest()
+        if event.get('source_sha') == source_sha:
+            matches.append(index)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _remote_outcome_superseded(record, events, position, outcome_index):
+    """True when a newer receipt or outcome of this Task and run is recorded.
+
+    "Newer" is record order only, never a timestamp: a later stored outcome, or
+    a receipt whose event was recorded after this outcome's event.
+    """
+    if len(record['remote_test_outcomes']) > outcome_index + 1:
+        return True
+    return any(type(later) is dict and
+               later.get('task_id') == record.get('task_id') and
+               later.get('run_id') == record.get('run_id') and
+               _remote_receipt_for_event(record, later) is not None
+               for later in events[position + 1:])
+
+
+def _remote_result_starts(record, store):
+    """(start head, Developer) of each answered Developer or repair result of this Task.
+
+    A repair that answered without a change, or whose record cannot be read or
+    does not match its claim, gives nothing.
+    """
+    if derive_repair_state(record) == 'RESPONDED':
+        developer = record['developer']
+        yield developer.get('source_sha'), developer
+    claims = record.get('review_repair_claims', [])
+    for claim in claims if type(claims) is list else []:
+        if type(claim) is not dict or claim.get('state') != 'DISPATCHED':
+            continue
+        repair_id = claim.get('repair_task_id')
+        if type(repair_id) is not str:
+            continue
+        try:
+            repair = store.get(repair_id)
+        except Exception:
+            continue
+        if (type(repair) is not dict or repair.get('task_id') != repair_id or
+                derive_repair_state(repair) != 'RESPONDED'):
+            continue
+        developer = repair['developer']
+        if developer.get('source_sha') == claim.get('head_sha'):
+            yield claim.get('head_sha'), developer
+
+
+def _developer_commit_between(root, start, end, main_sha):
+    """True only when a Developer commit is proven between start and its descendant end."""
+    if (not task_completion._is_ancestor(root, start, end) or
+            task_submission_cli._repair_made_no_commit(root, start, end, main_sha)):
+        return False
+    # That check also answers False on a git error. Read the tip again, so that
+    # an error raises here and stays doubt.
+    return task_completion._developer_tip(root, start, end, main_sha) != start
+
+
+def _remote_failure_superseded(record, store, failed_head, d6):
+    """True when the published head replaces a failed head with this Task's own work.
+
+    The recorded published head must differ from the failed head, have it in its
+    history, and add a Developer commit (not only merges of main) over the start
+    of an answered Developer or repair result that began at or after the failed
+    head. Any unreadable record or git read raises or returns False.
+    """
+    published = record.get('published_pr')
+    head = published.get('head_sha') if type(published) is dict else None
+    if type(head) is not str or _HEX40.fullmatch(head) is None or head == failed_head:
+        return False
+    starts = [(start, developer) for start, developer in
+              _remote_result_starts(record, store)
+              if type(start) is str and _HEX40.fullmatch(start) and start != head]
+    if not starts:
+        return False
+    if type(d6) is not dict or type(d6.get('root')) is not str:
+        executor_task = (record.get('completion') or {}).get('executor_task_id')
+        if type(executor_task) is not str:
+            return False
+        d6 = _d6_snapshot(record, executor_task)
+    root = d6.get('root')
+    if type(root) is not str or not root:
+        return False
+    # A graft file could rewrite the parents that the checks below trust.
+    task_completion._reject_legacy_grafts(root)
+    if not task_completion._is_ancestor(root, failed_head, head):
+        return False
+    # Local ancestry first: main is read from GitHub only for a possible proof.
+    later = [(start, developer) for start, developer in starts
+             if start == failed_head or
+             task_completion._is_ancestor(root, failed_head, start)]
+    if not later:
+        return False
+    main_sha = task_completion.read_authenticated_main_sha()
+    if not task_completion.ensure_main_commit(root, main_sha):
+        return False
+    for start, developer in later:
+        end = head
+        if developer.get('claude_result') is not None:
+            # The Claude route records its result head; that head must be the work.
+            recorded = developer['claude_result']
+            end = recorded.get('head_sha') if type(recorded) is dict else None
+            if (type(end) is not str or _HEX40.fullmatch(end) is None or
+                    not task_completion._is_ancestor(root, end, head)):
+                continue
+        if _developer_commit_between(root, start, end, main_sha):
+            return True
+    return False
+
+
+def _remote_event_handled(record, store, events, position, d6):
+    """True only when the records prove this remote-test event needs no more action."""
+    event = events[position]
+    if (event.get('task_id') != record.get('task_id') or
+            event.get('run_id') != record.get('run_id') or
+            event.get('pm_session_id') != record.get('pm_session_id')):
+        return False
+    receipt = _remote_receipt_for_event(record, event)
+    outcome_index = _remote_outcome_for_event(record, event)
+    if receipt is not None and outcome_index is None:
+        if receipt['result'] != 'PASS':
+            return _remote_failure_superseded(record, store, receipt['source_sha'], d6)
+        return any(type(claim) is dict and
+                   review_result.review_kind(claim) == 'formal' and
+                   claim.get('head_sha') == receipt['source_sha'] and
+                   claim.get('state') in ('DISPATCHED', 'COMPLETED')
+                   for claim in _non_ruling_claims(record))
+    if outcome_index is not None and receipt is None:
+        return _remote_outcome_superseded(record, events, position, outcome_index)
+    return False
+
+
+def _ack_consumed_events(result, record, store, result_head, d6=None):
+    """Best-effort ACK of completion events consumed by this advance decision.
+
+    Remote-test events (#1019) are acknowledged only on a fresh read of the Task,
+    for the PM session of this step, when _remote_event_handled proves them.
+    """
     acked = []
     skipped = False
     closed = result.get('step') == 'CLOSED'
+    fresh = False
     try:
         latest_record = store.get(record.get('task_id'))
         if type(latest_record) is not dict:
             latest_record = record
+        else:
+            fresh = True
     except Exception:
         latest_record = record
     events = latest_record.get('completion_events', [])
     if type(events) is list:
-        for event in events:
+        for position, event in enumerate(events):
             if type(event) is not dict or event.get('state') == 'ACKED':
                 continue
-            source_sha = event.get('source_sha')
-            eligible = closed or (
-                type(source_sha) is str and
-                re.fullmatch(r'[0-9a-f]{40}', source_sha) is not None and
-                type(result_head) is str and source_sha != result_head)
+            remote = event.get('source') in _REMOTE_TEST_SOURCES
+            if remote:
+                try:
+                    eligible = (
+                        fresh and
+                        latest_record.get('task_id') == record.get('task_id') and
+                        latest_record.get('pm_session_id') == record.get('pm_session_id') and
+                        _remote_event_handled(latest_record, store, events, position, d6))
+                except Exception:
+                    eligible = False
+            else:
+                source_sha = event.get('source_sha')
+                eligible = closed or (
+                    type(source_sha) is str and
+                    re.fullmatch(r'[0-9a-f]{40}', source_sha) is not None and
+                    type(result_head) is str and source_sha != result_head)
             if not eligible:
                 continue
             session_id = latest_record.get('pm_session_id')
@@ -4543,7 +4750,9 @@ def _ack_consumed_events(result, record, store, result_head):
                 skipped = True
                 continue
             try:
-                active_pm_inbox.ack(store, event.get('event_id'), session_id)
+                # A remote-test ack reads and writes this Task only.
+                scope = {'task_id': record.get('task_id')} if remote else {}
+                active_pm_inbox.ack(store, event.get('event_id'), session_id, **scope)
                 acked.append(event['event_id'])
             except Exception:
                 skipped = True
@@ -5255,7 +5464,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                  'next': 'CLOSED', 'codes': []}, store, task_id, record)
             return _ack_consumed_events(
                 closed, record, store,
-                d6.get('result_head') if type(d6) is dict else None)
+                d6.get('result_head') if type(d6) is dict else None, d6=d6)
         except Exception as exc:
             return _ack_consumed_events(
                 {'task_id': task_id, 'step': 'REFUSED', 'result': None,
@@ -5299,7 +5508,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # retried. lineage_close_merged is idempotent.
             replay.update(task_id=task_id, next=replay['step'])
             _lineage_after_merge(replay, store, task_id, record)
-            return _ack_consumed_events(replay, record, store, d6['result_head'])
+            return _ack_consumed_events(replay, record, store, d6['result_head'], d6=d6)
         merge_result = _merge_once(store=store, record=record, number=number,
             head=d6['result_head'], pr=pr, events=related['events'], github_get=get,
             gh_runner=_publish_run_gh if merge_gh_runner is None else merge_gh_runner,
@@ -5323,7 +5532,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         merge_result.update(task_id=task_id, next=merge_result['step'])
         if merge_result.get('step') == 'MERGED':
             _lineage_after_merge(merge_result, store, task_id, record, merged_now=True)
-        return _ack_consumed_events(merge_result, record, store, d6['result_head'])
+        return _ack_consumed_events(merge_result, record, store, d6['result_head'], d6=d6)
     if type(d6) is dict and d6.get('state') == 'D6_BINDING_UNAVAILABLE':
         code = d6.get('code') if type(d6.get('code')) is str else 'D6_BINDING_UNAVAILABLE'
         return _ack_consumed_events(
@@ -5919,4 +6128,4 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         advance_result['review_refusal'] = refusal_dict
     return _ack_consumed_events(
         advance_result, record, store,
-        d6.get('result_head') if type(d6) is dict else None)
+        d6.get('result_head') if type(d6) is dict else None, d6=d6)
