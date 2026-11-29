@@ -44,6 +44,8 @@ def _valid_target_branch(target_branch):
     """Apply the documented ``git check-ref-format`` rules to a branch name."""
     if not isinstance(target_branch, str) or not target_branch:
         return False
+    if target_branch.startswith("-"):
+        return False
     if target_branch.startswith(_REF_PREFIX) or target_branch == "@":
         return False
     ref = _REF_PREFIX + target_branch

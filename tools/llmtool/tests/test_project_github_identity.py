@@ -24,6 +24,8 @@ INVALID_TARGET_BRANCHES = (
     "",
     "@",
     "refs/heads/main",
+    "-leading-dash",
+    "--option-like",
     "has space",
     "has~tilde",
     "has^caret",
@@ -108,6 +110,17 @@ class ProjectGitHubIdentityTests(unittest.TestCase):
 
     def test_invalid_target_branches_refuse_project_target_branch_invalid(self):
         for branch in INVALID_TARGET_BRANCHES:
+            with self.subTest(branch=branch):
+                with self.assertRaises(ProjectTargetBranchError) as caught:
+                    _record(target_branch=branch)
+                self.assertEqual(
+                    caught.exception.code,
+                    "PROJECT_TARGET_BRANCH_INVALID",
+                )
+
+    def test_target_branch_starting_with_hyphen_refuses(self):
+        # git check-ref-format --branch rejects a branch name beginning "-".
+        for branch in ("-leading-dash", "--option-like", "-", "-main"):
             with self.subTest(branch=branch):
                 with self.assertRaises(ProjectTargetBranchError) as caught:
                     _record(target_branch=branch)
