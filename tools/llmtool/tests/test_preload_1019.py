@@ -53,6 +53,10 @@ class FixturePackageCase(unittest.TestCase):
                         patch.object(preload, '_PACKAGE_DIR', root)):
             patcher.start()
             self.addCleanup(patcher.stop)
+        # The startup digest of the fixture, as if the command had just started.
+        startup = patch.object(preload, '_STARTUP_DIGEST', preload.source_digest())
+        startup.start()
+        self.addCleanup(startup.stop)
         return name, root
 
     def assertPreloadRefused(self):
@@ -127,10 +131,30 @@ class LoadStepTests(FixturePackageCase):
                 self.assertPreloadRefused()
                 self.assertIn(name + '.changer', sys.modules)
 
+    def test_source_change_between_startup_and_loading_refuses(self):
+        name, root = self.make_package({'early.py': "VALUE = 'old'\n",
+                                        'lazy.py': "VALUE = 'old'\n"})
+        # A module imported at command startup, ahead of the load step.
+        early = importlib.import_module(name + '.early')
+        for module in ('early.py', 'lazy.py'):
+            (root / module).write_text("VALUE = 'new on disk'\n")
+        # The source is stable during the step; only the startup digest differs.
+        self.assertPreloadRefused()
+        self.assertEqual(early.VALUE, 'old')
+        self.assertNotIn(name + '.lazy', sys.modules)
+
     def test_unreadable_package_source_refuses(self):
         _name, root = self.make_package({})
         with patch.object(preload, '_PACKAGE_DIR', root / 'absent'):
             self.assertPreloadRefused()
+
+    def test_missing_startup_digest_refuses_without_loading(self):
+        name, root = self.make_package({'lazy.py': ''})
+        with patch.object(preload, '_PACKAGE_DIR', root / 'absent'):
+            self.assertIsNone(preload._startup_digest())
+        with patch.object(preload, '_STARTUP_DIGEST', None):
+            self.assertPreloadRefused()
+        self.assertNotIn(name + '.lazy', sys.modules)
 
     def test_digest_follows_source_content_and_names_only(self):
         _name, root = self.make_package({'one.py': 'VALUE = 1\n'})
@@ -193,6 +217,40 @@ class RealPackageTests(unittest.TestCase):
             '                    "llmtool.developer_routes.base" in names],',
             '    "path_unchanged": before == sys.path}))',
         ))
+        self.assertEqual(self.run_fresh(script), {
+            'missing': [], 'excluded': [], 'subpackages': [True, True],
+            'path_unchanged': True})
+
+    def test_cli_takes_the_startup_digest_before_other_package_imports(self):
+        script = '\n'.join((
+            'import json, sys',
+            'seen = []',
+            'class Recorder:',
+            '    def find_spec(self, name, path=None, target=None):',
+            '        if name.split(".")[0] == "llmtool":',
+            '            seen.append(name)',
+            '        return None',
+            'sys.meta_path.insert(0, Recorder())',
+            'import llmtool.cli',
+            'from llmtool import preload',
+            'print(json.dumps({',
+            '    "first": seen[:3],',
+            '    "digest": preload._STARTUP_DIGEST == preload.source_digest()}))',
+        ))
+        self.assertEqual(self.run_fresh(script), {
+            'first': ['llmtool', 'llmtool.cli', 'llmtool.preload'], 'digest': True})
+
+    def test_importing_the_load_step_reads_no_other_package_module(self):
+        script = '\n'.join((
+            'import json, sys',
+            'from llmtool import preload',
+            'print(json.dumps(sorted(',
+            '    n for n in sys.modules if n.split(".")[0] == "llmtool")))',
+        ))
+        self.assertEqual(self.run_fresh(script), ['llmtool', 'llmtool.preload'])
+
+    def run_fresh(self, script):
+        """Run a script against this package in a new process; return its JSON."""
         environment = dict(os.environ, PYTHONPATH=str(PACKAGE_DIR.parent),
                            PYTHONDONTWRITEBYTECODE='1')
         with tempfile.TemporaryDirectory() as working:
@@ -200,9 +258,7 @@ class RealPackageTests(unittest.TestCase):
                 [sys.executable, '-c', script], cwd=working, env=environment,
                 capture_output=True, text=True, timeout=120, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout.splitlines()[-1]), {
-            'missing': [], 'excluded': [], 'subpackages': [True, True],
-            'path_unchanged': True})
+        return json.loads(result.stdout.splitlines()[-1])
 
 
 class CliLoadStepTests(unittest.TestCase):

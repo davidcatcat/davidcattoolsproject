@@ -10,6 +10,9 @@ import sys
 import threading
 from pathlib import Path
 
+# #1019: keep this the first package import. Importing it takes the startup source
+# digest, which must precede reading the other package modules from disk.
+from . import preload
 from .config import api_key, init_config, resolve_config, show_config, user_config_path
 from .configure import run_configure
 from .chat import ChatSession, run_chat
@@ -39,7 +42,6 @@ from .dispatch_check import add_dispatch_check_parser, run_dispatch_check
 from .board_check import add_board_check_parser, run_board_check
 from .trust_cli import add_trust_parser, run_trust
 from .owner_inbox_cli import add_owner_inbox_parser, run_owner_inbox
-from . import preload
 
 
 TASK_ACTIONS = {

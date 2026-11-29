@@ -4,20 +4,22 @@ The installed checkout can be fast-forwarded while a command runs. Right after
 the fresh-source check the CLI imports every package module, so a later lazy
 import gets the code already in memory instead of the new file on disk.
 
-The package source digest is taken before and after loading. A load failure or
-a digest change refuses the command with ``LLMTOOL_PRELOAD_FAILED``, so a
-half-loaded run never happens.
+The package source digest is taken when this module is imported (the CLI imports
+it before any other package module) and again before and after loading. A load
+failure, or a digest that differs from the startup one, refuses the command with
+``LLMTOOL_PRELOAD_FAILED``. So a half-loaded run never happens, and modules
+imported at startup are not mixed with files that changed afterwards.
 
-Not covered: scripts read from disk by path at call time, and child processes
-started by a command.
+Not covered: scripts read from disk by path at call time, child processes
+started by a command, and a change in the short interval between reading the
+modules imported ahead of the startup digest (the package ``__init__``, the
+process entry modules, ``cli`` and this module) and taking that digest.
 """
 
 import hashlib
 import importlib
 import os
 from pathlib import Path
-
-from .errors import LLMToolError
 
 
 PRELOAD_FAILED = 'LLMTOOL_PRELOAD_FAILED'
@@ -63,6 +65,18 @@ def source_digest():
     return digest.hexdigest()
 
 
+def _startup_digest():
+    """The digest at import time, or None, which makes the load step refuse."""
+    try:
+        return source_digest()
+    except Exception:
+        # Commands without the load step must not fail here.
+        return None
+
+
+_STARTUP_DIGEST = _startup_digest()
+
+
 def module_names():
     """Full names of the modules this step loads, in name order."""
     found = []
@@ -83,19 +97,28 @@ def module_names():
 
 
 def _refusal():
+    # Imported here so that no package module is read before the startup digest.
+    from .errors import LLMToolError
+
     error = LLMToolError(PRELOAD_FAILED)
     error.completion_code = PRELOAD_FAILED
     return error
 
 
+def _load_unchanged():
+    """Load the modules; True only if the source stayed as it was at startup."""
+    if source_digest() != _STARTUP_DIGEST:
+        return False
+    for name in module_names():
+        importlib.import_module(name)
+    return source_digest() == _STARTUP_DIGEST
+
+
 def preload_package():
     """Load every package module, or refuse with ``LLMTOOL_PRELOAD_FAILED``."""
     try:
-        before = source_digest()
-        for name in module_names():
-            importlib.import_module(name)
-        after = source_digest()
+        unchanged = _load_unchanged()
     except (Exception, SystemExit) as exc:
         raise _refusal() from exc
-    if before != after:
+    if not unchanged:
         raise _refusal()
