@@ -5077,6 +5077,7 @@ def _fast_forward_installed_checkout(result, *, repo_root=None, git_runner=None)
             fail()
             return
         os.close(head_lock_fd)
+        head_lock_held = True
         try:
             if not checkout_is_clean_main():
                 fail()
@@ -5098,6 +5099,14 @@ def _fast_forward_installed_checkout(result, *, repo_root=None, git_runner=None)
                 if not checkout_is_clean_main():
                     fail()
                     return
+                # Release HEAD.lock immediately before git merge --ff-only, since
+                # git itself acquires HEAD.lock when updating HEAD.
+                try:
+                    os.unlink(head_lock_path)
+                except OSError:
+                    fail()
+                    return
+                head_lock_held = False
                 if git_ok(['merge', '--ff-only', 'FETCH_HEAD']) is None:
                     fail()
                     return
@@ -5108,10 +5117,11 @@ def _fast_forward_installed_checkout(result, *, repo_root=None, git_runner=None)
                     fail()
                     return
         finally:
-            try:
-                os.unlink(head_lock_path)
-            except OSError:
-                pass
+            if head_lock_held:
+                try:
+                    os.unlink(head_lock_path)
+                except OSError:
+                    pass
 
 
 def _recorded_merge_lineage_close(record, store, task_id, pr_number, github_get):
