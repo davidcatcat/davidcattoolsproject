@@ -1,10 +1,11 @@
 """Strict A13.1 project-key checks for the registration trust registry.
 
-Implements the design's two pre-join gates (registration-trust design,
-sections 2.1 and 6.1; cases N1 and N2). A key must pass both checks before
-it may be joined to a path. The raw key is checked: it is never trimmed,
-case-folded or normalized. No filesystem access is made; registered keys
-and entry names are caller-supplied inputs.
+Implements the design's pre-join gates (registration-trust design,
+sections 2.1 and 6.1; cases N1 and N2) and the parsed registry-document
+check (sections 2.2 and 5.2). A key must pass both checks before it may be
+joined to a path. The raw key is checked: it is never trimmed, case-folded
+or normalized. No filesystem access is made; keys, entry names and the
+registry document are caller-supplied inputs.
 """
 
 from __future__ import annotations
@@ -13,12 +14,15 @@ import re
 
 PROJECT_KEY_INVALID = "PROJECT_KEY_INVALID"
 PROJECT_KEY_COLLISION = "PROJECT_KEY_COLLISION"
+PROJECT_REGISTRY_INVALID = "PROJECT_REGISTRY_INVALID"
 
 _MAX_KEY_LENGTH = 64
 # Whole-string match: only lowercase ASCII letters, digits and hyphens,
 # no leading or trailing hyphen. A fullmatch on a str with \A and \Z
 # anchors refuses any trailing newline or other extra character.
 _KEY = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,62})[a-z0-9]\Z|\A[a-z0-9]\Z")
+# Whole-string match for a 64-character lower-case hexadecimal digest.
+_HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 
 
 class ProjectKeyError(ValueError):
@@ -90,10 +94,73 @@ def check_key_collision(key, registered_keys=(), entry_names=(), existing=False)
     return True
 
 
+def _check_digest(value):
+    """Refuse ``value`` with :data:`PROJECT_REGISTRY_INVALID` unless it is a
+    ``str`` of exactly 64 lower-case hexadecimal characters.
+
+    The raw value is checked; it is never trimmed, folded or normalized, so
+    any uppercase character, any non-hex character, any embedded newline and
+    any other length are refused.
+    """
+    if (type(value) is not str or len(value) != 64
+            or _HEX64.fullmatch(value) is None):
+        raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
+
+
+def check_registry(document):
+    """Check a parsed A13.1 registry document and refuse it with
+    :data:`PROJECT_REGISTRY_INVALID` unless it is valid.
+
+    The document must be a ``dict`` (not a subclass or any other mapping)
+    with exactly the top-level keys ``schema_version``, ``projects`` and
+    ``legacy_migration``. ``schema_version`` must be the integer ``1``
+    (``bool`` is refused). ``projects`` must be a ``dict`` (not a
+    subclass) mapping keys that pass :func:`check_key` to ``dict`` entries
+    (not subclasses) with exactly the key ``trust_sha256``, a string of
+    64 lower-case hexadecimal characters. ``legacy_migration`` must be
+    ``None`` or a ``dict`` (not a subclass) with exactly the keys
+    ``project_id`` and ``legacy_trust_sha256``; ``project_id`` must name a
+    key of ``projects`` and ``legacy_trust_sha256`` must be a string of
+    64 lower-case hexadecimal characters.
+
+    ``document`` is a caller-supplied input; no filesystem access is made.
+    Returns ``True`` when the document is valid.
+    """
+    if type(document) is not dict:
+        raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
+    if set(document) != {"schema_version", "projects", "legacy_migration"}:
+        raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
+
+    version = document["schema_version"]
+    if type(version) is not int or version is not 1:
+        raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
+
+    projects = document["projects"]
+    if type(projects) is not dict:
+        raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
+    for key, entry in projects.items():
+        check_key(key)
+        if type(entry) is not dict or set(entry) != {"trust_sha256"}:
+            raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
+        _check_digest(entry["trust_sha256"])
+
+    legacy = document["legacy_migration"]
+    if legacy is not None:
+        if type(legacy) is not dict \
+                or set(legacy) != {"project_id", "legacy_trust_sha256"}:
+            raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
+        if legacy["project_id"] not in projects:
+            raise ProjectKeyError(PROJECT_REGISTRY_INVALID)
+        _check_digest(legacy["legacy_trust_sha256"])
+    return True
+
+
 __all__ = [
     "PROJECT_KEY_INVALID",
     "PROJECT_KEY_COLLISION",
+    "PROJECT_REGISTRY_INVALID",
     "ProjectKeyError",
     "check_key",
     "check_key_collision",
+    "check_registry",
 ]
