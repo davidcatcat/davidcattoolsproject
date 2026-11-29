@@ -103,6 +103,9 @@ class WakeItemTests(_WakeCase):
 
     def test_new_blocked_entry_wakes(self):
         task_id = self._record_pm()
+        # A standing event keeps the Task in the PM inbox scan; the wake below
+        # must come from the blocked entry, not from that event.
+        _task_id, standing = self._event(task_id)
         handoff = {'packet': {'synthetic': True}}
         shown = [False]
 
@@ -136,6 +139,8 @@ class WakeItemTests(_WakeCase):
             'code': 'COMPLETION_EVENT_LIMIT'})
         self.assertEqual([(item['task_id'], item['code']) for item in result['blocked']],
                          [(task_id, 'COMPLETION_EVENT_LIMIT')])
+        self.assertIn(standing['event_id'],
+                      [item['event_id'] for item in result['events']])
 
     def test_new_unclaimed_assignment_wakes(self):
         assigned = {}
