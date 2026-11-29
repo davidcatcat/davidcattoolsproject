@@ -247,6 +247,13 @@ class EarlierTaskEventTests(unittest.TestCase):
              task_advance._lineage_ack_start(store, store.get(CURRENT))],
             [(REPAIR, None), (EARLIER, None)])
 
+    def test_a_forked_parent_of_a_continued_repair_task_is_doubt(self):
+        current = task(CURRENT, continues=REPAIR)
+        store = Store(current, repair_task(), parent(EARLIER),
+                      task(OTHER, continues=EARLIER), task('9' * 32, continues=EARLIER))
+        self.assertEqual(
+            task_advance._lineage_ack_start(store, store.get(CURRENT)), [])
+
 
 class MergedLineageTests(unittest.TestCase):
     def setUp(self):
@@ -312,6 +319,34 @@ class MergedLineageTests(unittest.TestCase):
         event(successor, 'f' * 32)
         result = judge(self.store(successor), step='CLOSED')
         self.assertEqual(result['lineage_events_acked'], 4)
+
+    def closed_successor(self, task_id, predecessor, event_id):
+        record = task(task_id, continues=predecessor,
+                      abandonment={'reason': 'synthetic'})
+        event(record, event_id)
+        return record
+
+    def test_a_fork_after_a_task_without_continues_acks_nothing(self):
+        current = task(CURRENT, merge_attempt={'state': 'MERGED'})
+        event(current, 'a' * 32, 'REVIEWER')
+        first = self.closed_successor(EARLIER, CURRENT, 'b' * 32)
+        second = self.closed_successor(OTHER, CURRENT, 'f' * 32)
+        for step in ('CLOSED', 'MERGED'):
+            with self.subTest(step):
+                store = Store(*copy.deepcopy((current, first, second)))
+                self.assertEqual(judge(store, step=step)['acked'], [])
+                for task_id in (CURRENT, EARLIER, OTHER):
+                    self.assertEqual(store.states(task_id), ['PENDING'])
+        # One closed successor is no fork.
+        store = Store(*copy.deepcopy((current, first)))
+        self.assertEqual(judge(store, step='CLOSED')['lineage_events_acked'], 2)
+
+    def test_a_fork_after_a_repair_task_acks_nothing(self):
+        store = self.store(self.closed_successor(OTHER, REPAIR, 'f' * 32),
+                           self.closed_successor('9' * 32, REPAIR, 'e' * 32))
+        self.assertEqual(judge(store, step='CLOSED')['acked'], [])
+        for task_id in (CURRENT, EARLIER, REPAIR, OTHER, '9' * 32):
+            self.assertEqual(store.states(task_id), ['PENDING'])
 
     def test_an_unreadable_repair_task_is_doubt(self):
         store = self.store()

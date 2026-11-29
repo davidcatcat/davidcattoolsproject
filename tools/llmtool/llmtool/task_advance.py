@@ -5026,11 +5026,12 @@ def _repair_task_ids(record):
 def _earlier_tasks(records, task_id):
     """IDs of the Tasks task_id's correction continues, nearest first, or None in doubt.
 
-    records is a lineage_counts.store_records snapshot. A continues link counts
-    only when the continuation chain check accepts it (lineage_counts.chain_in:
-    no fork, cycle, broken link or over-long chain). A continued repair Task
-    records no continues of its own, so the walk goes on to the one Task whose
-    repair claim names it.
+    records is a lineage_counts.store_records snapshot. Every Task of the walk,
+    task_id included, must pass the continuation chain check
+    (lineage_counts.chain_in: no fork, cycle, broken link or over-long chain),
+    whether or not it records continues. A continued repair Task records no
+    continues of its own, so the walk goes on to the one Task whose repair claim
+    names it.
     """
     parents = {}
     for other_id, other in records.items():
@@ -5041,11 +5042,10 @@ def _earlier_tasks(records, task_id):
     earlier, current = [], task_id
     while True:
         record = records.get(current)
-        if type(record) is not dict:
+        if (type(record) is not dict or
+                lineage_counts.chain_in(records, current) is None):
             return None
         if 'continues' in record:
-            if lineage_counts.chain_in(records, current) is None:
-                return None
             previous = record['continues']
         else:
             found = parents.get(current, set())
@@ -5190,8 +5190,9 @@ def _closed_lineage(store, task_id):
     The Task, the earlier Tasks it continues and their repair Tasks are covered
     by the merge; each must have no lineage field or be closed (abandoned, or
     lineage CLOSED). Any other Task that continues a member is work the merge
-    does not cover, so it must itself be closed. Any read or link in doubt is
-    None.
+    does not cover, so it must itself be closed. Every member's continuation
+    chain must pass lineage_counts.chain_in, so a fork is never covered, closed
+    or not. Any read or link in doubt is None.
     """
     records = lineage_counts.store_records(store)
     if records is None or task_id not in records:
@@ -5210,7 +5211,8 @@ def _closed_lineage(store, task_id):
         if member_id in members:
             continue
         member = records.get(member_id)
-        if type(member) is not dict or member.get('task_id') != member_id:
+        if (type(member) is not dict or member.get('task_id') != member_id or
+                lineage_counts.chain_in(records, member_id) is None):
             return None
         if (('lineage' in member or not by_merge) and
                 not active_pm_inbox._closed(member)):
