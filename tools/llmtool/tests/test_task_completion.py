@@ -6314,9 +6314,22 @@ class TaskCompletionTests(unittest.TestCase):
                 return {'thread_id': '0123456789abcdef', 'verdict': 'PASS',
                         'review_text': body}
 
+            # #1019: the CLI review dispatch reads the PR file list for its
+            # test gate; a docs-only proof also needs the PR's file count.
+            changed = ({'filename': 'docs/guide.md', 'status': 'added'}
+                       if docs_change else
+                       {'filename': self.source_path, 'status': 'modified'})
+
             def dispatch_github(path):
+                if path == 'pulls/10/files?per_page=100':
+                    return [changed]
                 self.assertEqual(path, 'pulls/10')
-                return pr
+                return dict(pr, changed_files=1) if docs_change else pr
+
+            # #1019: some fixtures need a review claim for a code head that
+            # deliberately has no receipt, because completion is under test.
+            # Only there is the gate result supplied, so no receipt is added.
+            no_receipt = old_sha_receipt or (skip_remote_test and not docs_change)
 
             if skip_completed_claim:
                 reviewer_task = 'reviewer-without-claim'
@@ -6335,7 +6348,10 @@ class TaskCompletionTests(unittest.TestCase):
                                      return_value={'id': 44, 'user': {'login': 'reviewer-user'},
                                                    'body': body}), \
                         patch('llmtool.task_completion._github_get',
-                              side_effect=dispatch_github):
+                              side_effect=dispatch_github), \
+                        (patch.object(review_dispatch, 'cli_test_gate_allows',
+                                      return_value=True)
+                         if no_receipt else nullcontext()):
                     rc, dispatched = call(['task', 'review-dispatch', task_id,
                         '--executor-task', d6_task, '--pr', '10',
                         '--reviewer', 'codex-reviewer',
@@ -6416,6 +6432,12 @@ class TaskCompletionTests(unittest.TestCase):
                     return {'thread_id': 'fedcba9876543210', 'verdict': 'PASS',
                             'review_text': review_text}
 
+                def evidence_get(path):
+                    # #1019: the test gate also reads the PR file list.
+                    if path == 'pulls/10/files?per_page=100':
+                        return [{'filename': self.source_path, 'status': 'modified'}]
+                    return github_get(path)
+
                 with patch.object(review_dispatch, '_resolve_github_login',
                                   return_value='reviewer-user'), \
                         patch.object(review_dispatch, '_create_d6', side_effect=create_d6), \
@@ -6428,7 +6450,7 @@ class TaskCompletionTests(unittest.TestCase):
                                      return_value={'id': 45, 'user': {'login': 'reviewer-user'},
                                                    'body': review_text}), \
                         patch('llmtool.task_completion._github_get',
-                              side_effect=github_get):
+                              side_effect=evidence_get):
                     rc, result = call(['task', 'review-dispatch', task_id,
                         '--executor-task', d6_task, '--pr', '10',
                         '--reviewer', 'codex-reviewer', '--version', str(version),

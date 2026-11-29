@@ -278,7 +278,10 @@ class PMCallerStoreTests(unittest.TestCase):
                 '--pr', '17', *extra]
         args = parser_for_cli().parse_args(argv)
         output = io.StringIO()
+        # #1019: test evidence is supplied; the gate has its own module.
         with _environment(claude=claude), \
+                patch('llmtool.review_dispatch.cli_test_gate_allows',
+                      return_value=True), \
                 patch('llmtool.review_dispatch.dispatch_review',
                       return_value={'state': 'DISPATCHED'}) as dispatch, \
                 redirect_stdout(output):

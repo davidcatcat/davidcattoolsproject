@@ -2252,6 +2252,103 @@ def _refuse_version_used(claims, *, executor_task, pr_number, version, kind, mes
     _refuse('REVIEW_DISPATCH_VERSION_USED', message.format(next_version=next_version))
 
 
+# #1019: the direct CLI dispatch refusal when the pre-review test gate that
+# task advance applies would not allow a review of the exact head.
+REVIEW_REMOTE_TEST_REQUIRED = 'REVIEW_REMOTE_TEST_REQUIRED'
+
+
+def cli_test_gate_allows(*, store, task_id, executor_task, pr_number, version):
+    """True only when the direct CLI review dispatch may call dispatch_review.
+
+    #1019: it reads only; it writes no claim and starts nothing. A replay of a
+    bound verdict is allowed without test evidence. Otherwise the exact head
+    must pass task advance's test-evidence decision. Anything that cannot be
+    read or established returns False, and no detail leaves this function.
+    ``dispatch_review`` itself is not gated: advance applies its own gate.
+    """
+    try:
+        record = store.get(task_id)
+        if _replays_bound_verdict(record, executor_task, pr_number, version):
+            return True
+        return _head_passes_test_gate(store, record, executor_task, pr_number)
+    except Exception:
+        return False
+
+
+def _replays_bound_verdict(record, executor_task, pr_number, version):
+    """True when a COMPLETED verdict claim already holds this dispatch version.
+
+    With such a claim dispatch_review can only replay it or refuse; it cannot
+    create a claim, a Reviewer D6 or a session for this executor, PR and version.
+    """
+    claims = record.get('review_dispatch_claim')
+    claims = [claims] if type(claims) is dict else claims
+    return type(claims) is list and any(
+        type(claim) is dict and 'purpose' not in claim and
+        claim.get('state') == 'COMPLETED' and
+        type(claim.get('review_result')) is dict and
+        (claim.get('executor_task'), claim.get('pr'), claim.get('version')) ==
+        (executor_task, pr_number, version)
+        for claim in claims)
+
+
+def _head_passes_test_gate(store, record, executor_task, pr_number):
+    """Apply task advance's pre-review test decision to the registered D6 head.
+
+    The decisions are task_advance's own functions, in the order its step uses
+    them: the recorded test evidence, then the #2473 documentation-only proof,
+    then the #2491 test modules the PR adds or changes. CI, security and claim
+    gates are not test evidence and are not decided here.
+    """
+    # task_advance imports this module at load time.
+    from . import task_advance
+    completion = record.get('completion')
+    if completion.get('executor_task_id') != executor_task:
+        return False
+    head = task_completion.read_d6_registration(
+        executor_task, completion['evidence']['common_dir'],
+        allowed_states=task_completion._D6_EVIDENCE_STATES).result_sha
+    if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
+        return False
+    get = task_completion._github_get
+    d6 = {'result_head': head}
+    pr = task_advance._pr_snapshot(pr_number, get)
+    repairs = []
+    for claim in record.get('review_repair_claims', []):
+        if type(claim) is not dict:
+            continue
+        try:
+            repair_record = store.get(claim['repair_task_id'])
+            state = (task_advance.derive_repair_state(repair_record)
+                     if type(repair_record) is dict else 'RECORD_UNAVAILABLE')
+        except Exception:
+            state = 'RECORD_UNAVAILABLE'
+        repairs.append(dict(claim, repair_state=state))
+    related = {'repair_claims': repairs}
+    action = task_advance._pre_review_action(record, d6, pr, related, head)
+    if action != 'DISPATCH_REVIEW':
+        if action not in task_advance._EC2_DERIVED_STEPS:
+            return False
+        # #2602 item (p): advance stops on a stale base before the docs proof.
+        if (action in ('REPAIR_REVIEW', 'REPAIR_RETRY', 'NEEDS_ATTENTION') and
+                task_advance._head_review_claim(record, pr_number, head) is None):
+            status, _, receipt = task_advance._remote_test_status(record, d6)
+            if (status in ('FAIL', 'NOT_EXECUTED') and
+                    task_advance._stale_base_remote_fail(receipt, head, get) is not None):
+                return False
+        if not task_advance._pr_docs_only(pr_number, head, get):
+            return False
+        action = task_advance._pre_review_action(
+            record, d6, pr, related, head, docs_only=True)
+        if action != 'DISPATCH_REVIEW':
+            return False
+    modules, code = task_advance._pr_changed_test_modules(pr_number, head, get, pr)
+    if code is not None:
+        return False
+    return not modules or task_advance._pre_review_action(
+        record, d6, pr, related, head, extra_modules=modules) == 'DISPATCH_REVIEW'
+
+
 def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                     create_d6=None, dispatch_session=None, bind_session=None,
                     prompt_renderer=None, codex_runner=None, agy_runner=None,
