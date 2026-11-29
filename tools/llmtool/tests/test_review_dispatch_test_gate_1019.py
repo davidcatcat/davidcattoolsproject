@@ -216,15 +216,30 @@ class BoundVerdictReplayTests(unittest.TestCase):
                      'version': 1, 'state': 'COMPLETED', 'review_result': {}},
                     **changes)
 
-    def test_replay_needs_no_evidence_and_reads_nothing(self):
+    def test_replay_needs_no_evidence_and_no_github_read(self):
         for claims in ([self._claim()], self._claim()):
             with self.subTest(shape=type(claims).__name__):
-                registration = Mock(side_effect=AssertionError('D6 read'))
                 get = Mock(side_effect=AssertionError('GitHub read'))
-                self.assertIs(_gate(_record(claims=claims), get,
-                                    registration=registration), True)
-                registration.assert_not_called()
+                self.assertIs(_gate(_record(claims=claims), get), True)
                 get.assert_not_called()
+
+    def test_replay_refuses_when_the_head_cannot_be_read(self):
+        record = _record(claims=[self._claim()])
+        for name, registration in (
+                ('unreadable', Mock(side_effect=LLMToolError(DETAIL))),
+                ('no head', Mock(return_value=SimpleNamespace(result_sha=None)))):
+            with self.subTest(name):
+                get = Mock(side_effect=AssertionError('GitHub read'))
+                self.assertIs(
+                    _gate(record, get, registration=registration), False)
+                get.assert_not_called()
+
+    def test_claim_of_an_old_head_needs_evidence_for_the_new_head(self):
+        claims = [self._claim(head_sha=OLD_HEAD)]
+        stale = _record(claims=claims, receipts=[_receipt(head=OLD_HEAD)])
+        self.assertIs(_gate(stale, _github(CODE)), False)
+        tested = _record(claims=claims, receipts=[_receipt()])
+        self.assertIs(_gate(tested, _github(CODE)), True)
 
     def test_other_claims_do_not_skip_the_gate(self):
         cases = {
@@ -236,6 +251,7 @@ class BoundVerdictReplayTests(unittest.TestCase):
             'other version': self._claim(version=2),
             'other pr': self._claim(pr=PR + 1),
             'other executor': self._claim(executor_task='5' * 32),
+            'old head': self._claim(head_sha=OLD_HEAD),
         }
         for name, claim in cases.items():
             with self.subTest(name):
@@ -360,6 +376,12 @@ class CommandLineTests(unittest.TestCase):
         self.assertIsNone(run.code)
         run.dispatch.assert_called_once()
         get.assert_not_called()
+
+    def test_old_head_claim_of_the_same_version_gets_the_refusal_line(self):
+        claim = {'executor_task': EXECUTOR, 'pr': PR, 'head_sha': OLD_HEAD,
+                 'version': 1, 'state': 'COMPLETED', 'review_result': {}}
+        self._assert_refused(
+            self._run(_record(claims=[claim]), _github(CODE)))
 
 
 if __name__ == '__main__':

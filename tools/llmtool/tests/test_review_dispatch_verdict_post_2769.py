@@ -6,9 +6,10 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from llmtool import review_dispatch, task_submission_cli
+from llmtool import review_dispatch, task_completion, task_submission_cli
 from llmtool.cli import parser_for_cli
 from llmtool.task_store import TaskStore, new_id
 from llmtool.task_verification import AcceptanceCriterion, CriterionKind, TaskContract
@@ -165,8 +166,21 @@ class ReviewDispatchVerdictPostTests(unittest.TestCase):
                 'body': body,
             }
 
-        with patch('llmtool.review_dispatch.dispatch_review',
-                   return_value=dispatch_result), \
+        read_task = self.store.get
+
+        def read_with_head_evidence(wanted):
+            task = read_task(wanted)
+            evidence = dict(task['completion']['evidence'],
+                            common_dir=str(self.home / '.git'))
+            return dict(task, completion=dict(task['completion'], evidence=evidence))
+
+        # #1019: the real CLI test gate reads the registered D6 head to see that
+        # this dispatch replays the bound verdict of that head.
+        with patch.object(self.store, 'get', side_effect=read_with_head_evidence), \
+                patch.object(task_completion, 'read_d6_registration',
+                             return_value=SimpleNamespace(result_sha=HEAD)), \
+                patch('llmtool.review_dispatch.dispatch_review',
+                      return_value=dispatch_result), \
                 patch.object(review_dispatch, '_resolve_github_login',
                              return_value='reviewer-user'), \
                 patch.object(review_dispatch, '_list_issue_comments',

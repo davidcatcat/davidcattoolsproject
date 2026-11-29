@@ -6138,7 +6138,7 @@ class TaskCompletionTests(unittest.TestCase):
         # the read list keeps a test module (the #2421 shape); docs_check is the
         # exact-head check (docs) conclusion ('success', 'failure', 'pending' or
         # None for missing); pr_files overrides GitHub's PR file list.
-        from llmtool import remote_test, review_dispatch
+        from llmtool import remote_test, review_dispatch, task_advance
         from llmtool.cli import main
 
         d6_task = '4' * 32
@@ -6326,12 +6326,27 @@ class TaskCompletionTests(unittest.TestCase):
                 self.assertEqual(path, 'pulls/10')
                 return dict(pr, changed_files=1) if docs_change else pr
 
-            # #1019: some fixtures need a review claim for a code head that
-            # deliberately has no receipt, because completion is under test.
-            # The CLI test gate refuses such a head, so only those fixtures
-            # arrange the claim with the shared dispatch function, which is not
-            # gated. No gate result is supplied and no receipt is added.
+            # #1019: some fixtures need a review claim for a code head whose
+            # stored record deliberately has no receipt, because completion is
+            # under test. Only for the CLI review dispatch, the real test gate
+            # reads a view of the record that also holds a passing receipt for
+            # this head. The stored record never gets that receipt.
             no_receipt = old_sha_receipt or (skip_remote_test and not docs_change)
+            real_gate = review_dispatch.cli_test_gate_allows
+
+            def gate_with_test_evidence(*, store, **kwargs):
+                saved = store.get(task_id)
+                evidence = {
+                    'task_id': task_id, 'run_id': run_id, 'executor_task': d6_task,
+                    'source_sha': head, 'result': 'PASS', 'modules': ['test_fixture'],
+                    'final': ['OK'], 'failures': [], 'ran_total': 1, 'elapsed_s': 1.0,
+                }
+                evidence['receipt_digest'] = hashlib.sha256(
+                    task_advance._json_bytes(evidence)).hexdigest()
+                view = dict(saved, remote_test_receipts=[
+                    *saved.get('remote_test_receipts', []), evidence])
+                return real_gate(store=SimpleNamespace(get=lambda _task_id: view),
+                                 **kwargs)
 
             if skip_completed_claim:
                 reviewer_task = 'reviewer-without-claim'
@@ -6350,18 +6365,15 @@ class TaskCompletionTests(unittest.TestCase):
                                      return_value={'id': 44, 'user': {'login': 'reviewer-user'},
                                                    'body': body}), \
                         patch('llmtool.task_completion._github_get',
-                              side_effect=dispatch_github):
-                    if no_receipt:
-                        dispatched = review_dispatch.dispatch_review(
-                            store=store, task_id=task_id, executor_task=d6_task,
-                            pr_number=10, reviewer='codex-reviewer')
-                        self.assertEqual(dispatched['state'], 'COMPLETED')
-                    else:
-                        rc, dispatched = call(['task', 'review-dispatch', task_id,
-                            '--executor-task', d6_task, '--pr', '10',
-                            '--reviewer', 'codex-reviewer',
-                            '--pm-session', task['pm_session_id']])
-                        self.assertIsNone(rc)
+                              side_effect=dispatch_github), \
+                        (patch.object(review_dispatch, 'cli_test_gate_allows',
+                                      side_effect=gate_with_test_evidence)
+                         if no_receipt else nullcontext()):
+                    rc, dispatched = call(['task', 'review-dispatch', task_id,
+                        '--executor-task', d6_task, '--pr', '10',
+                        '--reviewer', 'codex-reviewer',
+                        '--pm-session', task['pm_session_id']])
+                    self.assertIsNone(rc)
                 reviewer_task = dispatched['reviewer_task']
 
             checks = {'total_count': 2, 'check_runs': [

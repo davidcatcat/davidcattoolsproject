@@ -2520,7 +2520,7 @@ def run_task_review_dispatch(args, *, store=None):
     #1019: after the caller check, a head that fails task advance's pre-review
     test gate gets one refusal line with ``REVIEW_REMOTE_TEST_REQUIRED`` and
     exit 1, before any claim, Reviewer D6 or session. A replay of a bound
-    verdict needs no test evidence.
+    verdict for the registered D6 head needs no test evidence.
     """
     from . import pm_caller
     store = TaskStore() if store is None else store

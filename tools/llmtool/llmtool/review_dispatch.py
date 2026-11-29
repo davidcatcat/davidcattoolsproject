@@ -2261,25 +2261,43 @@ def cli_test_gate_allows(*, store, task_id, executor_task, pr_number, version):
     """True only when the direct CLI review dispatch may call dispatch_review.
 
     #1019: it reads only; it writes no claim and starts nothing. A replay of a
-    bound verdict is allowed without test evidence. Otherwise the exact head
-    must pass task advance's test-evidence decision. Anything that cannot be
-    read or established returns False, and no detail leaves this function.
-    ``dispatch_review`` itself is not gated: advance applies its own gate.
+    bound verdict for the registered D6 head is allowed without test evidence.
+    Otherwise that exact head must pass task advance's test-evidence decision.
+    Anything that cannot be read or established returns False, and no detail
+    leaves this function. ``dispatch_review`` itself is not gated: advance
+    applies its own gate.
     """
     try:
         record = store.get(task_id)
-        if _replays_bound_verdict(record, executor_task, pr_number, version):
+        head = _registered_head(record, executor_task)
+        if head is None:
+            return False
+        if _replays_bound_verdict(record, executor_task, pr_number, head, version):
             return True
-        return _head_passes_test_gate(store, record, executor_task, pr_number)
+        return _head_passes_test_gate(store, record, pr_number, head)
     except Exception:
         return False
 
 
-def _replays_bound_verdict(record, executor_task, pr_number, version):
-    """True when a COMPLETED verdict claim already holds this dispatch version.
+def _registered_head(record, executor_task):
+    """Return the head of the Task's registered executor D6, else None."""
+    completion = record.get('completion')
+    if completion.get('executor_task_id') != executor_task:
+        return None
+    head = task_completion.read_d6_registration(
+        executor_task, completion['evidence']['common_dir'],
+        allowed_states=task_completion._D6_EVIDENCE_STATES).result_sha
+    if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
+        return None
+    return head
+
+
+def _replays_bound_verdict(record, executor_task, pr_number, head, version):
+    """True when a COMPLETED verdict claim holds this head and dispatch version.
 
     With such a claim dispatch_review can only replay it or refuse; it cannot
     create a claim, a Reviewer D6 or a session for this executor, PR and version.
+    A claim for another head is not a replay, so the test gate still applies.
     """
     claims = record.get('review_dispatch_claim')
     claims = [claims] if type(claims) is dict else claims
@@ -2287,12 +2305,12 @@ def _replays_bound_verdict(record, executor_task, pr_number, version):
         type(claim) is dict and 'purpose' not in claim and
         claim.get('state') == 'COMPLETED' and
         type(claim.get('review_result')) is dict and
-        (claim.get('executor_task'), claim.get('pr'), claim.get('version')) ==
-        (executor_task, pr_number, version)
+        (claim.get('executor_task'), claim.get('pr'), claim.get('head_sha'),
+         claim.get('version')) == (executor_task, pr_number, head, version)
         for claim in claims)
 
 
-def _head_passes_test_gate(store, record, executor_task, pr_number):
+def _head_passes_test_gate(store, record, pr_number, head):
     """Apply task advance's pre-review test decision to the registered D6 head.
 
     The decisions are task_advance's own functions, in the order its step uses
@@ -2302,14 +2320,6 @@ def _head_passes_test_gate(store, record, executor_task, pr_number):
     """
     # task_advance imports this module at load time.
     from . import task_advance
-    completion = record.get('completion')
-    if completion.get('executor_task_id') != executor_task:
-        return False
-    head = task_completion.read_d6_registration(
-        executor_task, completion['evidence']['common_dir'],
-        allowed_states=task_completion._D6_EVIDENCE_STATES).result_sha
-    if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
-        return False
     get = task_completion._github_get
     d6 = {'result_head': head}
     pr = task_advance._pr_snapshot(pr_number, get)
