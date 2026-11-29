@@ -1,4 +1,6 @@
-"""#1019: the PM inbox reports idle Developer routes as a read-only reminder.
+"""#1019: the PM inbox reports idle Developer routes as a reminder.
+
+Idle notes and the reminder limit are covered by test_idle_route_notes.
 
 Offline only: a real isolated TaskStore, record-pm Tasks and assignment and
 availability sidecars. The dispatch policy is replaced by a per-test table, and
@@ -19,7 +21,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from llmtool import active_pm_inbox, developer_assignment_inbox, idle_route_reminder
+from llmtool import active_pm_inbox, developer_assignment_inbox, idle_route_notes
+from llmtool import idle_route_reminder
 from llmtool import task_store as task_store_module
 from llmtool import task_submission_cli, worker_availability, worker_dispatch
 from llmtool.errors import LLMToolError
@@ -327,22 +330,29 @@ class ReadOnlyTests(_Case):
                             path.stat().st_ctime_ns)
                 for path in self.store.root.iterdir()}
 
-    def test_read_and_wait_write_nothing(self):
+    def test_read_writes_only_the_reminder_file_and_a_quiet_wait_writes_nothing(self):
         task_id, developer = self._pending_task('codex')
         self._assign('claude-developer', 'synthetic-d6-open')
         self._observation('agy', 'quota', 'FAIL')
-        before = self._files()
-        fingerprint = fingerprint_directory(self.store.root)
-        forbidden = AssertionError('the reminder never writes')
-        names = ('_write', '_write_sidecar_at', 'record_completion_event',
-                 'consume_completion_event', 'ack_completion_event',
-                 'record_worker_observation')
+        original = self._files()
+        forbidden = AssertionError('the reminder never writes this')
+        names = ('_write', 'record_completion_event', 'consume_completion_event',
+                 'ack_completion_event', 'record_worker_observation')
         patches = [patch.object(TaskStore, name, side_effect=forbidden) for name in names]
         for item in patches:
             item.start()
             self.addCleanup(item.stop)
         self._view()
+        self.assertEqual(self._files(), original)
         first = self._read()
+        before = self._files()
+        added = {idle_route_notes.NOTES_NAME, idle_route_notes.NOTES_LOCK_NAME}
+        self.assertEqual(set(before) - set(original), added)
+        self.assertEqual({name: before[name] for name in original}, original)
+        fingerprint = fingerprint_directory(self.store.root)
+        item = patch.object(TaskStore, '_write_sidecar_at', side_effect=forbidden)
+        item.start()
+        self.addCleanup(item.stop)
         ticks = iter([0.0, 2.0, 4.0])
         second = active_pm_inbox.wait_inbox(
             self.store, self.key, wait=True, timeout=4, clock=lambda: next(ticks),
@@ -393,33 +403,36 @@ class WaitWakeTests(_Case):
             clock=lambda: now[0], sleep=sleep)
         return result, len(sleeps)
 
-    def test_routes_idle_at_the_start_do_not_wake_the_wait(self):
+    def test_routes_idle_at_the_start_wake_the_wait_at_once(self):
         result, sleeps = self._wait()
-        self.assertIs(result['timed_out'], True)
-        self.assertEqual(sleeps, 6)
+        self.assertIs(result['timed_out'], False)
+        self.assertEqual(sleeps, 0)
         self.assertEqual(result['developer_routes']['idle'], ROUTES)
 
     def test_wake_when_a_run_ends(self):
         task_id, developer = self._pending_task('codex')
         running = self._dispatch(task_id, developer)
+        self._read()  # reminds the routes that are idle now
         result, sleeps = self._wait(lambda: self._end(task_id, running))
         self.assertIs(result['timed_out'], False)
         self.assertEqual(sleeps, 1)
         self.assertEqual(result['events'], [])
         self.assertIn('codex-developer', result['developer_routes']['idle'])
 
-    def test_wake_when_a_route_becomes_busy_and_then_idle_again(self):
+    def test_a_route_idle_again_within_the_reminder_limit_does_not_wake(self):
         task_id = self._record_pm()
         developer = self._developer('codex')
+        self._read()
         result, sleeps = self._wait(
             lambda: self._write_developer(task_id, developer),
             lambda: self._end(task_id, self._dispatch(task_id, developer)))
-        self.assertIs(result['timed_out'], False)
-        self.assertEqual(sleeps, 2)
+        self.assertIs(result['timed_out'], True)
+        self.assertEqual(sleeps, 6)
         self.assertIn('codex-developer', result['developer_routes']['idle'])
 
     def test_wake_when_the_policy_allows_a_route_in_an_unchanged_store(self):
         self.policy = {'claude-developer': 'OWNER_PAUSED'}
+        self._read()
         result, sleeps = self._wait(self.policy.clear)
         self.assertIs(result['timed_out'], False)
         self.assertEqual(sleeps, 1)
@@ -427,6 +440,7 @@ class WaitWakeTests(_Case):
 
     def test_wake_when_a_quota_failure_expires_in_an_unchanged_store(self):
         self._observation('claude-developer', 'quota', 'FAIL')
+        self._read()
         expired = []
         original = self.store.get_worker_observations
 
@@ -443,12 +457,14 @@ class WaitWakeTests(_Case):
         self.assertEqual(result['developer_routes']['excused'], [])
 
     def test_a_route_that_stops_being_idle_does_not_wake_and_is_reported(self):
+        self._read()
         result, _sleeps = self._wait(
             lambda: self.policy.update({'claude-developer': 'OWNER_PAUSED'}))
         self.assertIs(result['timed_out'], True)
         self.assertEqual(result['developer_routes']['idle'], _without('claude-developer'))
 
     def test_a_newly_excused_route_does_not_wake(self):
+        self._read()
         result, _sleeps = self._wait(
             lambda: self._observation('claude-developer', 'quota', 'FAIL'))
         self.assertIs(result['timed_out'], True)
@@ -457,6 +473,7 @@ class WaitWakeTests(_Case):
 
     def test_policy_doubt_never_wakes_the_wait(self):
         broken = {route: 'WORKER_POLICY_INVALID' for route in ROUTES}
+        self._read()
         for start, steps in (
                 (broken, (self.policy.clear,)),
                 ({}, (lambda: self.policy.update(broken), self.policy.clear))):
@@ -469,6 +486,7 @@ class WaitWakeTests(_Case):
                 self.assertEqual(result['developer_routes']['idle'], ROUTES)
 
     def test_a_policy_that_stays_unreadable_is_reported_at_the_timeout(self):
+        self._read()
         result, _sleeps = self._wait(lambda: self.policy.update(
             {route: 'WORKER_POLICY_MISSING' for route in ROUTES}))
         self.assertIs(result['timed_out'], True)
@@ -477,6 +495,7 @@ class WaitWakeTests(_Case):
 
     def test_store_doubt_never_wakes_the_wait(self):
         path = self.store.root / (self._record_pm(self.other_session) + '.json')
+        self._read()
         os.chmod(path, 0o644)
         result, _sleeps = self._wait(lambda: os.chmod(path, 0o600))
         self.assertIs(result['timed_out'], True)
@@ -568,6 +587,7 @@ class ConcurrentChangeTests(_Case):
     def test_a_run_starting_during_the_scan_does_not_wake_the_wait(self):
         first, developer = self._pending_task('codex')
         running = self._dispatch(first, developer)
+        self._read()  # reminds the routes that are idle now
         starting = {}
 
         def start(task_id):
@@ -676,6 +696,7 @@ class FailClosedTests(_Case):
 
     def test_a_store_that_becomes_unreadable_ends_the_wait(self):
         self.addCleanup(os.chmod, self.store.root, 0o700)
+        self._read()  # reminds the idle routes, so the wait reaches its first sleep
         sleeps = []
 
         def sleep(seconds):

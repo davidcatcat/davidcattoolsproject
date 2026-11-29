@@ -130,6 +130,7 @@ class CLITests(unittest.TestCase):
         parsed_actions = set(task_parser._subparsers._group_actions[0].choices)
         unchanged_actions = {
             'inspect', 'review', 'review-request', 'review-wait', 'review-bundle', 'train',
+            'idle-note',
         }
         self.assertEqual(parsed_actions - set(TASK_ACTIONS), unchanged_actions)
 

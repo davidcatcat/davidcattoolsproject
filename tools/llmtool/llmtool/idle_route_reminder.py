@@ -18,12 +18,20 @@ refusal code. When the policy or the store cannot be read, or the Task records
 keep changing during every scan attempt, the view carries one fixed
 ``error_code`` and the doubtful routes are ``unknown``: never idle.
 
+``observe_runs`` also returns each route's finished-run identity for the idle
+notes (idle_route_notes): a digest over every finished Developer run stored for
+the route, or None when there is none. It changes whenever a run is added or
+dispatched again, and no timestamps are ordered or compared to build it. A route
+with a finished run that cannot be identified has no entry.
+
 Task records are parsed without full validation; the inbox passes
 ``unreadable_records`` from its own validated scan. Each TaskStore instance
 keeps a per-record summary in memory, reused only while the record file's
 metadata is unchanged, so a waiting inbox does not reparse unchanged records.
 """
 
+import hashlib
+import json
 import os
 
 from . import worker_availability, worker_dispatch
@@ -45,14 +53,51 @@ _MEMO = '_idle_route_memo'
 _SCAN_ATTEMPTS = 3
 
 
+def _digest(value):
+    return hashlib.sha256(json.dumps(
+        value, ensure_ascii=True, separators=(',', ':')).encode('ascii')).hexdigest()
+
+
+def _run_identity(record, developer, route):
+    """The identity of one finished run, or None when it cannot be read.
+
+    A role timeout retry keeps its assignment ID, so the count of this route's
+    allowed dispatches of the Task is part of the identity.
+    """
+    try:
+        fields = [record['task_id'], developer['assignment_id'], developer['created_at']]
+        if not all(type(value) is str and value for value in fields):
+            return None
+        dispatched = sum(
+            1 for entry in record.get('dispatch_audit', [])
+            if entry.get('decision') == 'ALLOWED' and
+            worker_dispatch.stored_worker_id(entry.get('worker_key')) == route)
+        return _digest(fields + [dispatched])
+    except Exception:
+        return None
+
+
+def _handed_off_runs(record, developer):
+    """(route, identity) for each run a direct reassignment moved off its route."""
+    runs = []
+    for entry in developer.get('direct_handoffs', []):
+        route = worker_dispatch.worker_key_for(
+            worker_dispatch.stored_worker_id(entry['old_profile']))
+        if route not in DEVELOPER_ROUTES:
+            raise ValueError('unknown handoff route')
+        runs.append((route, _digest([record['task_id'], entry['old_assignment']])))
+    return tuple(runs)
+
+
 def _summarize(record):
-    """(route holding a non-terminal run or None, gw-agent Developer facts or None).
+    """(route holding a non-terminal run or None, gw-agent Developer facts or None,
+    ((route, finished-run identity or None), ...)).
 
     Raises on any shape it cannot judge.
     """
     developer = record.get('developer')
     if developer is None:
-        return None, None
+        return None, None, ()
     profile = worker_dispatch.stored_worker_id(developer['provider_profile'])
     route = worker_dispatch.worker_key_for(profile)
     state = developer['state']
@@ -74,12 +119,26 @@ def _summarize(record):
         facts['provider_profile'] = profile
     if record.get('abandonment') is not None:
         live = False
-    return route if live else None, facts
+    finished = _handed_off_runs(record, developer)
+    if not live:
+        finished += ((route, _run_identity(record, developer, route)),)
+    return route if live else None, facts, finished
+
+
+def _route_runs(finished):
+    """Route -> identity of its finished runs (None: no run); unreadable routes omitted."""
+    runs = {}
+    for route in DEVELOPER_ROUTES:
+        found = finished.get(route, set())
+        if None not in found:
+            runs[route] = _digest(sorted(found)) if found else None
+    return runs
 
 
 def _scan_pass(store, memo):
-    """One pass: (record keys taken before use, busy routes, gw-agent facts by Task ID)."""
-    keys, busy, gw_agent = {}, set(), {}
+    """One pass: (record keys taken before use, busy routes, gw-agent facts by Task ID,
+    finished-run identities by route)."""
+    keys, busy, gw_agent, finished = {}, set(), {}, {}
     directory = None
     try:
         for task_id in store.task_ids():
@@ -98,15 +157,17 @@ def _scan_pass(store, memo):
                     memo[task_id] = (key, summary)
                 else:
                     memo.pop(task_id, None)
-            route, facts = summary
+            route, facts, runs = summary
             if route is not None:
                 busy.add(route)
             if facts is not None:
                 gw_agent[task_id] = facts
+            for finished_route, identity in runs:
+                finished.setdefault(finished_route, set()).add(identity)
     finally:
         if directory is not None:
             os.close(directory)
-    return keys, busy, gw_agent
+    return keys, busy, gw_agent, finished
 
 
 def _unchanged(store, keys):
@@ -117,16 +178,17 @@ def _unchanged(store, keys):
 
 
 def _scan_records(store, memo):
-    """(busy routes, gw-agent facts by Task ID) over every Task of every PM session.
+    """(busy routes, gw-agent facts by Task ID, finished-run identities by route)
+    over every Task of every PM session.
 
     A pass counts only when no Task was added, removed or changed up to its
     final check, so a summary of a replaced record is never used. Raises when
     no pass is stable.
     """
     for _ in range(_SCAN_ATTEMPTS):
-        keys, busy, gw_agent = _scan_pass(store, memo)
+        keys, busy, gw_agent, finished = _scan_pass(store, memo)
         if _unchanged(store, keys):
-            return busy, gw_agent
+            return busy, gw_agent, _route_runs(finished)
     raise OSError('Task records kept changing')
 
 
@@ -204,13 +266,26 @@ def observe(store, *, unreadable_records=False, rescan=True):
     that knows the store is unchanged; policy, assignments and availability are
     always read again. Never raises for an unreadable store or policy.
     """
-    runs = _runs(store, unreadable_records, rescan)
+    return observe_runs(store, unreadable_records=unreadable_records, rescan=rescan)[0]
+
+
+def observe_runs(store, *, unreadable_records=False, rescan=True):
+    """(``observe`` view, finished-run identity by route) from one record scan.
+
+    The identities are empty when the Task records cannot be read.
+    """
+    scan = _runs(store, unreadable_records, rescan)
+    runs = {} if scan is None else dict(scan[2])
+    return _route_view(store, scan), runs
+
+
+def _route_view(store, scan):
     allowed = _allowed_routes()
     if allowed is None:
         return _view(unknown=DEVELOPER_ROUTES, error_code=POLICY_UNREADABLE)
-    if runs is None:
+    if scan is None:
         return _view(unknown=allowed, error_code=STORE_UNREADABLE)
-    busy, gw_agent = runs
+    busy, gw_agent, _finished = scan
     try:
         assigned = {worker_dispatch.stored_worker_id(item['worker'])
                     for item in store.get_developer_assignments()}
@@ -228,8 +303,3 @@ def observe(store, *, unreadable_records=False, rescan=True):
     except Exception:
         return _view(unknown=allowed, error_code=STORE_UNREADABLE)
     return _view(idle, excused)
-
-
-def known_not_idle(view):
-    """The routes a view shows as definitely not idle (unknown routes are not)."""
-    return set(DEVELOPER_ROUTES) - set(view['idle']) - set(view['unknown'])
