@@ -5203,20 +5203,36 @@ def _ack_lineage_events(result, store, task_id, context):
     return _ack_merged_lineage_events(result, store, record, context)
 
 
-def _merge_recorded(record):
-    """True when the Task durably records its merge."""
+def _merge_recorded(record, store, verified_merge):
+    """True when the Task durably records its own merge.
+
+    A merge marker alone is not proof: the record must be bound to this Task's
+    PR and merge identity. That is a MERGED merge_attempt for the Task's
+    recorded PR at a full head SHA; the merge event of the published PR
+    (recorded_github_merge); the merge event of exactly the (PR, merge SHA) this
+    call verified for the Task (verified_merge), which covers an integration PR;
+    or a merge event a merge train record binds to this Task and its head
+    (_closed_train_member_head). Anything else is doubt.
+    """
     attempt = record.get('merge_attempt')
-    if type(attempt) is dict and attempt.get('state') == 'MERGED':
+    if (type(attempt) is dict and attempt.get('state') == 'MERGED' and
+            type(attempt.get('pr')) is int and
+            attempt['pr'] == _pr_number(record, None) and
+            type(attempt.get('head_sha')) is str and
+            _HEX40.fullmatch(attempt['head_sha'])):
         return True
     if task_submission_cli.recorded_github_merge(record) is not None:
         return True
-    # A merge train or integration PR: the merge advance verified and recorded.
     events = record.get('completion_events')
-    return any(type(event) is dict and event.get('source') == 'GITHUB' and
-               event.get('session_id') == 'github-task-advance' and
-               event.get('marker_type') == 'merge' and
-               event.get('marker_status') == 'MERGED'
-               for event in (events if type(events) is list else []))
+    if verified_merge is not None and any(
+            type(event) is dict and event.get('source') == 'GITHUB' and
+            event.get('session_id') == 'github-task-advance' and
+            event.get('marker_type') == 'merge' and
+            event.get('marker_status') == 'MERGED' and
+            (event.get('issue_number'), event.get('merge_sha')) == verified_merge
+            for event in (events if type(events) is list else [])):
+        return True
+    return _closed_train_member_head(record, record.get('task_id'), store) is not None
 
 
 def _closed_lineage(store, task_id):
@@ -5277,7 +5293,7 @@ def _ack_merged_lineage_events(result, store, record, context):
             'LINEAGE_CLOSE_FAILED' in codes):
         return result
     try:
-        if not _merge_recorded(record):
+        if not _merge_recorded(record, store, context.get('verified_merge')):
             return result
         members = _closed_lineage(store, record['task_id'])
     except Exception:
@@ -5938,8 +5954,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     """One advance step; the caller holds the advance lease and passes guarded runners.
 
     ack_context carries to _ack_remote_test_events, _ack_reviewer_events and
-    _ack_lineage_events what this call read at its start and whether it
-    published or failed.
+    _ack_lineage_events what this call read at its start, whether it published
+    or failed, and the (PR, merge SHA) of a merge it verified and recorded.
     """
     ack_context = {} if ack_context is None else ack_context
     if ci_job_log_fetch is None:
@@ -6068,6 +6084,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         try:
             invoke(store, record, 'github-task-advance', event_id,
                    merge_number, None, 'merge', 'MERGED', merge_sha)
+            ack_context['verified_merge'] = (merge_number, merge_sha)
             # #2491: a lineage member merged outside `advance --merge` closes on
             # the next advance, from the merge event recorded here
             # (_recorded_merge_lineage_close).
@@ -6662,6 +6679,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 invoke = record_github_event_call or github_events._record
                 invoke(store, record, 'github-task-advance', event_id,
                        integration_pr or number, None, 'merge', 'MERGED', merge_sha)
+                ack_context['verified_merge'] = (integration_pr or number, merge_sha)
                 step = 'CLOSED'
             else:
                 codes.append('WAITING_INTEGRATION')

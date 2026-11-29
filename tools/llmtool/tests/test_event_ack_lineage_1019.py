@@ -9,7 +9,8 @@ import copy
 import unittest
 from unittest.mock import patch
 
-from llmtool import review_result, task_advance, task_completion, task_submission_cli
+from llmtool import (merge_train_store, review_result, task_advance, task_completion,
+                     task_submission_cli)
 
 CURRENT, EARLIER, REPAIR, OTHER = ('1' * 32, '2' * 32, '3' * 32, '4' * 32)
 SECOND = '0' * 31 + '1'
@@ -324,9 +325,22 @@ class EarlierTaskEventTests(unittest.TestCase):
             task_advance._lineage_ack_start(store, store.get(CURRENT)), [])
 
 
+def merged(**changes):
+    """The record fields of a Task whose own merge claim is MERGED."""
+    attempt = {'pr': 18, 'head_sha': NEWER, 'state': 'MERGED'}
+    attempt.update(changes)
+    return {'published_pr': {'pr': 18, 'head_sha': NEWER}, 'merge_attempt': attempt}
+
+
+def merge_marker(record, **fields):
+    """A GITHUB merge event on record; fields give its PR and merge SHA."""
+    return event(record, 'e' * 32, 'GITHUB', session_id='github-task-advance',
+                 marker_type='merge', marker_status='MERGED', **fields)
+
+
 class MergedLineageTests(unittest.TestCase):
     def setUp(self):
-        self.current = task(CURRENT, continues=EARLIER, merge_attempt={'state': 'MERGED'})
+        self.current = task(CURRENT, continues=EARLIER, **merged())
         self.earlier = task(EARLIER, review_repair_claims=[claim(state='FAILED')])
         self.repair = repair_task()
         event(self.current, 'a' * 32, 'REVIEWER')
@@ -363,16 +377,85 @@ class MergedLineageTests(unittest.TestCase):
                 self.assertEqual(judge(self.store(), **arguments)['acked'], [])
 
     def test_no_recorded_merge_acks_nothing(self):
-        for attempt in (None, {'state': 'UNKNOWN'}):
+        for attempt in (None, merged(state='UNKNOWN')['merge_attempt']):
             with self.subTest(attempt=attempt):
                 self.current['merge_attempt'] = attempt
                 self.assertEqual(judge(self.store(), step='CLOSED')['acked'], [])
 
-    def test_a_recorded_verified_merge_event_counts_as_the_merge(self):
+    def assert_all_pending(self, store, **context):
+        self.assertEqual(judge(store, step='CLOSED', **context)['acked'], [])
+        for task_id in (CURRENT, EARLIER, REPAIR):
+            self.assertNotIn('ACKED', store.states(task_id))
+
+    def test_a_merge_claim_not_bound_to_the_task_pr_and_head_is_doubt(self):
+        cases = (('other PR', {'pr': 99}), ('no PR', {'pr': None}),
+                 ('no head', {'head_sha': None}), ('short head', {'head_sha': 'c' * 7}))
+        for name, changes in cases:
+            with self.subTest(name):
+                self.current.update(merged(**changes))
+                self.assert_all_pending(self.store())
+
+    def test_the_published_pr_merge_event_counts_as_the_merge(self):
         del self.current['merge_attempt']
-        event(self.current, 'e' * 32, 'GITHUB', session_id='github-task-advance',
-              marker_type='merge', marker_status='MERGED')
+        merge_marker(self.current, issue_number=18, merge_sha=BASE)
         self.assertEqual(judge(self.store(), step='CLOSED')['lineage_events_acked'], 4)
+
+    def test_an_incomplete_or_foreign_merge_event_is_not_the_merge(self):
+        del self.current['merge_attempt']
+        cases = (('no PR or SHA', {}, None),
+                 ('no SHA', {'issue_number': 18}, None),
+                 ('no PR', {'merge_sha': BASE}, None),
+                 ('other PR', {'issue_number': 99, 'merge_sha': BASE}, None),
+                 ('other verified PR', {'issue_number': 99, 'merge_sha': BASE},
+                  (98, BASE)),
+                 ('other verified SHA', {'issue_number': 99, 'merge_sha': BASE},
+                  (99, FAILED)),
+                 ('verified but not recorded', None, (99, BASE)))
+        for name, fields, verified in cases:
+            with self.subTest(name):
+                current = copy.deepcopy(self.current)
+                if fields is not None:
+                    merge_marker(current, **fields)
+                store = Store(*copy.deepcopy((current, self.earlier, self.repair)))
+                self.assert_all_pending(store, verified_merge=verified)
+
+    def test_the_merge_event_this_call_verified_counts_as_the_merge(self):
+        del self.current['merge_attempt']
+        merge_marker(self.current, issue_number=99, merge_sha=BASE)
+        result = judge(self.store(), step='CLOSED', verified_merge=(99, BASE))
+        self.assertEqual(result['lineage_events_acked'], 4)
+
+    def test_a_train_merge_event_must_be_bound_to_this_task_and_head(self):
+        del self.current['merge_attempt']
+        self.current['completion'] = {'evidence': {'result': {'result_head': NEWER}}}
+        merge_marker(self.current, issue_number=99, merge_sha=BASE)
+        train = {'state': 'MERGED', 'train_pr': 99, 'merge_sha': BASE}
+        cases = (('other Task', OTHER, NEWER, 0), ('other head', CURRENT, FAILED, 0),
+                 ('this Task', CURRENT, NEWER, 4))
+        for name, task_id, head, count in cases:
+            with self.subTest(name):
+                found = dict(train, members=[{'task_id': task_id, 'head': head}])
+                with patch.object(merge_train_store, 'find_by_pr', return_value=found):
+                    result = judge(self.store(), step='CLOSED')
+                self.assertEqual(len(result['acked']), count)
+
+    def test_advance_binds_the_integration_merge_it_verified(self):
+        del self.current['merge_attempt']
+        store = self.store()
+
+        def record_event(*arguments):
+            merge_marker(store.records[CURRENT], issue_number=arguments[4],
+                         merge_sha=arguments[8], state='ACKED')
+
+        with patch.object(task_advance, '_merged_review_target',
+                          return_value=(99, BASE)):
+            result = task_advance.advance(
+                task_id=CURRENT, store=store, github_get=lambda _path: [],
+                record_github_event_call=record_event)
+        self.assertEqual(result['step'], 'CLOSED')
+        self.assertEqual(result['lineage_events_acked'], 3)
+        for task_id in (EARLIER, REPAIR):
+            self.assertEqual(store.states(task_id), ['ACKED'])
 
     def test_an_open_member_or_open_successor_keeps_the_lineage_pending(self):
         with self.subTest('open successor'):
@@ -396,7 +479,7 @@ class MergedLineageTests(unittest.TestCase):
         return record
 
     def test_a_fork_after_a_task_without_continues_acks_nothing(self):
-        current = task(CURRENT, merge_attempt={'state': 'MERGED'})
+        current = task(CURRENT, **merged())
         event(current, 'a' * 32, 'REVIEWER')
         first = self.closed_successor(EARLIER, CURRENT, 'b' * 32)
         second = self.closed_successor(OTHER, CURRENT, 'f' * 32)
