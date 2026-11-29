@@ -139,7 +139,7 @@ class _Case(unittest.TestCase):
             'context_sha256': 'b' * 64, 'egress_basis': 'Synthetic test data.',
             'input_bytes': 1, 'max_tokens': None, 'artifact_format': 'unified_diff',
             'artifact': None, 'artifact_sha256': None, 'usage': None, 'error_code': None,
-            'created_at': _stamp(_now()),
+            'created_at': _stamp(_now()), 'timeout_seconds': 3600,
         }
         if profile in ('agy', 'claude'):
             developer['owner_assignment_ref'] = None
@@ -262,7 +262,8 @@ class IdleConditionTests(_Case):
 
     def test_a_retired_profile_alias_holds_the_current_route(self):
         self._raw_record({'provider_profile': 'company-gw-agent',
-                          'state': 'DEVELOPER_PENDING'})
+                          'state': 'DEVELOPER_PENDING',
+                          'created_at': _stamp(_now()), 'timeout_seconds': 3600})
         self.assertEqual(self._view()['idle'], _without('gw-agent'))
 
     def test_unclaimed_and_claimed_assignments_hold_their_routes(self):
@@ -508,7 +509,8 @@ class WaitWakeTests(_Case):
 class ConcurrentChangeTests(_Case):
     """A record that changes during a scan is read again or leaves the routes unknown."""
 
-    _RUNNING = {'provider_profile': 'codex', 'state': 'DEVELOPER_PENDING'}
+    _RUNNING = {'provider_profile': 'codex', 'state': 'DEVELOPER_PENDING',
+                'created_at': _stamp(_now()), 'timeout_seconds': 3600}
     _FINISHED = {'provider_profile': 'codex', 'state': 'DEVELOPER_RESPONDED'}
 
     def _replace_record(self, path, developer):

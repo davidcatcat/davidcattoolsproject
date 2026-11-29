@@ -17,8 +17,11 @@ A note is valid only while all of these hold:
 - it is less than 30 minutes old.
 
 An idle route without a valid note is due for a reminder unless it was reminded
-in the last 30 minutes. Only ``remind`` (the inbox read) records a reminder;
-``pending`` writes nothing. Time is used only for those two 30-minute bounds.
+in the last 30 minutes. A route with a stale run (``stale_runs`` of
+idle_route_reminder) is due under the same limit, because the PM must close that
+record; no note silences it, and none can be recorded for it, as it is not idle.
+Only ``remind`` (the inbox read) records a reminder; ``pending`` writes nothing.
+Here time is used only for those two 30-minute bounds.
 
 A reminder time after the clock (the clock was set back) is within the limit.
 ``remind`` moves it back to the current time without reminding, so it holds the
@@ -202,7 +205,7 @@ def record(store, *, route, kind, reason, reference=None):
 
 
 def _evaluate(view, runs, data, now):
-    """(newest note of each idle route, idle routes due for a reminder)."""
+    """(newest note of each idle route, idle or stale routes due for a reminder)."""
     notes, due = [], []
     for route in view['idle']:
         note = data['notes'].get(route)
@@ -215,13 +218,19 @@ def _evaluate(view, runs, data, now):
                           'valid': valid})
         if not valid and not _limited(data['reminders'].get(route), now):
             due.append(route)
-    return notes, due
+    # A stale route is not idle, so no stored note is read for it.
+    due.extend(item['worker'] for item in view.get('stale_runs', [])
+               if not _limited(data['reminders'].get(item['worker']), now))
+    return notes, sorted(due)
 
 
 def _doubt(view, code):
     """The view when the notes cannot be used: an idle route becomes unknown."""
-    return {'idle': [], 'excused': view['excused'],
-            'unknown': sorted(view['unknown'] + view['idle']), 'error_code': code}
+    doubt = {'idle': [], 'excused': view['excused'],
+             'unknown': sorted(view['unknown'] + view['idle']), 'error_code': code}
+    if 'stale_runs' in view:
+        doubt['stale_runs'] = view['stale_runs']
+    return doubt
 
 
 def pending(store, *, unreadable_records=False, rescan=False):
