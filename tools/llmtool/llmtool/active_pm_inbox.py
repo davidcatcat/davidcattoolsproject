@@ -24,8 +24,11 @@ Delivery rules:
   Run).
 
 #1019: ``task inbox`` read and wait also report idle Developer routes under
-``developer_routes`` (idle_route_reminder), computed on each read and never
-stored or acknowledged. A wait also returns when a route becomes idle during it.
+``developer_routes`` (idle_route_reminder), computed on each read, and the
+newest idle note of those routes under ``idle_route_notes`` (idle_route_notes,
+present only when there is one). Neither is a completion event or acknowledged.
+A wait also returns when an idle route has no valid note; each route is
+reminded at most once per 30 minutes, which only read and wait record.
 """
 
 import contextlib
@@ -36,7 +39,7 @@ import stat
 import time
 from pathlib import Path
 
-from . import idle_route_reminder
+from . import idle_route_notes
 from .errors import LLMToolError
 from .store_fingerprint import fingerprint_directory
 from .task_index import TaskStatusIndex
@@ -388,6 +391,15 @@ def _handoff_already_recorded(record, handoff):
     return binding, any(event['event_id'] == binding['event_id'] for event in known)
 
 
+class _Inbox(dict):
+    """An inbox view; ``idle_reminders`` names the routes this read reminded about.
+
+    The attribute is for ``wait_inbox`` only and is not part of the output.
+    """
+
+    idle_reminders = ()
+
+
 def _inbox(store, session_key, *, reconcile):
     """Build an inbox view, optionally reconciling READY Tasks into events."""
     from .task_submission_cli import _active_pm_handoff
@@ -455,19 +467,24 @@ def _inbox(store, session_key, *, reconcile):
     events.sort(key=lambda event: (event['received_at'], event['task_id'], event['sequence']))
     unclaimed, claimed, assignments_code = _developer_assignments(store, session_key)
     # #1019: the idle Developer route reminder belongs to read and wait, not peek.
-    routes = (idle_route_reminder.observe(
-        store, unreadable_records=bool(unreadable or store_code)) if reconcile else None)
+    routes, notes, reminded = (idle_route_notes.remind(
+        store, unreadable_records=bool(unreadable or store_code)) if reconcile
+        else (None, [], []))
     routes_code = None if routes is None else routes.get('error_code')
-    return {'pm_session_id': session_key,
-            'status': ('ATTENTION' if blocked or unreadable or unclaimed or assignments_code
-                       or store_code or routes_code else 'OK'),
-            'events': events, 'blocked': blocked,
-            'unreadable_task_count': unreadable,
-            'unclaimed_assignments': unclaimed,
-            'claimed_assignments': claimed,
-            **({'store_error_code': store_code} if store_code else {}),
-            **({'assignments_error_code': assignments_code} if assignments_code else {}),
-            **({'developer_routes': routes} if reconcile else {'pending': pending})}
+    view = _Inbox(
+        {'pm_session_id': session_key,
+         'status': ('ATTENTION' if blocked or unreadable or unclaimed or assignments_code
+                    or store_code or routes_code else 'OK'),
+         'events': events, 'blocked': blocked,
+         'unreadable_task_count': unreadable,
+         'unclaimed_assignments': unclaimed,
+         'claimed_assignments': claimed,
+         **({'store_error_code': store_code} if store_code else {}),
+         **({'assignments_error_code': assignments_code} if assignments_code else {}),
+         **({'developer_routes': routes} if reconcile else {'pending': pending}),
+         **({'idle_route_notes': notes} if notes else {})})
+    view.idle_reminders = tuple(reminded)
+    return view
 
 
 def _developer_assignments(store, session_key):
@@ -485,7 +502,9 @@ def _developer_assignments(store, session_key):
 def read_inbox(store, session_key):
     """Reconcile READY Tasks, then return every unacknowledged event of this PM.
 
-    ``developer_routes`` also lists the idle Developer routes (idle_route_reminder).
+    ``developer_routes`` also lists the idle Developer routes (idle_route_reminder)
+    and ``idle_route_notes`` their newest notes. This read records the reminder of
+    each idle route without a valid note that is due (idle_route_notes).
     When the Tasks cannot be listed, ``store_error_code`` is present and the
     status is ATTENTION: no event was read, so the empty ``events`` and the zero
     ``unreadable_task_count`` say nothing about the store.
@@ -697,13 +716,17 @@ def _has_newly_unclaimed_assignment(store, session_key, already_unclaimed):
 
 
 def _developer_routes_changed(store, last_inbox):
-    """True when the routes differ from the last read in an unchanged store.
+    """True when an unchanged store needs a new read for the Developer routes.
 
     A policy edit is outside the store and an expiry only needs time to pass, so
-    the store fingerprint alone does not show either.
+    the store fingerprint alone shows neither: the routes or notes differ from
+    the last read, or a reminder became due. Writes nothing.
     """
     last = last_inbox.get('developer_routes')
-    return last is not None and idle_route_reminder.observe(store, rescan=False) != last
+    if last is None:
+        return False
+    routes, notes, due = idle_route_notes.pending(store)
+    return bool(due) or routes != last or notes != last_inbox.get('idle_route_notes', [])
 
 
 def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
@@ -714,8 +737,6 @@ def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
     already_unclaimed = None
     last_fingerprint = None
     last_inbox = None
-    # Routes seen as definitely not idle during this wait; only these can wake it.
-    not_idle = set()
     while True:
         current_fingerprint = _store_fingerprint(store) if wait else None
         if (not wait or last_inbox is None or current_fingerprint is None or
@@ -731,14 +752,11 @@ def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
             already_unclaimed = unclaimed if already_unclaimed is None else already_unclaimed
             last_fingerprint = current_fingerprint
             last_inbox = inbox
-            # A route already idle at the start is not in not_idle, so it never wakes.
-            routes = inbox.get('developer_routes')
-            became_idle = False
-            if routes is not None:
-                became_idle = bool(not_idle.intersection(routes['idle']))
-                not_idle |= idle_route_reminder.known_not_idle(routes)
+            # Set only when this read stored a reminder, so it is at most once per
+            # route per 30 minutes, whether or not the route was idle at the start.
+            reminded = bool(getattr(inbox, 'idle_reminders', ()))
             # A wait that cannot list the Tasks sees no events, so it ends at once.
-            if (inbox['events'] or inbox['blocked'] or newly_unclaimed or became_idle or
+            if (inbox['events'] or inbox['blocked'] or newly_unclaimed or reminded or
                     inbox.get('store_error_code') or not wait):
                 inbox['timed_out'] = False
                 return inbox

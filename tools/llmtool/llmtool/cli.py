@@ -42,6 +42,7 @@ from .dispatch_check import add_dispatch_check_parser, run_dispatch_check
 from .board_check import add_board_check_parser, run_board_check
 from .trust_cli import add_trust_parser, run_trust
 from .owner_inbox_cli import add_owner_inbox_parser, run_owner_inbox
+from .idle_route_notes import add_idle_note_parser, run_idle_note
 
 
 TASK_ACTIONS = {
@@ -202,6 +203,7 @@ def parser_for_cli():
     add_review_parser(task_actions)
     from .merge_train_cli import add_train_parser
     add_train_parser(task_actions)
+    add_idle_note_parser(task_actions)
     add_review_authority_parser(sub)
     add_roles_parser(sub)
     add_dispatch_check_parser(sub)
@@ -676,6 +678,8 @@ def main(argv=None):
                 if args.action in PRELOAD_TASK_ACTIONS:
                     preload.preload_package()
                 return getattr(task_submission_cli, function_name)(args)
+            if args.action == 'idle-note':
+                return run_idle_note(args)
             if args.action in ('review-request','review-wait'):
                 from .review_exchange import run_exchange
                 return run_exchange(args)

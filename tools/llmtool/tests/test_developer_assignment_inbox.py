@@ -481,6 +481,8 @@ class DeveloperAssignmentInboxTests(unittest.TestCase):
         past = datetime.now(timezone.utc) - timedelta(seconds=700)
         self.assign(now=past)
         self.register('claude-dev-367-b')
+        # #1019: reminds the idle Developer routes, so only the assignment wakes.
+        active_pm_inbox.read_inbox(self.store, PM)
         calls = []
 
         def sleep(seconds):
@@ -498,6 +500,8 @@ class DeveloperAssignmentInboxTests(unittest.TestCase):
     def test_pm_wait_with_only_old_unclaimed_reports_timed_out(self):
         past = datetime.now(timezone.utc) - timedelta(seconds=700)
         self.assign(now=past)
+        # #1019: reminds the idle Developer routes, so none wakes the wait.
+        active_pm_inbox.read_inbox(self.store, PM)
         clock = iter(range(0, 1000, 5))
         result = active_pm_inbox.wait_inbox(self.store, PM, wait=True, timeout=12,
                                             clock=lambda: next(clock),
