@@ -197,11 +197,36 @@ def verdict_event_id(task_id, run_id, head, version, outcome, comment_id):
         identity, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()[:32]
 
 
+def review_text_digest(text):
+    """The digest a REVIEWER completion event keeps for one exact verdict text."""
+    return hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()
+
+
+def comment_text_recorded(task, head, event_id, text):
+    """#2970: whether the REVIEWER event ``event_id`` holds the digest of exactly ``text``."""
+    if type(text) is not str:
+        return False
+    digest = review_text_digest(text)
+    # An acknowledged event may be compacted to a tombstone, which keeps no
+    # source_sha; the event ID itself binds the head.
+    return any(
+        type(event) is dict and event.get('event_id') == event_id and
+        event.get('source') == 'REVIEWER' and
+        event.get('source_sha') == head and
+        event.get('review_text_sha256') == digest
+        for event in task.get('completion_events') or ()) or any(
+        type(event) is dict and event.get('event_id') == event_id and
+        event.get('source') == 'REVIEWER' and
+        event.get('review_text_sha256') == digest
+        for event in task.get('completion_event_tombstones') or ())
+
+
 def _comment_result_text(task, claim):
     """#2970: the stored Claude FAIL text of a DISPATCHED claim, or None.
 
     The text counts only while it matches this Task, run, contract, head and
-    claim version, and the REVIEWER completion event recorded with it exists.
+    claim version, and the REVIEWER completion event recorded for it holds the
+    digest of exactly this text.
     """
     result = claim.get('comment_result')
     binding = task.get('task_binding')
@@ -218,18 +243,10 @@ def _comment_result_text(task, claim):
         claim.get('version'), 'REVIEW_FAIL', result.get('comment_id'))
     if result.get('event_id') != event_id:
         return None
-    # An acknowledged event may be compacted to a tombstone, which keeps no
-    # source_sha; the event ID itself binds the head.
-    recorded = any(
-        type(event) is dict and event.get('event_id') == event_id and
-        event.get('source') == 'REVIEWER' and
-        event.get('source_sha') == claim.get('head_sha')
-        for event in task.get('completion_events') or ()) or any(
-        type(event) is dict and event.get('event_id') == event_id and
-        event.get('source') == 'REVIEWER'
-        for event in task.get('completion_event_tombstones') or ())
     text = result.get('review_text')
-    return text if recorded and type(text) is str else None
+    if not comment_text_recorded(task, claim.get('head_sha'), event_id, text):
+        return None
+    return text
 
 
 def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version=None,
@@ -705,22 +722,28 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
         # #1909 item 2: completion could never verify an unbound Reviewer
         # session, so the claim stays UNKNOWN and no event is recorded.
         _refuse('REVIEW_REVIEWER_SESSION_UNBOUND')
+    text_binding = {}
     if claim.get('state') == 'DISPATCHED':
         # #2970: screen before the event, so a refused text records no result.
         try:
-            _claude_fail_result(task, claim, latest_comment, head=head,
-                                version=version, event_id=event_id)
+            qualified = _claude_fail_result(task, claim, latest_comment, head=head,
+                                            version=version, event_id=event_id)
         except LLMToolError:
             # An earlier held FAIL is superseded: drop it, then stop.
             _hold_claude_fail(
                 store, task_id, executor_task=executor_task, pr_number=pr_number,
                 version=version, kind=kind, comment=None, event_id=event_id)
             raise
+        if qualified is not None:
+            # The event keeps the digest of the classified text, so the claim
+            # can later hold that text and no other.
+            text_binding['review_text_sha256'] = review_text_digest(
+                qualified['review_text'])
     result = store.record_completion_event(
         task_id, event_id=event_id, run_id=task['run_id'],
         session_id='review-' + event_id, source='REVIEWER', source_sha=head,
         sequence=0, payload_sha256=payload_sha256,
-        review_kind=kind)
+        review_kind=kind, **text_binding)
     if settle:
         _settle_unknown_claim(store, task, claim, comments, head=head, version=version)
     # Before the usage write, so a usage error never leaves a superseded FAIL.

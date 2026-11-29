@@ -245,6 +245,9 @@ _COMPLETION_EVENT_FIELDS = frozenset((
     'sequence', 'payload_sha256', 'state', 'received_at', 'consumed_at',
     'pm_decision_sha256', 'acked_at', 'dispatch_intent',
 ))
+# Only a REVIEWER event may add these. #2970: review_text_sha256 is the digest of
+# the exact verdict text a claim may hold; compaction keeps it on the tombstone.
+_REVIEWER_EVENT_OPTIONAL_FIELDS = frozenset(('review_kind', 'review_text_sha256'))
 _GITHUB_EVENT_FIELDS = frozenset(('issue_number', 'comment_id', 'marker_type',
                                   'marker_status', 'merge_sha'))
 _COMPLETION_INTENT_FIELDS = frozenset((
@@ -1234,11 +1237,13 @@ def _validate_completion_events(record):
             set(event) == _COMPLETION_EVENT_FIELDS or
             (set(event) == _COMPLETION_EVENT_FIELDS | _GITHUB_EVENT_FIELDS and
              event.get('source') == 'GITHUB') or
-            (set(event) == _COMPLETION_EVENT_FIELDS | frozenset(('review_kind',)) and
+            (set(event) - _REVIEWER_EVENT_OPTIONAL_FIELDS == _COMPLETION_EVENT_FIELDS and
              event.get('source') == 'REVIEWER')
         ) if type(event) is dict else False
         if (type(event) is not dict or
                 not is_valid_shape or
+                ('review_text_sha256' in event and
+                 not _hex64(event['review_text_sha256'])) or
                 ('review_kind' in event and
                  (type(event['review_kind']) is not str or
                   event['review_kind'] not in ('formal', 'security'))) or
@@ -1338,7 +1343,12 @@ def _validate_completion_tombstones(record):
     positions = {(event['source'], event['session_id'], event['sequence'])
                  for event in record['completion_events']}
     for tombstone in tombstones:
-        if (type(tombstone) is not dict or set(tombstone) != _COMPLETION_TOMBSTONE_FIELDS or
+        if (type(tombstone) is not dict or
+                set(tombstone) - frozenset(('review_text_sha256',)) !=
+                _COMPLETION_TOMBSTONE_FIELDS or
+                ('review_text_sha256' in tombstone and
+                 (tombstone['source'] != 'REVIEWER' or
+                  not _hex64(tombstone['review_text_sha256']))) or
                 not _safe_identifier(tombstone['event_id'], TASK_ID) or
                 tombstone['event_id'] in live or
                 tombstone['source'] not in _COMPLETION_SOURCES or
@@ -1639,8 +1649,9 @@ def _valid_review_comment_result(record, item):
 def _review_comment_result_transition(current, before, after):
     """#2970: whether one claim change only sets or drops its stored FAIL comment.
 
-    Dropping is always allowed. Setting needs the REVIEWER completion event
-    recorded for this head, version and comment; nothing else may change.
+    Dropping is always allowed. Setting or replacing needs the REVIEWER
+    completion event recorded for this head, version and comment, holding the
+    digest of exactly this text; nothing else may change.
     """
     if (type(before) is not dict or type(after) is not dict or
             'purpose' in before or 'purpose' in after or
@@ -1656,20 +1667,14 @@ def _review_comment_result_transition(current, before, after):
     if type(result) is not dict:
         return False
     # Imported here: the store must not load the collector at import time.
-    from .review_result import verdict_event_id
+    from .review_result import comment_text_recorded, verdict_event_id
     event_id = verdict_event_id(
         current.get('task_id'), current.get('run_id'), before.get('head_sha'),
         before.get('version'), 'REVIEW_FAIL', result.get('comment_id'))
     if result.get('event_id') != event_id:
         return False
-    return any(
-        type(event) is dict and event.get('event_id') == event_id and
-        event.get('source') == 'REVIEWER' and
-        event.get('source_sha') == before.get('head_sha')
-        for event in current.get('completion_events') or ()) or any(
-        type(event) is dict and event.get('event_id') == event_id and
-        event.get('source') == 'REVIEWER'
-        for event in current.get('completion_event_tombstones') or ())
+    return comment_text_recorded(current, before.get('head_sha'), event_id,
+                                 result.get('review_text'))
 
 
 def _review_comment_result_changes(current, changes):
@@ -5561,13 +5566,47 @@ class TaskStore:
         # A persisted UNKNOWN intent is never returned as permission to replay.
         return {'event': json.loads(json.dumps(event)), 'created': created}
 
+    def _bind_review_text(self, task_id, event_id, digest):
+        """#2970: write one text digest, once, on a stored Reviewer event or tombstone.
+
+        An event recorded without a digest gains it on replay. A stored digest
+        is never replaced.
+        """
+        for _ in range(5):
+            current = self.get(task_id)
+            found = [(field, item)
+                     for field in ('completion_events', 'completion_event_tombstones')
+                     for item in current.get(field, []) if item['event_id'] == event_id]
+            if len(found) != 1 or found[0][1]['source'] != 'REVIEWER':
+                _fail('COMPLETION_EVENT_CONFLICT')
+            field, item = found[0]
+            if item.get('review_text_sha256') == digest:
+                return item
+            if 'review_text_sha256' in item:
+                _fail('COMPLETION_EVENT_CONFLICT')
+            bound = dict(item, review_text_sha256=digest)
+            changes = {field: [bound if other == item else other
+                               for other in current[field]]}
+            try:
+                self._update(task_id,
+                    expected={'record_sha256': current['record_sha256']},
+                    changes=changes,
+                    trusted_completion_events=True)
+                return bound
+            except TaskStoreConflict:
+                continue
+        _fail('TASK_STORE_BUSY')
+
     def record_completion_event(self, task_id, *, event_id, run_id, session_id,
                                 source, source_sha, sequence, payload_sha256,
-                                github_metadata=None, review_kind=None):
+                                github_metadata=None, review_kind=None,
+                                review_text_sha256=None):
         """Persist a terminal event before any wake; identical replay is inert.
 
         The caller verifies the terminal source separately. This storage API
-        grants no Worker dispatch or PM wake authority.
+        grants no Worker dispatch or PM wake authority. A REVIEWER event may
+        carry ``review_text_sha256`` (#2970); a replay adds it once to an event
+        stored without it and refuses a different one.
         """
         if (not self._completion_hex(event_id, 32) or
                 not self._completion_hex(run_id, 32) or
@@ -5593,6 +5632,9 @@ class TaskStore:
                     review_kind != 'formal'):
                 _fail('COMPLETION_EVENT_INVALID')
             binding['review_kind'] = review_kind
+        if review_text_sha256 is not None and (
+                source != 'REVIEWER' or not self._completion_hex(review_text_sha256, 64)):
+            _fail('COMPLETION_EVENT_INVALID')
         for _ in range(5):
             current = self.get(task_id)
             if current['schema_version'] != 2 or current['run_id'] != run_id:
@@ -5605,6 +5647,9 @@ class TaskStore:
                     if (tombstone['source'] != source or
                             tombstone['session_id'] != session_id):
                         _fail('COMPLETION_EVENT_CONFLICT')
+                    if review_text_sha256 is not None:
+                        tombstone = self._bind_review_text(
+                            task_id, event_id, review_text_sha256)
                     return self._completion_result(
                         dict(tombstone, task_id=task_id, state='ACKED', compacted=True),
                         False)
@@ -5616,6 +5661,9 @@ class TaskStore:
                     if any(existing.get(key) != value for key, value in binding.items()
                            if key != 'review_kind'):
                         _fail('COMPLETION_EVENT_CONFLICT')
+                    if review_text_sha256 is not None:
+                        existing = self._bind_review_text(
+                            task_id, event_id, review_text_sha256)
                     return self._completion_result(existing, False)
             for existing in events + tombstones:
                 if (existing['source'] == source and
@@ -5639,12 +5687,15 @@ class TaskStore:
                     # Dropping dedupe memory could re-deliver an acked event.
                     _fail('COMPLETION_EVENT_HISTORY_LIMIT')
                 evicted = events.pop(oldest)
-                tombstones.append({key: evicted[key] for key in
-                                   _COMPLETION_TOMBSTONE_FIELDS})
+                tombstones.append({key: evicted[key] for key in evicted
+                                   if key in _COMPLETION_TOMBSTONE_FIELDS or
+                                   key == 'review_text_sha256'})
             event = dict(binding, pm_session_id=current['pm_session_id'],
                          state='PENDING', received_at=self._completion_now(),
                          consumed_at=None, pm_decision_sha256=None,
                          acked_at=None, dispatch_intent=None)
+            if review_text_sha256 is not None:
+                event['review_text_sha256'] = review_text_sha256
             changes = {'completion_events': events + [event]}
             if tombstones:
                 changes['completion_event_tombstones'] = tombstones

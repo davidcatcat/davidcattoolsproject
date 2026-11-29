@@ -1,7 +1,8 @@
 """#2970: a recorded formal Claude FAIL reaches High Debug and review repair.
 
 review-result keeps the bound comment text on the DISPATCHED Claude claim, and
-diagnosis_review_body returns it only with its recorded Reviewer event.
+diagnosis_review_body returns it only while its recorded Reviewer event holds
+the digest of exactly that text.
 """
 from pathlib import Path
 import tempfile
@@ -129,16 +130,66 @@ class ClaudeFailAcceptedTests(_Base):
         self.assertEqual(claim['native_session_id'], 'review-session')
         self.assertEqual(claim['comment_result']['review_text'], comment['body'])
 
+    def _compact_review_event(self):
+        """Ack the Reviewer event, then fill the list until it is compacted."""
+        store = self.store.store
+        event_id = store.get(rr.TASK)['completion_events'][0]['event_id']
+        for change in (store.consume_completion_event, store.ack_completion_event):
+            change(rr.TASK, event_id, pm_session_id='pm-test',
+                   pm_decision_sha256='a' * 64)
+        for index in range(task_store.MAX_COMPLETION_EVENTS):
+            store.record_completion_event(
+                rr.TASK, event_id=f'{index:032x}', run_id=rr.RUN,
+                session_id=f'worker-{index}', source='HOST_WORKER',
+                source_sha=rr.HEAD, sequence=0, payload_sha256='b' * 64)
+        (tombstone,) = store.get(rr.TASK)['completion_event_tombstones']
+        self.assertEqual(tombstone['event_id'], event_id)
+        return tombstone
+
     def test_compacted_event_still_proves_the_text(self):
         comment = self.comment()
         self.record([comment])
+        tombstone = self._compact_review_event()
+        self.assertEqual(tombstone['review_text_sha256'],
+                         review_result.review_text_digest(comment['body']))
+        self.assertEqual(self.body(), comment['body'])
+        self.assertFalse(self.record([comment])['created'])
+        self.assertEqual(self.body(), comment['body'])
         task = self.store.get(rr.TASK)
-        events = task.pop('completion_events')
-        task['completion_event_tombstones'] = [
-            {key: event.get(key) for key in
-             ('event_id', 'source', 'session_id', 'sequence', 'acked_at')}
-            for event in events]
-        self.assertEqual(self.body(task), comment['body'])
+        claim = task['review_dispatch_claim'][0]
+        held = dict(claim['comment_result'], review_text=comment['body'] + 'changed')
+        self.assertIsNone(self.body(dict(task, review_dispatch_claim=[
+            dict(claim, comment_result=held)])))
+        bare = {key: value for key, value in tombstone.items()
+                if key != 'review_text_sha256'}
+        self.assertIsNone(self.body(dict(task, completion_event_tombstones=[bare])))
+
+    def _record_without_digest(self, comment):
+        """Record the event the way it was stored before the text digest existed."""
+        with patch.object(review_result, '_claude_fail_result', return_value=None):
+            self.assertTrue(self.record([comment])['created'])
+        self.assertNotIn('review_text_sha256',
+                         self.store.get(rr.TASK)['completion_events'][0])
+        self.assert_nothing_held()
+
+    def test_replay_adds_the_digest_to_an_earlier_event(self):
+        comment = self.comment()
+        self._record_without_digest(comment)
+        self.assertFalse(self.record([comment])['created'])
+        (event,) = self.store.get(rr.TASK)['completion_events']
+        self.assertEqual(event['review_text_sha256'],
+                         review_result.review_text_digest(comment['body']))
+        self.assertEqual(self.body(), comment['body'])
+
+    def test_replay_adds_the_digest_to_an_earlier_compacted_event(self):
+        comment = self.comment()
+        self._record_without_digest(comment)
+        self.assertNotIn('review_text_sha256', self._compact_review_event())
+        self.assertFalse(self.record([comment])['created'])
+        (tombstone,) = self.store.get(rr.TASK)['completion_event_tombstones']
+        self.assertEqual(tombstone['review_text_sha256'],
+                         review_result.review_text_digest(comment['body']))
+        self.assertEqual(self.body(), comment['body'])
 
 
 class ClaudeFailRefusedTests(_Base):
@@ -182,7 +233,8 @@ class ClaudeFailRefusedTests(_Base):
         claim = task['review_dispatch_claim'][0]
         for key, value in (('head', 'e' * 40), ('verdict', 'PASS'),
                            ('contract_digest', 'e' * 64), ('comment_id', 99),
-                           ('event_id', 'e' * 32)):
+                           ('event_id', 'e' * 32),
+                           ('review_text', claim['comment_result']['review_text'] + 'changed')):
             with self.subTest(key=key):
                 held = dict(claim['comment_result'], **{key: value})
                 changed = dict(task, review_dispatch_claim=[
@@ -323,6 +375,55 @@ class StoreTransitionTests(_Base):
                 with self.assertRaises(LLMToolError):
                     self._write(self.store.store, **change)
                 self.assertEqual(self.claim()['comment_result'], held)
+
+    def _targeted(self, result):
+        record = self.store.store.get(rr.TASK)
+        self.store.store.compare_and_update(
+            rr.TASK, expected={'record_sha256': record['record_sha256']},
+            review_comment_result={
+                'executor_task': rr.EXECUTOR, 'pr': rr.PR, 'version': 1,
+                'head_sha': rr.HEAD, 'result': result})
+
+    def test_replacing_only_the_text_is_refused(self):
+        comment = self.comment()
+        self.record([comment])
+        held = self.claim()['comment_result']
+        replaced = dict(held, review_text=held['review_text'] + 'changed')
+        with self.assertRaises(LLMToolError):
+            self._write(self.store.store, comment_result=replaced)
+        with self.assertRaises(LLMToolError):
+            self._targeted(replaced)
+        self.assertEqual(self.claim()['comment_result'], held)
+        self.assertEqual(self.body(), comment['body'])
+        # Dropping the text first does not open a way to set a different one.
+        self._targeted(None)
+        with self.assertRaises(LLMToolError):
+            self._targeted(replaced)
+        self.assert_nothing_held()
+        self._targeted(held)
+        self.assertEqual(self.body(), comment['body'])
+
+    def test_recorded_text_digest_is_never_replaced(self):
+        comment = self.comment()
+        self.record([comment])
+        held = self.claim()['comment_result']
+        events = self.store.get(rr.TASK)['completion_events']
+        changed = dict(comment, body=comment['body'] + 'changed\n')
+        with self.assertRaises(LLMToolError):
+            self.record([changed])
+        self.assertEqual(self.store.get(rr.TASK)['completion_events'], events)
+        self.assertEqual(self.claim()['comment_result'], held)
+
+    def test_only_a_reviewer_event_takes_a_text_digest(self):
+        for source, digest in (('HOST_WORKER', 'b' * 64), ('REVIEWER', 'short')):
+            with self.subTest(source=source):
+                with self.assertRaises(LLMToolError):
+                    self.store.store.record_completion_event(
+                        rr.TASK, event_id='e' * 32, run_id=rr.RUN,
+                        session_id='session-e', source=source, source_sha=rr.HEAD,
+                        sequence=0, payload_sha256='b' * 64,
+                        review_text_sha256=digest)
+                self.assertFalse(self.store.get(rr.TASK).get('completion_events'))
 
     def test_targeted_write_refuses_a_wrong_target_or_a_second_change(self):
         self.record([self.comment()])
