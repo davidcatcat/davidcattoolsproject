@@ -3526,7 +3526,8 @@ def _events(related):
         value = related.get('events', [])
     else:
         value = related
-    return value if type(value) is list else []
+    # #1019: _review_outcomes returns a list subclass; read it as a plain list.
+    return list(value) if isinstance(value, list) else []
 
 
 def _failure_reason(value):
@@ -4811,7 +4812,9 @@ def _ack_consumed_events(result, record, store, d6=None, identities=None,
         except Exception:
             eligible, skipped = False, True
         if eligible:
-            targets.append((None, event))
+            # A recorded-merge close reads this Task by ID, as for the lineage:
+            # it also closes Tasks that the PM session scan does not list.
+            targets.append((record.get('task_id') if merged_closure else None, event))
     for task_id, related in consumed.items():
         if related.get('pm_session_id') != session_id:
             continue  # another PM session's events are never touched
