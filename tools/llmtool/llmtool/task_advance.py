@@ -4728,7 +4728,7 @@ _REVIEW_EVENT_OUTCOMES = ('REVIEW_PASS', 'REVIEW_FAIL', 'REVIEW_BLOCKED')
 
 
 def _review_event_claim(event, record, comment_ids):
-    """Map one REVIEWER event to its formal claim and outcome, or None.
+    """Map one REVIEWER event to its formal claim, outcome and comment ID, or None.
 
     The event ID hashes the Task, run, head, version, outcome and verdict
     comment ID, so only the identity that reproduces it is the event's own.
@@ -4749,11 +4749,16 @@ def _review_event_claim(event, record, comment_ids):
         return None
 
     def matches(claim, ids):
-        return [(claim, outcome) for outcome in _REVIEW_EVENT_OUTCOMES
-                if any(review_result.verdict_event_id(
-                    record.get('task_id'), record.get('run_id'), head,
-                    claim['version'], outcome, comment_id) == event_id
-                    for comment_id in ids)]
+        hits = []
+        for outcome in _REVIEW_EVENT_OUTCOMES:
+            # One hit per outcome, even when ids repeats a comment ID.
+            for comment_id in ids:
+                if review_result.verdict_event_id(
+                        record.get('task_id'), record.get('run_id'), head,
+                        claim['version'], outcome, comment_id) == event_id:
+                    hits.append((claim, outcome, comment_id))
+                    break
+        return hits
 
     found = []
     for claim in claims:
@@ -4812,11 +4817,12 @@ def _review_blocked_replaced(record, claim):
                for item in _non_ruling_claims(record))
 
 
-def _review_fail_repaired(record, store, claim):
+def _review_fail_repaired(record, store, claim, comment_id):
     """FAIL: a review repair of this verdict produced a new published head.
 
-    The repair claim names the verdict's PR, version and head, and its Task
-    holds a Developer result for that head. The published head is another one,
+    The repair claim names the verdict's PR, version, head and exactly the
+    event's mapped comment ID, and its Task holds a Developer result for that
+    head. The published head is another one,
     adds more than clean merges of authenticated main to the failed head, and
     ends the verified repair chain, in which this repair's own result is a
     segment starting at the failed head. Any doubt is False or raises.
@@ -4844,6 +4850,7 @@ def _review_fail_repaired(record, store, claim):
                 repair.get('version') != claim['version'] or
                 repair.get('executor_task') != executor_task or
                 type(repair.get('comment_id')) is not int or
+                repair['comment_id'] != comment_id or
                 type(repair.get('repair_task_id')) is not str):
             continue
         repair_record = store.get(repair['repair_task_id'])
@@ -4937,13 +4944,13 @@ def _ack_reviewer_events(result, store, task_id, context):
             mapped = _review_event_claim(event, record, comment_ids)
             if mapped is None:
                 continue
-            claim, outcome = mapped
+            claim, outcome, comment_id = mapped
             if outcome == 'REVIEW_PASS':
                 handled = _review_pass_bound(record, claim)
             elif outcome == 'REVIEW_BLOCKED':
                 handled = _review_blocked_replaced(record, claim)
             else:
-                handled = _review_fail_repaired(record, store, claim)
+                handled = _review_fail_repaired(record, store, claim, comment_id)
         except Exception:
             handled = False
         if not handled:

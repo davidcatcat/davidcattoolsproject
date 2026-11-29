@@ -349,6 +349,28 @@ class FailTests(GitCase):
                 self.assert_pending(*self.case(
                     review_repair_claims=[repair_claim(**changes)]))
 
+    def test_repair_answers_only_its_own_fail_comment(self):
+        other_comment = COMMENT + 1
+        for answered in (COMMENT, other_comment):
+            with self.subTest(answered=answered):
+                events = {value: event('REVIEW_FAIL', comment_id=value)
+                          for value in (COMMENT, other_comment)}
+                value = failed_record(
+                    events[COMMENT],
+                    review_repair_claims=[repair_claim(comment_id=answered)])
+                value['completion_events'].append(events[other_comment])
+                store = Store(value, repair_task())
+                result = judge(store, Comments(ids=(COMMENT, other_comment)))
+                self.assertEqual(result['acked'], [events[answered]['event_id']])
+                for number, item in events.items():
+                    self.assertEqual(
+                        store._event(item['event_id'])['state'],
+                        'ACKED' if number == answered else 'PENDING')
+
+    def test_stored_verdict_identity_is_not_the_repaired_comment(self):
+        item = event('REVIEW_FAIL', comment_id=0)
+        self.assert_pending(Store(failed_record(item), repair_task()), item)
+
     def test_head_produced_by_another_repair_does_not_count(self):
         first, second = event('REVIEW_FAIL'), event('REVIEW_FAIL', version=2)
         value = failed_record(
