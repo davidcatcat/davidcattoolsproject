@@ -45,8 +45,15 @@ def _stale_view(route, *task_ids):
             'stale_runs': [_entry(route, *task_ids)]}
 
 
-def _busy_view(route):
-    return {'idle': fixture._without(route), 'excused': [], 'unknown': []}
+def _busy_view(route, *task_ids):
+    return {'idle': fixture._without(route),
+            'busy': [{'worker': route, 'reason': 'RUNNING',
+                      'task_ids': sorted(task_ids)}],
+            'excused': [], 'unknown': []}
+
+
+def _plain_view(*routes):
+    return {'idle': fixture._without(*routes), 'excused': [], 'unknown': []}
 
 
 class _StaleCase(notes_fixture._NotesCase):
@@ -86,9 +93,9 @@ class AgeLimitTests(_StaleCase):
                 task_id, developer = self._run()
                 if state == 'dispatching':
                     self._dispatch(task_id, developer)
-                self.assertEqual(self._view(), _busy_view(CODEX))
+                self.assertEqual(self._view(), _busy_view(CODEX, task_id))
                 self._advance(seconds=LIMIT)
-                self.assertEqual(self._view(), _busy_view(CODEX))
+                self.assertEqual(self._view(), _busy_view(CODEX, task_id))
                 self._advance(seconds=1)
                 self.assertEqual(self._view(), _stale_view(CODEX, task_id))
                 self.store.abandon(task_id, pm_session_id=self.key,
@@ -96,11 +103,14 @@ class AgeLimitTests(_StaleCase):
 
     def test_each_run_is_judged_by_its_own_timeout(self):
         short, _developer = self._run('codex', timeout=60)
-        self._run('claude', timeout=TIMEOUT)
+        fresh, _developer = self._run('claude', timeout=TIMEOUT)
         self._advance(seconds=121)
         self.assertEqual(self._view(), {
-            'idle': fixture._without('claude-developer', CODEX), 'excused': [],
-            'unknown': [CODEX], 'stale_runs': [_entry(CODEX, short)]})
+            'idle': fixture._without('claude-developer', CODEX),
+            'busy': [{'worker': 'claude-developer', 'reason': 'RUNNING',
+                      'task_ids': [fresh]}],
+            'excused': [], 'unknown': [CODEX],
+            'stale_runs': [_entry(CODEX, short)]})
 
     def test_the_inbox_read_reports_stale_runs_without_a_view_error(self):
         task_id, _developer = self._stale()
@@ -126,11 +136,15 @@ class AgeLimitTests(_StaleCase):
 
     def test_other_routes_are_judged_as_before(self):
         task_id, _developer = self._stale()
-        self._run('opencode')
+        opencode, _developer = self._run('opencode')
         self._assign('claude-developer', 'synthetic-d6-open')
         self._observation('agy', 'quota', 'FAIL')
         self.assertEqual(self._view(), {
             'idle': ['company-gw', 'gw-agent'],
+            'busy': [{'worker': 'claude-developer', 'reason': 'ASSIGNED',
+                      'task_ids': []},
+                     {'worker': 'opencode-developer', 'reason': 'RUNNING',
+                      'task_ids': [opencode]}],
             'excused': [{'worker': 'agy', 'code': 'WORKER_QUOTA_UNAVAILABLE'}],
             'unknown': [CODEX], 'stale_runs': [_entry(CODEX, task_id)]})
 
@@ -143,7 +157,7 @@ class AgeLimitTests(_StaleCase):
     def test_a_route_the_policy_does_not_allow_is_not_listed(self):
         self._stale()
         self.policy = {CODEX: 'OWNER_PAUSED'}
-        self.assertEqual(self._view(), _busy_view(CODEX))
+        self.assertEqual(self._view(), _plain_view(CODEX))
 
     def test_an_abandoned_run_is_ignored(self):
         for label, age in (('within the limit', 0), ('past the limit', LIMIT + 1)):
@@ -193,17 +207,18 @@ class AgeLimitTests(_StaleCase):
 
     def test_other_states_have_no_age_limit(self):
         old = fixture._stamp(self.clock[0] - timedelta(days=30))
-        for state, expected in (('DEVELOPER_OUTCOME_UNKNOWN', _busy_view(CODEX)),
-                                ('DEVELOPER_RESPONDED',
-                                 {'idle': ROUTES, 'excused': [], 'unknown': []})):
+        for state, expected in (('DEVELOPER_OUTCOME_UNKNOWN', True),
+                                ('DEVELOPER_RESPONDED', False)):
             with self.subTest(state=state):
                 path = self._raw_run(state=state, created_at=old)
-                self.assertEqual(self._view(), expected)
+                self.assertEqual(self._view(),
+                                 _busy_view(CODEX, path.stem) if expected
+                                 else _plain_view())
                 path.unlink()
 
     def test_a_reused_scan_still_ages_a_run(self):
         task_id, _developer = self._run()
-        self.assertEqual(self._view(), _busy_view(CODEX))
+        self.assertEqual(self._view(), _busy_view(CODEX, task_id))
         self._advance(seconds=LIMIT + 1)
         unread = AssertionError('an unchanged record is not read again')
         with patch.object(self.store, '_read_at', side_effect=unread):
