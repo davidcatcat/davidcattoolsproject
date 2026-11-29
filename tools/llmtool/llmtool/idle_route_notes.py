@@ -20,6 +20,10 @@ An idle route without a valid note is due for a reminder unless it was reminded
 in the last 30 minutes. Only ``remind`` (the inbox read) records a reminder;
 ``pending`` writes nothing. Time is used only for those two 30-minute bounds.
 
+A reminder time after the clock (the clock was set back) is within the limit.
+``remind`` moves it back to the current time without reminding, so it holds the
+route for no longer than 30 minutes from that read.
+
 An unreadable or unwritable file fails closed: no route is reported idle, the
 view carries a fixed ``error_code`` and no reminder is due.
 """
@@ -71,7 +75,17 @@ def _parse(stamp):
 
 def _recent(stamp, now, bound):
     """True when ``stamp`` is less than ``bound`` old; a future stamp is not."""
-    return stamp is not None and timedelta(0) <= now - _parse(stamp) < bound
+    return timedelta(0) <= now - _parse(stamp) < bound
+
+
+def _limited(stamp, now):
+    """True while a reminder at ``stamp`` blocks the next one; a future stamp does."""
+    return stamp is not None and now - _parse(stamp) < REMIND_EVERY
+
+
+def _ahead(data, now):
+    """The routes whose reminder time is after ``now``."""
+    return [route for route, stamp in data['reminders'].items() if _parse(stamp) > now]
 
 
 def _valid_reason(reason):
@@ -88,6 +102,7 @@ def _check_file(value):
     """Raise unless ``value`` is exactly a notes file."""
     if (type(value) is not dict or
             set(value) != {'schema_version', 'notes', 'reminders'} or
+            type(value['schema_version']) is not int or
             value['schema_version'] != _SCHEMA_VERSION or
             type(value['notes']) is not dict or type(value['reminders']) is not dict):
         raise ValueError('invalid idle note file')
@@ -192,7 +207,7 @@ def _evaluate(view, runs, data, now):
             notes.append({'worker': route, 'kind': note['kind'], 'reason': note['reason'],
                           'reference': note['reference'], 'noted_at': note['noted_at'],
                           'valid': valid})
-        if not valid and not _recent(data['reminders'].get(route), now, REMIND_EVERY):
+        if not valid and not _limited(data['reminders'].get(route), now):
             due.append(route)
     return notes, due
 
@@ -209,25 +224,33 @@ def pending(store, *, unreadable_records=False, rescan=False):
     The arguments are those of ``idle_route_reminder.observe``; by default the
     last record scan is reused, for a caller that knows the store is unchanged.
     """
+    return _look(store, unreadable_records, rescan)[:3]
+
+
+def _look(store, unreadable_records, rescan):
+    """``pending``, and whether a stored reminder time is after the clock."""
     view, runs = idle_route_reminder.observe_runs(
         store, unreadable_records=unreadable_records, rescan=rescan)
     if 'error_code' in view:
-        return view, [], []
+        return view, [], [], False
     try:
-        notes, due = _evaluate(view, runs, _load(store), _now())
+        data, now = _load(store), _now()
+        notes, due = _evaluate(view, runs, data, now)
+        ahead = bool(_ahead(data, now))
     except Exception:
-        return _doubt(view, NOTES_UNREADABLE), [], []
-    return view, notes, due
+        return _doubt(view, NOTES_UNREADABLE), [], [], False
+    return view, notes, due, ahead
 
 
 def remind(store, *, unreadable_records=False):
     """``pending`` for the inbox read: record a reminder for every due route.
 
     A route is returned as due only after its reminder time is stored, so a
-    failed write never wakes a wait.
+    failed write never wakes a wait. A reminder time after the clock is moved
+    back to now; that alone reminds nobody.
     """
-    view, notes, due = pending(store, unreadable_records=unreadable_records, rescan=True)
-    if not due:
+    view, notes, due, ahead = _look(store, unreadable_records, True)
+    if not due and not ahead:
         return view, notes, due
     result = []
 
@@ -240,9 +263,11 @@ def remind(store, *, unreadable_records=False):
         found, routes = ([], []) if 'error_code' in current else _evaluate(
             current, runs, data, now)
         result.append((current, found, routes))
-        for route in routes:
+        # A route with a future time is never due, so the two lists are disjoint.
+        stamped = routes + _ahead(data, now)
+        for route in stamped:
             data['reminders'][route] = now.strftime(_UTC_SECONDS)
-        return bool(routes)
+        return bool(stamped)
 
     try:
         _update(store, change)

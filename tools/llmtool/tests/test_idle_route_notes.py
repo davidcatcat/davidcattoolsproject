@@ -330,6 +330,25 @@ class ReminderTests(_NotesCase):
         self.assertIs(result['timed_out'], False)
         self.assertEqual(sleeps, 1)
 
+    def test_a_clock_set_back_does_not_bypass_the_limit(self):
+        for label, back in (('one second', {'seconds': 1}), ('one day', {'days': 1})):
+            with self.subTest(label=label):
+                self._advance(days=2)
+                self.assertWoke(self._wait(), 0)
+                stored = self._path().read_bytes()
+                self.clock[0] -= timedelta(**back)
+                self.assertEqual(self._due(), [])
+                self.assertEqual(self._path().read_bytes(), stored)
+                # The read does not remind; it moves the future times back to now,
+                # so the routes are held for 30 minutes and no longer.
+                self.assertQuiet(self._wait())
+                self.assertEqual(self._stored()['reminders'],
+                                 dict.fromkeys(ROUTES, fixture._stamp(self.clock[0])))
+                self._advance(minutes=29, seconds=59)
+                self.assertQuiet(self._wait())
+                self._advance(seconds=1)
+                self.assertWoke(self._wait(), 0)
+
     def test_each_route_has_its_own_limit(self):
         self.policy = {'claude-developer': 'OWNER_PAUSED'}
         self._read()
@@ -408,10 +427,15 @@ class FailClosedTests(_NotesCase):
         good = self._path().read_bytes()
         value = json.loads(good)
         value['notes'][CODEX]['kind'] = 'SYNTHETIC_KIND'
+        versions = [(label, json.dumps({'schema_version': version, 'notes': {},
+                                        'reminders': {}}).encode(), 0o600)
+                    for label, version in (('boolean version', True),
+                                           ('float version', 1.0))]
         for label, raw, mode in (('not json', b'{', 0o600),
                                  ('wrong shape', b'{}', 0o600),
                                  ('wrong note', json.dumps(value).encode(), 0o600),
-                                 ('not owner-only', good, 0o644)):
+                                 ('not owner-only', good, 0o644),
+                                 *versions):
             with self.subTest(label=label):
                 self._path().write_bytes(raw)
                 os.chmod(self._path(), mode)
