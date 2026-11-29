@@ -21,11 +21,14 @@ HTTPS_ORIGIN = "https://github.com/owner/repo.git"
 
 
 def _document():
+    # A shape-valid project document carries the trust fields plus
+    # registration fields; the adapter ignores the extra field.
     return {
         "project_id": "project-1",
         "canonical_root": ROOT,
         "workspace_root": WORKSPACE,
         "tasks_root": TASKS,
+        "registration_id": "a13-1-registration",
         "repository": {
             "slug": SLUG,
             "allowed_origins": [SSH_ORIGIN],
@@ -61,11 +64,18 @@ class ProjectContextAdapterTests(unittest.TestCase):
         context = project_context_from_trust_document(document)
         self.assertEqual(context.allowed_origins, (SSH_ORIGIN, HTTPS_ORIGIN))
 
-    def test_missing_or_extra_document_key_is_refused(self):
+    def test_missing_document_field_is_refused(self):
         for label, document in (
-            ("missing key", {key: value for key, value in _document().items()
-                             if key != "tasks_root"}),
-            ("extra key", dict(_document(), extra="value")),
+            ("missing trust field", {key: value
+                                     for key, value in _document().items()
+                                     if key != "tasks_root"}),
+            ("missing repository", {key: value
+                                    for key, value in _document().items()
+                                    if key != "repository"}),
+            ("missing project id", {key: value
+                                    for key, value in _document().items()
+                                    if key != "project_id"}),
+            ("not a mapping", None),
         ):
             with self.subTest(label=label):
                 with self.assertRaises(ProjectContextError) as caught:
