@@ -22,6 +22,10 @@ Delivery rules:
   never dropped: when 256 are held, the Task records no more events and the
   result is reported with COMPLETION_EVENT_HISTORY_LIMIT (start a new Task or
   Run).
+
+#1019: ``task inbox`` read and wait also report idle Developer routes under
+``developer_routes`` (idle_route_reminder), computed on each read and never
+stored or acknowledged. A wait also returns when a route becomes idle during it.
 """
 
 import contextlib
@@ -32,6 +36,7 @@ import stat
 import time
 from pathlib import Path
 
+from . import idle_route_reminder
 from .errors import LLMToolError
 from .store_fingerprint import fingerprint_directory
 from .task_index import TaskStatusIndex
@@ -441,15 +446,19 @@ def _inbox(store, session_key, *, reconcile):
                 })
     events.sort(key=lambda event: (event['received_at'], event['task_id'], event['sequence']))
     unclaimed, claimed, assignments_code = _developer_assignments(store, session_key)
+    # #1019: the idle Developer route reminder belongs to read and wait, not peek.
+    routes = (idle_route_reminder.observe(store, unreadable_records=bool(unreadable))
+              if reconcile else None)
+    routes_code = None if routes is None else routes.get('error_code')
     return {'pm_session_id': session_key,
             'status': ('ATTENTION' if blocked or unreadable or unclaimed or assignments_code
-                       else 'OK'),
+                       or routes_code else 'OK'),
             'events': events, 'blocked': blocked,
             'unreadable_task_count': unreadable,
             'unclaimed_assignments': unclaimed,
             'claimed_assignments': claimed,
             **({'assignments_error_code': assignments_code} if assignments_code else {}),
-            **({'pending': pending} if not reconcile else {})}
+            **({'developer_routes': routes} if reconcile else {'pending': pending})}
 
 
 def _developer_assignments(store, session_key):
@@ -465,7 +474,10 @@ def _developer_assignments(store, session_key):
 
 
 def read_inbox(store, session_key):
-    """Reconcile READY Tasks, then return every unacknowledged event of this PM."""
+    """Reconcile READY Tasks, then return every unacknowledged event of this PM.
+
+    ``developer_routes`` also lists the idle Developer routes (idle_route_reminder).
+    """
     return _inbox(store, session_key, reconcile=True)
 
 
@@ -672,6 +684,16 @@ def _has_newly_unclaimed_assignment(store, session_key, already_unclaimed):
     return bool({item['assignment_id'] for item in unclaimed} - already_unclaimed)
 
 
+def _developer_routes_changed(store, last_inbox):
+    """True when the routes differ from the last read in an unchanged store.
+
+    A policy edit is outside the store and an expiry only needs time to pass, so
+    the store fingerprint alone does not show either.
+    """
+    last = last_inbox.get('developer_routes')
+    return last is not None and idle_route_reminder.observe(store, rescan=False) != last
+
+
 def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
                poll=POLL_SECONDS, clock=time.monotonic, sleep=time.sleep):
     if type(timeout) is not int or not 0 <= timeout <= MAX_WAIT_SECONDS:
@@ -680,11 +702,14 @@ def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
     already_unclaimed = None
     last_fingerprint = None
     last_inbox = None
+    # Routes seen as definitely not idle during this wait; only these can wake it.
+    not_idle = set()
     while True:
         current_fingerprint = _store_fingerprint(store) if wait else None
         if (not wait or last_inbox is None or current_fingerprint is None or
                 last_fingerprint is None or current_fingerprint != last_fingerprint or
-                _has_newly_unclaimed_assignment(store, session_key, already_unclaimed)):
+                _has_newly_unclaimed_assignment(store, session_key, already_unclaimed) or
+                _developer_routes_changed(store, last_inbox)):
             inbox = read_inbox(store, session_key)
             unclaimed = {item['assignment_id'] for item in inbox['unclaimed_assignments']}
             # Wake for assignments that become UNCLAIMED during this wait only, so a
@@ -694,7 +719,14 @@ def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
             already_unclaimed = unclaimed if already_unclaimed is None else already_unclaimed
             last_fingerprint = current_fingerprint
             last_inbox = inbox
-            if inbox['events'] or inbox['blocked'] or newly_unclaimed or not wait:
+            # A route already idle at the start is not in not_idle, so it never wakes.
+            routes = inbox.get('developer_routes')
+            became_idle = False
+            if routes is not None:
+                became_idle = bool(not_idle.intersection(routes['idle']))
+                not_idle |= idle_route_reminder.known_not_idle(routes)
+            if (inbox['events'] or inbox['blocked'] or newly_unclaimed or became_idle or
+                    not wait):
                 inbox['timed_out'] = False
                 return inbox
             now = clock()
