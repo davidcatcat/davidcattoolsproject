@@ -212,6 +212,67 @@ class TaskAdvanceAutoFastForwardTests(unittest.TestCase):
         self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), ahead_sha)
         self.assertEqual(_git(self.canonical, 'status', '--porcelain'), '')
 
+    def test_hidden_untracked_files_config_changes_nothing(self):
+        _git(self.canonical, 'config', 'status.showUntrackedFiles', 'no')
+        (self.canonical / 'hidden_untracked.txt').write_text('keep me\n', encoding='utf-8')
+
+        result, stored = self._run_merge_advance()
+        self.assertEqual(result['step'], 'MERGED')
+        self.assertEqual(result['codes'], [CODE])
+        self.assertEqual(stored['merge_attempt']['state'], 'MERGED')
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
+        self.assertEqual((self.canonical / 'hidden_untracked.txt').read_text(encoding='utf-8'),
+                         'keep me\n')
+        self.assertFalse((self.canonical / 'merged.txt').exists())
+
+    def test_head_lock_blocks_concurrent_branch_switch_and_fails_closed_if_locked(self):
+        head_lock = Path(_git(self.canonical, 'rev-parse', '--git-dir').strip())
+        if not head_lock.is_absolute():
+            head_lock = self.canonical / head_lock
+        head_lock = head_lock / 'HEAD.lock'
+
+        head_lock.write_text('held\n', encoding='utf-8')
+        try:
+            outcome_locked = {'step': 'MERGED', 'codes': []}
+            task_advance._fast_forward_installed_checkout(
+                outcome_locked, repo_root=self.canonical)
+            self.assertEqual(outcome_locked['step'], 'MERGED')
+            self.assertEqual(outcome_locked['codes'], [CODE])
+            self.assertTrue(head_lock.exists())
+            self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
+            self.assertFalse((self.canonical / 'merged.txt').exists())
+        finally:
+            head_lock.unlink(missing_ok=True)
+
+        checkout_attempts = []
+
+        def late_switch_on_merge_base(root, args):
+            proc = subprocess.run(
+                ['git', *args], cwd=root, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            if args[:1] == ['merge-base'] and proc.returncode == 0:
+                attempt = subprocess.run(
+                    ['git', 'checkout', '-b', 'feature/late'], cwd=root,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, check=False)
+                checkout_attempts.append(attempt.returncode)
+            return proc
+
+        outcome_protected = {'step': 'MERGED', 'codes': []}
+        task_advance._fast_forward_installed_checkout(
+            outcome_protected, repo_root=self.canonical,
+            git_runner=late_switch_on_merge_base)
+        self.assertEqual(len(checkout_attempts), 1)
+        self.assertNotEqual(checkout_attempts[0], 0)
+        self.assertEqual(outcome_protected['step'], 'MERGED')
+        self.assertEqual(outcome_protected['codes'], [])
+        self.assertFalse(head_lock.exists())
+        self.assertEqual(_git(self.canonical, 'symbolic-ref', '--quiet', 'HEAD').strip(),
+                         'refs/heads/main')
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.merged_sha)
+        self.assertEqual((self.canonical / 'merged.txt').read_text(encoding='utf-8'),
+                         'merged change\n')
+
     def test_command_failure_reports_fixed_code_and_preserves_merge_state(self):
         def failing_runner(_root, _args):
             raise OSError('git unavailable')
