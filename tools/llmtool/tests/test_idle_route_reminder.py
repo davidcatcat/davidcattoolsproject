@@ -646,6 +646,69 @@ class FailClosedTests(_Case):
                           side_effect=LLMToolError('synthetic store failure')):
             self.assert_store_doubt(self._view())
 
+    def _assert_unlisted_inbox(self, inbox):
+        self.assertEqual(inbox['status'], 'ATTENTION')
+        self.assertEqual(inbox['store_error_code'], 'TASK_STORE_UNAVAILABLE')
+        self.assertEqual(inbox['events'], [])
+        self.assertEqual(inbox['blocked'], [])
+        self.assert_store_doubt(inbox['developer_routes'])
+
+    def _wait_without_sleeping(self, sleep):
+        return active_pm_inbox.wait_inbox(
+            self.store, self.key, wait=True, timeout=12, poll=2.0,
+            clock=lambda: 0.0, sleep=sleep)
+
+    def test_read_and_wait_report_an_unreadable_store_root(self):
+        # A root that is not owner-only cannot be opened, so nothing can be listed.
+        os.chmod(self.store.root, 0o755)
+        self.addCleanup(os.chmod, self.store.root, 0o700)
+        inbox = self._read()
+        self._assert_unlisted_inbox(inbox)
+        self.assertEqual(set(inbox),
+                         INBOX_KEYS | {'store_error_code', 'assignments_error_code'})
+
+        def sleep(_seconds):
+            raise AssertionError('an unlisted store ends the wait at once')
+
+        waited = self._wait_without_sleeping(sleep)
+        self._assert_unlisted_inbox(waited)
+        self.assertIs(waited['timed_out'], False)
+
+    def test_a_store_that_becomes_unreadable_ends_the_wait(self):
+        self.addCleanup(os.chmod, self.store.root, 0o700)
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) > 1:
+                raise AssertionError('an unlisted store ends the wait')
+            os.chmod(self.store.root, 0o755)
+
+        waited = self._wait_without_sleeping(sleep)
+        self.assertEqual(len(sleeps), 1)
+        self._assert_unlisted_inbox(waited)
+        self.assertIs(waited['timed_out'], False)
+
+    def test_a_failed_listing_leaves_the_routes_unknown_in_the_inbox(self):
+        # Only the inbox scan fails; a later listing must not make a route idle.
+        original = self.store.task_ids
+        failures = [LLMToolError('synthetic store failure')]
+
+        def task_ids():
+            if failures:
+                raise failures.pop()
+            return original()
+
+        with patch.object(self.store, 'task_ids', side_effect=task_ids):
+            inbox = self._read()
+        self._assert_unlisted_inbox(inbox)
+
+    def test_peek_still_refuses_a_store_that_cannot_be_listed(self):
+        with patch.object(self.store, 'task_ids',
+                          side_effect=LLMToolError('synthetic store failure')):
+            with self.assertRaises(LLMToolError):
+                active_pm_inbox.peek_inbox(self.store, self.key)
+
     def test_unreadable_policy(self):
         for failure in (
                 lambda worker_key: PolicyDecision(

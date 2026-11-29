@@ -392,7 +392,15 @@ def _inbox(store, session_key, *, reconcile):
     """Build an inbox view, optionally reconciling READY Tasks into events."""
     from .task_submission_cli import _active_pm_handoff
 
-    records, unreadable = _session_records(store, session_key, include_idle=False)
+    store_code = None
+    try:
+        records, unreadable = _session_records(store, session_key, include_idle=False)
+    except LLMToolError as exc:
+        # peek keeps raising. Read and wait report the doubt instead (#1019).
+        if not reconcile:
+            raise
+        records, unreadable = [], 0
+        store_code = getattr(exc, 'task_store_error_code', None) or 'TASK_STORE_UNAVAILABLE'
     events, blocked, pending = [], [], []
     for record in records:
         handoff = _active_pm_handoff(record)
@@ -447,16 +455,17 @@ def _inbox(store, session_key, *, reconcile):
     events.sort(key=lambda event: (event['received_at'], event['task_id'], event['sequence']))
     unclaimed, claimed, assignments_code = _developer_assignments(store, session_key)
     # #1019: the idle Developer route reminder belongs to read and wait, not peek.
-    routes = (idle_route_reminder.observe(store, unreadable_records=bool(unreadable))
-              if reconcile else None)
+    routes = (idle_route_reminder.observe(
+        store, unreadable_records=bool(unreadable or store_code)) if reconcile else None)
     routes_code = None if routes is None else routes.get('error_code')
     return {'pm_session_id': session_key,
             'status': ('ATTENTION' if blocked or unreadable or unclaimed or assignments_code
-                       or routes_code else 'OK'),
+                       or store_code or routes_code else 'OK'),
             'events': events, 'blocked': blocked,
             'unreadable_task_count': unreadable,
             'unclaimed_assignments': unclaimed,
             'claimed_assignments': claimed,
+            **({'store_error_code': store_code} if store_code else {}),
             **({'assignments_error_code': assignments_code} if assignments_code else {}),
             **({'developer_routes': routes} if reconcile else {'pending': pending})}
 
@@ -477,6 +486,9 @@ def read_inbox(store, session_key):
     """Reconcile READY Tasks, then return every unacknowledged event of this PM.
 
     ``developer_routes`` also lists the idle Developer routes (idle_route_reminder).
+    When the Tasks cannot be listed, ``store_error_code`` is present and the
+    status is ATTENTION: no event was read, so the empty ``events`` and the zero
+    ``unreadable_task_count`` say nothing about the store.
     """
     return _inbox(store, session_key, reconcile=True)
 
@@ -725,8 +737,9 @@ def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
             if routes is not None:
                 became_idle = bool(not_idle.intersection(routes['idle']))
                 not_idle |= idle_route_reminder.known_not_idle(routes)
+            # A wait that cannot list the Tasks sees no events, so it ends at once.
             if (inbox['events'] or inbox['blocked'] or newly_unclaimed or became_idle or
-                    not wait):
+                    inbox.get('store_error_code') or not wait):
                 inbox['timed_out'] = False
                 return inbox
             now = clock()
