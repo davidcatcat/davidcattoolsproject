@@ -528,6 +528,25 @@ def check_review_no_launch(root, repair, claim):
         refuse('REPAIR_RECOVERY_EVIDENCE_INVALID')
 
 
+def never_delegated(store, root, claim):
+    """#2971: True only when claim's review continuation Task was never started.
+
+    The same evidence as check_review_no_launch, as a predicate for a replay of
+    a CLAIMED claim; it changes no state and no recovery admission. Any read or
+    evidence doubt is False.
+    """
+    try:
+        repair_task_id = claim['repair_task_id']
+        repair = store.get(repair_task_id)
+        if (type(repair) is not dict or repair.get('task_id') != repair_task_id or
+                'developer' not in repair):
+            return False
+        check_review_no_launch(root, repair, claim)
+    except (LLMToolError, KeyError, TypeError):
+        return False
+    return True
+
+
 def verify_review_no_launch_recovery(store, root, repair_task_id, *, executor_task, pr_number,
                                      registered_d6=None, process_status=None, others=None):
     """#2492: E1 plus the no-launch evidence for one UNKNOWN review claim; never writes.

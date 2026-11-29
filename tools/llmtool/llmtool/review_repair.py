@@ -557,6 +557,22 @@ def _current_d6_head(task, executor_task, current_head):
     return registration.result_sha
 
 
+def _verdict_packet(task, *, executor_task, pr_number, head, version, comment_id,
+                    findings_count, body):
+    """The bounded repair packet of one formal FAIL verdict comment."""
+    packet = {
+        'task': task['task_id'], 'pr': pr_number, 'executor_task': executor_task,
+        'failed_head': head, 'version': version,
+        'verdict_comment_id': comment_id, 'findings_count': findings_count,
+        'reviewer_text_excerpt_untrusted_data': body[:MAX_EXCERPT_CHARS],
+    }
+    encoded = json.dumps(packet, ensure_ascii=True, sort_keys=True,
+                         separators=(',', ':')).encode('utf-8')
+    if len(encoded) > 8192:
+        _refuse('REPAIR_PACKET_INVALID')
+    return packet
+
+
 def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=None,
                   body_out=None):
     claims = task.get('review_dispatch_claim')
@@ -606,17 +622,10 @@ def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=Non
             comment_id is None):
         _refuse('REVIEW_FAIL_EVENT_MISSING')
     body = comment.get('body', '')
-    excerpt = body[:MAX_EXCERPT_CHARS]
-    packet = {
-        'task': task['task_id'], 'pr': pr_number, 'executor_task': executor_task,
-        'failed_head': claim['head_sha'], 'version': claim['version'],
-        'verdict_comment_id': comment_id, 'findings_count': findings_count,
-        'reviewer_text_excerpt_untrusted_data': excerpt,
-    }
-    encoded = json.dumps(packet, ensure_ascii=True, sort_keys=True,
-                         separators=(',', ':')).encode('utf-8')
-    if len(encoded) > 8192:
-        _refuse('REPAIR_PACKET_INVALID')
+    packet = _verdict_packet(
+        task, executor_task=executor_task, pr_number=pr_number, head=claim['head_sha'],
+        version=claim['version'], comment_id=comment_id, findings_count=findings_count,
+        body=body)
     target = body_holder if body_holder is not None else body_out
     if target is not None:
         if isinstance(target, list):
@@ -874,6 +883,90 @@ def _policy():
         _refuse('REPAIR_POLICY_INVALID')
 
 
+def _require_blocking_finding(task, packet, text):
+    """Refuse REPAIR_NO_BLOCKING_FINDING unless the verdict text still blocks."""
+    if review_result.blocking_findings(text) == []:
+        _refuse('REPAIR_NO_BLOCKING_FINDING')
+    # #1502 WP-D D13: a FAIL whose every blocking finding an arbiter withdrew
+    # is not a valid FAIL. Findings without IDs all stay blocking.
+    withdrawn = withdrawn_findings(task, packet.get('pr'), packet['failed_head'],
+                                   packet.get('version'))
+    findings = verdict_findings(text) if withdrawn else None
+    if findings:
+        blocking = {finding_id for finding_id, severity in findings.items()
+                    if severity not in REVIEW_DISPUTE_DEFERRABLE}
+        if blocking <= withdrawn:
+            _refuse('REPAIR_NO_BLOCKING_FINDING')
+
+
+def _never_delegated_replay(store, task, attempts, *, executor_task, pr_number, packet,
+                            github_get):
+    """#2971: (claim, packet) to replay for a newer verdict on a claimed HEAD, or None.
+
+    A delegate refusal before launch leaves the claim CLAIMED and its repair
+    Task without a Developer. A newer verdict on that HEAD matches no claim by
+    version, and a second claim on the HEAD is refused, so the held claim is the
+    one legal repair. It is replayed only when it is the only live claim of this
+    family on the HEAD, is a review claim of this executor on an older version,
+    and its repair Task is proved never delegated. The packet is rebuilt from the
+    claim's own verdict comment and must meet the claim's packet binding: the
+    repair Task, its acceptance and the stored digests all name that verdict.
+    Nothing here writes or counts. Any miss returns None, which leaves the
+    ordinary admission and its refusals unchanged.
+    """
+    from . import review_repair_recovery, start_failure
+    head = packet['failed_head']
+    live = [item for item in attempts
+            if item.get('pr') == pr_number and item.get('head_sha') == head and
+            item.get('state') in _LIVE_CLAIM_STATES]
+    if len(live) != 1:
+        return None
+    claim = live[0]
+    comment_id, version = claim.get('comment_id'), claim.get('version')
+    if (claim.get('state') != 'CLAIMED' or claim.get('executor_task') != executor_task or
+            type(comment_id) is not int or type(version) is not int or
+            version >= packet['version'] or
+            not review_repair_recovery.never_delegated(store, task, claim)):
+        return None
+    get = task_completion._github_get if github_get is None else github_get
+    comments = get(f'issues/{pr_number}/comments?per_page=100')
+    if type(comments) is not list or len(comments) >= 100:
+        _refuse('REVIEW_RESULT_COMMENTS_INVALID')
+    found = [item for item in comments
+             if type(item) is dict and item.get('id') == comment_id]
+    if len(found) != 1:
+        return None
+    verdict = review_result._comment_verdict(found[0], head=head, version=version, task=task)
+    if verdict is None or verdict[1] != comment_id or verdict[2] != 'REVIEW_FAIL':
+        return None
+    body = found[0]['body']
+    original = _verdict_packet(
+        task, executor_task=executor_task, pr_number=pr_number, head=head, version=version,
+        comment_id=comment_id, findings_count=verdict[3], body=body)
+    _require_blocking_finding(task, original, body)
+    if 'high_debug_report_sha256' in claim:
+        # A claim that bound a root cause replays with that same report.
+        digest = claim['high_debug_report_sha256']
+        source = claim.get('high_debug_source_task')
+        if source is not None:
+            inherited = start_failure.inherited_rca(
+                store, task, original, source_task_id=source, report_sha256=digest)
+            entries = [] if inherited is None else [inherited[1]]
+        else:
+            entries = [item for item in task.get('high_debug') or []
+                       if type(item) is dict and item.get('report_sha256') == digest]
+        report = entries[-1].get('report') if entries else None
+        if type(report) is not str:
+            return None
+        original = dict(
+            original,
+            high_debug_report_untrusted_data=report[:start_failure.HIGH_DEBUG_EXCERPT_MAX_CHARS],
+            high_debug_report_sha256=digest)
+    if not start_failure.repair_packet_matches(original, claim, task, store):
+        return None
+    return claim, original
+
+
 def _review_gate(task, attempts, packet, family, policy, counts=None, *, body=None, inherited=None, debug_used=0):
     """#1502 WP-D (O2, D1, D3): admit one review repair from the valid FAILs per HEAD.
 
@@ -893,18 +986,7 @@ def _review_gate(task, attempts, packet, family, policy, counts=None, *, body=No
     """
     from . import repair_policy
     text = body if body is not None else packet['reviewer_text_excerpt_untrusted_data']
-    if review_result.blocking_findings(text) == []:
-        _refuse('REPAIR_NO_BLOCKING_FINDING')
-    # #1502 WP-D D13: a FAIL whose every blocking finding an arbiter withdrew
-    # is not a valid FAIL. Findings without IDs all stay blocking.
-    withdrawn = withdrawn_findings(task, packet.get('pr'), packet['failed_head'],
-                                   packet.get('version'))
-    findings = verdict_findings(text) if withdrawn else None
-    if findings:
-        blocking = {finding_id for finding_id, severity in findings.items()
-                    if severity not in REVIEW_DISPUTE_DEFERRABLE}
-        if blocking <= withdrawn:
-            _refuse('REPAIR_NO_BLOCKING_FINDING')
+    _require_blocking_finding(task, packet, text)
     if counts is None:
         repair_count = len(attempts)
         known_heads = {claim.get('head_sha'): 'FAIL' for claim in attempts}
@@ -1082,6 +1164,10 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
     that claim is the chain's only review repair claim (v91 F1). A manual task
     repair (auto False) keeps D1 and its replay. auto has no effect on a
     test-failure repair.
+
+    #2971: a manual review repair on a newer verdict of a HEAD whose only live
+    claim was never delegated replays that claim (_never_delegated_replay); it
+    adds no claim and no count.
     """
     if ci_failure is not None and remote_test_receipt is not None:
         _refuse('CI_FAILURE_INVALID')
@@ -1245,6 +1331,14 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         # FAILED and the retry is a new counted claim, as on the REPAIR_RETRY path.
         retry_claim = existing
         retry_claim_id = existing.get('repair_task_id')
+    if existing is None and retry_claim is None and not auto and not test_failure:
+        # #2971: manual only; an auto repair keeps its chain-locked refusals.
+        # packet_version stays the newest verdict's, so the next review follows it.
+        held = _never_delegated_replay(
+            store, task, attempts, executor_task=executor_task, pr_number=pr_number,
+            packet=packet, github_get=github_get)
+        if held is not None:
+            existing, packet = held
     if existing is not None and existing is not retry_claim:
         # #2438: an already-counted direct repair can continue on a replacement
         # assignment. The delegate serializes the old controller and handoff,
