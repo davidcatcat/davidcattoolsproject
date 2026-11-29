@@ -4821,45 +4821,71 @@ def _review_fail_repaired(record, store, claim, comment_id):
     """FAIL: a review repair of this verdict produced a new published head.
 
     The repair claim names the verdict's PR, version, head and exactly the
-    event's mapped comment ID, and its Task holds a Developer result for that
-    head. It is the last repair claim of the repair chain at that head, the
-    only one the chain can give a commit from there. The published head is
-    another one, adds more than clean merges of authenticated main to the
-    failed head, and ends the verified repair chain, in which this repair's own
-    result is a segment starting at the failed head. Any doubt is False or
-    raises.
+    event's mapped comment ID. It is the last repair claim of the repair chain
+    at that head, and its own result was published (_repair_published). Any
+    doubt is False or raises.
     """
     failed, number = claim['head_sha'], claim['pr']
+    completion = record.get('completion')
+    repairs = record.get('review_repair_claims')
+    if (type(completion) is not dict or type(repairs) is not list or
+            claim.get('executor_task') != completion.get('executor_task_id')):
+        return False
+    at_failed = _chain_repairs_at(repairs, failed)
+    if not at_failed:
+        return False
+    repair = at_failed[-1]
+    # A test-failure repair carries no verdict comment ID.
+    if (repair.get('pr') != number or
+            repair.get('version') != claim['version'] or
+            type(repair.get('comment_id')) is not int or
+            repair['comment_id'] != comment_id):
+        return False
+    return _repair_published(record, store, repair)
+
+
+def _chain_repairs_at(repairs, head):
+    """The repair claims at head that the repair chain walks, in stored order."""
+    return [item for item in repairs
+            if type(item) is dict and item.get('head_sha') == head and
+            item.get('state') in ('DISPATCHED', 'UNKNOWN')]
+
+
+def _repair_published(record, store, repair):
+    """True when this Task published a new head holding this repair claim's result.
+
+    The claim is dispatched, its Task holds a Developer result for the claim
+    head, and it is the last repair claim of the repair chain at that head, the
+    only one the chain can give a commit from there. The published head is
+    another one, adds more than clean merges of authenticated main to the
+    claim head, and ends the verified repair chain, in which this repair's own
+    result is a segment starting at the claim head. Any doubt is False or
+    raises.
+    """
+    failed, number = repair.get('head_sha'), repair.get('pr')
     published = record.get('published_pr')
     completion = record.get('completion')
     developer = record.get('developer')
     repairs = record.get('review_repair_claims')
-    if (type(published) is not dict or published.get('pr') != number or
+    if (type(failed) is not str or _HEX40.fullmatch(failed) is None or
+            type(number) is not int or
+            type(published) is not dict or published.get('pr') != number or
             type(completion) is not dict or type(developer) is not dict or
             type(repairs) is not list):
         return False
     head = published.get('head_sha')
     executor_task = completion.get('executor_task_id')
     if (type(head) is not str or _HEX40.fullmatch(head) is None or head == failed or
-            type(executor_task) is not str or
-            claim.get('executor_task') != executor_task):
+            type(executor_task) is not str):
         return False
     # A chain segment names no repair Task, and two repairs can hold equal
     # artifacts. The chain skips each claim followed by another at the same head
     # as a no-commit attempt, so a segment from the failed head belongs to the
     # last chain claim there; no earlier claim can have produced it.
-    at_failed = [item for item in repairs
-                 if type(item) is dict and item.get('head_sha') == failed and
-                 item.get('state') in ('DISPATCHED', 'UNKNOWN')]
-    if not at_failed:
-        return False
-    repair = at_failed[-1]
-    # A test-failure repair carries no verdict comment ID.
-    if (repair.get('state') != 'DISPATCHED' or repair.get('pr') != number or
-            repair.get('version') != claim['version'] or
+    at_failed = _chain_repairs_at(repairs, failed)
+    if (not at_failed or at_failed[-1] != repair or
+            repair.get('state') != 'DISPATCHED' or
             repair.get('executor_task') != executor_task or
-            type(repair.get('comment_id')) is not int or
-            repair['comment_id'] != comment_id or
             type(repair.get('repair_task_id')) is not str):
         return False
     repair_record = store.get(repair['repair_task_id'])
@@ -4974,6 +5000,384 @@ def _ack_reviewer_events(result, store, task_id, context):
     return result
 
 
+def _review_event_ids(record):
+    """The IDs of the REVIEWER events a Task holds now."""
+    events = record.get('completion_events')
+    return frozenset(
+        event['event_id'] for event in (events if type(events) is list else [])
+        if type(event) is dict and event.get('source') == 'REVIEWER' and
+        type(event.get('event_id')) is str)
+
+
+# #1019: the lineage of the advanced Task is that Task, the earlier Tasks its
+# corrections continue, and the repair Tasks those Tasks claim, including the
+# repair Tasks that those repair Tasks claim in turn.
+
+
+def _repair_task_ids(record):
+    """(repair Task ID, claim state) per repair claim, or None when in doubt."""
+    claims = record.get('review_repair_claims', [])
+    if type(claims) is not list or any(
+            type(claim) is not dict or type(claim.get('repair_task_id')) is not str
+            for claim in claims):
+        return None
+    return [(claim['repair_task_id'], claim.get('state')) for claim in claims]
+
+
+def _earlier_tasks(records, task_id):
+    """IDs of the Tasks task_id's correction continues, nearest first, or None in doubt.
+
+    records is a lineage_counts.store_records snapshot. Every Task of the walk,
+    task_id included, must pass the continuation chain check
+    (lineage_counts.chain_in: no fork, cycle, broken link or over-long chain),
+    whether or not it records continues. A continued repair Task records no
+    continues of its own, so the walk goes on to the one Task whose repair claim
+    names it.
+    """
+    parents = {}
+    for other_id, other in records.items():
+        claims = other.get('review_repair_claims')
+        for claim in claims if type(claims) is list else ():
+            if type(claim) is dict and type(claim.get('repair_task_id')) is str:
+                parents.setdefault(claim['repair_task_id'], set()).add(other_id)
+    earlier, current = [], task_id
+    while True:
+        record = records.get(current)
+        if (type(record) is not dict or
+                lineage_counts.chain_in(records, current) is None):
+            return None
+        if 'continues' in record:
+            previous = record['continues']
+        else:
+            found = parents.get(current, set())
+            if current == task_id or not found:
+                return earlier
+            if len(found) != 1:
+                return None
+            previous = next(iter(found))
+        if (previous == task_id or previous in earlier or
+                len(earlier) >= lineage_counts.MAX_DELEGATE_MEMBERS):
+            return None
+        earlier.append(previous)
+        current = previous
+
+
+def _dispatched_repairs(store, record, covered):
+    """[(repair Task ID, parent ID, repair record)] reachable from covered.
+
+    Dispatched repair claims are followed from the covered Tasks and then from
+    each repair Task found, so a repair of a repair is included; every Task is
+    read and walked once. A Task whose record is unreadable or carries another
+    ID is not walked. A repair Task named by two parents is doubt, and so is
+    every repair Task reached only through it, which covers a loop between
+    repair Tasks. A repair Task that claims a covered Task closes a loop: then
+    no repair Task is returned.
+    """
+    task_id = record.get('task_id')
+    queue, parents, found = list(covered), {}, {}
+    index = 0
+    while index < len(queue):
+        owner_id = queue[index]
+        index += 1
+        try:
+            owner = record if owner_id == task_id else store.get(owner_id)
+            if type(owner) is not dict or owner.get('task_id') != owner_id:
+                continue
+            repairs = _repair_task_ids(owner)
+        except Exception:
+            continue
+        if owner_id not in covered:
+            found[owner_id] = owner
+        for repair_id, state in repairs or ():
+            if state != 'DISPATCHED':
+                continue
+            if repair_id in covered:
+                if owner_id not in covered:
+                    return []
+                continue
+            if repair_id not in parents:
+                queue.append(repair_id)
+            parents.setdefault(repair_id, set()).add(owner_id)
+    trusted, repairs = set(covered), []
+    # Queue order puts a repair Task's only parent before the repair Task.
+    for repair_id in queue[len(covered):]:
+        owners = parents[repair_id]
+        if len(owners) == 1 and owners <= trusted and repair_id in found:
+            trusted.add(repair_id)
+            repairs.append((repair_id, next(iter(owners)), found[repair_id]))
+    return repairs
+
+
+def _lineage_ack_start(store, record):
+    """What this call read, at its start, of the other Tasks it may judge.
+
+    One (Task ID, parent ID, context) per Task: parent ID is None for an earlier
+    Task a correction continues, else the Task whose dispatched repair claim
+    names this repair Task (_dispatched_repairs). Anything unreadable or
+    ambiguous is left out, so its events stay pending. A Task with no continues
+    and no dispatched repair claim reads nothing.
+    """
+    try:
+        task_id = record.get('task_id')
+        earlier = []
+        if 'continues' in record:
+            records = lineage_counts.store_records(store)
+            found = None if records is None else _earlier_tasks(records, task_id)
+            earlier = found or []
+        members = [(member_id, None, None) for member_id in earlier]
+        members.extend(_dispatched_repairs(store, record, [task_id, *earlier]))
+    except Exception:
+        return []
+    start = []
+    for member_id, parent_id, member in members:
+        try:
+            if member is None:
+                member = store.get(member_id)
+            if type(member) is not dict or member.get('task_id') != member_id:
+                continue
+            start.append((member_id, parent_id,
+                          {'read_outcomes': _outcome_digests(member),
+                           'review_events': _review_event_ids(member)}))
+        except Exception:
+            continue
+    return start
+
+
+def _own_unacked_events(record, session_id):
+    """This PM session's unacknowledged events that carry this Task's identity."""
+    events = record.get('completion_events')
+    return [event for event in (events if type(events) is list else [])
+            if type(event) is dict and event.get('state') != 'ACKED' and
+            event.get('pm_session_id') == session_id and
+            event.get('task_id') == record.get('task_id') and
+            event.get('run_id') == record.get('run_id')]
+
+
+def _sole_repair_owner(records, repair_id):
+    """The one Task whose repair claim names repair_id over a whole snapshot, else None.
+
+    Owning claims are counted one by one, in any claim state, over every stored
+    Task, so an owner the lineage walk never reached counts too. A snapshot in
+    doubt (None) or a second owning claim is None.
+    """
+    if records is None:
+        return None
+    owners = []
+    for owner_id, owner in records.items():
+        claims = owner.get('review_repair_claims')
+        for claim in claims if type(claims) is list else ():
+            if type(claim) is dict and claim.get('repair_task_id') == repair_id:
+                owners.append(owner_id)
+    return owners[0] if len(owners) == 1 else None
+
+
+def _repair_consumed(store, parent_id, repair_id):
+    """True when the parent published the result of its one claim on this repair Task."""
+    parent = store.get(parent_id)
+    if type(parent) is not dict or parent.get('task_id') != parent_id:
+        return False
+    claims = [claim for claim in parent.get('review_repair_claims', [])
+              if type(claim) is dict and claim.get('repair_task_id') == repair_id]
+    return len(claims) == 1 and _repair_published(parent, store, claims[0])
+
+
+def _ack_lineage_events(result, store, task_id, context):
+    """#1019: ACK the events of the other Tasks of this Task's lineage.
+
+    An earlier Task a correction continues, and a repair Task whose result its
+    parent published, are judged by the remote-test and REVIEWER rules on their
+    own records. The event identity (PM session, Task, Run) is checked before
+    any repair-head proof, and a repair Task must have exactly one owning claim
+    over the whole store (_sole_repair_owner), its parent's. Then a merged and
+    closed lineage is acknowledged (_ack_merged_lineage_events).
+    """
+    if type(result) is not dict or 'read_outcomes' not in context:
+        return result
+    try:
+        record = store.get(task_id)
+    except Exception:
+        return result
+    if type(record) is not dict or record.get('task_id') != task_id:
+        return result
+    session_id = record.get('pm_session_id')
+    if type(session_id) is not str:
+        return result
+    records = _UNSET
+    for member_id, parent_id, start in context.get('lineage', ()):
+        try:
+            member = store.get(member_id)
+            if (type(member) is not dict or member.get('task_id') != member_id or
+                    member.get('pm_session_id') != session_id or
+                    not any(event.get('source') in _REMOTE_TEST_EVENT_SOURCES or
+                            (event.get('source') == 'REVIEWER' and
+                             event.get('event_id') in start['review_events'])
+                            for event in _own_unacked_events(member, session_id))):
+                continue
+            if parent_id is not None:
+                # The walk saw one owner; the whole store must hold no other.
+                if records is _UNSET:
+                    records = lineage_counts.store_records(store)
+                if (_sole_repair_owner(records, member_id) != parent_id or
+                        not _repair_consumed(store, parent_id, member_id)):
+                    continue
+        except Exception:
+            continue
+        member_context = dict(context, **start)
+        result = _ack_remote_test_events(result, store, member_id, member_context)
+        result = _ack_reviewer_events(result, store, member_id, member_context)
+    return _ack_merged_lineage_events(result, store, record, context)
+
+
+def _merge_recorded(record, store, verified_merge):
+    """True when the Task durably records its own merge.
+
+    A merge marker alone is not proof: the record must be bound to this Task's
+    PR and merge identity. That is a MERGED merge_attempt for the Task's
+    recorded PR at a full head SHA; the merge event of the published PR
+    (recorded_github_merge); the merge event of exactly the (PR, merge SHA) this
+    call verified for the Task (verified_merge), which covers an integration PR;
+    or a merge event a merge train record binds to this Task and its head
+    (_closed_train_member_head). Anything else is doubt.
+    """
+    attempt = record.get('merge_attempt')
+    if (type(attempt) is dict and attempt.get('state') == 'MERGED' and
+            type(attempt.get('pr')) is int and
+            attempt['pr'] == _pr_number(record, None) and
+            type(attempt.get('head_sha')) is str and
+            _HEX40.fullmatch(attempt['head_sha'])):
+        return True
+    if task_submission_cli.recorded_github_merge(record) is not None:
+        return True
+    events = record.get('completion_events')
+    if verified_merge is not None and any(
+            type(event) is dict and event.get('source') == 'GITHUB' and
+            event.get('session_id') == 'github-task-advance' and
+            event.get('marker_type') == 'merge' and
+            event.get('marker_status') == 'MERGED' and
+            (event.get('issue_number'), event.get('merge_sha')) == verified_merge
+            for event in (events if type(events) is list else [])):
+        return True
+    return _closed_train_member_head(record, record.get('task_id'), store) is not None
+
+
+def _repair_owners_sound(records, members):
+    """True when no member has a second repair owner or lies on a repair loop.
+
+    Owning claims are counted one by one, in any claim state, over the whole
+    records snapshot: a claim one Task repeats and an owner the lineage walk
+    never reached both count. members must hold every Task its members' repair
+    claims name, so a loop through a member lies wholly inside members.
+    """
+    owners = {}
+    for owner_id, owner in records.items():
+        claims = owner.get('review_repair_claims')
+        for claim in claims if type(claims) is list else ():
+            if type(claim) is dict and type(claim.get('repair_task_id')) is str:
+                owners.setdefault(claim['repair_task_id'], []).append(owner_id)
+    sound = set()
+    for member_id in members:
+        # Up the owners of this member: path holds the Tasks of this walk only.
+        path, current = set(), member_id
+        while current in members and current not in sound:
+            found = owners.get(current, [])
+            if current in path or len(found) > 1:
+                return False
+            path.add(current)
+            current = found[0] if found else None
+        sound.update(path)
+    return True
+
+
+def _closed_lineage(store, task_id):
+    """{ID: record} of a merged Task's whole lineage when all closed, else None.
+
+    The Task, the earlier Tasks it continues and their repair Tasks are covered
+    by the merge; each must have no lineage field or be closed (abandoned, or
+    lineage CLOSED). Any other Task that continues a member is work the merge
+    does not cover, so it must itself be closed. Every member's continuation
+    chain must pass lineage_counts.chain_in, so a fork is never covered, closed
+    or not. A repair loop or a member with two owning repair claims is doubt
+    (_repair_owners_sound). Any read or link in doubt is None.
+    """
+    records = lineage_counts.store_records(store)
+    if records is None or task_id not in records:
+        return None
+    earlier = _earlier_tasks(records, task_id)
+    if earlier is None:
+        return None
+    successors = {}
+    for other_id, other in records.items():
+        if type(other.get('continues')) is str:
+            successors.setdefault(other['continues'], []).append(other_id)
+    covered = {task_id, *earlier}
+    members, pending = {}, [(member_id, True) for member_id in covered]
+    while pending:
+        member_id, by_merge = pending.pop()
+        if member_id in members:
+            continue
+        member = records.get(member_id)
+        if (type(member) is not dict or member.get('task_id') != member_id or
+                lineage_counts.chain_in(records, member_id) is None):
+            return None
+        if (('lineage' in member or not by_merge) and
+                not active_pm_inbox._closed(member)):
+            return None
+        repairs = _repair_task_ids(member)
+        if repairs is None:
+            return None
+        members[member_id] = member
+        # A repair Task is covered as its parent is.
+        pending.extend((repair_id, by_merge) for repair_id, _state in repairs)
+        pending.extend((other_id, False) for other_id in successors.get(member_id, ())
+                       if other_id not in covered)
+    return members if _repair_owners_sound(records, members) else None
+
+
+def _ack_merged_lineage_events(result, store, record, context):
+    """#1019: once a lineage merged and closed, ACK every remaining event of it.
+
+    Needs a call that ended CLOSED or MERGED without a failure, the Task's
+    durably recorded merge and every Task of the lineage closed
+    (_closed_lineage): the merge is the final recorded action. Only this PM
+    session's events are touched; the ACKs this call created (acknowledged_now)
+    are reported as lineage_events_acked.
+    """
+    codes = result.get('codes', [])
+    if (result.get('step') not in ('CLOSED', 'MERGED') or context.get('failed') or
+            'LINEAGE_CLOSE_FAILED' in codes):
+        return result
+    try:
+        if not _merge_recorded(record, store, context.get('verified_merge')):
+            return result
+        members = _closed_lineage(store, record['task_id'])
+    except Exception:
+        return result
+    if members is None:
+        return result
+    session_id = record['pm_session_id']
+    acked = []
+    skipped = False
+    for member_id, member in sorted(members.items()):
+        if member.get('pm_session_id') != session_id:
+            continue
+        for event in _own_unacked_events(member, session_id):
+            try:
+                done = active_pm_inbox.ack(store, event.get('event_id'), session_id,
+                                           task_id=member_id)
+            except Exception:
+                skipped = True
+                continue
+            # Another call may have ACKed it after the snapshot: count only ours.
+            if type(done) is dict and done.get('acknowledged_now') is True:
+                acked.append(event['event_id'])
+    if acked:
+        result['acked'] = list(result.get('acked', [])) + acked
+        result['lineage_events_acked'] = len(acked)
+    if skipped and 'ACK_SKIPPED' not in result.get('codes', []):
+        result.setdefault('codes', []).append('ACK_SKIPPED')
+    return result
+
+
 def _ci_route_refused(routed):
     """True when a routed CI failure carries the refusal of its repair dispatch."""
     return routed[0] == 'CI_FAILED' and bool(routed[1])
@@ -4983,7 +5387,8 @@ def _ack_consumed_events(result, record, store, result_head):
     """Best-effort ACK of completion events consumed by this advance decision.
 
     Remote-test and REVIEWER events have their own rules
-    (_ack_remote_test_events, _ack_reviewer_events).
+    (_ack_remote_test_events, _ack_reviewer_events); the other Tasks of the
+    lineage, and a merged lineage's remaining events, are _ack_lineage_events'.
     """
     acked = []
     skipped = False
@@ -5590,7 +5995,8 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             return _advance_refused(task_id, refused.code)
         # Still under the advance lease.
         result = _ack_remote_test_events(result, store, task_id, ack_context)
-        return _ack_reviewer_events(result, store, task_id, ack_context)
+        result = _ack_reviewer_events(result, store, task_id, ack_context)
+        return _ack_lineage_events(result, store, task_id, ack_context)
 
 
 def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
@@ -5604,8 +6010,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                   profile=_UNSET, ack_context=None):
     """One advance step; the caller holds the advance lease and passes guarded runners.
 
-    ack_context carries to _ack_remote_test_events and _ack_reviewer_events
-    what this call read at its start and whether it published or failed.
+    ack_context carries to _ack_remote_test_events, _ack_reviewer_events and
+    _ack_lineage_events what this call read at its start, whether it published
+    or failed, and the (PR, merge SHA) of a merge it verified and recorded.
     """
     ack_context = {} if ack_context is None else ack_context
     if ci_job_log_fetch is None:
@@ -5651,12 +6058,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     ack_context['read_outcomes'] = read_outcomes
     ack_context['github_get'] = (task_completion._github_get if github_get is None
                                  else github_get)
-    start_events = record.get('completion_events')
-    ack_context['review_events'] = frozenset(
-        event['event_id'] for event in
-        (start_events if type(start_events) is list else [])
-        if type(event) is dict and event.get('source') == 'REVIEWER' and
-        type(event.get('event_id')) is str)
+    ack_context['review_events'] = _review_event_ids(record)
+    ack_context['lineage'] = _lineage_ack_start(store, record)
     recovered =_recorded_merge_lineage_close(record, store, task_id, pr_number, github_get)
     if recovered is not None:
         return recovered
@@ -5738,6 +6141,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         try:
             invoke(store, record, 'github-task-advance', event_id,
                    merge_number, None, 'merge', 'MERGED', merge_sha)
+            ack_context['verified_merge'] = (merge_number, merge_sha)
             # #2491: a lineage member merged outside `advance --merge` closes on
             # the next advance, from the merge event recorded here
             # (_recorded_merge_lineage_close).
@@ -6332,6 +6736,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 invoke = record_github_event_call or github_events._record
                 invoke(store, record, 'github-task-advance', event_id,
                        integration_pr or number, None, 'merge', 'MERGED', merge_sha)
+                ack_context['verified_merge'] = (integration_pr or number, merge_sha)
                 step = 'CLOSED'
             else:
                 codes.append('WAITING_INTEGRATION')
