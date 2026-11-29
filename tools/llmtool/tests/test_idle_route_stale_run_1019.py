@@ -207,14 +207,14 @@ class AgeLimitTests(_StaleCase):
         self._write_developer(task_id, developer)
         self.assertEqual(self._view(), _stale_view(CODEX, task_id))
 
-    def test_other_states_have_no_age_limit(self):
+    def test_only_a_finished_state_has_no_age_limit(self):
         old = fixture._stamp(self.clock[0] - timedelta(days=30))
-        for state, expected in (('DEVELOPER_OUTCOME_UNKNOWN', True),
-                                ('DEVELOPER_RESPONDED', False)):
+        for state, stale in (('DEVELOPER_OUTCOME_UNKNOWN', True),
+                             ('DEVELOPER_RESPONDED', False)):
             with self.subTest(state=state):
                 path = self._raw_run(state=state, created_at=old)
                 self.assertEqual(self._view(),
-                                 _busy_view(CODEX, path.stem) if expected
+                                 _stale_view(CODEX, path.stem) if stale
                                  else _plain_view())
                 path.unlink()
 
