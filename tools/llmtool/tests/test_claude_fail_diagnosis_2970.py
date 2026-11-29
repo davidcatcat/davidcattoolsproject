@@ -224,13 +224,45 @@ class ClaudeFailRefusedTests(_Base):
         self.assertEqual(self.record([self.comment()])['state'], 'NOT_READY')
         self.assert_nothing_held()
 
-    def test_screen_refusal_records_the_event_but_stores_no_text(self):
+    def _record_screen_refused(self, comments):
         with patch.object(task_submission_cli, '_screen_text',
                           side_effect=LLMToolError('synthetic screen refusal')) as screen:
-            self.assertEqual(self.record([self.comment()])['state'], 'REVIEW_FAIL')
+            with self.assertRaises(LLMToolError) as caught:
+                self.record(comments)
         screen.assert_called()
+        self.assertEqual(caught.exception.review_dispatch_code,
+                         'REVIEW_RESULT_TEXT_REFUSED')
+
+    def test_screen_refusal_stops_before_any_event_or_text(self):
+        self._record_screen_refused([self.comment()])
+        self.assertFalse(self.store.get(rr.TASK).get('completion_events'))
+        self.assertNotIn('usage', self.claim())
+        self.assertNotIn('usage_unknown', self.claim())
+        self.assert_nothing_held()
+
+    def test_screen_refusal_drops_the_superseded_text(self):
+        older = self.comment()
+        self.record([older])
+        self.assertIsNotNone(self.body())
+        events = self.store.get(rr.TASK)['completion_events']
+        newer = self.comment(comment_id=8, created=BOUND_AT)
+        self._record_screen_refused([older, newer])
+        self.assertEqual(self.store.get(rr.TASK)['completion_events'], events)
+        self.assert_nothing_held()
+
+    def test_exhausted_conflicts_refuse_and_a_rerun_stores_the_text(self):
+        comment = self.comment()
+        with patch.object(self.store.store, 'compare_and_update',
+                          side_effect=task_store.TaskStoreConflict()) as update:
+            with self.assertRaises(LLMToolError) as caught:
+                self.record([comment])
+        self.assertEqual(caught.exception.review_dispatch_code,
+                         'REVIEW_RESULT_CLAIM_RECONCILE_FAILED')
+        self.assertEqual(update.call_count, 3)
         self.assertEqual(len(self.store.get(rr.TASK)['completion_events']), 1)
         self.assert_nothing_held()
+        self.assertFalse(self.record([comment])['created'])
+        self.assertEqual(self.body(), comment['body'])
 
     def test_superseded_text_that_cannot_be_dropped_refuses(self):
         self.record([self.comment()])

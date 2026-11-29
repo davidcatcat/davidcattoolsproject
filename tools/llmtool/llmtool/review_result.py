@@ -546,7 +546,8 @@ def _claude_fail_result(task, claim, comment, *, head, version, event_id):
 
     Only an unedited Claude FAIL or FIX whose binding lines all name this Task,
     run, contract and head qualifies, and only for a cross-family Developer. A
-    comment the sensitive screen refuses is never stored.
+    qualifying comment that the text screen refuses is never stored and raises
+    REVIEW_RESULT_TEXT_REFUSED.
     """
     if (claim.get('account_mode') == 'CODEX_CLI' or type(comment) is not dict or
             not task_completion._review_family_compatible(
@@ -576,7 +577,7 @@ def _claude_fail_result(task, claim, comment, *, head, version, event_id):
     try:
         text = _screen_text(body, 65536)
     except LLMToolError:
-        return None
+        _refuse('REVIEW_RESULT_TEXT_REFUSED')
     return {'task_id': expected[0], 'run_id': expected[1],
             'contract_digest': expected[2], 'head': head,
             'verdict': status.group(1), 'review_text': text,
@@ -588,8 +589,9 @@ def _hold_claude_fail(store, task_id, *, executor_task, pr_number, version, kind
     """#2970: keep a DISPATCHED claim's stored FAIL equal to the latest classification.
 
     The claim gains the text of a qualifying FAIL comment and loses any earlier
-    text when the latest classified result is something else. A stale text that
-    cannot be replaced refuses; the recorded event stays and a rerun retries.
+    text when the latest classified result is something else. A needed change
+    that cannot be written, including after repeated update conflicts, refuses;
+    the recorded event stays and a rerun retries.
     """
     from .task_store import TaskStoreConflict
     for _ in range(3):
@@ -622,8 +624,8 @@ def _hold_claude_fail(store, task_id, *, executor_task, pr_number, version, kind
             continue
         except Exception:
             _refuse('REVIEW_RESULT_CLAIM_RECONCILE_FAILED')
-    if held is not None:
-        _refuse('REVIEW_RESULT_CLAIM_RECONCILE_FAILED')
+    # Every attempt needed a write and lost it, whether setting or dropping.
+    _refuse('REVIEW_RESULT_CLAIM_RECONCILE_FAILED')
 
 
 def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
@@ -703,6 +705,17 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
         # #1909 item 2: completion could never verify an unbound Reviewer
         # session, so the claim stays UNKNOWN and no event is recorded.
         _refuse('REVIEW_REVIEWER_SESSION_UNBOUND')
+    if claim.get('state') == 'DISPATCHED':
+        # #2970: screen before the event, so a refused text records no result.
+        try:
+            _claude_fail_result(task, claim, latest_comment, head=head,
+                                version=version, event_id=event_id)
+        except LLMToolError:
+            # An earlier held FAIL is superseded: drop it, then stop.
+            _hold_claude_fail(
+                store, task_id, executor_task=executor_task, pr_number=pr_number,
+                version=version, kind=kind, comment=None, event_id=event_id)
+            raise
     result = store.record_completion_event(
         task_id, event_id=event_id, run_id=task['run_id'],
         session_id='review-' + event_id, source='REVIEWER', source_sha=head,
