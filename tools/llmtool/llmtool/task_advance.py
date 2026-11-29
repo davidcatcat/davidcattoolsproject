@@ -4618,6 +4618,37 @@ def _remote_result_starts(record, store):
         developer = repair['developer']
         if developer.get('source_sha') == claim.get('head_sha'):
             yield claim.get('head_sha'), developer
+    yield from _remote_continuation_starts(record, store)
+
+
+def _remote_continuation_starts(record, store):
+    """(start head, Developer) of each answered PM continuation repair of this Task.
+
+    These repairs are recorded through ``continues``, not as repair claims, and
+    the task submission code selects and verifies them for the completion chain:
+    lineage, this D6, Task binding and the recorded dispatch authorization (for
+    the Claude route also its recorded result head). A lineage or a member in
+    doubt, or a repair that answered without a change, gives nothing.
+    """
+    executor_task = (record.get('completion') or {}).get('executor_task_id')
+    try:
+        members = task_submission_cli._continuation_repair_members(
+            record, store, executor_task)
+    except Exception:
+        return
+    for member in members:
+        if derive_repair_state(member) != 'RESPONDED':
+            continue
+        try:
+            entries = task_submission_cli._continuation_repair_entries(
+                [member], executor_task=executor_task)
+            for _start, developer in entries:
+                if task_submission_cli._binds_no_artifact({'developer': developer}):
+                    task_submission_cli._recorded_repair_head(
+                        developer, executor_task=executor_task)
+        except Exception:
+            continue
+        yield from entries
 
 
 def _developer_commit_between(root, start, end, main_sha):

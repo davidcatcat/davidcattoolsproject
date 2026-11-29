@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from llmtool import active_pm_inbox, task_advance, task_completion
+from llmtool import active_pm_inbox, task_advance, task_completion, worker_dispatch
 from llmtool.errors import LLMToolError
 from llmtool.task_store import _json_bytes
 from test_task_advance import HEAD, PR, base_record, d6, green_linux_ci
@@ -210,7 +210,7 @@ class BoundaryTests(unittest.TestCase):
             self.assertEqual(acknowledge(store, record=stale)['acked'], [])
 
 
-class FailingReceiptTests(unittest.TestCase):
+class RepositoryCase(unittest.TestCase):
     """Supersession is checked against real commits in a temporary repository."""
 
     @classmethod
@@ -259,6 +259,12 @@ class FailingReceiptTests(unittest.TestCase):
         self.main_read = main.start()
         self.addCleanup(main.stop)
 
+    def acked(self, store, **changes):
+        changes.setdefault('d6_value', {'root': self.root})
+        return acknowledge(store, **changes)['acked']
+
+
+class FailingReceiptTests(RepositoryCase):
     def case(self, published, *, repair=None, claim_head=None, claim_state='DISPATCHED'):
         """A Task whose head failed, with one repair claim, publishing one head."""
         claim_head = self.failed if claim_head is None else claim_head
@@ -274,10 +280,6 @@ class FailingReceiptTests(unittest.TestCase):
         store.records[REPAIR] = {'task_id': REPAIR, 'state': 'PM_RESPONDED',
                                  'developer': developer}
         return store, add_receipt(store, self.failed, 'FAIL')
-
-    def acked(self, store, **changes):
-        changes.setdefault('d6_value', {'root': self.root})
-        return acknowledge(store, **changes)['acked']
 
     def test_a_published_repair_result_supersedes_the_failure(self):
         for name in ('developed', 'merged_then_developed'):
@@ -364,6 +366,91 @@ class FailingReceiptTests(unittest.TestCase):
         with patch.object(task_advance, '_d6_snapshot',
                           return_value={'root': self.root}):
             self.assertEqual(self.acked(store, d6_value=None), [event_id])
+
+
+class ScanStore(Store):
+    """A store that also offers the D6 scan used to find continuation repairs."""
+
+    def completion_d6_task_ids(self, executor_task_id):
+        return sorted(
+            task_id for task_id, record in self.records.items()
+            if (record.get('completion') or {}).get('executor_task_id') == executor_task_id)
+
+
+class ContinuationRepairTests(RepositoryCase):
+    """A PM continuation repair (``continues``, no repair claim) also supersedes."""
+
+    def continuation(self, published=None, *, profile='codex', start=None, result_head=None,
+                     **developer_changes):
+        start = self.failed if start is None else start
+        developer = {'state': 'DEVELOPER_RESPONDED', 'source_sha': start,
+                     'provider_profile': profile, 'assignment_id': 'assignment-synthetic'}
+        if profile == 'claude':
+            developer.update(
+                backend_session_semantics='NO_NATIVE_SESSION_ID_EXPOSED',
+                executor_task_id=EXECUTOR, artifact=None,
+                claude_result={'executor_task_id': EXECUTOR,
+                               'head_sha': result_head or self.developed})
+        developer.update(developer_changes)
+        contract = '4' * 64
+        member = {
+            'task_id': REPAIR, 'run_id': '5' * 32, 'state': 'PM_RESPONDED',
+            'continues': TASK, 'completion': {'executor_task_id': EXECUTOR},
+            'developer': developer,
+            'task_binding': {'task_id': REPAIR, 'run_id': '5' * 32,
+                             'contract_digest': contract},
+            'dispatch_audit': [{
+                'action': 'DISPATCH', 'decision': 'ALLOWED',
+                'worker_key': worker_dispatch.worker_key_for(profile),
+                'assignment_id': 'assignment-synthetic', 'source_sha': start,
+                'contract_digest': contract, 'attempt_id': '6' * 32}],
+        }
+        store = ScanStore(task_record(
+            developer={'state': 'DEVELOPER_RESPONDED', 'source_sha': self.base},
+            published_pr={'pr': 17, 'head_sha': published or self.developed}))
+        store.records[REPAIR] = member
+        return store, add_receipt(store, self.failed, 'FAIL')
+
+    def test_a_published_continuation_result_supersedes_the_failure(self):
+        for profile in ('codex', 'claude'):
+            with self.subTest(profile=profile):
+                store, event_id = self.continuation(profile=profile)
+                self.assertEqual(self.acked(store), [event_id])
+                self.assertEqual(self.acked(store), [])
+
+    def test_a_continuation_that_does_not_supersede_stays_pending(self):
+        cases = {
+            'same head': {'published': self.failed},
+            'merge of main only': {'published': self.merged},
+            'failed head not in history': {'published': self.unrelated},
+            'started before the failed head': {'start': self.base},
+            'blocked': {'state': 'BLOCKED', 'error_code': 'CLAUDE_NO_CHANGES'},
+            'empty diff': {'artifact_format': 'unified_diff', 'artifact': ''},
+            'claude without a result': {'profile': 'claude', 'claude_result': None},
+            'claude same head': {'profile': 'claude', 'result_head': self.failed},
+        }
+        for name, changes in cases.items():
+            with self.subTest(name=name):
+                store, _ = self.continuation(**changes)
+                self.assertEqual(self.acked(store), [])
+                self.assertEqual(self.acked(store, step='CLOSED'), [])
+
+    def test_an_unverified_continuation_stays_pending(self):
+        changes = {
+            'no authorization': lambda member: member.update(dispatch_audit=[]),
+            'other worker': lambda member: member['dispatch_audit'][0].update(
+                worker_key='agy'),
+            'other run binding': lambda member: member['task_binding'].update(
+                run_id='9' * 32),
+            'other lineage': lambda member: member.pop('continues'),
+            'other D6': lambda member: member['completion'].update(
+                executor_task_id='executor-other'),
+        }
+        for name, change in changes.items():
+            with self.subTest(name=name):
+                store, _ = self.continuation()
+                change(store.records[REPAIR])
+                self.assertEqual(self.acked(store), [])
 
 
 class OutcomeTests(unittest.TestCase):
