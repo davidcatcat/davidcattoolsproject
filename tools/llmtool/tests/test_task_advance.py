@@ -4980,6 +4980,8 @@ class CodexReviewFailureReasonTests(unittest.TestCase):
         with patch.object(review_dispatch, '_preflight',
                           return_value=(record, executor, HEAD, 'c' * 40, 'codex-reviewer')), \
              patch.object(review_dispatch, '_policy', return_value=policy), \
+             patch.object(review_dispatch.task_completion, '_github_get',
+                          side_effect=green_linux_ci), \
              patch.object(review_dispatch.role_config, 'resolve_role', return_value=role), \
              patch('llmtool.codex_direct_developer.validate_profile'), \
              patch.object(review_dispatch, '_resolve_github_login', return_value='login'), \
@@ -5106,6 +5108,8 @@ class TaskAdvanceRepeatedVerdictPostTests(unittest.TestCase):
                              return_value=(record, executor, HEAD, 'c' * 40,
                                            'codex-reviewer')), \
                 patch.object(review_dispatch, '_policy', return_value=policy), \
+                patch.object(review_dispatch.task_completion, '_github_get',
+                             side_effect=green_linux_ci), \
                 patch.object(review_dispatch.role_config, 'resolve_role', return_value=role), \
                 patch('llmtool.codex_direct_developer.validate_profile'), \
                 patch.object(review_dispatch, '_resolve_github_login',

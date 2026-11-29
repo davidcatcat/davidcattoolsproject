@@ -1420,6 +1420,39 @@ class TaskSubmissionCLITests(unittest.TestCase):
         self.assertEqual(len(transport_calls), 1)
         self.assertIn('test_task_submission_cli', transport_calls[0][0])
 
+        tree = subprocess.check_output(
+            ['/usr/bin/git', 'rev-parse', result_head + '^{tree}'],
+            cwd=self.executor_root, text=True).strip()
+        pass_receipt = {
+            'result': 'PASS', 'exit_code': 0, 'source_sha': result_head,
+            'tree': tree, 'fetch_head': result_head,
+            'modules': ['test_fixture', 'test_task_submission_cli'],
+            'identity': {'uid': 65534}, 'started_at': '2026-11-05T00:00:00Z',
+            'ended_at': '2026-11-05T00:00:01Z', 'elapsed_s': 1.0,
+            'ran_total': 2, 'final': ['OK', 'OK'], 'failures': [], 'log_bytes': 0,
+            'log_sha256': 'd' * 64,
+            'remote_log_path': '/tmp/llmtool-remote-log.Abc123/remote-test.log',
+            'module_results': [
+                {'module': 'test_fixture', 'ran': 1, 'skipped': 0, 'final': 'OK'},
+                {'module': 'test_task_submission_cli', 'ran': 1, 'skipped': 0, 'final': 'OK'},
+            ],
+        }
+        with patch.object(
+                remote_test, 'run_remote_test',
+                side_effect=lambda *args, **kwargs: real_remote_test(
+                    *args,
+                    transport=lambda argv, _script, _timeout: subprocess.CompletedProcess(
+                        argv, 0, json.dumps(pass_receipt).encode(), b''),
+                    **kwargs)), \
+                patch.object(remote_test, '_config', return_value={
+                    'host': 'ec2.example', 'user': 'tester',
+                    'repo_path': '/srv/repo', 'python': '/usr/bin/python3'}):
+            submission_cli.run_task_remote_test(Namespace(
+                task_id=task['task_id'], executor_task=d6_task_id,
+                sha=result_head, ref='refs/heads/feat/test-executor',
+                module=['test_fixture', 'test_task_submission_cli'], pr=None),
+                store=store, stdout=io.StringIO())
+
         from llmtool import review_dispatch
         real_read_registration = submission_cli.task_completion.read_d6_registration
         reviewer_registration = SimpleNamespace(
@@ -1436,8 +1469,12 @@ class TaskSubmissionCLITests(unittest.TestCase):
         with patch.object(submission_cli.task_completion, 'read_d6_registration',
                           side_effect=read_registration), \
                 patch.object(submission_cli.task_completion, '_github_get',
-                    return_value={'number': 123, 'head': {'sha': result_head},
-                                  'base': {'sha': self.executor_head}}), \
+                    side_effect=lambda path: (
+                        [{'filename': declared_test_path, 'status': 'modified'}]
+                        if path.endswith('/files?per_page=100') else
+                        {'number': 123, 'head': {'sha': result_head},
+                         'base': {'sha': self.executor_head}, 'state': 'open',
+                         'merged': False, 'changed_files': 1})), \
                 patch.object(review_dispatch, '_resolve_github_login',
                              return_value='reviewer-fixture'):
             review_result = review_dispatch.dispatch_review(

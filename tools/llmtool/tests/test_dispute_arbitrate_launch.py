@@ -221,9 +221,13 @@ class _ArbitrateLaunchCase(unittest.TestCase):
                 return {
                     'number': PR,
                     'state': 'open',
+                    'merged': False,
+                    'changed_files': 1,
                     'head': {'sha': self.pr_head},
                     'base': {'sha': '0' * 40},
                 }
+            if path == f'pulls/{PR}/files?per_page=100':
+                return [{'filename': 'tools/a.py', 'status': 'modified'}]
             if path == f'issues/comments/{DISPUTE_COMMENT_ID}':
                 return _dispute_comment()
             raise AssertionError(f'unexpected github_get: {path}')
@@ -1087,7 +1091,14 @@ class ArbitrateLaunchTests(_ArbitrateLaunchCase):
         self.assertEqual(replay_err.exception.dispute_code, 'DISPUTE_TASK_ABANDONED')
 
     def test_formal_codex_unchanged(self):
-        self._seed(claims=[])
+        rec = self._seed(claims=[])
+        self.store.compare_and_update(
+            TASK, expected={'record_sha256': rec['record_sha256']},
+            remote_test_outcomes=[{
+                'result': 'ADMISSION_DENIED', 'code': 'MODULE_NOT_ADMITTED',
+                'executor_task': EXECUTOR, 'sha': HEAD, 'modules': [],
+                'at': STAMP_1,
+            }])
         formal_text = (
             '<!-- activity: type=review_verdict actor=Codex target=PM status=PASS -->\n'
             f'Verdict: PASS | Version: v1 | HEAD: {HEAD}\n'

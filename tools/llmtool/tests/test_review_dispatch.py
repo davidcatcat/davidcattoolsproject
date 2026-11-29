@@ -65,7 +65,8 @@ def _test_gate_evidence(executor_task='executor-d6', heads=(HEAD,)):
         'completion': {'executor_task_id': executor_task},
         'remote_test_outcomes': [
             {'result': 'ADMISSION_DENIED', 'code': 'MODULE_NOT_ADMITTED',
-             'executor_task': executor_task, 'sha': sha, 'modules': []}
+             'executor_task': executor_task, 'sha': sha, 'modules': [],
+             'at': '2026-11-29T00:00:00Z'}
             for sha in heads
         ],
     }

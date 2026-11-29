@@ -281,6 +281,7 @@ class ReviewDispatchTestGateTests(unittest.TestCase):
             outcomes=[{
                 'result': 'ADMISSION_DENIED', 'code': 'MODULE_NOT_ADMITTED',
                 'executor_task': EXECUTOR, 'sha': HEAD, 'modules': [],
+                'at': '2026-11-29T00:00:00Z',
             }],
         )
         files = [{'filename': 'tools/llmtool/llmtool/review_dispatch.py', 'status': 'modified'}]
@@ -293,9 +294,11 @@ class ReviewDispatchTestGateTests(unittest.TestCase):
         files = [{'filename': 'tools/llmtool/llmtool/review_dispatch.py', 'status': 'modified'}]
         for idx, outcome in enumerate((
                 {'result': 'TIMEOUT', 'code': 'SSH_TIMEOUT',
-                 'executor_task': EXECUTOR, 'sha': HEAD, 'modules': ['test_review_dispatch']},
+                 'executor_task': EXECUTOR, 'sha': HEAD, 'modules': ['test_review_dispatch'],
+                 'at': '2026-11-29T00:00:00Z'},
                 {'result': 'UNAVAILABLE', 'code': 'SSH_UNAVAILABLE',
-                 'executor_task': EXECUTOR, 'sha': HEAD, 'modules': ['test_review_dispatch']})):
+                 'executor_task': EXECUTOR, 'sha': HEAD, 'modules': ['test_review_dispatch'],
+                 'at': '2026-11-29T00:00:00Z'})):
             with self.subTest(outcome=outcome['result']):
                 store = _make_store(
                     Path(self.temp.name) / f'outcome_{idx}',

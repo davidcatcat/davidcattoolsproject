@@ -62,7 +62,8 @@ def _make_store(root):
         },
         'pm_assignment': None, 'completion': {'executor_task_id': EXECUTOR},
         'remote_test_outcomes': [{'result': 'ADMISSION_DENIED', 'code': 'MODULE_NOT_ADMITTED',
-                                  'executor_task': EXECUTOR, 'sha': HEAD, 'modules': []}],
+                                  'executor_task': EXECUTOR, 'sha': HEAD, 'modules': [],
+                                  'at': stamp}],
     }
     store = task_store.TaskStore(Path(root).resolve())
     store.create(record)

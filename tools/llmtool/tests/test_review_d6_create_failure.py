@@ -65,7 +65,8 @@ def _real_store(root):
         'error_code': None, 'developer': None, 'pm_assignment': None,
         'completion': {'executor_task_id': EXECUTOR},
         'remote_test_outcomes': [{'result': 'ADMISSION_DENIED', 'code': 'MODULE_NOT_ADMITTED',
-                                  'executor_task': EXECUTOR, 'sha': HEAD, 'modules': []}],
+                                  'executor_task': EXECUTOR, 'sha': HEAD, 'modules': [],
+                                  'at': '2026-11-07T00:00:00Z'}],
     }
     store = task_store.TaskStore(Path(root).resolve())
     store.create(record)

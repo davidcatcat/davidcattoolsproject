@@ -6282,7 +6282,7 @@ class TaskCompletionTests(unittest.TestCase):
                               '--pm-session', task['pm_session_id']])
                 self.assertEqual(rc, 0)
 
-            pr = {'number': 10, 'state': 'open', 'merged': False,
+            pr = {'number': 10, 'state': 'open', 'merged': False, 'changed_files': 1,
                   'head': {'sha': head}, 'base': {'sha': base, 'repo': {
                       'full_name': 'davidcatcat/davidcattoolsproject'}},
                   'user': {'login': 'author-user'}}
@@ -6315,6 +6315,10 @@ class TaskCompletionTests(unittest.TestCase):
                         'review_text': body}
 
             def dispatch_github(path):
+                if path == 'pulls/10/files?per_page=100':
+                    if docs_change:
+                        return [{'filename': 'docs/guide.md', 'status': 'added'}]
+                    return [{'filename': self.source_path, 'status': 'modified'}]
                 self.assertEqual(path, 'pulls/10')
                 return pr
 
@@ -6494,6 +6498,8 @@ class TaskCompletionTests(unittest.TestCase):
             if path == 'git/ref/heads/main':
                 return {'ref': 'refs/heads/main',
                         'object': {'type': 'commit', 'sha': main_sha}}
+            if path == 'pulls/10/files?per_page=100':
+                return [{'filename': self.source_path, 'status': 'modified'}]
             self.assertEqual(path, 'pulls/10')
             return dict(context['pr'], head={'sha': head})
 
