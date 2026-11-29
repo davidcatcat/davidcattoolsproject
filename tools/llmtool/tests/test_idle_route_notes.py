@@ -179,6 +179,49 @@ class RecordTests(_NotesCase):
         self.assertEqual(raised.exception.idle_note_code, 'IDLE_NOTE_REASON_SENSITIVE')
         self.assertFalse(self._path().exists())
 
+    def assertNotIdleRefusal(self, route=CODEX):
+        with self.assertRaises(LLMToolError) as raised:
+            self._note(route)
+        self.assertEqual(raised.exception.idle_note_code, 'IDLE_NOTE_ROUTE_NOT_IDLE')
+
+    def test_a_route_that_is_not_idle_cannot_be_noted(self):
+        self._pending_task('codex')
+        self._assign('claude-developer', 'synthetic-d6-open')
+        self._observation('opencode-developer', 'quota', 'FAIL')
+        self._observation('agy', 'runtime', 'FAIL', route_failure_count=3,
+                          route_paused=True)
+        self.policy = {'company-gw': 'OWNER_PAUSED',
+                       'gw-agent': 'OWNER_ASSIGNMENT_REQUIRED'}
+        for label, route in (('busy', CODEX), ('assigned', 'claude-developer'),
+                             ('quota', 'opencode-developer'), ('route pause', 'agy'),
+                             ('policy pause', 'company-gw'),
+                             ('assignment required', 'gw-agent')):
+            with self.subTest(label=label):
+                self.assertNotIdleRefusal(route)
+        self.assertFalse(self._path().exists())
+
+    def test_an_unknown_route_cannot_be_noted(self):
+        self.policy = {CODEX: 'SYNTHETIC_POLICY_DOUBT'}
+        self.assertNotIdleRefusal()
+        self.assertFalse(self._path().exists())
+
+    def test_a_note_refused_while_paused_does_not_quiet_the_idle_route(self):
+        self._note_all(CODEX)
+        self.policy = {CODEX: 'OWNER_PAUSED'}
+        self.assertNotIdleRefusal()
+        self.assertNotIn(CODEX, self._stored()['notes'])
+        # Allowed again within 30 minutes, with no finished run in between.
+        self._advance(minutes=1)
+        self.assertWoke(self._wait(self.policy.clear), 1)
+        self.assertEqual(list(self._stored()['reminders']), [CODEX])
+
+    def test_a_refused_note_keeps_the_earlier_one(self):
+        self._note(reason='Synthetic first reason.')
+        stored = self._path().read_bytes()
+        self.policy = {CODEX: 'OWNER_PAUSED'}
+        self.assertNotIdleRefusal()
+        self.assertEqual(self._path().read_bytes(), stored)
+
     def test_task_idle_note_command(self):
         store = TaskStore(self.base / 'home' / '.local' / 'state' / 'llmtool' / 'tasks')
 

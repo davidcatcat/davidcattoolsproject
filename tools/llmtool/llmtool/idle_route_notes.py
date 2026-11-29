@@ -1,9 +1,9 @@
 """#1019: why an idle Developer route has no work, and when the PM is reminded.
 
-``task idle-note`` records one note per route. The inbox read shows the newest
-note of each idle route and marks which idle routes it reminds the PM about. A
-reminder only: nothing here dispatches a Worker, chooses work or grants dispatch
-authority.
+``task idle-note`` records one note per route, only while that route is idle.
+The inbox read shows the newest note of each idle route and marks which idle
+routes it reminds the PM about. A reminder only: nothing here dispatches a
+Worker, chooses work or grants dispatch authority.
 
 One owner-only file under the TaskStore root holds the notes and the last
 reminder time of each route. It is written atomically under its own lock. It is
@@ -165,7 +165,11 @@ def _update(store, change):
 
 
 def record(store, *, route, kind, reason, reference=None):
-    """Replace this route's note, bound to the route's current finished runs."""
+    """Replace an idle route's note, bound to the route's current finished runs.
+
+    A route that is busy, excused, not allowed or unknown is refused: no run
+    need end before it becomes idle, so its note would still be valid then.
+    """
     if route not in idle_route_reminder.DEVELOPER_ROUTES:
         raise IdleNoteRefused('IDLE_NOTE_ROUTE_INVALID')
     if kind not in NOTE_KINDS:
@@ -177,10 +181,12 @@ def record(store, *, route, kind, reason, reference=None):
     if not _valid_reference(reference):
         raise IdleNoteRefused('IDLE_NOTE_REFERENCE_INVALID')
     # Read before the note is written: a run that ends later invalidates it.
-    runs = idle_route_reminder.observe_runs(store)[1]
+    view, runs = idle_route_reminder.observe_runs(store)
     if route not in runs:
         raise IdleNoteRefused('IDLE_NOTE_RUN_UNREADABLE')
-    note = {'kind': kind, 'reason': reason, 'reference': reference, 'run': runs[route]}
+    if route not in view['idle']:
+        raise IdleNoteRefused('IDLE_NOTE_ROUTE_NOT_IDLE')
+    note ={'kind': kind, 'reason': reason, 'reference': reference, 'run': runs[route]}
 
     def change(data):
         note['noted_at'] = _now().strftime(_UTC_SECONDS)
