@@ -22,6 +22,8 @@ Currently, llmtool hardcodes `main` as the target/base branch across PR creation
   - `RegisteredAgent.__post_init__` rejects `branch_prefix == 'main'` (`REVIEW_REGISTRATION_INVALID`), and `HostAuthorshipObserver.observe` rejects `branch == 'main'` (`REVIEW_IDENTITY_NOT_ATTESTED`).
 - `review_dispatch.py`:
   - `_review_rules` calls `task_completion.read_authenticated_main_sha` and `task_completion.ensure_main_commit` to load rule cards from `main`.
+- `task_lifecycle.py`:
+  - `AgentBinding.__post_init__` rejects only a Developer binding whose `branch` equals `'main'`.
 
 ### Proposed design
 
@@ -30,10 +32,12 @@ Currently, llmtool hardcodes `main` as the target/base branch across PR creation
    - `task_advance.py`: `_publish_created_pr` passes `--base <target_branch>`; `_merge_main_gate` and `_acceptance_carry_code` read `branches/<target_branch>`; `_publish_base_commits` and `_publish_task_scope_bases` query `refs/heads/<target_branch>`.
    - `merge_train_build.py`: `build_train` reads the authenticated tip of `<target_branch>` and passes `--base <target_branch>` to `gh pr create`.
    - `task_review_collector.py` (`collect_local_facts`, `Observation.validate`) and `review_authority.py` (`RegisteredAgent.__post_init__`, `HostAuthorshipObserver.observe`): forbid `branch == target_branch` and `branch_prefix == target_branch` instead of only `'main'`.
-3. **Fail-closed refusals (Proposed)**: If `target_branch` is missing, malformed, or absent on `origin` / GitHub, refuse with `PROJECT_TARGET_BRANCH_INVALID`, `PUBLISH_TARGET_BRANCH_UNAVAILABLE`, or `TRAIN_TARGET_BRANCH_UNAVAILABLE`. Never fall back to `main`. Any action or caller outside the verified consumer set above that still pins `refs/heads/main` or calls `task_completion.read_authenticated_main_sha` (including `review_dispatch.py` `_review_rules`, and unaudited submission, merge-train, or debug callers) must **refuse** non-`main` `target_branch` projects fail-closed (`PROJECT_TARGET_BRANCH_UNSUPPORTED`, **Proposed**) until audited and updated.
+   - `task_lifecycle.py` (`AgentBinding.__post_init__`, **Proposed**): forbid any Developer binding whose `branch` equals the project's configured `target_branch` (not only `'main'`), refusing with `TASK_BINDING_MISMATCH` (**Proposed**).
+3. **Fail-closed refusals (Proposed)**: If `target_branch` is missing, malformed, or absent on `origin` / GitHub, refuse with `PROJECT_TARGET_BRANCH_INVALID`, `PUBLISH_TARGET_BRANCH_UNAVAILABLE`, or `TRAIN_TARGET_BRANCH_UNAVAILABLE`. Never fall back to `main`. Any action or caller outside the verified consumer set above that still pins `refs/heads/main` or calls `task_completion.read_authenticated_main_sha` (including `review_dispatch.py` `_review_rules`, and unaudited submission, merge-train, or debug callers), or any `AgentBinding.__post_init__` path without trusted `target_branch` context, must **refuse** non-`main` `target_branch` projects fail-closed (`PROJECT_TARGET_BRANCH_UNSUPPORTED`, **Proposed**) until audited and updated.
 4. **Open**:
    - Whether `task_completion.read_authenticated_main_sha` is parameterized to accept `target_branch` or replaced by a project-scoped helper, and how legacy self-development explicitly migrates `target_branch` to `main`.
    - Whether `review_dispatch.py` (`_review_rules`) and remaining callers outside the verified consumer set resolve rule cards and base SHAs from `target_branch` or from a dedicated llmtool manifest ref; non-`main` projects remain unsupported and refusing in those paths until resolved.
+   - How trusted project `target_branch` context is passed into `task_lifecycle.py` (`AgentBinding.__post_init__`) without trusting caller-supplied branch strings.
 
 ---
 
@@ -44,7 +48,7 @@ Currently, `github_identity.py` hardcodes `_GITHUB_LOGINS` (`davidcatcat`, `ddav
 ### Proposed design
 
 1. **Project-scoped identity fields (Proposed)**: Replace the fixed tuple in `github_identity.py` with project-scoped `owner_login`, `ai_login`, and `ai_gh_config_dir` (validated by `github_identity` so `owner_login != ai_login` and both match `_GITHUB_LOGIN_PATTERN`, else `GITHUB_IDENTITY_INVALID`).
-2. **Strict AI-only config boundary**: The AI-only `GH_CONFIG_DIR` (`ai_gh_config_dir`) must **only** authenticate as `ai_login`. Accepting `owner_login` inside the AI-only GitHub configuration is prohibited: `verified_ai_env` (`ai_github_exec.py`) and `_resolve_github_login` (`review_dispatch.py`) must continue to accept only `ai_login` and refuse `owner_login` or any other login.
+2. **Strict AI-only config boundary and project-bound verification (Proposed)**: The AI-only `GH_CONFIG_DIR` (`ai_gh_config_dir`) must **only** authenticate as `ai_login`. Accepting `owner_login` inside the AI-only GitHub configuration is prohibited: `verified_ai_env` (`ai_github_exec.py`) and `_resolve_github_login` (`review_dispatch.py`) must accept only the active project's `ai_login` and refuse `owner_login` or any other login. Because `verified_ai_env` currently returns the process-global `_verified_env` cache before resolving the active project or checking its login, it must be changed (**Proposed**): either resolve the active project and freshly verify its isolated `GH_CONFIG_DIR` and `ai_login` on every call, or key/validate any cache entry against `(project_identity, config_revision, resolved_ai_gh_config_dir, expected_ai_login)` and invalidate and re-verify whenever any of those inputs change. Never return another project's cached environment. Missing or non-directory `ai_gh_config_dir` refuses with `AI_GH_CONFIG_MISSING`; login mismatch or probe failure refuses with `AI_GH_LOGIN_MISMATCH`.
 3. **Separate Owner identity check (Proposed)**: Owner identity and permissions are verified through a separate Owner check (`verified_owner_env`, **Proposed**) using the Owner's own `gh` configuration environment, never `ai_gh_config_dir`. If the Owner environment authenticates as `ai_login` or any login other than `owner_login`, refuse with `OWNER_GH_LOGIN_MISMATCH` (**Proposed**) or `OWNER_GH_CONFIG_MISSING` (**Proposed**).
 4. **Open**: Whether single-account users (where one person has only one GitHub account) are supported by an explicit single-account policy or must provision a separate machine account.
 
@@ -77,8 +81,8 @@ Repository metadata (`gh api repos/{owner}/{repo}`) reports only role flags (`ad
 ### Login and configuration refusals
 
 - `GITHUB_IDENTITY_INVALID` (`github_identity.py`, `GitHubIdentityError`): **Configuration/registration-time** validation error when `owner_login == ai_login`, either login fails `_GITHUB_LOGIN_PATTERN`, or `ai_gh_config_dir` is invalid. It does not replace runtime `gh` checks.
-- `AI_GH_CONFIG_MISSING` (`ai_github_exec.py`, `verified_ai_env`): **Unchanged code, changed input source** — resolves `ai_gh_config_dir` from the active project registration instead of `<home>/.config/gh-ai`.
-- `AI_GH_LOGIN_MISMATCH` (`ai_github_exec.py`, `verified_ai_env`): **Unchanged code, changed comparison** — compares `gh api user --jq .login` against the project's `ai_login`.
+- `AI_GH_CONFIG_MISSING` (`ai_github_exec.py`, `verified_ai_env`): **Proposed (changed)** — resolves `ai_gh_config_dir` from the active project registration instead of `<home>/.config/gh-ai`, and validates active project identity before any cache hit, refusing if the active project's `ai_gh_config_dir` is missing or not a directory.
+- `AI_GH_LOGIN_MISMATCH` (`ai_github_exec.py`, `verified_ai_env`): **Proposed (changed)** — re-verifies `gh api user --jq .login` against the active project's `ai_login` on every call or whenever project identity, configuration revision, `ai_gh_config_dir`, or expected `ai_login` changes, refusing on mismatch or probe failure.
 - `REVIEWER_GITHUB_LOGIN_MISMATCH` (`review_dispatch.py`, `_resolve_github_login`): **Unchanged code, changed comparison** — `_gh_env` and `_resolve_github_login` use the project's `ai_gh_config_dir` and `ai_login`.
 
 ### Repository and registration refusals
@@ -114,7 +118,22 @@ To replace the hardcoded `AUTHOR`/`REVIEWER` constants and fixed roots, the guar
 2. **D6 registration record** (`review_dispatch.py`, `dispatch_review` calling `task_completion.read_d6_registration`): `task_id` (matching `developer.executor_task_id` for Author or `review_dispatch_claim[].reviewer_task` for Reviewer), `root`, `common_dir`, `branch`, `state`, `session_ref` (noting that `role` is absent today).
 3. **Host registration and expectations** (`review_authority.py`, `HostRegistration`, `RegisteredAgent`, `HostAuthorshipObserver.observe`; `review_exchange.py`, `_context`): `agents` (`agent_id`, `root`, `common_dir`, `branch_prefix`), `reviewer_role`, and `expect.authored_by`.
 
-### Declared changes and open item
+### Proposed session and root mapping (`review_exchange.py`)
 
-- **Declared change**: `review_exchange.py` (`author_root`, `review_root`, `_context`, `prepare_request`) changes from fixed `workspace_root + '/codex'` and `canonical_root` to project-registered Developer and Reviewer D6 worktree roots.
-- **Open**: Whether to add an explicit `role` field to D6 registration records or derive Developer vs. Reviewer role strictly from the Task record (`developer.executor_task_id` vs. `review_dispatch_claim[].reviewer_task`) and `HostRegistration`.
+Replacing `AUTHOR`, `REVIEWER`, `author_root`, and `review_root` requires explicit session-binding comparisons in `_context` and `prepare_request` (**Proposed**):
+
+1. **Author (Developer) handoff in `_context`**:
+   - Replace `dev.session_id != AUTHOR` and `dev.root != author_root()` with binding `handoff_preview.from_agent` (`dev`) against the Task and Developer D6 records: `dev.role is Role.DEVELOPER`, `dev.root` equals the registered Developer D6 `root`, and `dev.session_id` is non-empty and matches the authoritative Developer session recorded for the Task/D6 (binding `developer.execution.native_session_id` / D6 `native_session_id` for native CLI sessions, or `developer.session_id` / D6 `session_ref` for logical `dev-...` sessions—never conflating the two and never falling back to a hardcoded constant).
+2. **Reviewer handoff in `_context`**:
+   - Replace `reviewer.session_id != REVIEWER` and `reviewer.root != review_root()` with binding `handoff_preview.to_agent` (`reviewer`) against the active `review_dispatch_claim[]` entry and Reviewer D6 record: `reviewer.role is Role.REVIEWER`, `reviewer.root` equals the registered Reviewer D6 `root`, and `reviewer.session_id` is non-empty and matches the active claim's `native_session_id` (or the Reviewer D6 `session_ref` / `native_session_id` matched via `reviewer_task`), with `dev.agent_id != reviewer.agent_id` and `dev in expect.authored_by`.
+3. **Caller session check in `prepare_request`**:
+   - Remove `os.environ.get('CODEX_THREAD_ID', AUTHOR) != AUTHOR`. Never default a missing `CODEX_THREAD_ID` (or route session variable) to any constant. Require the caller's live session identifier (`CODEX_THREAD_ID` for Codex-threaded callers, or the route's explicit session identifier) to be **present**, non-empty, and equal to the bound `dev.session_id` verified in `_context`, alongside `str(root) == dev.root`.
+4. **Fail-closed refusal**:
+   - Whenever `dev.session_id`, `reviewer.session_id`, or the caller's live session identifier is missing, cannot be bound to the Task and D6 records, or does not match the registered root/session, refuse fail-closed with `EXCHANGE_RECIPIENT_INVALID` (**Proposed**).
+
+### Declared changes and open items
+
+- **Declared change**: `review_exchange.py` (`author_root`, `review_root`, `_context`, `prepare_request`) changes from fixed `workspace_root + '/codex'`, `canonical_root`, and `AUTHOR`/`REVIEWER` constants to project-registered Developer and Reviewer D6 worktree roots and Task/D6-bound session comparisons.
+- **Open**:
+  - Whether to add an explicit `role` field to D6 registration records or derive Developer vs. Reviewer role strictly from the Task record (`developer.executor_task_id` vs. `review_dispatch_claim[].reviewer_task`) and `HostRegistration`.
+  - Exact session-field precedence in `prepare_request` and `_context` across non-Codex Developer routes (AGY, OpenCode, `gw-agent`) where `CODEX_THREAD_ID` is absent, and whether `prepare_request` remains restricted to routes that supply a native session ID.
