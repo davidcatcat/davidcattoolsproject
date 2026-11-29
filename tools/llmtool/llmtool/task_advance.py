@@ -4515,46 +4515,370 @@ def _pr_snapshot(number, github_get):
     return value if type(value) is dict else None
 
 
-def _ack_consumed_events(result, record, store, result_head):
-    """Best-effort ACK of completion events consumed by this advance decision."""
-    acked = []
-    skipped = False
-    closed = result.get('step') == 'CLOSED'
+_REMOTE_TEST_SOURCES = ('EC2_REMOTE_TEST', 'GITHUB_REMOTE_TEST')
+
+
+def _durable_head(d6):
+    """The D6 head only when it is also the recorded result head, else None."""
+    head = d6.get('result_head') if type(d6) is dict else None
+    if (type(head) is not str or _HEX40.fullmatch(head) is None or
+            d6.get('recorded_result_head') != head):
+        return None
+    return head
+
+
+def _open_event(event):
+    """True for a well-formed stored event that is still unacknowledged."""
+    return (type(event) is dict and event.get('state') in ('PENDING', 'PM_CONSUMED') and
+            type(event.get('event_id')) is str and
+            re.fullmatch(r'[0-9a-f]{32}', event['event_id']) is not None)
+
+
+def _event_payload_sha256(value):
+    """The payload digest a remote-test completion event stores for value."""
     try:
-        latest_record = store.get(record.get('task_id'))
-        if type(latest_record) is not dict:
-            latest_record = record
-    except Exception:
-        latest_record = record
-    events = latest_record.get('completion_events', [])
-    if type(events) is list:
-        for event in events:
-            if type(event) is not dict or event.get('state') == 'ACKED':
+        payload = json.dumps(value, ensure_ascii=True, sort_keys=True,
+                             separators=(',', ':')).encode('utf-8')
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _unbound_outcome(record, event):
+    """True for a remote-test outcome event that names no tested commit.
+
+    Its source_sha is only a payload name, so a moved head proves nothing.
+    """
+    outcomes = record.get('remote_test_outcomes')
+    if event.get('source') not in _REMOTE_TEST_SOURCES or type(outcomes) is not list:
+        return False
+    digest = event.get('payload_sha256')
+    return digest is not None and any(
+        type(item) is dict and not item.get('sha') and
+        _event_payload_sha256(item) == digest for item in outcomes)
+
+
+def _superseded_event(record, event, head):
+    """True when the durable result head moved past the event's source commit."""
+    source_sha = event.get('source_sha')
+    return (type(source_sha) is str and _HEX40.fullmatch(source_sha) is not None and
+            type(head) is str and source_sha != head and
+            not _unbound_outcome(record, event))
+
+
+def _formal_claim_taken(claim, head):
+    """True for a formal review claim durably dispatched on head."""
+    return (type(claim) is dict and not _is_ruling_claim(claim) and
+            review_result.review_kind(claim) == 'formal' and
+            claim.get('head_sha') == head and
+            claim.get('state') in ('DISPATCHED', 'COMPLETED'))
+
+
+def _test_repair_answered(record, store, head):
+    """True when a dispatched EC2 repair claim on head has a Developer result."""
+    claims = record.get('review_repair_claims')
+    for claim in claims if type(claims) is list else []:
+        if (type(claim) is not dict or claim.get('head_sha') != head or
+                claim.get('state') != 'DISPATCHED' or
+                not str(claim.get('family', '')).endswith(review_repair.EC2_FAMILY_SUFFIX)):
+            continue
+        try:
+            repair = store.get(claim['repair_task_id'])
+            if (type(repair) is dict and
+                    repair.get('task_id') == claim['repair_task_id'] and
+                    derive_repair_state(repair) == 'RESPONDED'):
+                return True
+        except Exception:
+            continue  # a repair in doubt leaves the failure pending
+    return False
+
+
+def _acted_remote_test(record, store, event, head):
+    """True when advance's action on this exact-head remote result is recorded.
+
+    A PASS is handled once a formal review is dispatched on the head. A FAIL is
+    handled once an EC2 repair on the head returned a Developer result. A
+    timeout or any other outcome without a receipt is never handled here.
+    """
+    receipts = record.get('remote_test_receipts')
+    digest = event.get('payload_sha256')
+    if type(receipts) is not list or digest is None:
+        return False
+    receipt = next((item for item in receipts
+                    if type(item) is dict and item.get('source_sha') == head and
+                    item.get('task_id') == record.get('task_id') and
+                    item.get('run_id') == record.get('run_id') and
+                    _event_payload_sha256(item) == digest), None)
+    if receipt is None:
+        return False
+    if receipt.get('result') == 'PASS':
+        return any(_formal_claim_taken(claim, head) for claim in _claims(record))
+    return receipt.get('result') == 'FAIL' and _test_repair_answered(record, store, head)
+
+
+def _acted_review(record, event, head, review_ids):
+    """True when advance's action on this exact-head review event is recorded.
+
+    review_ids maps an event ID to the (pr, version, outcome) its claim proves.
+    A PASS is handled once the Task completion for the head is stored, a BLOCKED
+    result once a newer formal review is dispatched. A FAIL is never handled at
+    the current head: review_repair needs it PENDING for a first or later repair.
+    """
+    known = review_ids.get(event['event_id'])
+    if known is None:
+        return False
+    number, version, outcome = known
+    if outcome == 'REVIEW_PASS':
+        completion = record.get('completion')
+        evidence = completion.get('evidence') if type(completion) is dict else None
+        result = evidence.get('result') if type(evidence) is dict else None
+        review_ci = evidence.get('review_pr_ci') if type(evidence) is dict else None
+        return (type(completion) is dict and
+                completion.get('state') == 'PM_EVIDENCE_READY' and
+                type(result) is dict and result.get('result_head') == head and
+                type(review_ci) is dict and review_ci.get('stage') != 'EXECUTOR_RESULT')
+    if outcome != 'REVIEW_BLOCKED' or type(version) is not int:
+        return False
+    return any(_formal_claim_taken(claim, head) and claim.get('pr') == number and
+               type(claim.get('version')) is int and claim['version'] > version
+               for claim in _claims(record))
+
+
+def _ack_events(store, record, eligible, acked, **scope):
+    """ACK this record's eligible events; return True when any stays in doubt.
+
+    The ACK always uses the record's own PM session, and an event that names
+    another session is left untouched. scope passes task_id to a by-Task ACK.
+    """
+    skipped = False
+    events = record.get('completion_events', [])
+    for event in events if type(events) is list else []:
+        if type(event) is not dict or event.get('state') == 'ACKED':
+            continue
+        try:
+            if not eligible(event):
                 continue
-            source_sha = event.get('source_sha')
-            eligible = closed or (
-                type(source_sha) is str and
-                re.fullmatch(r'[0-9a-f]{40}', source_sha) is not None and
-                type(result_head) is str and source_sha != result_head)
-            if not eligible:
-                continue
-            session_id = latest_record.get('pm_session_id')
+            session_id = record.get('pm_session_id')
             if type(session_id) is not str:
                 skipped = True
                 continue
-            try:
-                active_pm_inbox.ack(store, event.get('event_id'), session_id)
-                acked.append(event['event_id'])
-            except Exception:
-                skipped = True
+            if event.get('pm_session_id', session_id) != session_id:
+                continue
+            active_pm_inbox.ack(store, event.get('event_id'), session_id, **scope)
+            acked.append(event['event_id'])
+        except Exception:
+            skipped = True
+    return skipped
+
+
+def _read_task(store, task_id):
+    """The Task record for task_id; raise when the read is in doubt."""
+    record = store.get(task_id)
+    if type(record) is not dict or record.get('task_id') != task_id:
+        raise LLMToolError('Task record is unavailable')
+    return record
+
+
+def _earlier_tasks(store, record):
+    """The records this Task continues, nearest first, and whether any is in doubt."""
+    found, seen, current = [], {record.get('task_id')}, record
+    while current.get('continues') is not None:
+        task_id = current['continues']
+        if type(task_id) is not str or task_id in seen or len(seen) > 32:
+            return found, True
+        seen.add(task_id)
+        try:
+            current = _read_task(store, task_id)
+        except Exception:
+            return found, True
+        found.append(current)
+    return found, False
+
+
+def _ack_related_tasks(store, record, head, finished, acked):
+    """ACK the handled events of this Task's repair and earlier Tasks.
+
+    With finished (the Task merged) every event of those Tasks is handled.
+    Otherwise head is the durably published result head: only events it
+    superseded are handled, and a repair claim counts once its result was
+    consumed, replaced by a retry or taken over by a continuation. Tasks of
+    another PM session are never touched. Returns True on any doubt.
+    """
+    doubt = False
+    related = {}
+    earlier, earlier_doubt = _earlier_tasks(store, record)
+    doubt = doubt or earlier_doubt
+    related.update((item['task_id'], item) for item in earlier)
+    members = []
+    executor_task = (record.get('completion') or {}).get('executor_task_id')
+    try:
+        members = task_submission_cli._continuation_repair_members(
+            record, store, executor_task)
+    except Exception:
+        doubt = True
+    related.update((item['task_id'], item) for item in members)
+    taken_over = {item.get('continues') for item in members}
+    claims = record.get('review_repair_claims')
+    for claim in claims if type(claims) is list else []:
+        if type(claim) is not dict:
+            continue
+        claim_head, state = claim.get('head_sha'), claim.get('state')
+        if not finished and (claim_head == head or state not in ('DISPATCHED', 'FAILED')):
+            continue
+        task_id = claim.get('repair_task_id')
+        try:
+            repair = _read_task(store, task_id)
+            if (finished or state == 'FAILED' or task_id in taken_over or
+                    derive_repair_state(repair) == 'RESPONDED'):
+                related[task_id] = repair
+        except Exception:
+            doubt = True
+    session_id = record.get('pm_session_id')
+    for task_id, other in related.items():
+        if (task_id == record.get('task_id') or type(session_id) is not str or
+                other.get('pm_session_id') != session_id):
+            continue
+        doubt = _ack_events(
+            store, other,
+            lambda event, other=other: _open_event(event) and (
+                finished or _superseded_event(other, event, head)),
+            acked, task_id=task_id) or doubt
+    return doubt
+
+
+def _ack_closed_lineage(store, record, acked):
+    """Once this CLOSED Task's lineage ROOT is CLOSED, ACK its ended members' events."""
+    line = record.get('lineage')
+    if type(line) is not dict or line.get('state') != 'CLOSED':
+        return False
+    root_id, session_id = line.get('lineage_id'), record.get('pm_session_id')
+
+    def ended(item):
+        other = item.get('lineage')
+        return (type(other) is dict and other.get('lineage_id') == root_id and
+                other.get('state') in ('CLOSED', 'DROPPED', 'STOPPED'))
+
+    try:
+        root = _read_task(store, root_id)
+        if (root.get('lineage') or {}).get('state') != 'CLOSED':
+            return False
+        task_ids = list(store.task_ids())
+    except Exception:
+        return True
+    doubt = False
+    for task_id in task_ids:
+        try:
+            member = _read_task(store, task_id)
+        except Exception:
+            doubt = True
+            continue
+        if (type(session_id) is not str or member.get('pm_session_id') != session_id or
+                not ended(member)):
+            continue
+        doubt = _ack_events(store, member, _open_event, acked, task_id=task_id) or doubt
+        doubt = _ack_related_tasks(store, member, None, True, acked) or doubt
+    return doubt
+
+
+def _finish_ack(result, acked, skipped):
     result['acked'] = acked
     if skipped and 'ACK_SKIPPED' not in result.get('codes', []):
         result.setdefault('codes', []).append('ACK_SKIPPED')
     return result
 
 
-def _review_outcomes(record, claims, github_get):
-    """Read verdicts bound to claims; completion events intentionally hold hashes only."""
+def _lineage_close_failed(result):
+    lineage = result.get('lineage')
+    return type(lineage) is dict and lineage.get('code') == 'LINEAGE_CLOSE_FAILED'
+
+
+def _ack_consumed_events(result, record, store, result_head, review_ids=None):
+    """Best-effort ACK of the completion events whose action is durably recorded.
+
+    result_head is the durable D6 result head, or None when it is not proven.
+    A CLOSED step handles every event of the Task. Otherwise an event is handled
+    when result_head superseded it, when the Task merged, or when the action on
+    this exact-head remote-test or review result is stored. A merged Task, or a
+    published head, also settles the Task's repair and earlier Tasks.
+    """
+    acked = []
+    step = result.get('step')
+    closed = step == 'CLOSED'
+    merged = step in ('CLOSED', 'MERGED')
+    try:
+        latest_record = store.get(record.get('task_id'))
+        if type(latest_record) is not dict:
+            latest_record = record
+    except Exception:
+        latest_record = record
+
+    def eligible(event):
+        # A publish result gains no ACK_SKIPPED for an entry that is no event.
+        if step == 'PUBLISH' and not _open_event(event):
+            return False
+        if closed or _superseded_event(latest_record, event, result_head):
+            return True
+        if not _open_event(event):
+            return False
+        if merged:
+            return True
+        if result_head is None or event.get('source_sha') != result_head:
+            return False
+        if event.get('source') in _REMOTE_TEST_SOURCES:
+            return _acted_remote_test(latest_record, store, event, result_head)
+        return (event.get('source') == 'REVIEWER' and
+                _acted_review(latest_record, event, result_head, review_ids or {}))
+
+    skipped = _ack_events(store, latest_record, eligible, acked)
+    published = latest_record.get('published_pr')
+    consumed = (result_head is not None and type(published) is dict and
+                published.get('head_sha') == result_head)
+    if (merged or consumed) and not _lineage_close_failed(result):
+        skipped = _ack_related_tasks(
+            store, latest_record, result_head, merged, acked) or skipped
+        if merged:
+            skipped = _ack_closed_lineage(store, latest_record, acked) or skipped
+    return _finish_ack(result, acked, skipped)
+
+
+def _ack_after_publish(result, record, store, head):
+    """ACK what a successful publish settled; add keys only when something happened."""
+    outcome = _ack_consumed_events(
+        {'step': 'PUBLISH', 'codes': []}, record, store, head)
+    if outcome['acked']:
+        result['acked'] = outcome['acked']
+    if outcome['codes']:
+        result['codes'] = list(result.get('codes', [])) + outcome['codes']
+    return result
+
+
+def _ack_merged_lineage(result, record, store):
+    """ACK a lineage Task whose merge is recorded and whose close did not fail."""
+    if _lineage_close_failed(result):
+        return result
+    acked = list(result.get('acked', []))
+    try:
+        latest = _read_task(store, record.get('task_id'))
+    except Exception:
+        return _finish_ack(result, acked, True)
+    attempt = latest.get('merge_attempt')
+    line = latest.get('lineage')
+    if (type(line) is not dict or line.get('state') != 'CLOSED' or
+            not ((type(attempt) is dict and attempt.get('state') == 'MERGED') or
+                 task_submission_cli.recorded_github_merge(latest) is not None)):
+        return result
+    skipped = _ack_events(store, latest, _open_event, acked, task_id=latest['task_id'])
+    skipped = _ack_related_tasks(store, latest, None, True, acked) or skipped
+    skipped = _ack_closed_lineage(store, latest, acked) or skipped
+    return _finish_ack(result, acked, skipped)
+
+
+def _review_outcomes(record, claims, github_get, matched=None):
+    """Read verdicts bound to claims; completion events intentionally hold hashes only.
+
+    A matched dict, when given, receives event_id -> (pr, version, outcome) for
+    each stored event whose identity a claim's verdict reproduces.
+    """
     from . import review_result as result_module
     outcomes = []
     task = record
@@ -4582,7 +4906,10 @@ def _review_outcomes(record, claims, github_get):
                         task, claim, latest[2], comment_id)
                     recognised = any(event.get('event_id') == posted_event_id
                                      for event in events)
+                    event_id = posted_event_id
             if recognised:
+                if matched is not None:
+                    matched[event_id] = (number, version, latest[2])
                 outcomes.append({'source': 'REVIEWER', 'source_sha': head,
                                  'version': version, 'outcome': latest[2],
                                  'findings_count': latest[3]})
@@ -4612,6 +4939,8 @@ def _review_outcomes(record, claims, github_get):
             event_id = hashlib.sha256(json.dumps(
                 identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:32]
             if any(event.get('event_id') == event_id for event in events):
+                if matched is not None:
+                    matched[event_id] = (number, version, latest[2])
                 outcomes.append({'source': 'REVIEWER', 'source_sha': head,
                                  'version': version, 'outcome': latest[2]})
         else:
@@ -4623,6 +4952,8 @@ def _review_outcomes(record, claims, github_get):
             event_id = hashlib.sha256(json.dumps(
                 identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:32]
             if any(event.get('event_id') == event_id for event in events):
+                if matched is not None:
+                    matched[event_id] = (number, version, 'REVIEW_BLOCKED')
                 outcomes.append({'source': 'REVIEWER', 'source_sha': head,
                                  'version': version, 'outcome': 'REVIEW_BLOCKED'})
     return outcomes
@@ -4972,9 +5303,9 @@ def _recorded_merge_lineage_close(record, store, task_id, pr_number, github_get)
             pr.get('merged') is not True or type(head) is not dict or
             head.get('sha') != published.get('head_sha')):
         return None
-    return _lineage_after_merge(
+    return _ack_merged_lineage(_lineage_after_merge(
         {'task_id': task_id, 'step': 'CLOSED', 'result': {'pr': number, 'recorded_merge': True},
-         'next': 'CLOSED', 'codes': [], 'acked': []}, store, task_id, record)
+         'next': 'CLOSED', 'codes': [], 'acked': []}, store, task_id, record), record, store)
 
 
 def _advance_refused(task_id, code):
@@ -5156,6 +5487,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         if type(lineage) is dict and lineage.get('state') == 'CLOSED':
             # D10f2 replay: an already merged, CLOSED member retries a failed roll-up.
             _lineage_after_merge(refused, store, task_id, record)
+            _ack_merged_lineage(refused, record, store)
         return refused
     if lineage_refusal is not None and not (
             type(lineage) is dict and lineage.get('state') == 'CLOSED'):
@@ -5228,8 +5560,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 extra['unknown_reason'] = 'REPAIR_OUTCOME_CHECK_FAILED'
         repair_claims.append(dict(claim, repair_state=repair_state, **extra))
     related['repair_claims'] = repair_claims
+    review_ids = {}
     try:
-        review_outcomes = _review_outcomes(record, _claims(record), get)
+        review_outcomes = _review_outcomes(record, _claims(record), get,
+                                           matched=review_ids)
         related['events'] = list(related['events']) + review_outcomes
     except Exception:
         # Advance may proceed from persisted reviewer events when GitHub is unavailable.
@@ -5253,16 +5587,14 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             closed = _lineage_after_merge(
                 {'task_id': task_id, 'step': 'CLOSED', 'result': None,
                  'next': 'CLOSED', 'codes': []}, store, task_id, record)
-            return _ack_consumed_events(
-                closed, record, store,
-                d6.get('result_head') if type(d6) is dict else None)
+            return _ack_consumed_events(closed, record, store, _durable_head(d6))
         except Exception as exc:
             return _ack_consumed_events(
                 {'task_id': task_id, 'step': 'REFUSED', 'result': None,
                  'next': 'REFUSED', 'codes': [_refusal(exc, 'completion_code') if
                      getattr(exc, 'completion_code', None) else
                      _refusal(exc, 'task_store_error_code')]}, record, store,
-                d6.get('result_head') if type(d6) is dict else None)
+                _durable_head(d6))
     if merge:
         if exception_merge:
             if type(executor_task) is not str or not executor_task:
@@ -5280,17 +5612,16 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     d6.get('recorded_result_head') != d6.get('result_head')):
                 return _ack_consumed_events(
                     _merge_refusal('OWNER_EXCEPTION_EXECUTOR_INVALID'),
-                    record, store,
-                    d6.get('result_head') if type(d6) is dict and type(d6.get('result_head')) is str else None)
+                    record, store, _durable_head(d6))
         if type(d6) is not dict or type(d6.get('result_head')) is not str:
             return _ack_consumed_events(_merge_refusal('MERGE_D6_UNAVAILABLE'),
                                         record, store, None)
         if d6.get('dirty') is True or d6.get('state') == 'DIRTY':
             return _ack_consumed_events(_merge_refusal('MERGE_D6_NOT_CLEAN'),
-                                        record, store, d6['result_head'])
+                                        record, store, _durable_head(d6))
         if d6.get('recorded_result_head') != d6['result_head']:
             return _ack_consumed_events(_merge_refusal('MERGE_STALE_HEAD'),
-                                        record, store, d6['result_head'])
+                                        record, store, _durable_head(d6))
         replay = _stored_merge_replay(record, number, d6['result_head'], pr)
         if replay is not None:
             # A stored MERGED attempt whose PR GitHub reports merged at that head:
@@ -5299,7 +5630,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # retried. lineage_close_merged is idempotent.
             replay.update(task_id=task_id, next=replay['step'])
             _lineage_after_merge(replay, store, task_id, record)
-            return _ack_consumed_events(replay, record, store, d6['result_head'])
+            return _ack_consumed_events(replay, record, store, _durable_head(d6),
+                                        review_ids)
         merge_result = _merge_once(store=store, record=record, number=number,
             head=d6['result_head'], pr=pr, events=related['events'], github_get=get,
             gh_runner=_publish_run_gh if merge_gh_runner is None else merge_gh_runner,
@@ -5323,7 +5655,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         merge_result.update(task_id=task_id, next=merge_result['step'])
         if merge_result.get('step') == 'MERGED':
             _lineage_after_merge(merge_result, store, task_id, record, merged_now=True)
-        return _ack_consumed_events(merge_result, record, store, d6['result_head'])
+        return _ack_consumed_events(merge_result, record, store, _durable_head(d6),
+                                    review_ids)
     if type(d6) is dict and d6.get('state') == 'D6_BINDING_UNAVAILABLE':
         code = d6.get('code') if type(d6.get('code')) is str else 'D6_BINDING_UNAVAILABLE'
         return _ack_consumed_events(
@@ -5861,7 +6194,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         except Exception:
             return dict(result, task_id=task_id, step='REFUSED',
                         codes=['PUBLISH_PR_RECORD_FAILED'])
-        return dict(result, task_id=task_id, codes=codes)
+        # The new head is recorded: the results it superseded are consumed.
+        return _ack_after_publish(dict(result, task_id=task_id, codes=codes),
+                                  record, store, result['head'])
     elif step == 'DEVELOPER_ATTENTION':
         active_repair = next((item for item in reversed(related['repair_claims'])
                               if type(item) is dict and item.get('head_sha') ==
@@ -5918,5 +6253,4 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     if refusal_dict is not None:
         advance_result['review_refusal'] = refusal_dict
     return _ack_consumed_events(
-        advance_result, record, store,
-        d6.get('result_head') if type(d6) is dict else None)
+        advance_result, record, store, _durable_head(d6), review_ids)
