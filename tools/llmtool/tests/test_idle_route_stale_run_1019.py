@@ -137,7 +137,9 @@ class AgeLimitTests(_StaleCase):
     def test_other_routes_are_judged_as_before(self):
         task_id, _developer = self._stale()
         opencode, _developer = self._run('opencode')
-        self._assign('claude-developer', 'synthetic-d6-open')
+        # The route clock has advanced, so the assignment must be stamped at the
+        # same clock to stay live rather than expire before the view is read.
+        self._assign('claude-developer', 'synthetic-d6-open', now=self.clock[0])
         self._observation('agy', 'quota', 'FAIL')
         self.assertEqual(self._view(), {
             'idle': ['company-gw', 'gw-agent'],
@@ -150,7 +152,7 @@ class AgeLimitTests(_StaleCase):
 
     def test_an_assignment_or_quota_failure_does_not_hide_a_stale_run(self):
         task_id, _developer = self._stale('claude')
-        self._assign('claude-developer', 'synthetic-d6-open')
+        self._assign('claude-developer', 'synthetic-d6-open', now=self.clock[0])
         self._observation('claude-developer', 'quota', 'FAIL')
         self.assertEqual(self._view(), _stale_view('claude-developer', task_id))
 
