@@ -4772,13 +4772,10 @@ def _has_open_failure(task, source_sha, identities):
 
 
 def _needs_repair_proof(task, event):
-    """True for an earlier or repair Task's event that a head move cannot settle.
+    """True for an earlier or repair Task's remote-test event without a PASS receipt.
 
-    Review verdicts of such a Task are not identified here, so each one counts
-    as a possible failure.
+    A head move cannot settle it. Review verdicts follow _review_event_handled.
     """
-    if event.get('source') == 'REVIEWER':
-        return True
     return (event.get('source') in _REMOTE_TEST_EVENT_SOURCES and
             not _passing_remote_event(task, event))
 
@@ -4958,14 +4955,16 @@ def _consumed_lineage(result, record, store, head, closed, identities):
 
 
 def _ack_consumed_events(result, record, store, d6=None, identities=None,
-                         merged_closure=False):
+                         merged_closure=False, github_get=None):
     """Best-effort ACK of the completion events this advance step has handled.
 
     A CLOSED step, a durably recorded merge (``merged_closure`` or a MERGED
     step with a MERGED merge_attempt) handles every event of the lineage.
     Otherwise only an event whose action is recorded is acknowledged. A failed
     or doubtful acknowledgement leaves the event pending and adds ACK_SKIPPED.
-    Only events of this Task's own PM session are touched.
+    Only events of this Task's own PM session are touched. ``identities`` names
+    this Task's review events; those of an earlier or repair Task are read from
+    its own claims, with ``github_get`` for verdicts the record does not hold.
     """
     acked = []
     skipped = False
@@ -5008,6 +5007,7 @@ def _ack_consumed_events(result, record, store, d6=None, identities=None,
     for task_id, related in consumed.items():
         if related.get('pm_session_id') != session_id:
             continue  # another PM session's events are never touched
+        verdicts = None  # this Task's review identities, read once when needed
         events = related.get('completion_events', [])
         for event in events if type(events) is list else []:
             if not _open_event(event):
@@ -5018,8 +5018,18 @@ def _ack_consumed_events(result, record, store, d6=None, identities=None,
                         event['source_sha'] == head):
                     continue
                 try:
-                    unproven = (event['source_sha'] not in repaired and
-                                _needs_repair_proof(related, event))
+                    if event['source_sha'] in repaired:
+                        unproven = False
+                    elif event.get('source') == 'REVIEWER':
+                        if verdicts is None:
+                            verdicts = {}  # a failed read is not repeated
+                            verdicts = _review_outcomes(
+                                related, _claims(related),
+                                github_get or (lambda _path: None)).identities
+                        unproven = not _review_event_handled(
+                            related, event, head, verdicts, repaired)
+                    else:
+                        unproven = _needs_repair_proof(related, event)
                 except Exception:
                     unproven, skipped = True, True
                 if unproven:
@@ -5771,7 +5781,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                  'next': 'REFUSED', 'codes': [_refusal(exc, 'completion_code') if
                      getattr(exc, 'completion_code', None) else
                      _refusal(exc, 'task_store_error_code')]}, record, store,
-                d6, review_identities)
+                d6, review_identities, github_get=get)
     if merge:
         if exception_merge:
             if type(executor_task) is not str or not executor_task:
@@ -5796,10 +5806,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                                         record, store)
         if d6.get('dirty') is True or d6.get('state') == 'DIRTY':
             return _ack_consumed_events(_merge_refusal('MERGE_D6_NOT_CLEAN'),
-                                        record, store, d6, review_identities)
+                                        record, store, d6, review_identities,
+                                        github_get=get)
         if d6.get('recorded_result_head') != d6['result_head']:
             return _ack_consumed_events(_merge_refusal('MERGE_STALE_HEAD'),
-                                        record, store, d6, review_identities)
+                                        record, store, d6, review_identities,
+                                        github_get=get)
         replay = _stored_merge_replay(record, number, d6['result_head'], pr)
         if replay is not None:
             # A stored MERGED attempt whose PR GitHub reports merged at that head:
@@ -5808,7 +5820,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # retried. lineage_close_merged is idempotent.
             replay.update(task_id=task_id, next=replay['step'])
             _lineage_after_merge(replay, store, task_id, record)
-            return _ack_consumed_events(replay, record, store, d6, review_identities)
+            return _ack_consumed_events(replay, record, store, d6, review_identities,
+                                        github_get=get)
         merge_result = _merge_once(store=store, record=record, number=number,
             head=d6['result_head'], pr=pr, events=related['events'], github_get=get,
             gh_runner=_publish_run_gh if merge_gh_runner is None else merge_gh_runner,
@@ -5832,7 +5845,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         merge_result.update(task_id=task_id, next=merge_result['step'])
         if merge_result.get('step') == 'MERGED':
             _lineage_after_merge(merge_result, store, task_id, record, merged_now=True)
-        return _ack_consumed_events(merge_result, record, store, d6, review_identities)
+        return _ack_consumed_events(merge_result, record, store, d6, review_identities,
+                                    github_get=get)
     if type(d6) is dict and d6.get('state') == 'D6_BINDING_UNAVAILABLE':
         code = d6.get('code') if type(d6.get('code')) is str else 'D6_BINDING_UNAVAILABLE'
         return _ack_consumed_events(
@@ -6426,4 +6440,5 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                       'next': next_action, 'codes': codes}
     if refusal_dict is not None:
         advance_result['review_refusal'] = refusal_dict
-    return _ack_consumed_events(advance_result, record, store, d6, review_identities)
+    return _ack_consumed_events(advance_result, record, store, d6, review_identities,
+                                github_get=get)

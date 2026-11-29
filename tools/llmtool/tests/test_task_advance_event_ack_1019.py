@@ -146,7 +146,7 @@ UNAPPLIED = (OLD, frozenset())
 
 
 def run_ack(store, step='WAITING_REPAIR', *, snapshot=None, identities=None,
-            applied=APPLIED, **result):
+            applied=APPLIED, github_get=None, **result):
     value = dict({'step': step, 'codes': []}, **result)
     chain = ({'side_effect': applied} if isinstance(applied, Exception)
              else {'return_value': applied})
@@ -154,7 +154,55 @@ def run_ack(store, step='WAITING_REPAIR', *, snapshot=None, identities=None,
             patch.object(task_advance, '_applied_answer_starts', **chain):
         return task_advance._ack_consumed_events(
             value, store.get(TASK), store, d6() if snapshot is None else snapshot,
-            identities)
+            identities, github_get=github_get)
+
+
+CONTRACT = 'd' * 64
+
+
+def reviewed_claim(outcome, version=1, task_id=EARLIER, comment_id=0):
+    """One claim of task_id on START and the event ID its verdict records.
+
+    A PASS or FAIL claim is COMPLETED and holds its verdict text. A blocked
+    review stays DISPATCHED and holds none.
+    """
+    run_id = '2' * 32
+    value = claim(version=version, head=START)
+    if outcome == 'REVIEW_BLOCKED':
+        comment_id = None
+    else:
+        status = 'PASS' if outcome == 'REVIEW_PASS' else 'FAIL'
+        lines = [
+            f'<!-- activity: type=review_verdict actor=Codex target=PM status={status} -->',
+            f'Verdict: {status} | Version: v{version} | HEAD: {START}',
+            f'LLMTOOL-REVIEW-BINDING v1 task={task_id} run={run_id} '
+            f'contract={CONTRACT} head={START}',
+            'FORMAL SECURITY/FUNCTIONAL/QA ACCEPT' if status == 'PASS'
+            else 'Finding: the retry count is lost.']
+        value.update(state='COMPLETED', updated_at='2026-11-28T00:00:00Z',
+                     review_result={
+                         'task_id': task_id, 'run_id': run_id,
+                         'contract_digest': CONTRACT, 'head': START,
+                         'verdict': status, 'review_text': '\n'.join(lines) + '\n'})
+    identity = review_result.verdict_event_id(
+        task_id, run_id, START, version, outcome, comment_id)
+    return value, identity
+
+
+def reviewed_correction(*reviews, **earlier_changes):
+    """A correction from OLD over an earlier Task that was reviewed at START."""
+    earlier = task(
+        EARLIER, task_binding={'contract_digest': CONTRACT},
+        developer={'state': 'DEVELOPER_RESPONDED', 'source_sha': 'e' * 40,
+                   'provider_profile': 'claude'},
+        review_dispatch_claim=[value for value, _identity in reviews],
+        completion_events=[
+            dict(event(1, 'REVIEWER', START), event_id=identity)
+            for _value, identity in reviews],
+        **earlier_changes)
+    current = task(continues=EARLIER,
+                   developer={'state': 'DEVELOPER_RESPONDED', 'source_sha': OLD})
+    return Store(current, earlier)
 
 
 class RemoteTestEventTests(unittest.TestCase):
@@ -491,6 +539,104 @@ class LineageEventTests(unittest.TestCase):
         store = Store(current, earlier)
         self.assertEqual(run_ack(store)['acked'], [event_id(3)])
         self.assertEqual(store.states(EARLIER), ['PENDING', 'PENDING', 'ACKED'])
+
+    def test_a_correction_acks_an_earlier_pass_or_blocked_review_on_an_older_head(self):
+        for outcome in ('REVIEW_PASS', 'REVIEW_BLOCKED'):
+            with self.subTest(outcome=outcome):
+                review = reviewed_claim(outcome)
+                store = reviewed_correction(review)
+                result = run_ack(store, applied=UNAPPLIED, github_get=lambda _path: [])
+                self.assertEqual((result['acked'], result['codes']), ([review[1]], []))
+                self.assertEqual(store.states(EARLIER), ['ACKED'])
+                again = run_ack(store, applied=UNAPPLIED, github_get=lambda _path: [])
+                self.assertEqual((again['acked'], again['codes']), ([], []))
+
+    def test_a_correction_keeps_an_earlier_unresolved_or_unknown_review(self):
+        other_task = reviewed_claim('REVIEW_PASS', task_id=TASK)[1]
+        passed = reviewed_claim('REVIEW_PASS')[0]
+        cases = {
+            'unresolved failure': reviewed_claim('REVIEW_FAIL'),
+            'unknown event': (passed, event_id(7)),
+            'identity of another Task': (passed, other_task),
+        }
+        for name, review in cases.items():
+            with self.subTest(name):
+                store = reviewed_correction(review)
+                # No posted copy of the verdict names the event either.
+                with patch.object(task_advance, '_verified_posted_verdict_id',
+                                  return_value=None):
+                    result = run_ack(store, applied=UNAPPLIED,
+                                     github_get=lambda _path: [])
+                self.assertEqual((result['acked'], result['codes']), ([], []))
+                self.assertEqual(store.states(EARLIER), ['PENDING'])
+
+    def test_a_newer_recorded_verdict_supersedes_an_earlier_failure(self):
+        first = reviewed_claim('REVIEW_FAIL')
+        second = reviewed_claim('REVIEW_FAIL', version=2)
+        store = reviewed_correction(first, second)
+        self.assertEqual(run_ack(store, applied=UNAPPLIED)['acked'], [first[1]])
+        self.assertEqual(store.states(EARLIER), ['ACKED', 'PENDING'])
+
+    def test_an_earlier_pass_needs_a_verified_correction_of_this_session(self):
+        review = reviewed_claim('REVIEW_PASS')
+        for name, applied, changes, codes in (
+                ('not committed', (None, frozenset()), {}, []),
+                ('not verifiable', LLMToolError('chain refused'), {}, ['ACK_SKIPPED']),
+                ('other PM session', UNAPPLIED, {'pm_session_id': 'pm-other'}, [])):
+            with self.subTest(name):
+                store = reviewed_correction(review, **changes)
+                result = run_ack(store, applied=applied)
+                self.assertEqual((result['acked'], result['codes']), ([], codes))
+                self.assertEqual(store.states(EARLIER), ['PENDING'])
+
+    def test_an_unreadable_earlier_verdict_is_reported_and_read_once(self):
+        store = reviewed_correction(reviewed_claim('REVIEW_BLOCKED'),
+                                    reviewed_claim('REVIEW_BLOCKED', version=2))
+        reads = []
+
+        def unavailable(path):
+            reads.append(path)
+            raise LLMToolError('read refused')
+
+        result = run_ack(store, applied=UNAPPLIED, github_get=unavailable)
+        self.assertEqual((result['acked'], result['codes']), ([], ['ACK_SKIPPED']))
+        self.assertEqual(store.states(EARLIER), ['PENDING', 'PENDING'])
+        self.assertEqual(len(reads), 1)
+
+    def test_advance_reads_review_identities_from_the_earlier_task(self):
+        pr = {'number': 17, 'head': {'sha': HEAD}, 'merged': False}
+        for name, outcome, comment_id in (
+                ('stored verdict', 'REVIEW_PASS', 0),
+                ('posted comment', 'REVIEW_PASS', 77),
+                ('blocked review', 'REVIEW_BLOCKED', None)):
+            with self.subTest(name):
+                review = reviewed_claim(outcome, comment_id=comment_id)
+                store = reviewed_correction(review)
+
+                def get(_path):
+                    return []
+
+                with patch.object(task_advance, '_d6_snapshot', return_value=d6()), \
+                        patch.object(task_advance, '_pr_snapshot', return_value=pr), \
+                        patch.object(task_advance, 'decide',
+                                     return_value='WAITING_REPAIR'), \
+                        patch.object(task_advance, '_applied_answer_starts',
+                                     return_value=UNAPPLIED), \
+                        patch.object(task_advance, '_verified_posted_verdict_id',
+                                     return_value=77) as posted, \
+                        patch.object(task_advance.active_pm_inbox, 'ack',
+                                     side_effect=fake_ack):
+                    result = task_advance.advance(
+                        task_id=TASK, store=store, pr_number=17, github_get=get)
+                self.assertEqual(result['step'], 'WAITING_REPAIR')
+                self.assertEqual(result['acked'], [review[1]])
+                self.assertEqual(store.states(EARLIER), ['ACKED'])
+                if comment_id == 77:
+                    posted.assert_called_once()
+                    self.assertEqual(posted.call_args.args[0]['task_id'], EARLIER)
+                    self.assertIs(posted.call_args.args[2], get)
+                else:
+                    posted.assert_not_called()
 
     def test_an_unapplied_correction_takes_nothing_over(self):
         store = self.correction()
