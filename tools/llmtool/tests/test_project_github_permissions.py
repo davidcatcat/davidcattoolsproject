@@ -51,11 +51,11 @@ class ClassifyRepositoryPermissionsTests(unittest.TestCase):
                     AI_PERMISSION_EXCESSIVE,
                 )
 
-    def test_ai_missing_beats_excessive(self):
+    def test_ai_admin_true_is_reported_before_push_false(self):
         permissions = {"pull": True, "push": False, "admin": True}
         self.assertEqual(
             classify_repository_permissions(permissions, AI_ROLE),
-            AI_PERMISSION_MISSING,
+            AI_PERMISSION_EXCESSIVE,
         )
 
     def test_owner_passes_when_admin_and_push_are_true(self):
@@ -130,7 +130,7 @@ class ClassifyRepositoryPermissionsTests(unittest.TestCase):
             ({"pull": None, "push": True, "admin": False}, AI_ROLE),
             ({"pull": True, "push": ["push"], "admin": False}, AI_ROLE),
             ({"pull": True, "push": "yes", "admin": False}, AI_ROLE),
-            ({"admin": True, "push": True}, OWNER_ROLE),
+            ({"admin": True, "push": "true"}, OWNER_ROLE),
             ({"admin": 1, "push": True}, OWNER_ROLE),
             ({"admin": True, "push": 0}, OWNER_ROLE),
             ({"admin": "true", "push": True}, OWNER_ROLE),

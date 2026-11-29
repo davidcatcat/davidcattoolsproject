@@ -51,7 +51,8 @@ def classify_repository_permissions(permissions, role):
 
     * AI passes only when ``pull`` and ``push`` are true and ``admin`` is
       false; ``push`` false gives ``AI_PERMISSION_MISSING`` and ``admin``
-      true gives ``AI_PERMISSION_EXCESSIVE``.
+      true gives ``AI_PERMISSION_EXCESSIVE`` (an ``admin`` of true is
+      reported before a missing ``pull`` or ``push``).
     * Owner passes only when ``admin`` and ``push`` are true; otherwise
       ``OWNER_PERMISSION_MISSING``.
     * The classifier fails closed: a missing mapping, a missing flag or a
@@ -66,10 +67,10 @@ def classify_repository_permissions(permissions, role):
     if role == AI_ROLE:
         if _unclassifiable_flags(permissions, ("pull", "push", "admin")):
             return GITHUB_PERMISSIONS_UNVERIFIABLE
-        if not permissions["push"] or not permissions["pull"]:
-            return AI_PERMISSION_MISSING
         if permissions["admin"]:
             return AI_PERMISSION_EXCESSIVE
+        if not permissions["push"] or not permissions["pull"]:
+            return AI_PERMISSION_MISSING
         return PASS
     if _unclassifiable_flags(permissions, ("admin", "push")):
         return GITHUB_PERMISSIONS_UNVERIFIABLE
