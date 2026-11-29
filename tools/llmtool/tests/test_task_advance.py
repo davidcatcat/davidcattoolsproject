@@ -1395,7 +1395,7 @@ class TaskAdvanceTests(unittest.TestCase):
         self.assertEqual(result['result'], {'repair_task_id': 'repair-1'})
 
     def test_advance_acks_only_superseded_events_and_is_idempotent(self):
-        old_event = {'event_id': 'a' * 32, 'source': 'REVIEWER',
+        old_event = {'event_id': 'a' * 32, 'source': 'DIRECT_D6_DEVELOPER',
                      'source_sha': 'b' * 40, 'state': 'PM_CONSUMED'}
         record = base_record(pm_session_id='pm-session', completion_events=[old_event])
         class Store:
@@ -1519,7 +1519,7 @@ class TaskAdvanceTests(unittest.TestCase):
         self.assertEqual(merge_event['state'], 'ACKED')
 
     def test_advance_ack_failure_adds_code_without_changing_step(self):
-        event = {'event_id': 'a' * 32, 'source': 'REVIEWER',
+        event = {'event_id': 'a' * 32, 'source': 'DIRECT_D6_DEVELOPER',
                  'source_sha': 'b' * 40, 'state': 'PM_CONSUMED'}
         record = base_record(pm_session_id='pm-session', completion_events=[event])
         class Store:

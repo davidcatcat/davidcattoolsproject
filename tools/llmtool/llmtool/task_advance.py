@@ -4613,7 +4613,7 @@ def _completion_consumed_pass(record, head, version, identities):
 
 
 def _review_verdict_handled(record, event_id, head, identities):
-    """The claim-version rule for one review verdict event on the current head.
+    """The claim-version rule for one review verdict event on its own head.
 
     A PASS is handled once completion consumed that claim's PASS. A blocked review is
     handled once a newer claim on the head is dispatched or completed, and a
@@ -4640,26 +4640,54 @@ def _review_verdict_handled(record, event_id, head, identities):
                for other_id, other in identities.items())
 
 
+def _review_event_handled(record, event, head, identities, repaired_heads):
+    """Whether the action for one review verdict event is durably recorded.
+
+    On the current head the claim-version rule decides. After the head moved,
+    the event must name its verdict on a formal claim: a PASS or blocked review
+    then needs no repair, but a FAIL is handled only by a verified repair result
+    that moved the head away from it, or by a newer recorded verdict on its
+    head. A head move alone, or an unrecognised event, proves nothing.
+    """
+    event_id, source_sha = event.get('event_id'), event.get('source_sha')
+    if head is None:
+        return False
+    if source_sha == head:
+        return _review_verdict_handled(record, event_id, source_sha, identities)
+    identity = identities.get(event_id)
+    if identity is None or identity[0] != source_sha:
+        return False
+    _head, version, outcome = identity
+    if not any(claim.get('version') == version
+               for claim in _formal_claims_at(record, source_sha)):
+        return False
+    if outcome in ('REVIEW_PASS', 'REVIEW_BLOCKED'):
+        return True
+    return outcome == 'REVIEW_FAIL' and (
+        source_sha in repaired_heads or
+        _review_verdict_handled(record, event_id, source_sha, identities))
+
+
 def _event_handled(record, event, head, identities, repaired_heads):
     """Whether the action for one event of an open Task is durably recorded.
 
-    head is the durable result head or None. A passing remote test is handled by
-    a formal review claim on its head, or once the head moved. A failing,
-    timed-out or unproven remote test is handled only after a repair result
-    moved the head away from it.
+    head is the durable result head or None. Review events follow
+    _review_event_handled. A passing remote test is handled by a formal review
+    claim on its head, or once the head moved. A failing, timed-out or unproven
+    remote test is handled only after a repair result moved the head away from
+    it. Any other event is handled once the head moved.
     """
     source_sha = event.get('source_sha')
     if not _is_sha(source_sha):
         return False
+    if event.get('source') == 'REVIEWER':
+        return _review_event_handled(record, event, head, identities, repaired_heads)
     moved = head is not None and source_sha != head
     if event.get('source') in _REMOTE_TEST_EVENT_SOURCES:
         if _passing_remote_event(record, event):
             return moved or bool(_formal_claims_at(record, source_sha))
         return moved and source_sha in repaired_heads
-    if moved:
-        return True
-    return (event.get('source') == 'REVIEWER' and source_sha == head and
-            _review_verdict_handled(record, event.get('event_id'), head, identities))
+    return moved
 
 
 def _applied_answer_starts(task, store, head):
@@ -4723,13 +4751,36 @@ def _has_open_action_event(task, head):
                for event in (events if type(events) is list else []))
 
 
-def _has_open_failed_test(task, source_sha):
-    """True when a remote-test event without a PASS receipt waits on this head."""
+def _has_open_failure(task, source_sha, identities):
+    """True when a failure that needs a repair result waits on this head.
+
+    That is a remote-test event without a PASS receipt, or an event recognised
+    as a review FAIL.
+    """
     events = task.get('completion_events')
-    return any(_open_event(event) and event.get('source') in _REMOTE_TEST_EVENT_SOURCES and
-               event.get('source_sha') == source_sha and
-               not _passing_remote_event(task, event)
-               for event in (events if type(events) is list else []))
+    for event in events if type(events) is list else []:
+        if not _open_event(event) or event.get('source_sha') != source_sha:
+            continue
+        if event.get('source') in _REMOTE_TEST_EVENT_SOURCES:
+            if not _passing_remote_event(task, event):
+                return True
+        elif event.get('source') == 'REVIEWER':
+            identity = identities.get(event['event_id'])
+            if identity is not None and identity[2] == 'REVIEW_FAIL':
+                return True
+    return False
+
+
+def _needs_repair_proof(task, event):
+    """True for an earlier or repair Task's event that a head move cannot settle.
+
+    Review verdicts of such a Task are not identified here, so each one counts
+    as a possible failure.
+    """
+    if event.get('source') == 'REVIEWER':
+        return True
+    return (event.get('source') in _REMOTE_TEST_EVENT_SOURCES and
+            not _passing_remote_event(task, event))
 
 
 def _correction_moved(task, head):
@@ -4781,7 +4832,7 @@ def _takes_over(current, successor, earlier, store):
         type(developer) is dict and developer.get('source_sha') == result_head)
 
 
-def _consumed_lineage(result, record, store, head, closed):
+def _consumed_lineage(result, record, store, head, closed, identities):
     """The repair and earlier Tasks whose handled events this step may acknowledge.
 
     Returns (records by Task ID, heads a repair result moved away from, doubt).
@@ -4840,7 +4891,7 @@ def _consumed_lineage(result, record, store, head, closed):
                     value = read(other['repair_task_id'])
                     if value is not None:
                         group[other['repair_task_id']] = value
-            waiting = (_has_open_failed_test(owner, failed_head) or
+            waiting = (_has_open_failure(owner, failed_head, identities) or
                        any(_has_open_action_event(item, head) for item in group.values()))
             if waiting and failed_head in applied()[1]:
                 answered.add(failed_head)
@@ -4864,9 +4915,13 @@ def _consumed_lineage(result, record, store, head, closed):
             taken[earlier_id] = earlier
             take_repairs(earlier, True, taken)
             successor = earlier
-        if closed or (any(_has_open_action_event(item, head) for item in taken.values()) and
-                      applied()[0] == record['developer']['source_sha']):
+        if closed:
             consumed.update(taken)
+        elif (any(_has_open_action_event(item, head) for item in taken.values()) and
+              applied()[0] == record['developer']['source_sha']):
+            consumed.update(taken)
+            # The correction's own verified answer moved the head from its start.
+            repaired.add(record['developer']['source_sha'])
     # #1886: a PM continuation repair on this D6 is not a repair claim.
     executor = _completion_executor(record)
     if executor is not None and (closed or head is not None):
@@ -4879,7 +4934,7 @@ def _consumed_lineage(result, record, store, head, closed):
             moved = not closed and _correction_moved(member, head)
             if moved:
                 start = member['developer']['source_sha']
-                moved = ((_has_open_failed_test(record, start) or
+                moved = ((_has_open_failure(record, start, identities) or
                           _has_open_action_event(member, head)) and
                          start in applied()[1])
                 if moved:
@@ -4896,6 +4951,9 @@ def _consumed_lineage(result, record, store, head, closed):
             consumed[root['task_id']] = parent
             take_repairs(parent, True, consumed)
     consumed.pop(own_id, None)
+    if verified:
+        # Every committed repair of the verified chain, whichever event read it.
+        repaired |= verified[0][1]
     return consumed, repaired, bool(doubts)
 
 
@@ -4926,7 +4984,7 @@ def _ack_consumed_events(result, record, store, d6=None, identities=None,
     consumed, repaired = {}, set()
     try:
         consumed, repaired, skipped = _consumed_lineage(
-            result, latest_record, store, head, closed)
+            result, latest_record, store, head, closed, identities or {})
     except Exception:
         skipped = True
     session_id = latest_record.get('pm_session_id')
@@ -4954,10 +5012,18 @@ def _ack_consumed_events(result, record, store, d6=None, identities=None,
         for event in events if type(events) is list else []:
             if not _open_event(event):
                 continue
-            if not closed and (event.get('source') not in _ACTION_EVENT_SOURCES or
-                               not _is_sha(event.get('source_sha')) or
-                               event['source_sha'] == head):
-                continue
+            if not closed:
+                if (event.get('source') not in _ACTION_EVENT_SOURCES or
+                        not _is_sha(event.get('source_sha')) or
+                        event['source_sha'] == head):
+                    continue
+                try:
+                    unproven = (event['source_sha'] not in repaired and
+                                _needs_repair_proof(related, event))
+                except Exception:
+                    unproven, skipped = True, True
+                if unproven:
+                    continue
             targets.append((task_id, event))
     for task_id, event in targets:
         if type(session_id) is not str:

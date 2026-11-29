@@ -313,6 +313,103 @@ class ReviewEventTests(unittest.TestCase):
                     run_ack(store, identities=identities)['acked'], expected)
                 self.assertEqual(store.states()[1], 'PENDING')
 
+    @staticmethod
+    def moved_failure(**changes):
+        """A review FAIL on a head the Task has since moved away from."""
+        changes.setdefault('review_dispatch_claim', [claim(head=OLD)])
+        return task(completion_events=[event(1, 'REVIEWER', OLD)], **changes)
+
+    def test_a_head_move_alone_keeps_an_unresolved_failure(self):
+        failed = {event_id(1): (OLD, 1, 'REVIEW_FAIL')}
+        unchanged = {'state': 'BLOCKED', 'error_code': 'CLAUDE_NO_CHANGES',
+                     'source_sha': OLD}
+        repair = {'review_repair_claims': [repair_claim()]}
+        cases = (
+            ('no repair', Store(self.moved_failure()), APPLIED, []),
+            # For example only a clean main merge moved the recorded head.
+            ('answer not applied', Store(self.moved_failure(**repair), repair_task()),
+             UNAPPLIED, []),
+            ('answered without a change', Store(
+                self.moved_failure(**repair), repair_task(developer=unchanged)),
+             APPLIED, []),
+            ('chain not verifiable', Store(self.moved_failure(**repair), repair_task()),
+             LLMToolError('chain refused'), ['ACK_SKIPPED']),
+        )
+        for name, store, applied, codes in cases:
+            with self.subTest(name):
+                result = run_ack(store, identities=failed, applied=applied)
+                self.assertEqual((result['acked'], result['codes']), ([], codes))
+                self.assertEqual(store.states(), ['PENDING'])
+
+    def test_a_moved_failure_needs_its_identity_on_a_formal_claim(self):
+        failed = (OLD, 1, 'REVIEW_FAIL')
+        cases = (
+            ('unrecognised event', [claim(head=OLD)], None),
+            ('other version', [claim(head=OLD)], (OLD, 2, 'REVIEW_FAIL')),
+            ('other head', [claim(head=OLD)], (HEAD, 1, 'REVIEW_FAIL')),
+            ('claim on another head', [claim()], failed),
+            ('claim not dispatched', [claim(head=OLD, state='UNKNOWN')], failed),
+        )
+        for name, claims, identity in cases:
+            with self.subTest(name):
+                store = Store(self.moved_failure(
+                    review_dispatch_claim=claims,
+                    review_repair_claims=[repair_claim()]), repair_task())
+                identities = {} if identity is None else {event_id(1): identity}
+                self.assertEqual(run_ack(store, identities=identities)['acked'], [])
+                self.assertEqual(store.states(), ['PENDING'])
+
+    def test_an_applied_review_repair_handles_the_failure_without_its_own_event(self):
+        store = Store(self.moved_failure(review_repair_claims=[repair_claim()]),
+                      repair_task())
+        result = run_ack(store, identities={event_id(1): (OLD, 1, 'REVIEW_FAIL')})
+        self.assertEqual((result['acked'], result['codes']), ([event_id(1)], []))
+
+    def test_a_continuation_repair_handles_the_failure_only_once_applied(self):
+        identities = {event_id(1): (OLD, 1, 'REVIEW_FAIL')}
+        member = repair_task()
+        store = Store(self.moved_failure(), member)
+        with patch.object(task_submission_cli, '_continuation_repair_members',
+                          return_value=[member]):
+            self.assertEqual(run_ack(store, identities=identities,
+                                     applied=UNAPPLIED)['acked'], [])
+            self.assertEqual(run_ack(store, identities=identities)['acked'],
+                             [event_id(1)])
+
+    def test_a_moved_pass_or_blocked_review_needs_no_repair(self):
+        for outcome in ('REVIEW_PASS', 'REVIEW_BLOCKED'):
+            with self.subTest(outcome=outcome):
+                store = Store(self.moved_failure())
+                result = run_ack(store, identities={event_id(1): (OLD, 1, outcome)})
+                self.assertEqual(result['acked'], [event_id(1)])
+
+    def test_a_moved_failure_is_superseded_by_a_newer_recorded_verdict(self):
+        store = Store(task(
+            review_dispatch_claim=[claim(head=OLD), claim(version=2, head=OLD)],
+            completion_events=[event(1, 'REVIEWER', OLD), event(2, 'REVIEWER', OLD)]))
+        identities = {event_id(1): (OLD, 1, 'REVIEW_FAIL'),
+                      event_id(2): (OLD, 2, 'REVIEW_FAIL')}
+        self.assertEqual(run_ack(store, identities=identities)['acked'], [event_id(1)])
+        self.assertEqual(store.states(), ['ACKED', 'PENDING'])
+
+    def test_advance_passes_review_identities_to_a_moved_failure(self):
+        store = Store(self.moved_failure(review_repair_claims=[repair_claim()]),
+                      repair_task())
+        outcomes = task_advance._ReviewOutcomes()
+        outcomes.identities[event_id(1)] = (OLD, 1, 'REVIEW_FAIL')
+        pr = {'number': 17, 'head': {'sha': HEAD}, 'merged': False}
+        with patch.object(task_advance, '_d6_snapshot', return_value=d6()), \
+                patch.object(task_advance, '_pr_snapshot', return_value=pr), \
+                patch.object(task_advance, '_review_outcomes', return_value=outcomes), \
+                patch.object(task_advance, 'decide', return_value='WAITING_REPAIR'), \
+                patch.object(task_advance, '_applied_answer_starts',
+                             return_value=APPLIED), \
+                patch.object(task_advance.active_pm_inbox, 'ack', side_effect=fake_ack):
+            result = task_advance.advance(
+                task_id=TASK, store=store, pr_number=17, github_get=lambda _path: [])
+        self.assertEqual(result['step'], 'WAITING_REPAIR')
+        self.assertEqual(result['acked'], [event_id(1)])
+
     def test_review_outcomes_name_the_recognised_event(self):
         record = task(review_dispatch_claim=[claim()])
         blocked = review_result.verdict_event_id(
@@ -383,6 +480,17 @@ class LineageEventTests(unittest.TestCase):
         self.assertEqual(run_ack(store)['acked'], [event_id(1), event_id(2)])
         self.assertEqual(store.states(EARLIER),
                          ['ACKED', 'ACKED', 'PENDING', 'PENDING'])
+
+    def test_a_correction_keeps_failures_on_a_head_it_did_not_repair(self):
+        # The head moved past START, but not by a verified result from START.
+        earlier = task(EARLIER, completion_events=[
+            event(1, 'REVIEWER', START), event(2, 'EC2_REMOTE_TEST', START),
+            event(3, 'DIRECT_D6_DEVELOPER', START)])
+        current = task(continues=EARLIER,
+                       developer={'state': 'DEVELOPER_RESPONDED', 'source_sha': OLD})
+        store = Store(current, earlier)
+        self.assertEqual(run_ack(store)['acked'], [event_id(3)])
+        self.assertEqual(store.states(EARLIER), ['PENDING', 'PENDING', 'ACKED'])
 
     def test_an_unapplied_correction_takes_nothing_over(self):
         store = self.correction()
@@ -505,7 +613,7 @@ class FailClosedTests(unittest.TestCase):
         self.assertEqual(store.states(REPAIR), ['PENDING'])
 
     def test_a_failed_ack_is_reported_and_a_repeat_is_idempotent(self):
-        store = Store(task(completion_events=[event(1, 'REVIEWER', OLD)]))
+        store = Store(task(completion_events=[event(1, 'DIRECT_D6_DEVELOPER', OLD)]))
         before = copy.deepcopy(store.records[TASK]['completion_events'][0])
         store.refused.add(event_id(1))
         failed = run_ack(store)
