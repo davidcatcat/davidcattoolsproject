@@ -28,7 +28,9 @@ keep changing during every scan attempt, the view carries one fixed
 
 A pending or dispatching run of a Task that is not abandoned is stale once it is
 older than twice its own recorded timeout, counted from the Developer record's
-creation time. A run whose creation time or timeout is missing or invalid cannot
+creation time. The same limit covers an outcome-unknown run that is not
+abandoned and whose cleanup is not confirmed, so such a run cannot hold its
+route forever. A run whose creation time or timeout is missing or invalid cannot
 be shown to be within that limit, so it is treated the same. An allowed route
 with such a run is ``unknown``, whatever else holds it, and ``stale_runs`` names
 it with ``IDLE_ROUTES_STALE_RUN`` and those Task IDs (the field is present only
@@ -69,6 +71,7 @@ _UTC_SECONDS = '%Y-%m-%dT%H:%M:%SZ'
 _NOT_ALLOWED_REASONS = frozenset(('OWNER_PAUSED', 'OWNER_ASSIGNMENT_REQUIRED'))
 _RUNNING_STATES = frozenset(('DEVELOPER_PENDING', 'DEVELOPER_DISPATCHING'))
 _OUTCOME_UNKNOWN = 'DEVELOPER_OUTCOME_UNKNOWN'
+_AGED_STATES = _RUNNING_STATES | frozenset((_OUTCOME_UNKNOWN,))
 _FINISHED_STATES = frozenset((
     'DEVELOPER_RESPONDED', 'DEVELOPER_UNAVAILABLE', 'DEVELOPER_OUTPUT_REJECTED', 'BLOCKED'))
 _GW_AGENT_FACTS = ('state', 'error_code', 'created_at')
@@ -134,7 +137,7 @@ def _age_limit(developer):
 def _summarize(record):
     """(route holding a non-terminal run or None, gw-agent Developer facts or None,
     ((route, finished-run identity or None), ...), the ``_age_limit`` of a
-    pending or dispatching run that holds the route, else None).
+    pending, dispatching or outcome-unknown run that holds the route, else None).
 
     Raises on any shape it cannot judge.
     """
@@ -165,7 +168,7 @@ def _summarize(record):
     finished = _handed_off_runs(record, developer)
     if not live:
         finished += ((route, _run_identity(record, developer, route)),)
-    age = _age_limit(developer) if live and state in _RUNNING_STATES else None
+    age = _age_limit(developer) if live and state in _AGED_STATES else None
     return route if live else None, facts, finished, age
 
 
@@ -182,7 +185,7 @@ def _route_runs(finished):
 def _scan_pass(store, memo):
     """One pass: (record keys taken before use, busy routes and their Task IDs,
     gw-agent facts by Task ID, finished-run identities by route, (route, age
-    limit) of each pending or dispatching run by Task ID)."""
+    limit) of each pending, dispatching or outcome-unknown run by Task ID)."""
     keys, busy, gw_agent, finished, running = {}, {}, {}, {}, {}
     directory = None
     try:
@@ -226,8 +229,8 @@ def _unchanged(store, keys):
 
 def _scan_records(store, memo):
     """(busy routes and their Task IDs, gw-agent facts by Task ID, finished-run
-    identities by route, pending or dispatching runs by Task ID) over every Task
-    of every PM session.
+    identities by route, pending, dispatching or outcome-unknown runs by Task ID)
+    over every Task of every PM session.
 
     A pass counts only when no Task was added, removed or changed up to its
     final check, so a summary of a replaced record is never used. Raises when
