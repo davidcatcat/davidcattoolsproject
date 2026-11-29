@@ -33,7 +33,8 @@ def _is_invalid_scope_name(name):
 def parse_oauth_scopes(raw_value):
     """Return the set of scope names held by the raw X-OAuth-Scopes value.
 
-    Names are separated by commas with optional spaces, an empty value
+    Names are separated by commas with optional spaces; only space
+    characters (U+0020) around the commas are removed, an empty value
     means no scopes, and duplicates collapse into one. A value that is not
     a string, or a scope name that is empty after trimming or that contains
     whitespace or control characters, refuses
@@ -45,7 +46,7 @@ def parse_oauth_scopes(raw_value):
         return set()
     scopes = set()
     for raw_name in raw_value.split(","):
-        name = raw_name.strip()
+        name = raw_name.strip(" ")
         if name == "" or _is_invalid_scope_name(name):
             raise GitHubOAuthScopesError(GitHubOAuthScopesError.code)
         scopes.add(name)
@@ -56,6 +57,9 @@ def denied_scopes(scopes, deny_list):
     """Return the names in the parsed ``scopes`` set that are on ``deny_list``.
 
     The deny list is always supplied by the caller; this module defines no
-    deny list of its own.
+    deny list of its own. It is materialised once, so a one-shot iterable
+    such as a generator is consumed exactly once and a later scope name can
+    never see an empty deny list.
     """
-    return {name for name in scopes if name in set(deny_list)}
+    denied = set(deny_list)
+    return {name for name in scopes if name in denied}

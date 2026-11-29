@@ -55,6 +55,17 @@ class GitHubOAuthScopesTests(unittest.TestCase):
             "repo, bad\rscore",
             "repo, bad\xa0scope",
             "repo, bad\u2007scope",
+            # Only spaces (U+0020) around the commas are trimmed; a tab,
+            # CR, LF, FF or the file separators U+001C to U+001F at the
+            # edge of a name is not a space and must refuse.
+            "repo\t",
+            "repo\n",
+            "repo\r",
+            "repo\x0b",
+            "repo\x0c",
+            "\x1crepo",
+            "repo\x1f",
+            "repo\x85,user",
         ):
             with self.subTest(value=value):
                 with self.assertRaises(GitHubOAuthScopesError) as caught:
@@ -92,6 +103,11 @@ class GitHubOAuthScopesTests(unittest.TestCase):
     def test_denied_scopes_with_empty_list_is_empty(self):
         scopes = parse_oauth_scopes("repo")
         self.assertEqual(denied_scopes(scopes, []), set())
+
+    def test_denied_scopes_accepts_a_one_shot_iterable(self):
+        scopes = parse_oauth_scopes("repo, user:email")
+        deny_list = (name for name in ("user:email", "gist"))
+        self.assertEqual(denied_scopes(scopes, deny_list), {"user:email"})
 
     def test_denied_scopes_on_empty_scopes_is_empty(self):
         self.assertEqual(denied_scopes(parse_oauth_scopes(""), ["gist"]), set())
