@@ -4576,21 +4576,46 @@ def _passing_remote_event(record, event):
     return False
 
 
-def _review_completion_recorded(record, head):
-    """True once Task completion durably recorded the reviewed result at head."""
+def _completion_consumed_pass(record, head, version, identities):
+    """True once Task completion durably recorded the PASS of this claim version.
+
+    Completion must hold the reviewed result at head and name this claim's
+    Reviewer Task. It records no version, so every older claim on the head by
+    that Reviewer Task must have a recorded verdict that is not a PASS;
+    otherwise the completion may belong to the older claim.
+    """
     completion = record.get('completion')
     evidence = completion.get('evidence') if type(completion) is dict else None
     review_ci = evidence.get('review_pr_ci') if type(evidence) is dict else None
     result = evidence.get('result') if type(evidence) is dict else None
-    return (type(review_ci) is dict and review_ci.get('stage') != 'EXECUTOR_RESULT' and
+    if not (type(review_ci) is dict and review_ci.get('stage') != 'EXECUTOR_RESULT' and
             completion.get('state') == 'PM_EVIDENCE_READY' and
-            type(result) is dict and result.get('result_head') == head)
+            type(result) is dict and result.get('result_head') == head):
+        return False
+    claims = _formal_claims_at(record, head)
+    own = [claim for claim in claims if claim.get('version') == version]
+    reviewer = own[0].get('reviewer_task') if len(own) == 1 else None
+    if type(reviewer) is not str or completion.get('reviewer_task_id') != reviewer:
+        return False
+    for claim in claims:
+        other = claim.get('version')
+        if claim.get('reviewer_task') != reviewer:
+            continue
+        if type(other) is not int:
+            return False
+        if other >= version:
+            continue
+        outcomes = {identity[2] for identity in identities.values()
+                    if identity[0] == head and identity[1] == other}
+        if not outcomes or 'REVIEW_PASS' in outcomes:
+            return False
+    return True
 
 
 def _review_verdict_handled(record, event_id, head, identities):
     """The claim-version rule for one review verdict event on the current head.
 
-    A PASS is handled once completion recorded the head. A blocked review is
+    A PASS is handled once completion consumed that claim's PASS. A blocked review is
     handled once a newer claim on the head is dispatched or completed, and a
     PASS or FAIL once a newer claim's own PASS or FAIL verdict is recorded. The
     newest FAIL stays pending: its repair, or a retry of it, still reads it.
@@ -4601,7 +4626,8 @@ def _review_verdict_handled(record, event_id, head, identities):
     _head, version, outcome = identity
     if type(version) is not int:
         return False
-    if outcome == 'REVIEW_PASS' and _review_completion_recorded(record, head):
+    if (outcome == 'REVIEW_PASS' and
+            _completion_consumed_pass(record, head, version, identities)):
         return True
     newer = {claim['version'] for claim in _formal_claims_at(record, head)
              if type(claim.get('version')) is int and claim['version'] > version}
@@ -4636,8 +4662,82 @@ def _event_handled(record, event, head, identities, repaired_heads):
             _review_verdict_handled(record, event.get('event_id'), head, identities))
 
 
+def _applied_answer_starts(task, store, head):
+    """The recorded Developer answers verified as committed in the D6 up to head.
+
+    Returns (start of the Task's own answer or None, start heads of the repair
+    results that moved the head). It is the Task-bound D6 chain check of task complete:
+    each answer must match the commits from its start. A repair that committed
+    nothing, also one followed only by clean main merges, gives no start. A
+    chain that cannot be verified raises. Never writes.
+    """
+    developer = task['developer']
+    completion = task['completion']
+    evidence = completion['evidence']
+    executor = completion['executor_task_id']
+    source_sha = developer['source_sha']
+    root = evidence['root']
+    main_sha = task_completion.read_authenticated_main_sha()
+    if not task_completion.ensure_main_commit(root, main_sha):
+        raise LLMToolError('trusted main commit is unavailable')
+    segments = task_submission_cli._completion_repair_artifact_segments(
+        task, store, executor_task=executor, common_dir=evidence['common_dir'],
+        root=root, branch=evidence['branch'], source_sha=source_sha,
+        trusted_base_sha=main_sha)
+    kwargs = dict(
+        task_id=executor, expected_common_dir=evidence['common_dir'],
+        expected_root=root, expected_branch=evidence['branch'],
+        source_sha=source_sha, task_binding=task['task_binding'],
+        expected_agent=evidence.get('executor_identity'),
+        expected_session_ref=evidence.get('executor_session_ref'),
+        expected_native_session_id=evidence.get('executor_native_session_id'),
+        write_paths=developer['write_paths'], trusted_base_sha=main_sha)
+    if segments is None:
+        chain = task_submission_cli._stacked_chain(task, store)
+        if type(chain) is list:
+            kwargs['stacked_chain'] = chain
+    else:
+        kwargs['artifact_segments'] = segments
+    own = source_sha
+    if task_submission_cli._binds_no_artifact(task):
+        claude_result = developer.get('claude_result')
+        verified = task_completion.collect_claude_result(
+            claude_result=claude_result, **kwargs)
+        if claude_result['head_sha'] == source_sha:
+            own = None  # the recorded result committed nothing
+    else:
+        verified = task_completion.collect_executor_result(
+            artifact=developer.get('artifact'),
+            artifact_sha256=developer.get('artifact_sha256'), **kwargs)
+    if verified['result_head'] != head:
+        raise LLMToolError('verified result head differs from the D6 head')
+    repairs = {segment[2] for segment in (segments or [])[1:] if segment[2] != segment[3]}
+    return own, frozenset(repairs)
+
+
+def _has_open_action_event(task, head):
+    """True when this earlier or repair Task holds an event a head move can settle."""
+    events = task.get('completion_events')
+    return any(_open_event(event) and event.get('source') in _ACTION_EVENT_SOURCES and
+               event.get('source_sha') != head
+               for event in (events if type(events) is list else []))
+
+
+def _has_open_failed_test(task, source_sha):
+    """True when a remote-test event without a PASS receipt waits on this head."""
+    events = task.get('completion_events')
+    return any(_open_event(event) and event.get('source') in _REMOTE_TEST_EVENT_SOURCES and
+               event.get('source_sha') == source_sha and
+               not _passing_remote_event(task, event)
+               for event in (events if type(events) is list else []))
+
+
 def _correction_moved(task, head):
-    """True when this Task's recorded answer moved the head past its own start."""
+    """True when this Task answered and the head is past its own start.
+
+    This alone does not prove the answer caused the move; see
+    _applied_answer_starts.
+    """
     developer = task.get('developer')
     start = developer.get('source_sha') if type(developer) is dict else None
     return (head is not None and _is_sha(start) and start != head and
@@ -4678,13 +4778,25 @@ def _consumed_lineage(result, record, store, head, closed):
     """The repair and earlier Tasks whose handled events this step may acknowledge.
 
     Returns (records by Task ID, heads a repair result moved away from, doubt).
-    An open Task consumes a repair once its answer moved the durable head, and a
-    correction consumes the Tasks it took over once its own answer moved the
-    head. A closed lineage consumes all of them. A record that cannot be read as
-    itself is doubt: nothing of it is acknowledged. Never writes.
+    An open Task consumes a repair once its answer is verified as the commits
+    that moved the durable head, and a correction consumes the Tasks it took
+    over once its own answer is verified so. A closed lineage consumes all of
+    them. A record that cannot be read as itself, or a chain that cannot be
+    verified, is doubt: nothing of it is acknowledged. Never writes.
     """
     consumed, repaired, doubts = {}, set(), []
     own_id = record.get('task_id')
+    verified = []
+
+    def applied():
+        # Read the D6 chain once, and only when an open event depends on it.
+        if not verified:
+            try:
+                verified.append(_applied_answer_starts(record, store, head))
+            except Exception:
+                doubts.append(own_id)
+                verified.append((None, frozenset()))
+        return verified[0]
 
     def read(task_id):
         try:
@@ -4696,36 +4808,41 @@ def _consumed_lineage(result, record, store, head, closed):
             return None
         return value
 
-    def take(task_id):
-        value = read(task_id)
-        if value is not None:
-            consumed[task_id] = value
-
-    def take_repairs(owner, everything):
+    def take_repairs(owner, everything, into):
         claims = owner.get('review_repair_claims')
         claims = [claim for claim in (claims if type(claims) is list else [])
                   if type(claim) is dict and _is_record_id(claim.get('repair_task_id'))]
         answered = set()
         for claim in claims:
             if everything:
-                take(claim['repair_task_id'])
+                value = read(claim['repair_task_id'])
+                if value is not None:
+                    into[claim['repair_task_id']] = value
                 continue
             failed_head = claim.get('head_sha')
             if (head is None or claim.get('state') != 'DISPATCHED' or
                     not _is_sha(failed_head) or failed_head == head):
                 continue
             repair = read(claim['repair_task_id'])
-            if repair is not None and derive_repair_state(repair) == 'RESPONDED':
+            if repair is None or derive_repair_state(repair) != 'RESPONDED':
+                continue
+            group = {claim['repair_task_id']: repair}
+            for other in claims:
+                # A claim replaced by the answered retry on the same head.
+                if other.get('state') == 'FAILED' and other.get('head_sha') == failed_head:
+                    value = read(other['repair_task_id'])
+                    if value is not None:
+                        group[other['repair_task_id']] = value
+            waiting = (_has_open_failed_test(owner, failed_head) or
+                       any(_has_open_action_event(item, head) for item in group.values()))
+            if waiting and failed_head in applied()[1]:
                 answered.add(failed_head)
-                consumed[claim['repair_task_id']] = repair
-        for claim in claims:
-            # A claim replaced by the answered retry on the same head.
-            if claim.get('state') == 'FAILED' and claim.get('head_sha') in answered:
-                take(claim['repair_task_id'])
+                into.update(group)
         return answered
 
-    repaired |= take_repairs(record, closed)
+    repaired |= take_repairs(record, closed, consumed)
     if closed or (record.get('continues') is not None and _correction_moved(record, head)):
+        taken = {}
         successor, seen = record, {own_id}
         while successor.get('continues') is not None:
             earlier_id = successor['continues']
@@ -4737,9 +4854,12 @@ def _consumed_lineage(result, record, store, head, closed):
             earlier = read(earlier_id)
             if earlier is None or not _takes_over(record, successor, earlier):
                 break
-            consumed[earlier_id] = earlier
-            take_repairs(earlier, True)
+            taken[earlier_id] = earlier
+            take_repairs(earlier, True, taken)
             successor = earlier
+        if closed or (any(_has_open_action_event(item, head) for item in taken.values()) and
+                      applied()[0] == record['developer']['source_sha']):
+            consumed.update(taken)
     # #1886: a PM continuation repair on this D6 is not a repair claim.
     executor = _completion_executor(record)
     if executor is not None and (closed or head is not None):
@@ -4749,9 +4869,14 @@ def _consumed_lineage(result, record, store, head, closed):
             members = []
             doubts.append(executor)
         for member in members:
-            moved = _correction_moved(member, head)
+            moved = not closed and _correction_moved(member, head)
             if moved:
-                repaired.add(member['developer']['source_sha'])
+                start = member['developer']['source_sha']
+                moved = ((_has_open_failed_test(record, start) or
+                          _has_open_action_event(member, head)) and
+                         start in applied()[1])
+                if moved:
+                    repaired.add(start)
             if closed or moved:
                 consumed[member['task_id']] = member
     # A merged child that rolled up its split ROOT closes the ROOT too.
@@ -4762,7 +4887,7 @@ def _consumed_lineage(result, record, store, head, closed):
         parent = read(root['task_id'])
         if parent is not None:
             consumed[root['task_id']] = parent
-            take_repairs(parent, True)
+            take_repairs(parent, True, consumed)
     consumed.pop(own_id, None)
     return consumed, repaired, bool(doubts)
 

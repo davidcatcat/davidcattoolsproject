@@ -111,8 +111,9 @@ def claim(version=1, head=HEAD, state='DISPATCHED'):
             'executor_task': EXECUTOR, 'reviewer_task': 'reviewer-1'}
 
 
-def ready_completion(head=HEAD):
+def ready_completion(head=HEAD, reviewer='reviewer-1'):
     return {'executor_task_id': EXECUTOR, 'state': 'PM_EVIDENCE_READY',
+            'reviewer_task_id': reviewer,
             'evidence': {'result': {'result_head': head},
                          'review_pr_ci': {'stage': 'READY'}}}
 
@@ -139,9 +140,18 @@ def add_timeout(store, head=HEAD):
         active_pm_inbox.record_remote_test_outcome_event(store, TASK, outcome, 0)
 
 
-def run_ack(store, step='WAITING_REPAIR', *, snapshot=None, identities=None, **result):
+# The verified D6 chain: the Task's own start and the starts of committed repairs.
+APPLIED = (OLD, frozenset((OLD,)))
+UNAPPLIED = (OLD, frozenset())
+
+
+def run_ack(store, step='WAITING_REPAIR', *, snapshot=None, identities=None,
+            applied=APPLIED, **result):
     value = dict({'step': step, 'codes': []}, **result)
-    with patch.object(task_advance.active_pm_inbox, 'ack', side_effect=fake_ack):
+    chain = ({'side_effect': applied} if isinstance(applied, Exception)
+             else {'return_value': applied})
+    with patch.object(task_advance.active_pm_inbox, 'ack', side_effect=fake_ack), \
+            patch.object(task_advance, '_applied_answer_starts', **chain):
         return task_advance._ack_consumed_events(
             value, store.get(TASK), store, d6() if snapshot is None else snapshot,
             identities)
@@ -208,6 +218,25 @@ class RemoteTestEventTests(unittest.TestCase):
                 self.assertEqual(run_ack(store)['acked'], [])
                 self.assertEqual(store.states(), ['PENDING'])
 
+    def test_a_head_move_not_made_by_the_repair_result_keeps_its_events(self):
+        # For example a clean main merge over an answer that was never committed.
+        for name, applied, codes in (
+                ('not committed', UNAPPLIED, []),
+                ('not verifiable', LLMToolError('chain refused'), ['ACK_SKIPPED'])):
+            with self.subTest(name):
+                store = Store(task(review_repair_claims=[repair_claim()]),
+                              repair_task(events=[event(1, 'DIRECT_D6_DEVELOPER', OLD)]))
+                add_receipt(store, 'FAIL', OLD)
+                result = run_ack(store, applied=applied)
+                self.assertEqual((result['acked'], result['codes']), ([], codes))
+                self.assertEqual(store.states(), ['PENDING'])
+                self.assertEqual(store.states(REPAIR), ['PENDING'])
+
+    def test_the_chain_is_not_read_when_no_event_depends_on_it(self):
+        store = Store(task(review_repair_claims=[repair_claim()]), repair_task())
+        result = run_ack(store, applied=LLMToolError('must not be read'))
+        self.assertEqual((result['acked'], result['codes']), ([], []))
+
     def test_an_unrecorded_head_move_acknowledges_nothing(self):
         store = Store(task(review_repair_claims=[repair_claim()]), repair_task())
         add_receipt(store, 'FAIL', OLD)
@@ -232,6 +261,31 @@ class ReviewEventTests(unittest.TestCase):
         self.assertEqual(run_ack(store, identities=identities)['acked'], [])
         store.records[TASK]['completion'] = ready_completion()
         self.assertEqual(run_ack(store, identities=identities)['acked'], [event_id(1)])
+
+    def test_a_later_pass_is_not_handled_by_an_earlier_completion(self):
+        identities = {event_id(1): (HEAD, 1, 'REVIEW_PASS'),
+                      event_id(2): (HEAD, 2, 'REVIEW_PASS')}
+        for name, reviewer in (('same Reviewer Task', 'reviewer-1'),
+                               ('other Reviewer Task', 'reviewer-2')):
+            with self.subTest(name):
+                store = self.store(
+                    [claim(), dict(claim(version=2), reviewer_task=reviewer)],
+                    count=2, completion=ready_completion())
+                run_ack(store, identities=identities)
+                self.assertEqual(store.states()[1], 'PENDING')
+
+    def test_a_pass_after_a_failure_is_handled_by_its_completion(self):
+        store = self.store([claim(), claim(version=2)], count=2,
+                           completion=ready_completion())
+        identities = {event_id(1): (HEAD, 1, 'REVIEW_FAIL'),
+                      event_id(2): (HEAD, 2, 'REVIEW_PASS')}
+        self.assertEqual(run_ack(store, identities=identities)['acked'],
+                         [event_id(1), event_id(2)])
+
+    def test_a_pass_needs_the_completion_of_its_reviewer_task(self):
+        store = self.store([claim()], completion=ready_completion(reviewer='reviewer-2'))
+        identities = {event_id(1): (HEAD, 1, 'REVIEW_PASS')}
+        self.assertEqual(run_ack(store, identities=identities)['acked'], [])
 
     def test_newest_failure_stays_pending_while_its_repair_runs(self):
         store = self.store([claim()], review_repair_claims=[repair_claim(head=HEAD)])
@@ -330,6 +384,15 @@ class LineageEventTests(unittest.TestCase):
         self.assertEqual(store.states(EARLIER),
                          ['ACKED', 'ACKED', 'PENDING', 'PENDING'])
 
+    def test_an_unapplied_correction_takes_nothing_over(self):
+        store = self.correction()
+        for applied, codes in (((None, frozenset()), []),
+                               (LLMToolError('chain refused'), ['ACK_SKIPPED'])):
+            with self.subTest(codes=codes):
+                result = run_ack(store, applied=applied)
+                self.assertEqual((result['acked'], result['codes']), ([], codes))
+        self.assertEqual(store.states(EARLIER), ['PENDING'] * 4)
+
     def test_an_earlier_task_with_another_pr_and_d6_is_not_taken_over(self):
         store = self.correction(
             {'completion': {'executor_task_id': 'executor-2'},
@@ -367,6 +430,40 @@ class LineageEventTests(unittest.TestCase):
                 result = run_ack(store, 'CLOSED', lineage={
                     'root': {'task_id': ROOT, 'state': state}})
                 self.assertEqual(result['acked'], expected)
+
+
+class AppliedAnswerTests(unittest.TestCase):
+    """The chain reader, with the D6 and main-commit collectors stood in."""
+
+    @staticmethod
+    def read(segments, result_head=HEAD):
+        record = task(
+            task_binding={'contract_digest': 'd' * 64},
+            developer={'state': 'DEVELOPER_RESPONDED', 'source_sha': START,
+                       'provider_profile': 'agy', 'write_paths': ['a.py'],
+                       'artifact': 'diff', 'artifact_sha256': 'e' * 64})
+        record['completion']['evidence'].update(
+            root='/repo/task', common_dir='/repo/.git', branch='task')
+        completion = task_advance.task_completion
+        with patch.object(completion, 'read_authenticated_main_sha',
+                          return_value='f' * 40), \
+                patch.object(completion, 'ensure_main_commit', return_value=True), \
+                patch.object(task_submission_cli, '_completion_repair_artifact_segments',
+                             return_value=segments), \
+                patch.object(task_submission_cli, '_stacked_chain', return_value=None), \
+                patch.object(completion, 'collect_executor_result',
+                             return_value={'result_head': result_head}):
+            return task_advance._applied_answer_starts(record, Store(record), HEAD)
+
+    def test_only_repair_segments_of_the_verified_chain_moved_the_head(self):
+        own = ('diff', 'e' * 64, START, OLD)
+        repair = ('diff', 'e' * 64, OLD, HEAD)
+        self.assertEqual(self.read([own, repair]), (START, frozenset((OLD,))))
+        self.assertEqual(self.read(None), (START, frozenset()))
+
+    def test_a_chain_ending_at_another_head_is_refused(self):
+        with self.assertRaises(LLMToolError):
+            self.read(None, result_head=OLD)
 
 
 class FailClosedTests(unittest.TestCase):
