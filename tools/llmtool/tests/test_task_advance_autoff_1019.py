@@ -231,6 +231,61 @@ class TaskAdvanceAutoFastForwardTests(unittest.TestCase):
         self.assertEqual(outcome_rc['codes'], [CODE])
         self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
 
+    def test_interleaved_branch_switch_or_dirty_during_fetch_changes_nothing(self):
+        def switch_branch_on_fetch(root, args):
+            proc = subprocess.run(
+                ['git', *args], cwd=root, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            if args[:1] == ['fetch'] and proc.returncode == 0:
+                _git(self.canonical, 'checkout', '-b', 'feature/interleaved')
+            return proc
+
+        outcome_branch = {'step': 'MERGED', 'codes': []}
+        task_advance._fast_forward_installed_checkout(
+            outcome_branch, repo_root=self.canonical, git_runner=switch_branch_on_fetch)
+        self.assertEqual(outcome_branch['step'], 'MERGED')
+        self.assertEqual(outcome_branch['codes'], [CODE])
+        self.assertEqual(_git(self.canonical, 'symbolic-ref', '--short', 'HEAD').strip(),
+                         'feature/interleaved')
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'feature/interleaved').strip(),
+                         self.base_sha)
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'main').strip(), self.base_sha)
+        self.assertFalse((self.canonical / 'merged.txt').exists())
+
+        _git(self.canonical, 'checkout', 'main')
+
+        def dirty_file_on_fetch(root, args):
+            proc = subprocess.run(
+                ['git', *args], cwd=root, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            if args[:1] == ['fetch'] and proc.returncode == 0:
+                (self.canonical / 'README.md').write_text('concurrent edit\n', encoding='utf-8')
+            return proc
+
+        outcome_dirty = {'step': 'MERGED', 'codes': []}
+        task_advance._fast_forward_installed_checkout(
+            outcome_dirty, repo_root=self.canonical, git_runner=dirty_file_on_fetch)
+        self.assertEqual(outcome_dirty['step'], 'MERGED')
+        self.assertEqual(outcome_dirty['codes'], [CODE])
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
+        self.assertEqual((self.canonical / 'README.md').read_text(encoding='utf-8'),
+                         'concurrent edit\n')
+        self.assertFalse((self.canonical / 'merged.txt').exists())
+
+    def test_interleaved_dirty_during_merge_reports_fixed_code(self):
+        def dirty_during_merge(root, args):
+            if args[:1] == ['merge']:
+                (self.canonical / 'concurrent.txt').write_text('during merge\n', encoding='utf-8')
+            return subprocess.run(
+                ['git', *args], cwd=root, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+
+        outcome = {'step': 'MERGED', 'codes': []}
+        task_advance._fast_forward_installed_checkout(
+            outcome, repo_root=self.canonical, git_runner=dirty_during_merge)
+        self.assertEqual(outcome['step'], 'MERGED')
+        self.assertEqual(outcome['codes'], [CODE])
+
     def test_refused_merge_does_not_fast_forward_checkout(self):
         refused_pr = {'number': 17, 'head': {'sha': HEAD}, 'state': 'open', 'merged': False,
                       'mergeable': False, 'mergeable_state': 'dirty',

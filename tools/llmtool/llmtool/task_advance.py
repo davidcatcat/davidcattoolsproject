@@ -5018,34 +5018,66 @@ def _fast_forward_installed_checkout(result, *, repo_root=None, git_runner=None)
             return stdout
         return ''
 
-    top = git_ok(['rev-parse', '--show-toplevel'])
-    if top is None:
+    def checkout_is_clean_main():
+        top = git_ok(['rev-parse', '--show-toplevel'])
+        if top is None:
+            return False
+        try:
+            if Path(top.strip()).resolve() != root_path:
+                return False
+        except (OSError, RuntimeError, ValueError):
+            return False
+        branch = git_ok(['symbolic-ref', '--quiet', 'HEAD'])
+        if branch is None or branch.strip() != 'refs/heads/main':
+            return False
+        status = git_ok(['status', '--porcelain'])
+        return status == ''
+
+    git_dir_raw = git_ok(['rev-parse', '--git-dir'])
+    if git_dir_raw is None or not git_dir_raw.strip():
         fail()
         return
+    git_dir = Path(git_dir_raw.strip())
+    if not git_dir.is_absolute():
+        git_dir = root_path / git_dir
     try:
-        if Path(top.strip()).resolve() != root_path:
-            fail()
-            return
+        git_dir = git_dir.resolve()
     except (OSError, RuntimeError, ValueError):
         fail()
         return
-
-    branch = git_ok(['symbolic-ref', '--quiet', 'HEAD'])
-    if branch is None or branch.strip() != 'refs/heads/main':
+    if not git_dir.is_dir():
         fail()
         return
 
-    status = git_ok(['status', '--porcelain'])
-    if status is None or status != '':
-        fail()
-        return
+    with contextlib.ExitStack() as lock_stack:
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            try:
+                lock_fh = lock_stack.enter_context(
+                    open(git_dir / 'llmtool-autoff.lock', 'a+', encoding='utf-8'))
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except OSError:
+                fail()
+                return
 
-    if git_ok(['fetch', '--quiet', '--no-tags', 'origin', 'main']) is None:
-        fail()
-        return
-    if git_ok(['merge', '--ff-only', 'FETCH_HEAD']) is None:
-        fail()
-        return
+        if not checkout_is_clean_main():
+            fail()
+            return
+        if git_ok(['fetch', '--quiet', '--no-tags', 'origin', 'main']) is None:
+            fail()
+            return
+        if not checkout_is_clean_main():
+            fail()
+            return
+        if git_ok(['merge', '--ff-only', 'FETCH_HEAD']) is None:
+            fail()
+            return
+        if not checkout_is_clean_main():
+            fail()
+            return
 
 
 def _recorded_merge_lineage_close(record, store, task_id, pr_number, github_get):
