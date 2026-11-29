@@ -371,17 +371,43 @@ class FailTests(GitCase):
         item = event('REVIEW_FAIL', comment_id=0)
         self.assert_pending(Store(failed_record(item), repair_task()), item)
 
-    def test_head_produced_by_another_repair_does_not_count(self):
+    def assert_only_second_repair_counts(self, first_repair, second_repair):
         first, second = event('REVIEW_FAIL'), event('REVIEW_FAIL', version=2)
         value = failed_record(
             first, review_dispatch_claim=[claim(), claim(2)],
             review_repair_claims=[
                 repair_claim(), repair_claim(2, 2, SECOND_REPAIR)])
         value['completion_events'].append(second)
-        store = Store(value, repair_task(),
-                      repair_task(SECOND_REPAIR, 'second repair'))
+        store = Store(value, first_repair, second_repair)
         self.assertEqual(judge(store)['acked'], [second['event_id']])
         self.assertEqual(store._event(first['event_id'])['state'], 'PENDING')
+
+    def test_head_produced_by_another_repair_does_not_count(self):
+        # Equal artifacts must not let the first repair claim the second's head.
+        for label in ('second repair', 'repair'):
+            with self.subTest(label=label):
+                self.assert_only_second_repair_counts(
+                    repair_task(), repair_task(SECOND_REPAIR, label))
+
+    def test_equal_claude_result_of_another_repair_does_not_count(self):
+        first, second = (repair_task(
+            task_id, provider_profile='claude', artifact=None, artifact_sha256=None,
+            backend_session_semantics='NO_NATIVE_SESSION_ID_EXPOSED',
+            executor_task_id='executor-1',
+            claude_result={'executor_task_id': 'executor-1', 'head_sha': NEW})
+            for task_id in (REPAIR, SECOND_REPAIR))
+        self.assert_only_second_repair_counts(first, second)
+
+    def test_later_unanswered_claim_at_the_head_leaves_the_event_pending(self):
+        for state in ('DISPATCHED', 'UNKNOWN'):
+            with self.subTest(state=state):
+                item = event('REVIEW_FAIL')
+                value = failed_record(item, review_repair_claims=[
+                    repair_claim(),
+                    repair_claim(2, 2, SECOND_REPAIR, state=state)])
+                store = Store(value, repair_task(), repair_task(
+                    SECOND_REPAIR, state='DEVELOPER_OUTCOME_UNKNOWN'))
+                self.assert_pending(store, item)
 
     def test_stored_claude_fail_comment_maps_without_a_read(self):
         item = event('REVIEW_FAIL')

@@ -4822,10 +4822,12 @@ def _review_fail_repaired(record, store, claim, comment_id):
 
     The repair claim names the verdict's PR, version, head and exactly the
     event's mapped comment ID, and its Task holds a Developer result for that
-    head. The published head is another one,
-    adds more than clean merges of authenticated main to the failed head, and
-    ends the verified repair chain, in which this repair's own result is a
-    segment starting at the failed head. Any doubt is False or raises.
+    head. It is the last repair claim of the repair chain at that head, the
+    only one the chain can give a commit from there. The published head is
+    another one, adds more than clean merges of authenticated main to the
+    failed head, and ends the verified repair chain, in which this repair's own
+    result is a segment starting at the failed head. Any doubt is False or
+    raises.
     """
     failed, number = claim['head_sha'], claim['pr']
     published = record.get('published_pr')
@@ -4842,28 +4844,34 @@ def _review_fail_repaired(record, store, claim, comment_id):
             type(executor_task) is not str or
             claim.get('executor_task') != executor_task):
         return False
-    results = []
-    for repair in repairs:
-        # A test-failure repair carries no verdict comment ID.
-        if (type(repair) is not dict or repair.get('state') != 'DISPATCHED' or
-                repair.get('pr') != number or repair.get('head_sha') != failed or
-                repair.get('version') != claim['version'] or
-                repair.get('executor_task') != executor_task or
-                type(repair.get('comment_id')) is not int or
-                repair['comment_id'] != comment_id or
-                type(repair.get('repair_task_id')) is not str):
-            continue
-        repair_record = store.get(repair['repair_task_id'])
-        if (type(repair_record) is not dict or
-                repair_record.get('task_id') != repair['repair_task_id'] or
-                derive_repair_state(repair_record) != 'RESPONDED'):
-            continue
-        result = repair_record.get('developer')
-        if type(result) is dict and result.get('source_sha') == failed:
-            results.append(result)
+    # A chain segment names no repair Task, and two repairs can hold equal
+    # artifacts. The chain skips each claim followed by another at the same head
+    # as a no-commit attempt, so a segment from the failed head belongs to the
+    # last chain claim there; no earlier claim can have produced it.
+    at_failed = [item for item in repairs
+                 if type(item) is dict and item.get('head_sha') == failed and
+                 item.get('state') in ('DISPATCHED', 'UNKNOWN')]
+    if not at_failed:
+        return False
+    repair = at_failed[-1]
+    # A test-failure repair carries no verdict comment ID.
+    if (repair.get('state') != 'DISPATCHED' or repair.get('pr') != number or
+            repair.get('version') != claim['version'] or
+            repair.get('executor_task') != executor_task or
+            type(repair.get('comment_id')) is not int or
+            repair['comment_id'] != comment_id or
+            type(repair.get('repair_task_id')) is not str):
+        return False
+    repair_record = store.get(repair['repair_task_id'])
+    if (type(repair_record) is not dict or
+            repair_record.get('task_id') != repair['repair_task_id'] or
+            derive_repair_state(repair_record) != 'RESPONDED'):
+        return False
+    result = repair_record.get('developer')
     evidence = _task_d6_evidence(record)
     root = evidence.get('root') if type(evidence) is dict else None
-    if not results or type(root) is not str or not root:
+    if (type(result) is not dict or result.get('source_sha') != failed or
+            type(root) is not str or not root):
         return False
     main_sha = task_completion.read_authenticated_main_sha()
     if not task_completion.ensure_main_commit(root, main_sha):
@@ -4883,20 +4891,19 @@ def _review_fail_repaired(record, store, claim, comment_id):
         # (artifact, digest, start, end), or for a Claude record-only repair
         # (None, None, start, end, recorded result head).
         start, end = segment[2], segment[3]
-        for result in results:
-            if len(segment) == 5:
-                recorded = result.get('claude_result')
-                own = (type(recorded) is dict and
-                       recorded.get('head_sha') == segment[4])
-            else:
-                own = (type(result.get('artifact')) is str and
-                       segment[:2] == (result['artifact'], result.get('artifact_sha256')))
-            if (own and start == failed and
-                    (end == head or task_completion._is_ancestor(root, end, head))):
-                # The collector checks the segments against the D6 tree.
-                return task_submission_cli._repair_head_admitted(
-                    record, store, evidence, executor_task=executor_task,
-                    head=head) is True
+        if len(segment) == 5:
+            recorded = result.get('claude_result')
+            own = (type(recorded) is dict and
+                   recorded.get('head_sha') == segment[4])
+        else:
+            own = (type(result.get('artifact')) is str and
+                   segment[:2] == (result['artifact'], result.get('artifact_sha256')))
+        if (own and start == failed and
+                (end == head or task_completion._is_ancestor(root, end, head))):
+            # The collector checks the segments against the D6 tree.
+            return task_submission_cli._repair_head_admitted(
+                record, store, evidence, executor_task=executor_task,
+                head=head) is True
     return False
 
 
