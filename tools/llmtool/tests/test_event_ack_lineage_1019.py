@@ -500,6 +500,84 @@ class MergedLineageTests(unittest.TestCase):
         for task_id in (CURRENT, EARLIER, REPAIR, OTHER, '9' * 32):
             self.assertEqual(store.states(task_id), ['PENDING'])
 
+    def repair_graph(self, claims, state='DISPATCHED'):
+        """A merged CURRENT and three other Tasks, one unmatched REVIEWER event each.
+
+        claims maps an owner Task to the repair Tasks its claims name.
+        """
+        records = []
+        for task_id, letter in zip((CURRENT, REPAIR, SECOND, OTHER), 'abcf'):
+            record = task(task_id, review_repair_claims=[
+                claim(repair_id, state) for repair_id in claims.get(task_id, ())])
+            if task_id == CURRENT:
+                record.update(merged())
+            event(record, letter * 32, 'REVIEWER')
+            records.append(record)
+        return Store(*records)
+
+    def test_a_repair_loop_or_a_second_owner_acks_nothing(self):
+        cases = (
+            ('self link', {CURRENT: [CURRENT]}),
+            ('loop to the merged Task', {CURRENT: [REPAIR], REPAIR: [CURRENT]}),
+            ('longer loop to the merged Task',
+             {CURRENT: [REPAIR], REPAIR: [SECOND], SECOND: [CURRENT]}),
+            ('repair self link', {CURRENT: [REPAIR], REPAIR: [REPAIR]}),
+            ('nested loop', {CURRENT: [REPAIR], REPAIR: [SECOND], SECOND: [REPAIR]}),
+            ('two walked owners', {CURRENT: [REPAIR, SECOND], SECOND: [REPAIR]}),
+            ('owner outside the walk', {CURRENT: [REPAIR], OTHER: [REPAIR]}),
+            ('outside owner of a nested repair',
+             {CURRENT: [REPAIR], REPAIR: [SECOND], OTHER: [SECOND]}),
+            ('two owners of the merged Task', {REPAIR: [CURRENT], OTHER: [CURRENT]}),
+            ('repeated claim', {CURRENT: [REPAIR, REPAIR]}),
+        )
+        for name, claims in cases:
+            for state in ('DISPATCHED', 'FAILED', 'UNKNOWN'):
+                for step in ('CLOSED', 'MERGED'):
+                    with self.subTest(name, state=state, step=step):
+                        store = self.repair_graph(claims, state)
+                        self.assertIsNone(task_advance._closed_lineage(store, CURRENT))
+                        result = judge(store, step=step)
+                        self.assertEqual(result['acked'], [])
+                        self.assertNotIn('lineage_events_acked', result)
+                        for task_id in (CURRENT, REPAIR, SECOND, OTHER):
+                            self.assertEqual(store.states(task_id), ['PENDING'])
+
+    def test_a_nested_repair_lineage_is_acked_once(self):
+        for state in ('DISPATCHED', 'FAILED', 'UNKNOWN'):
+            for step in ('CLOSED', 'MERGED'):
+                with self.subTest(state=state, step=step):
+                    store = self.repair_graph(
+                        {CURRENT: [REPAIR], REPAIR: [SECOND]}, state)
+                    first = judge(store, step=step)
+                    self.assertEqual(sorted(first['acked']),
+                                     ['a' * 32, 'b' * 32, 'c' * 32])
+                    self.assertEqual(first['lineage_events_acked'], 3)
+                    self.assertEqual(judge(store, step=step)['acked'], [])
+                    self.assertEqual(store.states(OTHER), ['PENDING'])
+
+    def test_a_closed_successor_of_a_nested_repair_is_acked(self):
+        store = self.repair_graph({CURRENT: [REPAIR], REPAIR: [SECOND]})
+        successor = self.closed_successor('9' * 32, SECOND, 'e' * 32)
+        store.records[successor['task_id']] = successor
+        self.assertEqual(judge(store, step='CLOSED')['lineage_events_acked'], 4)
+        self.assertEqual(store.states('9' * 32), ['ACKED'])
+        self.assertEqual(judge(store, step='CLOSED')['acked'], [])
+
+    def test_a_continued_repair_reached_twice_is_no_loop(self):
+        # REPAIR is covered by the continuation and by its one owner's claim.
+        current = task(CURRENT, continues=REPAIR, **merged())
+        event(current, 'a' * 32, 'REVIEWER')
+        owner = task(EARLIER, review_repair_claims=[claim()])
+        event(owner, 'b' * 32, 'REVIEWER')
+        repair = task(REPAIR)
+        event(repair, 'c' * 32, 'REVIEWER')
+        for step in ('CLOSED', 'MERGED'):
+            with self.subTest(step):
+                store = Store(*copy.deepcopy((current, owner, repair)))
+                first = judge(store, step=step)
+                self.assertEqual(first['lineage_events_acked'], 3)
+                self.assertEqual(judge(store, step=step)['acked'], [])
+
     def test_an_unreadable_repair_task_is_doubt(self):
         store = self.store()
         del store.records[REPAIR]

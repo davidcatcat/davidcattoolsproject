@@ -5235,6 +5235,34 @@ def _merge_recorded(record, store, verified_merge):
     return _closed_train_member_head(record, record.get('task_id'), store) is not None
 
 
+def _repair_owners_sound(records, members):
+    """True when no member has a second repair owner or lies on a repair loop.
+
+    Owning claims are counted one by one, in any claim state, over the whole
+    records snapshot: a claim one Task repeats and an owner the lineage walk
+    never reached both count. members must hold every Task its members' repair
+    claims name, so a loop through a member lies wholly inside members.
+    """
+    owners = {}
+    for owner_id, owner in records.items():
+        claims = owner.get('review_repair_claims')
+        for claim in claims if type(claims) is list else ():
+            if type(claim) is dict and type(claim.get('repair_task_id')) is str:
+                owners.setdefault(claim['repair_task_id'], []).append(owner_id)
+    sound = set()
+    for member_id in members:
+        # Up the owners of this member: path holds the Tasks of this walk only.
+        path, current = set(), member_id
+        while current in members and current not in sound:
+            found = owners.get(current, [])
+            if current in path or len(found) > 1:
+                return False
+            path.add(current)
+            current = found[0] if found else None
+        sound.update(path)
+    return True
+
+
 def _closed_lineage(store, task_id):
     """{ID: record} of a merged Task's whole lineage when all closed, else None.
 
@@ -5243,7 +5271,8 @@ def _closed_lineage(store, task_id):
     lineage CLOSED). Any other Task that continues a member is work the merge
     does not cover, so it must itself be closed. Every member's continuation
     chain must pass lineage_counts.chain_in, so a fork is never covered, closed
-    or not. Any read or link in doubt is None.
+    or not. A repair loop or a member with two owning repair claims is doubt
+    (_repair_owners_sound). Any read or link in doubt is None.
     """
     records = lineage_counts.store_records(store)
     if records is None or task_id not in records:
@@ -5276,7 +5305,7 @@ def _closed_lineage(store, task_id):
         pending.extend((repair_id, by_merge) for repair_id, _state in repairs)
         pending.extend((other_id, False) for other_id in successors.get(member_id, ())
                        if other_id not in covered)
-    return members
+    return members if _repair_owners_sound(records, members) else None
 
 
 def _ack_merged_lineage_events(result, store, record, context):
