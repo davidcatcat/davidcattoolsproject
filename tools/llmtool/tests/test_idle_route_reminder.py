@@ -484,6 +484,120 @@ class WaitWakeTests(_Case):
         self.assertEqual(result['developer_routes']['idle'], ROUTES)
 
 
+class ConcurrentChangeTests(_Case):
+    """A record that changes during a scan is read again or leaves the routes unknown."""
+
+    _RUNNING = {'provider_profile': 'codex', 'state': 'DEVELOPER_PENDING'}
+    _FINISHED = {'provider_profile': 'codex', 'state': 'DEVELOPER_RESPONDED'}
+
+    def _replace_record(self, path, developer):
+        # Replaced atomically, as the store writes a record.
+        temporary = path.with_suffix('.tmp')
+        temporary.write_text(json.dumps({'task_id': path.stem, 'developer': developer}),
+                             encoding='utf-8')
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+
+    def _after_each_read(self, action):
+        """Run ``action(task_id)`` between a record's read and the scan's next step."""
+        reads = []
+        original = idle_route_reminder._summarize
+
+        def summarize(record):
+            summary = original(record)
+            reads.append(record['task_id'])
+            action(record['task_id'])
+            return summary
+
+        item = patch.object(idle_route_reminder, '_summarize', side_effect=summarize)
+        item.start()
+        self.addCleanup(item.stop)
+        return reads
+
+    def test_a_record_replaced_after_its_read_is_read_again(self):
+        path = self._raw_record(self._FINISHED)
+        pending = [self._RUNNING]
+
+        def replace(_task_id):
+            if pending:
+                self._replace_record(path, pending.pop())
+
+        reads = self._after_each_read(replace)
+        self.assertEqual(self._view(), {
+            'idle': _without('codex-developer'), 'excused': [], 'unknown': []})
+        self.assertEqual(len(reads), 2)
+
+    def test_an_earlier_record_replaced_during_the_scan_is_read_again(self):
+        first, second = sorted((self._raw_record(self._FINISHED),
+                                self._raw_record(self._FINISHED)))
+        pending = [self._RUNNING]
+
+        def replace(task_id):
+            if task_id == second.stem and pending:
+                self._replace_record(first, pending.pop())
+
+        reads = self._after_each_read(replace)
+        self.assertEqual(self._view()['idle'], _without('codex-developer'))
+        self.assertEqual(reads, [first.stem, second.stem, first.stem])
+
+    def test_a_task_added_during_the_scan_is_seen(self):
+        self._raw_record(self._FINISHED)
+        pending = [self._RUNNING]
+
+        def add(_task_id):
+            if pending:
+                self._raw_record(pending.pop())
+
+        reads = self._after_each_read(add)
+        self.assertEqual(self._view()['idle'], _without('codex-developer'))
+        self.assertEqual(len(reads), 2)
+
+    def test_records_that_keep_changing_leave_the_routes_unknown(self):
+        path = self._raw_record(self._FINISHED)
+        states = [self._RUNNING, self._FINISHED]
+
+        def replace(_task_id):
+            states.reverse()
+            self._replace_record(path, states[0])
+
+        reads = self._after_each_read(replace)
+        self.assertEqual(self._view(), {'idle': [], 'excused': [], 'unknown': ROUTES,
+                                        'error_code': STORE_CODE})
+        self.assertEqual(len(reads), 3)
+
+    def test_a_run_starting_during_the_scan_does_not_wake_the_wait(self):
+        first, developer = self._pending_task('codex')
+        running = self._dispatch(first, developer)
+        starting = {}
+
+        def start(task_id):
+            if task_id in starting:
+                self._write_developer(task_id, starting.pop(task_id))
+
+        self._after_each_read(start)
+
+        def hand_over():
+            # The first run ends while another Task starts one just after its read.
+            self._end(first, running)
+            starting[self._record_pm()] = self._developer('codex')
+
+        now = [0.0]
+        steps = [hand_over]
+
+        def sleep(_seconds):
+            now[0] += 2.0
+            if steps:
+                steps.pop()()
+
+        result = active_pm_inbox.wait_inbox(
+            self.store, self.key, wait=True, timeout=6, poll=2.0,
+            clock=lambda: now[0], sleep=sleep)
+        self.assertEqual(starting, {})
+        self.assertIs(result['timed_out'], True)
+        self.assertEqual(result['developer_routes'], {
+            'idle': _without('codex-developer'), 'excused': [], 'unknown': []})
+
+
 class FailClosedTests(_Case):
     def assert_store_doubt(self, view, unknown=ROUTES):
         self.assertEqual(view, {'idle': [], 'excused': [], 'unknown': unknown,

@@ -14,8 +14,9 @@ A route is idle only when all of these hold:
 - it has no live quota failure and no route pause or gw-agent hold.
 
 An allowed route that fails only the last condition is ``excused`` with its
-refusal code. When the policy or the store cannot be read, the view carries one
-fixed ``error_code`` and the doubtful routes are ``unknown``: never idle.
+refusal code. When the policy or the store cannot be read, or the Task records
+keep changing during every scan attempt, the view carries one fixed
+``error_code`` and the doubtful routes are ``unknown``: never idle.
 
 Task records are parsed without full validation; the inbox passes
 ``unreadable_records`` from its own validated scan. Each TaskStore instance
@@ -41,6 +42,7 @@ _FINISHED_STATES = frozenset((
     'DEVELOPER_RESPONDED', 'DEVELOPER_UNAVAILABLE', 'DEVELOPER_OUTPUT_REJECTED', 'BLOCKED'))
 _GW_AGENT_FACTS = ('state', 'error_code', 'created_at')
 _MEMO = '_idle_route_memo'
+_SCAN_ATTEMPTS = 3
 
 
 def _summarize(record):
@@ -75,13 +77,13 @@ def _summarize(record):
     return route if live else None, facts
 
 
-def _scan_records(store, memo):
-    """(busy routes, gw-agent facts by Task ID) over every Task of every PM session."""
-    busy, gw_agent = set(), {}
+def _scan_pass(store, memo):
+    """One pass: (record keys taken before use, busy routes, gw-agent facts by Task ID)."""
+    keys, busy, gw_agent = {}, set(), {}
     directory = None
     try:
         for task_id in store.task_ids():
-            key = record_key(store, task_id)
+            key = keys[task_id] = record_key(store, task_id)
             cached = memo.get(task_id)
             if key is not None and cached is not None and cached[0] == key:
                 summary = cached[1]
@@ -104,7 +106,28 @@ def _scan_records(store, memo):
     finally:
         if directory is not None:
             os.close(directory)
-    return busy, gw_agent
+    return keys, busy, gw_agent
+
+
+def _unchanged(store, keys):
+    """True when the store still holds exactly these records, each with the same key."""
+    return (store.task_ids() == list(keys) and
+            all(key is not None and record_key(store, task_id) == key
+                for task_id, key in keys.items()))
+
+
+def _scan_records(store, memo):
+    """(busy routes, gw-agent facts by Task ID) over every Task of every PM session.
+
+    A pass counts only when no Task was added, removed or changed up to its
+    final check, so a summary of a replaced record is never used. Raises when
+    no pass is stable.
+    """
+    for _ in range(_SCAN_ATTEMPTS):
+        keys, busy, gw_agent = _scan_pass(store, memo)
+        if _unchanged(store, keys):
+            return busy, gw_agent
+    raise OSError('Task records kept changing')
 
 
 def _runs(store, unreadable_records, rescan):
