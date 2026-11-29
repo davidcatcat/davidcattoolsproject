@@ -55,14 +55,14 @@ def _outcome(result, code=None, modules=(ALPHA,)):
 def _record(*, declared=(ALPHA,), receipts=(), outcomes=(), claims=None):
     record = {
         'task_id': TASK, 'run_id': RUN, 'pm_session_id': 'pm-' + OWNER,
-        'developer': {'state': 'DEVELOPER_RESPONDED', 'provider_profile': 'claude'},
+        # The required modules come from the Task's declared Developer paths.
+        'developer': {
+            'state': 'DEVELOPER_RESPONDED', 'provider_profile': 'claude',
+            'write_paths': [f'tools/llmtool/tests/{name}.py' for name in declared],
+        },
         'completion': {
             'executor_task_id': EXECUTOR,
-            'evidence': {
-                'common_dir': '/fixture/.git',
-                'tests': [{'path': f'tools/llmtool/tests/{name}.py'}
-                          for name in declared],
-            },
+            'evidence': {'common_dir': '/fixture/.git'},
         },
         'remote_test_receipts': list(receipts),
         'remote_test_outcomes': list(outcomes),
