@@ -206,7 +206,14 @@ def _check_developer_routes():
     try:
         config = load_route_config()
     except (RouteError, OSError, ValueError, TypeError) as exc:
-        code = 'ROUTE_CONFIG_INVALID' if str(exc) == 'ROUTE_CONFIG_INVALID' else 'DEVELOPER_ROUTES_INVALID'
+        if (isinstance(exc, RouteError) and (
+                getattr(exc, 'code', None) == 'ROUTE_CONFIG_INVALID' or
+                getattr(exc, 'completion_code', None) == 'ROUTE_CONFIG_INVALID' or
+                'ROUTE_CONFIG_INVALID' in str(exc) or
+                (exc.args and exc.args[0] == 'ROUTE_CONFIG_INVALID'))):
+            code = 'ROUTE_CONFIG_INVALID'
+        else:
+            code = 'DEVELOPER_ROUTES_INVALID'
         return _component('developer_routes', code, 'FAIL')
     routes = sorted(config.get('routes', {}))
     roles = sorted(config.get('roles', {})) if 'roles' in config else []
