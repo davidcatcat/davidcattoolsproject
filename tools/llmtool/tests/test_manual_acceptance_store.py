@@ -1,0 +1,312 @@
+"""#2793 O6 tests for llmtool.manual_acceptance_store using a temporary HOME."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from llmtool import manual_acceptance_store as store
+from llmtool.merge_gate_decision import HumanAcceptance
+
+
+PROJECT = "sample-project"
+OTHER_PROJECT = "other-project"
+HEAD = "a" * 40
+OTHER_HEAD = "b" * 40
+
+
+class ManualAcceptanceStoreTest(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="llmtool-accept-home-")
+        self.addCleanup(self._tmpdir.cleanup)
+        self.home = self._tmpdir.name
+        env_patch = patch.dict(os.environ, {"HOME": self.home}, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+    def _assert_refusal(self, expected_code, fn, *args, forbidden=(), **kwargs):
+        with self.assertRaises(store.ManualAcceptanceStoreError) as caught:
+            fn(*args, **kwargs)
+        exc = caught.exception
+        self.assertEqual(exc.code, expected_code)
+        self.assertEqual(str(exc), expected_code)
+        for item in forbidden:
+            self.assertNotIn(item, str(exc))
+        return exc
+
+    def test_load_and_remove_when_absent_do_not_create_anything(self):
+        self.assertIsNone(store.load_manual_acceptance(PROJECT, HEAD))
+        store.remove_manual_acceptance(PROJECT, HEAD)
+        self.assertFalse((Path(self.home) / ".config").exists())
+
+    def test_save_load_remove_round_trip_and_owner_only_modes(self):
+        record = HumanAcceptance(
+            accepted=True,
+            project=PROJECT,
+            head=HEAD,
+            authorized=True,
+        )
+        written_path = store.save_manual_acceptance(record)
+        expected_path = (
+            Path(self.home)
+            / ".config"
+            / "llmtool"
+            / "acceptances"
+            / PROJECT
+            / f"{HEAD}.json"
+        )
+        self.assertEqual(written_path, expected_path)
+        self.assertTrue(expected_path.is_file())
+
+        for directory in (
+            Path(self.home) / ".config" / "llmtool",
+            Path(self.home) / ".config" / "llmtool" / "acceptances",
+            Path(self.home) / ".config" / "llmtool" / "acceptances" / PROJECT,
+        ):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(expected_path.stat().st_mode), 0o600)
+
+        loaded = store.load_manual_acceptance(PROJECT, HEAD)
+        self.assertEqual(loaded, record)
+
+        store.remove_manual_acceptance(PROJECT, HEAD)
+        self.assertFalse(expected_path.exists())
+        self.assertIsNone(store.load_manual_acceptance(PROJECT, HEAD))
+        # Second remove is a no-op.
+        store.remove_manual_acceptance(PROJECT, HEAD)
+
+    def test_save_rejects_unaccepted_unauthorized_or_invalid_records(self):
+        bad_records = (
+            (
+                store.MANUAL_ACCEPTANCE_NOT_ACCEPTED,
+                HumanAcceptance(
+                    accepted=False,
+                    project=PROJECT,
+                    head=HEAD,
+                    authorized=True,
+                ),
+            ),
+            (
+                store.MANUAL_ACCEPTANCE_UNAUTHORIZED,
+                HumanAcceptance(
+                    accepted=True,
+                    project=PROJECT,
+                    head=HEAD,
+                    authorized=False,
+                ),
+            ),
+            (
+                store.MANUAL_ACCEPTANCE_RECORD_INVALID,
+                {
+                    "accepted": True,
+                    "project": PROJECT,
+                    "head": HEAD,
+                    "authorized": True,
+                },
+            ),
+            (
+                store.MANUAL_ACCEPTANCE_PROJECT_INVALID,
+                HumanAcceptance(
+                    accepted=True,
+                    project="../bad",
+                    head=HEAD,
+                    authorized=True,
+                ),
+            ),
+            (
+                store.MANUAL_ACCEPTANCE_HEAD_INVALID,
+                HumanAcceptance(
+                    accepted=True,
+                    project=PROJECT,
+                    head="A" * 40,
+                    authorized=True,
+                ),
+            ),
+            (
+                store.MANUAL_ACCEPTANCE_HEAD_INVALID,
+                HumanAcceptance(
+                    accepted=True,
+                    project=PROJECT,
+                    head="a" * 39,
+                    authorized=True,
+                ),
+            ),
+        )
+        for code, bad_record in bad_records:
+            with self.subTest(code=code, bad_record=bad_record):
+                self._assert_refusal(
+                    code,
+                    store.save_manual_acceptance,
+                    bad_record,
+                    forbidden=(PROJECT, HEAD, "../bad", "A" * 40),
+                )
+        self.assertFalse((Path(self.home) / ".config").exists())
+
+    def test_load_refuses_symlinked_file_and_symlinked_directory(self):
+        record = HumanAcceptance(
+            accepted=True,
+            project=PROJECT,
+            head=HEAD,
+            authorized=True,
+        )
+        target = store.save_manual_acceptance(record)
+        decoy = Path(self.home) / "decoy.json"
+        decoy.write_text(target.read_text(encoding="utf-8"), encoding="utf-8")
+        target.unlink()
+        target.symlink_to(decoy)
+
+        self._assert_refusal(
+            store.MANUAL_ACCEPTANCE_SYMLINK,
+            store.load_manual_acceptance,
+            PROJECT,
+            HEAD,
+            forbidden=(PROJECT, HEAD, str(target)),
+        )
+        self._assert_refusal(
+            store.MANUAL_ACCEPTANCE_SYMLINK,
+            store.remove_manual_acceptance,
+            PROJECT,
+            HEAD,
+            forbidden=(PROJECT, HEAD, str(target)),
+        )
+        # Symlink itself was not deleted by remove.
+        self.assertTrue(target.is_symlink())
+
+        # Symlinked project directory is also refused.
+        project_dir = target.parent
+        target.unlink()
+        project_dir.rmdir()
+        real_dir = Path(self.home) / "real-dir"
+        real_dir.mkdir(mode=0o700)
+        (real_dir / f"{HEAD}.json").write_text(
+            decoy.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        project_dir.symlink_to(real_dir)
+        self._assert_refusal(
+            store.MANUAL_ACCEPTANCE_SYMLINK,
+            store.load_manual_acceptance,
+            PROJECT,
+            HEAD,
+            forbidden=(PROJECT, HEAD),
+        )
+
+    def test_load_refuses_oversized_file(self):
+        target = store.acceptance_path(PROJECT, HEAD)
+        target.parent.mkdir(parents=True, mode=0o700)
+        oversized = json.dumps(
+            {
+                "project": PROJECT,
+                "head": HEAD,
+                "accepted": True,
+                "authorized": True,
+                "pad": "x" * (store.MAX_RECORD_BYTES + 128),
+            }
+        )
+        target.write_text(oversized, encoding="utf-8")
+        self._assert_refusal(
+            store.MANUAL_ACCEPTANCE_OVERSIZED,
+            store.load_manual_acceptance,
+            PROJECT,
+            HEAD,
+            forbidden=(PROJECT, HEAD, "pad"),
+        )
+
+    def test_load_refuses_malformed_files(self):
+        target = store.acceptance_path(PROJECT, HEAD)
+        target.parent.mkdir(parents=True, mode=0o700)
+        malformed_payloads = (
+            b"\xff\xfe\xfd",
+            b"{not-json",
+            b"[]",
+            json.dumps({"project": PROJECT, "head": HEAD, "accepted": True}).encode("utf-8"),
+            json.dumps(
+                {
+                    "project": PROJECT,
+                    "head": HEAD,
+                    "accepted": True,
+                    "authorized": True,
+                    "extra": 1,
+                }
+            ).encode("utf-8"),
+            json.dumps(
+                {
+                    "project": PROJECT,
+                    "head": HEAD,
+                    "accepted": 1,
+                    "authorized": True,
+                }
+            ).encode("utf-8"),
+            json.dumps(
+                {
+                    "project": PROJECT,
+                    "head": HEAD,
+                    "accepted": False,
+                    "authorized": True,
+                }
+            ).encode("utf-8"),
+            json.dumps(
+                {
+                    "project": PROJECT,
+                    "head": HEAD,
+                    "accepted": True,
+                    "authorized": False,
+                }
+            ).encode("utf-8"),
+        )
+        for payload in malformed_payloads:
+            with self.subTest(payload=payload):
+                target.write_bytes(payload)
+                self._assert_refusal(
+                    store.MANUAL_ACCEPTANCE_MALFORMED,
+                    store.load_manual_acceptance,
+                    PROJECT,
+                    HEAD,
+                    forbidden=(PROJECT, HEAD, "extra"),
+                )
+
+    def test_load_refuses_mismatched_project_or_head(self):
+        target = store.acceptance_path(PROJECT, HEAD)
+        target.parent.mkdir(parents=True, mode=0o700)
+        for bad_project, bad_head in (
+            (OTHER_PROJECT, HEAD),
+            (PROJECT, OTHER_HEAD),
+        ):
+            with self.subTest(bad_project=bad_project, bad_head=bad_head):
+                target.write_text(
+                    json.dumps(
+                        {
+                            "project": bad_project,
+                            "head": bad_head,
+                            "accepted": True,
+                            "authorized": True,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                self._assert_refusal(
+                    store.MANUAL_ACCEPTANCE_MISMATCHED,
+                    store.load_manual_acceptance,
+                    PROJECT,
+                    HEAD,
+                    forbidden=(PROJECT, OTHER_PROJECT, HEAD, OTHER_HEAD),
+                )
+
+    def test_relative_xdg_config_home_is_refused(self):
+        with patch.dict(os.environ, {"HOME": self.home, "XDG_CONFIG_HOME": "relative/dir"}, clear=True):
+            self._assert_refusal(
+                store.MANUAL_ACCEPTANCE_CONFIG_DIR_INVALID,
+                store.load_manual_acceptance,
+                PROJECT,
+                HEAD,
+                forbidden=("relative/dir", PROJECT, HEAD),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
