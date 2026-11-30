@@ -1,7 +1,7 @@
 # A13 npm Launcher Design
 
 Status: proposed design note for the A13 npm distribution launcher. Docs only. Nothing in this note is implemented, and no npm package, install, Python probe, or publication was run.
-Source inspection basis: Task source SHA `812f7b6b753152ca5f3d6e7754e8ca3c8c9b00d7`; tracking #2793.
+Source inspection basis: Task source SHA `45bea89ed428b397a007e3e4937b0c14d1b8b2fd`; tracking #2793.
 Scope: the launcher that fronts the Python core in the npm distribution, how it finds a user Python 3.9 or newer, the artifact identity record written at install, the npm pack layout, and how the A13.4 resource resolver finds package data from that layout. Code references name file and function only, without line anchors. This note sets no byte limit.
 Related: [A13.4 packaging resources](a13-4-packaging-resources-design.md) and the [llmtool ROADMAP](../../tools/llmtool/ROADMAP.md) A13 row. Those notes and the ROADMAP are linked, not restated here.
 
@@ -46,23 +46,41 @@ Open questions:
 
 ## 4. Artifact identity record written at install
 
-Proposed, not implemented: the npm install writes one per-user record that identifies the installed artifact. The record is the installation metadata that selects installed mode, and it uses the existing installed-mode decision contract rather than a new schema.
+Proposed, not implemented: the npm install writes one per-user record that identifies the installed artifact. The record has two parts with separate jobs: installation metadata that `install_mode.py` · `decide_install_mode()` validates to select installed mode, and artifact identity that `artifact_identity.py` · `check_artifact_identity()` compares with the running installation. Both parts are written from npm data at install; first run does not infer either part from the installed path or from the absence of `.git`.
 
-- The npm integrity value for the installed package is the artifact identity. It comes from npm’s own integrity metadata for the installed tarball, for example the integrity field npm records for the package. It is public package-integrity data, not a credential.
-- The per-user record is the input to `install_mode.py` · `decide_install_mode()`. It carries `artifact_digest` as exactly 64 lowercase hexadecimal characters and is limited to `artifact_digest` plus any other fields that function already defines, so it adds no unknown field. Package name, package version, the resolved installed package path, and the install timestamp stay available from the installed package and package-manager metadata and are not added to the decision record.
-- Mapping to the existing decision contract: the record cannot carry the raw integrity string, because `decide_install_mode()` requires `artifact_digest` as 64 lowercase hexadecimal characters. At install the hook verifies the tarball against the npm integrity value, then computes SHA-256 over the installed tarball bytes and renders the result as 64 lowercase hexadecimal characters. That digest is the contract-compatible identity of the same tarball the npm integrity value names. If npm supplies no integrity value, or verification fails, the hook writes no record and installed mode stays unavailable.
-- The record is per user, under the user state area already used by the core, alongside or beside the existing approved-install pin described in the A13.4 note. The exact filename is an open question.
+Installation metadata — every field the install-mode decision requires:
+
+- `schema_version`, the integer `1`, and `mode`, the string `installed`.
+- `package_name` and `package_version`, both non-empty strings taken from the installed package metadata.
+- `artifact_digest`, exactly 64 lowercase hexadecimal characters. This is the decision contract’s own digest field. It is not the artifact identity and is never presented or compared as the identity value; the install hook records it only so `decide_install_mode()` can validate the installation.
+- `install_origin`, optional, when the package manager exposes where the package came from.
+- No `checkout_root` and no `git_head`. Installed mode refuses source fields and unknown fields, and it is refused when the caller reports a Git directory.
+
+Artifact identity — every field the identity check expects:
+
+- `name`, `version`, and `integrity`, exactly those three non-empty text fields, as `check_artifact_identity()` requires.
+- `integrity` is the npm integrity value recorded for the installed tarball, for example the integrity field npm records for the package. It is public package-integrity data, not a credential.
+- The artifact identity is the npm integrity value recorded at install, not a digest computed after install. The install hook copies the value verbatim. It does not re-hash the installed tree, and it does not substitute a newly computed digest for the recorded integrity value.
+- On startup in installed mode the launcher or the core reads the observed `name`, `version`, and `integrity` of the running package and passes both mappings to `check_artifact_identity()`. A missing, unreadable, malformed, or different value fails closed with the fixed `ARTIFACT_RECORD_MISSING`, `ARTIFACT_RECORD_UNREADABLE`, or `ARTIFACT_IDENTITY_MISMATCH` code. Refusals never repeat the values.
+
+Record shape and failure:
+
+- One per-user file holds both parts: the installation metadata mapping is passed to `decide_install_mode()` and the identity mapping to `check_artifact_identity()`. The identity fields are not added to the decision mapping, because `decide_install_mode()` refuses unknown fields, and the decision fields are not added to the identity mapping, because `check_artifact_identity()` requires exactly its three fields.
+- The file is per user, under the user state area already used by the core, alongside or beside the existing approved-install pin described in the A13.4 note. The exact filename is an open question. It is outside the npm package tree and outside any repository.
 - The record carries no Owner-specific GitHub account, repository, task identifier, or policy decision.
-- The record is written once at install by the package’s install hook, from the integrity metadata the package manager already holds. A package manager that skips install hooks must leave installed mode unavailable rather than guessing, because installed mode is selected only by this metadata. First run does not infer identity from the installed path or from the absence of `.git`.
-- On startup in installed mode, the launcher or the core compares the recorded identity with the artifact that is actually present. A missing, unreadable, malformed, or mismatching record fails closed with a distinguishable refusal. It is never treated as fresh, approved, or equivalent to a source checkout.
+- The record is written once at install by the package’s install hook, from metadata the package manager already holds. If npm supplies no integrity value, or its package metadata is unavailable, the install hook writes no record and installed mode stays unavailable. A package manager that skips install hooks must also leave installed mode unavailable rather than guessing, because installed mode is selected only by this metadata.
+- A missing, unreadable, malformed, or mismatching record fails closed with a distinguishable refusal. It is never treated as fresh, approved, or equivalent to a source checkout.
 
 Relationships to existing code, proposed only:
 
+- `install_mode.py` · `decide_install_mode()` is unchanged. The record supplies its required fields, and the function still refuses missing, unknown, conflicting, version-mismatched, or digest-mismatched metadata.
+- `artifact_identity.py` · `check_artifact_identity()` is unchanged. Its recorded identity is the npm integrity value, not the `artifact_digest` carried for the decision.
 - `source_freshness.py` · `source_freshness()`, `require_fresh_source()` keep their source-checkout checks. Installed mode is a separate branch selected by the record, not by the absence of `.git`.
 - `source_freshness.py` · `pin_path()`, `read_pin()` keep the optional per-user approved-install pin. Whether installed mode also consults that pin is an open question, consistent with the A13.4 note.
 
 Open questions:
 
+- Open: how should the install hook fill `artifact_digest` with 64 lowercase hexadecimal characters while keeping the npm integrity value itself as the artifact identity, for example from a `sha256` integrity value when one is available?
 - Open: how a linked-directory install establishes an `artifact_digest`, given that it has no tarball bytes to hash, and whether such an install can select installed mode at all?
 - Open: what status vocabulary should installed mode use for a missing or mismatching identity record, given that reusing the source-mode codes may mislead?
 - Open: which install-hook mechanism writes the record for each supported package manager, and what fixed refusal name should an install with hooks skipped report?
