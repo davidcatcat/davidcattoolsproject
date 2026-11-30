@@ -51,13 +51,20 @@ def _bounded_text(value, code, limit):
     return text
 
 
-def _required_checks(required_checks):
-    # An explicit zero-check configuration is a concrete empty collection or
-    # mapping.  None, strings and arbitrary iterables are unknown
-    # configurations and are refused rather than guessed to mean zero checks.
-    if not isinstance(required_checks, (list, tuple, set, frozenset, dict)):
+_EXPLICIT_CHECK_CONTAINERS = (list, tuple, set, frozenset, dict)
+
+
+def _required_checks_present(required_checks):
+    # An explicit zero-check configuration is an exact built-in empty
+    # collection or mapping.  Subclasses may override iteration or length, so
+    # they are refused along with None, strings and arbitrary iterables: an
+    # unknown configuration is never guessed to mean zero checks.  The exact
+    # built-in types have no overridable iterator, so ``len`` is authoritative.
+    if not any(
+            type(required_checks) is container
+            for container in _EXPLICIT_CHECK_CONTAINERS):
         raise NotTestedRecordError(_CHECKS_UNKNOWN_CODE)
-    return tuple(required_checks)
+    return len(required_checks) > 0
 
 
 @dataclass(frozen=True)
@@ -89,14 +96,15 @@ class NotTestedRecord:
 def build_not_tested_record(required_checks, scope, reason):
     """Return a bounded ``NOT_TESTED`` record for a zero-check project.
 
-    ``required_checks`` must be an explicit empty collection or mapping.
-    Any configured check refuses with
+    ``required_checks`` must be an explicit empty collection or mapping of
+    an exact built-in type; subclasses and arbitrary iterables are treated as
+    unknown shapes.  Any configured check refuses with
     ``NOT_TESTED_REQUIRED_CHECKS_PRESENT``; unknown configuration shapes
     refuse with ``NOT_TESTED_CHECKS_UNKNOWN``.  ``scope`` and ``reason`` must
     be non-empty strings within their finite bounds.
     """
 
-    if _required_checks(required_checks):
+    if _required_checks_present(required_checks):
         raise NotTestedRecordError(_CHECKS_PRESENT_CODE)
     return NotTestedRecord(
         status=STATUS_NOT_TESTED,

@@ -75,6 +75,30 @@ class RequiredCheckRefusalTests(unittest.TestCase):
         self._assert_refused(
             {'lint': 'local'}, 'NOT_TESTED_REQUIRED_CHECKS_PRESENT', 'lint')
 
+    def test_container_subclasses_cannot_hide_a_required_check(self):
+        class HidingList(list):
+            def __iter__(self):
+                return iter(())
+
+            def __len__(self):
+                return 0
+
+        class HidingDict(dict):
+            def __iter__(self):
+                return iter(())
+
+            def __len__(self):
+                return 0
+
+        cases = (
+            (HidingList(['lint the module']), 'lint the module'),
+            (HidingDict({'lint': 'local'}), 'lint'),
+        )
+        for checks, marker in cases:
+            with self.subTest(container=type(checks).__name__):
+                self._assert_refused(
+                    checks, 'NOT_TESTED_CHECKS_UNKNOWN', marker)
+
     def test_unknown_check_configuration_is_refused(self):
         for checks in (None, 'lint the module', 0, iter(('lint',))):
             with self.subTest(checks=checks):
