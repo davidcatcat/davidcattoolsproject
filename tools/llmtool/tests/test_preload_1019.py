@@ -20,8 +20,8 @@ from llmtool import cli, preload, source_freshness, task_submission_cli
 from llmtool.errors import LLMToolError
 
 PACKAGE_DIR = Path(llmtool.__file__).resolve().parent
-LOAD_ACTIONS = ('advance', 'delegate', 'drive', 'high-debug', 'repair', 'retry-start',
-                'review-dispatch')
+LOAD_ACTIONS = ('advance', 'delegate', 'drive', 'high-debug', 'remote-test', 'repair',
+                'retry-start', 'review-dispatch')
 MUST_NOT_LOAD = 'raise RuntimeError("excluded module was loaded")\n'
 
 
@@ -170,7 +170,7 @@ class LoadStepTests(FixturePackageCase):
         (root / 'one.py').rename(root / 'two.py')
         self.assertNotEqual(preload.source_digest(), second)
 
-    def test_running_command_keeps_loaded_code_after_a_file_is_replaced(self):
+    def _assert_running_action_keeps_loaded_code(self, action, handler_name):
         name, root = self.make_package({'lazy.py': "VALUE = 'loaded'\n"})
         module = name + '.lazy'
         self.assertNotIn(module, sys.modules)
@@ -183,14 +183,21 @@ class LoadStepTests(FixturePackageCase):
             seen.append(importlib.import_module(module).VALUE)
             return 0
 
-        args = SimpleNamespace(command='task', action='drive')
+        args = SimpleNamespace(command='task', action=action)
         with patch.object(cli, 'parser_for_cli',
                           return_value=SimpleNamespace(parse_args=lambda _argv: args)), \
                 patch.object(source_freshness, 'require_fresh_source', return_value='OK'), \
-                patch.object(task_submission_cli, 'run_task_drive', side_effect=handler):
+                patch.object(task_submission_cli, handler_name, side_effect=handler):
             self.assertEqual(cli.main([]), 0)
         self.assertEqual(seen, ['loaded'])
         self.assertIn('replaced on disk', (root / 'lazy.py').read_text())
+
+    def test_running_command_keeps_loaded_code_after_a_file_is_replaced(self):
+        self._assert_running_action_keeps_loaded_code('drive', 'run_task_drive')
+
+    def test_running_remote_test_keeps_loaded_code_after_a_file_is_replaced(self):
+        self._assert_running_action_keeps_loaded_code(
+            'remote-test', 'run_task_remote_test_checked')
 
 
 class RealPackageTests(unittest.TestCase):
