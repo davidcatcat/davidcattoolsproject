@@ -5,6 +5,7 @@ from llmtool.merge_gate_decision import (
     MERGE_ALLOWED,
     MERGE_KIND_AUTOMATIC,
     MERGE_KIND_MANUAL,
+    ConfiguredCheck,
     FormalPass,
     HumanAcceptance,
     MergeGateDecision,
@@ -24,11 +25,18 @@ def _valid_pass(head=HEAD_A):
     return FormalPass(passed=True, head=head)
 
 
+def _configured_check(
+    name='unit',
+    mode='remote',
+    tests=('test_one',),
+):
+    return ConfiguredCheck(name=name, mode=mode, tests=tests)
+
+
 def _passed_check(
     name='unit',
     project=PROJECT_A,
     head=HEAD_A,
-    expected_mode='remote',
     recorded_mode='remote',
     selected_tests=('test_one',),
     test_outcomes=(TestOutcome(name='test_one', outcome='passed'),),
@@ -38,7 +46,6 @@ def _passed_check(
         state='passed',
         project=project,
         head=head,
-        expected_mode=expected_mode,
         recorded_mode=recorded_mode,
         selected_tests=selected_tests,
         test_outcomes=test_outcomes,
@@ -56,7 +63,27 @@ def _valid_acceptance(project=PROJECT_A, head=HEAD_A, authorized=True):
 
 class NormalMergeTests(unittest.TestCase):
     def test_automatic_and_manual_allowed_with_pass_and_all_checks_passed(self):
-        checks = (_passed_check('unit'), _passed_check('lint', expected_mode='github', recorded_mode='github'))
+        configured = (
+            _configured_check('unit', mode='remote', tests=('test_one', 'test_two')),
+            _configured_check('lint', mode='github', tests=('test_lint',)),
+        )
+        checks = (
+            _passed_check(
+                'unit',
+                recorded_mode='remote',
+                selected_tests=('test_one', 'test_two'),
+                test_outcomes=(
+                    TestOutcome(name='test_one', outcome='passed'),
+                    TestOutcome(name='test_two', outcome='passed'),
+                ),
+            ),
+            _passed_check(
+                'lint',
+                recorded_mode='github',
+                selected_tests=('test_lint',),
+                test_outcomes=(TestOutcome(name='test_lint', outcome='passed'),),
+            ),
+        )
         for kind in (MERGE_KIND_AUTOMATIC, MERGE_KIND_MANUAL):
             with self.subTest(kind=kind):
                 decision = decide_merge_gate(
@@ -64,7 +91,7 @@ class NormalMergeTests(unittest.TestCase):
                     project=PROJECT_A,
                     head=HEAD_A,
                     formal_pass=_valid_pass(),
-                    configured_checks=('unit', 'lint'),
+                    configured_checks=configured,
                     required_checks=checks,
                     not_tested=NotTestedStatus(active=False),
                 )
@@ -107,7 +134,7 @@ class FormalPassTests(unittest.TestCase):
                         project=PROJECT_A,
                         head=HEAD_A,
                         formal_pass=formal_pass,
-                        configured_checks=('unit',),
+                        configured_checks=(_configured_check('unit'),),
                         required_checks=(_passed_check(),),
                         not_tested=NotTestedStatus(active=False),
                     )
@@ -137,7 +164,7 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
                         project=PROJECT_A,
                         head=HEAD_A,
                         formal_pass=_valid_pass(),
-                        configured_checks=('unit', 'e2e'),
+                        configured_checks=(_configured_check('unit'), _configured_check('e2e')),
                         required_checks=(
                             _passed_check('unit'),
                             RequiredCheckEvidence(name='e2e', state=state),
@@ -154,12 +181,9 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
         bad_checks = (
             (_passed_check(project=PROJECT_B), 'REQUIRED_CHECK_MISMATCHED', PROJECT_B),
             (_passed_check(head=HEAD_B), 'REQUIRED_CHECK_MISMATCHED', HEAD_B),
-            (_passed_check(expected_mode='remote', recorded_mode='local'),
-             'REQUIRED_CHECK_MISMATCHED', 'local'),
-            (_passed_check(expected_mode='remote', recorded_mode=None),
-             'REQUIRED_CHECK_MISMATCHED', 'remote'),
-            (_passed_check(expected_mode='custom', recorded_mode='custom'),
-             'REQUIRED_CHECK_UNKNOWN', 'custom'),
+            (_passed_check(recorded_mode='local'), 'REQUIRED_CHECK_MISMATCHED', 'local'),
+            (_passed_check(recorded_mode='github'), 'REQUIRED_CHECK_MISMATCHED', 'github'),
+            (_passed_check(recorded_mode='custom'), 'REQUIRED_CHECK_UNKNOWN', 'custom'),
         )
         for bad_check, expected_code, sample in bad_checks:
             for kind in (MERGE_KIND_AUTOMATIC, MERGE_KIND_MANUAL):
@@ -169,7 +193,7 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
                         project=PROJECT_A,
                         head=HEAD_A,
                         formal_pass=_valid_pass(),
-                        configured_checks=('unit',),
+                        configured_checks=(_configured_check('unit', mode='remote'),),
                         required_checks=(bad_check,),
                         not_tested=NotTestedStatus(active=False),
                         human_acceptance=_valid_acceptance(),
@@ -183,7 +207,7 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
             (RequiredCheckEvidence(name='unit', state='passed'), 'REQUIRED_CHECK_MISSING'),
             (_passed_check(project=None), 'REQUIRED_CHECK_MISSING'),
             (_passed_check(head=None), 'REQUIRED_CHECK_MISSING'),
-            (_passed_check(expected_mode=None), 'REQUIRED_CHECK_MISSING'),
+            (_passed_check(recorded_mode=None), 'REQUIRED_CHECK_MISSING'),
             (_passed_check(selected_tests=None), 'REQUIRED_CHECK_MISSING'),
             (_passed_check(selected_tests=()), 'REQUIRED_CHECK_MISSING'),
             (_passed_check(test_outcomes=None), 'REQUIRED_CHECK_MISSING'),
@@ -197,7 +221,7 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
                         project=PROJECT_A,
                         head=HEAD_A,
                         formal_pass=_valid_pass(),
-                        configured_checks=('unit',),
+                        configured_checks=(_configured_check('unit'),),
                         required_checks=(bad_check,),
                         not_tested=NotTestedStatus(active=False),
                         human_acceptance=_valid_acceptance(),
@@ -278,7 +302,81 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
                         project=PROJECT_A,
                         head=HEAD_A,
                         formal_pass=_valid_pass(),
-                        configured_checks=('unit',),
+                        configured_checks=(_configured_check('unit'),),
+                        required_checks=(bad_check,),
+                        not_tested=NotTestedStatus(active=False),
+                        human_acceptance=_valid_acceptance(),
+                    )
+                    self.assertFalse(decision.allowed)
+                    self.assertEqual(decision.code, expected_code)
+                    self.assertNotIn(sample, repr(decision))
+
+    def test_configured_mode_and_test_selection_mismatch_blocks_both_merges(self):
+        configured = (
+            _configured_check(
+                name='unit',
+                mode='github',
+                tests=('test_one', 'test_two'),
+            ),
+        )
+        cases = (
+            (
+                _passed_check(
+                    name='unit',
+                    recorded_mode='remote',
+                    selected_tests=('test_one',),
+                    test_outcomes=(TestOutcome(name='test_one', outcome='passed'),),
+                ),
+                'REQUIRED_CHECK_MISMATCHED',
+                'remote',
+            ),
+            (
+                _passed_check(
+                    name='unit',
+                    recorded_mode='github',
+                    selected_tests=('test_one',),
+                    test_outcomes=(TestOutcome(name='test_one', outcome='passed'),),
+                ),
+                'REQUIRED_CHECK_MISMATCHED',
+                'test_two',
+            ),
+            (
+                _passed_check(
+                    name='unit',
+                    recorded_mode='github',
+                    selected_tests=('test_one', 'test_two', 'test_three'),
+                    test_outcomes=(
+                        TestOutcome(name='test_one', outcome='passed'),
+                        TestOutcome(name='test_two', outcome='passed'),
+                        TestOutcome(name='test_three', outcome='passed'),
+                    ),
+                ),
+                'REQUIRED_CHECK_MISMATCHED',
+                'test_three',
+            ),
+            (
+                _passed_check(
+                    name='unit',
+                    recorded_mode='github',
+                    selected_tests=('test_one', 'test_other'),
+                    test_outcomes=(
+                        TestOutcome(name='test_one', outcome='passed'),
+                        TestOutcome(name='test_other', outcome='passed'),
+                    ),
+                ),
+                'REQUIRED_CHECK_MISMATCHED',
+                'test_other',
+            ),
+        )
+        for bad_check, expected_code, sample in cases:
+            for kind in (MERGE_KIND_AUTOMATIC, MERGE_KIND_MANUAL):
+                with self.subTest(kind=kind, sample=sample):
+                    decision = decide_merge_gate(
+                        merge_kind=kind,
+                        project=PROJECT_A,
+                        head=HEAD_A,
+                        formal_pass=_valid_pass(),
+                        configured_checks=configured,
                         required_checks=(bad_check,),
                         not_tested=NotTestedStatus(active=False),
                         human_acceptance=_valid_acceptance(),
@@ -300,7 +398,7 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
                     project=PROJECT_A,
                     head=HEAD_A,
                     formal_pass=_valid_pass(),
-                    configured_checks=('unit',),
+                    configured_checks=(_configured_check('unit'),),
                     required_checks=bad_checks,
                     not_tested=NotTestedStatus(active=False),
                 )
@@ -315,7 +413,7 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
                     project=PROJECT_A,
                     head=HEAD_A,
                     formal_pass=_valid_pass(),
-                    configured_checks=('unit', 'lint'),
+                    configured_checks=(_configured_check('unit'), _configured_check('lint')),
                     required_checks=(_passed_check('unit'),),
                     not_tested=NotTestedStatus(active=False),
                     human_acceptance=_valid_acceptance(),
@@ -326,7 +424,7 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
 
     def test_unconfigured_extra_check_blocks_both_merges(self):
         cases = (
-            (('unit',), (_passed_check('unit'), _passed_check('extra')), 'extra'),
+            ((_configured_check('unit'),), (_passed_check('unit'), _passed_check('extra')), 'extra'),
             ((), (_passed_check('extra'),), 'extra'),
         )
         for configured, supplied, sample in cases:
@@ -454,7 +552,7 @@ class NotTestedAndAcceptanceTests(unittest.TestCase):
             ),
         )
         for checks, not_tested, expected_code, sample in cases:
-            configured = ('unit',) if checks else ()
+            configured = (_configured_check('unit'),) if checks else ()
             with self.subTest(expected_code=expected_code, sample=sample):
                 decision = decide_merge_gate(
                     merge_kind=MERGE_KIND_MANUAL,
@@ -483,7 +581,7 @@ class NotTestedAndAcceptanceTests(unittest.TestCase):
                     project=PROJECT_A,
                     head=HEAD_A,
                     formal_pass=_valid_pass(),
-                    configured_checks=('unit',),
+                    configured_checks=(_configured_check('unit'),),
                     required_checks=(
                         RequiredCheckEvidence(name='unit', state=state),
                     ),
@@ -499,7 +597,7 @@ class NotTestedAndAcceptanceTests(unittest.TestCase):
             project=PROJECT_A,
             head=HEAD_A,
             formal_pass=_valid_pass(),
-            configured_checks=('unit',),
+            configured_checks=(_configured_check('unit'),),
             required_checks=(),
             not_tested=NotTestedStatus(
                 active=True,
@@ -527,15 +625,30 @@ class InputValidationAndNoLeakTests(unittest.TestCase):
             ({'configured_checks': None}, 'CONFIGURED_CHECKS_INVALID', None),
             ({'configured_checks': 'unit'}, 'CONFIGURED_CHECKS_INVALID', 'unit'),
             ({'configured_checks': {'unit'}}, 'CONFIGURED_CHECKS_INVALID', 'unit'),
-            ({'configured_checks': ('  unit  ',)}, 'CONFIGURED_CHECKS_INVALID', 'unit'),
-            ({'configured_checks': ('unit', 'unit')}, 'CONFIGURED_CHECKS_INVALID', 'unit'),
+            ({'configured_checks': ('unit',)}, 'CONFIGURED_CHECKS_INVALID', 'unit'),
+            ({'configured_checks': (_configured_check('  unit  '),)},
+             'CONFIGURED_CHECKS_INVALID', 'unit'),
+            ({'configured_checks': (_configured_check('unit'), _configured_check('unit'))},
+             'CONFIGURED_CHECKS_INVALID', 'unit'),
+            ({'configured_checks': (_configured_check('unit', mode='custom'),)},
+             'CONFIGURED_CHECKS_INVALID', 'custom'),
+            ({'configured_checks': (_configured_check('unit', mode=None),)},
+             'CONFIGURED_CHECKS_INVALID', None),
+            ({'configured_checks': (_configured_check('unit', tests=()),)},
+             'CONFIGURED_CHECKS_INVALID', None),
+            ({'configured_checks': (_configured_check('unit', tests='test_one'),)},
+             'CONFIGURED_CHECKS_INVALID', 'test_one'),
+            ({'configured_checks': (_configured_check('unit', tests=('  test_one  ',)),)},
+             'CONFIGURED_CHECKS_INVALID', 'test_one'),
+            ({'configured_checks': (_configured_check('unit', tests=('test_dup', 'test_dup')),)},
+             'CONFIGURED_CHECKS_INVALID', 'test_dup'),
         ):
             params = {
                 'merge_kind': MERGE_KIND_AUTOMATIC,
                 'project': PROJECT_A,
                 'head': HEAD_A,
                 'formal_pass': _valid_pass(),
-                'configured_checks': ('unit',),
+                'configured_checks': (_configured_check('unit'),),
                 'required_checks': (_passed_check(),),
                 'not_tested': NotTestedStatus(active=False),
             }
