@@ -8712,17 +8712,21 @@ DISPATCH_VALUES = frozenset({"ALLOWED", "PAUSED", "OWNER_ASSIGNMENT_ONLY"})
 # The llmtool gate (tools/llmtool/llmtool/worker_dispatch.py, _parse_policy and
 # _read_policy_file) is all or nothing: one invalid entry refuses every
 # Worker. The monitor applies the same rules so it never shows a switch the
-# gate would refuse; a test checks both agree.
+# gate would refuse; a test checks both agree. The evidence and assignment
+# reference patterns come from the gate's own code over the trusted repository
+# configuration (_dispatch_reference_patterns).
 DISPATCH_WORKERS = frozenset({"codex-developer", "claude-developer", "opencode-developer", "agy",
                               "company-gw", "gw-agent", "claude-reviewer",
                               "codex-reviewer", "agy-reviewer"})
 # #1502 WP-B: the AI Debug keys are optional, as in the gate: a file without
 # them is valid, a file with only one of them is not.
 DISPATCH_DEBUG_WORKERS = frozenset({"codex-debug", "claude-debug"})
-# The gw Agent route (#120) accepts exactly one of two entries, as the gate
-# does: PAUSED by the PM with the bare issue as evidence (WP3b), or ALLOWED by
-# the Owner with exactly the 2026-11-10 standing authorization comment (#120).
-# Anything else for this key fails closed. Every other key still needs Owner.
+# The gw Agent route (#120) accepts only these entries, as the gate does:
+# PAUSED by the PM with the bare issue as evidence (WP3b), ALLOWED by the Owner
+# with exactly the 2026-11-10 standing authorization comment (#120), or PAUSED
+# by the Owner with the policy evidence every other Worker cites (#2793,
+# checked in _dispatch_entry_ok). Anything else for this key fails closed.
+# Every other key still needs Owner.
 DISPATCH_EXACT_ENTRIES = {"gw-agent": frozenset({
     ("PAUSED", "PM", "https://github.com/davidcatcat/davidcattoolsproject/issues/120"),
     ("ALLOWED", "Owner",
@@ -8732,9 +8736,6 @@ DISPATCH_FIELDS = (frozenset({"dispatch", "decided_by", "decided_at", "reason", 
                    frozenset({"dispatch", "decided_by", "decided_at", "reason", "evidence",
                               "owner_assignments"}))
 DISPATCH_MAX = 64 * 1024
-_REPO_URL = r"https://github\.com/davidcatcat/davidcattoolsproject/"
-DISPATCH_EVIDENCE = re.compile(_REPO_URL + r"(?:issues/289|pull/283)(?:#issuecomment-[1-9][0-9]*)?")
-DISPATCH_ASSIGNMENT_REF = re.compile(_REPO_URL + r"issues/289#issuecomment-[1-9][0-9]*")
 DISPATCH_TASK_ID = re.compile(r"[0-9a-f]{32}")
 DISPATCH_TTL = 30.0
 _dispatch_cache: dict = {}
@@ -8808,7 +8809,24 @@ def _unique_keys(pairs):
     return found
 
 
-def _dispatch_entry_ok(key, item) -> bool:
+def _dispatch_reference_patterns() -> tuple | None:
+    """(policy evidence pattern, assignment reference pattern), built by the
+    gate's worker_dispatch._build_reference_patterns over
+    config.repository_config(), both from this checkout. None when either module
+    cannot be loaded or the repository configuration refuses."""
+    config = _checkout_llmtool_module("config", "repository_config")
+    gate = _checkout_llmtool_module("worker_dispatch", "_build_reference_patterns")
+    if config is None or gate is None:
+        return None
+    try:
+        assignment, evidence = gate._build_reference_patterns(config.repository_config())
+    except Exception:   # fail closed: any refusal means no readable policy
+        return None
+    return evidence, assignment
+
+
+def _dispatch_entry_ok(key, item, patterns) -> bool:
+    evidence_pattern, assignment_pattern = patterns
     if type(item) is not dict or frozenset(item) not in DISPATCH_FIELDS:
         return False
     assignments = item.get("owner_assignments", [])
@@ -8817,10 +8835,13 @@ def _dispatch_entry_ok(key, item) -> bool:
     if exact is not None:
         authority_ok = (type(item.get("dispatch")) is str and type(item.get("decided_by")) is str and
                         type(evidence) is str and
-                        (item["dispatch"], item["decided_by"], evidence) in exact)
+                        ((item["dispatch"], item["decided_by"], evidence) in exact or
+                         # #2793: policy evidence admits an Owner pause only.
+                         ((item["dispatch"], item["decided_by"]) == ("PAUSED", "Owner") and
+                          evidence_pattern.fullmatch(evidence) is not None)))
     else:
         authority_ok = (item.get("decided_by") == "Owner" and type(evidence) is str and
-                        DISPATCH_EVIDENCE.fullmatch(evidence) is not None)
+                        evidence_pattern.fullmatch(evidence) is not None)
     if (not authority_ok or type(item.get("dispatch")) is not str or
             item.get("dispatch") not in DISPATCH_VALUES or
             type(when) is not str or type(reason) is not str or not reason or len(reason) > 512 or
@@ -8832,7 +8853,7 @@ def _dispatch_entry_ok(key, item) -> bool:
                 type(assignment["task_id"]) is not str or
                 DISPATCH_TASK_ID.fullmatch(assignment["task_id"]) is None or
                 type(assignment["owner_assignment_ref"]) is not str or
-                DISPATCH_ASSIGNMENT_REF.fullmatch(assignment["owner_assignment_ref"]) is None):
+                assignment_pattern.fullmatch(assignment["owner_assignment_ref"]) is None):
             return False
         seen.add((assignment["task_id"], assignment["owner_assignment_ref"]))
     if len(seen) != len(assignments):
@@ -8845,7 +8866,11 @@ def _dispatch_entry_ok(key, item) -> bool:
 
 def worker_dispatch(raw: bytes | None) -> tuple[dict, str]:
     """({worker key: (dispatch, decided_by, MM-DD)}, problem). problem is "" when
-    the llmtool gate would accept the file, else why every Worker is refused."""
+    the llmtool gate would accept the file, else why every Worker is refused.
+    Like the gate, it needs the repository configuration before the file."""
+    patterns = _dispatch_reference_patterns()
+    if patterns is None:
+        return {}, "unreadable"
     if raw is None:
         return {}, "missing"
     if raw == DISPATCH_REFUSED:
@@ -8863,7 +8888,7 @@ def worker_dispatch(raw: bytes | None) -> tuple[dict, str]:
               type(data["schema_version"]) is int and data["schema_version"] == 1 and
               type(workers) is dict and
               set(workers) in (DISPATCH_WORKERS, DISPATCH_WORKERS | DISPATCH_DEBUG_WORKERS) and
-              all(_dispatch_entry_ok(key, item) for key, item in workers.items()))
+              all(_dispatch_entry_ok(key, item, patterns) for key, item in workers.items()))
     except (TypeError, ValueError):   # e.g. an unhashable value where a name belongs
         ok = False
     if not ok:
@@ -8876,6 +8901,7 @@ DISPATCH_PROBLEMS = {
     "missing": "讀不到派工檔，無法判斷能否派工",
     "invalid": "派工檔格式錯誤：llmtool 會拒絕所有派工",
     "rejected": "派工檔有不合規的地方：llmtool 會拒絕所有派工",
+    "unreadable": "派工政策無法讀取（llmtool 模組或 repository 設定無法使用），無法判斷能否派工",
 }
 
 

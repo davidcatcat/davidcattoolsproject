@@ -20,7 +20,8 @@ from unittest.mock import patch
 from llmtool import worker_dispatch
 
 EVIDENCE = 'https://github.com/davidcatcat/davidcattoolsproject/issues/289'
-# gw-agent accepts only these two exact rows (worker_dispatch._parse_policy).
+# This fixture uses these two exact gw-agent rows. worker_dispatch._parse_policy
+# also accepts an Owner PAUSED row citing the trusted repository's evidence (#2793).
 GW_AGENT_OWNER_EVIDENCE = ('https://github.com/davidcatcat/davidcattoolsproject/'
                            'issues/120#issuecomment-6760670167')
 GW_AGENT_PM_PAUSED_EVIDENCE = 'https://github.com/davidcatcat/davidcattoolsproject/issues/120'
