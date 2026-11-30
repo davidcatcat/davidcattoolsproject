@@ -8147,6 +8147,8 @@ def _gw_agent_probe_call():
     files and API Agent Gateway run path as dispatch. The probe task has no
     write paths, reads one relative file only for schema validity, and asks the
     model to call no tool. Nothing is written to the repository or a Task.
+    Token and byte budgets are the route's own (#1019): smaller fixed values
+    cannot fit one gateway turn. One turn and the wall bound still limit it.
     """
     config = load_route_config()
     route_config = copy.deepcopy(config['routes']['gw-agent'])
@@ -8154,8 +8156,10 @@ def _gw_agent_probe_call():
     gateway = gateway_profiles.load_gateway_profile()
     model = provider.get('model') or gateway.get('model')
     base_url = provider.get('base_url') or gateway.get('base_url')
+    route_budgets = route_config.get('budgets')
     if (type(model) is not str or not model or type(base_url) is not str or
-            type(route_config.get('profile')) is not dict):
+            type(route_config.get('profile')) is not dict or
+            type(route_budgets) is not dict):
         raise RuntimeError('GW_AGENT_PROFILE_INVALID')
     try:
         effort = route_config.get('default_effort', 'low')
@@ -8183,9 +8187,10 @@ def _gw_agent_probe_call():
         'goal': 'Call no tool. Reply with exactly OK.',
         'acceptance': ['The reply is OK.'],
         'read_paths': ['README.md'], 'write_paths': [],
-        'budgets': {'max_turns': 1, 'max_input_tokens': 10000,
-                    'max_output_tokens': 1000, 'max_wall_seconds': 120,
-                    'max_tool_result_bytes': 4096, 'max_sent_bytes': 100000},
+        'budgets': {'max_turns': 1, 'max_wall_seconds': 120,
+                    **{field: route_budgets.get(field) for field in (
+                        'max_input_tokens', 'max_output_tokens',
+                        'max_tool_result_bytes', 'max_sent_bytes')}},
         'egress_basis': 'Synthetic gateway availability probe; no repository content is sent.',
         'data_class': 'synthetic', 'findings': [],
     }
@@ -8203,6 +8208,8 @@ def _gw_agent_probe_call():
             boundary=for_platform(), snapshot=capture_snapshot)
     finally:
         cleanup_audit_copies()
+    if result.status == 'BUDGET_EXCEEDED':
+        raise RouteError('GW_AGENT_BUDGET_EXCEEDED')
     if result.status != 'DONE':
         raise RuntimeError('GW_AGENT_' + result.status)
     return {'tcp': 'PASS', 'auth': 'PASS', 'inference': 'PASS'}

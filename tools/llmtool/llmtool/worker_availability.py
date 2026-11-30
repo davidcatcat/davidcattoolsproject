@@ -1002,7 +1002,8 @@ def probe_gw_agent(store, *, call=None, now=None):
     One call at most, never a loop. No provider call is made while Owner policy
     refuses gw-agent, while a model/security hold is active (S1), or while an
     unexpired Retry-After holds the rate layer. A passing call records PASS on
-    the probe layers and clears an infrastructure pause.
+    the probe layers and clears an infrastructure pause. A call that ends
+    GW_AGENT_BUDGET_EXCEEDED fails with that reason and records nothing (#1019).
     """
     now = _utc_now(now)
     key = _store_key(store)
@@ -1042,6 +1043,11 @@ def probe_gw_agent(store, *, call=None, now=None):
     try:
         result = call()
     except Exception as exc:
+        if getattr(exc, 'code', None) == 'GW_AGENT_BUDGET_EXCEEDED':
+            # #1019: the probe ran out of its own budget. That proves neither a
+            # working route nor an outage, so no observation is written.
+            return _probe_report('FAIL', now, provider_call=True,
+                                 reason='GW_AGENT_BUDGET_EXCEEDED')
         failure = classify_gw_agent_failure(
             getattr(exc, 'code', None), exception=exc,
             status_code=getattr(exc, 'status_code', None))
