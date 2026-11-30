@@ -4977,9 +4977,10 @@ def _autoff_run_git(root, args):
 def _fast_forward_installed_checkout(result, *, repo_root=None, git_runner=None):
     """Fast-forward the installed canonical checkout to origin/main after merge.
 
-    If the checkout is dirty, not on main, or cannot be fast-forwarded, it
-    changes nothing and appends INSTALLED_CHECKOUT_FAST_FORWARD_FAILED to
-    result['codes'] without altering the merge result or Task state.
+    If the checkout is dirty, not on main, cannot be fast-forwarded, or would
+    overwrite a local ignored file, it changes nothing and appends
+    INSTALLED_CHECKOUT_FAST_FORWARD_FAILED to result['codes'] without altering
+    the merge result or Task state.
     """
     def fail():
         codes = result.setdefault('codes', [])
@@ -5107,7 +5108,8 @@ def _fast_forward_installed_checkout(result, *, repo_root=None, git_runner=None)
                     fail()
                     return
                 head_lock_held = False
-                if git_ok(['merge', '--ff-only', 'FETCH_HEAD']) is None:
+                # Refuse to overwrite local ignored files colliding with incoming paths.
+                if git_ok(['merge', '--ff-only', '--no-overwrite-ignore', 'FETCH_HEAD']) is None:
                     fail()
                     return
                 post_sha = git_ok(['rev-parse', '--verify', 'HEAD'])

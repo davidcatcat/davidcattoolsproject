@@ -415,6 +415,104 @@ class TaskAdvanceAutoFastForwardTests(unittest.TestCase):
         self.assertEqual((self.canonical / 'merged.txt').read_text(encoding='utf-8'),
                          'merged change\n')
 
+    def test_ignored_file_collision_preserves_local_file_and_reports_fixed_code(self):
+        exclude = self.canonical / '.git' / 'info' / 'exclude'
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text('/merged.txt\n', encoding='utf-8')
+        (self.canonical / 'merged.txt').write_text('local content\n', encoding='utf-8')
+        self.assertEqual(_git(self.canonical, 'check-ignore', 'merged.txt').strip(), 'merged.txt')
+        self.assertEqual(_git(self.canonical, 'status', '--porcelain', '--untracked-files=all'), '')
+
+        result, stored = self._run_merge_advance()
+        self.assertEqual(result['step'], 'MERGED')
+        self.assertEqual(result['next'], 'MERGED')
+        self.assertEqual(result['codes'], [CODE])
+        self.assertEqual(stored['merge_attempt']['state'], 'MERGED')
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
+        self.assertEqual(_git(self.canonical, 'symbolic-ref', '--short', 'HEAD').strip(), 'main')
+        self.assertEqual(_git(self.canonical, 'ls-files', 'merged.txt'), '')
+        self.assertEqual((self.canonical / 'merged.txt').read_text(encoding='utf-8'),
+                         'local content\n')
+
+    def test_unrelated_ignored_file_does_not_block_fast_forward(self):
+        exclude = self.canonical / '.git' / 'info' / 'exclude'
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text('/local_ignored.txt\n', encoding='utf-8')
+        (self.canonical / 'local_ignored.txt').write_text('keep ignored\n', encoding='utf-8')
+
+        result, stored = self._run_merge_advance()
+        self.assertEqual(result['step'], 'MERGED')
+        self.assertEqual(result['next'], 'MERGED')
+        self.assertEqual(result['codes'], [])
+        self.assertEqual(stored['merge_attempt']['state'], 'MERGED')
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.merged_sha)
+        self.assertEqual((self.canonical / 'merged.txt').read_text(encoding='utf-8'),
+                         'merged change\n')
+        self.assertEqual((self.canonical / 'local_ignored.txt').read_text(encoding='utf-8'),
+                         'keep ignored\n')
+
+    def test_stored_merged_replay_preserves_ignored_collision_then_recovers(self):
+        exclude = self.canonical / '.git' / 'info' / 'exclude'
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text('/merged.txt\n', encoding='utf-8')
+        (self.canonical / 'merged.txt').write_text('local content\n', encoding='utf-8')
+
+        task = _make_record()
+        store = _FakeStore(task)
+        task_id = task['task_id']
+        d6 = {'root': str(self.root / 'd6'), 'task_id': 'executor-1', 'result_head': HEAD,
+              'recorded_result_head': HEAD, 'registered_result_head': HEAD, 'dirty': False}
+        merged_pr = {'number': 17, 'head': {'sha': HEAD}, 'state': 'closed', 'merged': True,
+                     'mergeable': None, 'labels': [{'name': 'mac-ci'}]}
+        gh_calls = []
+
+        def gh_runner(_root, args):
+            gh_calls.append(list(args))
+            return subprocess.CompletedProcess(['gh', *args], 0, b'', b'')
+
+        with patch.object(task_advance, '_d6_snapshot', return_value=d6), \
+             patch.object(task_advance, '_review_outcomes', return_value=[]), \
+             patch.object(task_advance, '_installed_checkout_root', return_value=self.canonical), \
+             patch.object(task_advance, 'verified_ai_env',
+                          return_value=dict(os.environ, GIT_TERMINAL_PROMPT='0')):
+            first = task_advance.advance(
+                task_id=task_id, store=store, pr_number=17, merge=True,
+                github_get=_github_get, merge_gh_runner=gh_runner)
+            self.assertEqual(first['step'], 'MERGED')
+            self.assertEqual(first['codes'], [CODE])
+            self.assertEqual(store.get(task_id)['merge_attempt']['state'], 'MERGED')
+            self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
+            self.assertEqual(_git(self.canonical, 'ls-files', 'merged.txt'), '')
+            self.assertEqual((self.canonical / 'merged.txt').read_text(encoding='utf-8'),
+                             'local content\n')
+
+            still_blocked = task_advance.advance(
+                task_id=task_id, store=store, pr_number=17, merge=True,
+                github_get=lambda path: merged_pr if path == 'pulls/17' else _github_get(path),
+                merge_gh_runner=gh_runner)
+            self.assertEqual(still_blocked['step'], 'MERGED')
+            self.assertEqual(still_blocked['codes'], [CODE])
+            self.assertTrue(still_blocked['result']['replay'])
+            self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.base_sha)
+            self.assertEqual((self.canonical / 'merged.txt').read_text(encoding='utf-8'),
+                             'local content\n')
+
+            (self.canonical / 'merged.txt').unlink()
+            recovered = task_advance.advance(
+                task_id=task_id, store=store, pr_number=17, merge=True,
+                github_get=lambda path: merged_pr if path == 'pulls/17' else _github_get(path),
+                merge_gh_runner=gh_runner)
+
+        self.assertEqual(recovered['step'], 'MERGED')
+        self.assertEqual(recovered['next'], 'MERGED')
+        self.assertEqual(recovered['codes'], [])
+        self.assertTrue(recovered['result']['replay'])
+        self.assertEqual(store.get(task_id)['merge_attempt']['state'], 'MERGED')
+        self.assertEqual(sum(1 for args in gh_calls if args[:2] == ['pr', 'merge']), 1)
+        self.assertEqual(_git(self.canonical, 'rev-parse', 'HEAD').strip(), self.merged_sha)
+        self.assertEqual((self.canonical / 'merged.txt').read_text(encoding='utf-8'),
+                         'merged change\n')
+
 
 if __name__ == '__main__':
     unittest.main()
