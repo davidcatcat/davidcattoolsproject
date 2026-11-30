@@ -6,6 +6,19 @@ from llmtool.github_oauth_scopes import GitHubOAuthScopesError
 from llmtool.github_scopes_header import extract_oauth_scopes_header
 
 
+class _TwoStringPairSequence:
+    """A user-defined two-string sequence standing in for a header pair."""
+
+    def __init__(self, items):
+        self._items = tuple(items)
+
+    def __len__(self):
+        return len(self._items)
+
+    def __getitem__(self, index):
+        return self._items[index]
+
+
 class GitHubScopesHeaderTests(unittest.TestCase):
     def _assert_refuses(self, headers):
         with self.assertRaises(GitHubOAuthScopesError) as caught:
@@ -43,6 +56,27 @@ class GitHubScopesHeaderTests(unittest.TestCase):
         ):
             with self.subTest(container=type(headers).__name__):
                 self._assert_refuses(headers)
+
+    def test_sequence_pairs_other_than_list_and_tuple(self):
+        for pair in (
+            collections.UserList(["X-OAuth-Scopes", "repo"]),
+            collections.deque(["X-OAuth-Scopes", "repo"]),
+            _TwoStringPairSequence(("X-OAuth-Scopes", "repo")),
+        ):
+            with self.subTest(pair=type(pair).__name__):
+                self.assertEqual(
+                    extract_oauth_scopes_header([pair]), "repo",
+                )
+
+    def test_sequence_pair_that_is_not_two_strings_refuses(self):
+        for pair in (
+            collections.UserList(["X-OAuth-Scopes"]),
+            collections.UserList(["X-OAuth-Scopes", "repo", "gist"]),
+            collections.deque([b"X-OAuth-Scopes", "repo"]),
+            _TwoStringPairSequence(("X-OAuth-Scopes",)),
+        ):
+            with self.subTest(pair=type(pair).__name__):
+                self._assert_refuses([pair])
 
     def test_header_name_matches_case_insensitively(self):
         for name in ("X-OAuth-Scopes", "x-oauth-scopes",

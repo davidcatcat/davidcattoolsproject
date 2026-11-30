@@ -36,9 +36,10 @@ def _is_sequence(container):
 def extract_oauth_scopes_header(headers):
     """Return the raw value of the single ``X-OAuth-Scopes`` header.
 
-    ``headers`` must be a sequence container of (name, value) pairs, each
-    of whose two elements is a string: lists, tuples and user-defined
-    sequences such as ``collections.UserList`` are accepted, while a
+    ``headers`` must be a sequence container of (name, value) pairs, and
+    each pair must itself be a sequence container of two strings:
+    lists, tuples and user-defined sequences such as
+    ``collections.UserList`` are accepted at either level, while a
     string or bytes object is not a sequence container. Header names
     match case-insensitively
     (ASCII), as HTTP header names do. When exactly one X-OAuth-Scopes
@@ -53,7 +54,7 @@ def extract_oauth_scopes_header(headers):
         raise GitHubOAuthScopesError(GitHubOAuthScopesError.code)
     values = []
     for pair in headers:
-        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+        if not _is_sequence(pair) or len(pair) != 2:
             raise GitHubOAuthScopesError(GitHubOAuthScopesError.code)
         name, value = pair
         if not isinstance(name, str) or not isinstance(value, str):
