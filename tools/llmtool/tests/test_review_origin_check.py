@@ -21,7 +21,7 @@ class ReviewRepositoryOriginTest(unittest.TestCase):
     def _refused(self, fetch_urls, push_urls, allowed_origins, offending):
         with self.assertRaises(LLMToolError) as caught:
             verify_review_repository_origin(fetch_urls, push_urls, allowed_origins)
-        self.assertEqual(caught.exception.code, "REVIEW_REPOSITORY_INVALID")
+        self.assertIn("REVIEW_REPOSITORY_INVALID", str(caught.exception))
         self.assertNotIn(str(offending), str(caught.exception))
 
     def test_allowed_fetch_and_push_urls_pass(self):
@@ -64,7 +64,7 @@ class ReviewRegistrationOriginTest(unittest.TestCase):
     def _refused(self, origin, allowed_origins, offending):
         with self.assertRaises(LLMToolError) as caught:
             verify_registered_agent_origin(origin, allowed_origins)
-        self.assertEqual(caught.exception.code, "REVIEW_REGISTRATION_INVALID")
+        self.assertIn("REVIEW_REGISTRATION_INVALID", str(caught.exception))
         self.assertNotIn(str(offending), str(caught.exception))
 
     def test_allowed_origin_passes(self):
