@@ -5989,14 +5989,16 @@ def _repair_has_result(developer):
 def _repair_chain_refusal(record, store, executor_task, d6):
     """#1019: completion's repair chain check, applied before advance dispatches.
 
-    Return None, or the code to refuse with. It runs only when a review repair
-    claim or PM continuation repair with no recorded result started on another
-    head than the D6 now has. task_submission_cli judges the chain. Its chain
-    ends at the recorded D6 result, so its no-commit rule is also asked for the
-    last repair against the observed head, which PUBLISH would otherwise record
-    first. A claimed (new or recovered) repair is not yet part of the chain and
-    is never judged as having moved the head. Any doubt refuses. Writes no Task
-    record.
+    Return None, or the code to refuse with. A dirty D6 refuses when the latest
+    repair (any claim state, or a later PM continuation repair) has no recorded
+    result, so PUBLISH never commits that diff. Otherwise the check runs only
+    when a review repair claim or PM continuation repair with no recorded result
+    started on another head than the D6 now has. task_submission_cli judges the
+    chain. Its chain ends at the recorded D6 result, so its no-commit rule is
+    also asked for the last repair against the observed head, which PUBLISH
+    would otherwise record first. A claimed (new or recovered) repair is not yet
+    part of the chain and is never judged as having moved the head. Any doubt
+    refuses. Writes no Task record.
     """
     developer = record.get('developer')
     if (type(developer) is not dict or developer.get('state') != 'DEVELOPER_RESPONDED' or
@@ -6004,20 +6006,41 @@ def _repair_chain_refusal(record, store, executor_task, d6):
             type(d6.get('result_head')) is not str):
         return None
     root, head = d6.get('root'), d6['result_head']
+    dirty = d6.get('dirty') is True or d6.get('state') == 'DIRTY'
     try:
         claims = record.get('review_repair_claims')
-        claim_entries = []
+        # claim_entries are the claims the chain judges; stored_entries also
+        # hold every other claim, read only to name a dirty D6's latest repair.
+        claim_entries, stored_entries = [], []
         for claim in claims if type(claims) is list else ():
-            if type(claim) is not dict or claim.get('state') not in ('DISPATCHED', 'UNKNOWN'):
+            if type(claim) is not dict:
+                continue
+            judged = claim.get('state') in ('DISPATCHED', 'UNKNOWN')
+            if not judged and not dirty:
                 continue
             try:
                 repair = store.get(claim['repair_task_id']).get('developer')
             except Exception:
                 repair = None   # unreadable: no result is proven
-            claim_entries.append((claim.get('head_sha'),
-                                  repair if _repair_has_result(repair) else None))
+            entry = (claim.get('head_sha'),
+                     repair if _repair_has_result(repair) else None)
+            stored_entries.append(entry)
+            if judged:
+                claim_entries.append(entry)
         members = task_submission_cli._continuation_repair_members(
             record, store, executor_task)
+
+        def chain_order(entries):
+            if not members:
+                return entries
+            return task_submission_cli._merge_repair_entries(
+                entries, task_submission_cli._continuation_repair_entries(
+                    members, executor_task=executor_task), root)
+
+        if dirty:
+            latest = chain_order(stored_entries)
+            if latest and not _repair_has_result(latest[-1][1]):
+                return 'DEVELOPER_ARTIFACT_CHAIN_INVALID'
         moved = any(repair is None and start != head for start, repair in claim_entries)
         for member in members:
             repair = member.get('developer')
@@ -6043,11 +6066,7 @@ def _repair_chain_refusal(record, store, executor_task, d6):
             chain_record, store, executor_task=executor_task,
             common_dir=d6.get('common_dir'), root=root, branch=d6.get('branch'),
             source_sha=developer.get('source_sha'), trusted_base_sha=main_sha)
-        entries = claim_entries
-        if members:
-            entries = task_submission_cli._merge_repair_entries(
-                claim_entries, task_submission_cli._continuation_repair_entries(
-                    members, executor_task=executor_task), root)
+        entries = chain_order(claim_entries)
         if entries:
             start, repair = entries[-1]
             if (not _repair_has_result(repair) and

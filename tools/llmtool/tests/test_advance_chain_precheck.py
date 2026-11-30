@@ -1,11 +1,12 @@
 """#1019: task advance applies completion's repair chain check before dispatch.
 
 A repair that recorded no result but moved the Task head used to be refused
-only at completion, after EC2 runs and reviews. These tests run the real
-advance step, the real chain builder and real Git ancestry reads. The D6
-registration, D6 snapshot, trusted main read, GitHub reads and every dispatch
-are injected. The Task store double has no write method. All values are
-synthetic.
+only at completion, after EC2 runs and reviews. PUBLISH must also never commit
+the uncommitted diff of a latest repair with no recorded result. These tests run
+the real advance step, the real chain builder and real Git ancestry reads. The
+D6 registration, D6 snapshot, trusted main read, GitHub reads and every dispatch
+are injected. The Task store double has no write method, except where a publish
+test injects a mock for the PR binding. All values are synthetic.
 """
 import copy
 import hashlib
@@ -62,12 +63,13 @@ class AdvanceChainPrecheckTests(unittest.TestCase):
         self.source_sha = self._commit('# source\n')
         self.original_head = self._commit('# original change\n')
         self.head = self.recorded = self.original_head
+        self.clean = True
 
         self._patch(task_completion, 'read_d6_registration',
                     side_effect=lambda *args, **kwargs: self._registration())
         self._patch(task_completion, 'collect_git_snapshot',
                     side_effect=lambda *args, **kwargs: SimpleNamespace(
-                        head=self.head, clean=True, common_dir=self.common,
+                        head=self.head, clean=self.clean, common_dir=self.common,
                         branch=BRANCH))
         self.main_read = self._patch(task_completion, 'read_authenticated_main_sha',
                                      return_value=self.source_sha)
@@ -298,6 +300,75 @@ class AdvanceChainPrecheckTests(unittest.TestCase):
                                 self._responded(self.original_head, self.head)))
         self._assert_remote_test_step(self._advance(store))
         self.main_read.assert_not_called()
+
+    # -- an uncommitted diff in the D6 ------------------------------------
+
+    def _assert_published(self, store):
+        store.record_published_pr = Mock()
+        result = self._advance(store)
+        self.assertEqual((result['pr'], result['codes']), (PR, []))
+        self.publish.assert_called_once()
+        store.record_published_pr.assert_called_once_with(ROOT_ID, PR, self.head)
+        self.remote_test.assert_not_called()
+        self.review.assert_not_called()
+        self.repair.assert_not_called()
+
+    def test_dirty_d6_of_a_latest_repair_without_result_is_not_published(self):
+        self.clean = False
+        start = self.original_head
+        developers = {
+            'blocked': self._blocked(start),
+            'running': {'provider_profile': 'codex', 'state': 'DEVELOPER_DISPATCHING',
+                        'source_sha': start},
+            'never delegated': None,
+            'empty diff': {'provider_profile': 'codex', 'state': 'DEVELOPER_RESPONDED',
+                           'source_sha': start, 'artifact_format': 'unified_diff',
+                           'artifact': ''},
+        }
+        for name, developer in developers.items():
+            for state in ('DISPATCHED', 'UNKNOWN', 'CLAIMED', 'FAILED'):
+                with self.subTest(developer=name, claim=state):
+                    claim = dict(self._claim(1, start, BLOCKED_ID), state=state)
+                    store = _Store(self._root_record([claim]),
+                                   self._repair_record(BLOCKED_ID, developer))
+                    self._assert_refused(self._advance(store))
+        # The head did not move, so no chain read of main was needed.
+        self.main_read.assert_not_called()
+
+    def test_dirty_d6_after_an_earlier_responded_repair_is_not_published(self):
+        self.head = self.recorded = self._commit('# review repair\n')
+        self.clean = False
+        store = _Store(
+            self._root_record([self._claim(1, self.original_head, REPAIR_ID),
+                               self._claim(2, self.head, BLOCKED_ID)]),
+            self._repair_record(REPAIR_ID,
+                                self._responded(self.original_head, self.head)),
+            self._repair_record(BLOCKED_ID, self._blocked(self.head)))
+        self._assert_refused(self._advance(store))
+
+    def test_dirty_d6_of_a_blocked_pm_continuation_is_not_published(self):
+        self.clean = False
+        continuation = self._repair_record(CONTINUATION_ID,
+                                           self._blocked(self.original_head))
+        continuation['continues'] = ROOT_ID
+        store = _Store(self._root_record(), continuation)
+        self._assert_refused(self._advance(store))
+
+    def test_dirty_d6_of_a_latest_responded_repair_is_published(self):
+        self.clean = False
+        store = _Store(
+            self._root_record([self._claim(1, self.original_head, BLOCKED_ID),
+                               self._claim(2, self.original_head, REPAIR_ID)]),
+            self._repair_record(BLOCKED_ID, self._blocked(self.original_head)),
+            # The responded repair's own diff is still uncommitted.
+            self._repair_record(REPAIR_ID, dict(
+                self._responded(self.source_sha, self.original_head),
+                source_sha=self.original_head)))
+        self._assert_published(store)
+
+    def test_dirty_d6_without_a_repair_is_published(self):
+        self.clean = False
+        self._assert_published(_Store(self._root_record()))
 
 
 if __name__ == '__main__':
