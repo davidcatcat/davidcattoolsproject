@@ -16,10 +16,10 @@ permissions module does not define (its classifier has no excessive
 refusal for the Owner role), so this module defines it.
 
 Fails closed: a header that cannot be parsed, a role outside the two
-known roles, or a deny list that is not an iterable of strings yields
-``GITHUB_PERMISSIONS_UNVERIFIABLE`` and never passes. A refusal is a
-fixed code and never carries the offending header value or scope name.
-Tracking #2793.
+known roles, or a deny list that is not an iterable of hashable
+strings yields ``GITHUB_PERMISSIONS_UNVERIFIABLE`` and never passes.
+A refusal is a fixed code and never carries the offending header value
+or scope name. Tracking #2793.
 """
 
 from llmtool.github_oauth_scopes import (
@@ -46,9 +46,12 @@ OWNER_PERMISSION_EXCESSIVE = "OWNER_PERMISSION_EXCESSIVE"
 def _materialize_deny_list(deny_list):
     """Return the caller's ``deny_list`` as a list of strings, or ``None``.
 
-    The deny list must be an iterable of scope-name strings. A raw
-    string (or bytes) is a programming error and is refused, as is any
-    non-iterable or any iterable holding a non-string entry. A one-shot
+    The deny list must be an iterable of hashable scope-name strings.
+    A raw string (or bytes) is a programming error and is refused, as
+    is any non-iterable, any iterable holding a non-string entry, and
+    any entry that cannot be hashed (for example a ``str`` subclass
+    with ``__hash__`` set to ``None``), because the reused
+    :func:`denied_scopes` builds a set from the entries. A one-shot
     iterable such as a generator is consumed exactly once; the returned
     list is what :func:`denied_scopes` sees, so a later scope name can
     never see an empty deny list.
@@ -62,6 +65,10 @@ def _materialize_deny_list(deny_list):
     materialized = []
     for name in iterator:
         if not isinstance(name, str):
+            return None
+        try:
+            hash(name)
+        except TypeError:
             return None
         materialized.append(name)
     return materialized
@@ -80,7 +87,7 @@ def classify_oauth_scopes(raw_scopes, role, deny_list):
     :data:`OWNER_PERMISSION_EXCESSIVE` for the Owner role when a parsed
     scope is on the deny list. Fails closed: a header that cannot be
     parsed, a role outside the two known roles, or a deny list that is
-    not an iterable of strings returns
+    not an iterable of hashable strings returns
     :data:`GITHUB_PERMISSIONS_UNVERIFIABLE`. Every refusal is a fixed
     code; the offending header value or scope name is never included in
     the result.

@@ -217,6 +217,46 @@ class ClassifyOAuthScopesUnverifiableTests(unittest.TestCase):
                         "GITHUB_PERMISSIONS_UNVERIFIABLE",
                     )
 
+    def test_unhashable_string_entry_refuses_unverifiable(self):
+        class UnhashableScope(str):
+            __hash__ = None
+
+        # A str subclass is still a string, but the reused
+        # denied_scopes builds a set from the entries and would raise
+        # TypeError on it; the check must refuse instead of raising.
+        unhashable = UnhashableScope("repo")
+        for deny_list in (
+            [unhashable],
+            ["gist", unhashable],
+            (name for name in (unhashable,)),
+        ):
+            with self.subTest(deny_list=deny_list):
+                for raw_value in ("repo", "repo, user:email"):
+                    for role in (AI_ROLE_CONST, OWNER_ROLE_CONST):
+                        self.assertEqual(
+                            classify_oauth_scopes(
+                                raw_value, role, deny_list,
+                            ),
+                            "GITHUB_PERMISSIONS_UNVERIFIABLE",
+                        )
+
+    def test_hashable_string_subclass_entry_is_still_a_valid_deny_list(self):
+        class ScopedName(str):
+            pass
+
+        self.assertEqual(
+            classify_oauth_scopes(
+                "repo", AI_ROLE_CONST, [ScopedName("repo")],
+            ),
+            "AI_PERMISSION_EXCESSIVE",
+        )
+        self.assertEqual(
+            classify_oauth_scopes(
+                "repo", OWNER_ROLE_CONST, [ScopedName("gist")],
+            ),
+            "pass",
+        )
+
     def test_deny_list_is_validated_even_when_nothing_is_denied(self):
         self.assertEqual(
             classify_oauth_scopes("repo", AI_ROLE_CONST, 42),
@@ -224,10 +264,14 @@ class ClassifyOAuthScopesUnverifiableTests(unittest.TestCase):
         )
 
     def test_unverifiable_is_not_a_pass(self):
+        class UnhashableScope(str):
+            __hash__ = None
+
         for arguments in (
             (None, AI_ROLE_CONST, ["repo"]),
             ("repo", "user", ["repo"]),
             ("repo", AI_ROLE_CONST, "repo"),
+            ("repo", AI_ROLE_CONST, [UnhashableScope("repo")]),
         ):
             with self.subTest(arguments=arguments):
                 self.assertNotEqual(
