@@ -226,6 +226,13 @@ class ClassifyOAuthScopesUnverifiableTests(unittest.TestCase):
         # denied_scopes builds a set from the entries and would raise
         # TypeError on it; the check must refuse instead of raising.
         unhashable = UnhashableScope("repo")
+        # Pin the precondition: the entry is genuinely unhashable in
+        # this interpreter, so the expected refusal must come from the
+        # module's hashability gate rather than from an environment
+        # quirk; if this ever failed, the anomaly is in the runtime,
+        # not in classify_oauth_scopes.
+        with self.assertRaises(TypeError):
+            hash(unhashable)
         for deny_list in (
             [unhashable],
             ["gist", unhashable],
