@@ -40,6 +40,39 @@ class CompleteCaseTest(unittest.TestCase):
         self.assertEqual(result['status'], setup_inputs.STATUS_MISSING)
         self.assertEqual(result['missing'], ['region', 'bucket_name'])
 
+    def test_empty_list_is_not_a_provided_value(self):
+        result = setup_inputs.collect_setup_inputs(
+            ['region', 'bucket_name'],
+            {'region': [], 'bucket_name': 'demo-bucket'},
+            True)
+        self.assertEqual(result['status'], setup_inputs.STATUS_MISSING)
+        self.assertEqual(result['missing'], ['region'])
+
+    def test_empty_dict_is_not_a_provided_value(self):
+        result = setup_inputs.collect_setup_inputs(
+            ['region', 'bucket_name'],
+            {'region': {}, 'bucket_name': 'demo-bucket'},
+            True)
+        self.assertEqual(result['status'], setup_inputs.STATUS_MISSING)
+        self.assertEqual(result['missing'], ['region'])
+
+    def test_empty_containers_in_non_terminal_are_refused(self):
+        result = setup_inputs.collect_setup_inputs(
+            ['region', 'bucket_name'],
+            {'region': [], 'bucket_name': {}},
+            False)
+        self.assertEqual(result['status'], setup_inputs.STATUS_REFUSAL)
+        self.assertEqual(result['code'], 'SETUP_INPUT_REQUIRED')
+        self.assertEqual(result['message'],
+                         'setup input is required for: region, bucket_name')
+
+    def test_non_empty_containers_are_provided_values(self):
+        result = setup_inputs.collect_setup_inputs(
+            ['region', 'bucket_name'],
+            {'region': ['a', 'b'], 'bucket_name': {'k': 'v'}},
+            True)
+        self.assertEqual(result['status'], setup_inputs.STATUS_COMPLETE)
+
     def test_no_required_fields_is_complete(self):
         result = setup_inputs.collect_setup_inputs([], {}, True)
         self.assertEqual(result['status'], setup_inputs.STATUS_COMPLETE)

@@ -47,8 +47,20 @@ CODE_SETUP_INVALID_TYPE = 'SETUP_INVALID_TYPE'
 
 
 def _is_blank(value):
-    """Return True when a provided value counts as not supplied."""
-    return value is None or (isinstance(value, str) and value.strip() == '')
+    """Return True when a provided value counts as not supplied.
+
+    A value is not supplied when it is ``None``, a string with no
+    non-whitespace characters, or an empty container such as ``[]`` or
+    ``{}``. Every other value counts as provided.
+    """
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip() == ''
+    try:
+        return len(value) == 0
+    except TypeError:
+        return False
 
 
 def _invalid_type(message):
