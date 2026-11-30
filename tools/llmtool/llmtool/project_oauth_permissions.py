@@ -33,33 +33,49 @@ def validate_caller_deny_list(deny_list):
     comparison.  The iterable is consumed exactly once, so a one-shot
     iterable such as a generator is checked in full.
 
+    Iterability follows Python's iteration protocol: an object without
+    ``__iter__`` whose ``__getitem__`` returns strings until IndexError
+    is an iterable of strings and is accepted.
+
     Anything else refuses: a deny list that is not an iterable (a plain
     string, whose characters would each be read as a scope name, is
-    refused as well), an entry that is not a string, an entry that is
-    not hashable, or an iterable that raises TypeError while being
-    consumed raises :class:`ProjectOAuthPermissionsError` carrying the
-    refusal code GITHUB_PERMISSIONS_UNVERIFIABLE.  The refusal message
-    is a fixed string and never contains the offending value.
+    refused as well), an entry that is not a string, an entry whose hash
+    cannot be computed, or an iterable that raises any exception while
+    being obtained or consumed raises
+    :class:`ProjectOAuthPermissionsError` carrying the refusal code
+    GITHUB_PERMISSIONS_UNVERIFIABLE.  The refusal message is a fixed
+    string and never contains the offending value.
 
     A deny list that satisfies the contract is returned unchanged.
     """
-    if isinstance(deny_list, str) or not hasattr(deny_list, "__iter__"):
+    if isinstance(deny_list, str):
         raise ProjectOAuthPermissionsError(ProjectOAuthPermissionsError.code)
     try:
-        for entry in deny_list:
+        iterator = iter(deny_list)
+    except Exception:
+        # An object that cannot be iterated is not an iterable of
+        # strings, and its internal error message must not leak.
+        raise ProjectOAuthPermissionsError(
+            ProjectOAuthPermissionsError.code
+        ) from None
+    try:
+        for entry in iterator:
             if not isinstance(entry, str):
                 raise ProjectOAuthPermissionsError(
                     ProjectOAuthPermissionsError.code
                 )
             try:
                 hash(entry)
-            except TypeError:
+            except Exception:
                 raise ProjectOAuthPermissionsError(
                     ProjectOAuthPermissionsError.code
                 ) from None
-    except TypeError:
-        # A broken iterator is not a valid iterable of strings either,
-        # and its internal error message must not leak into the refusal.
+    except ProjectOAuthPermissionsError:
+        raise
+    except Exception:
+        # An iterable that fails to consume for any reason is not a valid
+        # iterable of strings, and its internal error message must not
+        # leak into the refusal.
         raise ProjectOAuthPermissionsError(
             ProjectOAuthPermissionsError.code
         ) from None
