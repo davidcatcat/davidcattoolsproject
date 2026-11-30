@@ -338,16 +338,18 @@ class GwAgentUsage2812Tests(unittest.TestCase):
                 reloaded = task_store.TaskStore(store.root).get(TASK_ID)
                 self.assertEqual(reloaded['developer'], developer)
 
-    def test_budget_exceeded_usage_and_model_name_the_served_model(self):
+    def test_budget_exceeded_usage_keeps_the_alias_and_records_the_served_model(self):
         status, developer, _store = self._run(
             _result('BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED',
                     {'status': 'REPORTED', 'input_tokens': 1200, 'output_tokens': 340}),
             requested_model='gw')
         self.assertEqual(status, 1)
-        self.assertEqual(developer['model'], 'qwen-authorized')
+        self.assertEqual(developer['model'], 'gw')
         self.assertEqual(developer['model_provenance']['provider_model'],
                          'qwen-authorized')
-        self.assertEqual(developer['usage']['served_model'], 'qwen-authorized')
+        self.assertEqual(developer['usage'], {
+            'prompt_tokens': 1200, 'completion_tokens': 340, 'total_tokens': 1540})
+        self.assertEqual(developer['execution']['usage_source'], 'CLI_REPORTED')
 
     def test_budget_exceeded_without_usage_keeps_usage_unknown(self):
         status, developer, _store = self._run(_result(

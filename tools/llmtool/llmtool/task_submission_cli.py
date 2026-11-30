@@ -8258,9 +8258,9 @@ def _gw_agent_refusal_usage(exc, route):
     usage = _normalize_gw_agent_usage(usage)
     if usage is None:
         return None
-    # #2812: a gw-agent usage record names the served model, exactly like an
-    # accepted run's usage does (#1773). Only a verified gateway-reported model is
-    # kept; an unverified one leaves no served model rather than inventing it.
+    # #2812: the usage carries the served model to the failure writer, which
+    # decides where the record keeps it. Only a verified gateway-reported model
+    # is kept; an unverified one leaves no served model rather than inventing it.
     verifier = getattr(route, 'verified_model', None)
     if callable(verifier):
         try:
@@ -8545,12 +8545,15 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
         if usage is not None:
             # #2812: only the gateway's fully reported token pair is kept.
             failed['usage'] = dict(usage)
-            # The record names the served model exactly when the usage does, so
-            # the TaskStore sees one consistent model and usage provenance.
+            # #1019: a failure keeps the saved model. Replacing it (say the
+            # routing alias) reads as a reassignment, and the refused write
+            # would lose the usage. The served model goes to model_provenance;
+            # usage names it only when it is the saved model.
             served_model = usage.get('served_model')
             if type(served_model) is str and served_model:
-                failed['model'] = served_model
                 _record_provider_model(failed, served_model)
+                if served_model != failed.get('model'):
+                    del failed['usage']['served_model']
         if budget:
             # #2812: a budget result still names whether usage was reported;
             # no usage keeps the source UNKNOWN and invents no value.

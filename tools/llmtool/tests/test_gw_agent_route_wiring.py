@@ -3343,9 +3343,11 @@ class GwAgentRealStoreTests(unittest.TestCase):
             (gateway['status'], gateway['calls'], gateway['input_tokens'],
              gateway['output_tokens']), ('REPORTED', 1, 1026, 49))
         self.assertEqual(developer['usage'], {
-            'prompt_tokens': 1026, 'completion_tokens': 49, 'total_tokens': 1075,
-            'served_model': 'qwen3.8-27b'})
+            'prompt_tokens': 1026, 'completion_tokens': 49, 'total_tokens': 1075})
         self.assertEqual(developer['execution']['usage_source'], 'CLI_REPORTED')
+        # The failure keeps the dispatched alias; provenance names the served model.
+        self.assertEqual(developer['model'], 'gw')
+        self.assertEqual(developer['model_provenance']['provider_model'], 'qwen3.8-27b')
 
     def _assert_zero_call_budget_end(self, target, reason, narrow):
         gateway, developer = self._budget_end(target, reason, narrow)
