@@ -209,6 +209,16 @@ Sweep records must never use `target=Owner`, so [llmtool_monitor.py](../../../sc
 - The schedule prompt must instruct the PM to re-read this `Scheduled sweep` section from canonical `main` on every sweep. The PM may stop and re-enable the schedule, recording both on the tracking Issue.
 - The schedule interval is an Owner decision. No AI changes it, including on takeover or when rebuilding the schedule (Owner 2026-11-07, #763).
 
+### Merge window (Advisor technical practice)
+
+This subsection records technical practice from Advisor rulings ([ruling 1](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7290158245), [ruling 2](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7290246222)), not an Owner rule, grounded in the Owner's statement 「審查跟合併是兩回事」 ("review and merge are separate", [#1019](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7290200306)):
+
+- **Ready-PR gate:** Open a merge window only when at least one PR is `READY` (formal PASS at the current head with every check green); basis: avoids pausing sweeps when no PR can merge.
+- **Bounded 10-minute wait:** Wait at most 10 minutes for quiet, then give up, release the pause, and retry at the next sweep; basis: the longest of 3,149 EC2 remote-test receipts is 324 s.
+- **Review during PAUSE:** Basis: review and merge are separate, so non-conflicting review steps need not stall. Advisor ruling: "During PAUSE every advance waits (bounded at 10 minutes; a window opens only with a READY PR). review-result never counts as busy, and review-dispatch counts as busy only when the window touches tools/llmtool/scripts/. When a read-only next-step query exists, review steps may continue during PAUSE."
+- **High-debug busy check:** A running `high-debug` stops counting as busy once its D6 exists; basis: once isolated in its own D6, it does not block the merge window.
+- **PM helper start check:** PM helpers report a run as started only after checking the exit status, the JSON for a refusal code, and that a background process is alive; basis: an unverified launch cannot be treated as an active run.
+
 ## Transition record
 
 Task records are evidence: disk cleanup never deletes a TaskStore record that names a published PR (`published_pr`); it compresses and archives it instead (#1208 3b).
