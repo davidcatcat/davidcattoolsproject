@@ -8145,10 +8145,13 @@ def _gw_agent_probe_call():
 
     It uses the same gateway profile, credential handling, task/authorization
     files and API Agent Gateway run path as dispatch. The probe task has no
-    write paths, reads one relative file only for schema validity, and asks the
-    model to call no tool. Nothing is written to the repository or a Task.
-    Token and byte budgets are the route's own (#1019): smaller fixed values
-    cannot fit one gateway turn. One turn and the wall bound still limit it.
+    write paths and names one relative read path for schema validity. A gateway
+    run completes only through the finish tool, so the task asks the model to
+    call it once with a fixed short summary (#1019); only a DONE run passes
+    (see the worker_availability module docstring). Nothing is written to the
+    repository or a Task. Token and byte budgets are the route's own (#1019):
+    smaller fixed values cannot fit one gateway turn. One turn and the wall
+    bound still limit it.
     """
     config = load_route_config()
     route_config = copy.deepcopy(config['routes']['gw-agent'])
@@ -8181,11 +8184,13 @@ def _gw_agent_probe_call():
     route_config['expected_served_model'] = None
     route = GwAgentRoute(route_config)
     route.validate_profile(model, effort)
+    instruction = ('Call the finish tool once with status "done" and summary "OK". '
+                   'Call no other tool.')
     task_input = {
         'schema_version': 1, 'task_id': 'probe-' + new_id(),
         'source_sha': snapshot.head,
-        'goal': 'Call no tool. Reply with exactly OK.',
-        'acceptance': ['The reply is OK.'],
+        'goal': instruction,
+        'acceptance': ['The finish tool is called once with status done and summary OK.'],
         'read_paths': ['README.md'], 'write_paths': [],
         'budgets': {'max_turns': 1, 'max_wall_seconds': 120,
                     **{field: route_budgets.get(field) for field in (
@@ -8194,8 +8199,8 @@ def _gw_agent_probe_call():
         'egress_basis': 'Synthetic gateway availability probe; no repository content is sent.',
         'data_class': 'synthetic', 'findings': [],
     }
-    prompt = ('You are the gw-agent availability probe. Call no tool. '
-              'Reply with exactly OK.\nTASK_JSON=' + json.dumps(
+    prompt = ('You are the gw-agent availability probe. ' + instruction +
+              '\nTASK_JSON=' + json.dumps(
                   task_input, ensure_ascii=True, sort_keys=True, separators=(',', ':')))
     try:
         result = run_route(route, {
