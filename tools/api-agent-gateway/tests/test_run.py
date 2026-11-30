@@ -247,6 +247,10 @@ class StandaloneTests(unittest.TestCase):
                 os.path.join(llmtool, 'tests', 'test_sensitive_paths.py'),
                 # This only creates an empty package dir for GwAgentRoute setup.
                 os.path.join(llmtool, 'tests', 'test_gw_agent_session_resume_2602.py'),
+                # This only creates an empty package dir for the budget probe.
+                os.path.join(llmtool, 'tests', 'test_gw_probe_budget_1019.py'),
+                # This only imports the gateway agent loop and tool executor for the finish probe.
+                os.path.join(llmtool, 'tests', 'test_gw_probe_finish_1019.py'),
             }
             self.assertLessEqual(set(hits.stdout.splitlines()), allowed)
 
