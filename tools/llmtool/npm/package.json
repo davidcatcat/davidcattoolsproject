@@ -1,0 +1,14 @@
+{
+  "name": "llmtool-placeholder",
+  "version": "0.0.0-placeholder",
+  "description": "npm launcher for the llmtool Python core. Name and version are placeholders until the Owner release decision.",
+  "private": true,
+  "bin": {
+    "llmtool": "bin/llmtool.js"
+  },
+  "files": [
+    "bin",
+    "python_bootstrap.py",
+    "python"
+  ]
+}
