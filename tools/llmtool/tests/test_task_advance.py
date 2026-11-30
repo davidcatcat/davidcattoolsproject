@@ -23,18 +23,25 @@ from llmtool.cli import main, parser_for_cli
 
 # #2073: drive-calling tests must not depend on a live git checkout (EC2 workdir is not one); production fail-closed is unchanged.
 _code_tree_patch = None
+# #1019: a merge advance fast-forwards the installed checkout; these tests never touch one.
+_installed_checkout_patch = None
 
 
 def setUpModule():
-    global _code_tree_patch
+    global _code_tree_patch, _installed_checkout_patch
     _code_tree_patch = patch('llmtool.source_freshness.code_tree', return_value='d' * 64)
     _code_tree_patch.start()
+    _installed_checkout_patch = patch.object(
+        task_advance, '_installed_checkout_update', return_value=None)
+    _installed_checkout_patch.start()
 
 
 def tearDownModule():
-    global _code_tree_patch
+    global _code_tree_patch, _installed_checkout_patch
     if _code_tree_patch is not None:
         _code_tree_patch.stop()
+    if _installed_checkout_patch is not None:
+        _installed_checkout_patch.stop()
 
 
 HEAD = 'a' * 40

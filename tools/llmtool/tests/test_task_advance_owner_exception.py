@@ -17,6 +17,23 @@ from llmtool.task_advance import advance
 from llmtool.task_submission_cli import run_task_advance
 
 
+# #1019: a merge advance fast-forwards the installed checkout; these tests never touch one.
+_installed_checkout_patch = None
+
+
+def setUpModule():
+    global _installed_checkout_patch
+    _installed_checkout_patch = patch.object(
+        task_advance, "_installed_checkout_update", return_value=None)
+    _installed_checkout_patch.start()
+
+
+def tearDownModule():
+    global _installed_checkout_patch
+    if _installed_checkout_patch is not None:
+        _installed_checkout_patch.stop()
+
+
 class FakeStore:
     def __init__(self, record):
         self.record = dict(record)
