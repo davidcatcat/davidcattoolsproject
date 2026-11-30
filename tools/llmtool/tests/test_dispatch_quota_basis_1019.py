@@ -187,7 +187,12 @@ class TaskStoreQuotaBasisValidationTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve() / 'tasks'
-        self.store = task_store.TaskStore(self.root)
+        os.mkdir(self.root, 0o700)
+        os.chmod(self.root, 0o700)
+        self.policy_path = worker_policy_fixture.install(self)
+        patcher = mock.patch.object(worker_dispatch, 'repository_config', return_value=REPO)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.valid_pass = {
             'worker_key': 'agy',
             'layer': 'quota',
@@ -228,11 +233,16 @@ class TaskStoreQuotaBasisValidationTests(unittest.TestCase):
         )
         for index, basis in enumerate(cases):
             with self.subTest(index=index, status=None if basis is None else basis['status']):
+                sub_root = self.root / f'valid-{index}'
+                os.mkdir(sub_root, 0o700)
+                os.chmod(sub_root, 0o700)
+                store = task_store.TaskStore(sub_root)
                 record = make_task_record()
-                record['task_id'] = f'{index + 1:032x}'
+                record['schema_version'] = 2
+                record['pm_assignment'] = None
                 record['developer'] = _pending_developer('agy', 'agy', basis)
-                created = self.store.create(record)
-                loaded = self.store.get(record['task_id'])
+                created = store.create(record)
+                loaded = store.get(record['task_id'])
                 self.assertEqual(created['developer'].get('quota_basis'), basis)
                 self.assertEqual(loaded['developer'].get('quota_basis'), basis)
 
@@ -279,11 +289,16 @@ class TaskStoreQuotaBasisValidationTests(unittest.TestCase):
         )
         for index, bad in enumerate(invalid_cases):
             with self.subTest(index=index):
+                sub_root = self.root / f'invalid-{index}'
+                os.mkdir(sub_root, 0o700)
+                os.chmod(sub_root, 0o700)
+                store = task_store.TaskStore(sub_root)
                 record = make_task_record()
-                record['task_id'] = f'{index + 100:032x}'
+                record['schema_version'] = 2
+                record['pm_assignment'] = None
                 record['developer'] = _pending_developer('agy', 'agy', bad)
                 with self.assertRaises(LLMToolError):
-                    self.store.create(record)
+                    store.create(record)
 
 
 class DispatchGateQuotaBasisTests(unittest.TestCase):
