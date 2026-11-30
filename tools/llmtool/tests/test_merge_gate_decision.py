@@ -661,6 +661,58 @@ class InputValidationAndNoLeakTests(unittest.TestCase):
                 if sample is not None:
                     self.assertNotIn(sample, repr(decision))
 
+    def test_invalid_target_head_rejected_even_when_all_evidence_matches(self):
+        invalid_heads = (
+            ('x', 'x'),
+            ('1111111', '1111111'),
+            ('a' * 39, 'a' * 39),
+            ('a' * 41, 'a' * 41),
+            ('A' * 40, 'A' * 40),
+            ('g' * 40, 'g' * 40),
+            (HEAD_A + '\n', HEAD_A),
+            (' ' + HEAD_A, HEAD_A),
+            (HEAD_A + ' ', HEAD_A),
+            ('', None),
+            (None, None),
+            (12345, '12345'),
+        )
+        for bad_head, sample in invalid_heads:
+            for kind in (MERGE_KIND_AUTOMATIC, MERGE_KIND_MANUAL):
+                with self.subTest(kind=kind, bad_head=bad_head):
+                    decision = decide_merge_gate(
+                        merge_kind=kind,
+                        project=PROJECT_A,
+                        head=bad_head,
+                        formal_pass=_valid_pass(head=bad_head),
+                        configured_checks=(_configured_check('unit'),),
+                        required_checks=(_passed_check(head=bad_head),),
+                        not_tested=NotTestedStatus(active=False),
+                    )
+                    self.assertFalse(decision.allowed)
+                    self.assertEqual(decision.code, 'TARGET_HEAD_INVALID')
+                    if sample is not None:
+                        self.assertNotIn(sample, repr(decision))
+
+            with self.subTest(kind='manual_not_tested', bad_head=bad_head):
+                decision = decide_merge_gate(
+                    merge_kind=MERGE_KIND_MANUAL,
+                    project=PROJECT_A,
+                    head=bad_head,
+                    formal_pass=_valid_pass(head=bad_head),
+                    configured_checks=(),
+                    required_checks=(),
+                    not_tested=NotTestedStatus(
+                        active=True,
+                        scope='docs',
+                        reason='zero automated checks configured',
+                    ),
+                    human_acceptance=_valid_acceptance(head=bad_head),
+                )
+                self.assertFalse(decision.allowed)
+                self.assertEqual(decision.code, 'TARGET_HEAD_INVALID')
+                if sample is not None:
+                    self.assertNotIn(sample, repr(decision))
+
 
 if __name__ == '__main__':
     unittest.main()

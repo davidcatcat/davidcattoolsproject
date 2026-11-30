@@ -1,5 +1,6 @@
 """#2793 A13.2: pure fail-closed merge-gate decision for llmtool-mediated merges."""
 from dataclasses import dataclass
+import re
 from typing import Dict, Optional, Sequence, Set, Tuple
 
 MERGE_KIND_AUTOMATIC = 'automatic'
@@ -88,8 +89,15 @@ class MergeGateDecision:
     code: str
 
 
+_COMMIT_HEAD_RE = re.compile(r'[0-9a-f]{40}')
+
+
 def _is_exact_nonempty_str(value: object) -> bool:
     return type(value) is str and bool(value) and value == value.strip()
+
+
+def _is_full_commit_head(value: object) -> bool:
+    return type(value) is str and _COMMIT_HEAD_RE.fullmatch(value) is not None
 
 
 def _refuse(code: str) -> MergeGateDecision:
@@ -297,7 +305,7 @@ def decide_merge_gate(
         return _refuse('MERGE_KIND_INVALID')
     if not _is_exact_nonempty_str(project):
         return _refuse('TARGET_PROJECT_INVALID')
-    if not _is_exact_nonempty_str(head):
+    if not _is_full_commit_head(head):
         return _refuse('TARGET_HEAD_INVALID')
 
     pass_error = _check_formal_pass(formal_pass, head)
