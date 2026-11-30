@@ -233,7 +233,9 @@ class AgentLoop:
             self.audit.append('refusal', turn=self.turns, code='INTERNAL_ERROR', error=type(exc).__name__)
         answer_pending(self.hist, code or 'run ended')
         self.persist(self.hist)
-        if self.unreported_calls == 0 and self.turns:
+        # No call without usage is a complete report. With no model call at all it
+        # is an explicit zero, which stays distinct from missing usage (#1019).
+        if self.unreported_calls == 0:
             usage_status = 'REPORTED'
         elif self.unreported_calls == self.turns:
             usage_status = 'UNKNOWN'
@@ -266,18 +268,19 @@ class AgentLoop:
             # #2281: token counts are reported, never used to stop a run.
             self.sent_bytes += len(data)
             self.turns += 1
+            # A started call counts as without usage until its usage is read, so
+            # no way out of the call can leave it looking like a reported zero.
+            self.unreported_calls += 1
             try:
                 reply = self.adapter.call(data, timeout=max(1.0, min(float(self.profile.timeout_seconds), remaining)))
             except ModelError as exc:
                 self.audit.append('model_call', turn=self.turns, request_bytes=len(data),
                                   request_sha256=sha256_hex(data), redactions=redactions,
                                   served_model='UNKNOWN', usage='UNKNOWN', error=exc.code)
-                self.unreported_calls += 1
                 raise
             self.served_model = reply.served_model
             msg = reply.message
             if reply.usage is None:
-                self.unreported_calls += 1
                 self.in_tokens += estimate
                 self.out_tokens += self._estimate(canonical(msg))
             else:
@@ -285,6 +288,7 @@ class AgentLoop:
                 self.reported_out += reply.usage['output_tokens']
                 self.in_tokens += reply.usage['input_tokens']
                 self.out_tokens += reply.usage['output_tokens']
+                self.unreported_calls -= 1
             calls = msg.get('tool_calls') or []
             self.audit.append('model_call', turn=self.turns, request_bytes=len(data),
                               request_sha256=sha256_hex(data), redactions=redactions,

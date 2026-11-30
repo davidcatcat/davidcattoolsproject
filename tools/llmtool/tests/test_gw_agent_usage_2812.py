@@ -289,6 +289,38 @@ class GwAgentUsage2812Tests(unittest.TestCase):
                 reloaded = task_store.TaskStore(store.root).get(TASK_ID)
                 self.assertEqual(reloaded['developer'], developer)
 
+    def test_budget_end_without_a_model_call_records_an_explicit_zero(self):
+        # #1019: the gateway reports zero calls as REPORTED 0/0 with no served
+        # model; the record keeps that zero and names no model for it.
+        for reason in ('CONTEXT_EXHAUSTED', 'SENT_BYTES_EXCEEDED', 'WALL_TIME_EXCEEDED'):
+            with self.subTest(reason=reason):
+                result = _result('BUDGET_EXCEEDED', reason, {
+                    'status': 'REPORTED', 'calls': 0, 'calls_without_usage': 0,
+                    'input_tokens': 0, 'output_tokens': 0})
+                result.update(served_model='UNKNOWN', turns=0)
+                status, developer, store = self._run(result)
+                self.assertEqual(status, 1)
+                self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
+                self.assertEqual(
+                    developer['error_code'],
+                    'DEVELOPER_GW_AGENT_BUDGET_EXCEEDED_' + reason)
+                self.assertEqual(developer['usage'], {
+                    'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0})
+                self.assertEqual(developer['execution']['usage_source'], 'CLI_REPORTED')
+                self.assertIsNone(developer['model_provenance']['provider_model'])
+                task_store._validate_usage(developer['usage'])
+                reloaded = task_store.TaskStore(store.root).get(TASK_ID)
+                self.assertEqual(reloaded['developer'], developer)
+
+    def test_budget_end_with_some_usage_missing_records_no_count(self):
+        status, developer, _store = self._run(_result(
+            'BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED',
+            {'status': 'PARTIAL', 'calls': 2, 'calls_without_usage': 1,
+             'input_tokens': 1200, 'output_tokens': 340}))
+        self.assertEqual(status, 1)
+        self.assertIsNone(developer['usage'])
+        self.assertEqual(developer['execution']['usage_source'], 'UNKNOWN')
+
     def test_non_budget_statuses_never_keep_reported_usage(self):
         for status_name, code in (
                 ('MODEL_ERROR', 'HTTP_500'),
