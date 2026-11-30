@@ -197,6 +197,8 @@ def decide_install_mode(
         _refuse(ARTIFACT_METADATA_INVALID, 'installation metadata must be a mapping')
     if not metadata:
         _refuse(ARTIFACT_METADATA_MISSING, 'installation metadata is empty')
+    if any(type(key) is not str for key in metadata):
+        _refuse(ARTIFACT_METADATA_INVALID, 'installation metadata keys must be strings')
 
     if 'schema_version' not in metadata:
         _refuse(ARTIFACT_METADATA_MISSING, 'missing schema_version')

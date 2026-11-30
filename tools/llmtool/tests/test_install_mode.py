@@ -139,6 +139,9 @@ class InstallModeDecisionTests(unittest.TestCase):
             ('bad git_head', _source_metadata(git_head='z' * 40)),
             ('extra source field', _source_metadata(extra='value')),
             ('extra installed field', _installed_metadata(extra='value')),
+            ('non-str source key', {**_source_metadata(), 1: 'x'}),
+            ('non-str installed key', {**_installed_metadata(), 1: 'x'}),
+            ('mixed non-str source keys', {**_source_metadata(), None: 'x', 'extra': 'y'}),
         )
         for label, payload in cases:
             with self.subTest(case=label):
