@@ -34,7 +34,8 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
                          _NO_CHANGES_REASON_MAX_CHARS, valid_provider_evidence,
                          CLAUDE_FAILURE_EXIT_CODE_RANGE, valid_claude_failure_evidence,
                          valid_claude_failure_evidence_record, _valid_reported_text,
-                         DEVELOPER_STDERR_EXCERPT_MAX_BYTES)
+                         DEVELOPER_STDERR_EXCERPT_MAX_BYTES, valid_quota_basis,
+                         QUOTA_BASIS_OBSERVATION_KEYS, QUOTA_BASIS_UNKNOWN_REASON)
 from . import active_pm_inbox
 from . import ci_profile
 from . import remote_test
@@ -205,6 +206,69 @@ def _store_implements(store, name):
         return callable(getattr(type(store), name, None))
     except Exception:
         return False
+
+
+class _GateAvailabilityRead:
+    """#1019: a dispatch gate's availability reader that keeps what the gate read.
+
+    It forwards the gate's one read to the store and adds none. A store with a
+    missing or failing reader fails inside the gate's read, as it does directly.
+    """
+
+    def __init__(self, store):
+        self._store = store
+        self.view = None
+
+    def get_worker_observations(self):
+        self.view = self._store.get_worker_observations()
+        return self.view
+
+
+def _unknown_quota_basis(worker):
+    return {'worker_key': worker, 'status': 'UNKNOWN', 'observation': None,
+            'unknown_reason': QUOTA_BASIS_UNKNOWN_REASON}
+
+
+def _quota_basis(provider, view):
+    """#1019: developer.quota_basis from the availability view one gate read.
+
+    A view that was not read, or whose quota entry the TaskStore would refuse,
+    gives the fixed UNKNOWN basis; recording never refuses a dispatch.
+    """
+    worker = worker_dispatch.worker_key_for(provider)
+    try:
+        entry = view[worker][worker_availability.QUOTA_LAYER]
+        status = {'FAIL': 'FAIL', 'PASS': 'OK',
+                  'UNKNOWN': 'NO_OBSERVATION'}[entry['status']]
+        observation = (None if status == 'NO_OBSERVATION' else
+                       {key: entry[key] for key in QUOTA_BASIS_OBSERVATION_KEYS})
+        basis = {'worker_key': worker, 'status': status, 'observation': observation,
+                 'unknown_reason': None}
+        if valid_quota_basis(basis, provider):
+            return basis
+    except (KeyError, TypeError):
+        pass
+    return _unknown_quota_basis(worker)
+
+
+def _quota_gate(store, provider, **gate_args):
+    """#1019: run the quota gate unchanged; return (its refusal, its basis)."""
+    read = _GateAvailabilityRead(store)
+    refusal = worker_availability.quota_refusal(
+        read, worker_dispatch.worker_key_for(provider), **gate_args)
+    return refusal, _quota_basis(provider, read.view)
+
+
+def _dispatch_quota_basis(args, provider):
+    """#1019: the basis a new Developer record stores for this dispatch.
+
+    ``args.quota_basis`` is set only by a _quota_gate call. Without one for this
+    worker, no gate read is known here and the basis is the fixed UNKNOWN one.
+    """
+    basis = getattr(args, 'quota_basis', None)
+    if valid_quota_basis(basis, provider):
+        return copy.deepcopy(basis)
+    return _unknown_quota_basis(worker_dispatch.worker_key_for(provider))
 
 
 def _with_quota_observation(store, task_id, call):
@@ -6543,6 +6607,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(),
         'timeout_seconds': timeout,
+        'quota_basis': _dispatch_quota_basis(args, 'opencode'),
         'direct_result_callback': _direct_result_callback(
             task, registration, snapshot.head, test_policy=callback_policy),
     }
@@ -7137,6 +7202,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None):
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(), 'owner_assignment_ref': owner_ref,
         'timeout_seconds': timeout,
+        'quota_basis': _dispatch_quota_basis(args, 'agy'),
         'direct_result_callback': _direct_result_callback(
             task, registration, snapshot.head, test_policy=test_policy),
     }
@@ -7920,6 +7986,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(), 'owner_assignment_ref': owner_ref,
         'executor_task_id': registration.task_id, 'timeout_seconds': timeout,
+        'quota_basis': _dispatch_quota_basis(args, 'claude'),
         'direct_result_callback': _direct_result_callback(
             task, registration, snapshot.head, test_policy=test_policy),
     }
@@ -8518,6 +8585,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
             task, registration, snapshot.head, test_policy=test_policy),
         # The --data-class validated above, kept so a review repair can reuse it.
         'data_class': data_class,
+        'quota_basis': _dispatch_quota_basis(args, 'gw-agent'),
     }
     completion = {
         'state': 'WAITING_EXECUTOR', 'executor_task_id': registration.task_id,
@@ -9200,6 +9268,7 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         'max_tokens': None, 'artifact_format': 'unified_diff', 'artifact': None,
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(),
+        'quota_basis': _dispatch_quota_basis(args, 'codex'),
         'direct_result_callback': _direct_result_callback(
             task, registration, task_source_sha,
             result_head=(snapshot.head if recovering_timeout else None),
@@ -10542,8 +10611,8 @@ def _auto_direct_replacement(args, store):
         raise _prelaunch_error(
             'DIRECT_REASSIGN_NO_AUTHORIZED_ALTERNATE: ' + auth.reason_code,
             'DIRECT_REASSIGN_NO_AUTHORIZED_ALTERNATE')
-    blocked = worker_availability.quota_refusal(
-        store, target_worker, owner_assignment_ref=None, policy_task_id=args.task_id)
+    blocked, quota_basis = _quota_gate(
+        store, selected, owner_assignment_ref=None, policy_task_id=args.task_id)
     if blocked is not None:
         raise _prelaunch_error(
             'DIRECT_REASSIGN_ALTERNATE_UNAVAILABLE: ' + blocked,
@@ -10559,6 +10628,7 @@ def _auto_direct_replacement(args, store):
     # AGY and OpenCode developer records do not store data_class; clear it on
     # automatic reassignment so the scope check matches the stored record.
     replacement.data_class = None
+    replacement.quota_basis = quota_basis
     replacement._auto_direct_reassignment = True
     return replacement
 
@@ -10865,6 +10935,7 @@ def run_task_delegate(args, *, store=None):
         'artifact_format': 'unified_diff', 'artifact': None,
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'created_at': _timestamp(),
+        'quota_basis': _dispatch_quota_basis(args, args.provider),
     }
     completion = {
         'state': 'WAITING_EXECUTOR',
@@ -11029,8 +11100,9 @@ def run_task_delegate_checked(args, *, store=None):
     worker = worker_dispatch.worker_key_for(getattr(args, 'provider', None))
     policy_task = (getattr(args, 'executor_task', None) if worker == 'claude-developer'
                    else args.task_id)
-    code = worker_availability.quota_refusal(
-        store, worker, owner_assignment_ref=getattr(args, 'owner_ref', None),
+    code, args.quota_basis = _quota_gate(
+        store, getattr(args, 'provider', None),
+        owner_assignment_ref=getattr(args, 'owner_ref', None),
         policy_task_id=policy_task)
     if code is not None:
         raise LLMToolError(f'{code}: a fresh quota observation for {worker} is FAIL; '
@@ -11223,8 +11295,8 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
     decision = worker_dispatch.evaluate('claude-developer', owner_ref, executor_task)
     if not decision.allowed:
         raise worker_dispatch.WorkerDispatchDenied(decision.reason_code)
-    code = worker_availability.quota_refusal(
-        store, 'claude-developer', owner_assignment_ref=owner_ref,
+    code, quota_basis = _quota_gate(
+        store, 'claude', owner_assignment_ref=owner_ref,
         policy_task_id=executor_task)
     if code is not None:
         raise LLMToolError(f'{code}: a fresh quota observation for claude-developer is FAIL; '
@@ -11244,7 +11316,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         cwd=task['completion']['evidence'].get('root'),
         read_path=failed.get('read_paths'), write_path=failed.get('write_paths'),
         acceptance=acceptance, egress_basis=failed.get('egress_basis'),
-        owner_ref=owner_ref, repair_packet=packet,
+        owner_ref=owner_ref, repair_packet=packet, quota_basis=quota_basis,
         timeout=timeout if type(timeout) is int and not isinstance(timeout, bool) else None,
         pm_session=getattr(args, 'pm_session', None))
     _validate_acceptance_scope(acceptance)
