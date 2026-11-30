@@ -1,0 +1,143 @@
+"""Tests for the A13.1 GitHub permission probe summary.
+
+Tracking #2793.  The summary receives probe results as a mapping, so no
+network, git, gh or filesystem access is performed or needed.
+"""
+
+from pathlib import Path
+import unittest
+
+from llmtool.github_permission_summary import (
+    PERMISSION_REFUSAL_CODES,
+    PROBE_ACTIONS,
+    PROBE_BYPASS_AUTHORITY,
+    PROBE_CHECKS,
+    PROBE_CROSS_REPO_WRITE_ABSENCE,
+    PROBE_ISSUES,
+    PROBE_OWNER_MERGE,
+    PROBE_PULL_REQUESTS,
+    REQUIRED_PROBES,
+    summarize_github_permissions,
+)
+from llmtool.project_github_permissions import (
+    AI_PERMISSION_EXCESSIVE,
+    AI_PERMISSION_MISSING,
+    GITHUB_PERMISSIONS_UNVERIFIABLE,
+    OWNER_PERMISSION_MISSING,
+    PASS,
+)
+
+
+def _all_pass():
+    return {probe: PASS for probe in REQUIRED_PROBES}
+
+
+class SummarizeGithubPermissionsTests(unittest.TestCase):
+    def test_all_probes_pass(self):
+        self.assertEqual(summarize_github_permissions(_all_pass()), PASS)
+
+    def test_required_probes_match_the_design_bullet(self):
+        self.assertEqual(
+            REQUIRED_PROBES,
+            (
+                PROBE_PULL_REQUESTS,
+                PROBE_ISSUES,
+                PROBE_CHECKS,
+                PROBE_ACTIONS,
+                PROBE_OWNER_MERGE,
+                PROBE_BYPASS_AUTHORITY,
+                PROBE_CROSS_REPO_WRITE_ABSENCE,
+            ),
+        )
+
+    def test_each_refusal_code_is_returned_for_a_single_failure(self):
+        for code in sorted(PERMISSION_REFUSAL_CODES):
+            for probe in REQUIRED_PROBES:
+                with self.subTest(probe=probe, code=code):
+                    results = _all_pass()
+                    results[probe] = code
+                    self.assertEqual(summarize_github_permissions(results), code)
+
+    def test_first_failure_follows_the_fixed_order(self):
+        results = _all_pass()
+        results[PROBE_PULL_REQUESTS] = AI_PERMISSION_MISSING
+        results[PROBE_OWNER_MERGE] = OWNER_PERMISSION_MISSING
+        results[PROBE_BYPASS_AUTHORITY] = GITHUB_PERMISSIONS_UNVERIFIABLE
+        self.assertEqual(
+            summarize_github_permissions(results), AI_PERMISSION_MISSING
+        )
+
+        results = _all_pass()
+        results[PROBE_ISSUES] = GITHUB_PERMISSIONS_UNVERIFIABLE
+        results[PROBE_BYPASS_AUTHORITY] = AI_PERMISSION_EXCESSIVE
+        self.assertEqual(
+            summarize_github_permissions(results),
+            GITHUB_PERMISSIONS_UNVERIFIABLE,
+        )
+
+    def test_missing_probe_is_unverifiable(self):
+        for probe in REQUIRED_PROBES:
+            with self.subTest(probe=probe):
+                results = _all_pass()
+                del results[probe]
+                self.assertEqual(
+                    summarize_github_permissions(results),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE,
+                )
+
+    def test_none_or_unknown_result_is_unverifiable(self):
+        for value in (None, "", "unknown", 0, True, ["pass"]):
+            for probe in REQUIRED_PROBES:
+                with self.subTest(probe=probe, value=value):
+                    results = _all_pass()
+                    results[probe] = value
+                    self.assertEqual(
+                        summarize_github_permissions(results),
+                        GITHUB_PERMISSIONS_UNVERIFIABLE,
+                    )
+
+    def test_extra_probe_is_unverifiable(self):
+        results = _all_pass()
+        results["extra_probe"] = PASS
+        self.assertEqual(
+            summarize_github_permissions(results),
+            GITHUB_PERMISSIONS_UNVERIFIABLE,
+        )
+
+    def test_non_mapping_input_is_unverifiable(self):
+        for results in (None, [], (), "", 42, True):
+            with self.subTest(results=results):
+                self.assertEqual(
+                    summarize_github_permissions(results),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE,
+                )
+
+    def test_non_dict_mapping_is_accepted(self):
+        from types import MappingProxyType
+
+        self.assertEqual(
+            summarize_github_permissions(MappingProxyType(_all_pass())), PASS
+        )
+
+    def test_refusal_is_a_code_not_the_offending_value(self):
+        results = _all_pass()
+        results[PROBE_CHECKS] = "unexpected-result"
+        verdict = summarize_github_permissions(results)
+        self.assertEqual(verdict, GITHUB_PERMISSIONS_UNVERIFIABLE)
+        self.assertNotIn("unexpected-result", verdict)
+
+    def test_module_source_has_no_process_file_or_network_access(self):
+        source_path = (
+            Path(__file__).parents[1]
+            / "llmtool"
+            / "github_permission_summary.py"
+        )
+        source = source_path.read_text(encoding="utf-8")
+        for forbidden in ("subprocess", "os.environ", "open(", "urllib",
+                          "socket", "pathlib"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, source)
+
+
+if __name__ == "__main__":
+    unittest.main()
