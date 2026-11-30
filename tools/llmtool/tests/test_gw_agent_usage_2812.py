@@ -136,6 +136,23 @@ class _UsageRefusingStore:
         return self._base.compare_and_update(task_id, expected=expected, **updates)
 
 
+class _PartialMarkRefusingStore(_UsageRefusingStore):
+    """A real store whose writes of a partial-usage mark are refused."""
+
+    def compare_and_update(self, task_id, *, expected, **updates):
+        developer = updates.get('developer')
+        if type(developer) is dict and 'error_cause' in developer:
+            self.refused += 1
+            raise task_store.TaskStoreConflict('injected mark write rejection')
+        return self._base.compare_and_update(task_id, expected=expected, **updates)
+
+
+def _partial_usage():
+    """Two model calls, one of which returned no usage."""
+    return {'status': 'PARTIAL', 'calls': 2, 'calls_without_usage': 1,
+            'input_tokens': 1200, 'output_tokens': 340}
+
+
 class GwAgentUsage2812Tests(unittest.TestCase):
     def setUp(self):
         self.registration = SimpleNamespace(
@@ -289,6 +306,90 @@ class GwAgentUsage2812Tests(unittest.TestCase):
                 reloaded = task_store.TaskStore(store.root).get(TASK_ID)
                 self.assertEqual(reloaded['developer'], developer)
 
+    def test_budget_end_without_a_model_call_records_an_explicit_zero(self):
+        # #1019: the gateway reports zero calls as REPORTED 0/0 with no served
+        # model; the record keeps that zero and names no model for it.
+        for reason in ('CONTEXT_EXHAUSTED', 'SENT_BYTES_EXCEEDED', 'WALL_TIME_EXCEEDED'):
+            with self.subTest(reason=reason):
+                result = _result('BUDGET_EXCEEDED', reason, {
+                    'status': 'REPORTED', 'calls': 0, 'calls_without_usage': 0,
+                    'input_tokens': 0, 'output_tokens': 0})
+                result.update(served_model='UNKNOWN', turns=0)
+                status, developer, store = self._run(result)
+                self.assertEqual(status, 1)
+                self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
+                self.assertEqual(
+                    developer['error_code'],
+                    'DEVELOPER_GW_AGENT_BUDGET_EXCEEDED_' + reason)
+                self.assertEqual(developer['usage'], {
+                    'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0})
+                self.assertEqual(developer['execution']['usage_source'], 'CLI_REPORTED')
+                self.assertIsNone(developer['model_provenance']['provider_model'])
+                task_store._validate_usage(developer['usage'])
+                reloaded = task_store.TaskStore(store.root).get(TASK_ID)
+                self.assertEqual(reloaded['developer'], developer)
+
+    def test_budget_end_with_some_usage_missing_records_marked_partial_counts(self):
+        status, developer, store = self._run(_result(
+            'BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED', _partial_usage()))
+        self.assertEqual(status, 1)
+        self.assertEqual(developer['usage'], {
+            'prompt_tokens': 1200, 'completion_tokens': 340, 'total_tokens': 1540,
+            'served_model': 'qwen-authorized'})
+        self.assertEqual(developer['error_cause'], 'GW_AGENT_USAGE_PARTIAL')
+        self.assertEqual(developer['execution']['usage_source'], 'CLI_REPORTED')
+        reloaded = task_store.TaskStore(store.root).get(TASK_ID)
+        self.assertEqual(reloaded['developer'], developer)
+        view = task_submission_cli._task_view(reloaded)
+        self.assertEqual(view['developer']['usage_status'], 'PARTIAL')
+
+    def test_fully_reported_budget_usage_carries_no_partial_mark(self):
+        _status, developer, store = self._run(_result(
+            'BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED',
+            {'status': 'REPORTED', 'input_tokens': 1200, 'output_tokens': 340}))
+        self.assertNotIn('error_cause', developer)
+        view = task_submission_cli._task_view(store.get(TASK_ID))
+        self.assertEqual(view['developer']['usage_status'], 'REPORTED')
+
+    def test_refused_partial_mark_never_leaves_unmarked_counts(self):
+        wrappers = []
+
+        def wrapper(base):
+            made = _PartialMarkRefusingStore(base)
+            wrappers.append(made)
+            return made
+
+        status, developer, store = self._run(_result(
+            'BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED', _partial_usage()),
+            store_wrapper=wrapper)
+        self.assertEqual(status, 1)
+        self.assertGreater(wrappers[0].refused, 0)
+        self.assertIsNone(developer['usage'])
+        self.assertNotIn('error_cause', developer)
+        self.assertEqual(developer['execution']['usage_source'], 'UNKNOWN')
+        self.assertEqual(store.get(TASK_ID)['developer'], developer)
+
+    def test_partial_usage_without_consistent_call_numbers_records_no_count(self):
+        for name, calls, unreported in (
+                ('none-missing', 2, 0), ('all-missing', 2, 2),
+                ('more-missing', 1, 2), ('absent', None, None)):
+            with self.subTest(case=name):
+                usage = _partial_usage()
+                usage.update(calls=calls, calls_without_usage=unreported)
+                status, developer, _store = self._run(_result(
+                    'BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED', usage))
+                self.assertEqual(status, 1)
+                self.assertIsNone(developer['usage'])
+                self.assertNotIn('error_cause', developer)
+                self.assertEqual(developer['execution']['usage_source'], 'UNKNOWN')
+
+    def test_non_budget_status_never_keeps_partial_usage(self):
+        status, developer, _store = self._run(_result(
+            'MODEL_ERROR', 'HTTP_500', _partial_usage()))
+        self.assertEqual(status, 1)
+        self.assertIsNone(developer['usage'])
+        self.assertNotIn('error_cause', developer)
+
     def test_non_budget_statuses_never_keep_reported_usage(self):
         for status_name, code in (
                 ('MODEL_ERROR', 'HTTP_500'),
@@ -306,16 +407,18 @@ class GwAgentUsage2812Tests(unittest.TestCase):
                 reloaded = task_store.TaskStore(store.root).get(TASK_ID)
                 self.assertEqual(reloaded['developer'], developer)
 
-    def test_budget_exceeded_usage_and_model_name_the_served_model(self):
+    def test_budget_exceeded_usage_keeps_the_alias_and_records_the_served_model(self):
         status, developer, _store = self._run(
             _result('BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED',
                     {'status': 'REPORTED', 'input_tokens': 1200, 'output_tokens': 340}),
             requested_model='gw')
         self.assertEqual(status, 1)
-        self.assertEqual(developer['model'], 'qwen-authorized')
+        self.assertEqual(developer['model'], 'gw')
         self.assertEqual(developer['model_provenance']['provider_model'],
                          'qwen-authorized')
-        self.assertEqual(developer['usage']['served_model'], 'qwen-authorized')
+        self.assertEqual(developer['usage'], {
+            'prompt_tokens': 1200, 'completion_tokens': 340, 'total_tokens': 1540})
+        self.assertEqual(developer['execution']['usage_source'], 'CLI_REPORTED')
 
     def test_budget_exceeded_without_usage_keeps_usage_unknown(self):
         status, developer, _store = self._run(_result(
