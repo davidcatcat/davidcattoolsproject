@@ -316,9 +316,41 @@ It runs at these times:
   earlier result is reused. The operation acts only on the legacy values that
   were checked; values loaded again are checked again before use.
 
-Which entry points call `load_trust` or still use built-in anchors was not
-verified. Registration, migration and the per-operation check depend on each
-one applying these rules (O8).
+Inventory of legacy trust readers and built-in anchors (from `main`; O8):
+
+- **Callers of `load_trust` in `tools/llmtool/llmtool/trust.py` (excluding
+  tests):** `tools/llmtool/llmtool/task_completion.py` (one site),
+  `tools/llmtool/llmtool/review_origins.py`,
+  `tools/llmtool/llmtool/chat_tui_status.py`,
+  `tools/llmtool/llmtool/high_debug.py`, `repository_config` in
+  `tools/llmtool/llmtool/config.py`,
+  `tools/llmtool/llmtool/task_submission_cli.py` (four sites, reading
+  `slug`, `sha256`, `canonical_root` and the trust object),
+  `tools/llmtool/llmtool/owner_exception.py`, and
+  `tools/llmtool/llmtool/trust_cli.py` (three sites).
+- **Embedded copies of the reader (each a separate `_load_trust` that a
+  shared reader would have to change):** `_load_trust` in
+  `tools/safe-git/preflight.py`, `_load_trust` in
+  `tools/llmtool/scripts/d6_worktree_env.py`, and `_load_trust` in
+  `tools/llmtool/scripts/d6_worktree_lifecycle.py` (about 20 call sites).
+- **Built-in anchors (`ALLOWLIST` in
+  `tools/llmtool/tests/test_owner_literal_guard.py`):** four files hold
+  the owner-literal allowlist entries —
+  `tools/llmtool/scripts/d6_worktree_lifecycle.py` (retain and release
+  issue references, `RETAIN_RELEASE_REFS`),
+  `tools/llmtool/llmtool/worker_dispatch.py` (the `gw-agent` policy
+  references, `GW_AGENT_POLICY_REFS`),
+  `tools/llmtool/llmtool/test_triage_worker.py` (the triage authorizer,
+  `TRIAGE_AUTHORIZER`), and `tools/llmtool/llmtool/github_identity.py`
+  (the two GitHub logins in `_GITHUB_LOGINS`, `GITHUB_LOGINS`).
+- **Scope note:** `production_files` in
+  `tools/llmtool/tests/test_owner_literal_guard.py` scans
+  `tools/llmtool/llmtool`, `tools/llmtool/scripts` and
+  `tools/llmtool/llmtool.py` only; `tools/safe-git` is outside that scan,
+  so `safe-git` anchors were not covered by the guard.
+
+Registration, migration and the per-operation check depend on each entry
+point and reader applying these rules (O8).
 
 ### 5.2 Migration marker
 
@@ -448,7 +480,7 @@ reviewed decision replaces that refusal.
 | O5 | What record proves Owner authorization for an external write, and its scope and expiry? | Refused (N17) |
 | O6 | Format of required checks, execution modes and manual acceptance, and whether `ci_trust` may omit a code or docs check (A13.2) | Dependent operations refused (N19) |
 | O7 | Design of trust update and re-validation, unregistration, key reuse and migration rollback | Refused (N20); stale or mismatched projects stay refused |
-| O8 | Which entry points consume legacy trust or built-in anchors, and do embedded copies of the existing reader block exist that a shared reader must change? | Registration and migration refused (N33) |
+| O8 | **Answered (section 5.1):** which entry points consume legacy trust (`load_trust` callers and embedded `_load_trust` copies) or built-in anchors (`ALLOWLIST` in `tools/llmtool/tests/test_owner_literal_guard.py`, with `tools/safe-git` outside that guard's scan) | Inventory recorded in section 5.1; registration and migration remain refused until implemented (N33) |
 | O9 | How are existing worktree records and Task state bound to the migrated project, including legacy digest stamps? | Refused (N34) |
 | O10 | Do the marker and the legacy separation check need a second anchor against older builds or removal of the registry? | Downgrade or removal is unsupported; no claim that either prevents it |
 | O11 | Are GitHub App or bot identities supported? | Not accepted (N13) |
