@@ -322,9 +322,44 @@ It runs at these times:
   earlier result is reused. The operation acts only on the legacy values that
   were checked; values loaded again are checked again before use.
 
-Which entry points call `load_trust` or still use built-in anchors was not
-verified. Registration, migration and the per-operation check depend on each
-one applying these rules (O8).
+Inventory of legacy trust readers and built-in anchors (answering O8;
+registration, migration and the per-operation check depend on each one
+applying these rules):
+
+- Callers of `trust.load_trust` in `tools/llmtool/llmtool/` (excluding
+  tests):
+  - `task_completion.py`: `_trust_config` (one site);
+  - `review_origins.py`: `review_trust`;
+  - `chat_tui_status.py`: `pr_url`;
+  - `high_debug.py`: `_d6_trust_root`;
+  - `config.py`: `repository_config`;
+  - `task_submission_cli.py` (four sites): `_check_repair_rca` (reads `slug`),
+    `_load_bootstrap_trust_sha256` (reads `sha256`), `_gw_agent_probe_call`
+    (reads `canonical_root`), and `_dispatcher_trust_anchor` (reads the trust
+    object);
+  - `owner_exception.py`: `_trusted_slug`;
+  - `trust_cli.py` (three sites): `_init` (two sites) and `_show` (one site);
+  - `test_triage_worker.py` (production module, not a test):
+    `_grant_outside_worktree`.
+- Embedded copies of the reader (each a separate `_load_trust` that a shared
+  reader would have to change):
+  - `tools/safe-git/preflight.py`: `_load_trust`;
+  - `tools/llmtool/scripts/d6_worktree_env.py`: `_load_trust`;
+  - `tools/llmtool/scripts/d6_worktree_lifecycle.py`: `_load_trust` (about
+    20 call sites).
+- Built-in anchors (allowlisted in
+  `tools/llmtool/tests/test_owner_literal_guard.py`, which scans
+  `tools/llmtool/llmtool`, `tools/llmtool/scripts` and
+  `tools/llmtool/llmtool.py` only; `tools/safe-git` is outside it, so
+  `safe-git` anchors are not covered by that guard):
+  - `tools/llmtool/scripts/d6_worktree_lifecycle.py` (retain and release
+    issue references);
+  - `tools/llmtool/llmtool/worker_dispatch.py` (the `gw-agent` policy
+    references);
+  - `tools/llmtool/llmtool/test_triage_worker.py` (the `_AUTHORIZER`
+    triage authorizer, used by `_grant`);
+  - `tools/llmtool/llmtool/github_identity.py` (the two `_GITHUB_LOGINS`
+    GitHub logins).
 
 ### 5.2 Migration marker
 
@@ -442,8 +477,9 @@ may leave only the orphan or temporary file of section 2.3.
 
 ## 7. Open questions
 
-Each is **open**. Where it affects an action, the action is refused until a
-reviewed decision replaces that refusal.
+Each is **open** unless marked **answered**. Where an open question affects
+an action, the action is refused until a reviewed decision replaces that
+refusal.
 
 | ID | Question | Until decided |
 |---|---|---|
@@ -454,7 +490,7 @@ reviewed decision replaces that refusal.
 | O5 | **Decided** ([ruling](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781)): a per-user local authorization record, created only by an explicit interactive confirmation from the human user, bound to one project ID, the digest of that project trust record and named operation classes (branch push, PR write, issue write and merge as separate classes); it lapses when the project trust record changes or the user revokes it, with no fixed time limit; for this repository the PM-relayed Owner record stays the Owner channel | Missing, revoked or mismatched record refuses (N17) |
 | O6 | Format of required checks, execution modes and manual acceptance, and whether `ci_trust` may omit a code or docs check (A13.2) | Dependent operations refused (N19) |
 | O7 | Design of trust update and re-validation, unregistration, key reuse and migration rollback | Refused (N20); stale or mismatched projects stay refused |
-| O8 | Which entry points consume legacy trust or built-in anchors, and do embedded copies of the existing reader block exist that a shared reader must change? | Registration and migration refused (N33) |
+| O8 | **Answered** (section 5.1): inventory of `trust.load_trust` callers, embedded `_load_trust` copies and allowlisted built-in anchors (`tools/safe-git` is outside `test_owner_literal_guard.py`) | Registration and migration refused (N33) |
 | O9 | How are existing worktree records and Task state bound to the migrated project, including legacy digest stamps? | Refused (N34) |
 | O10 | Do the marker and the legacy separation check need a second anchor against older builds or removal of the registry? | Downgrade or removal is unsupported; no claim that either prevents it |
 | O11 | Are GitHub App or bot identities supported? | Not accepted (N13) |
