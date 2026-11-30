@@ -57,17 +57,17 @@ class CallerSessionTests(unittest.TestCase):
                 self.refusal(LIVE, bound, ROOT, ROOT)
 
     def test_mismatched_root_refuses(self):
-        self.refusal(LIVE, BOUND, '/synthetic/other/root', ROOT)
+        self.refusal(LIVE, LIVE, '/synthetic/other/root', ROOT)
 
     def test_roots_must_match_without_normalisation(self):
-        self.refusal(LIVE, BOUND, ROOT + '/', ROOT)
+        self.refusal(LIVE, LIVE, ROOT + '/', ROOT)
 
     def test_refusal_never_shows_offending_value(self):
         live = 'synthetic-offending-session'
         root = '/synthetic/offending/root'
         for exc, offending in (
                 (self.refusal(live, BOUND, ROOT, ROOT), live),
-                (self.refusal(LIVE, BOUND, root, ROOT), root)):
+                (self.refusal(LIVE, LIVE, root, ROOT), root)):
             text = str(exc) + repr(exc)
             self.assertNotIn(offending, text)
 
