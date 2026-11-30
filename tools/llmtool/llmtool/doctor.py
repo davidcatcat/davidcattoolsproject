@@ -278,20 +278,46 @@ def collect_doctor_components():
     ]
 
 
-def doctor_json_output():
-    """Build the JSON readiness report and return (json_text, degraded, overall, any_fail)."""
+def _doctor_json_report():
+    """Build the JSON readiness report and return (json_text, degraded, overall, any_fail, store_error)."""
     config_component = None
+    store_component = None
+    store_error = False
+    degraded = False
+    overall = 'not-ready'
     try:
         _, degraded, overall = doctor_output()
+    except ReaderError as exc:
+        store_error = True
+        code = getattr(exc, 'code', None) or 'STORE_UNAVAILABLE'
+        store_component = _component('diagnostics_store', code, 'FAIL')
     except LLMToolError:
-        store = DiagnosticsReader().inspect_store()
-        degraded = store['metadata'] == 'degraded'
-        overall = 'not-ready'
         config_component = _component('config', 'CONFIG_INVALID', 'FAIL')
+        try:
+            store = DiagnosticsReader().inspect_store()
+            degraded = store['metadata'] == 'degraded'
+        except ReaderError as exc:
+            store_error = True
+            code = getattr(exc, 'code', None) or 'STORE_UNAVAILABLE'
+            store_component = _component('diagnostics_store', code, 'FAIL')
+        except BrokenPipeError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError):
+            store_error = True
+            store_component = _component('diagnostics_store', 'STORE_UNAVAILABLE', 'FAIL')
+    except BrokenPipeError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError):
+        store_error = True
+        store_component = _component('diagnostics_store', 'STORE_UNAVAILABLE', 'FAIL')
     components = list(collect_doctor_components())
     if config_component is not None:
         components.append(config_component)
+    if store_component is not None:
+        components.append(store_component)
     any_fail = any(item['status'] == 'FAIL' for item in components)
+    if any_fail or degraded or store_error:
+        overall = 'not-ready'
     report = {
         'schema_version': 1,
         'offline_only': True,
@@ -305,16 +331,21 @@ def doctor_json_output():
             'skipped': sum(1 for item in components if item['status'] == 'SKIPPED'),
         },
     }
-    return json.dumps(report, ensure_ascii=True, indent=2) + '\n', degraded, overall, any_fail
+    return json.dumps(report, ensure_ascii=True, indent=2) + '\n', degraded, overall, any_fail, store_error
+
+
+def doctor_json_output():
+    """Build the JSON readiness report and return (json_text, degraded, overall, any_fail)."""
+    return _doctor_json_report()[:4]
 
 
 def run_doctor(strict=False, json_output=False):
     try:
         if json_output:
-            output, degraded, overall, any_fail = doctor_json_output()
+            output, degraded, overall, any_fail, store_error = _doctor_json_report()
             sys.stdout.write(output)
             sys.stdout.flush()
-            return 1 if degraded or (strict and (overall == 'not-ready' or any_fail)) else 0
+            return 1 if degraded or store_error or (strict and (overall == 'not-ready' or any_fail)) else 0
         output, degraded, overall = doctor_output()
         sys.stdout.write(output)
         sys.stdout.flush()

@@ -236,9 +236,16 @@ class DoctorComponentsTests(unittest.TestCase):
                 patch('llmtool.doctor.collect_doctor_components', return_value=fake_components + [
                     doctor._component('gh', 'GH_AUTH_UNAUTHENTICATED', 'FAIL')
                 ]):
+            fail_status, fail_out, fail_err = self.invoke(('doctor', '--json'))
             strict_status, strict_out, strict_err = self.invoke(('doctor', '--json', '--strict'))
+        self.assertEqual((fail_status, fail_err), (0, ''))
+        fail_payload = json.loads(fail_out)
+        self.assertEqual(fail_payload['overall'], 'not-ready')
+        self.assertEqual(fail_payload['summary']['fail'], 1)
         self.assertEqual((strict_status, strict_err), (1, ''))
-        self.assertEqual(json.loads(strict_out)['summary']['fail'], 1)
+        strict_payload = json.loads(strict_out)
+        self.assertEqual(strict_payload['overall'], 'not-ready')
+        self.assertEqual(strict_payload['summary']['fail'], 1)
 
     def test_cli_doctor_json_handles_invalid_config_within_report(self):
         config_path = self.user / '.config/llmtool/config.yaml'
@@ -270,6 +277,46 @@ class DoctorComponentsTests(unittest.TestCase):
         strict_payload = json.loads(strict_out)
         self.assertEqual(strict_payload['overall'], 'not-ready')
         self.assertEqual(strict_payload['summary']['fail'], 1)
+
+    def test_cli_doctor_json_handles_reader_error_within_report(self):
+        fake_components = [
+            doctor._component('runtime', 'RUNTIME_OK', 'PASS'),
+            doctor._component('install_mode', 'INSTALL_MODE_SOURCE', 'PASS'),
+            doctor._component('git', 'GIT_AVAILABLE', 'PASS'),
+            doctor._component('gh', 'GH_CLI_MISSING', 'SKIPPED'),
+            doctor._component('agent_clis', 'AGENT_CLIS_ALL_AVAILABLE', 'PASS'),
+            doctor._component('developer_routes', 'DEVELOPER_ROUTES_OK', 'PASS'),
+            doctor._component('dispatch_policy', 'DISPATCH_POLICY_OK', 'PASS'),
+            doctor._check_provider_probe(),
+        ]
+        with patch('llmtool.doctor.shutil.which', return_value='/usr/bin/codex'), \
+                patch('llmtool.doctor.collect_doctor_components', return_value=fake_components), \
+                patch.object(doctor.DiagnosticsReader, 'inspect_store',
+                             side_effect=doctor.ReaderError('STORE_UNSAFE')):
+            status, out, err = self.invoke(('doctor', '--json'))
+        self.assertEqual((status, err), (1, ''))
+        payload = json.loads(out)
+        self.assertEqual(payload['overall'], 'not-ready')
+        self.assertEqual(payload['summary'], {'pass': 6, 'fail': 1, 'not_run': 1, 'skipped': 1})
+        by_name = {item['name']: item for item in payload['components']}
+        self.assertEqual(by_name['diagnostics_store'],
+                         {'name': 'diagnostics_store', 'code': 'STORE_UNSAFE', 'status': 'FAIL'})
+
+        config_path = self.user / '.config/llmtool/config.yaml'
+        config_path.write_text('providers:\n  default: [malformed\n', encoding='utf-8')
+        with patch('llmtool.doctor.collect_doctor_components', return_value=fake_components), \
+                patch.object(doctor.DiagnosticsReader, 'inspect_store',
+                             side_effect=doctor.ReaderError('STORE_UNAVAILABLE')):
+            both_status, both_out, both_err = self.invoke(('doctor', '--json'))
+        self.assertEqual((both_status, both_err), (1, ''))
+        both_payload = json.loads(both_out)
+        self.assertEqual(both_payload['overall'], 'not-ready')
+        self.assertEqual(both_payload['summary'], {'pass': 6, 'fail': 2, 'not_run': 1, 'skipped': 1})
+        both_by_name = {item['name']: item for item in both_payload['components']}
+        self.assertEqual(both_by_name['config'],
+                         {'name': 'config', 'code': 'CONFIG_INVALID', 'status': 'FAIL'})
+        self.assertEqual(both_by_name['diagnostics_store'],
+                         {'name': 'diagnostics_store', 'code': 'STORE_UNAVAILABLE', 'status': 'FAIL'})
 
 
 if __name__ == '__main__':
