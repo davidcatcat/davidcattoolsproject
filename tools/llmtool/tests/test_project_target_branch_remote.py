@@ -1,0 +1,293 @@
+from pathlib import Path
+import unittest
+
+from llmtool.project_target_branch_remote import (
+    ProjectTargetBranchRemoteError,
+    resolve_target_branch_sha,
+)
+
+
+TARGET_SHA = "0123456789abcdef0123456789abcdef01234567"
+OTHER_SHA = "89abcdef0123456789abcdef0123456789abcdef"
+MAIN_SHA = "f" * 40
+OPERATIONS = {
+    "publish": "PUBLISH_TARGET_BRANCH_UNAVAILABLE",
+    "train": "TRAIN_TARGET_BRANCH_UNAVAILABLE",
+}
+
+
+def _line(sha, ref):
+    return sha + "\t" + ref
+
+
+def _listing(*entries):
+    return "\n".join(entries) + "\n"
+
+
+def _assert_code(testcase, code, func, *args):
+    with testcase.assertRaises(ProjectTargetBranchRemoteError) as caught:
+        func(*args)
+    testcase.assertEqual(caught.exception.code, code)
+    testcase.assertEqual(str(caught.exception), code)
+    return caught.exception
+
+
+class ResolveTargetBranchShaTests(unittest.TestCase):
+    def test_publish_returns_exact_target_sha(self):
+        listing = _listing(
+            _line(MAIN_SHA, "refs/heads/main"),
+            _line(TARGET_SHA, "refs/heads/trunk"),
+        )
+        self.assertEqual(
+            resolve_target_branch_sha("trunk", listing, "publish"),
+            TARGET_SHA,
+        )
+
+    def test_train_returns_exact_target_sha(self):
+        listing = _listing(_line(TARGET_SHA, "refs/heads/release/2026.11"))
+        self.assertEqual(
+            resolve_target_branch_sha("release/2026.11", listing, "train"),
+            TARGET_SHA,
+        )
+
+    def test_returns_a_forty_hex_string(self):
+        listing = _listing(_line(TARGET_SHA, "refs/heads/trunk"))
+        result = resolve_target_branch_sha("trunk", listing, "publish")
+        self.assertEqual(len(result), 40)
+        self.assertEqual(result, result.lower())
+
+    def test_absent_target_ref_refuses_with_operation_code(self):
+        listing = _listing(
+            _line(MAIN_SHA, "refs/heads/main"),
+            _line(OTHER_SHA, "refs/heads/other"),
+        )
+        for operation, code in OPERATIONS.items():
+            with self.subTest(operation=operation):
+                _assert_code(
+                    self,
+                    code,
+                    resolve_target_branch_sha,
+                    "trunk",
+                    listing,
+                    operation,
+                )
+
+    def test_empty_listing_refuses(self):
+        for operation, code in OPERATIONS.items():
+            with self.subTest(operation=operation):
+                _assert_code(
+                    self,
+                    code,
+                    resolve_target_branch_sha,
+                    "trunk",
+                    "",
+                    operation,
+                )
+
+    def test_duplicate_target_ref_refuses(self):
+        for second_sha in (TARGET_SHA, OTHER_SHA):
+            with self.subTest(second_sha=second_sha):
+                listing = _listing(
+                    _line(TARGET_SHA, "refs/heads/trunk"),
+                    _line(second_sha, "refs/heads/trunk"),
+                )
+                for operation, code in OPERATIONS.items():
+                    with self.subTest(operation=operation):
+                        _assert_code(
+                            self,
+                            code,
+                            resolve_target_branch_sha,
+                            "trunk",
+                            listing,
+                            operation,
+                        )
+
+    def test_duplicate_other_ref_refuses(self):
+        listing = _listing(
+            _line(TARGET_SHA, "refs/heads/trunk"),
+            _line(OTHER_SHA, "refs/heads/other"),
+            _line(OTHER_SHA, "refs/heads/other"),
+        )
+        _assert_code(
+            self,
+            "PUBLISH_TARGET_BRANCH_UNAVAILABLE",
+            resolve_target_branch_sha,
+            "trunk",
+            listing,
+            "publish",
+        )
+
+    def test_malformed_lines_refuse(self):
+        malformed = (
+            "only-one-field",
+            TARGET_SHA + "\trefs/heads/trunk\textra-field",
+            TARGET_SHA + "\trefs/tags/v1",
+        )
+        for line in malformed:
+            listing = line + "\n" + _line(OTHER_SHA, "refs/heads/main")
+            for operation, code in OPERATIONS.items():
+                with self.subTest(line=line, operation=operation):
+                    _assert_code(
+                        self,
+                        code,
+                        resolve_target_branch_sha,
+                        "trunk",
+                        listing,
+                        operation,
+                    )
+
+    def test_blank_line_is_malformed(self):
+        listing = _line(TARGET_SHA, "refs/heads/trunk") + "\n\n"
+        _assert_code(
+            self,
+            "PUBLISH_TARGET_BRANCH_UNAVAILABLE",
+            resolve_target_branch_sha,
+            "trunk",
+            listing,
+            "publish",
+        )
+
+    def test_sha_not_forty_lowercase_hex_refuses(self):
+        bad_shas = (
+            TARGET_SHA.upper(),
+            TARGET_SHA[:-1],
+            TARGET_SHA + "0",
+            "g" + TARGET_SHA[1:],
+            "",
+        )
+        for sha in bad_shas:
+            listing = _listing(_line(sha, "refs/heads/trunk"))
+            for operation, code in OPERATIONS.items():
+                with self.subTest(sha=sha, operation=operation):
+                    _assert_code(
+                        self,
+                        code,
+                        resolve_target_branch_sha,
+                        "trunk",
+                        listing,
+                        operation,
+                    )
+
+    def test_non_string_listing_refuses(self):
+        for value in (None, 17, ["not", "listing"]):
+            with self.subTest(value=value):
+                _assert_code(
+                    self,
+                    "PUBLISH_TARGET_BRANCH_UNAVAILABLE",
+                    resolve_target_branch_sha,
+                    "trunk",
+                    value,
+                    "publish",
+                )
+
+    def test_unknown_operation_refuses_invalid(self):
+        listing = _listing(_line(TARGET_SHA, "refs/heads/trunk"))
+        for operation in ("", "merge", "PUBLISH", None):
+            with self.subTest(operation=operation):
+                _assert_code(
+                    self,
+                    "PROJECT_TARGET_BRANCH_INVALID",
+                    resolve_target_branch_sha,
+                    "trunk",
+                    listing,
+                    operation,
+                )
+
+    def test_invalid_target_branch_refuses_invalid(self):
+        listing = _listing(_line(TARGET_SHA, "refs/heads/trunk"))
+        for branch in ("", "refs/heads/main", "-leading", "has space",
+                       "two..dots", "trailing/"):
+            with self.subTest(branch=branch):
+                _assert_code(
+                    self,
+                    "PROJECT_TARGET_BRANCH_INVALID",
+                    resolve_target_branch_sha,
+                    branch,
+                    listing,
+                    "publish",
+                )
+
+    def test_prefix_and_suffix_branches_never_match(self):
+        listing = _listing(
+            _line(OTHER_SHA, "refs/heads/trunk/child"),
+            _line(OTHER_SHA, "refs/heads/trunk-extra"),
+            _line(OTHER_SHA, "refs/heads/my-trunk"),
+            _line(OTHER_SHA, "refs/heads/xtrunk"),
+        )
+        for operation, code in OPERATIONS.items():
+            with self.subTest(operation=operation):
+                _assert_code(
+                    self,
+                    code,
+                    resolve_target_branch_sha,
+                    "trunk",
+                    listing,
+                    operation,
+                )
+
+    def test_main_is_never_assumed_or_returned(self):
+        listing = _listing(_line(MAIN_SHA, "refs/heads/main"))
+        for operation, code in OPERATIONS.items():
+            with self.subTest(operation=operation):
+                _assert_code(
+                    self,
+                    code,
+                    resolve_target_branch_sha,
+                    "trunk",
+                    listing,
+                    operation,
+                )
+
+    def test_refusal_does_not_show_the_offending_value(self):
+        offending = _line("notahash", "refs/heads/trunk")
+        listing = offending + "\n" + _line(OTHER_SHA, "refs/heads/main")
+        caught = _assert_code(
+            self,
+            "PUBLISH_TARGET_BRANCH_UNAVAILABLE",
+            resolve_target_branch_sha,
+            "trunk",
+            listing,
+            "publish",
+        )
+        self.assertNotIn("notahash", str(caught))
+        self.assertNotIn("notahash", repr(caught))
+
+    def test_module_source_has_no_file_git_gh_or_network_access(self):
+        source = self._source()
+        for forbidden in (
+            "subprocess",
+            "os.environ",
+            "os.system",
+            "os.popen",
+            "open(",
+            "read_text",
+            ".exists(",
+            ".is_dir(",
+            "socket",
+            "urllib",
+            "requests",
+            "github_get",
+            "import git",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, source)
+
+    def test_module_reuses_target_branch_validation(self):
+        source = self._source()
+        self.assertIn(
+            "from .project_github_identity import _valid_target_branch",
+            source,
+        )
+
+    @staticmethod
+    def _source():
+        source_path = (
+            Path(__file__).parents[1]
+            / "llmtool"
+            / "project_target_branch_remote.py"
+        )
+        return source_path.read_text(encoding="utf-8")
+
+
+if __name__ == "__main__":
+    unittest.main()

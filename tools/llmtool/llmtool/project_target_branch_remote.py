@@ -1,0 +1,74 @@
+"""Fail-closed lookup of a project target branch SHA from remote head text.
+
+The caller runs ``git ls-remote --heads`` (or an equivalent probe) and passes
+the raw text in. This module only parses that text: it performs no file, Git,
+``gh`` or network access, mutates no caller state, and never falls back to
+``main``.
+
+Design: ``docs/design/a13-1-github-target-identity-design.md`` section 1
+item 3.
+"""
+
+from .project_github_identity import _valid_target_branch
+
+PROJECT_TARGET_BRANCH_INVALID = "PROJECT_TARGET_BRANCH_INVALID"
+
+_OPERATION_CODES = {
+    "publish": "PUBLISH_TARGET_BRANCH_UNAVAILABLE",
+    "train": "TRAIN_TARGET_BRANCH_UNAVAILABLE",
+}
+_REF_PREFIX = "refs/heads/"
+_SHA_CHARS = frozenset("0123456789abcdef")
+_SHA_LENGTH = 40
+
+
+class ProjectTargetBranchRemoteError(Exception):
+    """The configured target branch has no single usable remote head."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _valid_sha(value):
+    return (len(value) == _SHA_LENGTH
+            and all(character in _SHA_CHARS for character in value))
+
+
+def resolve_target_branch_sha(target_branch, listing, operation):
+    """Return the one 40-hex SHA for ``target_branch`` or refuse.
+
+    ``operation`` is ``"publish"`` or ``"train"`` and selects the refusal
+    code. An absent target ref, a duplicate ref, a malformed line or a
+    SHA that is not 40 lowercase hex all refuse with that operation code. An
+    unknown operation or an invalid branch name refuses with
+    ``PROJECT_TARGET_BRANCH_INVALID``. Only an exact ``refs/heads/`` match
+    counts, so a prefix or suffix branch never matches and ``main`` is never
+    assumed.
+    """
+    if operation not in _OPERATION_CODES:
+        raise ProjectTargetBranchRemoteError(PROJECT_TARGET_BRANCH_INVALID)
+    if not _valid_target_branch(target_branch):
+        raise ProjectTargetBranchRemoteError(PROJECT_TARGET_BRANCH_INVALID)
+    unavailable = _OPERATION_CODES[operation]
+    if not isinstance(listing, str):
+        raise ProjectTargetBranchRemoteError(unavailable)
+
+    expected_ref = _REF_PREFIX + target_branch
+    seen_refs = set()
+    matched_sha = None
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) != 2 or not fields[1].startswith(_REF_PREFIX):
+            raise ProjectTargetBranchRemoteError(unavailable)
+        sha, ref = fields
+        if not _valid_sha(sha):
+            raise ProjectTargetBranchRemoteError(unavailable)
+        if ref in seen_refs:
+            raise ProjectTargetBranchRemoteError(unavailable)
+        seen_refs.add(ref)
+        if ref == expected_ref:
+            matched_sha = sha
+    if matched_sha is None:
+        raise ProjectTargetBranchRemoteError(unavailable)
+    return matched_sha
