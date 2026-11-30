@@ -1,8 +1,13 @@
 # A13.0 Design Note: Test Execution Modes (#2793)
 
 One-page note defining the A13.0 test-mode interface (revised 2026-11-28). It
-records phase boundaries only; it leaves the selection of the GitHub pre-PR
-approach and all implementation to A13.2.
+records phase boundaries only. The GitHub pre-PR selection is decided: the
+pre-PR test is the remote mode (EC2 remote-test), GitHub CI is a PR-stage
+gate only, and the GitHub pre-PR run option is closed, so no workflow change
+and no grant are needed
+([ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781),
+issue [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793)). All implementation
+remains with A13.2.
 
 Sources: #2793 Owner decision, GitHub comment 7208490147; Coordinator review,
 GitHub comment 7210501920; Roadmap amendment
@@ -16,7 +21,11 @@ formal PM-relayed Owner record
 - A13.0 (this note): define the execution modes, the conceptual evidence
   binding, the runner-kind / execution-mode boundary, and the 2026-11-28
   validation/merge policy alignment.
-- A13.2: implement the mode interface and make the GitHub pre-PR selection.
+- A13.2: implement the mode interface. The GitHub pre-PR selection is
+  decided and no longer belongs to A13.2: the pre-PR test is the remote mode
+  (EC2 remote-test), GitHub CI is a PR-stage gate only, and the GitHub
+  pre-PR run option is closed, so no workflow change and no grant are needed
+  ([ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781)).
 - Effective date: the 2026-11-28 revision takes effect for implementation only
   after formal review. Nothing here claims implementation, runtime validation,
   or exit closure, or introduces any new product decision, interface, or scope
@@ -35,7 +44,10 @@ formal PM-relayed Owner record
   `remote`), no mode inference and no silent fallback, no cross-mode
   substitution, the runner-kind / execution-mode boundary, all evidence binding
   and failure rules, existing self-development gates and security policy,
-  historical evidence, and the open GitHub pre-PR timing decision.
+  historical evidence, and the GitHub pre-PR timing decision, decided
+  (remote mode pre-PR, GitHub CI at the PR stage only, no workflow change
+  or grant)
+  ([ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781)).
 
 ## Execution modes (explicit per automated check)
 
@@ -107,7 +119,7 @@ carries no mode and no evidence, and it must not acquire either. A
 The mode/evidence boundary defined here is what A13.2 builds around the
 existing profile.
 
-## GitHub pre-PR timing constraint (open)
+## GitHub pre-PR timing constraint (decided)
 
 - Branch CI could, where available, prove exact-head evidence before a PR
   exists: the pushed head is the committed push itself, so a pre-PR run can
@@ -118,9 +130,13 @@ existing profile.
   design (which PR event counts, which ref it attests, how the pre-PR state
   is reconciled).
 
-The decision remains open and belongs to A13.2. This note assumes no
-workflow file, no hosted CI configuration, and no external repository
-operation.
+The decision is made
+([ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781),
+issue [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793)): the pre-PR test is the
+remote mode (EC2 remote-test); GitHub CI is a PR-stage gate only; and the
+GitHub pre-PR run option is closed, so no workflow change and no grant are
+needed. This note assumes no workflow file, no hosted CI configuration,
+and no external repository operation.
 
 ## Gates for this note
 
