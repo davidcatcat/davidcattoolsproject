@@ -479,6 +479,27 @@ class RuleFileSchemaTests(unittest.TestCase):
                     value,
                 )
 
+    def test_policy_schema_checks_the_1019_author_route_reviewer_map(self):
+        # #1019: an optional non-empty map of known Developer routes to
+        # cross-family known Reviewer keys.
+        policy = self.valid["policy.json"]
+        key = "formal_reviewer_by_author_route"
+        for value in ({"gw-agent": "claude-reviewer"}, {"claude": "codex-reviewer"},
+                      {"codex": "claude-reviewer", "opencode": "codex-reviewer"}):
+            with self.subTest(value=value):
+                self.assertEqual(self.findings_after("policy.json", {**policy, key: value}), [])
+        for value in ({}, {"claude": "claude-reviewer"}, {"claude": "agy-reviewer"},
+                      {"codex": "codex-reviewer"}, {"other": "claude-reviewer"},
+                      {"company-gw-agent": "claude-reviewer"},
+                      {"gw-agent": "other-reviewer"}, {"gw-agent": ["claude-reviewer"]},
+                      {"gw-agent": None}, [], "claude-reviewer", None):
+            with self.subTest(value=value):
+                self.assertTrue(
+                    any(item.startswith("tools/llmtool/policy.json: RULE_SCHEMA ")
+                        for item in self.findings_after("policy.json", {**policy, key: value})),
+                    value,
+                )
+
     def test_repository_policy_passes_the_rule_schema(self):
         # The real policy.json, with the #2281 keys, matches the registered schema.
         repository = Path(__file__).resolve().parents[3]

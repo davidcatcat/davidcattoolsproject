@@ -1464,12 +1464,14 @@ class RealPolicyReviewerFallbackTests(unittest.TestCase):
         self.assertEqual(refused.exception.review_dispatch_code, code)
 
     def test_non_claude_authors_get_codex_reviewer_and_claude_is_admitted(self):
-        for developer in ({'provider_profile': 'gw-agent'},
-                          {'provider_profile': 'agy', 'model': 'gemini-2.5-pro'},
-                          {'provider_profile': 'opencode'}):
+        # #1019: the shipped policy maps the gw-agent route to claude-reviewer.
+        for developer, implicit in (
+                ({'provider_profile': 'gw-agent'}, 'claude-reviewer'),
+                ({'provider_profile': 'agy', 'model': 'gemini-2.5-pro'}, 'codex-reviewer'),
+                ({'provider_profile': 'opencode'}, 'codex-reviewer')):
             with self.subTest(developer=developer):
                 task = self._task(developer)
-                self.assertEqual(review_dispatch._select_reviewer(task), 'codex-reviewer')
+                self.assertEqual(review_dispatch._select_reviewer(task), implicit)
                 self.assertEqual(review_dispatch._select_reviewer(task, 'codex-reviewer'),
                                  'codex-reviewer')
                 # #289 c7181570990 (Owner 2026-11-26): the resumed codex-reviewer

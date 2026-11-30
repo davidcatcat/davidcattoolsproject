@@ -172,8 +172,11 @@ class ReviewDispatchTests(unittest.TestCase):
 
             with self.subTest(family=family, reviewer='default'):
                 # #289: the shipped order prefers codex-reviewer; a codex-family
-                # author skips it and gets claude-reviewer instead.
-                expected = 'claude-reviewer' if family == 'codex' else 'codex-reviewer'
+                # author skips it and gets claude-reviewer instead. #1019: the
+                # shipped policy maps the gw-agent route to claude-reviewer.
+                expected = ('claude-reviewer'
+                            if family in ('codex', 'gw-agent', 'company-gw-agent')
+                            else 'codex-reviewer')
                 with patch.object(
                         review_dispatch.worker_dispatch, 'evaluate',
                         return_value=SimpleNamespace(allowed=True)):
@@ -2734,7 +2737,8 @@ class AgyReviewerTests(unittest.TestCase):
                                      'REVIEWER_SAME_FAMILY')
 
     def test_implicit_selection_follows_only_the_policy_order(self):
-        task = self._task('gw-agent')
+        # #1019: an author route with no formal_reviewer_by_author_route entry.
+        task = self._task('opencode')
         with patch.object(review_dispatch.worker_dispatch, 'evaluate',
                           return_value=SimpleNamespace(
                               allowed=True, reason_code='OWNER_POLICY_ALLOWED')):

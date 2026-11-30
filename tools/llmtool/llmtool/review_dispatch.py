@@ -25,8 +25,10 @@ from . import developer_routes, github_identity, repair_policy, role_config, ski
 # resolved, it comes from developer-routes.json's roles registry.
 _CODEX_REVIEW_EFFORT = 'high'
 # #289: the formal Reviewer keys and the model family each one authors in.
-# formal_reviewer_order, when present, is the preference order for an implicit
-# selection; an absent key keeps the legacy default below.
+# formal_reviewer_order, when present, lists the keys of an implicit selection;
+# an absent key keeps the legacy default below. #1019: an implicit selection
+# first tries the Reviewer policy.json maps to the Developer route, then spreads
+# PRs over the eligible keys of that order by PR number.
 # #1019 (Owner 2026-11-28): agy-reviewer is a third formal Reviewer that runs
 # through the AGY CLI with a Claude-family model. It is selectable only by an
 # explicit request; it is never an implicit default and it is not in the
@@ -288,24 +290,61 @@ def _formal_reviewer_order():
     return repair_policy.formal_reviewer_order()
 
 
+def _mapped_reviewer(task, family):
+    """#1019: the eligible Reviewer policy.json maps to this Developer route.
+
+    None when the route has no mapping or its Reviewer is same-family or not
+    allowed; the caller then makes its normal implicit selection. agy-reviewer
+    is explicit-only, so a mapping never selects it.
+    """
+    developer = task.get('developer')
+    # A stored record may still carry a retired worker id (#1502 WP-E).
+    route = worker_dispatch.stored_worker_id(developer.get('provider_profile'))
+    reviewer_key = repair_policy.formal_reviewer_by_author_route().get(route)
+    if (reviewer_key is None or reviewer_key == 'agy-reviewer' or
+            _reviewer_family(reviewer_key) == family or
+            not _policy(task, reviewer_key).allowed):
+        return None
+    return reviewer_key
+
+
+def _spread_reviewer(task, candidates):
+    """#1019: pick one eligible key by the published PR number, or None.
+
+    candidates yields the eligible keys in order. The same PR always reads the
+    same recorded number, so its re-reviews stay in one lane while the eligible
+    keys are unchanged. With no recorded PR number the first eligible key is
+    chosen and no later key is evaluated.
+    """
+    published = task.get('published_pr')
+    number = published.get('pr') if type(published) is dict else None
+    if type(number) is not int or number < 1:
+        return next(iter(candidates), None)
+    eligible = list(candidates)
+    return eligible[number % len(eligible)] if eligible else None
+
+
 def _select_reviewer(task, requested=None):
-    """Choose the default or explicit Reviewer and enforce family separation."""
+    """Choose the implicit or explicit Reviewer and enforce family separation."""
     developer = task.get('developer') if type(task) is dict else None
     family = task_completion._reviewer_author_family(developer)
     if family is None:
         _refuse('REVIEWER_FAMILY_UNSUPPORTED')
     if requested is None:
+        mapped = _mapped_reviewer(task, family)
+        if mapped is not None:
+            return mapped
         order = _formal_reviewer_order()
         if order is not None:
-            # #289: an implicit selection takes the first cross-family key in
-            # the order whose route is ALLOWED. If none qualifies, the existing
+            # #289, #1019: the eligible keys are the cross-family keys of the
+            # order whose route is ALLOWED. If none qualifies, the existing
             # Reviewer refusal applies; no key outside the order is chosen.
-            for reviewer_key in order:
-                if _reviewer_family(reviewer_key) == family:
-                    continue
-                if _policy(task, reviewer_key).allowed:
-                    return reviewer_key
-            _refuse('REVIEWER_NOT_ALLOWED')
+            chosen = _spread_reviewer(task, (
+                key for key in order
+                if _reviewer_family(key) != family and _policy(task, key).allowed))
+            if chosen is None:
+                _refuse('REVIEWER_NOT_ALLOWED')
+            return chosen
     reviewer_key = requested
     if reviewer_key is None:
         reviewer_key = 'codex-reviewer' if family == 'claude' else 'claude-reviewer'
