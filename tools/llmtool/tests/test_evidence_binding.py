@@ -144,6 +144,8 @@ class EvidenceBindingTests(unittest.TestCase):
             expected(project=''),
             expected(commit=COMMIT[:7]),
             expected(mode='hosted'),
+            expected(mode=['remote']),
+            expected(mode={'remote': True}),
             expected(selection=()),
             expected(selection='tests/test_alpha.py'),
             expected(selection=('tests/test_alpha.py', 7)),

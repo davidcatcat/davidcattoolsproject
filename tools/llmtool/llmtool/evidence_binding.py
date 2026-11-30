@@ -50,7 +50,7 @@ def _expected_values(expected):
     selection = expected.get('selection')
     if type(project) is not str or not project:
         return None
-    if not _full_commit(commit) or mode not in MODES:
+    if not _full_commit(commit) or type(mode) is not str or mode not in MODES:
         return None
     if type(selection) not in (list, tuple) or not selection:
         return None
