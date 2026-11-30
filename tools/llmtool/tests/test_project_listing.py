@@ -13,14 +13,35 @@ from unittest.mock import patch
 from llmtool import project_listing as listing
 
 
-def _trust(project_id, slug, target_branch, **extra):
+def _trust(project_id, slug, target_branch, **overrides):
     document = {
         "schema_version": 1,
         "project_id": project_id,
-        "repository": {"slug": slug},
+        "repository_identity": {"host": "github.com", "repository_id": 1},
+        "root_identity": {
+            "canonical_root": {"device": 1, "inode": 1},
+            "git_dir": {"device": 1, "inode": 2},
+        },
+        "canonical_root": "/synthetic/%s/canonical" % project_id,
+        "workspace_root": "/synthetic/%s/workspace" % project_id,
+        "tasks_root": "/synthetic/%s/workspace/tasks" % project_id,
+        "repository": {
+            "slug": slug,
+            "allowed_origins": ["https://github.com/%s.git" % slug],
+        },
         "target_branch": target_branch,
+        "github_identity": {"login": "synthetic-user", "user_id": 1},
+        "permissions": {
+            "worktree_write": False,
+            "branch_push": False,
+            "pull_request_write": False,
+            "issue_write": False,
+            "merge": False,
+        },
+        "ci_trust": None,
+        "tools": {"git": None, "gh_path": None, "lsof": None},
     }
-    document.update(extra)
+    document.update(overrides)
     return document
 
 
@@ -116,22 +137,30 @@ class ProjectListingTests(unittest.TestCase):
             [(row.key, row.status) for row in rows],
             [
                 ("alpha", listing.TRUST_MISSING),
-                ("beta", listing.TRUST_JSON_INVALID),
+                ("beta", listing.TRUST_MALFORMED),
                 ("gamma", listing.OK),
             ],
         )
 
-    def test_duplicate_json_keys_are_unreadable(self):
-        repeated = (
+    def test_malformed_trust_uses_the_existing_reader_code(self):
+        malformed = (
             b'{"project_id": "alpha", "project_id": "alpha", '
-            b'"repository": {"slug": "example/alpha"}, '
             b'"target_branch": "main"}'
         )
-        registry = _registry({"alpha": _entry(repeated)})
+        registry = _registry({"alpha": _entry(malformed)})
 
-        rows = listing.list_projects(registry, {"alpha": repeated})
+        rows = listing.list_projects(registry, {"alpha": malformed})
 
-        self.assertEqual(rows[0].status, listing.TRUST_JSON_INVALID)
+        self.assertEqual(rows[0].status, listing.TRUST_MALFORMED)
+
+    def test_utf8_bom_is_refused_like_the_existing_reader(self):
+        bom_raw = b"\xef\xbb\xbf" + _raw(
+            _trust("alpha", "example/alpha", "main"))
+        registry = _registry({"alpha": _entry(bom_raw)})
+
+        rows = listing.list_projects(registry, {"alpha": bom_raw})
+
+        self.assertEqual(rows[0].status, listing.TRUST_MALFORMED)
 
     def test_invalid_registry_entry_is_reported_without_hiding_others(self):
         alpha_raw = _raw(_trust("alpha", "example/alpha", "main"))
@@ -150,12 +179,44 @@ class ProjectListingTests(unittest.TestCase):
             ],
         )
 
-    def test_row_contains_only_key_slug_branch_and_status(self):
+    def test_invalid_slug_is_not_reported_ok(self):
+        alpha_raw = _raw(_trust("alpha", "example/alpha extra", "main"))
+        registry = _registry({"alpha": _entry(alpha_raw)})
+
+        rows = listing.list_projects(registry, {"alpha": alpha_raw})
+
+        self.assertEqual(rows[0].status, listing.TRUST_SCHEMA_INVALID)
+
+    def test_invalid_target_branch_is_not_reported_ok(self):
+        alpha_raw = _raw(_trust("alpha", "example/alpha", "-bad branch"))
+        registry = _registry({"alpha": _entry(alpha_raw)})
+
+        rows = listing.list_projects(registry, {"alpha": alpha_raw})
+
+        self.assertEqual(rows[0].status, listing.TRUST_SCHEMA_INVALID)
+
+    def test_missing_trust_field_is_not_reported_ok(self):
+        document = _trust("alpha", "example/alpha", "main")
+        del document["permissions"]
+        alpha_raw = _raw(document)
+        registry = _registry({"alpha": _entry(alpha_raw)})
+
+        rows = listing.list_projects(registry, {"alpha": alpha_raw})
+
+        self.assertEqual(rows[0].status, listing.TRUST_SCHEMA_INVALID)
+
+    def test_wrong_schema_version_is_not_reported_ok(self):
         alpha_raw = _raw(_trust(
-            "alpha", "example/alpha", "main",
-            checks=["synthetic-check"],
-            note="not part of a row",
-        ))
+            "alpha", "example/alpha", "main", schema_version=2))
+        registry = _registry({"alpha": _entry(alpha_raw)})
+
+        rows = listing.list_projects(registry, {"alpha": alpha_raw})
+
+        self.assertEqual(
+            rows[0].status, "TRUST_SCHEMA_VERSION_UNSUPPORTED")
+
+    def test_row_contains_only_key_slug_branch_and_status(self):
+        alpha_raw = _raw(_trust("alpha", "example/alpha", "main"))
         registry = _registry({"alpha": _entry(alpha_raw)})
 
         rows = listing.list_projects(registry, {"alpha": alpha_raw})
@@ -165,8 +226,7 @@ class ProjectListingTests(unittest.TestCase):
             set(dataclasses.asdict(row)),
             {"key", "slug", "target_branch", "status"},
         )
-        self.assertNotIn("synthetic-check", repr(row))
-        self.assertNotIn("not part of a row", repr(row))
+        self.assertNotIn("/synthetic/alpha", repr(row))
 
     def test_listing_performs_no_file_access(self):
         alpha_raw = _raw(_trust("alpha", "example/alpha", "main"))

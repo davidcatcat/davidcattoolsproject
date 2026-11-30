@@ -3,10 +3,16 @@
 Builds one row per registered project key from a caller-supplied registry
 document and a mapping from each key to that project's trust-file bytes. A
 row contains only the key, the repository slug, the target branch and a
-status. The status is :data:`OK` or a fixed refusal code: the code raised by
-:func:`llmtool.project_selection.check_project_selection` for that entry, or
-the code for an unreadable trust document or an invalid registry entry. One
-bad entry never hides the other rows.
+status. The status is :data:`OK` or a fixed refusal code: the code the
+existing trust reader or project-scoped trust schema check raises for that
+entry, or the code raised by
+:func:`llmtool.project_selection.check_project_selection` for the selection
+binding. One bad entry never hides the other rows.
+
+Parsing follows the existing trust reader: strict UTF-8 (no BOM), JSON with
+no duplicate keys and no non-finite constants; malformed bytes refuse with
+``TRUST_MALFORMED``. A parsed document is checked against the section 4.2
+trust schema before it may be reported as ``OK``.
 
 No file loading, git or network access, or policy evaluation is performed;
 the registry and trust bytes are caller-supplied inputs.
@@ -18,12 +24,12 @@ import json
 from dataclasses import dataclass
 from typing import Optional
 
-from llmtool import project_key, trust
+from llmtool import project_key, project_trust_schema, trust
 from llmtool.project_selection import check_project_selection
 
 OK = "OK"
 TRUST_MISSING = "TRUST_MISSING"
-TRUST_JSON_INVALID = "TRUST_JSON_INVALID"
+TRUST_MALFORMED = "TRUST_MALFORMED"
 TRUST_SCHEMA_INVALID = "TRUST_SCHEMA_INVALID"
 PROJECT_REGISTRY_INVALID = project_key.PROJECT_REGISTRY_INVALID
 
@@ -53,25 +59,53 @@ def _unique_object(pairs):
 
 
 def _parse_trust(raw):
-    """Parse trust bytes, returning ``None`` when they are unreadable.
+    """Parse trust bytes, refusing exactly like the existing trust reader.
 
-    BOM, strict UTF-8, duplicate keys and non-finite constants are handled
-    the same way as the existing trust reader. No file access is made.
+    Strict UTF-8 (a BOM is refused), duplicate keys and non-finite constants
+    are refused as ``TRUST_MALFORMED``; a document that is not a JSON object
+    is refused as invalid schema. No file access is made.
     """
-    if type(raw) is not bytes:
-        return None
     try:
-        text = raw.decode("utf-8-sig")
+        text = raw.decode("utf-8")
         document = json.loads(
             text,
             parse_constant=_reject_constant,
             object_pairs_hook=_unique_object,
         )
     except (UnicodeDecodeError, ValueError, RecursionError):
-        return None
+        trust._fail(TRUST_MALFORMED)
     if type(document) is not dict:
-        return None
+        trust._fail(TRUST_SCHEMA_INVALID)
     return document
+
+
+def _trust_document_error(document):
+    """Return the refusal code for an invalid trust document, else ``None``.
+
+    Runs the section 4.2 shape checks, including the slug and target-branch
+    rules and the repository, CI and tools rules of the existing schema
+    validator. Host-environment root resolution is left to the selection
+    binding; it needs the filesystem and is not part of a listing.
+    """
+    schema = project_trust_schema
+    try:
+        trust._exact(document, schema._TOP_LEVEL_KEYS)
+        if (type(document["schema_version"]) is not int
+                or document["schema_version"] != 1):
+            trust._fail("TRUST_SCHEMA_VERSION_UNSUPPORTED")
+        schema._validate_project_id(document["project_id"])
+        schema._validate_repository_identity(document["repository_identity"])
+        schema._validate_root_identity(document["root_identity"])
+        target_branch = document["target_branch"]
+        if (type(target_branch) is not str
+                or schema._TARGET_BRANCH.fullmatch(target_branch) is None):
+            trust._fail(TRUST_SCHEMA_INVALID)
+        schema._validate_github_identity(document["github_identity"])
+        schema._validate_permissions(document["permissions"])
+        trust._validate_schema(schema._build_legacy_view(document))
+    except trust.TrustError as error:
+        return error.code
+    return None
 
 
 def _registry_entry_is_valid(key, entry):
@@ -96,23 +130,19 @@ def _row_for(key, entry, trust_files):
     if type(raw) is not bytes:
         return ProjectListingRow(key, None, None, TRUST_MISSING)
 
-    document = _parse_trust(raw)
-    if document is None:
-        return ProjectListingRow(key, None, None, TRUST_JSON_INVALID)
-
-    project_id = document.get("project_id")
     try:
+        document = _parse_trust(raw)
+        code = _trust_document_error(document)
+        if code is not None:
+            return ProjectListingRow(key, None, None, code)
         check_project_selection(
-            key, {key: entry["trust_sha256"]}, raw, project_id)
+            key, {key: entry["trust_sha256"]}, raw, document["project_id"])
     except trust.TrustError as error:
         return ProjectListingRow(key, None, None, error.code)
 
-    repository = document.get("repository")
-    slug = repository.get("slug") if type(repository) is dict else None
-    target_branch = document.get("target_branch")
-    if type(slug) is not str or type(target_branch) is not str:
-        return ProjectListingRow(key, None, None, TRUST_SCHEMA_INVALID)
-    return ProjectListingRow(key, slug, target_branch, OK)
+    repository = document["repository"]
+    return ProjectListingRow(
+        key, repository["slug"], document["target_branch"], OK)
 
 
 def list_projects(registry, trust_files):
@@ -138,7 +168,7 @@ __all__ = [
     "OK",
     "PROJECT_REGISTRY_INVALID",
     "ProjectListingRow",
-    "TRUST_JSON_INVALID",
+    "TRUST_MALFORMED",
     "TRUST_MISSING",
     "TRUST_SCHEMA_INVALID",
     "list_projects",
