@@ -26,7 +26,7 @@ class SuggestWorkspaceLayoutTest(unittest.TestCase):
         self.assertEqual(str(caught.exception), CODE)
 
     def test_valid_home_and_key_yield_stated_pair(self):
-        home = HOME + '/a/b'
+        home = HOME
         key = 'proj-42'
         workspace_root, tasks_root = wls.suggest_workspace_layout(home, key)
         self.assertEqual(workspace_root,
@@ -58,7 +58,6 @@ class SuggestWorkspaceLayoutTest(unittest.TestCase):
                      '/synthetic//x',
                      '/synthetic/x/./y',
                      '/synthetic/x/',
-                     '/synthetic',
                      '/',
                      '',
                      None,

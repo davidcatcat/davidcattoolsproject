@@ -2,9 +2,12 @@
 
 Pure function: no file system access, no side effects. It never creates
 anything and never checks any disk state; the result is a suggestion only.
+
+All path handling is done with ``posixpath`` (pure string functions), so
+the behaviour is identical on every platform.
 """
 
-import os
+import posixpath
 
 # Fixed refusal code for every invalid input; it never names the value.
 INVALID_LAYOUT_INPUT = 'INVALID_LAYOUT_INPUT'
@@ -12,9 +15,8 @@ INVALID_LAYOUT_INPUT = 'INVALID_LAYOUT_INPUT'
 # 1..64 lowercase letters, digits and hyphens, first and last an alnum.
 _KEY_MIN_LENGTH = 1
 _KEY_MAX_LENGTH = 64
-_KEY_BODY = '[a-z0-9-]*'
-_KEY_FIRST = '[a-z0-9]'
-_KEY_LAST = '[a-z0-9]'
+_KEY_MIDDLE = set('abcdefghijklmnopqrstuvwxyz0123456789-')
+_KEY_END = set('abcdefghijklmnopqrstuvwxyz0123456789')
 _WORKSPACES_SEGMENT = '.local'
 _WORKSPACES_SUBDIR = 'share'
 _WORKSPACES_NAME = 'llmtool-dev-workspaces'
@@ -37,10 +39,10 @@ def suggest_workspace_layout(home, key):
         raise ValueError(INVALID_LAYOUT_INPUT)
     if not _valid_key(key):
         raise ValueError(INVALID_LAYOUT_INPUT)
-    workspace_root = os.path.join(home, _WORKSPACES_SEGMENT,
-                                  _WORKSPACES_SUBDIR,
-                                  _WORKSPACES_NAME, key)
-    tasks_root = os.path.join(workspace_root, _TASKS_DIR)
+    workspace_root = posixpath.join(home, _WORKSPACES_SEGMENT,
+                                    _WORKSPACES_SUBDIR,
+                                    _WORKSPACES_NAME, key)
+    tasks_root = posixpath.join(workspace_root, _TASKS_DIR)
     return workspace_root, tasks_root
 
 
@@ -48,11 +50,14 @@ def _valid_home(home):
     """True iff ``home`` is an absolute, normalized non-root path string."""
     if not isinstance(home, str):
         return False
-    if not os.path.isabs(home):
+    if not home.startswith('/'):
         return False
-    if os.path.normpath(home) != home:
+    if posixpath.normpath(home) != home:
         return False
-    return not home.rstrip(os.sep).rstrip() in ('', os.sep)
+    if home.rstrip('/') == '':
+        # the filesystem root itself
+        return False
+    return True
 
 
 def _valid_key(key):
@@ -61,9 +66,6 @@ def _valid_key(key):
         return False
     if not (_KEY_MIN_LENGTH <= len(key) <= _KEY_MAX_LENGTH):
         return False
-    if len(key) == 1:
-        return key[0] in _KEY_FIRST  # first is also last
-    return (key[0] in _KEY_FIRST
-            and key[-1] in _KEY_LAST
-            and all(ch in _KEY_BODY or ch in _KEY_FIRST
-                    for ch in key[1:-1]))
+    if key[0] not in _KEY_END or key[-1] not in _KEY_END:
+        return False
+    return all(ch in _KEY_MIDDLE for ch in key[1:-1])
