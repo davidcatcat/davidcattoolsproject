@@ -25,6 +25,16 @@ PASS is fresh for the same bounded window as any other observation (30 min; a
 provider reset only shortens it). A policy that cannot be read never creates a
 new pause and never clears one: an existing pause stays until the PM resumes
 the route, and no route is blocked merely because policy.json is unreadable.
+
+#1019: the gw-agent probe (task_submission_cli.py, _gw_agent_probe_call) is
+one gateway turn that asks the model to call the finish tool. It passes only
+when the gateway run ends DONE. A text-only reply, a BLOCKED run, a budget
+result or any other status is never a pass, and the report names that run's
+own reason (see probe_gw_agent). Extra read-only tool calls made in
+the same turn as a successful finish do not change the result. That is
+acceptable because the probe task has no write paths, its only readable path is
+the single public file README.md, and a pass means availability only: it says
+nothing about how well the model follows instructions or does a Task.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -996,6 +1006,23 @@ def _probe_report(status, now, *, provider_call, tcp='UNKNOWN', auth='UNKNOWN',
     return report
 
 
+def _probe_run_reason(exc):
+    """A refused probe run's own fixed code (#1019), else None.
+
+    Only code-shaped values are reported, never exception or provider text.
+    """
+    code = getattr(exc, 'gateway_status', None) or getattr(exc, 'code', None)
+    if type(code) is not str or not re.fullmatch(r'GW_AGENT_[A-Z0-9_]{1,55}', code):
+        return None
+    facts = getattr(exc, 'facts', None)
+    gateway_code = facts.get('gateway_code') if type(facts) is dict else None
+    if (type(gateway_code) is str and
+            re.fullmatch(r'[A-Z0-9_]{1,48}', gateway_code) and
+            not code.endswith('_' + gateway_code)):
+        code += '_' + gateway_code
+    return code
+
+
 def probe_gw_agent(store, *, call=None, now=None):
     """Probe gw-agent through the caller's existing route call.
 
@@ -1004,6 +1031,9 @@ def probe_gw_agent(store, *, call=None, now=None):
     unexpired Retry-After holds the rate layer. A passing call records PASS on
     the probe layers and clears an infrastructure pause. A call that ends
     GW_AGENT_BUDGET_EXCEEDED fails with that reason and records nothing (#1019).
+    A raised failure classified infrastructure, rate_limit or security reports
+    that class as its reason. One classified model or unknown reports the run's
+    own code when it carries one; what is recorded still follows the class.
     """
     now = _utc_now(now)
     key = _store_key(store)
@@ -1058,10 +1088,13 @@ def probe_gw_agent(store, *, call=None, now=None):
         record_gw_agent_failure(
             store, failure, exception=exc, now=now, retry_after=retry)
         inference = ('FAIL' if failure == 'model' else 'UNKNOWN')
+        reason = failure
+        if failure in ('model', 'unknown'):
+            reason = _probe_run_reason(exc) or failure
         return _probe_report('FAIL', now, provider_call=True,
                              tcp=('FAIL' if failure == 'infrastructure' else 'UNKNOWN'),
                              auth=('FAIL' if failure == 'security' else 'UNKNOWN'),
-                             inference=inference, reason=failure)
+                             inference=inference, reason=reason)
     if type(result) is dict:
         statuses = {name: (result.get(name) if result.get(name) in
                            ('PASS', 'FAIL', 'UNKNOWN') else 'UNKNOWN')
