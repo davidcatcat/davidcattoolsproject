@@ -31,7 +31,7 @@ class ParseNpmIntegrityTest(unittest.TestCase):
 
     def test_non_string_value_is_malformed(self):
         self.assertEqual(parse_npm_integrity(None), NPM_INTEGRITY_MALFORMED)
-        self.assertEqual(parse_npm_integrity(b'sha512-' + b64(bytes(64))),
+        self.assertEqual(parse_npm_integrity(b'sha512-' + base64.b64encode(bytes(64))),
                          NPM_INTEGRITY_MALFORMED)
         self.assertEqual(parse_npm_integrity({'a': 1}),
                          NPM_INTEGRITY_MALFORMED)
