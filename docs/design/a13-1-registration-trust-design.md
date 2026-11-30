@@ -252,6 +252,7 @@ Location: see section 2.2. Keys are exact at each level; only
     "merge": false
   },
   "ci_trust": null,
+  "checks": [],
   "tools": {"git": null, "gh_path": null, "lsof": null}
 }
 ```
@@ -265,6 +266,7 @@ Location: see section 2.2. Keys are exact at each level; only
 | `github_identity` | `login` matches `[A-Za-z0-9][A-Za-z0-9-]{0,38}`; both values match the authenticated user (O11). No credential is stored |
 | `permissions` | Each value is a `bool`; only `true` permits that class of operation |
 | `ci_trust` | `null`, or an object under the existing rules. Required only when a `github` check exists in `checks`, in which case it must name a trusted workflow for each such check; the rule of at least one code check and one docs check stays for the legacy self-development project only. `null` supplies no CI evidence (O6 decided) |
+| `checks` | List of required check objects (may be empty). Each entry has a unique `name`, `mode` (`local`, `github` or `remote`) and exactly one of `command` (argument list, no shell, for `local` or `remote`) or a GitHub check-run name (for `github`). An empty list yields `NOT_TESTED` per head and prohibits automatic merge; manual acceptance is a separate record (O6 decided) |
 | `tools` | Existing rules of `_validate_schema` and `_validate_tools` |
 
 ### 4.3 Policy
@@ -402,8 +404,10 @@ with a user-chosen key. No other command triggers it.
    `repository`, `ci_trust` and `tools` unchanged, converting tuples to
    lists. The legacy `schema_version` and binding digest are not carried
    over.
-4. Take `target_branch`, `github_identity` and `permissions` from explicit
-   user input, with no defaults. Obtain the identity parts as in section 3.2.
+4. Take `target_branch`, `github_identity`, `permissions` and `checks`
+   (with at least one code check and one docs check for the legacy
+   self-development project under O6) from explicit user input, with no
+   defaults. Obtain the identity parts as in section 3.2.
 5. Validate as registration does (section 2.4, step 3, except the legacy
    separation check).
 6. Show the proposed file and require explicit confirmation.
