@@ -6,7 +6,7 @@ or without a prefix (proposed in
 issue #2793). A collision, or a branch or prefix that is not a non-empty
 string, is refused with the design-named code ``TASK_BINDING_MISMATCH``.
 An invalid project target branch is refused with
-``PROJECT_TARGET_BRANCH_INVALID`` through the existing validation in the
+``PROJECT_TARGET_BRANCH_INVALID`` using the existing validation in the
 ``project_github_identity`` module. Comparisons are exact and
 case-sensitive, as Git refs are, so names that only start or end with the
 target name are allowed. A refusal carries only the code, never the
@@ -35,7 +35,7 @@ def validate_task_branch_binding(branch, branch_prefix, target_branch):
 
     ``branch`` must be a non-empty string and ``branch_prefix``, when it is
     not ``None``, must also be a non-empty string; either must not equal the
-    project target branch. The target branch is checked first through the
+    project target branch. The target branch is checked first using the
     existing ``project_github_identity`` validation and is refused with
     ``ProjectTargetBranchError`` when invalid; every other refusal is a
     ``TaskBranchBindingError``. Comparisons are exact and case-sensitive.

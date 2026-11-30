@@ -2,6 +2,7 @@ from pathlib import Path
 import unittest
 
 import llmtool.project_branch_binding as binding_module
+import llmtool.project_github_identity as github_identity_module
 from llmtool.project_branch_binding import (
     TaskBranchBindingError,
     validate_task_branch_binding,
@@ -193,11 +194,11 @@ class ValidateTaskBranchBindingTests(unittest.TestCase):
     def test_target_branch_validation_is_reused_from_project_github_identity(self):
         self.assertIs(
             binding_module._valid_target_branch,
-            llmtool.project_github_identity._valid_target_branch,
+            github_identity_module._valid_target_branch,
         )
         self.assertIs(
             binding_module.ProjectTargetBranchError,
-            ProjectTargetBranchError,
+            github_identity_module.ProjectTargetBranchError,
         )
 
 
