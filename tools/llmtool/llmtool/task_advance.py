@@ -1391,10 +1391,84 @@ def _ci_run_identity(run):
     return workflow_run_id, job_id
 
 
-def _ci_failure_details(run, d6_root, job_log_fetch=None, log_fetch=None):
-    """Build failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable."""
+# #1019: the Linux aggregate check only reports its shard jobs' results, so the
+# failing tests are in the failed shard job's log, not in the aggregate job's.
+_LINUX_SHARD_JOB_RE = re.compile(r'linux shard [1-3]/3 \([0-9]+\.[0-9]+\)')
+
+
+def _failed_linux_shard_job_ids(run, head, github_get):
+    """Ids of the failed shard jobs of this aggregate check's own run attempt.
+
+    Return [] unless one complete job listing of that workflow run holds the
+    aggregate job itself on this head. Only a completed, failed shard job of the
+    same run, attempt and head counts. Ids are in shard name order.
+    """
+    run_id, job_id = _ci_run_identity(run)
+    if run_id is None or job_id != run.get('id'):
+        return []
+    try:
+        listing = github_get(f'actions/runs/{run_id}/jobs?per_page=100')
+    except Exception:
+        return []
+    jobs = listing.get('jobs') if type(listing) is dict else None
+    if (type(jobs) is not list or not 1 <= len(jobs) <= 100 or
+            type(listing.get('total_count')) is not int or
+            listing['total_count'] != len(jobs) or
+            any(type(job) is not dict for job in jobs)):
+        return []
+
+    def bound(job):
+        return (type(job.get('id')) is int and job['id'] >= 1 and
+                job.get('run_id') == run_id and job.get('head_sha') == head and
+                job.get('status') == 'completed' and job.get('conclusion') == 'failure')
+
+    aggregate = [job for job in jobs if job.get('id') == job_id]
+    if (len(aggregate) != 1 or not bound(aggregate[0]) or
+            aggregate[0].get('name') != run.get('name')):
+        return []
+    attempt = aggregate[0].get('run_attempt')
+    if type(attempt) is not int or attempt < 1:
+        return []
+    shards = [job for job in jobs if bound(job) and job.get('run_attempt') == attempt and
+              type(job.get('name')) is str and _LINUX_SHARD_JOB_RE.fullmatch(job['name'])]
+    return [job['id'] for job in sorted(shards, key=lambda job: (job['name'], job['id']))]
+
+
+def _ci_job_log_details(job_id, d6_root, fetch):
+    """(excerpt, failing_tests, failing_modules) from one job log, or None.
+
+    None means the log is unreadable or names no failing test.
+    """
+    try:
+        log_text = _ci_job_log_text(fetch(job_id))
+    except Exception:
+        return None
+    if log_text is None:
+        return None
+    failing_tests = _failing_test_names(log_text)
+    if not failing_tests:
+        return None
+    # Outside the try: a screen refusal is never swallowed.
+    return (_ci_log_excerpt(log_text), failing_tests,
+            _resolve_admissible_test_modules(_ci_log_failing_modules(log_text), d6_root))
+
+
+def _ci_failure_details(run, d6_root, job_log_fetch=None, log_fetch=None, shard_job_ids=()):
+    """Build failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable.
+
+    #1019: shard_job_ids are the failed shard jobs behind an aggregate check. The
+    first whose log names a failing test supplies the details and the job_id.
+    Without one, the check run's own output and job log are used.
+    """
     if job_log_fetch is None:
         job_log_fetch = log_fetch
+    fetch = _read_ci_job_log if job_log_fetch is None else job_log_fetch
+    workflow_run_id, job_id = _ci_run_identity(run)
+    for shard_job_id in shard_job_ids:
+        found = _ci_job_log_details(shard_job_id, d6_root, fetch)
+        if found is not None:
+            excerpt, failing_tests, failing_modules = found
+            return excerpt, failing_tests, failing_modules, workflow_run_id, shard_job_id, False
     output = run.get('output') if type(run) is dict else None
     parts = ([output.get(k) for k in ('title', 'summary', 'text')
               if type(output.get(k)) is str and output.get(k)]
@@ -1402,23 +1476,13 @@ def _ci_failure_details(run, d6_root, job_log_fetch=None, log_fetch=None):
     raw_text = '\n'.join(parts)
     failing_tests = _failing_test_names(raw_text)
     failing_modules = _resolve_admissible_test_modules(_failing_test_modules(run), d6_root)
-    workflow_run_id, job_id = _ci_run_identity(run)
     excerpt = _ci_excerpt(run)
     # #2761: only a check-run output with no failing test falls back to the
     # failed job's Actions log. A present output failure is used as before.
     if not failing_tests and job_id is not None:
-        fetch = _read_ci_job_log if job_log_fetch is None else job_log_fetch
-        try:
-            log_text = _ci_job_log_text(fetch(job_id))
-        except Exception:
-            log_text = None
-        if log_text is not None:
-            log_tests = _failing_test_names(log_text)
-            if log_tests:
-                excerpt = _ci_log_excerpt(log_text)
-                failing_tests = log_tests
-                failing_modules = _resolve_admissible_test_modules(
-                    _ci_log_failing_modules(log_text), d6_root)
+        found = _ci_job_log_details(job_id, d6_root, fetch)
+        if found is not None:
+            excerpt, failing_tests, failing_modules = found
     details_unavailable = not excerpt.strip() and not failing_tests
     return excerpt, failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable
 
@@ -1478,13 +1542,13 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
     refuses with MERGE_CI_PROFILE_INVALID (#2793 A13.0 slice 6).
     """
     if profile is _UNSET:
-        mac_check = _MAC_CHECK
+        mac_check, linux_check = _MAC_CHECK, _LINUX_FLAG_CHECKS[0]
     else:
         try:
             profile = _resolve_ci_profile(profile)
         except mac_full_due.ProfileError:
             return 'REFUSED', [MERGE_CI_PROFILE_INVALID], None
-        mac_check = profile.macos_check
+        mac_check, linux_check = profile.macos_check, profile.linux_code_check
     head = d6['result_head']
     conclusion = run['conclusion']
     if conclusion in _CI_ENV_CONCLUSIONS:
@@ -1546,8 +1610,11 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
     profile = (record.get('developer') or {}).get('provider_profile')
     if profile in ('codex', 'claude') and shutil.which(profile) is None:
         return 'RUNTIME_NOT_ON_PATH', ['RUNTIME_NOT_ON_PATH'], None
+    shard_job_ids = (_failed_linux_shard_job_ids(run, head, github_get)
+                     if conclusion == 'failure' and run.get('name') == linux_check else [])
     excerpt, failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable = (
-        _ci_failure_details(run, d6.get('root'), job_log_fetch=job_log_fetch))
+        _ci_failure_details(run, d6.get('root'), job_log_fetch=job_log_fetch,
+                            shard_job_ids=shard_job_ids))
     ci_failure = {
         'head': head,
         'check_name': run['name'],
