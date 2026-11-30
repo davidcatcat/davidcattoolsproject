@@ -46,7 +46,7 @@ def resolve_target_branch_sha(target_branch, listing, operation):
     counts, so a prefix or suffix branch never matches and ``main`` is never
     assumed.
     """
-    if operation not in _OPERATION_CODES:
+    if not isinstance(operation, str) or operation not in _OPERATION_CODES:
         raise ProjectTargetBranchRemoteError(PROJECT_TARGET_BRANCH_INVALID)
     if not _valid_target_branch(target_branch):
         raise ProjectTargetBranchRemoteError(PROJECT_TARGET_BRANCH_INVALID)

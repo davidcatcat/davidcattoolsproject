@@ -182,7 +182,8 @@ class ResolveTargetBranchShaTests(unittest.TestCase):
 
     def test_unknown_operation_refuses_invalid(self):
         listing = _listing(_line(TARGET_SHA, "refs/heads/trunk"))
-        for operation in ("", "merge", "PUBLISH", None):
+        for operation in ("", "merge", "PUBLISH", None, [], {}, ["publish"],
+                          ("train",)):
             with self.subTest(operation=operation):
                 _assert_code(
                     self,
