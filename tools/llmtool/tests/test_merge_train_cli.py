@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from llmtool import cli, merge_train, merge_train_cli, merge_train_eligibility
-from llmtool import merge_train_ops, merge_train_store, pm_caller
+from llmtool import merge_train_ops, merge_train_store, pm_caller, preload
 from llmtool import source_freshness, task_advance, task_completion, task_submission_cli
 from llmtool.errors import LLMToolError
 from llmtool.task_store import TaskStore
@@ -506,12 +506,62 @@ class MergeTrainCliTest(unittest.TestCase):
 
     def test_missing_build_module_refuses_unavailable(self):
         package = merge_train_cli.__name__.rpartition('.')[0]
-        with mock.patch.dict(sys.modules, {package + '.merge_train_build': None}):
+        # The #1019 load step would refuse first; replace it in this test only so
+        # the train's own refusal is still checked.
+        with mock.patch.object(preload, 'preload_package'), \
+                mock.patch.dict(sys.modules, {package + '.merge_train_build': None}):
             code, value, _ = self._main(['build', '--member', TASK_A + ':101',
                                          '--member', TASK_B + ':102',
                                          '--pm-session', SESSION])
         self.assertEqual(code, 1)
         self.assertRefused(value, merge_train_cli.TRAIN_BUILD_UNAVAILABLE)
+
+    def test_build_with_unloadable_module_refuses_preload_failed(self):
+        package = merge_train_cli.__name__.rpartition('.')[0]
+        # Load everything first: patch.dict drops modules first imported inside it.
+        preload.preload_package()
+        build = Recorder({'step': 'BUILT', 'codes': [], 'result': None})
+        err = io.StringIO()
+        with mock.patch.dict(sys.modules, {package + '.merge_train_build': None}), \
+                contextlib.redirect_stderr(err):
+            code, value, runs = self._main(
+                ['build', '--member', TASK_A + ':101', '--member', TASK_B + ':102',
+                 '--pm-session', SESSION], build_call=build)
+        self.assertEqual(code, 1)
+        self.assertRefused(value, preload.PRELOAD_FAILED)
+        self.assertEqual(err.getvalue(), '')
+        self.assertEqual((runs, build.calls, self.store.calls), ([], [], []))
+        self.assertEqual(self.freshness.calls, [((), {})])
+
+    def test_preload_failure_stops_merge_and_close_with_the_train_id(self):
+        before = self._create()
+        error = LLMToolError(preload.PRELOAD_FAILED)
+        error.completion_code = preload.PRELOAD_FAILED
+        merge, close = Recorder(), Recorder()
+        for action in ('merge', 'close'):
+            with self.subTest(action=action), \
+                    mock.patch.object(preload, 'preload_package', side_effect=error):
+                code, value, runs = self._main(
+                    [action, TRAIN_ID, '--pm-session', SESSION],
+                    merge_call=merge, close_call=close)
+                self.assertEqual(code, 1)
+                self.assertRefused(value, preload.PRELOAD_FAILED, TRAIN_ID)
+                self.assertEqual(runs, [])
+        self.assertEqual((merge.calls, close.calls, self.store.calls), ([], [], []))
+        self.assertEqual(merge_train_store.get(TRAIN_ID, root=self.train_root), before)
+
+    def test_load_step_runs_after_fresh_source_and_not_for_status(self):
+        self._create()
+        order = []
+        self.freshness.side_effect = lambda: order.append('fresh') or 'OK'
+        merge = Recorder({'step': 'MERGED', 'codes': [], 'result': None})
+        with mock.patch.object(preload, 'preload_package',
+                               side_effect=lambda: order.append('load')):
+            code, _, _ = self._main(['merge', TRAIN_ID, '--pm-session', SESSION],
+                                    merge_call=merge)
+            self.assertEqual((code, order), (0, ['fresh', 'load']))
+            code, _, _ = self._main(['status', TRAIN_ID])
+        self.assertEqual((code, order), (0, ['fresh', 'load']))
 
     def test_build_default_module_and_adapters(self):
         build = Recorder({'step': 'BUILT', 'codes': [], 'result': {'train_id': TRAIN_ID}})

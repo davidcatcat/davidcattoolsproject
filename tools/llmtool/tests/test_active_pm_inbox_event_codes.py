@@ -23,6 +23,10 @@ class FakeStore:
     def __init__(self, code):
         self.code, self.calls = code, 0
 
+    def task_ids(self):
+        # The inbox read lists the Tasks for its terminal-event reconcile (#1019).
+        return []
+
     def get(self, task_id):
         return {'task_id': task_id, 'completion_events': []}
 

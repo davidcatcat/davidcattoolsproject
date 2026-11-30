@@ -22,7 +22,7 @@ from llmtool.test_profile import default_profile as default_test_profile
 
 ROOT = "/srv/canonical"
 WORKSPACE = "/srv/workspaces"
-TASKS = "/srv/tasks"
+TASKS = "/srv/workspaces/tasks"
 SLUG = "owner/repo"
 SSH_ORIGIN = "git@github.com:owner/repo.git"
 HTTPS_ORIGIN = "https://github.com/owner/repo.git"

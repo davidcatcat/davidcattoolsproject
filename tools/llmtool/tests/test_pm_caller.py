@@ -4,15 +4,16 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from llmtool import pm_caller
 from llmtool import pm_runtime
+from llmtool import task_completion
 from llmtool import task_submission_cli
 from llmtool.cli import parser_for_cli
-from llmtool.task_store import TaskStore, new_id
+from llmtool.task_store import TaskStore, _json_bytes, new_id
 
 # #2073 pattern: task_drive fails closed (RESTART_REQUIRED) when source_freshness.code_tree()
 # cannot read the package checkout, as on a non-git EC2 copy. Pin it for this module.
@@ -278,12 +279,56 @@ class PMCallerStoreTests(unittest.TestCase):
                 '--pr', '17', *extra]
         args = parser_for_cli().parse_args(argv)
         output = io.StringIO()
+        # #1019: the real test gate runs on supplied evidence for the exact head.
         with _environment(claude=claude), \
+                self._passing_test_evidence(task_id), \
                 patch('llmtool.review_dispatch.dispatch_review',
                       return_value={'state': 'DISPATCHED'}) as dispatch, \
                 redirect_stdout(output):
             code = task_submission_cli.run_task_review_dispatch(args, store=self.store)
         return code, output.getvalue(), dispatch
+
+    @contextmanager
+    def _passing_test_evidence(self, task_id):
+        """Supply a passing receipt, the D6 head and the PR reads the gate needs."""
+        head = 'a' * 40
+        module = 'test_gate_fixture_alpha'
+        read_task = self.store.get
+        task = read_task(task_id)
+        receipt = {
+            'task_id': task_id, 'run_id': task['run_id'],
+            'executor_task': 'executor-1', 'source_sha': head, 'result': 'PASS',
+            'modules': [module], 'final': ['OK'], 'failures': [], 'ran_total': 1,
+            'elapsed_s': 1.0,
+        }
+        receipt['receipt_digest'] = hashlib.sha256(_json_bytes(receipt)).hexdigest()
+        evidence = {
+            'developer': {
+                'state': 'DEVELOPER_RESPONDED', 'provider_profile': 'claude',
+                'write_paths': [f'tools/llmtool/tests/{module}.py'],
+            },
+            'completion': {'executor_task_id': 'executor-1',
+                           'evidence': {'common_dir': str(self.home / '.git')}},
+            'remote_test_receipts': [receipt],
+        }
+
+        def github_get(path):
+            if path == 'pulls/17':
+                return {'number': 17, 'head': {'sha': head}, 'state': 'open',
+                        'merged': False, 'changed_files': 1}
+            if path == 'pulls/17/files?per_page=100':
+                return [{'filename': 'tools/llmtool/llmtool/gate_fixture.py',
+                         'status': 'modified'}]
+            if path == f'git/trees/{head}?recursive=1':
+                return {'truncated': False, 'tree': []}
+            return []
+
+        with patch.object(self.store, 'get',
+                          side_effect=lambda wanted: dict(read_task(wanted), **evidence)), \
+                patch.object(task_completion, 'read_d6_registration',
+                             return_value=Mock(result_sha=head)), \
+                patch.object(task_completion, '_github_get', side_effect=github_get):
+            yield
 
     def test_review_dispatch_refuses_missing_identity(self):
         task_id = self._task(OWNER)

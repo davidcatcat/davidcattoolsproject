@@ -5,7 +5,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from .errors import LLMToolError
-from . import task_completion
+from . import active_pm_inbox, task_completion
 
 MARKER = re.compile(r'<!-- activity: type=([a-z][a-z0-9_]{0,63}) actor=([A-Za-z0-9-]{1,39}) target=([A-Za-z0-9-]{1,39}) status=([A-Z][A-Z0-9_]{0,31}) -->\Z')
 MAX_COMMENT_PAGES = 100
@@ -13,7 +13,11 @@ MAX_COMMENT_PAGES = 100
 
 def poll(store, pm_session, issues, *, since=None, github_get=None,
          owner_comment_ids=None):
-    """Poll explicit issues and PRs, storing metadata only as idempotent events."""
+    """Poll explicit issues and PRs, storing metadata only as idempotent events.
+
+    #1019: a closed or abandoned Task is not bound, so the poll creates no event
+    on it; the comment stays on GitHub and its stored events are not changed.
+    """
     if (type(issues) is not list or not issues or len(issues) > 50 or
             any(type(n) is not int or not 1 <= n <= 9999999 for n in issues)):
         raise LLMToolError('one or more tracked issue numbers are invalid')
@@ -30,7 +34,8 @@ def poll(store, pm_session, issues, *, since=None, github_get=None,
         raise LLMToolError('--since must be an ISO UTC timestamp')
     get = task_completion._github_get if github_get is None else github_get
     tasks = [store.get(task_id) for task_id in store.task_ids()]
-    tasks = [task for task in tasks if task.get('pm_session_id') == pm_session]
+    tasks = [task for task in tasks if task.get('pm_session_id') == pm_session and
+             not active_pm_inbox._closed(task)]
     created = []
     for number in sorted(set(issues)):
         bound = []
@@ -87,8 +92,11 @@ def poll(store, pm_session, issues, *, since=None, github_get=None,
             for task in bound:
                 event_id = hashlib.sha256(
                     f'GITHUB\0comment\0{comment["id"]}'.encode()).hexdigest()[:32]
-                created.append(_record(store, task, stream_id, event_id,
-                    number, comment['id'], marker.group(1), marker.group(4), None))
+                event = _record(store, task, stream_id, event_id,
+                    number, comment['id'], marker.group(1), marker.group(4), None,
+                    open_only=True)
+                if event is not None:
+                    created.append(event)
         pr = get(f'pulls/{number}')
         if type(pr) is dict and pr.get('merged') is True:
             merge_sha = pr.get('merge_commit_sha')
@@ -120,18 +128,28 @@ def poll(store, pm_session, issues, *, since=None, github_get=None,
                         continue
                     event_id = hashlib.sha256(
                         f'GITHUB\0merge\0{number}\0{merge_sha}'.encode()).hexdigest()[:32]
-                    created.append(_record(store, task, stream_id, event_id,
-                        number, None, 'merge', 'MERGED', merge_sha))
+                    event = _record(store, task, stream_id, event_id,
+                        number, None, 'merge', 'MERGED', merge_sha, open_only=True)
+                    if event is not None:
+                        created.append(event)
     return {'pm_session_id': pm_session, 'events': created}
 
 
-def _record(store, task, session, event_id, issue_number, item_id, marker_type, status, sha):
+def _record(store, task, session, event_id, issue_number, item_id, marker_type, status, sha,
+            *, open_only=False):
+    """Record one event once; return it, or the stored event of the same ID.
+
+    open_only (the poll): return None instead of creating an event on a Task
+    that is closed or abandoned by now.
+    """
     # Each durable write changes the task digest and event list. Re-read before
     # deriving the stream position so multiple events in one poll are sequential.
     task = store.get(task['task_id'])
     known = task.get('completion_events', []) + task.get('completion_event_tombstones', [])
     if any(item.get('event_id') == event_id for item in known):
         return next(item for item in known if item.get('event_id') == event_id)
+    if open_only and active_pm_inbox._closed(task):
+        return None
     stream = [item['sequence'] for item in known
               if item.get('source') == 'GITHUB' and item.get('session_id') == session]
     # #1230 A3 B4: SHA-1 only names the event here; it is not a security use.

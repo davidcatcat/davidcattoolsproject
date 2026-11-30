@@ -10,6 +10,9 @@ import sys
 import threading
 from pathlib import Path
 
+# #1019: keep this the first package import. Importing it takes the startup source
+# digest, which must precede reading the other package modules from disk.
+from . import preload
 from .config import api_key, init_config, resolve_config, show_config, user_config_path
 from .configure import run_configure
 from .chat import ChatSession, run_chat
@@ -39,6 +42,7 @@ from .dispatch_check import add_dispatch_check_parser, run_dispatch_check
 from .board_check import add_board_check_parser, run_board_check
 from .trust_cli import add_trust_parser, run_trust
 from .owner_inbox_cli import add_owner_inbox_parser, run_owner_inbox
+from .idle_route_notes import add_idle_note_parser, run_idle_note
 
 
 TASK_ACTIONS = {
@@ -79,6 +83,13 @@ TASK_ACTIONS = {
     'status': ('run_task_status', False),
     'submit': ('run_task_submit', False),
 }
+
+# #1019: long-running Task actions load the whole package before their handler
+# runs (right after the fresh-source check, where the action has one).
+PRELOAD_TASK_ACTIONS = frozenset((
+    'advance', 'delegate', 'drive', 'high-debug', 'remote-test', 'repair',
+    'retry-start', 'review-dispatch',
+))
 
 TASK_REFUSAL_ATTRIBUTES = {
     'delegate': 'completion_code',
@@ -192,6 +203,7 @@ def parser_for_cli():
     add_review_parser(task_actions)
     from .merge_train_cli import add_train_parser
     add_train_parser(task_actions)
+    add_idle_note_parser(task_actions)
     add_review_authority_parser(sub)
     add_roles_parser(sub)
     add_dispatch_check_parser(sub)
@@ -663,7 +675,11 @@ def main(argv=None):
                 if needs_fresh_source:
                     from .source_freshness import require_fresh_source
                     require_fresh_source()
+                if args.action in PRELOAD_TASK_ACTIONS:
+                    preload.preload_package()
                 return getattr(task_submission_cli, function_name)(args)
+            if args.action == 'idle-note':
+                return run_idle_note(args)
             if args.action in ('review-request','review-wait'):
                 from .review_exchange import run_exchange
                 return run_exchange(args)
@@ -676,6 +692,7 @@ def main(argv=None):
                     from .source_freshness import require_fresh_source
                     try:
                         require_fresh_source()
+                        preload.preload_package()
                     except LLMToolError as exc:
                         return merge_train_cli.source_refusal(args, exc)
                 return merge_train_cli.run_task_train(args)

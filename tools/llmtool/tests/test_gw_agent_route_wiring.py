@@ -3308,6 +3308,102 @@ class GwAgentRealStoreTests(unittest.TestCase):
         self.assertNotIn('UNKNOWN', developer['state'])
         self.assertFalse((self.root / target).exists())
 
+    # #1019: the usage a budget-ended run leaves, from the real gateway result
+    # to the stored Developer record.
+
+    def _budget_end(self, target, reason, narrow, *, usage=(1026, 49)):
+        """Delegate once with a narrowed budget; return (gateway usage, developer)."""
+        routes = []
+
+        def runner(route, request, **kwargs):
+            routes.append(route)
+            narrow(route, request)
+            return task_submission_cli.run_route(route, request, **kwargs)
+
+        self.server.script.append(self.reply(
+            self.tool_call('list_dir', path='.'), model='qwen3.8-27b', usage=usage))
+        code, task = self._delegate(target, route_runner=runner)
+        self.assertEqual(code, 1)
+        developer = task['developer']
+        self.assertEqual(developer['state'], 'DEVELOPER_UNAVAILABLE')
+        self.assertEqual(developer['error_code'],
+                         'DEVELOPER_GW_AGENT_BUDGET_EXCEEDED_' + reason)
+        self.assertEqual(len(routes), 1)
+        return routes[0]._result['usage'], developer
+
+    @staticmethod
+    def _one_turn(_route, request):
+        request['task']['budgets']['max_turns'] = 1
+
+    def test_budget_end_after_a_reported_call_records_its_usage(self):
+        gateway, developer = self._budget_end(
+            'gw-agent-budget-reported.txt', 'TURN_BUDGET_EXCEEDED', self._one_turn)
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertEqual(
+            (gateway['status'], gateway['calls'], gateway['input_tokens'],
+             gateway['output_tokens']), ('REPORTED', 1, 1026, 49))
+        self.assertEqual(developer['usage'], {
+            'prompt_tokens': 1026, 'completion_tokens': 49, 'total_tokens': 1075})
+        self.assertEqual(developer['execution']['usage_source'], 'CLI_REPORTED')
+        # The failure keeps the dispatched alias; provenance names the served model.
+        self.assertEqual(developer['model'], 'gw')
+        self.assertEqual(developer['model_provenance']['provider_model'], 'qwen3.8-27b')
+
+    def test_budget_end_with_one_call_without_usage_records_partial_counts(self):
+        def two_turns(_route, request):
+            request['task']['budgets']['max_turns'] = 2
+
+        # The first reply reports usage; the one _budget_end adds does not.
+        self.server.script.append(self.reply(
+            self.tool_call('list_dir', path='.'), model='qwen3.8-27b', usage=(1026, 49)))
+        gateway, developer = self._budget_end(
+            'gw-agent-budget-partial.txt', 'TURN_BUDGET_EXCEEDED', two_turns,
+            usage=(None, None))
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual(
+            (gateway['status'], gateway['calls'], gateway['calls_without_usage'],
+             gateway['input_tokens'], gateway['output_tokens']),
+            ('PARTIAL', 2, 1, 1026, 49))
+        self.assertEqual(developer['usage'], {
+            'prompt_tokens': 1026, 'completion_tokens': 49, 'total_tokens': 1075})
+        self.assertEqual(developer['error_cause'], 'GW_AGENT_USAGE_PARTIAL')
+        self.assertEqual(developer['execution']['usage_source'], 'CLI_REPORTED')
+
+    def _assert_zero_call_budget_end(self, target, reason, narrow):
+        gateway, developer = self._budget_end(target, reason, narrow)
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(
+            (gateway['status'], gateway['calls'], gateway['input_tokens'],
+             gateway['output_tokens']), ('REPORTED', 0, 0, 0))
+        self.assertEqual(developer['usage'], {
+            'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0})
+        self.assertEqual(developer['execution']['usage_source'], 'CLI_REPORTED')
+
+    def test_context_exhausted_before_the_first_call_records_zero_usage(self):
+        def narrow(route, _request):
+            route.profile.update(context_cap_tokens=512, max_output_tokens=511)
+
+        self._assert_zero_call_budget_end(
+            'gw-agent-budget-context.txt', 'CONTEXT_EXHAUSTED', narrow)
+
+    def test_sent_bytes_end_before_the_first_call_records_zero_usage(self):
+        def narrow(_route, request):
+            request['task']['budgets']['max_sent_bytes'] = 1024
+
+        self._assert_zero_call_budget_end(
+            'gw-agent-budget-bytes.txt', 'SENT_BYTES_EXCEEDED', narrow)
+
+    def test_budget_end_after_a_call_without_usage_stays_unknown(self):
+        gateway, developer = self._budget_end(
+            'gw-agent-budget-unknown.txt', 'TURN_BUDGET_EXCEEDED', self._one_turn,
+            usage=(None, None))
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertEqual(
+            (gateway['status'], gateway['calls'], gateway['input_tokens'],
+             gateway['output_tokens']), ('UNKNOWN', 1, None, None))
+        self.assertIsNone(developer['usage'])
+        self.assertEqual(developer['execution']['usage_source'], 'UNKNOWN')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -159,6 +159,9 @@ _REVIEW_DISPATCH_CLAIM_ACCOUNT_FIELDS = (
     _REVIEW_DISPATCH_CLAIM_FIELDS | frozenset(('account',)))
 _REVIEW_DISPATCH_RESULT_FIELDS = frozenset((
     'task_id', 'run_id', 'contract_digest', 'head', 'verdict', 'review_text'))
+# #2970: the classified Claude FAIL comment a DISPATCHED claim holds.
+_REVIEW_COMMENT_RESULT_FIELDS = _REVIEW_DISPATCH_RESULT_FIELDS | frozenset((
+    'comment_id', 'event_id', 'recorded_at'))
 _REVIEW_USAGE_UNKNOWN_REASONS = frozenset((
     'TRANSCRIPT_UNAVAILABLE', 'USAGE_ABSENT', 'STREAM_USAGE_ABSENT',
     'CAUSE_NOT_ESTABLISHED'))
@@ -242,6 +245,9 @@ _COMPLETION_EVENT_FIELDS = frozenset((
     'sequence', 'payload_sha256', 'state', 'received_at', 'consumed_at',
     'pm_decision_sha256', 'acked_at', 'dispatch_intent',
 ))
+# Only a REVIEWER event may add these. #2970: review_text_sha256 is the digest of
+# the exact verdict text a claim may hold; compaction keeps it on the tombstone.
+_REVIEWER_EVENT_OPTIONAL_FIELDS = frozenset(('review_kind', 'review_text_sha256'))
 _GITHUB_EVENT_FIELDS = frozenset(('issue_number', 'comment_id', 'marker_type',
                                   'marker_status', 'merge_sha'))
 _COMPLETION_INTENT_FIELDS = frozenset((
@@ -446,12 +452,52 @@ _CARD_DELIVERY_FIELDS = frozenset((
 _CARD_DELIVERY_EXEMPTION_FIELDS = frozenset(('route', 'state'))
 _CARD_DELIVERY_ROUTES = frozenset(('claude', 'agy', 'opencode'))
 _CARD_DELIVERY_STATES = ('PREPARED', 'DELIVERED')
+# #1019 A11c G2: the worker availability basis of one dispatch decision: the
+# quota layer entry the dispatch gate read, or the one fixed UNKNOWN reason.
+# Optional on every developer shape; legacy records omit it.
+_DEVELOPER_QUOTA_BASIS_FIELDS = frozenset(('quota_basis',))
+_QUOTA_BASIS_KEYS = frozenset(('worker_key', 'status', 'observation', 'unknown_reason'))
+QUOTA_BASIS_OBSERVATION_KEYS = frozenset((
+    'observed_at', 'fresh_until', 'source', 'evidence_sha256'))
+QUOTA_BASIS_UNKNOWN_REASON = 'QUOTA_GATE_READ_UNAVAILABLE'
 _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HANDOFF_HISTORY)) |
                               _DEVELOPER_DATA_CLASS_FIELDS | _DEVELOPER_NO_CHANGES_FIELDS |
                               _DEVELOPER_CLAUDE_FAILURE_EVIDENCE_FIELDS |
                               _DEVELOPER_STDERR_FIELDS | _DEVELOPER_ERROR_CAUSE_FIELDS |
                               _DEVELOPER_MODEL_PROVENANCE_FIELDS |
-                              _DEVELOPER_CARD_DELIVERY_FIELDS)
+                              _DEVELOPER_CARD_DELIVERY_FIELDS |
+                              _DEVELOPER_QUOTA_BASIS_FIELDS)
+
+
+def valid_quota_basis(basis, provider_profile):
+    """#1019: strict value of developer.quota_basis for this provider profile.
+
+    Exactly the keys worker_key, status, observation and unknown_reason, and
+    worker_key is the profile's dispatch worker. FAIL (a fresh failure) and OK
+    carry the observation identity; NO_OBSERVATION carries none. UNKNOWN carries
+    only QUOTA_BASIS_UNKNOWN_REASON.
+    """
+    if type(basis) is not dict or set(basis) != _QUOTA_BASIS_KEYS:
+        return False
+    from . import worker_dispatch
+    worker = basis['worker_key']
+    if type(worker) is not str or worker != worker_dispatch.worker_key_for(provider_profile):
+        return False
+    status = basis['status']
+    observation = basis['observation']
+    if status == 'UNKNOWN':
+        return observation is None and basis['unknown_reason'] == QUOTA_BASIS_UNKNOWN_REASON
+    if basis['unknown_reason'] is not None:
+        return False
+    if status == 'NO_OBSERVATION':
+        return observation is None
+    return (status in ('FAIL', 'OK') and type(observation) is dict and
+            set(observation) == QUOTA_BASIS_OBSERVATION_KEYS and
+            _valid_utc_seconds(observation['observed_at']) and
+            _valid_utc_seconds(observation['fresh_until']) and
+            type(observation['source']) is str and
+            observation['source'] in WORKER_OBSERVATION_SOURCES and
+            _policy_digest(observation['evidence_sha256']))
 
 
 def _model_text_ok(value):
@@ -1231,11 +1277,13 @@ def _validate_completion_events(record):
             set(event) == _COMPLETION_EVENT_FIELDS or
             (set(event) == _COMPLETION_EVENT_FIELDS | _GITHUB_EVENT_FIELDS and
              event.get('source') == 'GITHUB') or
-            (set(event) == _COMPLETION_EVENT_FIELDS | frozenset(('review_kind',)) and
+            (set(event) - _REVIEWER_EVENT_OPTIONAL_FIELDS == _COMPLETION_EVENT_FIELDS and
              event.get('source') == 'REVIEWER')
         ) if type(event) is dict else False
         if (type(event) is not dict or
                 not is_valid_shape or
+                ('review_text_sha256' in event and
+                 not _hex64(event['review_text_sha256'])) or
                 ('review_kind' in event and
                  (type(event['review_kind']) is not str or
                   event['review_kind'] not in ('formal', 'security'))) or
@@ -1335,7 +1383,12 @@ def _validate_completion_tombstones(record):
     positions = {(event['source'], event['session_id'], event['sequence'])
                  for event in record['completion_events']}
     for tombstone in tombstones:
-        if (type(tombstone) is not dict or set(tombstone) != _COMPLETION_TOMBSTONE_FIELDS or
+        if (type(tombstone) is not dict or
+                set(tombstone) - frozenset(('review_text_sha256',)) !=
+                _COMPLETION_TOMBSTONE_FIELDS or
+                ('review_text_sha256' in tombstone and
+                 (tombstone['source'] != 'REVIEWER' or
+                  not _hex64(tombstone['review_text_sha256']))) or
                 not _safe_identifier(tombstone['event_id'], TASK_ID) or
                 tombstone['event_id'] in live or
                 tombstone['source'] not in _COMPLETION_SOURCES or
@@ -1607,6 +1660,90 @@ def _valid_binding_mismatch_keys(item):
             all(type(key) is str and key in _BINDING_MISMATCH_KEY_NAMES
                 for key in keys) and
             len(set(keys)) == len(keys))
+
+
+def _valid_review_comment_result(record, item):
+    """#2970: only a DISPATCHED formal non-Codex claim holds its own FAIL comment."""
+    result = item.get('comment_result')
+    binding = record.get('task_binding')
+    if (item.get('state') != 'DISPATCHED' or 'purpose' in item or
+            item.get('review_kind') == 'security' or
+            item.get('account_mode') == 'CODEX_CLI' or
+            type(result) is not dict or set(result) != _REVIEW_COMMENT_RESULT_FIELDS or
+            type(binding) is not dict):
+        return False
+    text = result['review_text']
+    return (result['task_id'] == record.get('task_id') and
+            result['run_id'] == record.get('run_id') and
+            result['contract_digest'] == binding.get('contract_digest') and
+            result['head'] == item.get('head_sha') and
+            result['verdict'] in ('FAIL', 'FIX') and
+            type(text) is str and bool(text) and
+            len(text.encode('utf-8', 'replace')) <= 65536 and
+            type(result['comment_id']) is int and result['comment_id'] >= 0 and
+            type(result['event_id']) is str and
+            re.fullmatch(r'[0-9a-f]{32}', result['event_id']) is not None and
+            _valid_utc_seconds(result['recorded_at']))
+
+
+def _review_comment_result_transition(current, before, after):
+    """#2970: whether one claim change only sets or drops its stored FAIL comment.
+
+    Dropping is always allowed. Setting or replacing needs the REVIEWER
+    completion event recorded for this head, version and comment, holding the
+    digest of exactly this text; nothing else may change.
+    """
+    if (type(before) is not dict or type(after) is not dict or
+            'purpose' in before or 'purpose' in after or
+            before.get('state') != 'DISPATCHED' or after.get('state') != 'DISPATCHED' or
+            before.get('review_kind') == 'security' or
+            before.get('comment_result') == after.get('comment_result') or
+            ({key: value for key, value in before.items() if key != 'comment_result'} !=
+             {key: value for key, value in after.items() if key != 'comment_result'})):
+        return False
+    if 'comment_result' not in after:
+        return True
+    result = after['comment_result']
+    if type(result) is not dict:
+        return False
+    # Imported here: the store must not load the collector at import time.
+    from .review_result import comment_text_recorded, verdict_event_id
+    event_id = verdict_event_id(
+        current.get('task_id'), current.get('run_id'), before.get('head_sha'),
+        before.get('version'), 'REVIEW_FAIL', result.get('comment_id'))
+    if result.get('event_id') != event_id:
+        return False
+    return comment_text_recorded(current, before.get('head_sha'), event_id,
+                                 result.get('review_text'))
+
+
+def _review_comment_result_changes(current, changes):
+    """#2970: turn one targeted set or drop into a review_dispatch_claim change.
+
+    The caller names one claim and its new comment_result (None drops it). Every
+    other claim field comes from the record read under the task lock, never from
+    the caller's copy. The claim transition and record checks still apply.
+    """
+    item = changes['review_comment_result']
+    identity = ('executor_task', 'pr', 'version', 'head_sha')
+    stored = current.get('review_dispatch_claim')
+    claims = [stored] if type(stored) is dict else stored
+    if (set(changes) != {'review_comment_result'} or type(item) is not dict or
+            set(item) != {*identity, 'result'} or type(claims) is not list):
+        _fail('REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID')
+    matching = [index for index, claim in enumerate(claims)
+                if type(claim) is dict and 'purpose' not in claim and
+                claim.get('review_kind') != 'security' and
+                all(claim.get(key) == item[key] for key in identity)]
+    if len(matching) != 1:
+        _fail('REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID')
+    index = matching[0]
+    claim = {key: value for key, value in claims[index].items() if key != 'comment_result'}
+    if item['result'] is not None:
+        claim['comment_result'] = item['result']
+    updated = list(claims)
+    updated[index] = claim
+    return {'review_dispatch_claim': updated}
 
 
 def _valid_review_exception_file(item):
@@ -2878,7 +3015,8 @@ def _validate(record, *, strict=True, repository_pattern=None):
                                            'unknown_reason',
                                            'review_kind', 'purpose', 'dispute',
                                            'reviewer', 'launch_refusal',
-                                           'usage', 'usage_unknown')) not in (
+                                           'usage', 'usage_unknown',
+                                           'comment_result')) not in (
                         _REVIEW_DISPATCH_CLAIM_FIELDS,
                         _REVIEW_DISPATCH_CLAIM_FIELDS | frozenset(('review_result',)),
                         _REVIEW_DISPATCH_CLAIM_ACCOUNT_FIELDS,
@@ -2950,6 +3088,8 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     (item['state'] != 'COMPLETED' and 'review_result' in item)):
                 _fail('REVIEW_DISPATCH_CLAIM_INVALID')
             if 'usage' in item and 'usage_unknown' in item:
+                _fail('REVIEW_DISPATCH_CLAIM_INVALID')
+            if 'comment_result' in item and not _valid_review_comment_result(record, item):
                 _fail('REVIEW_DISPATCH_CLAIM_INVALID')
             if 'usage' in item:
                 try:
@@ -3398,6 +3538,10 @@ def _validate(record, *, strict=True, repository_pattern=None):
                      _ERROR_CAUSE.fullmatch(developer['error_cause']) is None)):
                 _fail()
             if 'model_provenance' in developer and not valid_model_provenance(developer):
+                _fail()
+            if ('quota_basis' in developer and
+                    not valid_quota_basis(developer['quota_basis'],
+                                          developer.get('provider_profile'))):
                 _fail()
             if ('data_class' in developer and
                     (developer.get('provider_profile') != 'gw-agent' or
@@ -5466,13 +5610,47 @@ class TaskStore:
         # A persisted UNKNOWN intent is never returned as permission to replay.
         return {'event': json.loads(json.dumps(event)), 'created': created}
 
+    def _bind_review_text(self, task_id, event_id, digest):
+        """#2970: write one text digest, once, on a stored Reviewer event or tombstone.
+
+        An event recorded without a digest gains it on replay. A stored digest
+        is never replaced.
+        """
+        for _ in range(5):
+            current = self.get(task_id)
+            found = [(field, item)
+                     for field in ('completion_events', 'completion_event_tombstones')
+                     for item in current.get(field, []) if item['event_id'] == event_id]
+            if len(found) != 1 or found[0][1]['source'] != 'REVIEWER':
+                _fail('COMPLETION_EVENT_CONFLICT')
+            field, item = found[0]
+            if item.get('review_text_sha256') == digest:
+                return item
+            if 'review_text_sha256' in item:
+                _fail('COMPLETION_EVENT_CONFLICT')
+            bound = dict(item, review_text_sha256=digest)
+            changes = {field: [bound if other == item else other
+                               for other in current[field]]}
+            try:
+                self._update(task_id,
+                    expected={'record_sha256': current['record_sha256']},
+                    changes=changes,
+                    trusted_completion_events=True)
+                return bound
+            except TaskStoreConflict:
+                continue
+        _fail('TASK_STORE_BUSY')
+
     def record_completion_event(self, task_id, *, event_id, run_id, session_id,
                                 source, source_sha, sequence, payload_sha256,
-                                github_metadata=None, review_kind=None):
+                                github_metadata=None, review_kind=None,
+                                review_text_sha256=None):
         """Persist a terminal event before any wake; identical replay is inert.
 
         The caller verifies the terminal source separately. This storage API
-        grants no Worker dispatch or PM wake authority.
+        grants no Worker dispatch or PM wake authority. A REVIEWER event may
+        carry ``review_text_sha256`` (#2970); a replay adds it once to an event
+        stored without it and refuses a different one.
         """
         if (not self._completion_hex(event_id, 32) or
                 not self._completion_hex(run_id, 32) or
@@ -5498,6 +5676,9 @@ class TaskStore:
                     review_kind != 'formal'):
                 _fail('COMPLETION_EVENT_INVALID')
             binding['review_kind'] = review_kind
+        if review_text_sha256 is not None and (
+                source != 'REVIEWER' or not self._completion_hex(review_text_sha256, 64)):
+            _fail('COMPLETION_EVENT_INVALID')
         for _ in range(5):
             current = self.get(task_id)
             if current['schema_version'] != 2 or current['run_id'] != run_id:
@@ -5510,6 +5691,9 @@ class TaskStore:
                     if (tombstone['source'] != source or
                             tombstone['session_id'] != session_id):
                         _fail('COMPLETION_EVENT_CONFLICT')
+                    if review_text_sha256 is not None:
+                        tombstone = self._bind_review_text(
+                            task_id, event_id, review_text_sha256)
                     return self._completion_result(
                         dict(tombstone, task_id=task_id, state='ACKED', compacted=True),
                         False)
@@ -5521,6 +5705,9 @@ class TaskStore:
                     if any(existing.get(key) != value for key, value in binding.items()
                            if key != 'review_kind'):
                         _fail('COMPLETION_EVENT_CONFLICT')
+                    if review_text_sha256 is not None:
+                        existing = self._bind_review_text(
+                            task_id, event_id, review_text_sha256)
                     return self._completion_result(existing, False)
             for existing in events + tombstones:
                 if (existing['source'] == source and
@@ -5544,12 +5731,15 @@ class TaskStore:
                     # Dropping dedupe memory could re-deliver an acked event.
                     _fail('COMPLETION_EVENT_HISTORY_LIMIT')
                 evicted = events.pop(oldest)
-                tombstones.append({key: evicted[key] for key in
-                                   _COMPLETION_TOMBSTONE_FIELDS})
+                tombstones.append({key: evicted[key] for key in evicted
+                                   if key in _COMPLETION_TOMBSTONE_FIELDS or
+                                   key == 'review_text_sha256'})
             event = dict(binding, pm_session_id=current['pm_session_id'],
                          state='PENDING', received_at=self._completion_now(),
                          consumed_at=None, pm_decision_sha256=None,
                          acked_at=None, dispatch_intent=None)
+            if review_text_sha256 is not None:
+                event['review_text_sha256'] = review_text_sha256
             changes = {'completion_events': events + [event]}
             if tombstones:
                 changes['completion_event_tombstones'] = tombstones
@@ -6815,6 +7005,9 @@ class TaskStore:
                                             for key, value in expected.items()
                                             if key != 'd6_unchanged'):
                 raise TaskStoreConflict() from None
+            if 'review_comment_result' in changes:
+                # #2970: the claim list is built from the record read under this lock.
+                changes = _review_comment_result_changes(current, changes)
             if claim_recovery is not None:
                 # #1928: E1-E5 on the record read under this lock; the change is built here.
                 from . import review_repair_recovery
@@ -7075,6 +7268,7 @@ class TaskStore:
                                     'purpose', 'dispute', 'reviewer')) and
                                 (after.get('state') == 'COMPLETED' or
                                  'review_result' not in after) and
+                                'comment_result' not in after and
                                 ('purpose' not in before or after.get('state') != 'COMPLETED' or
                                  (before.get('reviewer') == 'codex-reviewer' and
                                   type(after.get('review_result')) is dict and
@@ -7150,6 +7344,10 @@ class TaskStore:
                                     all(before.get(key) == after.get(key) for key in before) and
                                     all(old == new for i, (old, new) in
                                         enumerate(zip(old_claims, new_claims)) if i != index))
+                            if not allowed_claim_transition and not ruled_entry:
+                                # #2970: only this claim's stored FAIL comment changes.
+                                allowed_claim_transition = _review_comment_result_transition(
+                                    current, before, after)
                 if not allowed_claim_transition:
                     _fail('REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID')
             if 'review_repair_claims' in changes:

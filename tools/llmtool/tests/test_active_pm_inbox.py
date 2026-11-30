@@ -591,6 +591,7 @@ class ActivePMInboxTests(unittest.TestCase):
 
     def test_wait_timeout_returns_empty(self):
         self._ready_task()
+        self._inbox()  # #1019: reminds the idle Developer routes, so none wakes the wait
         clock = iter(range(0, 1000, 5))
         result = active_pm_inbox.wait_inbox(
             self.store, 'pm-' + self.session, wait=True, timeout=12,

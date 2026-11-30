@@ -22,19 +22,37 @@ Delivery rules:
   never dropped: when 256 are held, the Task records no more events and the
   result is reported with COMPLETION_EVENT_HISTORY_LIMIT (start a new Task or
   Run).
+
+#1019 terminal events: ``task inbox`` read and wait (never peek) also record
+one event for each Developer run that ends BLOCKED, unavailable, rejected or
+outcome-unknown without a direct result, and one for each review claim that ends
+UNKNOWN, and acknowledge it once the Task records the answer to it
+(_reconcile_terminal). Event identity uses no timestamp. Developer events use
+source DIRECT_D6_DEVELOPER and session ``developer-ended:<run>``; review events
+use source HOST_WORKER and session ``review-unknown:<event ID>``. They are not
+REVIEWER events, which are evidence that a review happened.
+
+#1019: ``task inbox`` read and wait also report idle Developer routes under
+``developer_routes`` (idle_route_reminder), computed on each read, and the
+newest idle note of those routes under ``idle_route_notes`` (idle_route_notes,
+present only when there is one). Neither is a completion event or acknowledged.
+A wait also returns when an idle route has no valid note; each route is
+reminded at most once per 30 minutes, which only read and wait record.
 """
 
 import contextlib
 import hashlib
 import json
 import os
+import re
 import stat
 import time
 from pathlib import Path
 
+from . import idle_route_notes
 from .errors import LLMToolError
 from .store_fingerprint import fingerprint_directory
-from .task_index import TaskStatusIndex
+from .task_index import TaskStatusIndex, record_key
 from .task_store import PM_NATIVE_SESSION_ID, SESSION_ID, TASK_ID, TaskStoreConflict
 
 DEFAULT_WAIT_SECONDS = 540
@@ -44,6 +62,24 @@ _EVENT_ID_DOMAIN = b'llmtool-active-pm-completion-event-v1\0'
 _ACK_DOMAIN = b'llmtool-active-pm-ack-v1\0'
 _REMOTE_TEST_EVENT_DOMAIN = b'llmtool-active-pm-remote-test-event-v1\0'
 _REMOTE_TEST_OUTCOME_EVENT_DOMAIN = b'llmtool-active-pm-remote-test-outcome-event-v1\0'
+_DEVELOPER_RUN_DOMAIN = b'llmtool-active-pm-developer-run-v1\0'
+_DEVELOPER_END_DOMAIN = b'llmtool-active-pm-developer-end-event-v1\0'
+_REVIEW_UNKNOWN_DOMAIN = b'llmtool-active-pm-review-unknown-event-v1\0'
+# #1019 terminal events use existing sources; the session prefix tells them apart.
+_DEVELOPER_END_SOURCE = 'DIRECT_D6_DEVELOPER'
+_DEVELOPER_END_SESSION = 'developer-ended:'
+# Not REVIEWER: TaskStore reads a REVIEWER event for a head as review evidence
+# (#1636 UNKNOWN claim settle), and so does the reviewed-head count (#2775).
+_REVIEW_UNKNOWN_SOURCE = 'HOST_WORKER'
+_REVIEW_UNKNOWN_SESSION = 'review-unknown:'
+_TERMINAL_STATES = ('BLOCKED', 'DEVELOPER_UNAVAILABLE', 'DEVELOPER_OUTPUT_REJECTED',
+                    'DEVELOPER_OUTCOME_UNKNOWN')
+# Allowed dispatch audit actions that start a run, possibly under the same assignment.
+_RUN_ACTIONS = ('DISPATCH', 'RETRY', 'TIMEOUT_CONTINUATION', 'ROLE_TIMEOUT_RETRY',
+                'START_RETRY')
+_TERMINAL_SOURCE_INVALID = 'TERMINAL_EVENT_SOURCE_INVALID'
+_COMMIT = re.compile(r'[0-9a-f]{40}')
+_TERMINAL_MEMO = '_terminal_event_memo'
 
 
 def pm_session_key(value):
@@ -336,11 +372,298 @@ def record_remote_test_outcome_event(store, task_id, outcome, counter):
         payload_sha256=payload_sha256)['event']
 
 
-# What the PM should do when a READY result could not be turned into an event.
+# What the PM should do when a result or terminal state could not become an event.
 _BLOCKED_ACTIONS = {
     'COMPLETION_EVENT_LIMIT': 'ACK_DELIVERED_EVENTS_THEN_READ_INBOX',
     'COMPLETION_EVENT_HISTORY_LIMIT': 'START_NEW_TASK_OR_RUN',
+    _TERMINAL_SOURCE_INVALID: 'INSPECT_TASK_RECORD',
 }
+
+
+def _blocked_entry(record, code):
+    return {'task_id': record['task_id'], 'code': code,
+            'unacknowledged_event_count': sum(
+                event['state'] != 'ACKED'
+                for event in record.get('completion_events', [])),
+            'action': _BLOCKED_ACTIONS.get(code, 'RETRY_INBOX')}
+
+
+def _identity(domain, *parts):
+    return hashlib.sha256(domain + '\0'.join(map(str, parts)).encode('utf-8')).hexdigest()
+
+
+def _review_claims(record):
+    claims = record.get('review_dispatch_claim')
+    claims = [claims] if type(claims) is dict else claims
+    if type(claims) is not list:
+        return []
+    return [claim for claim in claims if type(claim) is dict]
+
+
+def _developer_session(record):
+    """The event session naming the Task's current Developer run, or None in doubt.
+
+    A run is an assignment. A role timeout retry keeps its assignment ID, so the
+    count of allowed run-starting Developer dispatches of that assignment is
+    included; a Reviewer dispatch of the Task never starts a Developer run.
+    """
+    developer = record.get('developer')
+    if type(developer) is not dict:
+        return None
+    assignment = developer.get('assignment_id')
+    if type(assignment) is not str or not assignment:
+        return None
+    dispatched = sum(
+        1 for entry in record.get('dispatch_audit', [])
+        if entry.get('decision') == 'ALLOWED' and entry.get('action') in _RUN_ACTIONS and
+        not str(entry.get('worker_key')).endswith('-reviewer') and
+        entry.get('assignment_id', assignment) == assignment)
+    return _DEVELOPER_END_SESSION + _identity(
+        _DEVELOPER_RUN_DOMAIN, record['task_id'], record['run_id'], assignment,
+        dispatched)[:32]
+
+
+def _review_digest(record, claim):
+    return _identity(_REVIEW_UNKNOWN_DOMAIN, record['task_id'], claim.get('pr'),
+                     claim.get('version'), claim.get('head_sha'),
+                     claim.get('reviewer_task') or '')
+
+
+def _closed(record):
+    """True for an abandoned Task or one whose lineage is CLOSED."""
+    line = record.get('lineage')
+    return (record.get('abandonment') is not None or
+            (type(line) is dict and line.get('state') == 'CLOSED'))
+
+
+def _higher_formal_claim(record, claim):
+    """True when a formal claim with a higher version exists on this PR and head."""
+    version = claim.get('version')
+    return type(version) is int and any(
+        'purpose' not in other and other.get('review_kind', 'formal') == 'formal' and
+        other.get('pr') == claim.get('pr') and
+        other.get('head_sha') == claim.get('head_sha') and
+        type(other.get('version')) is int and other['version'] > version
+        for other in _review_claims(record))
+
+
+def _terminal_kind(event):
+    """'developer' or 'review' for a terminal event, else None."""
+    session = event.get('session_id')
+    if type(session) is not str:
+        return None
+    if (event.get('source') == _DEVELOPER_END_SOURCE and
+            session.startswith(_DEVELOPER_END_SESSION)):
+        return 'developer'
+    if (event.get('source') == _REVIEW_UNKNOWN_SOURCE and
+            session.startswith(_REVIEW_UNKNOWN_SESSION)):
+        return 'review'
+    return None
+
+
+def _terminal_event_answered(record, event, answered):
+    """True only on positive evidence that this terminal event needs no action.
+
+    ``answered`` holds the IDs of Tasks continued by one successor or whose
+    repair claim has a later retry claim.
+    """
+    if _closed(record):
+        return True
+    if _terminal_kind(event) == 'developer':
+        if record['task_id'] in answered:
+            return True
+        # A new run, which includes a retry and a direct reassignment.
+        current = _developer_session(record)
+        return current is not None and current != event['session_id']
+    matches = [claim for claim in _review_claims(record)
+               if _review_digest(record, claim)[:32] == event['event_id']]
+    if len(matches) != 1:
+        return False
+    # A claim leaves UNKNOWN only through a recovery the TaskStore admits.
+    return (matches[0].get('state') in ('DISPATCHED', 'COMPLETED') or
+            _higher_formal_claim(record, matches[0]))
+
+
+def _terminal_bindings(record, answered):
+    """The event bindings of this Task's unanswered terminal states."""
+    from .task_submission_cli import _active_pm_handoff
+
+    if _closed(record):
+        return []
+    bindings = []
+    developer = record.get('developer')
+    if (type(developer) is dict and developer.get('state') in _TERMINAL_STATES and
+            record['task_id'] not in answered and _active_pm_handoff(record) is None):
+        session = _developer_session(record)
+        if session is not None:
+            digest = _identity(
+                _DEVELOPER_END_DOMAIN, record['task_id'], record['run_id'], session,
+                developer['state'], developer.get('error_code') or '')
+            bindings.append({
+                'event_id': digest[:32], 'run_id': record['run_id'], 'session_id': session,
+                'source': _DEVELOPER_END_SOURCE, 'source_sha': developer.get('source_sha'),
+                'payload_sha256': digest})
+    for claim in _review_claims(record):
+        if claim.get('state') != 'UNKNOWN' or _higher_formal_claim(record, claim):
+            continue
+        digest = _review_digest(record, claim)
+        bindings.append({
+            'event_id': digest[:32], 'run_id': record['run_id'],
+            'session_id': _REVIEW_UNKNOWN_SESSION + digest[:32],
+            'source': _REVIEW_UNKNOWN_SOURCE, 'source_sha': claim.get('head_sha'),
+            'payload_sha256': digest})
+    return bindings
+
+
+def _record_terminal_event(store, record, binding):
+    """Persist one terminal event; False when its identity is already known."""
+    source_sha = binding['source_sha']
+    for _ in range(3):
+        known = (record.get('completion_events', []) +
+                 record.get('completion_event_tombstones', []))
+        if any(event['event_id'] == binding['event_id'] for event in known):
+            return False
+        if type(source_sha) is not str or _COMMIT.fullmatch(source_sha) is None:
+            error = LLMToolError('terminal state has no valid source commit')
+            error.task_store_error_code = _TERMINAL_SOURCE_INVALID
+            raise error
+        stream = [event['sequence'] for event in known
+                  if (event['source'], event['session_id']) ==
+                  (binding['source'], binding['session_id'])]
+        try:
+            return store.record_completion_event(
+                record['task_id'], sequence=max(stream) + 1 if stream else 0,
+                **binding)['created']
+        except LLMToolError as exc:
+            if getattr(exc, 'task_store_error_code', None) not in (
+                    'COMPLETION_EVENT_CONFLICT', 'COMPLETION_EVENT_SEQUENCE_INVALID'):
+                raise
+        record = store.get(record['task_id'])
+    error = LLMToolError('completion event could not be recorded; retry later')
+    error.task_store_error_code = 'COMPLETION_EVENT_BUSY'
+    raise error
+
+
+def _retried(later_claims, claim):
+    """True when a later repair claim retries ``claim`` on the same failed head."""
+    return type(claim.get('attempt')) is int and any(
+        type(other) is dict and other.get('state') != 'FAILED' and
+        all(other.get(key) == claim.get(key)
+            for key in ('executor_task', 'pr', 'head_sha', 'family')) and
+        type(other.get('attempt')) is int and other['attempt'] > claim['attempt']
+        for other in later_claims)
+
+
+def _terminal_summary(record):
+    """(PM session to reconcile or None, continued Task or None, repair answers)."""
+    from .task_submission_cli import _active_pm_runtime
+
+    developer = record.get('developer')
+    ended = ((type(developer) is dict and developer.get('state') in _TERMINAL_STATES) or
+             any(claim.get('state') == 'UNKNOWN' for claim in _review_claims(record)))
+    unacked = any(event.get('state') != 'ACKED' and _terminal_kind(event) is not None
+                  for event in record.get('completion_events', []))
+    candidate = ((unacked or (ended and not _closed(record))) and
+                 record.get('schema_version') == 2 and _active_pm_runtime(record))
+    continued = record.get('continues') if record.get('abandonment') is None else None
+    claims = record.get('review_repair_claims', [])
+    repairs = tuple(
+        (claim['repair_task_id'], _retried(claims[position + 1:], claim))
+        for position, claim in enumerate(claims)
+        if type(claim) is dict and type(claim.get('repair_task_id')) is str)
+    return (record.get('pm_session_id') if candidate else None,
+            continued if type(continued) is str else None, repairs)
+
+
+def _terminal_scan(store, session_key):
+    """(this PM's Task IDs to reconcile, IDs of Tasks answered by another record).
+
+    Records are parsed without full validation, and a summary is reused while the
+    record file is unchanged; every candidate is read again through ``get``. An
+    unreadable record is skipped here: the session scan already counts it.
+    """
+    memo = store.__dict__.setdefault(_TERMINAL_MEMO, {})
+    candidates, successors, repairs = [], {}, {}
+    directory = None
+    try:
+        for task_id in store.task_ids():
+            try:
+                key = record_key(store, task_id)
+                cached = memo.get(task_id)
+                if key is not None and cached is not None and cached[0] == key:
+                    summary = cached[1]
+                else:
+                    if directory is None:
+                        directory = store._dirfd(create=False)
+                        if directory is None:
+                            raise OSError('Task store root is gone')
+                    summary = _terminal_summary(
+                        store._read_at(directory, task_id, validate=False))
+                    if key is not None and record_key(store, task_id) == key:
+                        memo[task_id] = (key, summary)
+                    else:
+                        memo.pop(task_id, None)
+                session, continued, answers = summary
+                if session == session_key:
+                    candidates.append(task_id)
+                if continued is not None:
+                    successors[continued] = successors.get(continued, 0) + 1
+                for repair_id, retried in answers:
+                    repairs.setdefault(repair_id, []).append(retried)
+            except Exception:
+                continue
+    finally:
+        if directory is not None:
+            os.close(directory)
+    # Two successors, or two claims naming one repair Task, are doubt: not answered.
+    answered = {task_id for task_id, count in successors.items() if count == 1}
+    answered.update(task_id for task_id, found in repairs.items() if found == [True])
+    return candidates, answered
+
+
+def _reconcile_terminal(store, session_key):
+    """Acknowledge answered terminal events of this PM, then record missing ones.
+
+    Returns (records changed here by Task ID, blocked entries). A failed
+    acknowledgement leaves the event pending for the next read.
+    """
+    from .task_submission_cli import _active_pm_runtime
+
+    try:
+        candidates, answered = _terminal_scan(store, session_key)
+    except (LLMToolError, OSError):
+        return {}, []
+    changed, blocked = {}, []
+    for task_id in candidates:
+        try:
+            record = store.get(task_id)
+        except LLMToolError:
+            continue
+        if record.get('pm_session_id') != session_key or not _active_pm_runtime(record):
+            continue
+        wrote, codes = False, set()
+        for event in record.get('completion_events', []):
+            if (event['state'] == 'ACKED' or _terminal_kind(event) is None or
+                    not _terminal_event_answered(record, event, answered)):
+                continue
+            try:
+                _ack_event(store, event['event_id'], session_key, record)
+            except LLMToolError:
+                continue
+            wrote = True
+        for binding in _terminal_bindings(record, answered):
+            try:
+                wrote = _record_terminal_event(store, record, binding) or wrote
+            except LLMToolError as exc:
+                codes.add(getattr(exc, 'task_store_error_code', None) or
+                          'COMPLETION_EVENT_UNAVAILABLE')
+        if wrote:
+            try:
+                record = changed[task_id] = store.get(task_id)
+            except LLMToolError:
+                pass
+        blocked.extend(_blocked_entry(record, code) for code in sorted(codes))
+    return changed, blocked
 
 
 def _session_records(store, session_key, *, include_idle=False):
@@ -383,12 +706,33 @@ def _handoff_already_recorded(record, handoff):
     return binding, any(event['event_id'] == binding['event_id'] for event in known)
 
 
+class _Inbox(dict):
+    """An inbox view; ``idle_reminders`` names the routes this read reminded about.
+
+    The attribute is for ``wait_inbox`` only and is not part of the output.
+    """
+
+    idle_reminders = ()
+
+
 def _inbox(store, session_key, *, reconcile):
     """Build an inbox view, optionally reconciling READY Tasks into events."""
     from .task_submission_cli import _active_pm_handoff
 
-    records, unreadable = _session_records(store, session_key, include_idle=False)
+    store_code = None
+    try:
+        records, unreadable = _session_records(store, session_key, include_idle=False)
+    except LLMToolError as exc:
+        # peek keeps raising. Read and wait report the doubt instead (#1019).
+        if not reconcile:
+            raise
+        records, unreadable = [], 0
+        store_code = getattr(exc, 'task_store_error_code', None) or 'TASK_STORE_UNAVAILABLE'
     events, blocked, pending = [], [], []
+    if reconcile and store_code is None:
+        changed, blocked = _reconcile_terminal(store, session_key)
+        records = [changed.pop(record['task_id'], record) for record in records]
+        records.extend(changed.values())
     for record in records:
         handoff = _active_pm_handoff(record)
         if handoff is not None:
@@ -415,13 +759,7 @@ def _inbox(store, session_key, *, reconcile):
                     # result has no event yet; the next read retries.
                     code = getattr(exc, 'task_store_error_code', None) or \
                         'COMPLETION_EVENT_UNAVAILABLE'
-                    blocked.append({
-                        'task_id': record['task_id'], 'code': code,
-                        'unacknowledged_event_count': sum(
-                            event['state'] != 'ACKED'
-                            for event in record.get('completion_events', [])),
-                        'action': _BLOCKED_ACTIONS.get(code, 'RETRY_INBOX'),
-                    })
+                    blocked.append(_blocked_entry(record, code))
                     try:
                         record = store.get(record['task_id'])
                     except LLMToolError:
@@ -441,15 +779,27 @@ def _inbox(store, session_key, *, reconcile):
                 })
     events.sort(key=lambda event: (event['received_at'], event['task_id'], event['sequence']))
     unclaimed, claimed, assignments_code = _developer_assignments(store, session_key)
-    return {'pm_session_id': session_key,
-            'status': ('ATTENTION' if blocked or unreadable or unclaimed or assignments_code
-                       else 'OK'),
-            'events': events, 'blocked': blocked,
-            'unreadable_task_count': unreadable,
-            'unclaimed_assignments': unclaimed,
-            'claimed_assignments': claimed,
-            **({'assignments_error_code': assignments_code} if assignments_code else {}),
-            **({'pending': pending} if not reconcile else {})}
+    # #1019: the idle Developer route reminder belongs to read and wait, not peek.
+    routes, notes, reminded = (idle_route_notes.remind(
+        store, unreadable_records=bool(unreadable or store_code)) if reconcile
+        else (None, [], []))
+    routes_code = None if routes is None else routes.get('error_code')
+    # A stale run is an open Developer record the PM must close.
+    routes_attention = bool(routes is not None and routes.get('stale_runs'))
+    view = _Inbox(
+        {'pm_session_id': session_key,
+         'status': ('ATTENTION' if blocked or unreadable or unclaimed or assignments_code
+                    or store_code or routes_code or routes_attention else 'OK'),
+         'events': events, 'blocked': blocked,
+         'unreadable_task_count': unreadable,
+         'unclaimed_assignments': unclaimed,
+         'claimed_assignments': claimed,
+         **({'store_error_code': store_code} if store_code else {}),
+         **({'assignments_error_code': assignments_code} if assignments_code else {}),
+         **({'developer_routes': routes} if reconcile else {'pending': pending}),
+         **({'idle_route_notes': notes} if notes else {})})
+    view.idle_reminders = tuple(reminded)
+    return view
 
 
 def _developer_assignments(store, session_key):
@@ -465,7 +815,17 @@ def _developer_assignments(store, session_key):
 
 
 def read_inbox(store, session_key):
-    """Reconcile READY Tasks, then return every unacknowledged event of this PM."""
+    """Reconcile READY Tasks, then return every unacknowledged event of this PM.
+
+    The reconcile also records and acknowledges the terminal events of Developer
+    runs and UNKNOWN review claims (#1019, _reconcile_terminal).
+    ``developer_routes`` also lists the idle Developer routes (idle_route_reminder)
+    and ``idle_route_notes`` their newest notes. This read records the reminder of
+    each idle route without a valid note that is due (idle_route_notes).
+    When the Tasks cannot be listed, ``store_error_code`` is present and the
+    status is ATTENTION: no event was read, so the empty ``events`` and the zero
+    ``unreadable_task_count`` say nothing about the store.
+    """
     return _inbox(store, session_key, reconcile=True)
 
 
@@ -672,19 +1032,109 @@ def _has_newly_unclaimed_assignment(store, session_key, already_unclaimed):
     return bool({item['assignment_id'] for item in unclaimed} - already_unclaimed)
 
 
+def _developer_routes_changed(store, last_inbox):
+    """True when an unchanged store needs a new read for the Developer routes.
+
+    A policy edit is outside the store and an expiry only needs time to pass, so
+    the store fingerprint alone shows neither: the routes or notes differ from
+    the last read, or a reminder became due. Writes nothing.
+    """
+    last = last_inbox.get('developer_routes')
+    if last is None:
+        return False
+    routes, notes, due = idle_route_notes.pending(store)
+    return bool(due) or routes != last or notes != last_inbox.get('idle_route_notes', [])
+
+
+def _wake_snapshot(inbox):
+    """The wake-on-new baseline of one inbox read."""
+    routes = inbox.get('developer_routes')
+    routes = routes if type(routes) is dict else {}
+    notes = inbox.get('idle_route_notes')
+    notes = notes if type(notes) is list else []
+    stale = set()
+    for entry in routes.get('stale_runs', []):
+        if type(entry) is dict and type(entry.get('worker')) is str:
+            for task_id in entry.get('task_ids', []):
+                if type(task_id) is str:
+                    stale.add((entry['worker'], task_id))
+    blocked = set()
+    for entry in inbox.get('blocked', []):
+        if type(entry) is dict:
+            blocked.add((entry.get('task_id'), entry.get('code')))
+    unclaimed = set()
+    for entry in inbox.get('unclaimed_assignments', []):
+        if type(entry) is dict and type(entry.get('assignment_id')) is str:
+            unclaimed.add(entry['assignment_id'])
+    return {
+        'event_ids': {event['event_id'] for event in inbox.get('events', [])
+                      if type(event) is dict and type(event.get('event_id')) is str},
+        'blocked': blocked,
+        'stale': stale,
+        'unclaimed': unclaimed,
+        'idle': set(routes.get('idle', ())),
+        'notes': {note.get('worker'): note.get('valid') is True
+                  for note in notes if type(note) is dict and
+                  type(note.get('worker')) is str},
+    }
+
+
+def _wake_reason(baseline, previous, snapshot):
+    """The one item that makes a --wake-on-new wait return, or None."""
+    new_events = snapshot['event_ids'] - baseline['event_ids']
+    if new_events:
+        return {'kind': 'EVENT', 'event_id': sorted(new_events)[0]}
+    new_blocked = snapshot['blocked'] - baseline['blocked']
+    if new_blocked:
+        task_id, code = sorted(new_blocked)[0]
+        return {'kind': 'BLOCKED', 'task_id': task_id, 'code': code}
+    new_stale = snapshot['stale'] - baseline['stale']
+    if new_stale:
+        worker, task_id = sorted(new_stale)[0]
+        return {'kind': 'STALE_RUN', 'worker': worker, 'task_id': task_id}
+    new_unclaimed = snapshot['unclaimed'] - baseline['unclaimed']
+    if new_unclaimed:
+        return {'kind': 'UNCLAIMED_ASSIGNMENT',
+                'assignment_id': sorted(new_unclaimed)[0]}
+    became_idle = sorted(snapshot['idle'] - previous['idle'])
+    if became_idle:
+        return {'kind': 'ROUTE_IDLE', 'worker': became_idle[0]}
+    invalid_notes = sorted(
+        worker for worker, valid in previous['notes'].items()
+        if valid and worker in snapshot['idle'] and
+        snapshot['notes'].get(worker) is not True)
+    if invalid_notes:
+        return {'kind': 'IDLE_ROUTE_NOTE_INVALID', 'worker': invalid_notes[0]}
+    return None
+
+
 def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
-               poll=POLL_SECONDS, clock=time.monotonic, sleep=time.sleep):
+               poll=POLL_SECONDS, clock=time.monotonic, sleep=time.sleep,
+               wake_on_new=False):
+    """Read the inbox, optionally waiting for a new item (--wake-on-new).
+
+    Without ``wake_on_new`` a wait returns at once for any unacknowledged event,
+    as before. With it the first read is a baseline: standing events, blocked
+    entries, stale runs, idle routes and unclaimed assignments do not wake the
+    wait, and it returns only for a new event ID, a newly blocked entry, a stale
+    run not listed at the start, a newly unclaimed assignment, a route that
+    became idle or an idle route whose note became invalid, or the timeout.
+    Every unacknowledged event is still returned; ``wake_reason`` names the item.
+    """
     if type(timeout) is not int or not 0 <= timeout <= MAX_WAIT_SECONDS:
         raise LLMToolError('inbox timeout must be 0 to %d seconds' % MAX_WAIT_SECONDS)
     deadline = clock() + timeout
     already_unclaimed = None
     last_fingerprint = None
     last_inbox = None
+    baseline = None
+    previous = None
     while True:
         current_fingerprint = _store_fingerprint(store) if wait else None
         if (not wait or last_inbox is None or current_fingerprint is None or
                 last_fingerprint is None or current_fingerprint != last_fingerprint or
-                _has_newly_unclaimed_assignment(store, session_key, already_unclaimed)):
+                _has_newly_unclaimed_assignment(store, session_key, already_unclaimed) or
+                _developer_routes_changed(store, last_inbox)):
             inbox = read_inbox(store, session_key)
             unclaimed = {item['assignment_id'] for item in inbox['unclaimed_assignments']}
             # Wake for assignments that become UNCLAIMED during this wait only, so a
@@ -694,17 +1144,42 @@ def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
             already_unclaimed = unclaimed if already_unclaimed is None else already_unclaimed
             last_fingerprint = current_fingerprint
             last_inbox = inbox
-            if inbox['events'] or inbox['blocked'] or newly_unclaimed or not wait:
+            # Set only when this read stored a reminder, so it is at most once per
+            # route per 30 minutes, whether or not the route was idle at the start.
+            reminded = bool(getattr(inbox, 'idle_reminders', ()))
+            wake_reason = None
+            if wake_on_new:
+                snapshot = _wake_snapshot(inbox)
+                if baseline is not None:
+                    wake_reason = _wake_reason(baseline, previous, snapshot)
+                else:
+                    baseline = snapshot
+                previous = snapshot
+            if not wait:
+                inbox['timed_out'] = False
+                return inbox
+            if wake_on_new:
+                if wake_reason is not None:
+                    inbox['timed_out'] = False
+                    inbox['wake_reason'] = wake_reason
+                    return inbox
+            # A wait that cannot list the Tasks sees no events, so it ends at once.
+            elif (inbox['events'] or inbox['blocked'] or newly_unclaimed or reminded or
+                  inbox.get('store_error_code')):
                 inbox['timed_out'] = False
                 return inbox
             now = clock()
             if now >= deadline:
                 inbox['timed_out'] = True
+                if wake_on_new:
+                    inbox['wake_reason'] = {'kind': 'TIMEOUT'}
                 return inbox
         else:
             now = clock()
             if now >= deadline:
                 last_inbox['timed_out'] = True
+                if wake_on_new:
+                    last_inbox['wake_reason'] = {'kind': 'TIMEOUT'}
                 return last_inbox
         sleep(max(0.0, min(poll, deadline - now)))
 

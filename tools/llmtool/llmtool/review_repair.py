@@ -440,8 +440,13 @@ def _delegate_repair(*, task, developer, packet, executor_task, delegate=None,
     except LLMToolError as exc:
         exc.prelaunch_refusal = True
         raise
+    # #1019: the repair keeps the parent run's recorded timeout; the home LLM
+    # session scope digest includes it as the wall budget. None (unrecorded)
+    # gives the route default. The delegate checks the value against the route.
+    recorded_timeout = developer.get('timeout_seconds')
     args = Namespace(
         task_id=task['task_id'], provider=profile,
+        timeout=recorded_timeout if type(recorded_timeout) is int else None,
         mode='direct' if profile in ('codex', 'agy', 'claude', 'gw-agent') else 'proposal',
         owner_ref=developer.get('owner_assignment_ref'),
         selection_source='PM',
@@ -1098,7 +1103,13 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             developer.get('state') not in ('DEVELOPER_RESPONDED', 'DEVELOPER_OUTPUT_REJECTED')):
         _refuse('REPAIR_DEVELOPER_BINDING_INVALID')
     from . import direct_reassignment
+    recorded_profile = developer.get('provider_profile')
     developer = direct_reassignment.authoring_route(store, task, developer, executor_task)
+    if developer.get('provider_profile') != recorded_profile:
+        # #1019: a timeout recorded for the former route belongs to that route's
+        # limits; the replacement writer's repair uses its own route default.
+        developer = {key: value for key, value in developer.items()
+                     if key != 'timeout_seconds'}
     if extra_read_paths is None and type(ci_failure) is dict:
         extra_read_paths = ci_failure.get('failing_modules')
     if extra_read_paths is not None:

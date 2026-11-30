@@ -34,7 +34,8 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
                          _NO_CHANGES_REASON_MAX_CHARS, valid_provider_evidence,
                          CLAUDE_FAILURE_EXIT_CODE_RANGE, valid_claude_failure_evidence,
                          valid_claude_failure_evidence_record, _valid_reported_text,
-                         DEVELOPER_STDERR_EXCERPT_MAX_BYTES)
+                         DEVELOPER_STDERR_EXCERPT_MAX_BYTES, valid_quota_basis,
+                         QUOTA_BASIS_OBSERVATION_KEYS, QUOTA_BASIS_UNKNOWN_REASON)
 from . import active_pm_inbox
 from . import ci_profile
 from . import remote_test
@@ -64,6 +65,7 @@ from .developer_routes import (AgyRoute, ClaudeRoute, GwAgentRoute, RouteError, 
 from .developer_routes.base import (WORKFLOW_GRANT_REFUSED, _git_status_paths,
                                     validate_workflow_grants)
 from .developer_routes.gw_agent import (_GATEWAY_DATA_CLASS, _normalize_gw_agent_usage,
+                                        _normalize_gw_agent_partial_usage,
                                         GATEWAY_SOURCE_DIR, GATEWAY_STALE_CODE,
                                         cleanup_audit_copies, installed_gateway_stale)
 from .developer_routes.agy import _CONVERSATION as AGY_CONVERSATION
@@ -204,6 +206,69 @@ def _store_implements(store, name):
         return callable(getattr(type(store), name, None))
     except Exception:
         return False
+
+
+class _GateAvailabilityRead:
+    """#1019: a dispatch gate's availability reader that keeps what the gate read.
+
+    It forwards the gate's one read to the store and adds none. A store with a
+    missing or failing reader fails inside the gate's read, as it does directly.
+    """
+
+    def __init__(self, store):
+        self._store = store
+        self.view = None
+
+    def get_worker_observations(self):
+        self.view = self._store.get_worker_observations()
+        return self.view
+
+
+def _unknown_quota_basis(worker):
+    return {'worker_key': worker, 'status': 'UNKNOWN', 'observation': None,
+            'unknown_reason': QUOTA_BASIS_UNKNOWN_REASON}
+
+
+def _quota_basis(provider, view):
+    """#1019: developer.quota_basis from the availability view one gate read.
+
+    A view that was not read, or whose quota entry the TaskStore would refuse,
+    gives the fixed UNKNOWN basis; recording never refuses a dispatch.
+    """
+    worker = worker_dispatch.worker_key_for(provider)
+    try:
+        entry = view[worker][worker_availability.QUOTA_LAYER]
+        status = {'FAIL': 'FAIL', 'PASS': 'OK',
+                  'UNKNOWN': 'NO_OBSERVATION'}[entry['status']]
+        observation = (None if status == 'NO_OBSERVATION' else
+                       {key: entry[key] for key in QUOTA_BASIS_OBSERVATION_KEYS})
+        basis = {'worker_key': worker, 'status': status, 'observation': observation,
+                 'unknown_reason': None}
+        if valid_quota_basis(basis, provider):
+            return basis
+    except (KeyError, TypeError):
+        pass
+    return _unknown_quota_basis(worker)
+
+
+def _quota_gate(store, provider, **gate_args):
+    """#1019: run the quota gate unchanged; return (its refusal, its basis)."""
+    read = _GateAvailabilityRead(store)
+    refusal = worker_availability.quota_refusal(
+        read, worker_dispatch.worker_key_for(provider), **gate_args)
+    return refusal, _quota_basis(provider, read.view)
+
+
+def _dispatch_quota_basis(args, provider):
+    """#1019: the basis a new Developer record stores for this dispatch.
+
+    ``args.quota_basis`` is set only by a _quota_gate call. Without one for this
+    worker, no gate read is known here and the basis is the fixed UNKNOWN one.
+    """
+    basis = getattr(args, 'quota_basis', None)
+    if valid_quota_basis(basis, provider):
+        return copy.deepcopy(basis)
+    return _unknown_quota_basis(worker_dispatch.worker_key_for(provider))
 
 
 def _with_quota_observation(store, task_id, call):
@@ -771,6 +836,21 @@ def _print(value, stdout=None):
     stream.flush()
 
 
+# #1019: the error_cause of a gw-agent record whose usage counts cover only
+# the model calls that reported usage.
+_GW_AGENT_USAGE_PARTIAL = 'GW_AGENT_USAGE_PARTIAL'
+
+
+def _developer_usage_status(developer):
+    """UNKNOWN, PARTIAL or REPORTED for a Developer record's usage."""
+    if developer['usage'] is None:
+        return 'UNKNOWN'
+    if (developer.get('provider_profile') == 'gw-agent' and
+            developer.get('error_cause') == _GW_AGENT_USAGE_PARTIAL):
+        return 'PARTIAL'
+    return 'REPORTED'
+
+
 def _task_view(record):
     fields = (
         'schema_version', 'task_id', 'run_id', 'pm_session_id',
@@ -794,7 +874,7 @@ def _task_view(record):
         else:
             view['developer'] = {
                 **record['developer'],
-                'usage_status': ('UNKNOWN' if record['developer']['usage'] is None else 'REPORTED'),
+                'usage_status': _developer_usage_status(record['developer']),
                 'execution_result': {
                     'status': 'UNVERIFIED',
                     'code': 'EXECUTOR_EVIDENCE_NOT_ATTACHED',
@@ -891,6 +971,10 @@ def add_task_submission_parsers(actions):
                        help='native PM session UUID (or stored pm- session ID)')
     inbox.add_argument('--wait', action='store_true',
                        help='block until an event exists or the timeout passes')
+    inbox.add_argument('--wake-on-new', action='store_true', default=False,
+                       help=('with --wait, block only until a new event, blocked entry, '
+                             'stale run, unclaimed assignment, newly idle route or '
+                             'invalid idle-route note appears, or the timeout passes'))
     inbox.add_argument('--timeout', type=int, default=540,
                        help='seconds to wait with --wait (0-3600, default 540)')
     github_events = actions.add_parser(
@@ -2516,6 +2600,11 @@ def run_task_review_dispatch(args, *, store=None):
     A refused caller gets one ``pm_caller.refusal`` line and exit 1, before any
     dispatch. ``task advance`` and ``task repair`` call ``dispatch_review``
     directly and are not checked here; advance already checked its caller.
+
+    #1019: after the caller check, a head that fails task advance's pre-review
+    test gate gets one refusal line with ``REVIEW_REMOTE_TEST_REQUIRED`` and
+    exit 1, before any claim, Reviewer D6 or session. A replay of a bound
+    verdict for the registered D6 head needs no test evidence.
     """
     from . import pm_caller
     store = TaskStore() if store is None else store
@@ -2523,6 +2612,13 @@ def run_task_review_dispatch(args, *, store=None):
         pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
         _print(pm_caller.refusal(args.task_id, exc.code))
+        return 1
+    from . import review_dispatch
+    if not review_dispatch.cli_test_gate_allows(
+            store=store, task_id=args.task_id, executor_task=args.executor_task,
+            pr_number=args.pr, version=getattr(args, 'version', 1)):
+        _print(pm_caller.refusal(args.task_id,
+                                 review_dispatch.REVIEW_REMOTE_TEST_REQUIRED))
         return 1
     from .review_dispatch import dispatch_review
     result = dispatch_review(store=store,
@@ -6511,6 +6607,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(),
         'timeout_seconds': timeout,
+        'quota_basis': _dispatch_quota_basis(args, 'opencode'),
         'direct_result_callback': _direct_result_callback(
             task, registration, snapshot.head, test_policy=callback_policy),
     }
@@ -7105,6 +7202,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None):
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(), 'owner_assignment_ref': owner_ref,
         'timeout_seconds': timeout,
+        'quota_basis': _dispatch_quota_basis(args, 'agy'),
         'direct_result_callback': _direct_result_callback(
             task, registration, snapshot.head, test_policy=test_policy),
     }
@@ -7888,6 +7986,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(), 'owner_assignment_ref': owner_ref,
         'executor_task_id': registration.task_id, 'timeout_seconds': timeout,
+        'quota_basis': _dispatch_quota_basis(args, 'claude'),
         'direct_result_callback': _direct_result_callback(
             task, registration, snapshot.head, test_policy=test_policy),
     }
@@ -8129,8 +8228,13 @@ def _gw_agent_probe_call():
 
     It uses the same gateway profile, credential handling, task/authorization
     files and API Agent Gateway run path as dispatch. The probe task has no
-    write paths, reads one relative file only for schema validity, and asks the
-    model to call no tool. Nothing is written to the repository or a Task.
+    write paths and names one relative read path for schema validity. A gateway
+    run completes only through the finish tool, so the task asks the model to
+    call it once with a fixed short summary (#1019); only a DONE run passes
+    (see the worker_availability module docstring). Nothing is written to the
+    repository or a Task. Token and byte budgets are the route's own (#1019):
+    smaller fixed values cannot fit one gateway turn. One turn and the wall
+    bound still limit it.
     """
     config = load_route_config()
     route_config = copy.deepcopy(config['routes']['gw-agent'])
@@ -8138,8 +8242,10 @@ def _gw_agent_probe_call():
     gateway = gateway_profiles.load_gateway_profile()
     model = provider.get('model') or gateway.get('model')
     base_url = provider.get('base_url') or gateway.get('base_url')
+    route_budgets = route_config.get('budgets')
     if (type(model) is not str or not model or type(base_url) is not str or
-            type(route_config.get('profile')) is not dict):
+            type(route_config.get('profile')) is not dict or
+            type(route_budgets) is not dict):
         raise RuntimeError('GW_AGENT_PROFILE_INVALID')
     try:
         effort = route_config.get('default_effort', 'low')
@@ -8161,20 +8267,23 @@ def _gw_agent_probe_call():
     route_config['expected_served_model'] = None
     route = GwAgentRoute(route_config)
     route.validate_profile(model, effort)
+    instruction = ('Call the finish tool once with status "done" and summary "OK". '
+                   'Call no other tool.')
     task_input = {
         'schema_version': 1, 'task_id': 'probe-' + new_id(),
         'source_sha': snapshot.head,
-        'goal': 'Call no tool. Reply with exactly OK.',
-        'acceptance': ['The reply is OK.'],
+        'goal': instruction,
+        'acceptance': ['The finish tool is called once with status done and summary OK.'],
         'read_paths': ['README.md'], 'write_paths': [],
-        'budgets': {'max_turns': 1, 'max_input_tokens': 10000,
-                    'max_output_tokens': 1000, 'max_wall_seconds': 120,
-                    'max_tool_result_bytes': 4096, 'max_sent_bytes': 100000},
+        'budgets': {'max_turns': 1, 'max_wall_seconds': 120,
+                    **{field: route_budgets.get(field) for field in (
+                        'max_input_tokens', 'max_output_tokens',
+                        'max_tool_result_bytes', 'max_sent_bytes')}},
         'egress_basis': 'Synthetic gateway availability probe; no repository content is sent.',
         'data_class': 'synthetic', 'findings': [],
     }
-    prompt = ('You are the gw-agent availability probe. Call no tool. '
-              'Reply with exactly OK.\nTASK_JSON=' + json.dumps(
+    prompt = ('You are the gw-agent availability probe. ' + instruction +
+              '\nTASK_JSON=' + json.dumps(
                   task_input, ensure_ascii=True, sort_keys=True, separators=(',', ':')))
     try:
         result = run_route(route, {
@@ -8187,8 +8296,14 @@ def _gw_agent_probe_call():
             boundary=for_platform(), snapshot=capture_snapshot)
     finally:
         cleanup_audit_copies()
+    if result.status == 'BUDGET_EXCEEDED':
+        raise RouteError('GW_AGENT_BUDGET_EXCEEDED')
     if result.status != 'DONE':
-        raise RuntimeError('GW_AGENT_' + result.status)
+        # #1019: gateway_status names the reason in the probe report. It is not
+        # ``code``, so the failure classification does not read it.
+        refusal = RuntimeError('GW_AGENT_' + result.status)
+        refusal.gateway_status = 'GW_AGENT_' + result.status
+        raise refusal
     return {'tcp': 'PASS', 'auth': 'PASS', 'inference': 'PASS'}
 
 
@@ -8208,6 +8323,10 @@ def _gw_agent_refusal_usage(exc, route):
     carries none is still checked against the parsed gateway result, so a
     RouteError raised elsewhere on the same budget path keeps it. Only a
     BUDGET_EXCEEDED result is consulted; no other refusal gains usage.
+
+    When only some calls reported usage, their counts are returned with
+    ``partial`` set, so the failure writer marks them as not a run total
+    (#1019).
     """
     if getattr(exc, 'code', None) != 'GW_AGENT_BUDGET_EXCEEDED':
         return None
@@ -8223,12 +8342,16 @@ def _gw_agent_refusal_usage(exc, route):
         result = getattr(route, '_result', None)
         if type(result) is dict:
             usage = result.get('usage')
-    usage = _normalize_gw_agent_usage(usage)
+    reported = usage
+    usage = _normalize_gw_agent_usage(reported)
     if usage is None:
-        return None
-    # #2812: a gw-agent usage record names the served model, exactly like an
-    # accepted run's usage does (#1773). Only a verified gateway-reported model is
-    # kept; an unverified one leaves no served model rather than inventing it.
+        usage = _normalize_gw_agent_partial_usage(reported)
+        if usage is None:
+            return None
+        usage['partial'] = True
+    # #2812: the usage carries the served model to the failure writer, which
+    # decides where the record keeps it. Only a verified gateway-reported model
+    # is kept; an unverified one leaves no served model rather than inventing it.
     verifier = getattr(route, 'verified_model', None)
     if callable(verifier):
         try:
@@ -8462,6 +8585,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
             task, registration, snapshot.head, test_policy=test_policy),
         # The --data-class validated above, kept so a review repair can reuse it.
         'data_class': data_class,
+        'quota_basis': _dispatch_quota_basis(args, 'gw-agent'),
     }
     completion = {
         'state': 'WAITING_EXECUTOR', 'executor_task_id': registration.task_id,
@@ -8510,15 +8634,23 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
             # #2532 follow-up: the fixed code behind a refused result write
             # (e.g. TASK_STORE_ARTIFACT_SENSITIVE); never the refused content.
             failed['error_cause'] = error_cause
+        partial = False
         if usage is not None:
-            # #2812: only the gateway's fully reported token pair is kept.
+            # #2812: only a token pair the gateway reported is kept.
             failed['usage'] = dict(usage)
-            # The record names the served model exactly when the usage does, so
-            # the TaskStore sees one consistent model and usage provenance.
+            partial = failed['usage'].pop('partial', False)
+            if partial:
+                # #1019: these counts are not a run total; the record says so.
+                failed['error_cause'] = _GW_AGENT_USAGE_PARTIAL
+            # #1019: a failure keeps the saved model. Replacing it (say the
+            # routing alias) reads as a reassignment, and the refused write
+            # would lose the usage. The served model goes to model_provenance;
+            # usage names it only when it is the saved model.
             served_model = usage.get('served_model')
             if type(served_model) is str and served_model:
-                failed['model'] = served_model
                 _record_provider_model(failed, served_model)
+                if served_model != failed.get('model'):
+                    del failed['usage']['served_model']
         if budget:
             # #2812: a budget result still names whether usage was reported;
             # no usage keeps the source UNKNOWN and invents no value.
@@ -8549,9 +8681,10 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
         _attach_stderr_excerpt(excerpt, stderr)
         if excerpt:
             records.insert(0, {**records[0], **excerpt})
-        if 'error_cause' in failed:
+        if 'error_cause' in failed and not partial:
             # The cause is diagnostic only: a store that refuses it must never
-            # block the failure record itself.
+            # block the failure record itself. The partial-usage mark is not:
+            # partial counts are never saved without it (#1019).
             records.append({key: value for key, value in failed.items()
                             if key != 'error_cause'})
         if usage is not None:
@@ -9135,6 +9268,7 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
         'max_tokens': None, 'artifact_format': 'unified_diff', 'artifact': None,
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'execution': None, 'created_at': _timestamp(),
+        'quota_basis': _dispatch_quota_basis(args, 'codex'),
         'direct_result_callback': _direct_result_callback(
             task, registration, task_source_sha,
             result_head=(snapshot.head if recovering_timeout else None),
@@ -10477,8 +10611,8 @@ def _auto_direct_replacement(args, store):
         raise _prelaunch_error(
             'DIRECT_REASSIGN_NO_AUTHORIZED_ALTERNATE: ' + auth.reason_code,
             'DIRECT_REASSIGN_NO_AUTHORIZED_ALTERNATE')
-    blocked = worker_availability.quota_refusal(
-        store, target_worker, owner_assignment_ref=None, policy_task_id=args.task_id)
+    blocked, quota_basis = _quota_gate(
+        store, selected, owner_assignment_ref=None, policy_task_id=args.task_id)
     if blocked is not None:
         raise _prelaunch_error(
             'DIRECT_REASSIGN_ALTERNATE_UNAVAILABLE: ' + blocked,
@@ -10494,6 +10628,7 @@ def _auto_direct_replacement(args, store):
     # AGY and OpenCode developer records do not store data_class; clear it on
     # automatic reassignment so the scope check matches the stored record.
     replacement.data_class = None
+    replacement.quota_basis = quota_basis
     replacement._auto_direct_reassignment = True
     return replacement
 
@@ -10800,6 +10935,7 @@ def run_task_delegate(args, *, store=None):
         'artifact_format': 'unified_diff', 'artifact': None,
         'artifact_sha256': None, 'usage': None, 'error_code': None,
         'created_at': _timestamp(),
+        'quota_basis': _dispatch_quota_basis(args, args.provider),
     }
     completion = {
         'state': 'WAITING_EXECUTOR',
@@ -10964,8 +11100,9 @@ def run_task_delegate_checked(args, *, store=None):
     worker = worker_dispatch.worker_key_for(getattr(args, 'provider', None))
     policy_task = (getattr(args, 'executor_task', None) if worker == 'claude-developer'
                    else args.task_id)
-    code = worker_availability.quota_refusal(
-        store, worker, owner_assignment_ref=getattr(args, 'owner_ref', None),
+    code, args.quota_basis = _quota_gate(
+        store, getattr(args, 'provider', None),
+        owner_assignment_ref=getattr(args, 'owner_ref', None),
         policy_task_id=policy_task)
     if code is not None:
         raise LLMToolError(f'{code}: a fresh quota observation for {worker} is FAIL; '
@@ -11158,8 +11295,8 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
     decision = worker_dispatch.evaluate('claude-developer', owner_ref, executor_task)
     if not decision.allowed:
         raise worker_dispatch.WorkerDispatchDenied(decision.reason_code)
-    code = worker_availability.quota_refusal(
-        store, 'claude-developer', owner_assignment_ref=owner_ref,
+    code, quota_basis = _quota_gate(
+        store, 'claude', owner_assignment_ref=owner_ref,
         policy_task_id=executor_task)
     if code is not None:
         raise LLMToolError(f'{code}: a fresh quota observation for claude-developer is FAIL; '
@@ -11179,7 +11316,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         cwd=task['completion']['evidence'].get('root'),
         read_path=failed.get('read_paths'), write_path=failed.get('write_paths'),
         acceptance=acceptance, egress_basis=failed.get('egress_basis'),
-        owner_ref=owner_ref, repair_packet=packet,
+        owner_ref=owner_ref, repair_packet=packet, quota_basis=quota_basis,
         timeout=timeout if type(timeout) is int and not isinstance(timeout, bool) else None,
         pm_session=getattr(args, 'pm_session', None))
     _validate_acceptance_scope(acceptance)
@@ -11354,8 +11491,9 @@ def run_task_inbox(args, *, store=None, stdout=None, sleep=None):
     store = TaskStore() if store is None else store
     key = active_pm_inbox.pm_session_key(args.pm_session)
     kwargs = {} if sleep is None else {'sleep': sleep}
-    _print(active_pm_inbox.wait_inbox(store, key, wait=args.wait, timeout=args.timeout,
-                                      **kwargs), stdout=stdout)
+    _print(active_pm_inbox.wait_inbox(
+        store, key, wait=args.wait, timeout=args.timeout,
+        wake_on_new=getattr(args, 'wake_on_new', False), **kwargs), stdout=stdout)
     return 0
 
 

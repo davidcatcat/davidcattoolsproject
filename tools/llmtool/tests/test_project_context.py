@@ -12,7 +12,7 @@ from llmtool.project_context import (
 
 ROOT = "/srv/canonical"
 WORKSPACE = "/srv/workspaces"
-TASKS = "/srv/tasks"
+TASKS = "/srv/workspaces/tasks"
 SLUG = "owner/repo"
 SSH_ORIGIN = "git@github.com:owner/repo.git"
 HTTPS_ORIGIN = "https://github.com/owner/repo.git"
@@ -192,6 +192,53 @@ class ProjectContextTests(unittest.TestCase):
             ("equal", ROOT, ROOT, TASKS),
             ("contains", "/srv", WORKSPACE, TASKS),
             ("inside", ROOT, ROOT + "/nested", TASKS),
+        )
+        for label, canonical, workspace, tasks in cases:
+            with self.subTest(label=label):
+                self.assertCode(lambda c=canonical, w=workspace, t=tasks: _context(
+                    canonical_root=c, workspace_root=w, tasks_root=t))
+                trust = _trust()
+                trust.update(canonical_root=canonical, workspace_root=workspace,
+                             tasks_root=tasks)
+                self.assertCode(
+                    lambda trust=trust: ProjectContext.from_trust("project-1", trust))
+
+    def test_accepts_trust_root_relation_on_both_paths(self):
+        cases = (
+            ("direct child", ROOT, WORKSPACE, TASKS),
+            ("deeper child", ROOT, WORKSPACE, WORKSPACE + "/nested/tasks"),
+            ("canonical sharing a name prefix",
+             WORKSPACE + "-canonical", WORKSPACE, TASKS),
+        )
+        for label, canonical, workspace, tasks in cases:
+            with self.subTest(label=label):
+                context = _context(canonical_root=canonical,
+                                   workspace_root=workspace, tasks_root=tasks)
+                self.assertEqual(context.canonical_root, canonical)
+                self.assertEqual(context.workspace_root, workspace)
+                self.assertEqual(context.tasks_root, tasks)
+                trust = _trust()
+                trust.update(canonical_root=canonical, workspace_root=workspace,
+                             tasks_root=tasks)
+                self.assertEqual(
+                    ProjectContext.from_trust("project-1", trust), context)
+
+    def test_refuses_other_root_relations_on_both_paths(self):
+        cases = (
+            ("canonical equals workspace", WORKSPACE, WORKSPACE, TASKS),
+            ("canonical inside workspace",
+             WORKSPACE + "/canonical", WORKSPACE, TASKS),
+            ("canonical contains workspace", "/srv", WORKSPACE, TASKS),
+            ("canonical equals tasks", TASKS, WORKSPACE, TASKS),
+            ("canonical inside tasks", TASKS + "/canonical", WORKSPACE, TASKS),
+            ("tasks equals workspace", ROOT, WORKSPACE, WORKSPACE),
+            ("tasks beside workspace", ROOT, WORKSPACE, "/srv/tasks"),
+            ("tasks sharing a name prefix",
+             ROOT, WORKSPACE, WORKSPACE + "-tasks"),
+            ("tasks contains workspace", ROOT, WORKSPACE, "/srv"),
+            ("tasks equals canonical", ROOT, WORKSPACE, ROOT),
+            ("tasks inside canonical", ROOT, WORKSPACE, ROOT + "/tasks"),
+            ("workspace inside tasks", ROOT, TASKS, WORKSPACE),
         )
         for label, canonical, workspace, tasks in cases:
             with self.subTest(label=label):
