@@ -18,7 +18,7 @@ def _context(project_id, base):
         allowed_origins=[f"git@github.com:owner/{project_id}.git"],
         canonical_root=f"{base}/canonical",
         workspace_root=f"{base}/workspace",
-        tasks_root=f"{base}/tasks",
+        tasks_root=f"{base}/workspace/tasks",
     )
 
 
@@ -63,17 +63,48 @@ class D6ProjectContextTests(unittest.TestCase):
             )
         )
 
-    def test_refuses_tasks_root_of_selected_project(self):
-        self.assertInvalid(
-            lambda: require_d6_project_context(
+    def test_passes_for_tasks_root_of_selected_project(self):
+        self.assertIsNone(
+            require_d6_project_context(
                 "proj-a", self.proj_a.tasks_root, self.projects
             )
         )
-        self.assertInvalid(
-            lambda: require_d6_project_context(
+        self.assertIsNone(
+            require_d6_project_context(
                 "proj-a", f"{self.proj_a.tasks_root}/task-1", self.projects
             )
         )
+
+    def test_refuses_every_root_of_any_other_project(self):
+        for selected, other in (
+            ("proj-a", self.proj_b),
+            ("proj-b", self.proj_a),
+        ):
+            for root in (other.canonical_root, other.workspace_root,
+                         other.tasks_root):
+                for path in (root, f"{root}/task-1"):
+                    with self.subTest(selected=selected, path=path):
+                        self.assertInvalid(
+                            lambda k=selected, p=path: require_d6_project_context(
+                                k, p, self.projects
+                            )
+                        )
+
+    def test_refuses_other_project_roots_inside_selected_tasks_root(self):
+        nested_base = f"{self.proj_a.tasks_root}/nested"
+        mapping = {
+            "proj-a": self.proj_a,
+            "proj-nested": _context("proj-nested", nested_base),
+        }
+        nested = mapping["proj-nested"]
+        for root in (nested.canonical_root, nested.workspace_root,
+                     nested.tasks_root):
+            with self.subTest(root=root):
+                self.assertInvalid(
+                    lambda p=root: require_d6_project_context(
+                        "proj-a", p, mapping
+                    )
+                )
 
     def test_refuses_missing_or_unknown_project_key(self):
         for bad_key in (None, "", "unknown", 123, ["proj-a"]):
@@ -177,7 +208,7 @@ class D6ProjectContextTests(unittest.TestCase):
             allowed_origins=["git@github.com:owner/proj-b.git"],
             canonical_root=self.proj_a.canonical_root,
             workspace_root="/srv/proj-b/workspace",
-            tasks_root="/srv/proj-b/tasks",
+            tasks_root="/srv/proj-b/workspace/tasks",
         )
         mapping = {"proj-a": self.proj_a, "proj-b": colliding}
         self.assertInvalid(
@@ -199,7 +230,7 @@ class D6ProjectContextTests(unittest.TestCase):
             allowed_origins=["git@github.com:owner/proj-child.git"],
             canonical_root="/srv/shared/canonical/nested",
             workspace_root="/srv/shared/workspace/nested",
-            tasks_root="/srv/shared/tasks/nested",
+            tasks_root="/srv/shared/workspace/nested/tasks",
         )
         mapping = {"proj-parent": parent_proj, "proj-child": child_nested}
         # Path inside child nested root is ambiguous when parent is selected.

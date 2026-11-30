@@ -107,6 +107,13 @@ def _overlaps(left, right):
     return common in (left, right)
 
 
+def _strict_child(path, parent):
+    try:
+        return os.path.commonpath((path, parent)) == parent and path != parent
+    except ValueError:
+        return False
+
+
 def _validate_roots(value):
     if type(value) is not tuple or len(value) != 3:
         _fail()
@@ -115,10 +122,12 @@ def _validate_roots(value):
                 not os.path.isabs(root) or os.path.normpath(root) != root or
                 (os.name == "posix" and root.startswith("//"))):
             _fail()
-    for index, left in enumerate(value):
-        for right in value[index + 1:]:
-            if _overlaps(left, right):
-                _fail()
+    # The same root relation as ``_validate_roots`` in ``trust.py``.  It also
+    # keeps the canonical root and the tasks root apart.
+    canonical_root, workspace_root, tasks_root = value
+    if (_overlaps(canonical_root, workspace_root) or
+            not _strict_child(tasks_root, workspace_root)):
+        _fail()
 
 
 class ProjectContext:

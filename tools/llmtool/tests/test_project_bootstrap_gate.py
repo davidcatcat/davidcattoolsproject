@@ -18,7 +18,7 @@ def _context():
     return ProjectContext.from_trust("example-project", {
         "canonical_root": "/synthetic/canonical",
         "workspace_root": "/synthetic/workspace",
-        "tasks_root": "/synthetic/tasks",
+        "tasks_root": "/synthetic/workspace/tasks",
         "repository": {
             "slug": "example-org/example-project",
             "allowed_origins": [

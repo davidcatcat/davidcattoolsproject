@@ -35,7 +35,7 @@ def project(origins=(HTTPS, SSH)):
         list(origins),
         "/srv/synthetic/canonical",
         "/srv/synthetic/workspace",
-        "/srv/synthetic/tasks",
+        "/srv/synthetic/workspace/tasks",
     )
 
 

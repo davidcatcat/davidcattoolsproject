@@ -14,7 +14,7 @@ from llmtool.project_context_adapter import (
 
 ROOT = "/srv/canonical"
 WORKSPACE = "/srv/workspaces"
-TASKS = "/srv/tasks"
+TASKS = "/srv/workspaces/tasks"
 SLUG = "owner/repo"
 SSH_ORIGIN = "git@github.com:owner/repo.git"
 HTTPS_ORIGIN = "https://github.com/owner/repo.git"
