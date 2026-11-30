@@ -32,6 +32,7 @@ ARTIFACT_VERIFY_UNLISTED = 'ARTIFACT_VERIFY_UNLISTED'
 
 _SHA256_HEX = re.compile(r'[0-9a-f]{64}\Z')
 _ENTRY_FIELDS = frozenset(('path', 'sha256', 'size'))
+_PARENT_MISSING = object()
 
 
 def _validated_paths(relative_paths):
@@ -57,8 +58,34 @@ def _validated_paths(relative_paths):
     return paths
 
 
-def _read_regular_file(full_path):
+def _parent_refusal(root_value, relative):
+    """Return a fixed refusal when a parent component is not a real directory.
+
+    A symlinked parent could resolve outside ``root``, so every component
+    before the final one must be a directory found without following links.
+    """
+    current = root_value
+    for part in relative.split('/')[:-1]:
+        current = os.path.join(current, part)
+        try:
+            mode = os.lstat(current).st_mode
+        except FileNotFoundError:
+            return _PARENT_MISSING
+        except OSError:
+            return ARTIFACT_MANIFEST_UNREADABLE
+        if not stat.S_ISDIR(mode):
+            return ARTIFACT_MANIFEST_NOT_REGULAR
+    return None
+
+
+def _read_regular_file(root_value, relative):
     """Return ``(bytes, None)`` or ``(None, fixed refusal code)``."""
+    refusal = _parent_refusal(root_value, relative)
+    if refusal is _PARENT_MISSING:
+        return None, ARTIFACT_MANIFEST_UNREADABLE
+    if refusal is not None:
+        return None, refusal
+    full_path = os.path.join(root_value, *relative.split('/'))
     try:
         mode = os.lstat(full_path).st_mode
     except OSError:
@@ -97,8 +124,7 @@ def build_manifest(root, relative_paths):
         return ARTIFACT_MANIFEST_INVALID
     entries = []
     for relative in paths:
-        full_path = os.path.join(root_value, *relative.split('/'))
-        data, refusal = _read_regular_file(full_path)
+        data, refusal = _read_regular_file(root_value, relative)
         if refusal is not None:
             return refusal
         entries.append({
@@ -193,6 +219,11 @@ def verify_manifest(root, manifest_bytes, *, include_unlisted=False):
     listed = set()
     for relative, expected_digest, expected_size in parsed:
         listed.add(relative)
+        parent_refusal = _parent_refusal(root_value, relative)
+        if parent_refusal is _PARENT_MISSING:
+            return ARTIFACT_VERIFY_MISSING
+        if parent_refusal is not None:
+            return ARTIFACT_VERIFY_UNREADABLE
         full_path = os.path.join(root_value, *relative.split('/'))
         try:
             mode = os.lstat(full_path).st_mode

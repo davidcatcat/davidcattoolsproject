@@ -102,6 +102,18 @@ class BuildManifestTests(_TreeTestCase):
         self.assertEqual(m.build_manifest(self.root, ['link']),
                          m.ARTIFACT_MANIFEST_NOT_REGULAR)
 
+    def test_symlinked_parent_directory_is_not_regular(self):
+        with tempfile.TemporaryDirectory() as outside:
+            outside_path = Path(outside)
+            (outside_path / 'b.bin').write_bytes(b'beta\x00')
+            try:
+                (self.root / 'linked').symlink_to(outside_path,
+                                                  target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest('symlinks are unavailable')
+            self.assertEqual(m.build_manifest(self.root, ['linked/b.bin']),
+                             m.ARTIFACT_MANIFEST_NOT_REGULAR)
+
     def test_bad_root_is_refused(self):
         self.assertEqual(m.build_manifest(None, ['a.txt']),
                          m.ARTIFACT_MANIFEST_INVALID)
@@ -174,6 +186,20 @@ class VerifyManifestTests(_TreeTestCase):
             self.skipTest('symlinks are unavailable')
         self.assertEqual(m.verify_manifest(self.root, self.manifest),
                          m.ARTIFACT_VERIFY_UNREADABLE)
+
+    def test_symlinked_parent_directory_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as outside:
+            outside_path = Path(outside)
+            (outside_path / 'b.bin').write_bytes(b'beta\x00')
+            (self.root / 'sub' / 'b.bin').unlink()
+            (self.root / 'sub').rmdir()
+            try:
+                (self.root / 'sub').symlink_to(outside_path,
+                                               target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest('symlinks are unavailable')
+            self.assertEqual(m.verify_manifest(self.root, self.manifest),
+                             m.ARTIFACT_VERIFY_UNREADABLE)
 
     def test_unlisted_file_is_optional(self):
         self.write('extra.txt', b'extra')
