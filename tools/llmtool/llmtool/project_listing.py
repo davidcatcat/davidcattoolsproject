@@ -18,8 +18,7 @@ import json
 from dataclasses import dataclass
 from typing import Optional
 
-from llmtool import project_key
-from llmtool.errors import LLMToolError
+from llmtool import project_key, trust
 from llmtool.project_selection import check_project_selection
 
 OK = "OK"
@@ -105,7 +104,7 @@ def _row_for(key, entry, trust_files):
     try:
         check_project_selection(
             key, {key: entry["trust_sha256"]}, raw, project_id)
-    except LLMToolError as error:
+    except trust.TrustError as error:
         return ProjectListingRow(key, None, None, error.code)
 
     repository = document.get("repository")
