@@ -91,9 +91,12 @@ def script_candidate_dirs(module_file, subdir='scripts'):
     """Return ordered candidate directories: source layout first, package data second."""
     if not isinstance(module_file, (str, os.PathLike)):
         raise ValueError('module_file must be a path')
+    module_fspath = os.fspath(module_file)
+    if type(module_fspath) is not str:
+        raise ValueError('module_file must be a str or str PathLike')
     if not _validate_resource_name(subdir):
         raise ValueError('subdir must be a single directory name')
-    module_path = Path(os.path.abspath(os.fspath(module_file)))
+    module_path = Path(os.path.abspath(module_fspath))
     source_dir = module_path.parent.parent / subdir
     package_dir = module_path.parent / subdir
     if source_dir == package_dir:
@@ -132,7 +135,10 @@ def locate_resource(
     for entry in candidate_dirs:
         if not isinstance(entry, (str, os.PathLike)):
             raise ValueError('each candidate directory must be a path')
-        abs_dir = Path(os.path.abspath(os.fspath(entry)))
+        entry_fspath = os.fspath(entry)
+        if type(entry_fspath) is not str:
+            raise ValueError('each candidate directory must be a str or str PathLike')
+        abs_dir = Path(os.path.abspath(entry_fspath))
         if abs_dir not in seen_dirs:
             seen_dirs.append(abs_dir)
 

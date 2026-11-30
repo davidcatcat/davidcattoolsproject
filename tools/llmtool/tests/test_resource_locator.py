@@ -176,3 +176,39 @@ class ResourceLocatorTests(unittest.TestCase):
                 self.root / 'pkg_root' / 'pkg' / 'scripts',
             ),
         )
+
+    def test_empty_candidate_dirs_refuses_with_missing_code(self):
+        with self.assertRaises(resource_locator.ResourceLocatorError) as ctx:
+            resource_locator.locate_resource('helper.py', (), 'CALLER_EMPTY')
+        self.assertEqual(ctx.exception.code, 'CALLER_EMPTY')
+
+    def test_custom_ambiguous_code_is_used_when_copies_differ(self):
+        (self.first_dir / 'helper.py').write_text('VALUE = 1\n', encoding='utf-8')
+        (self.second_dir / 'helper.py').write_text('VALUE = 2\n', encoding='utf-8')
+
+        with self.assertRaises(resource_locator.ResourceLocatorError) as ctx:
+            resource_locator.locate_resource(
+                'helper.py',
+                [self.first_dir, self.second_dir],
+                'SYNTHETIC_MISSING',
+                ambiguous_code='CUSTOM_AMBIGUOUS',
+            )
+        self.assertEqual(ctx.exception.code, 'CUSTOM_AMBIGUOUS')
+
+    def test_string_candidate_dirs_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            resource_locator.locate_resource('helper.py', str(self.first_dir), 'CALLER_MISSING')
+
+    def test_symlink_in_later_candidate_dir_after_valid_first_is_refused(self):
+        (self.first_dir / 'helper.py').write_text('VALUE = 1\n', encoding='utf-8')
+        outside = self.root / 'outside.py'
+        outside.write_text('VALUE = 1\n', encoding='utf-8')
+        (self.second_dir / 'helper.py').symlink_to(outside)
+
+        with self.assertRaises(resource_locator.ResourceLocatorError) as ctx:
+            resource_locator.locate_resource(
+                'helper.py',
+                [self.first_dir, self.second_dir],
+                'CALLER_MISSING',
+            )
+        self.assertEqual(ctx.exception.code, 'CALLER_MISSING')
