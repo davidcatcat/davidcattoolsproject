@@ -206,10 +206,16 @@ def _parse_policy(raw, patterns=None):
             is_pm_paused = (worker.get('dispatch') == 'PAUSED' and
                             worker.get('decided_by') == 'PM' and
                             worker.get('evidence') == _GW_AGENT_PAUSED_REF)
+            # #2793: an Owner pause may cite the trusted repository's own policy
+            # evidence, as every other worker does. This admits PAUSED only.
+            is_repository_paused = (
+                worker.get('dispatch') == 'PAUSED' and
+                worker.get('decided_by') == 'Owner' and
+                policy_evidence_ref.fullmatch(worker.get('evidence')) is not None)
             is_owner_allowed = (worker.get('dispatch') == 'ALLOWED' and
                                 worker.get('decided_by') == 'Owner' and
                                 worker.get('evidence') == _GW_AGENT_OWNER_REF)
-            if not (is_pm_paused or is_owner_allowed):
+            if not (is_pm_paused or is_repository_paused or is_owner_allowed):
                 raise ValueError('gw-agent requires the exact paused or Owner-authorized entry')
         if date.fromisoformat(worker['decided_at']).isoformat() != worker['decided_at']:
             raise ValueError('invalid decision date')
