@@ -78,7 +78,7 @@ class HumanAcceptance:
     accepted: bool
     project: str
     head: str
-    authorized: bool = True
+    authorized: bool = False
 
 
 @dataclass(frozen=True)

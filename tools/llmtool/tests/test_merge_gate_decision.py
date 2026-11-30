@@ -484,14 +484,44 @@ class NotTestedAndAcceptanceTests(unittest.TestCase):
             MergeGateDecision(allowed=True, code=MERGE_ALLOWED),
         )
 
+    def test_manual_not_tested_refuses_omitted_authorization(self):
+        decision = decide_merge_gate(
+            merge_kind=MERGE_KIND_MANUAL,
+            project=PROJECT_A,
+            head=HEAD_A,
+            formal_pass=_valid_pass(),
+            configured_checks=(),
+            required_checks=(),
+            not_tested=NotTestedStatus(
+                active=True,
+                scope='docs',
+                reason='zero automated checks configured',
+            ),
+            human_acceptance=HumanAcceptance(
+                accepted=True,
+                project=PROJECT_A,
+                head=HEAD_A,
+            ),
+        )
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.code, 'HUMAN_ACCEPTANCE_UNAUTHORIZED')
+
     def test_manual_not_tested_requires_valid_bound_human_acceptance(self):
         cases = (
             (None, 'HUMAN_ACCEPTANCE_MISSING', None),
             ('accepted', 'HUMAN_ACCEPTANCE_INVALID', 'accepted'),
             (HumanAcceptance(accepted=False, project=PROJECT_A, head=HEAD_A),
              'HUMAN_ACCEPTANCE_NOT_ACCEPTED', None),
+            (HumanAcceptance(accepted=True, project=PROJECT_A, head=HEAD_A),
+             'HUMAN_ACCEPTANCE_UNAUTHORIZED', None),
             (_valid_acceptance(authorized=False),
              'HUMAN_ACCEPTANCE_UNAUTHORIZED', None),
+            (_valid_acceptance(authorized=None),
+             'HUMAN_ACCEPTANCE_UNAUTHORIZED', None),
+            (_valid_acceptance(authorized=1),
+             'HUMAN_ACCEPTANCE_UNAUTHORIZED', None),
+            (_valid_acceptance(authorized='true'),
+             'HUMAN_ACCEPTANCE_UNAUTHORIZED', 'true'),
             (_valid_acceptance(project=PROJECT_B),
              'HUMAN_ACCEPTANCE_PROJECT_MISMATCH', PROJECT_B),
             (_valid_acceptance(head=HEAD_B),
