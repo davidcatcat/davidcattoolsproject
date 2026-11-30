@@ -10,7 +10,6 @@ and it performs no Git, network or filesystem access.
 """
 
 from dataclasses import dataclass
-from typing import Optional
 
 
 class TaskBindingError(Exception):
@@ -22,7 +21,7 @@ class TaskBindingError(Exception):
 @dataclass(frozen=True)
 class DeveloperBranchBinding:
     developer_branch: str
-    branch_prefix: Optional[str]
+    branch_prefix: str | None
 
 
 def _is_non_empty_string(value):
