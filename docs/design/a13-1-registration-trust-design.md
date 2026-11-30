@@ -31,8 +31,15 @@ Reading rules:
   and with which code, is in [section 6](#6-negative-cases-and-refusal-codes).
 - Open questions (`O1` to `O12`) are in [section 7](#7-open-questions).
 - A real write to an external repository or to GitHub needs separate Owner
-  authorization. Registration, migration, a trust file and a policy value
-  never supply it. The form of that record is open (O5).
+  or user authorization. Registration, migration, a trust file and a policy
+  value never supply it. Under O5 (decided), that authorization is a
+  per-user local authorization record, created only by an explicit
+  interactive confirmation from the human user, bound to one project ID,
+  the digest of that project trust record and named operation classes
+  (branch push, PR write, issue write and merge as separate classes); it
+  lapses when the project trust record changes or the user revokes it,
+  with no fixed time limit; for this repository the PM-relayed Owner record
+  stays the Owner channel.
 
 ## 2. Project registry
 
@@ -459,7 +466,7 @@ may leave only the orphan or temporary file of section 2.3.
 | N14 | Root fails the existing file or overlap rules within one project | `TRUST_PATH_INVALID` or `TRUST_PATHS_OVERLAP` (E) |
 | N15 | `ProjectContext` rejects the mapping (under O1 decided, `ProjectContext` adopts the `trust.py` root relation) | `PROJECT_CONTEXT_INVALID` (E) |
 | N16 | Operation's permission is `false` or the operation has no defined permission | `PROJECT_PERMISSION_DENIED` (P) |
-| N17 | Real external write without verifiable Owner authorization; currently each one (O5) | `PROJECT_EXTERNAL_WRITE_UNAUTHORIZED` (P) |
+| N17 | Real external write without a valid, unrevoked local authorization record matching the project ID, current trust-record digest and operation class (or, for this repository, the PM-relayed Owner record) (O5 decided) | `PROJECT_EXTERNAL_WRITE_UNAUTHORIZED` (P) |
 | N18 | Pull request base or merge target differs from `target_branch` | `PROJECT_TARGET_BRANCH_MISMATCH` (P) |
 | N19 | Operation needs an approval reference or CI evidence that is not configured, or a validation policy that is not designed | `PROJECT_POLICY_UNCONFIGURED` (P) |
 | N20 | Request to update, re-validate or unregister a project, or to roll back a migration (O7) | `PROJECT_OPERATION_UNSUPPORTED` (P) |
@@ -500,7 +507,7 @@ refusal.
 | O2 | Are device numbers stable across reboot and remount on each supported platform? | A mismatch refuses (N22) |
 | O3 | May identity results be cached or local mutations run offline, and how is the interval between check and remote write closed? | No cache or offline mutation, and no offline legacy operation once a project is registered (N24); the interval, also after the legacy separation check, is an unclosed risk that must be decided before external writes are enabled |
 | O4 | Which local Git settings can redirect transport despite matching URLs, and how are they excluded? | External writes stay refused |
-| O5 | What record proves Owner authorization for an external write, and its scope and expiry? | Refused (N17) |
+| O5 | **Decided** (section 1): a per-user local authorization record, created only by an explicit interactive confirmation from the human user, bound to one project ID, the digest of that project trust record and named operation classes (branch push, PR write, issue write and merge as separate classes); it lapses when the project trust record changes or the user revokes it, with no fixed time limit; for this repository the PM-relayed Owner record stays the Owner channel. Ruling: [issuecomment-7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781) | Missing, revoked or stale authorization record refuses (N17) |
 | O6 | **Decided** (sections 4.2, 4.3): each project has a `checks` list, which may be empty; every entry is required in v1 (no optional checks); each entry has a unique `name` and a `mode` (`local`, `github` or `remote`) and exactly one of a `command` (an argument list, no shell, for `local` or `remote`) or a GitHub check-run name (for `github`); `ci_trust` is required only when a `github` check exists and must name a trusted workflow for each such check; the rule of at least one code check and one docs check stays for the legacy self-development project only; manual acceptance is never a check entry but a separate record per project and head; an empty list means `NOT_TESTED` per head and automatic merge is prohibited. Ruling: [issuecomment-7276861852](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7276861852) | Missing required `ci_trust` or unconfigured policy refuses (N19); empty `checks` list yields `NOT_TESTED` per head and prohibits automatic merge |
 | O7 | Design of trust update and re-validation, unregistration, key reuse and migration rollback | Refused (N20); stale or mismatched projects stay refused |
 | O8 | **Answered** (section 5.1): inventory of `trust.load_trust` callers, embedded `_load_trust` copies and allowlisted built-in anchors (`tools/safe-git` is outside `test_owner_literal_guard.py`) | Registration and migration refused (N33) |
