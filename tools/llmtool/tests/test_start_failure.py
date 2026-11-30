@@ -13,11 +13,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from llmtool import review_repair, start_failure
+from llmtool import developer_routes, review_repair, start_failure
 from llmtool.developer_routes import ClaudeRoute, RouteError, base as route_base
 from llmtool.task_submission_cli import _validate_repair_packet
 from llmtool.errors import LLMToolError
 
+ROUTE_CONFIG_FILE = Path(__file__).resolve().parents[1] / 'developer-routes.json'
 D6 = 'executor-start-retry'
 SOURCE = 'a' * 40
 HEAD = 'c' * 40
@@ -264,8 +265,21 @@ class RunRouteConfirmsPreSpawnCodesTests(unittest.TestCase):
         self.assertEqual(self._run({'executable': '/usr/bin/true',
                                     'config_dir': 'relative-dir'}),
                          'CLAUDE_CONFIG_INVALID')
-        with patch.dict(os.environ, {'HOME': 'relative-home'}):
+        # #2793: request validation loads the default route config, which
+        # refuses a relative HOME first. That load is isolated here so the
+        # later Claude environment check is the one under test.
+        shipped = developer_routes.load_route_config(ROUTE_CONFIG_FILE)
+        with patch.object(developer_routes, 'load_route_config',
+                          return_value=shipped) as load, \
+                patch.dict(os.environ, {'HOME': 'relative-home'}):
             self.assertEqual(self._run(config), 'CLAUDE_ENV_INVALID')
+        load.assert_called_once_with()
+
+    def test_relative_home_with_default_loader_is_refused_before_the_runner(self):
+        # #2793: the real default loader refuses, with no fallback.
+        with patch.dict(os.environ, {'HOME': 'relative-home'}):
+            self.assertEqual(self._run({'executable': '/usr/bin/true'}),
+                             'ROUTE_CONFIG_UNAVAILABLE')
 
 
 def sha256_text(text):
