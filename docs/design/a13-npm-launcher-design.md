@@ -68,7 +68,7 @@ Record shape and failure:
 - No install hook is needed, and the per-user install record is optional. Whether read from the packed manifest and package metadata or from an optional per-user install record, the installation metadata mapping is passed to `decide_install_mode()` and the identity mapping to `check_artifact_identity()`. The identity fields are not added to the decision mapping, because `decide_install_mode()` refuses unknown fields, and the decision fields are not added to the identity mapping, because `check_artifact_identity()` requires exactly its three fields.
 - If an optional per-user install record is present, it is stored per user under the user state area already used by the core, alongside or beside the existing approved-install pin described in the A13.4 note. The exact filename is an open question. It is outside the npm package tree and outside any repository.
 - The metadata and any optional record carry no Owner-specific GitHub account, repository, task identifier, or policy decision.
-- A missing, unreadable, malformed, or mismatching manifest or record fails closed with a distinguishable refusal. It is never treated as fresh, approved, or equivalent to a source checkout.
+- A missing, unreadable, malformed, or mismatching packed manifest fails closed with a distinguishable refusal. Absence of the optional per-user install record is allowed, and when present, an unreadable, malformed, or mismatching record fails closed with a distinguishable refusal. Neither case is ever treated as fresh, approved, or equivalent to a source checkout.
 
 Relationships to existing code, proposed only:
 
