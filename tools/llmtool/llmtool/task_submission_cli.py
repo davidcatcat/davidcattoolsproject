@@ -1122,6 +1122,9 @@ def add_task_submission_parsers(actions):
                          help='merged integration PR containing the reviewed head')
     advance.add_argument('--reviewer-session-done', action='store_true',
                          help='record REVIEW_BLOCKED when the dispatched Reviewer has ended without a verdict')
+    advance.add_argument('--plan', action='store_true',
+                         help=('read-only: print the step the next advance would take, with '
+                               'the same other options, and stop; advisory only'))
     advance.add_argument('--pm-session',
                          help=('caller PM session (native UUID or pm- ID); default: '
                                'CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID'))
@@ -2690,8 +2693,11 @@ def run_task_advance(args, *, store=None, **adapters):
     """Thin CLI adapter for one idempotent Task advancement step.
 
     #1124: the caller's PM session must own the Task before advance runs.
+
+    #1019: ``--plan`` passes the same caller and PENDING checks, then only
+    prints the step task_advance.plan_advance reports; it writes nothing.
     """
-    from .task_advance import advance
+    from .task_advance import advance, plan_advance
     from . import pm_caller
     owner_acceptance = getattr(args, 'owner_acceptance', None)
     if owner_acceptance is not None and not getattr(args, 'merge', False):
@@ -2729,13 +2735,19 @@ def run_task_advance(args, *, store=None, **adapters):
         adapters = dict(adapters, owner_exception=owner_exception)
     if executor_task is not None:
         adapters = dict(adapters, executor_task=executor_task)
+    plan = getattr(args, 'plan', False)
+    step_call = plan_advance if plan else advance
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
-        result = advance(task_id=args.task_id, store=store,
+        result = step_call(task_id=args.task_id, store=store,
             pr_number=getattr(args, 'pr', None),
             integration_pr=getattr(args, 'integration_pr', None),
             merge=getattr(args, 'merge', False),
             reviewer_session_done=getattr(args, 'reviewer_session_done', False), **adapters)
+    if plan:
+        # Nothing ran: no session sweep and no Developer reply read.
+        _print(result)
+        return _advance_exit_code(result)
     if result.get('step') == 'CLOSED':
         from . import gw_agent_sessions
         gw_agent_sessions.sweep_quietly(TaskStore() if store is None else store)
