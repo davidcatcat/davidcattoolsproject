@@ -21,6 +21,11 @@ LENGTH_REPROMPT = (
     'Your previous response was truncated by the output limit. Make one short tool call now; '
     'do not repeat or refer to the truncated response.'
 )
+# #1019: the most bytes of an oversized tool result kept in front of the marker.
+TRUNCATED_RESULT_MAX_BYTES = 4096
+TRUNCATION_MARKER = '\n[TRUNCATED BY GATEWAY: {omitted} bytes omitted]'
+# Bounds the message and tool-name lists of one context_exhausted audit record.
+AUDIT_GROUP_MAX_ENTRIES = 32
 
 SYSTEM_PROMPT = (
     'You are a coding agent working inside one repository directory through the gateway tools '
@@ -110,6 +115,46 @@ def _reason(value: Optional[str]) -> Optional[str]:
     if value is None:
         return None
     return value if value in ('stop', 'length', 'tool_calls', 'content_filter', 'function_call') else 'other'
+
+
+def _group_shape(group: list[dict]) -> list[dict]:
+    """Role, size and tool names per message. No content: model-chosen text is allow-listed."""
+    known = {schema['function']['name'] for schema in TOOL_SCHEMAS}
+    names = {}
+    shape = []
+    for msg in group:
+        tools = []
+        for call in msg.get('tool_calls') or []:
+            name = call['function']['name']
+            names[call['id']] = name if name in known else 'unknown'
+            tools.append(names[call['id']])
+        role = msg.get('role')
+        if role == 'tool':
+            tools = [names.get(msg.get('tool_call_id'), 'unknown')]
+        shape.append({'role': role if role in ('system', 'user', 'assistant', 'tool') else 'other',
+                      'bytes': len(canonical(msg)), 'tools': tools[:AUDIT_GROUP_MAX_ENTRIES]})
+    return shape
+
+
+def _truncate_results(group: list[dict], limit: int) -> tuple[list[dict], int, int]:
+    """A copy of group with each tool result cut to limit bytes plus the marker, where that is shorter.
+
+    Returns the copy, the number of results cut and the total bytes omitted.
+    """
+    out, count, total = [], 0, 0
+    for msg in group:
+        if msg.get('role') == 'tool':
+            raw = msg['content'].encode('utf-8')
+            # 'ignore' drops a character split by the cut, so it counts as omitted.
+            kept = raw[:limit].decode('utf-8', 'ignore')
+            omitted = len(raw) - len(kept.encode('utf-8'))
+            content = kept + TRUNCATION_MARKER.format(omitted=omitted)
+            if len(content.encode('utf-8')) < len(raw):
+                msg = dict(msg, content=content)
+                count += 1
+                total += omitted
+        out.append(msg)
+    return out, count, total
 
 
 class BudgetExceeded(Exception):
@@ -206,8 +251,45 @@ class AgentLoop:
             self.audit.append('compaction', turn=self.turns, removed_messages=removed_msgs,
                               summary_bytes=len(text.encode('utf-8')), summary_sha256=sha256_hex(text),
                               redactions=redactions)
-        if not self._fits(max_tokens):
+        if not self._fits(max_tokens) and not self._shrink_newest_results(max_tokens):
+            self._audit_exhausted(max_tokens)
             raise BudgetExceeded('CONTEXT_EXHAUSTED')
+
+    def _shrink_newest_results(self, max_tokens: int) -> bool:
+        """Cut the newest group's tool results until the request fits.
+
+        The history changes only on success. False means that cutting tool
+        results cannot make the request fit.
+        """
+        groups = self.hist['groups']
+        if not groups:
+            return False
+        original = groups[-1]
+        limit = TRUNCATED_RESULT_MAX_BYTES
+        while True:
+            trial, count, omitted = _truncate_results(original, limit)
+            if count:
+                groups[-1] = trial
+                if self._fits(max_tokens):
+                    # The audit log allow-lists record types; ``event`` names this kind of compaction.
+                    self.audit.append('compaction', event='tool_result_truncated', turn=self.turns,
+                                      truncated_results=count, omitted_bytes=omitted, kept_bytes_limit=limit)
+                    return True
+                groups[-1] = original
+            if limit == 0:
+                return False
+            limit //= 2
+
+    def _audit_exhausted(self, max_tokens: int) -> None:
+        """Make the failing turn observable: sizes, roles and tool names, never content."""
+        groups = self.hist['groups']
+        newest = groups[-1] if groups else []
+        self.audit.append('compaction', event='context_exhausted', turn=self.turns,
+                          context_cap_tokens=self.profile.context_cap_tokens, max_output_tokens=max_tokens,
+                          request_estimate_tokens=self._estimate(canonical(self._body(max_tokens))),
+                          group_count=len(groups), newest_group_bytes=len(canonical(newest)),
+                          newest_group_messages=len(newest),
+                          newest_group=_group_shape(newest[:AUDIT_GROUP_MAX_ENTRIES]))
 
     # -- loop ----------------------------------------------------------------
     def _check_wall(self) -> float:

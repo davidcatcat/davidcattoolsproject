@@ -93,8 +93,15 @@ class BudgetTests(GatewayCase):
 
     def test_context_exhausted(self):
         self.write_profiles(context_cap_tokens=600, max_output_tokens=100)
-        self.assert_budget(self.run_task(), 'CONTEXT_EXHAUSTED')
+        run = self.run_task()
+        self.assert_budget(run, 'CONTEXT_EXHAUSTED')
         self.assertEqual(self.server.requests, [])
+        # #1019: the real audit log accepts the record that explains this end.
+        with open(run[2]) as fh:
+            records = [json.loads(line) for line in fh]
+        [record] = [r for r in records if r.get('event') == 'context_exhausted']
+        self.assertEqual((record['type'], record['group_count'], record['newest_group']),
+                         ('compaction', 0, []))
 
     def test_compaction_keeps_contract_and_findings(self):
         self.write_profiles(context_cap_tokens=5000, max_output_tokens=200)
