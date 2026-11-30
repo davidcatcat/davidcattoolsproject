@@ -78,8 +78,11 @@ def summarize_github_permissions(results):
 
     Returns :data:`GITHUB_PERMISSIONS_UNVERIFIABLE` when ``results`` is not
     a mapping, when a required probe is missing, when an extra probe name
-    is present, or when a result is ``None`` or not one of the accepted
-    values.
+    is present, when a probe name is not the exact :class:`str` constant,
+    when reading a probe fails, or when a result is ``None`` or not one of
+    the accepted values.  A non-string name that spoofs a required name
+    through ``__hash__`` or ``__eq__`` is refused before any name
+    comparison.
 
     Otherwise returns the result of the first failing probe, inspected in
     the fixed order of :data:`REQUIRED_PROBES`: pull requests, issues,
@@ -95,12 +98,28 @@ def summarize_github_permissions(results):
     if not isinstance(results, Mapping):
         return GITHUB_PERMISSIONS_UNVERIFIABLE
 
-    result_names = set(results.keys())
-    if result_names != set(REQUIRED_PROBES):
+    try:
+        result_names = list(results.keys())
+    except Exception:
+        return GITHUB_PERMISSIONS_UNVERIFIABLE
+
+    # Require exact built-in ``str`` names before any comparison: a
+    # non-string key could spoof a required name through ``__hash__`` and
+    # ``__eq__`` while the real name is absent.
+    if any(type(name) is not str for name in result_names):
+        return GITHUB_PERMISSIONS_UNVERIFIABLE
+    if len(result_names) != len(REQUIRED_PROBES):
+        return GITHUB_PERMISSIONS_UNVERIFIABLE
+    if set(result_names) != set(REQUIRED_PROBES):
         return GITHUB_PERMISSIONS_UNVERIFIABLE
 
     accepted_values = PERMISSION_REFUSAL_CODES | {PASS}
-    captured = [results.get(probe) for probe in REQUIRED_PROBES]
+    captured = []
+    for probe in REQUIRED_PROBES:
+        try:
+            captured.append(results[probe])
+        except Exception:
+            return GITHUB_PERMISSIONS_UNVERIFIABLE
 
     for value in captured:
         # Require an exact built-in ``str`` and a known code before any

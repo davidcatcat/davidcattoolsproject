@@ -139,6 +139,51 @@ class SummarizeGithubPermissionsTests(unittest.TestCase):
             GITHUB_PERMISSIONS_UNVERIFIABLE,
         )
 
+    def test_non_string_probe_name_spoofing_a_required_name_is_refused(self):
+        class _SpoofedName:
+            def __init__(self, name):
+                self._name = name
+
+            def __hash__(self):
+                return hash(self._name)
+
+            def __eq__(self, other):
+                return other == self._name
+
+        for probe in REQUIRED_PROBES:
+            with self.subTest(probe=probe):
+                results = _all_pass()
+                del results[probe]
+                results[_SpoofedName(probe)] = PASS
+                self.assertEqual(
+                    summarize_github_permissions(results),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE,
+                )
+
+    def test_mapping_read_failure_is_unverifiable(self):
+        class _RaisingMapping(Mapping):
+            def __init__(self, probe):
+                self._probe = probe
+                self._values = _all_pass()
+
+            def __getitem__(self, key):
+                if key == self._probe:
+                    raise RuntimeError("probe result unavailable")
+                return self._values[key]
+
+            def __iter__(self):
+                return iter(self._values)
+
+            def __len__(self):
+                return len(self._values)
+
+        for probe in REQUIRED_PROBES:
+            with self.subTest(probe=probe):
+                self.assertEqual(
+                    summarize_github_permissions(_RaisingMapping(probe)),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE,
+                )
+
     def test_non_mapping_input_is_unverifiable(self):
         for results in (None, [], (), "", 42, True):
             with self.subTest(results=results):
