@@ -46,7 +46,15 @@ class SelectInterpreterTests(unittest.TestCase):
         self.assertRefusal([], lp.NO_CANDIDATE)
 
     def test_unreadable_observation_refuses_with_its_own_code(self):
-        for version in (None, "", "python", "3", "not-a-version"):
+        for version in (
+            None,
+            "",
+            "python",
+            "3",
+            "not-a-version",
+            "3.9.invalid",
+            "3.9.18rc1",
+        ):
             with self.subTest(version=version):
                 self.assertRefusal(
                     [candidate("/synthetic/python-unreadable", version)],

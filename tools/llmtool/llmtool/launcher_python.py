@@ -46,10 +46,13 @@ def _major_minor(version: Optional[str]):
     parts = text.split(".")
     if len(parts) < 2:
         return None
+    if not all(part.isdigit() for part in parts):
+        return None
     try:
-        return int(parts[0]), int(parts[1])
+        numbers = [int(part) for part in parts]
     except ValueError:
         return None
+    return numbers[0], numbers[1]
 
 
 def select_interpreter(candidates: Iterable[Candidate]) -> Candidate:
