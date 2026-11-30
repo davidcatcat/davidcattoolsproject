@@ -16,7 +16,8 @@ formal PM-relayed Owner record
 - A13.0 (this note): define the execution modes, the conceptual evidence
   binding, the runner-kind / execution-mode boundary, and the 2026-11-28
   validation/merge policy alignment.
-- A13.2: implement the mode interface and make the GitHub pre-PR selection.
+- A13.2: implement the mode interface; the GitHub pre-PR selection is
+  decided (see the GitHub pre-PR timing constraint section below).
 - Effective date: the 2026-11-28 revision takes effect for implementation only
   after formal review. Nothing here claims implementation, runtime validation,
   or exit closure, or introduces any new product decision, interface, or scope
@@ -35,7 +36,8 @@ formal PM-relayed Owner record
   `remote`), no mode inference and no silent fallback, no cross-mode
   substitution, the runner-kind / execution-mode boundary, all evidence binding
   and failure rules, existing self-development gates and security policy,
-  historical evidence, and the open GitHub pre-PR timing decision.
+  historical evidence, and the GitHub pre-PR timing decision (now decided;
+  see the GitHub pre-PR timing constraint section).
 
 ## Execution modes (explicit per automated check)
 
@@ -107,7 +109,7 @@ carries no mode and no evidence, and it must not acquire either. A
 The mode/evidence boundary defined here is what A13.2 builds around the
 existing profile.
 
-## GitHub pre-PR timing constraint (open)
+## GitHub pre-PR timing constraint (decided)
 
 - Branch CI could, where available, prove exact-head evidence before a PR
   exists: the pushed head is the committed push itself, so a pre-PR run can
@@ -118,9 +120,12 @@ existing profile.
   design (which PR event counts, which ref it attests, how the pre-PR state
   is reconciled).
 
-The decision remains open and belongs to A13.2. This note assumes no
-workflow file, no hosted CI configuration, and no external repository
-operation.
+**Decided:** for #2793, the pre-PR test is the remote mode (the EC2 remote
+test); GitHub CI is a PR-stage gate only; the pre-PR GitHub run option is
+closed, so no workflow change and no grant are needed. Ruling:
+[#1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781).
+This note assumes no workflow file, no hosted CI configuration, and no
+external repository operation.
 
 ## Gates for this note
 
