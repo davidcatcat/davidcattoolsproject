@@ -15,7 +15,7 @@ from unittest import mock
 
 import test_task_store
 from llmtool import (codex_direct_developer, review_repair,
-                     review_repair_recovery as rec, task_advance,
+                     review_repair_recovery as rec, task_advance, task_completion,
                      task_store as task_store_module, task_submission_cli,
                      worker_availability, worker_dispatch)
 from llmtool.errors import LLMToolError
@@ -157,6 +157,36 @@ def _advance_patches(stack):
     return stack
 
 
+def _chain_check_doubles(stack, store, earlier_repair_id, *, source_sha):
+    """#1019: the Task, main and repository reads of advance's repair chain check.
+
+    The earlier UNKNOWN claim's repair Task has no Developer result, and the
+    D6 head differs from its claim head only by clean main merges, so it made no
+    commit. The chain check itself is real.
+    """
+    real_get = store.get
+
+    def get(task_id):
+        if task_id == earlier_repair_id:
+            return {'task_id': earlier_repair_id, 'developer': None}
+        return real_get(task_id)
+
+    registration = types.SimpleNamespace(
+        root='/d6', branch='branch', source_sha=source_sha, result_sha=EC2_HEAD)
+    stack.enter_context(mock.patch.object(store, 'get', side_effect=get))
+    for name, value in (
+            ('read_authenticated_main_sha', 'c' * 40),
+            ('ensure_main_commit', True),
+            ('_reject_legacy_grafts', None),
+            ('read_d6_registration', registration),
+            ('_is_ancestor', True)):
+        stack.enter_context(mock.patch.object(
+            task_completion, name, return_value=value))
+    stack.enter_context(mock.patch.object(
+        task_completion, '_developer_tip',
+        side_effect=lambda root, start, head, trusted=None: start))
+
+
 class RecoverEc2ClaimTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -279,6 +309,9 @@ class RecoverEc2ClaimTests(unittest.TestCase):
         delegated = []
         with contextlib.ExitStack() as stack:
             _advance_patches(stack)
+            _chain_check_doubles(
+                stack, self.store, self.claim['repair_task_id'],
+                source_sha=saved['developer']['source_sha'])
             stack.enter_context(mock.patch.object(
                 task_advance, '_pr_snapshot',
                 return_value={'number': PR, 'state': 'open', 'head': {'sha': EC2_HEAD}}))
