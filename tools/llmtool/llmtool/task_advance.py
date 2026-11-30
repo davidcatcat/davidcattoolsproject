@@ -1531,7 +1531,7 @@ def _remote_test_failure_details(receipt, executor_task, d6_root):
 
 def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, related,
                       run, fail_code, github_get, repair_review_call,
-                      job_log_fetch=None, profile=_UNSET):
+                      job_log_fetch=None, profile=_UNSET, plan=False):
     """#1502 WP-D D11: route one completed exact-head required check that did not pass.
 
     Return (step, codes, result), or None when the conclusion keeps today's
@@ -1610,6 +1610,12 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
     profile = (record.get('developer') or {}).get('provider_profile')
     if profile in ('codex', 'claude') and shutil.which(profile) is None:
         return 'RUNTIME_NOT_ON_PATH', ['RUNTIME_NOT_ON_PATH'], None
+    if plan:
+        # #1019: a repair would start here; a lineage that bars it refuses.
+        planned = _plan_action(record, 'REPAIR_REVIEW', [])
+        if planned['step'] == 'REFUSED':
+            return 'REFUSED', planned['codes'], None
+        return 'CI_FAILED', [], None
     shard_job_ids = (_failed_linux_shard_job_ids(run, head, github_get)
                      if conclusion == 'failure' and run.get('name') == linux_check else [])
     excerpt, failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable = (
@@ -2652,7 +2658,12 @@ def _owner_acceptance_code(url, number, head, github_get, *, carry_out=None):
 
 def _merge_once(*, store, record, number, head, pr, events, github_get,
                 gh_runner, root, owner_acceptance=None, owner_exception=None,
-                sleep_fn=None, sleep=None, profile=_UNSET):
+                sleep_fn=None, sleep=None, profile=_UNSET, plan=False):
+    """Run every merge gate, then label, or claim and merge, one exact PR head.
+
+    plan (#1019) runs the same gates and returns the step before any label,
+    claim, merge, comment or TaskStore write.
+    """
     _sleep = time.sleep if sleep_fn is None and sleep is None else (sleep_fn if sleep_fn is not None else sleep)
     try:
         resolved_profile = _resolve_ci_profile(profile)
@@ -2678,7 +2689,8 @@ def _merge_once(*, store, record, number, head, pr, events, github_get,
         prior = record.get('merge_attempt')
         if type(prior) is dict:
             return _reconcile_exception_merge(store, record, number, head, pr, prior,
-                                              owner_exception, github_get)
+                                              owner_exception, github_get,
+                                              **({'plan': True} if plan else {}))
     if pr.get('mergeable') is None:
         # GitHub may still be computing mergeability.
         for _ in range(3):
@@ -2795,6 +2807,9 @@ def _merge_once(*, store, record, number, head, pr, events, github_get,
         if has_mac_ci is None:
             return _merge_refusal('MERGE_LABELS_UNAVAILABLE')
         if not has_mac_ci:
+            if plan:
+                return {'step': 'WAITING_CI', 'codes': [],
+                        'result': {'pr': number, 'head': head}}
             try:
                 labeled = gh_runner(root, ['pr', 'edit', str(number), '--add-label', 'mac-ci'])
             except Exception:
@@ -2814,6 +2829,9 @@ def _merge_once(*, store, record, number, head, pr, events, github_get,
             return _merge_refusal('MERGE_ALREADY_CLAIMED')
         if (current_pr.get('state') != 'open' or current_pr.get('merged') is not False):
             return _merge_refusal('MERGE_ALREADY_CLAIMED')
+    if plan:
+        # Every gate passed: a real advance claims and merges from here.
+        return {'step': 'MERGED', 'codes': [], 'result': None}
     claimed_at_time = datetime.now(timezone.utc)
     claimed_at = claimed_at_time.isoformat(timespec='microseconds').replace('+00:00', 'Z')
     if prior is not None and claimed_at == prior.get('claimed_at'):
@@ -2915,7 +2933,7 @@ def _merge_once(*, store, record, number, head, pr, events, github_get,
 
 
 def _reconcile_exception_merge(store, record, number, head, pr, prior, owner_exception,
-                              github_get):
+                              github_get, *, plan=False):
     """Reconcile an owner-exception merge (#1519); no merge, label or comment is sent."""
     if prior.get('pr') != number or prior.get('head_sha') != head:
         return _merge_refusal('MERGE_CONFLICTING_PR')
@@ -2933,6 +2951,8 @@ def _reconcile_exception_merge(store, record, number, head, pr, prior, owner_exc
         return _merge_refusal(v_code)
     if type(v_evidence) is not dict or v_evidence.get('head') != head:
         return _merge_refusal('OWNER_EXCEPTION_SHA_MISMATCH')
+    if plan:
+        return {'step': 'MERGED', 'codes': ['MERGE_RECONCILED'], 'result': None}
     review_exception = {
         'type': owner_exception_mod.EXCEPTION_TYPE,
         'url': owner_exception,
@@ -5945,7 +5965,8 @@ def _lineage_after_merge(result, store, task_id, record, *, merged_now=False):
     return result
 
 
-def _recorded_merge_lineage_close(record, store, task_id, pr_number, github_get):
+def _recorded_merge_lineage_close(record, store, task_id, pr_number, github_get, *,
+                                  plan=False):
     """#2491: close an OPEN lineage member whose merge advance already recorded.
 
     A PR merged outside `advance --merge` gets its GITHUB merge event when
@@ -5974,6 +5995,8 @@ def _recorded_merge_lineage_close(record, store, task_id, pr_number, github_get)
             pr.get('merged') is not True or type(head) is not dict or
             head.get('sha') != published.get('head_sha')):
         return None
+    if plan:
+        return {'step': 'CLOSED', 'codes': []}
     return _lineage_after_merge(
         {'task_id': task_id, 'step': 'CLOSED', 'result': {'pr': number, 'recorded_merge': True},
          'next': 'CLOSED', 'codes': [], 'acked': []}, store, task_id, record)
@@ -5995,7 +6018,7 @@ def _repair_has_result(developer):
                  developer.get('artifact') == ''))
 
 
-def _repair_chain_refusal(record, store, executor_task, d6):
+def _repair_chain_refusal(record, store, executor_task, d6, *, main_commit_call=None):
     """#1019: completion's repair chain check, applied before advance dispatches.
 
     Return None, or the code to refuse with. A dirty D6 refuses when the latest
@@ -6007,7 +6030,8 @@ def _repair_chain_refusal(record, store, executor_task, d6):
     also asked for the last repair against the observed head, which PUBLISH
     would otherwise record first. A claimed (new or recovered) repair is not yet
     part of the chain and is never judged as having moved the head. Any doubt
-    refuses. Writes no Task record.
+    refuses. Writes no Task record. main_commit_call replaces
+    task_completion.ensure_main_commit (#1019: a plan never fetches).
     """
     developer = record.get('developer')
     if (type(developer) is not dict or developer.get('state') != 'DEVELOPER_RESPONDED' or
@@ -6059,7 +6083,7 @@ def _repair_chain_refusal(record, store, executor_task, d6):
         if not moved:
             return None
         main_sha = task_completion.read_authenticated_main_sha()
-        task_completion.ensure_main_commit(root, main_sha)
+        (main_commit_call or task_completion.ensure_main_commit)(root, main_sha)
         # A graft file could rewrite the parents the chain check trusts.
         task_completion._reject_legacy_grafts(root)
         # The completion check refuses any CLAIMED claim, which this step may be
@@ -6230,6 +6254,132 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
         return _ack_lineage_events(result, store, task_id, ack_context)
 
 
+# #1019: read-only plan mode (`task advance --plan`). The plan runs the same
+# _advance_step decision with plan=True and stops before the first side effect.
+PLAN_ACTION_BLOCKED = 'PLAN_ACTION_BLOCKED'
+PLAN_REQUIRES_GIT_FETCH = 'PLAN_REQUIRES_GIT_FETCH'
+# The only git and gh commands a plan may run; every other one stops it.
+_PLAN_GIT_READS = frozenset(('cat-file', 'rev-parse'))
+_PLAN_GH_READS = (['pr', 'list'], ['pr', 'view'])
+# Steps whose real run starts with a side effect right after the decision.
+# (A review repair has read-only checks first, so it stops later.)
+_PLAN_ACTION_STEPS = frozenset((
+    'RUN_REMOTE_TEST', 'DISPATCH_REVIEW', 'RECORD_REVIEW_RESULT', 'RUN_TASK_COMPLETE',
+    'PUBLISH'))
+# Steps the real advance re-checks the Task lineage for before it acts.
+_PLAN_EXTERNAL_STEPS = frozenset((
+    'RUN_REMOTE_TEST', 'DISPATCH_REVIEW', 'REPAIR_REVIEW', 'REPAIR_RETRY', 'PUBLISH'))
+
+
+class _PlanStop(BaseException):
+    """A plan cannot go on without a side effect; it ends the plan with its code.
+
+    A BaseException, so no step's ``except Exception`` turns it into another
+    decision.
+    """
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _plan_blocked(*_args, **_kwargs):
+    """Stands in for every action call and guard of a plan."""
+    raise _PlanStop(PLAN_ACTION_BLOCKED)
+
+
+def _plan_runner(runner, *, gh):
+    """Wrap a git or gh runner so a plan can only read with it."""
+    def run(root, args, *rest, **kwargs):
+        if gh:
+            allowed = list(args[:2]) in _PLAN_GH_READS
+        else:
+            allowed = bool(args) and args[0] in _PLAN_GIT_READS
+        if not allowed:
+            raise _PlanStop(PLAN_REQUIRES_GIT_FETCH
+                            if not gh and list(args[:1]) == ['fetch'] else
+                            PLAN_ACTION_BLOCKED)
+        return runner(root, args, *rest, **kwargs)
+    return run
+
+
+def _plan_main_commit(git_runner):
+    """The plan's ensure_main_commit: require the commit locally, never fetch it.
+
+    A real advance may fetch a missing commit before its artifact-chain
+    precheck; a plan cannot, so it reports that it does not know the step.
+    """
+    def require(root, sha):
+        try:
+            found = git_runner(root, ['cat-file', '-e', f'{sha}^{{commit}}'])
+        except Exception:
+            found = None
+        if getattr(found, 'returncode', 1) != 0:
+            raise _PlanStop(PLAN_REQUIRES_GIT_FETCH)
+        return True
+    return require
+
+
+def _plan_action(record, step, codes):
+    """The plan result for a step a real advance would now act on."""
+    refusal = external_action_refusal(record) if step in _PLAN_EXTERNAL_STEPS else None
+    if refusal is not None:
+        return {'step': 'REFUSED', 'codes': [refusal]}
+    return {'step': step, 'codes': list(codes)}
+
+
+def _plan_unacked(result, _record, _store, _result_head):
+    """The plan's _ack_consumed_events: acknowledge nothing."""
+    return result
+
+
+def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
+                 owner_exception=None, executor_task=None, publish_git_runner=None,
+                 publish_gh_runner=None, merge_gh_runner=None, **options):
+    """Return the step the next real advance would take, without taking it.
+
+    #1019: the same inputs, step decision and artifact-chain precheck as
+    advance. No dispatch, publish, push, merge, claim, acknowledgement, event
+    write or TaskStore write happens, and no advance lease is taken, so a plan
+    never makes a real advance busy. The answer is advisory only: the real
+    advance decides again under its own locks, and an action it starts may
+    still refuse or end in another step. A decision that needs a git fetch is
+    PLAN_UNKNOWN.
+    """
+    def answer(result):
+        codes = result.get('codes')
+        return {'task_id': task_id, 'plan': True, 'advisory': True,
+                'step': result.get('step'),
+                'codes': list(codes) if type(codes) is list else []}
+
+    if owner_acceptance is not None and not merge:
+        return answer(_advance_refused(task_id, 'OWNER_ACCEPTANCE_REQUIRES_MERGE'))
+    if executor_task is not None and (not merge or owner_exception is None):
+        return answer(_advance_refused(task_id,
+                                       'OWNER_EXCEPTION_EXECUTOR_REQUIRES_EXCEPTION'))
+    if owner_exception is not None and not merge:
+        return answer(_advance_refused(task_id, 'OWNER_EXCEPTION_REQUIRES_MERGE'))
+    store = TaskStore() if store is None else store
+    # Every action call is replaced, whatever the caller passed.
+    options.update(dict.fromkeys((
+        'dispatch_review_call', 'repair_review_call', 'record_review_result_call',
+        'relay_verdict_call', 'run_task_complete_call', 'record_github_event_call',
+        'record_result_call'), _plan_blocked))
+    merge_runner = _plan_runner(merge_gh_runner or _publish_run_gh, gh=True)
+    try:
+        result = _advance_step(
+            task_id=task_id, store=store, merge=merge, guard=_plan_blocked, plan=True,
+            ack_context={}, owner_acceptance=owner_acceptance,
+            owner_exception=owner_exception, executor_task=executor_task,
+            publish_git_runner=_plan_runner(publish_git_runner or _publish_run_git,
+                                            gh=False),
+            publish_gh_runner=_plan_runner(publish_gh_runner or _publish_run_gh, gh=True),
+            merge_gh_runner=merge_runner, label_gh_runner=merge_runner, **options)
+    except _PlanStop as stopped:
+        result = {'step': 'PLAN_UNKNOWN', 'codes': [stopped.code]}
+    return answer(result)
+
+
 def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                   merge=False, reviewer_session_done=False, dispatch_review_call,
                   record_review_result_call=None, repair_review_call, relay_verdict_call=None,
@@ -6238,14 +6388,22 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                   record_result_call=None, merge_gh_runner, label_gh_runner=None,
                   owner_acceptance=None, owner_exception=None, executor_task=None,
                   sleep_fn=None, sleep=None, ci_job_log_fetch=None, job_log_fetch=None,
-                  profile=_UNSET, ack_context=None):
+                  profile=_UNSET, ack_context=None, plan=False):
     """One advance step; the caller holds the advance lease and passes guarded runners.
 
     ack_context carries to _ack_remote_test_events, _ack_reviewer_events and
     _ack_lineage_events what this call read at its start, whether it published
     or failed, and the (PR, merge SHA) of a merge it verified and recorded.
+
+    plan (#1019, only from plan_advance, which holds no lease and passes
+    read-only runners) makes the same decision and returns before any side
+    effect.
     """
     ack_context = {} if ack_context is None else ack_context
+    plan_kwargs = {'plan': True} if plan else {}
+    chain_kwargs = ({'main_commit_call': _plan_main_commit(publish_git_runner)}
+                    if plan else {})
+    consume = _plan_unacked if plan else _ack_consumed_events
     if ci_job_log_fetch is None:
         ci_job_log_fetch = job_log_fetch
     # #2793 A13.0 slice 6: resolve the CI profile once per step. None (invalid)
@@ -6273,7 +6431,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # #1502 WP-D D10: refuse before any D6, PR, review or claim read.
         code = _MERGE_LINEAGE_CODES.get(lineage_refusal, 'MERGE_LINEAGE_UNKNOWN')
         refused = dict(_merge_refusal(code), task_id=task_id, next='MERGE_REFUSED', acked=[])
-        if type(lineage) is dict and lineage.get('state') == 'CLOSED':
+        if not plan and type(lineage) is dict and lineage.get('state') == 'CLOSED':
             # D10f2 replay: an already merged, CLOSED member retries a failed roll-up.
             _lineage_after_merge(refused, store, task_id, record)
         return refused
@@ -6291,19 +6449,20 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                                  else github_get)
     ack_context['review_events'] = _review_event_ids(record)
     ack_context['lineage'] = _lineage_ack_start(store, record)
-    recovered =_recorded_merge_lineage_close(record, store, task_id, pr_number, github_get)
+    recovered =_recorded_merge_lineage_close(record, store, task_id, pr_number, github_get,
+                                             **plan_kwargs)
     if recovered is not None:
         return recovered
     if integration_pr is None:
         closed_head = _closed_train_member_head(record, task_id, store)
         if closed_head is not None:
-            return _ack_consumed_events(
+            return consume(
                 {'task_id': task_id, 'step': 'CLOSED', 'result': None,
                  'next': 'CLOSED', 'codes': []}, record, store, closed_head)
     completion_executor = (record.get('completion') or {}).get('executor_task_id')
     if executor_task is not None and type(completion_executor) is str and executor_task != completion_executor:
-        return _ack_consumed_events(_merge_refusal('OWNER_EXCEPTION_EXECUTOR_MISMATCH'),
-                                    record, store, None)
+        return consume(_merge_refusal('OWNER_EXCEPTION_EXECUTOR_MISMATCH'),
+                       record, store, None)
     active_executor = completion_executor or executor_task
     using_executor_task = bool(owner_exception is not None and type(executor_task) is str)
     # #1817 (Codex v995 on PR #1514, CWE-863): an owner-exception merge always
@@ -6365,6 +6524,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                                     git_runner=publish_git_runner)
     if merged is not None:
         merge_number, merge_sha = merged
+        if plan:
+            return {'step': 'CLOSED', 'codes': []}
         import hashlib
         event_id = hashlib.sha256(
             f'GITHUB\0merge\0{merge_number}\0{merge_sha}'.encode()).hexdigest()[:32]
@@ -6394,7 +6555,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             if type(executor_task) is not str or not executor_task:
                 # #1817: no completion executor and no --executor-task; the
                 # executor identity cannot be established, so nothing merges.
-                return _ack_consumed_events(
+                return consume(
                     _merge_refusal('OWNER_EXCEPTION_EXECUTOR_UNKNOWN'),
                     record, store, None)
             if (type(d6) is not dict or d6.get('state') == 'D6_BINDING_UNAVAILABLE' or
@@ -6404,19 +6565,19 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     d6.get('dirty') is True or d6.get('state') == 'DIRTY' or
                     type(d6.get('result_head')) is not str or
                     d6.get('recorded_result_head') != d6.get('result_head')):
-                return _ack_consumed_events(
+                return consume(
                     _merge_refusal('OWNER_EXCEPTION_EXECUTOR_INVALID'),
                     record, store,
                     d6.get('result_head') if type(d6) is dict and type(d6.get('result_head')) is str else None)
         if type(d6) is not dict or type(d6.get('result_head')) is not str:
-            return _ack_consumed_events(_merge_refusal('MERGE_D6_UNAVAILABLE'),
-                                        record, store, None)
+            return consume(_merge_refusal('MERGE_D6_UNAVAILABLE'),
+                           record, store, None)
         if d6.get('dirty') is True or d6.get('state') == 'DIRTY':
-            return _ack_consumed_events(_merge_refusal('MERGE_D6_NOT_CLEAN'),
-                                        record, store, d6['result_head'])
+            return consume(_merge_refusal('MERGE_D6_NOT_CLEAN'),
+                           record, store, d6['result_head'])
         if d6.get('recorded_result_head') != d6['result_head']:
-            return _ack_consumed_events(_merge_refusal('MERGE_STALE_HEAD'),
-                                        record, store, d6['result_head'])
+            return consume(_merge_refusal('MERGE_STALE_HEAD'),
+                           record, store, d6['result_head'])
         replay = _stored_merge_replay(record, number, d6['result_head'], pr)
         if replay is not None:
             # A stored MERGED attempt whose PR GitHub reports merged at that head:
@@ -6424,14 +6585,15 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # a close that failed after the merge (e.g. LINEAGE_LOCK_BUSY) can be
             # retried. lineage_close_merged is idempotent.
             replay.update(task_id=task_id, next=replay['step'])
-            _lineage_after_merge(replay, store, task_id, record)
-            return _ack_consumed_events(replay, record, store, d6['result_head'])
+            if not plan:
+                _lineage_after_merge(replay, store, task_id, record)
+            return consume(replay, record, store, d6['result_head'])
         merge_result = _merge_once(store=store, record=record, number=number,
             head=d6['result_head'], pr=pr, events=related['events'], github_get=get,
             gh_runner=_publish_run_gh if merge_gh_runner is None else merge_gh_runner,
             root=d6.get('root') or cwd or os.getcwd(), owner_acceptance=owner_acceptance,
             owner_exception=owner_exception,
-            sleep_fn=sleep_fn, sleep=sleep, profile=ci)
+            sleep_fn=sleep_fn, sleep=sleep, profile=ci, **plan_kwargs)
         if (owner_exception is None and type(number) is int and ci is not None and
                 merge_result.get('step') == 'MERGE_REFUSED' and
                 merge_result.get('codes') == ['MERGE_CHECKS_NOT_GREEN']):
@@ -6439,7 +6601,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             mac_run = _newest_check_run(d6['result_head'], ci.macos_check, get)
             # #1019: an invalid repair chain dispatches no repair.
             chain_code = (None if mac_run is None else
-                          _repair_chain_refusal(record, store, executor_task, d6))
+                          _repair_chain_refusal(record, store, executor_task, d6,
+                                                **chain_kwargs))
             if chain_code is not None:
                 ack_context['failed'] = True
                 merge_result = dict(merge_result,
@@ -6450,24 +6613,24 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                           executor_task=executor_task, number=number, d6=d6,
                           related=related, run=mac_run, fail_code='MAC_CI_FAILED',
                           github_get=get, repair_review_call=repair_review_call,
-                          job_log_fetch=ci_job_log_fetch, profile=ci))
+                          job_log_fetch=ci_job_log_fetch, profile=ci, **plan_kwargs))
             if routed is not None:
                 if _ci_route_refused(routed):
                     ack_context['failed'] = True
                 merge_result = {'step': routed[0], 'codes': list(routed[1]),
                                 'result': routed[2]}
         merge_result.update(task_id=task_id, next=merge_result['step'])
-        if merge_result.get('step') == 'MERGED':
+        if not plan and merge_result.get('step') == 'MERGED':
             _lineage_after_merge(merge_result, store, task_id, record, merged_now=True)
-        return _ack_consumed_events(merge_result, record, store, d6['result_head'])
+        return consume(merge_result, record, store, d6['result_head'])
     if type(d6) is dict and d6.get('state') == 'D6_BINDING_UNAVAILABLE':
         code = d6.get('code') if type(d6.get('code')) is str else 'D6_BINDING_UNAVAILABLE'
-        return _ack_consumed_events(
+        return consume(
             {'task_id': task_id, 'step': 'D6_BINDING_UNAVAILABLE', 'result': None,
              'next': 'D6_BINDING_UNAVAILABLE', 'codes': [code]}, record, store, None)
     # #1019: completion's chain refusal comes before any publish, EC2, review or
     # repair dispatch. No completion event is acknowledged: the PM keeps them.
-    chain_code = _repair_chain_refusal(record, store, executor_task, d6)
+    chain_code = _repair_chain_refusal(record, store, executor_task, d6, **chain_kwargs)
     if chain_code is not None:
         ack_context['failed'] = True
         return _advance_refused(task_id, chain_code)
@@ -6500,7 +6663,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         step = decide(record, d6, pr, related, docs_only=True)
     # A crash after GitHub creates the PR can leave the Task without its binding.
     # Only an exact-head open PR recovered from this D6 branch may fill it.
-    if (recovered_pr and step not in ('PUBLISH', 'DEVELOPER_ATTENTION') and
+    if (not plan and recovered_pr and step not in ('PUBLISH', 'DEVELOPER_ATTENTION') and
             pr.get('state') == 'open'):
         try:
             store.record_published_pr(task_id, number, d6['result_head'])
@@ -6568,7 +6731,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     executor_task=executor_task, number=number, d6=d6, related=related,
                     run=check_run, fail_code='LINUX_CI_FAILED', github_get=get,
                     repair_review_call=repair_review_call, job_log_fetch=ci_job_log_fetch,
-                    profile=ci)
+                    profile=ci, **plan_kwargs)
                 if routed is not None:
                     if _ci_route_refused(routed):
                         ack_context['failed'] = True
@@ -6612,6 +6775,11 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             result = _security_merge_refusal(
                 security_code, number=number, head=d6['result_head'],
                 task_id=task_id)['result']
+    if plan and not ci_routed and step in _PLAN_ACTION_STEPS:
+        # #1019: the decision is made; everything below here acts on it.
+        if step == 'DISPATCH_REVIEW' and redispatch_reason is not None:
+            codes.extend(('REVIEW_REDISPATCHED', redispatch_reason))
+        return _plan_action(record, step, codes)
     if step == 'RUN_REMOTE_TEST':
         guard()  # #1781: an EC2 run is an external action
         try:
@@ -6840,6 +7008,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     # #1502 WP-D D11: the shared EC2/CI count is used up.
                     step, codes = 'STOPPED', ['TEST_FAIL_LIMIT_REACHED']
                 if step in ('REPAIR_REVIEW', 'REPAIR_RETRY'):
+                    if plan:
+                        return _plan_action(record, step, codes)
                     invoke = repair_review_call or review_repair.repair_review
                     try:
                         captured = io.StringIO()
@@ -6979,9 +7149,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 event_id = hashlib.sha256(
                     f'GITHUB\0merge\0{integration_pr or number}\0{merge_sha}'.encode()).hexdigest()[:32]
                 invoke = record_github_event_call or github_events._record
-                invoke(store, record, 'github-task-advance', event_id,
-                       integration_pr or number, None, 'merge', 'MERGED', merge_sha)
-                ack_context['verified_merge'] = (integration_pr or number, merge_sha)
+                if not plan:
+                    invoke(store, record, 'github-task-advance', event_id,
+                           integration_pr or number, None, 'merge', 'MERGED', merge_sha)
+                    ack_context['verified_merge'] = (integration_pr or number, merge_sha)
                 step = 'CLOSED'
             else:
                 codes.append('WAITING_INTEGRATION')
@@ -7084,6 +7255,6 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                       'next': next_action, 'codes': codes}
     if refusal_dict is not None:
         advance_result['review_refusal'] = refusal_dict
-    return _ack_consumed_events(
+    return consume(
         advance_result, record, store,
         d6.get('result_head') if type(d6) is dict else None)
