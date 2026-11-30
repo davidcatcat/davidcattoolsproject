@@ -94,14 +94,43 @@ def _existing_directory(env, home):
     return None
 
 
+def _missing_directories(path):
+    """Return the absent ancestors of *path*, nearest first."""
+    missing = []
+    current = Path(path)
+    while not os.path.lexists(current):
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return missing
+
+
+def _ensure_parent_directories(path):
+    """Create any missing ancestors of *path* as owner-only directories.
+
+    A fresh home has neither the user configuration directory nor its
+    ``.config`` parent.  Existing ancestors are left untouched, so a caller
+    supplied ``XDG_CONFIG_HOME`` keeps its own permissions.
+    """
+    for directory in reversed(_missing_directories(Path(path).parent)):
+        try:
+            create_project_directory(directory)
+        except ProjectWriteError:
+            if os.path.islink(directory) or not os.path.isdir(directory):
+                raise
+
+
 def _ensure_directory(env, home):
     """Return the private consents directory, creating it if absent."""
     directory = _consents_directory(env, home)
     if _is_private_directory(directory):
         return directory
     try:
+        _ensure_parent_directories(directory)
         create_project_directory(directory)
-    except ProjectWriteError:
+    except (ProjectWriteError, OSError):
         raise ConsentStoreError(CONSENT_STORE_INVALID) from None
     return directory
 

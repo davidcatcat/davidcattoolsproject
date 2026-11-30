@@ -74,6 +74,17 @@ class ConsentStoreTest(unittest.TestCase):
         self.assertIsNone(store.load(self.env, self.home, PROJECT))
         self.assertFalse(self.config.joinpath(store.CONSENT_DIRECTORY).exists())
 
+    def test_save_creates_missing_configuration_directories(self):
+        shutil.rmtree(Path(self.home) / '.config')
+        self.assertFalse(self.config.exists())
+
+        self.save()
+
+        self.assertEqual(store.load(self.env, self.home, PROJECT), make_record())
+        self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.path().parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.path().stat().st_mode), 0o600)
+
     def test_revoke_removes_and_is_noop_when_absent(self):
         store.revoke(self.env, self.home, PROJECT)
         self.save()
