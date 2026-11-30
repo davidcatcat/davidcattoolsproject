@@ -1,7 +1,8 @@
 """#2793 (A13.4 section 5): helper scripts are found through the resource locator.
 
 Covers the four lookups: review dispatch D6 create, D6 bind and Claude dispatch,
-and High Debug D6 create. No helper script and no provider is ever run.
+and High Debug D6 create, plus the High Debug command path around that create.
+No helper script and no provider is ever run.
 """
 
 import json
@@ -11,11 +12,13 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from llmtool import high_debug, review_dispatch
 from llmtool.errors import LLMToolError
 from llmtool.resource_locator import AMBIGUOUS_RESOURCE_CODE, ResourceLocatorError
+
+import test_high_debug_reservation as reservation
 
 
 LIFECYCLE = 'd6_worktree_lifecycle.py'
@@ -193,6 +196,50 @@ class AmbiguousScriptTests(RefusalCase):
         with self.assertRaises(ResourceLocatorError) as caught:
             high_debug._lifecycle_script()
         self.assertEqual(caught.exception.code, AMBIGUOUS_RESOURCE_CODE)
+
+
+class DebugCommandPathTests(reservation.ReservationCase):
+    """The refusal a caller of the whole High Debug command sees from D6 create."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        reservation.setUpModule()
+        cls.addClassCleanup(reservation.tearDownModule)
+
+    def create_with(self, **copies):
+        """The real _create_d6, looking its script up in a synthetic layout."""
+        root = self.base / 'layout'
+        package_root = root / 'llmtool'
+        package_root.mkdir(parents=True)
+        directories = {'source': root / 'scripts', 'package': package_root / 'scripts'}
+        for label, text in copies.items():
+            directories[label].mkdir()
+            (directories[label] / LIFECYCLE).write_text(text, encoding='utf-8')
+        fake = str(package_root / 'high_debug.py')
+        real = high_debug._create_d6
+
+        def create(**kwargs):
+            with patch.object(high_debug, '__file__', fake):
+                return real(**kwargs)
+        return create
+
+    def test_ambiguous_script_keeps_its_refusal_through_the_command(self):
+        create = self.create_with(**AmbiguousScriptTests.COPIES)
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                task_id, runner = self.task(True), Mock()
+                code, _ = self.debug(task_id, runner, create=create, fallback=fallback)
+                self.assertEqual(code, AMBIGUOUS_RESOURCE_CODE)
+                self.assertEqual(self.last_error.high_debug_detail, 'reservation=RESERVED')
+                self.assertEqual(self.statuses(task_id), ['RESERVED'])
+                runner.assert_not_called()
+
+    def test_missing_script_keeps_the_d6_failure_through_the_command(self):
+        task_id, runner = self.create_fails(self.create_with())
+        self.assertEqual(self.last_error.high_debug_detail, 'reservation=RESERVED')
+        self.assertEqual(self.statuses(task_id), ['RESERVED'])
+        runner.assert_not_called()
 
 
 if __name__ == '__main__':
