@@ -44,10 +44,15 @@ class ProjectBranchBindingTests(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             binding.developer_branch = "changed"
 
-    def test_explicit_none_prefix_is_treated_as_omitted(self):
-        binding = project_branch_binding(VALID_BRANCH, None)
+    def test_omitted_prefix_returns_none_field(self):
+        binding = project_branch_binding(VALID_BRANCH)
         self.assertEqual(binding.developer_branch, VALID_BRANCH)
         self.assertIsNone(binding.branch_prefix)
+
+    def test_explicit_none_prefix_refuses_task_binding_mismatch(self):
+        # An explicit ``None`` is a non-string prefix and is refused; only
+        # omitting the argument is treated as "no prefix".
+        self._expect_mismatch(VALID_BRANCH, None)
 
     def test_non_string_branch_refuses_task_binding_mismatch(self):
         for value in (None, 1, ["feature/a13-1"], b"feature/a13-1", True):
