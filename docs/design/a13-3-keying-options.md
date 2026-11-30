@@ -231,7 +231,7 @@ The inventory also records the related invariants to keep: fail closed on unsafe
 
 **What keying by project would change:** D6 ownership would have to be tied to the selected project, and a D6 belonging to another project could not be claimed or released. Because the inventory states that separate `TaskStore` roots are not coordinated, project keying must decide whether the journal stays the cross-project one-writer record or whether a project-scoped journal is backed by another cross-project check.
 
-**Invariant:** one writer per D6; no cross-project evidence; explicit selection with no default project. In addition, a D6 must have at most one live writer even when projects have equal issue or task numbers, and an append must stay append-only.
+**Invariant:** one writer per D6; no cross-project evidence; explicit selection with no default project. In addition, a D6 must have at most one live writer even when projects have equal issue or task numbers, and the journal must keep its monotonic epoch and its bounded window: `_append_d6_journal_at` retains only the newest `D6_BINDING_JOURNAL_MAX_ENTRIES` entries, so the invariant is the epoch/window contract, not an unbounded append-only history.
 
 **Options:**
 
@@ -469,7 +469,7 @@ The inventory also records the related invariants to keep: fail closed on unsafe
 **Options:**
 
 - **Option A — Add the project dimension to the session-home key.** Migration cost: existing homes must be assigned or left in a legacy scope; the sweep's orphan rule and the session lock's exact literal are `UNKNOWN`; relocation of live sessions is `UNKNOWN`.
-- **Option B — Use a separate store-root parent per project.** Each project already derives its own `store.root.parent`; migration cost: existing homes under the current parent must be reassigned; sweep and orphan behaviour across parents is `UNKNOWN`; the number of homes is `UNKNOWN`.
+- **Option B — Use a separate store-root parent per project.** `TaskStore.default_root` returns one per-user root, so separate parents would require a change rather than being current behaviour; migration cost: existing homes under the current parent must be reassigned; sweep and orphan behaviour across parents is `UNKNOWN`; the number of homes is `UNKNOWN`.
 
 ## 11. Review dispatch
 
