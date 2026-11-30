@@ -4,6 +4,8 @@ Input is passed in as an argument: a list of run summaries.  This module
 never touches the network, git or the filesystem.
 """
 
+from collections.abc import Mapping
+
 __all__ = [
     "KINDS",
     "OUTCOMES",
@@ -74,7 +76,7 @@ def summarize_runs(run_summaries):
     routes = {}
     unreadable = 0
     for summary in run_summaries:
-        if not isinstance(summary, dict):
+        if not isinstance(summary, Mapping):
             unreadable += 1
             continue
         route = summary.get(_ROUTE)

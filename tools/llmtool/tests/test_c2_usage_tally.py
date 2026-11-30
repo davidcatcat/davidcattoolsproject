@@ -1,6 +1,7 @@
 """Synthetic tests for the A11c C2 per-route usage tally."""
 
 import unittest
+from collections import UserDict
 
 from llmtool.c2_usage_tally import UNREADABLE, summarize_runs
 
@@ -124,6 +125,22 @@ class TallyTests(unittest.TestCase):
         self.assertEqual(result["unreadable"], 4)
         self.assertEqual(result["routes"]["r1"]["run_count"], 1)
         self.assertEqual(result["routes"]["r1"]["usage_rate"], 1.0)
+
+    def test_non_dict_mapping_summary_contributes_to_route(self):
+        summary = UserDict(route="r5", kind="retry", outcome="unknown",
+                           has_usage=False, unknown_reason="partial log")
+        result = summarize_runs([summary])
+        self.assertEqual(result["unreadable"], 0)
+        r5 = result["routes"]["r5"]
+        self.assertEqual(r5["run_count"], 1)
+        self.assertEqual(r5["with_usage"], 0)
+        self.assertEqual(r5["without_usage_with_reason"], 1)
+        self.assertEqual(r5["without_usage_without_reason"], 0)
+        self.assertEqual(r5["usage_rate"], 0.0)
+        self.assertEqual(r5["splits"]["retry"]["unknown"],
+                         {"with_usage": 0,
+                          "without_usage_with_reason": 1,
+                          "without_usage_without_reason": 0})
 
 
 if __name__ == "__main__":
