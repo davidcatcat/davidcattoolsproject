@@ -25,7 +25,7 @@ def validate_target_branch(target_branch: str) -> str:
         or _CONTROL_CHAR_RE.search(target_branch) is not None
     ):
         reject('PROJECT_TARGET_BRANCH_INVALID')
-    if target_branch.startswith('refs/'):
+    if target_branch.startswith('refs/heads/'):
         reject('PROJECT_TARGET_BRANCH_INVALID')
     if (
         target_branch == '@'

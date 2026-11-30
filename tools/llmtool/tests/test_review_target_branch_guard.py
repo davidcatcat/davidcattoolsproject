@@ -19,7 +19,7 @@ class ReviewTargetBranchGuardTests(unittest.TestCase):
             self.assertNotIn(hidden_value, str(caught.exception))
 
     def test_validate_target_branch_accepts_valid_synthetic_names(self):
-        for name in ('main', 'develop', 'release/v1.0', 'trunk_2'):
+        for name in ('main', 'develop', 'release/v1.0', 'trunk_2', 'refs/release'):
             with self.subTest(name=name):
                 self.assertEqual(validate_target_branch(name), name)
 
@@ -30,7 +30,6 @@ class ReviewTargetBranchGuardTests(unittest.TestCase):
             123,
             'refs/heads/main',
             'refs/heads/develop',
-            'refs/tags/v1',
             ' develop',
             'develop ',
             'bad branch',
@@ -100,17 +99,17 @@ class ReviewTargetBranchGuardTests(unittest.TestCase):
         )
 
     def test_custom_target_branch_rejects_target_and_allows_main_or_feature(self):
-        target = 'release/synth-target'
-        cases = (
-            (check_review_observation_branch, 'REVIEW_BRANCH_INVALID'),
-            (check_registered_agent_branch_prefix, 'REVIEW_REGISTRATION_INVALID'),
-            (check_host_authorship_branch, 'REVIEW_IDENTITY_NOT_ATTESTED'),
-        )
-        for fn, code in cases:
-            with self.subTest(fn=fn.__name__):
-                self._assert_refused(fn, target, target, expected_code=code, hidden_value=target)
-                self.assertEqual(fn('main', target), 'main')
-                self.assertEqual(fn('feat/synth-work', target), 'feat/synth-work')
+        for target in ('release/synth-target', 'refs/release'):
+            cases = (
+                (check_review_observation_branch, 'REVIEW_BRANCH_INVALID'),
+                (check_registered_agent_branch_prefix, 'REVIEW_REGISTRATION_INVALID'),
+                (check_host_authorship_branch, 'REVIEW_IDENTITY_NOT_ATTESTED'),
+            )
+            for fn, code in cases:
+                with self.subTest(target=target, fn=fn.__name__):
+                    self._assert_refused(fn, target, target, expected_code=code, hidden_value=target)
+                    self.assertEqual(fn('main', target), 'main')
+                    self.assertEqual(fn('feat/synth-work', target), 'feat/synth-work')
 
     def test_empty_or_non_string_candidate_branches_fail_closed(self):
         cases = (
