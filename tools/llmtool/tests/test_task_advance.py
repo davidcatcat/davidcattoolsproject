@@ -2377,9 +2377,32 @@ class TaskAdvancePublishTests(unittest.TestCase):
             return self.advance_gated(store, remote_test, dirty=dirty, repair=repair,
                                       task_id=task_id)
 
+        # #1019: each repair Developer records its result before its edit is
+        # published; the store reads that result on the repair Task.
+        repair_results = {}
+        real_get = TaskStore.get
+
+        def get_with_repair_result(task_store, requested):
+            saved = real_get(task_store, requested)
+            if requested in repair_results:
+                saved = dict(saved, developer=repair_results[requested])
+            return saved
+
+        def respond(claim, attempt):
+            diff = ('diff --git a/allowed.txt b/allowed.txt\n--- a/allowed.txt\n'
+                    '+++ b/allowed.txt\n@@ -1 +1 @@\n'
+                    f'-candidate {attempt}\n+candidate {attempt + 1}\n')
+            repair_results[claim['repair_task_id']] = {
+                'provider_profile': 'agy', 'state': 'DEVELOPER_RESPONDED',
+                'source_sha': claim['head_sha'], 'write_paths': ['allowed.txt'],
+                'artifact_format': 'unified_diff', 'artifact': diff,
+                'artifact_sha256': hashlib.sha256(diff.encode()).hexdigest()}
+
         limit = 2
         policy = dict(repair_policy.load_policy(), test_fail_max=limit)
-        with patch.object(repair_policy, 'load_policy', return_value=policy):
+        with patch.object(repair_policy, 'load_policy', return_value=policy), \
+             patch.object(TaskStore, 'get', autospec=True,
+                          side_effect=get_with_repair_result):
             for attempt in range(1, limit + 2):
                 self.change_file(f'candidate {attempt}\n')
                 opened = advance(dirty=True)
@@ -2401,6 +2424,7 @@ class TaskAdvancePublishTests(unittest.TestCase):
                     self.assertEqual((packets[-1]['pr'], packets[-1]['failed_head']), (23, head))
                     self.assertEqual(advance()['step'], 'WAITING_REPAIR')
                     self.assertEqual(len(packets), attempt)
+                    respond(claim, attempt)
                 else:
                     self.assertEqual(dispatched['step'], 'STOPPED')
                     self.assertEqual(dispatched['codes'], ['TEST_FAIL_LIMIT_REACHED'])

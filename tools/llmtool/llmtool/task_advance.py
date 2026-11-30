@@ -5975,6 +5975,110 @@ def _advance_refused(task_id, code):
             'next': 'REFUSED', 'codes': [code], 'acked': []}
 
 
+def _repair_has_result(developer):
+    """True when a repair Developer recorded a result that can carry a commit.
+
+    An empty direct-route diff is a no-change answer (#2974), not a result.
+    """
+    return (type(developer) is dict and
+            developer.get('state') == 'DEVELOPER_RESPONDED' and
+            not (developer.get('artifact_format') == 'unified_diff' and
+                 developer.get('artifact') == ''))
+
+
+def _repair_chain_refusal(record, store, executor_task, d6):
+    """#1019: completion's repair chain check, applied before advance dispatches.
+
+    Return None, or the code to refuse with. A dirty D6 refuses when the latest
+    repair (any claim state, or a later PM continuation repair) has no recorded
+    result, so PUBLISH never commits that diff. Otherwise the check runs only
+    when a review repair claim or PM continuation repair with no recorded result
+    started on another head than the D6 now has. task_submission_cli judges the
+    chain. Its chain ends at the recorded D6 result, so its no-commit rule is
+    also asked for the last repair against the observed head, which PUBLISH
+    would otherwise record first. A claimed (new or recovered) repair is not yet
+    part of the chain and is never judged as having moved the head. Any doubt
+    refuses. Writes no Task record.
+    """
+    developer = record.get('developer')
+    if (type(developer) is not dict or developer.get('state') != 'DEVELOPER_RESPONDED' or
+            type(executor_task) is not str or type(d6) is not dict or
+            type(d6.get('result_head')) is not str):
+        return None
+    root, head = d6.get('root'), d6['result_head']
+    dirty = d6.get('dirty') is True or d6.get('state') == 'DIRTY'
+    try:
+        claims = record.get('review_repair_claims')
+        # claim_entries are the claims the chain judges; stored_entries also
+        # hold every other claim, read only to name a dirty D6's latest repair.
+        claim_entries, stored_entries = [], []
+        for claim in claims if type(claims) is list else ():
+            if type(claim) is not dict:
+                continue
+            judged = claim.get('state') in ('DISPATCHED', 'UNKNOWN')
+            if not judged and not dirty:
+                continue
+            try:
+                repair = store.get(claim['repair_task_id']).get('developer')
+            except Exception:
+                repair = None   # unreadable: no result is proven
+            entry = (claim.get('head_sha'),
+                     repair if _repair_has_result(repair) else None)
+            stored_entries.append(entry)
+            if judged:
+                claim_entries.append(entry)
+        members = task_submission_cli._continuation_repair_members(
+            record, store, executor_task)
+
+        def chain_order(entries):
+            if not members:
+                return entries
+            return task_submission_cli._merge_repair_entries(
+                entries, task_submission_cli._continuation_repair_entries(
+                    members, executor_task=executor_task), root)
+
+        if dirty:
+            latest = chain_order(stored_entries)
+            if latest and not _repair_has_result(latest[-1][1]):
+                return 'DEVELOPER_ARTIFACT_CHAIN_INVALID'
+        moved = any(repair is None and start != head for start, repair in claim_entries)
+        for member in members:
+            repair = member.get('developer')
+            if (repair is not None and not _repair_has_result(repair) and
+                    (type(repair) is not dict or repair.get('source_sha') != head)):
+                moved = True
+        if not moved:
+            return None
+        main_sha = task_completion.read_authenticated_main_sha()
+        task_completion.ensure_main_commit(root, main_sha)
+        # A graft file could rewrite the parents the chain check trusts.
+        task_completion._reject_legacy_grafts(root)
+        # The completion check refuses any CLAIMED claim, which this step may be
+        # about to delegate. Only its copy of the record shows that claim as
+        # FAILED: left out of the chain, with the family attempt numbers whole.
+        chain_record = record
+        if type(claims) is list:
+            chain_record = dict(record, review_repair_claims=[
+                dict(claim, state='FAILED')
+                if type(claim) is dict and claim.get('state') == 'CLAIMED' else claim
+                for claim in claims])
+        task_submission_cli._completion_repair_artifact_segments(
+            chain_record, store, executor_task=executor_task,
+            common_dir=d6.get('common_dir'), root=root, branch=d6.get('branch'),
+            source_sha=developer.get('source_sha'), trusted_base_sha=main_sha)
+        entries = chain_order(claim_entries)
+        if entries:
+            start, repair = entries[-1]
+            if (not _repair_has_result(repair) and
+                    not task_submission_cli._repair_made_no_commit(
+                        root, start, head, main_sha)):
+                return 'DEVELOPER_ARTIFACT_CHAIN_INVALID'
+    except Exception as exc:
+        code = getattr(exc, 'completion_code', None)
+        return code if type(code) is str else 'DEVELOPER_ARTIFACT_CHAIN_INVALID'
+    return None
+
+
 # #1781 (security v91, I4): split vs advance. Every external action of one
 # advance step re-reads the Task under its update lock right before it runs
 # (TaskStore.check_external_action). PR #1794 v91 F1 (CWE-362): the check is an
@@ -6324,12 +6428,20 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 merge_result.get('codes') == ['MERGE_CHECKS_NOT_GREEN']):
             # #1502 WP-D D11: a failed exact-head Mac check after PASS goes to repair.
             mac_run = _newest_check_run(d6['result_head'], ci.macos_check, get)
-            routed = None if mac_run is None else _route_ci_failure(
-                store=store, record=record, task_id=task_id,
-                executor_task=executor_task, number=number, d6=d6, related=related,
-                run=mac_run, fail_code='MAC_CI_FAILED', github_get=get,
-                repair_review_call=repair_review_call, job_log_fetch=ci_job_log_fetch,
-                profile=ci)
+            # #1019: an invalid repair chain dispatches no repair.
+            chain_code = (None if mac_run is None else
+                          _repair_chain_refusal(record, store, executor_task, d6))
+            if chain_code is not None:
+                ack_context['failed'] = True
+                merge_result = dict(merge_result,
+                                    codes=[*merge_result['codes'], chain_code])
+            routed = (None if mac_run is None or chain_code is not None else
+                      _route_ci_failure(
+                          store=store, record=record, task_id=task_id,
+                          executor_task=executor_task, number=number, d6=d6,
+                          related=related, run=mac_run, fail_code='MAC_CI_FAILED',
+                          github_get=get, repair_review_call=repair_review_call,
+                          job_log_fetch=ci_job_log_fetch, profile=ci))
             if routed is not None:
                 if _ci_route_refused(routed):
                     ack_context['failed'] = True
@@ -6344,6 +6456,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         return _ack_consumed_events(
             {'task_id': task_id, 'step': 'D6_BINDING_UNAVAILABLE', 'result': None,
              'next': 'D6_BINDING_UNAVAILABLE', 'codes': [code]}, record, store, None)
+    # #1019: completion's chain refusal comes before any publish, EC2, review or
+    # repair dispatch. No completion event is acknowledged: the PM keeps them.
+    chain_code = _repair_chain_refusal(record, store, executor_task, d6)
+    if chain_code is not None:
+        ack_context['failed'] = True
+        return _advance_refused(task_id, chain_code)
     step = decide(record, d6, pr, related)
     result, codes, refusal_dict = None, [], None
     redispatch_reason = None
