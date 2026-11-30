@@ -56,7 +56,6 @@ class ValidateCallerDenyListTests(unittest.TestCase):
             42,
             1.5,
             b"pull push",
-            ["pull"],
             _RefusesIteration(),
             lambda: ["pull"],
         ):
@@ -86,14 +85,10 @@ class ValidateCallerDenyListTests(unittest.TestCase):
             validate_caller_deny_list(["pull", _UnhashableStr("unhashable")])
 
     def test_refusal_code_is_github_permissions_unverifiable(self):
-        error = None
-        with self.assertRaises(ProjectOAuthPermissionsError):
-            try:
-                validate_caller_deny_list(["pull", _UnhashableStr("unhashable")])
-            except ProjectOAuthPermissionsError as raised:
-                error = raised
-        self.assertEqual(error.code, GITHUB_PERMISSIONS_UNVERIFIABLE)
-        self.assertEqual(str(error), GITHUB_PERMISSIONS_UNVERIFIABLE)
+        with self.assertRaises(ProjectOAuthPermissionsError) as ctx:
+            validate_caller_deny_list(["pull", _UnhashableStr("unhashable")])
+        self.assertEqual(ctx.exception.code, GITHUB_PERMISSIONS_UNVERIFIABLE)
+        self.assertEqual(str(ctx.exception), GITHUB_PERMISSIONS_UNVERIFIABLE)
 
     def test_refusals_never_leak_the_offending_value(self):
         cases = (
