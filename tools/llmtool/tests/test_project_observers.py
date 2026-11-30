@@ -4,10 +4,12 @@ Every test injects a fake runner: no real git or gh process is started and no
 network is used. ``subprocess.run`` itself is patched to fail if reached.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
 import tempfile
+import threading
 import traceback
 import unittest
 from types import SimpleNamespace
@@ -366,6 +368,99 @@ class GitHubReaderTests(_ReaderCase):
                     runner.vectors, [LOGIN_ARGV, argv, LOGIN_ARGV, argv]
                 )
                 self.assertIsNone(ai_github_exec._verified_env)
+
+    def other_identity(self):
+        """Return the base environment and home of a second AI configuration."""
+        home = os.path.join(os.path.dirname(self.home), "other-user")
+        os.makedirs(os.path.join(home, ".config", "gh-ai"))
+        return dict(self.base_env, HOME=home), home
+
+    def test_concurrent_calls_use_their_own_verified_environment(self):
+        other_env, other_home = self.other_identity()
+        first_runner = FakeRunner(self.responses())
+        second_runner = FakeRunner(self.responses())
+        first = self.user_reader(first_runner)
+        second = project_observers.make_github_user_reader(
+            base_env=other_env, home=other_home, runner=second_runner
+        )
+        real = ai_github_exec.verified_ai_env
+        first_waiting = threading.Event()
+        second_cached = threading.Event()
+        first_verified = threading.Event()
+
+        def interleaved(base_env=None, home=None, runner=None):
+            # Try to let the second call fill the cache after the first call
+            # cleared it and before the first call reads it.
+            if home == self.home:
+                first_waiting.set()
+                second_cached.wait(0.5)
+                try:
+                    return real(base_env=base_env, home=home, runner=runner)
+                finally:
+                    first_verified.set()
+            env = real(base_env=base_env, home=home, runner=runner)
+            second_cached.set()
+            first_verified.wait(5)
+            return env
+
+        with mock.patch.object(ai_github_exec, "verified_ai_env", interleaved):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first_call = pool.submit(first)
+                self.assertTrue(first_waiting.wait(5))
+                second_call = pool.submit(second)
+                first_call.result(timeout=10)
+                second_call.result(timeout=10)
+
+        for runner, base_env, home in (
+            (first_runner, self.base_env, self.home),
+            (second_runner, other_env, other_home),
+        ):
+            expected = github_identity.ai_github_env(base_env, home)
+            self.assertEqual(runner.vectors, [LOGIN_ARGV, USER_ARGV])
+            for _, kwargs in runner.calls:
+                self.assertEqual(kwargs["env"], expected)
+        self.assertIsNone(ai_github_exec._verified_env)
+
+    def test_environment_cached_by_another_caller_is_refused(self):
+        other_env, other_home = self.other_identity()
+        real = ai_github_exec.verified_ai_env
+
+        def preempted(**kwargs):
+            real(base_env=other_env, home=other_home,
+                 runner=FakeRunner(self.responses()))
+            return real(**kwargs)
+
+        for name, _, error_type, make in self.cases():
+            with self.subTest(reader=name):
+                runner = FakeRunner({})
+                with mock.patch.object(
+                    ai_github_exec, "verified_ai_env", preempted
+                ):
+                    self.assert_refused(
+                        error_type, "PROJECT_IDENTITY_UNVERIFIED", make(runner)
+                    )
+                self.assertEqual(runner.calls, [])
+                self.assertIsNone(ai_github_exec._verified_env)
+
+    def test_replaced_helper_result_is_not_used(self):
+        other_env, other_home = self.other_identity()
+        replacement = github_identity.ai_github_env(other_env, other_home)
+        expected = github_identity.ai_github_env(self.base_env, self.home)
+        real = ai_github_exec.verified_ai_env
+
+        def replaced(**kwargs):
+            real(**kwargs)
+            return dict(replacement)
+
+        for name, argv, _, make in self.cases():
+            with self.subTest(reader=name):
+                runner = FakeRunner(self.responses())
+                with mock.patch.object(
+                    ai_github_exec, "verified_ai_env", replaced
+                ):
+                    make(runner)()
+                self.assertEqual(runner.vectors, [LOGIN_ARGV, argv])
+                self.assertEqual(runner.calls[1][1]["env"], expected)
 
     def test_missing_ai_config_refuses_without_any_process(self):
         os.rmdir(self.config_dir)

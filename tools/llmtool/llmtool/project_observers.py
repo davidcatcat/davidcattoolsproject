@@ -47,6 +47,11 @@ drops inherited GitHub variables and verifies the AI login. When it refuses,
 the reader refuses: there is no fallback to any other credential. ``base_env``
 and ``home`` are passed to that helper unchanged.
 
+Concurrent reader calls verify one at a time, and each API call uses only the
+environment that its own login check ran with. If a caller outside this module
+fills the helper's cache during a verification, so that the reader's own check
+does not run, the reader refuses.
+
 Every process is started without a shell, with standard input from the null
 device and a bounded timeout; standard error is not kept by these readers.
 ``runner`` replaces ``subprocess.run``. Nothing is cached: each reader call
@@ -61,6 +66,7 @@ from collections.abc import Mapping
 import json
 import os
 import subprocess
+import threading
 
 from . import ai_github_exec, trust
 from .project_github_user import ProjectGitHubUserError
@@ -81,6 +87,9 @@ _GIT_QUERIES = frozenset({
 })
 _FETCH_URLS_QUERY = ("remote", "get-url", "--all", "origin")
 _PUSH_URLS_QUERY = ("remote", "get-url", "--push", "--all", "origin")
+
+# Serializes these readers' use of the helper's process-wide cache.
+_VERIFY_LOCK = threading.Lock()
 
 
 def _run_text(runner, argv, env, timeout):
@@ -168,20 +177,41 @@ def make_origin_urls_reader(project, *, runner=None):
     return origin_urls_reader
 
 
+def _own_verified_env(base_env, home, run):
+    """Return the environment verified by this call, or ``None``.
+
+    The helper keeps one process-wide result. The lock stops these readers from
+    sharing it. A caller outside this module does not take the lock, so the
+    helper's return value is not used: the result is the environment that this
+    call's own login check ran with. If that check did not run, because another
+    result was already cached, the call fails.
+    """
+    checked = []
+
+    def login_runner(argv, **kwargs):
+        checked.append(dict(kwargs["env"]))
+        return run(argv, **kwargs)
+
+    with _VERIFY_LOCK:
+        # Verify afresh and leave nothing behind.
+        ai_github_exec.clear_verified_ai_env_cache()
+        try:
+            ai_github_exec.verified_ai_env(
+                base_env=base_env, home=home, runner=login_runner
+            )
+        except Exception:
+            return None
+        finally:
+            ai_github_exec.clear_verified_ai_env_cache()
+    return checked[0] if len(checked) == 1 else None
+
+
 def _github_object(path, jq, *, base_env, home, runner):
     """Return one GitHub API result object, or ``None`` on any failure."""
     run = subprocess.run if runner is None else runner
-    # The helper keeps a process-wide result; clear it so that each call
-    # verifies afresh and leaves nothing behind.
-    ai_github_exec.clear_verified_ai_env_cache()
-    try:
-        env = ai_github_exec.verified_ai_env(
-            base_env=base_env, home=home, runner=run
-        )
-    except Exception:
+    env = _own_verified_env(base_env, home, run)
+    if env is None:
         return None
-    finally:
-        ai_github_exec.clear_verified_ai_env_cache()
     output = _run_text(
         run,
         ["gh", "api", "--hostname", _GITHUB_HOST, "--method", "GET", path,
