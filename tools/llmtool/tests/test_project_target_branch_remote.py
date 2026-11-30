@@ -140,10 +140,10 @@ class ResolveTargetBranchShaTests(unittest.TestCase):
         malformed_refs = (
             "refs/heads/bad..name",
             "refs/heads/bad name",
-            "refs/heads/-leading",
             "refs/heads/.hidden",
             "refs/heads/foo.lock",
             "refs/heads/trailing/",
+            "refs/heads//double",
         )
         for bad_ref in malformed_refs:
             listing = _listing(
@@ -160,6 +160,33 @@ class ResolveTargetBranchShaTests(unittest.TestCase):
                         listing,
                         operation,
                     )
+
+    def test_valid_unrelated_head_refs_do_not_block_target(self):
+        unrelated_refs = (
+            "refs/heads/-leading",
+            "refs/heads/@",
+            "refs/heads/refs/heads/topic",
+        )
+        target_line = _line(TARGET_SHA, "refs/heads/trunk")
+        for unrelated_ref in unrelated_refs:
+            unrelated_line = _line(OTHER_SHA, unrelated_ref)
+            listings = (
+                _listing(target_line, unrelated_line),
+                _listing(unrelated_line, target_line),
+            )
+            for listing in listings:
+                for operation in OPERATIONS:
+                    with self.subTest(
+                        unrelated_ref=unrelated_ref,
+                        listing=listing,
+                        operation=operation,
+                    ):
+                        self.assertEqual(
+                            resolve_target_branch_sha(
+                                "trunk", listing, operation
+                            ),
+                            TARGET_SHA,
+                        )
 
     def test_blank_line_is_malformed(self):
         listing = _line(TARGET_SHA, "refs/heads/trunk") + "\n\n"

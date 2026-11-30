@@ -9,7 +9,7 @@ Design: ``docs/design/a13-1-github-target-identity-design.md`` section 1
 item 3.
 """
 
-from .project_github_identity import _valid_target_branch
+from .project_github_identity import _valid_target_branch, _INVALID_REF_CHARS
 
 PROJECT_TARGET_BRANCH_INVALID = "PROJECT_TARGET_BRANCH_INVALID"
 
@@ -33,6 +33,33 @@ class ProjectTargetBranchRemoteError(Exception):
 def _valid_sha(value):
     return (len(value) == _SHA_LENGTH
             and all(character in _SHA_CHARS for character in value))
+
+
+def _valid_head_ref(ref):
+    """Validate a complete ``refs/heads/`` value under Git full-ref rules.
+
+    Unlike ``_valid_target_branch``, this validates remote ref syntax rather
+    than configured-target policy, so a component may begin with a dash and a
+    bare ``@`` suffix is allowed.
+    """
+    if not isinstance(ref, str) or not ref.startswith(_REF_PREFIX):
+        return False
+    name = ref[len(_REF_PREFIX):]
+    if not name or name.endswith("/") or name.endswith(".") or "//" in ref:
+        return False
+    if ".." in name or "@{" in name:
+        return False
+    for character in name:
+        if character in _INVALID_REF_CHARS:
+            return False
+        if (character.isspace() or ord(character) < 0x20
+                or ord(character) == 0x7F):
+            return False
+    for component in name.split("/"):
+        if (not component or component.startswith(".")
+                or component.endswith(".lock")):
+            return False
+    return True
 
 
 def resolve_target_branch_sha(target_branch, listing, operation):
@@ -71,7 +98,7 @@ def resolve_target_branch_sha(target_branch, listing, operation):
         if any(character.isspace() or ord(character) < 0x20
                or ord(character) == 0x7F for character in ref):
             raise ProjectTargetBranchRemoteError(unavailable)
-        if not _valid_target_branch(ref[len(_REF_PREFIX):]):
+        if not _valid_head_ref(ref):
             raise ProjectTargetBranchRemoteError(unavailable)
         if ref in seen_refs:
             raise ProjectTargetBranchRemoteError(unavailable)
