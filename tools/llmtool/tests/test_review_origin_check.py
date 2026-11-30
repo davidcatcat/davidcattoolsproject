@@ -5,7 +5,9 @@ translate its refusal code; they perform no file, Git, gh or network access.
 """
 
 import unittest
+from unittest import mock
 
+from llmtool import review_origin_check
 from llmtool.errors import LLMToolError
 from llmtool.review_origin_check import (
     verify_registered_agent_origin,
@@ -19,9 +21,14 @@ OTHER = "https://github.com/example/other.git"
 
 class ReviewRepositoryOriginTest(unittest.TestCase):
     def _refused(self, fetch_urls, push_urls, allowed_origins, offending):
-        with self.assertRaises(LLMToolError) as caught:
-            verify_review_repository_origin(fetch_urls, push_urls, allowed_origins)
-        self.assertIn("REVIEW_REPOSITORY_INVALID", str(caught.exception))
+        # reject() deliberately redacts the error text, so observe the refusal
+        # code passed to it while still running the real rejection path.
+        with mock.patch.object(
+            review_origin_check, "reject", wraps=review_origin_check.reject
+        ) as reject:
+            with self.assertRaises(LLMToolError) as caught:
+                verify_review_repository_origin(fetch_urls, push_urls, allowed_origins)
+        reject.assert_called_once_with("REVIEW_REPOSITORY_INVALID")
         self.assertNotIn(str(offending), str(caught.exception))
 
     def test_allowed_fetch_and_push_urls_pass(self):
@@ -62,9 +69,14 @@ class ReviewRepositoryOriginTest(unittest.TestCase):
 
 class ReviewRegistrationOriginTest(unittest.TestCase):
     def _refused(self, origin, allowed_origins, offending):
-        with self.assertRaises(LLMToolError) as caught:
-            verify_registered_agent_origin(origin, allowed_origins)
-        self.assertIn("REVIEW_REGISTRATION_INVALID", str(caught.exception))
+        # reject() deliberately redacts the error text, so observe the refusal
+        # code passed to it while still running the real rejection path.
+        with mock.patch.object(
+            review_origin_check, "reject", wraps=review_origin_check.reject
+        ) as reject:
+            with self.assertRaises(LLMToolError) as caught:
+                verify_registered_agent_origin(origin, allowed_origins)
+        reject.assert_called_once_with("REVIEW_REGISTRATION_INVALID")
         self.assertNotIn(str(offending), str(caught.exception))
 
     def test_allowed_origin_passes(self):
