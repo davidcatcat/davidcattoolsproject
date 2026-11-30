@@ -2,14 +2,15 @@
 
 An oversized tool result is truncated and the run continues. An oversized model
 reply still ends with CONTEXT_EXHAUSTED, after a content-free audit record. The
-agent loop is the real one; the model, tools, screen and audit log are synthetic
-stand-ins.
+agent loop and audit log are the real ones; the model, tools and screen are
+synthetic stand-ins.
 """
 from __future__ import annotations
 
 import json
 import os
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from api_agent_gateway.agent import (AUDIT_GROUP_MAX_ENTRIES, TRUNCATED_RESULT_MAX_BYTES,  # noqa: E402
                                      TRUNCATION_MARKER, AgentLoop, new_history)
+from api_agent_gateway.audit import AuditLog, verify  # noqa: E402
 from api_agent_gateway.contract import BUDGET_EXCEEDED, DONE  # noqa: E402
 
 CONTEXT_CAP = 4000
@@ -60,15 +62,23 @@ class _Screen:
         return False
 
 
-class _Audit:
-    def __init__(self):
+class _Audit(AuditLog):
+    """The real audit log, with its record-type allow-list, that also keeps what it accepted."""
+
+    def __init__(self, path):
+        super().__init__(path)
         self.records = []
+        super().append('header')
 
-    def append(self, kind, **fields):
-        self.records.append((kind, fields))
+    def append(self, record_type, **fields):
+        digest = super().append(record_type, **fields)
+        self.records.append((record_type, fields))
+        return digest
 
-    def of(self, kind):
-        return [fields for name, fields in self.records if name == kind]
+    def events(self, event):
+        """Fields of the compaction records with this event; None selects removed-group records."""
+        return [fields for kind, fields in self.records
+                if kind == 'compaction' and fields.get('event') == event]
 
 
 def _reply(*names, content=None):
@@ -92,12 +102,19 @@ def _run(script=(), results=(), *, context_cap=CONTEXT_CAP):
         request_extra={}, context_cap_tokens=context_cap, timeout_seconds=5,
         max_length_retries=0)
     adapter = _Adapter(script)
-    audit = _Audit()
-    loop = AgentLoop(
-        task=task, profile=profile, executor=_Executor(results), adapter=adapter, audit=audit,
-        screener=_Screen(), history=new_history(task), clock=lambda: 0.0,
-        persist=lambda _history: None)
-    return loop.run(), loop, adapter, audit
+    with tempfile.TemporaryDirectory() as temp:
+        path = os.path.join(temp, 'audit.jsonl')
+        audit = _Audit(path)
+        try:
+            loop = AgentLoop(
+                task=task, profile=profile, executor=_Executor(results), adapter=adapter, audit=audit,
+                screener=_Screen(), history=new_history(task), clock=lambda: 0.0,
+                persist=lambda _history: None)
+            outcome = loop.run()
+        finally:
+            audit.close()
+        verify(path)  # raises on a broken chain
+    return outcome, loop, adapter, audit
 
 
 def _tool_contents(data):
@@ -116,7 +133,7 @@ class TruncatedToolResultTests(unittest.TestCase):
 
     def _assert_continued(self, outcome, adapter, audit, context_cap=CONTEXT_CAP):
         self.assertEqual((outcome.status, outcome.code), (DONE, None))
-        self.assertEqual(audit.of('context_exhausted'), [])
+        self.assertEqual(audit.events('context_exhausted'), [])
         for data in adapter.requests:
             self.assertLessEqual(len(data) / 4 + MAX_OUTPUT, context_cap)
 
@@ -131,9 +148,9 @@ class TruncatedToolResultTests(unittest.TestCase):
         self.assertEqual(len(kept), TRUNCATED_RESULT_MAX_BYTES)
         # The stored history holds the same bounded form.
         self.assertEqual(loop.hist['groups'][0][1]['content'], content)
-        self.assertEqual(audit.of('tool_result_truncated'), [{
-            'turn': 1, 'truncated_results': 1, 'omitted_bytes': BIG - len(kept),
-            'kept_bytes_limit': TRUNCATED_RESULT_MAX_BYTES}])
+        self.assertEqual(audit.events('tool_result_truncated'), [{
+            'event': 'tool_result_truncated', 'turn': 1, 'truncated_results': 1,
+            'omitted_bytes': BIG - len(kept), 'kept_bytes_limit': TRUNCATED_RESULT_MAX_BYTES}])
 
     def test_tight_cap_keeps_less_of_the_result(self):
         original = 'x' * BIG
@@ -164,14 +181,14 @@ class TruncatedToolResultTests(unittest.TestCase):
         self._assert_truncated(contents[0], first)
         self.assertEqual(contents[1], '{}')
         self._assert_truncated(contents[2], second)
-        self.assertEqual(audit.of('tool_result_truncated')[0]['truncated_results'], 2)
+        self.assertEqual(audit.events('tool_result_truncated')[0]['truncated_results'], 2)
 
     def test_older_groups_are_compacted_before_the_newest_result_is_cut(self):
         original = 'x' * BIG
         outcome, _loop, adapter, audit = _run(
             [_reply('list_dir'), _reply('read_file'), _reply('finish')], ['{}', original])
         self._assert_continued(outcome, adapter, audit)
-        self.assertEqual(len(audit.of('compaction')), 1)
+        self.assertEqual(len(audit.events(None)), 1)
         [content] = _tool_contents(adapter.requests[2])
         self._assert_truncated(content, original)
 
@@ -186,8 +203,9 @@ class ContextExhaustedTests(unittest.TestCase):
             [_reply('read_file', content=reply_text)], ['RESULTMARK'])
         self._assert_exhausted(outcome)
         self.assertEqual(len(adapter.requests), 1)
-        self.assertEqual(audit.records[-1][0], 'context_exhausted')
-        [record] = audit.of('context_exhausted')
+        self.assertEqual(audit.records[-1][0], 'compaction')
+        [record] = audit.events('context_exhausted')
+        self.assertEqual(audit.records[-1][1], record)
         self.assertEqual((record['turn'], record['context_cap_tokens'], record['max_output_tokens']),
                          (1, CONTEXT_CAP, MAX_OUTPUT))
         self.assertGreater(record['request_estimate_tokens'] + MAX_OUTPUT, CONTEXT_CAP)
@@ -208,15 +226,15 @@ class ContextExhaustedTests(unittest.TestCase):
             [_reply('read_file', content='z' * BIG)], [original])
         self._assert_exhausted(outcome)
         self.assertEqual(loop.hist['groups'][-1][1]['content'], original)
-        self.assertEqual(audit.of('tool_result_truncated'), [])
-        [record] = audit.of('context_exhausted')
+        self.assertEqual(audit.events('tool_result_truncated'), [])
+        [record] = audit.events('context_exhausted')
         self.assertGreater(record['newest_group'][1]['bytes'], BIG)
 
     def test_model_chosen_tool_name_is_not_recorded(self):
         outcome, _loop, _adapter, audit = _run(
             [_reply('NAMEMARK', content='z' * BIG)], ['{}'])
         self._assert_exhausted(outcome)
-        [record] = audit.of('context_exhausted')
+        [record] = audit.events('context_exhausted')
         self.assertEqual([m['tools'] for m in record['newest_group']], [['unknown'], ['unknown']])
         self.assertNotIn('NAMEMARK', json.dumps(record))
 
@@ -225,7 +243,7 @@ class ContextExhaustedTests(unittest.TestCase):
         outcome, _loop, _adapter, audit = _run(
             [_reply(*['list_dir'] * count, content='z' * BIG)], ['{}'] * count)
         self._assert_exhausted(outcome)
-        [record] = audit.of('context_exhausted')
+        [record] = audit.events('context_exhausted')
         self.assertEqual(record['newest_group_messages'], count + 1)
         self.assertEqual(len(record['newest_group']), AUDIT_GROUP_MAX_ENTRIES)
         self.assertEqual(len(record['newest_group'][0]['tools']), AUDIT_GROUP_MAX_ENTRIES)
@@ -234,7 +252,7 @@ class ContextExhaustedTests(unittest.TestCase):
         outcome, _loop, adapter, audit = _run(context_cap=MAX_OUTPUT + 1)
         self._assert_exhausted(outcome)
         self.assertEqual(adapter.requests, [])
-        [record] = audit.of('context_exhausted')
+        [record] = audit.events('context_exhausted')
         self.assertEqual((record['turn'], record['group_count'], record['newest_group']), (0, 0, []))
 
 

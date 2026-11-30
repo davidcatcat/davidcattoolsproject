@@ -271,8 +271,9 @@ class AgentLoop:
             if count:
                 groups[-1] = trial
                 if self._fits(max_tokens):
-                    self.audit.append('tool_result_truncated', turn=self.turns, truncated_results=count,
-                                      omitted_bytes=omitted, kept_bytes_limit=limit)
+                    # The audit log allow-lists record types; ``event`` names this kind of compaction.
+                    self.audit.append('compaction', event='tool_result_truncated', turn=self.turns,
+                                      truncated_results=count, omitted_bytes=omitted, kept_bytes_limit=limit)
                     return True
                 groups[-1] = original
             if limit == 0:
@@ -283,7 +284,7 @@ class AgentLoop:
         """Make the failing turn observable: sizes, roles and tool names, never content."""
         groups = self.hist['groups']
         newest = groups[-1] if groups else []
-        self.audit.append('context_exhausted', turn=self.turns,
+        self.audit.append('compaction', event='context_exhausted', turn=self.turns,
                           context_cap_tokens=self.profile.context_cap_tokens, max_output_tokens=max_tokens,
                           request_estimate_tokens=self._estimate(canonical(self._body(max_tokens))),
                           group_count=len(groups), newest_group_bytes=len(canonical(newest)),
