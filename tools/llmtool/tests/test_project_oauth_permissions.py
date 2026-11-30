@@ -258,6 +258,25 @@ class ClassifyOAuthScopesUnverifiableTests(unittest.TestCase):
             "pass",
         )
 
+    def test_materialize_deny_list_rejects_unhashable_entry(self):
+        # Pin the first line of defense: an unhashable str-subclass
+        # entry must make the materialization gate return None, so
+        # classify_oauth_scopes refuses GITHUB_PERMISSIONS_UNVERIFIABLE
+        # before the reused denied_scopes is ever called.
+        import llmtool.project_oauth_permissions as module
+
+        class UnhashableScope(str):
+            __hash__ = None
+
+        self.assertIsNone(
+            module._materialize_deny_list([UnhashableScope("repo")]),
+        )
+        # A plain hashable string list still materializes as a list.
+        self.assertEqual(
+            module._materialize_deny_list(["gist", "repo"]),
+            ["gist", "repo"],
+        )
+
     def test_deny_list_is_validated_even_when_nothing_is_denied(self):
         self.assertEqual(
             classify_oauth_scopes("repo", AI_ROLE_CONST, 42),
