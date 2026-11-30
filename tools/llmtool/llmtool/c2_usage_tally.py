@@ -95,7 +95,7 @@ def summarize_runs(run_summaries):
                 or unknown_reason is _MISSING
                 or (unknown_reason is not None
                     and not isinstance(unknown_reason, str))):
-            entry[_UNREADABLE] += 1
+            entry[UNREADABLE] += 1
             continue
         if has_usage:
             category = "with_usage"
