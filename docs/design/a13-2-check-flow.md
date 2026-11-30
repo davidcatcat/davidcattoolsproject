@@ -56,7 +56,7 @@ Per `docs/design/a13-test-execution-modes.md`, each automated check has one expl
       - `check_name`: non-empty, non-whitespace `str`.
       - `head_sha`: 40-character lowercase hexadecimal `str`.
       - `app_id`: `int` (`>= 1`, trusted GitHub Actions app id).
-    - Output / refusal: returns `CheckResult(status, run_id)` where `status` is `'PASS'` (`CHECK_RESULT_PASS`), `'FAIL'` (`CHECK_RESULT_FAIL`), `'PENDING'` (`CHECK_RESULT_PENDING`), or `'NOT_RUN'` (`CHECK_RESULT_NOT_RUN`), and `run_id` is `Optional[int]` (newest matching run id, or `None` when `'NOT_RUN'`). Raises `GithubCheckResultError` with `GITHUB_CHECK_RESULT_INCOMPLETE` or `GITHUB_CHECK_RESULT_INVALID`. Pure; performs no network, file, Git, or `gh` access.
+    - Output / refusal: returns `CheckResult(status, run_id)` where `status` is `'PASS'` (`CHECK_RESULT_PASS`), `'FAIL'` (`CHECK_RESULT_FAIL`), `'PENDING'` (`CHECK_RESULT_PENDING`), or `'NOT_RUN'` (`CHECK_RESULT_NOT_RUN`), and `run_id` is `Optional[int]`: `None` when no run matches, or the newest matching `run_id` (`int`) for `'PASS'`, `'FAIL'`, `'PENDING'`, and also for `'NOT_RUN'` when the newest matching completed run has conclusion `'skipped'`, `'neutral'`, `'cancelled'`, `'stale'`, or `'action_required'`. Raises `GithubCheckResultError` with `GITHUB_CHECK_RESULT_INCOMPLETE` or `GITHUB_CHECK_RESULT_INVALID`. Pure; performs no network, file, Git, or `gh` access.
 - **`remote` runner**:
   - Status: **missing** (no module yet).
   - File, function, and data shape: `UNKNOWN`.
