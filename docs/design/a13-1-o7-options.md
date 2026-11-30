@@ -32,8 +32,9 @@ record and any existing `legacy_migration` marker unchanged, and sets a marker
 only when the call represents migration. Its imported helpers
 `check_registry` and `check_key_collision` (in `project_key.py`) and
 `require_migration_allowed` and `validate_migration_marker` (in
-`project_migration_marker.py`) are called but their own rules are `UNKNOWN`
-beyond what `update_registry` shows.
+`project_migration_marker.py`) are called; beyond the empty-`projects`
+acceptance of `check_registry`, their own rules are `UNKNOWN` beyond what
+`update_registry` shows.
 
 ## 2. Shared state surfaces and primitives
 
@@ -69,7 +70,9 @@ the operation changes them.
   `projects/<key>/` directory as an orphan that llmtool neither adopts nor
   deletes (section 2.3), and migration never edits, renames or deletes the
   legacy file (section 5.2). Deletion is therefore an explicit, separately
-  confirmed act, or is not done at all.
+  confirmed act, or is not done at all. Replacing a file's content is not a
+  deletion of the file, but `os.replace` keeps no copy of the prior bytes;
+  whether those bytes must be retained is decided in the update section.
 - **Registry lock behaviour.** A writer holds the exclusive lock from reading
   the registry until its commit; a legacy operation holds a shared lock for
   its whole run. A timeout or unsafe lock file refuses with
@@ -107,8 +110,12 @@ the operation changes them.
 - Identity and root checks of design section 3.2 are proposed as required
   before each mutating operation. Whether an update re-runs them, and whether
   a root or repository identity may change in an update, is `UNKNOWN`.
-- No prior trust bytes are deleted by default; whether they must be retained
-  is `UNKNOWN` (the design defines no history file).
+- Retention of prior trust bytes is unresolved for the replacement options.
+  Option B writes through `project_atomic_write.write_project_file`, whose
+  `os.replace` removes the old bytes at `projects/<key>/trust.json` and keeps
+  no copy, so option B does not meet "no deletion of user data by default" as
+  written. Whether the prior bytes must be retained, and where, is `UNKNOWN`
+  (the design defines no history file).
 - Runs under the exclusive registry lock; legacy readers wait and otherwise
   refuse `PROJECT_REGISTRY_LOCKED` after the timeout.
 
@@ -117,7 +124,7 @@ the operation changes them.
 | Option | What changes | Risk | Cost |
 |---|---|---|---|
 | A. Keep the operation refused | Nothing; stays `PROJECT_OPERATION_UNSUPPORTED` | Real users cannot correct trust values; the O7 gap remains | No runtime cost; goal unmet |
-| B. Replace the trust file, then update the registry digest in one writer session, registry last | One project file plus one registry replacement | Consent lapses by design; acceptance and D6/Task effects `UNKNOWN`; if the registry replacement fails the new file and old digest remain, which is the N10 mismatch and needs repair | One exclusive lock, identity re-checks if required, one file write, one registry replacement; no implementing transform exists |
+| B. Replace the trust file, then update the registry digest in one writer session, registry last | One project file plus one registry replacement | Consent lapses by design; the old trust bytes are not retained (`os.replace` keeps no copy); acceptance and D6/Task effects `UNKNOWN`; if the registry replacement fails the new file and old digest remain, which is the N10 mismatch and needs repair | One exclusive lock, identity re-checks if required, one file write, one registry replacement; no implementing transform exists |
 | C. Unregister the project, then register it again under the same key with the new values | Two registry replacements, file replacement in the second | The project is absent between commits; the key collides with its own orphan under N2; consent lapses; D6/Task records may refuse while unbound; two commits are not atomic | Two lock sessions, two explicit confirmations, possible orphan handling |
 | D. Adopt the current file by rewriting only the registry digest | One registry replacement | Silently re-anchors trust to bytes nobody reviewed; consent made against the old bytes lapses anyway; blurs the line between update and re-validation | One registry replacement; no implementing transform exists |
 
@@ -125,13 +132,14 @@ the operation changes them.
 
 `write_project_file` commits a trust-file replacement at its rename. An
 interruption therefore leaves either the old file with at most a temporary
-file that the call attempts to remove, or the new file already in place. If the
-registry is not yet replaced, the new file and the old digest disagree and
-the next selection must refuse `PROJECT_TRUST_DIGEST_MISMATCH` (N10). The
-design's statement that an interrupted write may leave only an orphan or a
-temporary file (section 6) describes a new-project write; it does not cover
-replacing an existing project's trust file. The exact acceptable intermediate
-state is `UNKNOWN`.
+file that the call attempts to remove, or the new file already in place; after
+the rename the old bytes are not recoverable from that path because
+`os.replace` keeps no copy. If the registry is not yet replaced, the new file
+and the old digest disagree and the next selection must refuse
+`PROJECT_TRUST_DIGEST_MISMATCH` (N10). The design's statement that an
+interrupted write may leave only an orphan or a temporary file (section 6)
+describes a new-project write; it does not cover replacing an existing
+project's trust file. The exact acceptable intermediate state is `UNKNOWN`.
 
 ### Unknowns
 
@@ -177,15 +185,19 @@ state is `UNKNOWN`.
 | A. Keep the operation refused | Nothing | Users cannot check a project's standing; the O7 gap remains | No runtime cost; goal unmet |
 | B. Read-only check with a reported result and no persistent record | Nothing persisted | Not auditable; each run repeats identity queries; a transient failure is indistinguishable from a stale project later | One shared or exclusive lock; one GitHub identity query per run; no writes |
 | C. Read-only check that persists a result record | A new result store, location and lifetime `UNKNOWN` | Stale results can be mistaken for current evidence; overlaps the acceptance record; retention and pruning are `UNKNOWN` | New store and lock, write per run, retention policy |
-| D. Check and, on a mismatch, adopt the current file by updating the registry digest | One registry replacement | A manual edit becomes trusted without review; consent lapses because the digest changes; this is effectively an update | Same as update option B |
+| D. Check and, on a mismatch, adopt the current file by updating the registry digest | One registry replacement | A manual edit becomes trusted without review; consent lapses because the digest changes; this is effectively an update | One registry replacement, no trust-file write; no implementing transform exists |
 
 ### Interrupted-run state
 
-Options B and D write nothing before the optional registry replacement, so an
-interruption leaves the old registry. Option C's storage is `UNKNOWN`; with
+Option B writes nothing, so an interruption leaves the old registry and any
+pre-existing digest mismatch unchanged. Option C's storage is `UNKNOWN`; with
 `write_project_file` it would leave either the old or the new record plus at
-most a temporary file that the call attempts to remove. Option D is update
-option B and inherits its N10 window.
+most a temporary file that the call attempts to remove. Option D replaces only
+the registry digest and never the trust file: an interruption before the
+registry replacement leaves the pre-existing `PROJECT_TRUST_DIGEST_MISMATCH`
+(N10), and one after it leaves the current file adopted with the registry
+digest rewritten. Update option B's trust-file replacement window does not
+apply to option D.
 
 ### Unknowns
 
@@ -213,8 +225,10 @@ option B and inherits its N10 window.
 ### Invariants
 
 - Only the named key is removed; other project records are unchanged.
-- The registry remains valid under `check_registry` after removal. Whether an
-  empty `projects` map is valid is `UNKNOWN`.
+- The registry remains valid under `check_registry` after removal;
+  `check_registry` accepts an empty `projects` map. Whether the last removal
+  deletes `registry.json` or leaves that empty map is a separate choice
+  (`UNKNOWN`).
 - No deletion of user data by default: leaving the directory as an orphan
   follows design section 2.3. Deleting it is a separate confirmed act.
 - A removed key cannot be reused while its `projects/` entry remains: a new
@@ -252,7 +266,7 @@ removing the last record also removes `registry.json` atomically is `UNKNOWN`.
 - Whether consent, acceptance and D6/Task records block or survive
   unregistration, and where consent is stored.
 - Whether the last unregistration deletes the registry or leaves an empty
-  map, and whether an empty map is valid.
+  map.
 - Whether key reuse while an orphan remains is intended (O7 lists key reuse;
   N2 currently refuses).
 
@@ -354,8 +368,7 @@ entry-point state in that case is `UNKNOWN`.
    remains, given that N2 currently refuses any key equal to an entry
    including an orphan; and is key reuse in scope for O7?
 10. After the last project is unregistered, is `registry.json` removed or kept
-    with an empty `projects` map, and is an empty map valid under
-    `check_registry`?
+    with an empty `projects` map (which `check_registry` accepts)?
 11. Must rollback verify that the legacy bytes still equal the recorded
     `legacy_trust_sha256`, and what is refused if they do not?
 12. Does rollback clear only the marker, also remove the migrated project
