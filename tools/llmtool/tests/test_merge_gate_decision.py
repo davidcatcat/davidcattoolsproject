@@ -64,6 +64,7 @@ class NormalMergeTests(unittest.TestCase):
                     project=PROJECT_A,
                     head=HEAD_A,
                     formal_pass=_valid_pass(),
+                    configured_checks=('unit', 'lint'),
                     required_checks=checks,
                     not_tested=NotTestedStatus(active=False),
                 )
@@ -80,6 +81,7 @@ class NormalMergeTests(unittest.TestCase):
                     project=PROJECT_A,
                     head=HEAD_A,
                     formal_pass=_valid_pass(),
+                    configured_checks=(),
                     required_checks=(),
                     not_tested=NotTestedStatus(active=False),
                 )
@@ -105,6 +107,7 @@ class FormalPassTests(unittest.TestCase):
                         project=PROJECT_A,
                         head=HEAD_A,
                         formal_pass=formal_pass,
+                        configured_checks=('unit',),
                         required_checks=(_passed_check(),),
                         not_tested=NotTestedStatus(active=False),
                     )
@@ -134,6 +137,7 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
                         project=PROJECT_A,
                         head=HEAD_A,
                         formal_pass=_valid_pass(),
+                        configured_checks=('unit', 'e2e'),
                         required_checks=(
                             _passed_check('unit'),
                             RequiredCheckEvidence(name='e2e', state=state),
@@ -165,6 +169,7 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
                         project=PROJECT_A,
                         head=HEAD_A,
                         formal_pass=_valid_pass(),
+                        configured_checks=('unit',),
                         required_checks=(bad_check,),
                         not_tested=NotTestedStatus(active=False),
                         human_acceptance=_valid_acceptance(),
@@ -192,6 +197,7 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
                         project=PROJECT_A,
                         head=HEAD_A,
                         formal_pass=_valid_pass(),
+                        configured_checks=('unit',),
                         required_checks=(bad_check,),
                         not_tested=NotTestedStatus(active=False),
                         human_acceptance=_valid_acceptance(),
@@ -272,6 +278,7 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
                         project=PROJECT_A,
                         head=HEAD_A,
                         formal_pass=_valid_pass(),
+                        configured_checks=('unit',),
                         required_checks=(bad_check,),
                         not_tested=NotTestedStatus(active=False),
                         human_acceptance=_valid_acceptance(),
@@ -293,11 +300,51 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
                     project=PROJECT_A,
                     head=HEAD_A,
                     formal_pass=_valid_pass(),
+                    configured_checks=('unit',),
                     required_checks=bad_checks,
                     not_tested=NotTestedStatus(active=False),
                 )
                 self.assertFalse(decision.allowed)
                 self.assertEqual(decision.code, expected_code)
+
+    def test_omitted_configured_check_blocks_both_merges_even_with_acceptance(self):
+        for kind in (MERGE_KIND_AUTOMATIC, MERGE_KIND_MANUAL):
+            with self.subTest(kind=kind):
+                decision = decide_merge_gate(
+                    merge_kind=kind,
+                    project=PROJECT_A,
+                    head=HEAD_A,
+                    formal_pass=_valid_pass(),
+                    configured_checks=('unit', 'lint'),
+                    required_checks=(_passed_check('unit'),),
+                    not_tested=NotTestedStatus(active=False),
+                    human_acceptance=_valid_acceptance(),
+                )
+                self.assertFalse(decision.allowed)
+                self.assertEqual(decision.code, 'REQUIRED_CHECK_MISSING')
+                self.assertNotIn('lint', repr(decision))
+
+    def test_unconfigured_extra_check_blocks_both_merges(self):
+        cases = (
+            (('unit',), (_passed_check('unit'), _passed_check('extra')), 'extra'),
+            ((), (_passed_check('extra'),), 'extra'),
+        )
+        for configured, supplied, sample in cases:
+            for kind in (MERGE_KIND_AUTOMATIC, MERGE_KIND_MANUAL):
+                with self.subTest(kind=kind, configured=configured):
+                    decision = decide_merge_gate(
+                        merge_kind=kind,
+                        project=PROJECT_A,
+                        head=HEAD_A,
+                        formal_pass=_valid_pass(),
+                        configured_checks=configured,
+                        required_checks=supplied,
+                        not_tested=NotTestedStatus(active=False),
+                        human_acceptance=_valid_acceptance(),
+                    )
+                    self.assertFalse(decision.allowed)
+                    self.assertEqual(decision.code, 'REQUIRED_CHECK_MISMATCHED')
+                    self.assertNotIn(sample, repr(decision))
 
 
 class NotTestedAndAcceptanceTests(unittest.TestCase):
@@ -307,6 +354,7 @@ class NotTestedAndAcceptanceTests(unittest.TestCase):
             project=PROJECT_A,
             head=HEAD_A,
             formal_pass=_valid_pass(),
+            configured_checks=(),
             required_checks=(),
             not_tested=NotTestedStatus(
                 active=True,
@@ -324,6 +372,7 @@ class NotTestedAndAcceptanceTests(unittest.TestCase):
             project=PROJECT_A,
             head=HEAD_A,
             formal_pass=_valid_pass(),
+            configured_checks=(),
             required_checks=(),
             not_tested=NotTestedStatus(
                 active=True,
@@ -357,6 +406,7 @@ class NotTestedAndAcceptanceTests(unittest.TestCase):
                     project=PROJECT_A,
                     head=HEAD_A,
                     formal_pass=_valid_pass(),
+                    configured_checks=(),
                     required_checks=(),
                     not_tested=NotTestedStatus(
                         active=True,
@@ -404,12 +454,14 @@ class NotTestedAndAcceptanceTests(unittest.TestCase):
             ),
         )
         for checks, not_tested, expected_code, sample in cases:
+            configured = ('unit',) if checks else ()
             with self.subTest(expected_code=expected_code, sample=sample):
                 decision = decide_merge_gate(
                     merge_kind=MERGE_KIND_MANUAL,
                     project=PROJECT_A,
                     head=HEAD_A,
                     formal_pass=_valid_pass(),
+                    configured_checks=configured,
                     required_checks=checks,
                     not_tested=not_tested,
                     human_acceptance=_valid_acceptance(),
@@ -431,6 +483,7 @@ class NotTestedAndAcceptanceTests(unittest.TestCase):
                     project=PROJECT_A,
                     head=HEAD_A,
                     formal_pass=_valid_pass(),
+                    configured_checks=('unit',),
                     required_checks=(
                         RequiredCheckEvidence(name='unit', state=state),
                     ),
@@ -439,6 +492,24 @@ class NotTestedAndAcceptanceTests(unittest.TestCase):
                 )
                 self.assertFalse(decision.allowed)
                 self.assertEqual(decision.code, expected_code)
+
+    def test_manual_not_tested_refused_when_configured_check_is_omitted(self):
+        decision = decide_merge_gate(
+            merge_kind=MERGE_KIND_MANUAL,
+            project=PROJECT_A,
+            head=HEAD_A,
+            formal_pass=_valid_pass(),
+            configured_checks=('unit',),
+            required_checks=(),
+            not_tested=NotTestedStatus(
+                active=True,
+                scope='docs',
+                reason='zero automated checks configured',
+            ),
+            human_acceptance=_valid_acceptance(),
+        )
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.code, 'REQUIRED_CHECK_MISSING')
 
 
 class InputValidationAndNoLeakTests(unittest.TestCase):
@@ -453,12 +524,18 @@ class InputValidationAndNoLeakTests(unittest.TestCase):
             ({'project': ''}, 'TARGET_PROJECT_INVALID', None),
             ({'head': '  badhead'}, 'TARGET_HEAD_INVALID', 'badhead'),
             ({'not_tested': True}, 'NOT_TESTED_STATUS_INVALID', None),
+            ({'configured_checks': None}, 'CONFIGURED_CHECKS_INVALID', None),
+            ({'configured_checks': 'unit'}, 'CONFIGURED_CHECKS_INVALID', 'unit'),
+            ({'configured_checks': {'unit'}}, 'CONFIGURED_CHECKS_INVALID', 'unit'),
+            ({'configured_checks': ('  unit  ',)}, 'CONFIGURED_CHECKS_INVALID', 'unit'),
+            ({'configured_checks': ('unit', 'unit')}, 'CONFIGURED_CHECKS_INVALID', 'unit'),
         ):
             params = {
                 'merge_kind': MERGE_KIND_AUTOMATIC,
                 'project': PROJECT_A,
                 'head': HEAD_A,
                 'formal_pass': _valid_pass(),
+                'configured_checks': ('unit',),
                 'required_checks': (_passed_check(),),
                 'not_tested': NotTestedStatus(active=False),
             }

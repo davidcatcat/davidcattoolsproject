@@ -1,6 +1,6 @@
 """#2793 A13.2: pure fail-closed merge-gate decision for llmtool-mediated merges."""
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Set, Tuple
 
 MERGE_KIND_AUTOMATIC = 'automatic'
 MERGE_KIND_MANUAL = 'manual'
@@ -238,12 +238,28 @@ def _check_human_acceptance(
     return None
 
 
+def _validate_configured_checks(
+    configured_checks: object,
+) -> Tuple[Optional[Set[str]], Optional[str]]:
+    if not isinstance(configured_checks, (tuple, list)):
+        return None, 'CONFIGURED_CHECKS_INVALID'
+    configured_set: Set[str] = set()
+    for name in configured_checks:
+        if not _is_exact_nonempty_str(name):
+            return None, 'CONFIGURED_CHECKS_INVALID'
+        if name in configured_set:
+            return None, 'CONFIGURED_CHECKS_INVALID'
+        configured_set.add(name)
+    return configured_set, None
+
+
 def decide_merge_gate(
     *,
     merge_kind: str,
     project: str,
     head: str,
     formal_pass: Optional[FormalPass],
+    configured_checks: Sequence[str],
     required_checks: Sequence[RequiredCheckEvidence],
     not_tested: NotTestedStatus,
     human_acceptance: Optional[HumanAcceptance] = None,
@@ -260,6 +276,12 @@ def decide_merge_gate(
     if pass_error is not None:
         return _refuse(pass_error)
 
+    configured_set, configured_error = _validate_configured_checks(
+        configured_checks
+    )
+    if configured_error is not None or configured_set is None:
+        return _refuse(configured_error or 'CONFIGURED_CHECKS_INVALID')
+
     if not isinstance(required_checks, (tuple, list)):
         return _refuse('REQUIRED_CHECKS_INVALID')
 
@@ -271,6 +293,11 @@ def decide_merge_gate(
         if check_error is not None:
             return _refuse(check_error)
 
+    if seen_names - configured_set:
+        return _refuse('REQUIRED_CHECK_MISMATCHED')
+    if configured_set - seen_names:
+        return _refuse('REQUIRED_CHECK_MISSING')
+
     if (
         not isinstance(not_tested, NotTestedStatus)
         or type(not_tested.active) is not bool
@@ -278,14 +305,14 @@ def decide_merge_gate(
         return _refuse('NOT_TESTED_STATUS_INVALID')
 
     if not not_tested.active:
-        if not required_checks:
+        if not configured_set:
             return _refuse('REQUIRED_CHECK_MISSING')
         return MergeGateDecision(allowed=True, code=MERGE_ALLOWED)
 
     if merge_kind == MERGE_KIND_AUTOMATIC:
         return _refuse('NOT_TESTED_AUTO_MERGE_FORBIDDEN')
 
-    if required_checks:
+    if configured_set or required_checks:
         return _refuse('NOT_TESTED_WITH_REQUIRED_CHECKS')
 
     if not _is_exact_nonempty_str(not_tested.scope):
