@@ -365,6 +365,8 @@ class ProjectRegistrationDraftTest(unittest.TestCase):
         calls = []
         inputs = _synthetic_inputs()
         inputs["ci_trust"] = _hooked_values(calls)["self-copying"]
+        # Building the values above may itself hash a key.
+        calls.clear()
         self._assert_refused(inputs, "TRUST_SCHEMA_INVALID")
         self.assertEqual(calls, [])
 
