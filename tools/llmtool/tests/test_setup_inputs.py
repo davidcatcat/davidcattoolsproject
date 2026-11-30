@@ -102,14 +102,13 @@ class NonTerminalMissingCaseTest(unittest.TestCase):
         provided = {'region': 'value-never-echoed',
                     'bucket_name': 'value-also-never-echoed'}
         result = setup_inputs.collect_setup_inputs(
-            ['region', 'bucket_name'], provided, False)
+            ['region', 'bucket_name', 'zone'], provided, False)
         self.assertEqual(result['status'], setup_inputs.STATUS_REFUSAL)
         self.assertEqual(result['code'], 'SETUP_INPUT_REQUIRED')
         text = result['message']
         for value in provided.values():
             self.assertNotIn(value, text)
-        self.assertEqual(
-            text, 'setup input is required for: region, bucket_name')
+        self.assertEqual(text, 'setup input is required for: zone')
 
     def test_refusal_preserves_given_order_of_missing_names(self):
         result = setup_inputs.collect_setup_inputs(
