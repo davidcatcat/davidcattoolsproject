@@ -1495,7 +1495,8 @@ class GwAgentDelegateDataClassTests(unittest.TestCase):
                 self.assertEqual(developer['provider_profile'], 'gw-agent')
                 self.assertEqual(developer['data_class'], data_class)
                 # The stored key set is one the strict store shape accepts.
-                self.assertIn(frozenset(developer) - task_store._DEVELOPER_DATA_CLASS_FIELDS,
+                self.assertIn(frozenset(developer) - task_store._DEVELOPER_DATA_CLASS_FIELDS -
+                              task_store._DEVELOPER_QUOTA_BASIS_FIELDS,
                               task_store._DEVELOPER_RECORD_SHAPES)
 
     def test_unknown_data_class_is_refused_before_any_claim(self):

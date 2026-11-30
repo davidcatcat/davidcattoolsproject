@@ -452,12 +452,52 @@ _CARD_DELIVERY_FIELDS = frozenset((
 _CARD_DELIVERY_EXEMPTION_FIELDS = frozenset(('route', 'state'))
 _CARD_DELIVERY_ROUTES = frozenset(('claude', 'agy', 'opencode'))
 _CARD_DELIVERY_STATES = ('PREPARED', 'DELIVERED')
+# #1019 A11c G2: the worker availability basis of one dispatch decision: the
+# quota layer entry the dispatch gate read, or the one fixed UNKNOWN reason.
+# Optional on every developer shape; legacy records omit it.
+_DEVELOPER_QUOTA_BASIS_FIELDS = frozenset(('quota_basis',))
+_QUOTA_BASIS_KEYS = frozenset(('worker_key', 'status', 'observation', 'unknown_reason'))
+QUOTA_BASIS_OBSERVATION_KEYS = frozenset((
+    'observed_at', 'fresh_until', 'source', 'evidence_sha256'))
+QUOTA_BASIS_UNKNOWN_REASON = 'QUOTA_GATE_READ_UNAVAILABLE'
 _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HANDOFF_HISTORY)) |
                               _DEVELOPER_DATA_CLASS_FIELDS | _DEVELOPER_NO_CHANGES_FIELDS |
                               _DEVELOPER_CLAUDE_FAILURE_EVIDENCE_FIELDS |
                               _DEVELOPER_STDERR_FIELDS | _DEVELOPER_ERROR_CAUSE_FIELDS |
                               _DEVELOPER_MODEL_PROVENANCE_FIELDS |
-                              _DEVELOPER_CARD_DELIVERY_FIELDS)
+                              _DEVELOPER_CARD_DELIVERY_FIELDS |
+                              _DEVELOPER_QUOTA_BASIS_FIELDS)
+
+
+def valid_quota_basis(basis, provider_profile):
+    """#1019: strict value of developer.quota_basis for this provider profile.
+
+    Exactly the keys worker_key, status, observation and unknown_reason, and
+    worker_key is the profile's dispatch worker. FAIL (a fresh failure) and OK
+    carry the observation identity; NO_OBSERVATION carries none. UNKNOWN carries
+    only QUOTA_BASIS_UNKNOWN_REASON.
+    """
+    if type(basis) is not dict or set(basis) != _QUOTA_BASIS_KEYS:
+        return False
+    from . import worker_dispatch
+    worker = basis['worker_key']
+    if type(worker) is not str or worker != worker_dispatch.worker_key_for(provider_profile):
+        return False
+    status = basis['status']
+    observation = basis['observation']
+    if status == 'UNKNOWN':
+        return observation is None and basis['unknown_reason'] == QUOTA_BASIS_UNKNOWN_REASON
+    if basis['unknown_reason'] is not None:
+        return False
+    if status == 'NO_OBSERVATION':
+        return observation is None
+    return (status in ('FAIL', 'OK') and type(observation) is dict and
+            set(observation) == QUOTA_BASIS_OBSERVATION_KEYS and
+            _valid_utc_seconds(observation['observed_at']) and
+            _valid_utc_seconds(observation['fresh_until']) and
+            type(observation['source']) is str and
+            observation['source'] in WORKER_OBSERVATION_SOURCES and
+            _policy_digest(observation['evidence_sha256']))
 
 
 def _model_text_ok(value):
@@ -3498,6 +3538,10 @@ def _validate(record, *, strict=True, repository_pattern=None):
                      _ERROR_CAUSE.fullmatch(developer['error_cause']) is None)):
                 _fail()
             if 'model_provenance' in developer and not valid_model_provenance(developer):
+                _fail()
+            if ('quota_basis' in developer and
+                    not valid_quota_basis(developer['quota_basis'],
+                                          developer.get('provider_profile'))):
                 _fail()
             if ('data_class' in developer and
                     (developer.get('provider_profile') != 'gw-agent' or
