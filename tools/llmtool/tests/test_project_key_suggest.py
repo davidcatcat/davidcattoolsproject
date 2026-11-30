@@ -7,7 +7,10 @@ strict project key check (``check_key`` from ``llmtool/project_key.py``);
 every refusal is asserted to carry only the fixed code
 ``PROJECT_KEY_INVALID`` and no input value. The code under test is pure
 and performs no I/O; these tests call the function directly and register
-nothing.
+nothing. The lowercasing-before-replacement order is covered with a
+character whose lower-case form is the ASCII letter ``k`` (K, U+212A)
+and with a character whose lower-case form expands to two characters
+(the dotted capital I, U+0130).
 """
 
 import unittest
@@ -31,6 +34,12 @@ _TYPICAL = (
     ("acme/My_Repo", "my-repo"),
     ("acme/My__Repo", "my-repo"),
     ("acme/My-Repo-123", "my-repo-123"),
+    # K (U+212A) lowercases to the ASCII letter k: lowercasing happens
+    # before the run replacement.
+    ("acme/\u212ait", "kit"),
+    ("acme/\u212ait-", "kit"),
+    # The dotted capital I (U+0130) lowercases to "i" plus a dot.
+    ("acme/A\u0130BC", "ai-bc"),
     ("acme/WIDGET 42!", "widget-42"),
     ("acme/...dots...", "dots"),
     ("acme/UP-per--case_9", "up-per-case-9"),
@@ -48,6 +57,9 @@ _EMPTY_REMAINING_SLUGS = (
     "acme/...",
     "acme/!?",
     "acme/\u2026",
+    # Characters whose lower-case form is not ASCII are dropped by the
+    # run replacement, so nothing valid remains.
+    "acme/\u017f\u00c4\u00d6\u00dc",
     "acme/" + "-" * 70,
 )
 
