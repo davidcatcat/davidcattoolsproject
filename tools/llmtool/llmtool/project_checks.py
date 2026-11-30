@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import re
 
 from .execution_mode import (
     EXECUTION_MODE_INVALID,
@@ -23,6 +24,7 @@ from .execution_mode import (
     ExecutionModeError,
     parse_execution_mode,
 )
+from .trust import TrustConfig
 
 __all__ = [
     'CONFIGURED',
@@ -80,6 +82,13 @@ _REFUSAL_CODES = frozenset((
 ))
 
 _ALLOWED_ENTRY_KEYS = frozenset(('name', 'mode', 'command', 'github_check', 'required'))
+_CI_TRUST_KEYS = frozenset(('mode', 'github_actions_app_id', 'workflows', 'not_run_checks'))
+_WORKFLOW_KEYS = frozenset(
+    ('path', 'name', 'runner_names', 'runner_labels', 'code_check', 'docs_check')
+)
+_WORKFLOW_PATH_RE = re.compile(r'\.github/workflows/[A-Za-z0-9._-]{1,100}\.ya?ml\Z')
+_RUNNER_NAME_RE = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
+_GITHUB_ACTIONS_APP_ID = 15368
 
 
 class ProjectChecksError(ValueError):
@@ -124,20 +133,100 @@ def _is_nonempty_text(value):
     )
 
 
+def _is_unique_seq(value, minimum, maximum, predicate):
+    return (
+        type(value) in (list, tuple)
+        and minimum <= len(value) <= maximum
+        and all(predicate(item) for item in value)
+        and len(set(value)) == len(value)
+    )
+
+
+def _is_valid_runner(value):
+    return type(value) is str and _RUNNER_NAME_RE.fullmatch(value) is not None
+
+
+def _is_valid_hosted_label(value):
+    return _is_valid_runner(value) and value != 'self-hosted'
+
+
+def _is_valid_short_text(value):
+    return _is_nonempty_text(value) and len(value) <= 100
+
+
 def _covered_github_checks(ci_trust):
-    if not isinstance(ci_trust, Mapping):
+    if isinstance(ci_trust, TrustConfig):
+        ci_trust = ci_trust.ci_trust
+    if not isinstance(ci_trust, Mapping) or set(ci_trust.keys()) != _CI_TRUST_KEYS:
         return frozenset()
-    workflows = ci_trust.get('workflows')
-    if type(workflows) not in (list, tuple):
+
+    ci_mode = ci_trust['mode']
+    if type(ci_mode) is not str or ci_mode not in ('github-hosted', 'self-hosted'):
         return frozenset()
+
+    app_id = ci_trust['github_actions_app_id']
+    if type(app_id) is not int or app_id != _GITHUB_ACTIONS_APP_ID:
+        return frozenset()
+
+    workflows = ci_trust['workflows']
+    if type(workflows) not in (list, tuple) or not 1 <= len(workflows) <= 4:
+        return frozenset()
+
+    if not _is_unique_seq(ci_trust['not_run_checks'], 0, 8, _is_valid_short_text):
+        return frozenset()
+
+    paths = set()
     covered = set()
+    has_code = False
+    has_docs = False
+
     for workflow in workflows:
-        if not isinstance(workflow, Mapping):
-            continue
+        if not isinstance(workflow, Mapping) or set(workflow.keys()) != _WORKFLOW_KEYS:
+            return frozenset()
+
+        path = workflow['path']
+        if type(path) is not str or _WORKFLOW_PATH_RE.fullmatch(path) is None or path in paths:
+            return frozenset()
+        paths.add(path)
+
+        if not _is_valid_short_text(workflow['name']):
+            return frozenset()
+
+        runner_names = workflow['runner_names']
+        runner_labels = workflow['runner_labels']
+        if ci_mode == 'self-hosted':
+            if not _is_unique_seq(runner_names, 1, 16, _is_valid_runner):
+                return frozenset()
+            if runner_labels is not None and not _is_unique_seq(
+                runner_labels, 1, 8, _is_valid_runner
+            ):
+                return frozenset()
+        else:
+            if runner_names is not None:
+                return frozenset()
+            valid_flat = _is_unique_seq(runner_labels, 1, 8, _is_valid_hosted_label)
+            valid_alts = (
+                type(runner_labels) in (list, tuple)
+                and 1 <= len(runner_labels) <= 4
+                and all(_is_unique_seq(alt, 1, 8, _is_valid_hosted_label) for alt in runner_labels)
+            )
+            if not (valid_flat or valid_alts):
+                return frozenset()
+
         for field in ('code_check', 'docs_check'):
-            check_name = workflow.get(field)
-            if _is_nonempty_text(check_name):
+            check_name = workflow[field]
+            if check_name is not None:
+                if not _is_valid_short_text(check_name) or check_name in covered:
+                    return frozenset()
                 covered.add(check_name)
+                if field == 'code_check':
+                    has_code = True
+                else:
+                    has_docs = True
+
+    if not has_code or not has_docs:
+        return frozenset()
+
     return frozenset(covered)
 
 
@@ -159,7 +248,7 @@ def _validate_name(entry, seen_names):
 
 def _validate_command(entry):
     command = entry['command']
-    if type(command) not in (list, tuple) or not command:
+    if type(command) is not list or not command:
         raise ProjectChecksError(PROJECT_CHECK_COMMAND_INVALID)
     for part in command:
         if not _is_nonempty_text(part):

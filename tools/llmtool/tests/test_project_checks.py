@@ -286,11 +286,20 @@ class ProjectChecksRefusalTest(unittest.TestCase):
         )
 
     def test_invalid_or_empty_command_element_refused(self):
-        for bad_cmd in (None, [], 'sentinel_str_cmd', ['ok', ''], ['   '], ['ok', 123]):
+        for bad_cmd in (
+            None,
+            [],
+            (),
+            ('sentinel_tuple_cmd',),
+            'sentinel_str_cmd',
+            ['ok', ''],
+            ['   '],
+            ['ok', 123],
+        ):
             self.assertRefuses(
                 PROJECT_CHECK_COMMAND_INVALID,
                 [{'name': 'c1', 'mode': 'local', 'command': bad_cmd}],
-                forbidden_text='sentinel_str_cmd',
+                forbidden_text='sentinel',
             )
 
     def test_invalid_github_check_refused(self):
@@ -318,6 +327,41 @@ class ProjectChecksRefusalTest(unittest.TestCase):
             ci_trust=ci_trust,
             forbidden_text='synthetic-skipped-check',
         )
+
+    def test_unvalidated_ci_trust_or_workflow_entry_refused(self):
+        # A bare mapping with workflows/code_check but without validated ci_trust
+        # and workflow identity fields must be refused.
+        minimal_untrusted = {'workflows': [{'code_check': 'synthetic-code-check'}]}
+
+        bad_app_id = _synthetic_ci_trust()
+        bad_app_id['github_actions_app_id'] = 99999
+
+        bad_workflow_path = _synthetic_ci_trust()
+        bad_workflow_path['workflows'][0]['path'] = 'untrusted.yml'
+
+        bad_runner_labels = _synthetic_ci_trust()
+        bad_runner_labels['workflows'][0]['runner_labels'] = ['self-hosted']
+
+        bad_runner_names = _synthetic_ci_trust()
+        bad_runner_names['workflows'][0]['runner_names'] = ['synthetic-runner']
+
+        missing_docs_check = _synthetic_ci_trust()
+        missing_docs_check['workflows'][0]['docs_check'] = None
+
+        for bad_trust in (
+            minimal_untrusted,
+            bad_app_id,
+            bad_workflow_path,
+            bad_runner_labels,
+            bad_runner_names,
+            missing_docs_check,
+        ):
+            self.assertRefuses(
+                PROJECT_CHECK_GITHUB_UNTRUSTED,
+                [{'name': 'c1', 'mode': 'github', 'github_check': 'synthetic-code-check'}],
+                ci_trust=bad_trust,
+                forbidden_text='synthetic-code-check',
+            )
 
 
 if __name__ == '__main__':
