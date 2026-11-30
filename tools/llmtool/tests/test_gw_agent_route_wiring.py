@@ -441,8 +441,9 @@ class GwAgentRouteWiringTests(unittest.TestCase):
             'task_id': 'a' * 32, 'run_id': 'b' * 32, 'role': 'developer',
             'route': 'gw-agent', 'reason_code': 'ROUTE_NOT_SUPPORTED'})
 
-    def test_gw_agent_uses_codex_formal_reviewer(self):
-        # The default Reviewer route for a gw-agent author, under the shared
+    def test_gw_agent_uses_claude_formal_reviewer(self):
+        # #1019: policy.json maps the gw-agent route to claude-reviewer. This is
+        # the default Reviewer route for a gw-agent author, under the shared
         # all-ALLOWED test policy (#1692), never the live worker-dispatch.json
         # (its claude-reviewer row is an Owner decision; the real-file cases are
         # RealPolicyReviewerFallbackTests).
@@ -462,7 +463,7 @@ class GwAgentRouteWiringTests(unittest.TestCase):
              patch.object(task_completion, 'collect_git_snapshot', return_value=snapshot), \
              patch.object(task_completion, '_github_get', return_value=pull):
             result = review_dispatch._preflight(None, 'a' * 32, 'executor-d6', 7, 1, task=task)
-        self.assertEqual(result[-1], 'codex-reviewer')
+        self.assertEqual(result[-1], 'claude-reviewer')
 
     def test_paused_dispatch_claims_once_without_running_provider(self):
         task = {'schema_version': 2, 'task_id': 'a' * 32, 'run_id': 'b' * 32,
