@@ -8,12 +8,17 @@ review-specific code. The offending value is never included in a refusal.
 
 from __future__ import annotations
 
+from .errors import LLMToolError
 from .origin_url_check import verify_origin_urls
-from .task_review import reject
 from .trust import TrustError
 
 _REPOSITORY_REFUSAL = "REVIEW_REPOSITORY_INVALID"
 _REGISTRATION_REFUSAL = "REVIEW_REGISTRATION_INVALID"
+
+
+def reject(code):
+    """Raise a sanitized refusal that never includes caller-supplied values."""
+    raise LLMToolError(code)
 
 
 def _verify(fetch_urls, push_urls, allowed_origins, refusal):
