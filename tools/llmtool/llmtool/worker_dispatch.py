@@ -17,6 +17,7 @@ from .errors import LLMToolError
 from .config import repository_config
 from . import role_timeout
 from . import start_failure
+from .user_config_paths import UserConfigDirError, user_config_dir
 
 POLICY_SCHEMA_VERSION = 1
 MAX_POLICY_BYTES = 64 * 1024
@@ -61,15 +62,34 @@ MAX_TIMEOUT_CONTINUATIONS_PER_TASK = 1  # default; policy.json timeout_continuat
 # SHA-256 of an empty diff: the recorded no-write evidence of a role timeout.
 _EMPTY_DIFF_SHA256 = hashlib.sha256(b'').hexdigest()
 MAX_COMMITTED_CARRIES = 1  # per Developer assignment (#1148)
+def _user_policy_path():
+    """Return the per-user policy location, or None when there is none to name.
+
+    The directory comes from user_config_paths.user_config_dir with the process
+    environment and home. A relative or empty XDG_CONFIG_HOME, or a relative
+    home, names no per-user location, so no file is ever selected relative to
+    the working directory.
+    """
+    home = os.environ.get('HOME') or os.path.expanduser('~')
+    try:
+        directory = user_config_dir(os.environ, home)
+    except UserConfigDirError:
+        return None
+    if not os.path.isabs(directory):
+        return None
+    return Path(directory) / 'worker-dispatch.json'
+
+
 def _policy_candidates():
     """List policy locations for this actual module layout, in authority order."""
     module = Path(__file__).resolve()
+    user_policy = _user_policy_path()
     source_policy = module.parent.parent / 'worker-dispatch.json'
     package_policy = module.parent / 'worker-dispatch.json'
     installed_policy = Path(sysconfig.get_path('data')) / 'llmtool' / 'worker-dispatch.json'
     result = []
-    for candidate in (source_policy, package_policy, installed_policy):
-        if os.path.lexists(candidate):
+    for candidate in (user_policy, source_policy, package_policy, installed_policy):
+        if candidate is not None and os.path.lexists(candidate):
             absolute = Path(os.path.abspath(candidate))
             if absolute not in result:
                 result.append(absolute)
@@ -77,13 +97,14 @@ def _policy_candidates():
 
 
 def _policy_path():
-    """Choose the canonical source file or the installed data file for this layout."""
+    """Choose the per-user file, else the source or installed file for this layout."""
     module = Path(__file__).resolve()
+    user_policy = _user_policy_path()
     source_policy = module.parent.parent / 'worker-dispatch.json'
     package_policy = module.parent / 'worker-dispatch.json'
     installed_policy = Path(sysconfig.get_path('data')) / 'llmtool' / 'worker-dispatch.json'
-    for candidate in (source_policy, package_policy, installed_policy):
-        if os.path.lexists(candidate):
+    for candidate in (user_policy, source_policy, package_policy, installed_policy):
+        if candidate is not None and os.path.lexists(candidate):
             return Path(os.path.abspath(candidate))
     # Keep the path for the detected layout. A later missing-file check must fail
     # closed instead of falling back to a stale copy from another layout.
@@ -272,9 +293,10 @@ def evaluate(worker_key, owner_assignment_ref=None, task_id=None):
     path = _POLICY_PATH
     try:
         raw = _read_policy_file(path)
-        # Source/editable execution can also see an installed data-file copy. It
-        # never overrides the canonical source policy; conflicting copies fail
-        # closed. An isolated wheel install has only the sys.prefix data-file.
+        # A per-user file, the source copy and an installed data-file copy can
+        # exist together. The first one is read; any copy that differs from it
+        # fails closed. With no per-user file, the source policy comes first and
+        # an isolated wheel install has only the sys.prefix data-file.
         if path == _DEFAULT_POLICY_PATH:
             for candidate in _policy_candidates():
                 if candidate != path and _read_policy_file(candidate) != raw:
