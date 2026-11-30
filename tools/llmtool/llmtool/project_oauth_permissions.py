@@ -16,10 +16,11 @@ permissions module does not define (its classifier has no excessive
 refusal for the Owner role), so this module defines it.
 
 Fails closed: a header that cannot be parsed, a role outside the two
-known roles, or a deny list that is not an iterable of hashable
-strings yields ``GITHUB_PERMISSIONS_UNVERIFIABLE`` and never passes.
-A refusal is a fixed code and never carries the offending header value
-or scope name. Tracking #2793.
+known roles, or a deny list that is not an iterable of hashable strings
+yields ``GITHUB_PERMISSIONS_UNVERIFIABLE`` and never passes; a deny list
+the reused intersection cannot turn into a set is refused the same way
+rather than allowed through. A refusal is a fixed code and never
+carries the offending header value or scope name. Tracking #2793.
 """
 
 from llmtool.github_oauth_scopes import (
@@ -86,11 +87,12 @@ def classify_oauth_scopes(raw_scopes, role, deny_list):
     returns :data:`AI_PERMISSION_EXCESSIVE` for the AI role or
     :data:`OWNER_PERMISSION_EXCESSIVE` for the Owner role when a parsed
     scope is on the deny list. Fails closed: a header that cannot be
-    parsed, a role outside the two known roles, or a deny list that is
-    not an iterable of hashable strings returns
-    :data:`GITHUB_PERMISSIONS_UNVERIFIABLE`. Every refusal is a fixed
-    code; the offending header value or scope name is never included in
-    the result.
+    parsed, a role outside the two known roles, a deny list that is not
+    an iterable of hashable strings, or a deny list the reused
+    intersection cannot turn into a set, all return
+    :data:`GITHUB_PERMISSIONS_UNVERIFIABLE` and never ``PASS``. Every
+    refusal is a fixed code; the offending header value or scope name
+    is never included in the result.
     """
     if role not in (AI_ROLE, OWNER_ROLE):
         return GITHUB_PERMISSIONS_UNVERIFIABLE
@@ -101,7 +103,15 @@ def classify_oauth_scopes(raw_scopes, role, deny_list):
     materialized = _materialize_deny_list(deny_list)
     if materialized is None:
         return GITHUB_PERMISSIONS_UNVERIFIABLE
-    if denied_scopes(scopes, materialized):
+    try:
+        denied = denied_scopes(scopes, materialized)
+    except TypeError:
+        # A deny-list entry that survived the hashability check still
+        # failed to hash when the reused intersection built its set;
+        # refuse it fail-closed instead of letting the error propagate
+        # or the check slip through as PASS.
+        return GITHUB_PERMISSIONS_UNVERIFIABLE
+    if denied:
         if role == AI_ROLE:
             return AI_PERMISSION_EXCESSIVE
         return OWNER_PERMISSION_EXCESSIVE

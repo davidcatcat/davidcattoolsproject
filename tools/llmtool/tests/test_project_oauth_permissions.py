@@ -1,6 +1,7 @@
 import inspect
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from llmtool.github_oauth_scopes import (
     denied_scopes as reused_denied_scopes,
@@ -276,6 +277,28 @@ class ClassifyOAuthScopesUnverifiableTests(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 self.assertNotEqual(
                     classify_oauth_scopes(*arguments), "pass",
+                )
+
+    def test_intersection_type_error_refuses_unverifiable(self):
+        # Regression guard: if the reused denied_scopes raises
+        # TypeError while building its set from the materialized deny
+        # list (an entry the up-front hashability check could not
+        # foresee), classify_oauth_scopes must refuse with the fixed
+        # code instead of propagating the error or slipping through as
+        # PASS. The screen is patched for this test only; the real
+        # behaviour being checked is the guard in
+        # classify_oauth_scopes.
+        import llmtool.project_oauth_permissions as module
+
+        for role in (AI_ROLE_CONST, OWNER_ROLE_CONST):
+            with mock.patch.object(
+                module,
+                "denied_scopes",
+                side_effect=TypeError,
+            ):
+                self.assertEqual(
+                    classify_oauth_scopes("repo", role, ["repo"]),
+                    "GITHUB_PERMISSIONS_UNVERIFIABLE",
                 )
 
 
