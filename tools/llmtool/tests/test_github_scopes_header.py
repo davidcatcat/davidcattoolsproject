@@ -7,7 +7,7 @@ from llmtool.github_scopes_header import extract_oauth_scopes_header
 
 
 class _TwoStringPairSequence:
-    """A user-defined two-string sequence standing in for a header pair."""
+    """A minimal user-defined two-string sequence (no Sequence base)."""
 
     def __init__(self, items):
         self._items = tuple(items)
@@ -16,7 +16,11 @@ class _TwoStringPairSequence:
         return len(self._items)
 
     def __getitem__(self, index):
-        return self._items[index]
+        if isinstance(index, int) and -len(self._items) <= index < len(
+            self._items,
+        ):
+            return self._items[index]
+        raise IndexError(index)
 
 
 class GitHubScopesHeaderTests(unittest.TestCase):

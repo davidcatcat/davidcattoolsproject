@@ -12,8 +12,6 @@ filesystem access, and a refusal never carries the offending header
 value.
 """
 
-from collections import abc
-
 from llmtool.github_oauth_scopes import GitHubOAuthScopesError
 
 _HEADER_NAME = "x-oauth-scopes"
@@ -27,20 +25,37 @@ def _ascii_lower(name):
 
 
 def _is_sequence(container):
-    """Return True for a sequence container, not for strings or bytes."""
-    return isinstance(container, abc.Sequence) and not isinstance(
-        container, (str, bytes),
-    )
+    """Return True for a sequence container, not for strings or bytes.
+
+    A sequence container provides ``len()`` and integer-indexed item
+    access, which list, tuple, ``collections.UserList``,
+    ``collections.deque`` and user-defined sequence classes all offer,
+    while str, bytes and mapping types such as dict are excluded by
+    type.
+    """
+    if isinstance(container, (str, bytes, dict)):
+        return False
+    if not hasattr(container, "__len__") or not hasattr(
+        container, "__getitem__",
+    ):
+        return False
+    try:
+        len(container)
+        container[0]
+    except (TypeError, ValueError, IndexError):
+        return False
+    return True
 
 
 def extract_oauth_scopes_header(headers):
     """Return the raw value of the single ``X-OAuth-Scopes`` header.
 
-    ``headers`` must be a sequence container of (name, value) pairs, and
-    each pair must itself be a sequence container of two strings:
+    ``headers`` must be a sequence container of (name, value) pairs,
+    and each pair must itself be a sequence container of two strings:
     lists, tuples and user-defined sequences such as
     ``collections.UserList`` are accepted at either level, while a
-    string or bytes object is not a sequence container. Header names
+    string, a bytes object or a mapping is not a sequence container.
+    Header names
     match case-insensitively
     (ASCII), as HTTP header names do. When exactly one X-OAuth-Scopes
     header is present, its raw value is returned unchanged and is not
