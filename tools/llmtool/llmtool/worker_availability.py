@@ -628,6 +628,14 @@ _MODEL_STEP_TWO = hashlib.sha256(b'gw-agent-model-failure:2').hexdigest()
 _MODEL_STEP_ONE = hashlib.sha256(b'gw-agent-model-failure:1').hexdigest()
 _MODEL_PAUSE = hashlib.sha256(b'gw-agent-model-pause').hexdigest()
 _GW_HOLD_WRITE_FAILED = {}
+# #1019: local wiring/session refusals (gw_agent_wiring.py, gw_agent_callsite.py)
+# happen before any gateway call, so they say nothing about the provider. Exact
+# prefixed codes only: a bare or composite gateway code keeps its own class.
+_GW_AGENT_LOCAL_REFUSAL_CODES = frozenset(
+    prefix + name
+    for prefix in ('DEVELOPER_GW_AGENT_', 'GW_AGENT_')
+    for name in ('SESSION_UNAVAILABLE', 'SESSION_EXISTS',
+                 'SESSION_HOME_UNSAFE', 'SESSION_BINDING_FAILED'))
 
 
 def _model_step_digest(step):
@@ -689,6 +697,8 @@ def _failure_class(value):
     if type(value) is not str:
         return 'unknown'
     code = value.upper()
+    if code in _GW_AGENT_LOCAL_REFUSAL_CODES:
+        return 'unknown'  # #1019: never a hold; record_gw_agent_failure skips it
     for prefix in ('DEVELOPER_GW_AGENT_', 'GW_AGENT_'):
         if code.startswith(prefix):
             code = code[len(prefix):]
