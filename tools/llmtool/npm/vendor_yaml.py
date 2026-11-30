@@ -24,6 +24,8 @@ from pathlib import Path
 
 
 _VENDOR_DIR_NAME = '_vendor'
+# MS-DOS directory attribute in the low byte of a zip external_attr.
+_DOS_DIRECTORY = 0x10
 _SHA256 = re.compile(r'[0-9a-fA-F]{64}')
 # PyYAML>=6.0,<7 as declared in pyproject.toml: final and post releases only.
 _VERSION = re.compile(r'6(?:\.[0-9]+)*(?:\.post[0-9]+)?')
@@ -86,7 +88,10 @@ def _read_wheel(data):
             kind = stat.S_IFMT(member.external_attr >> 16)
             if kind == stat.S_IFLNK:
                 raise VendorRefused('LINK_MEMBER')
-            if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+            # The trailing slash and the recorded type must agree.
+            if kind not in (0, stat.S_IFDIR if is_dir else stat.S_IFREG):
+                raise VendorRefused('SPECIAL_MEMBER')
+            if not is_dir and member.external_attr & _DOS_DIRECTORY:
                 raise VendorRefused('SPECIAL_MEMBER')
             names.append(name)
             if not is_dir:

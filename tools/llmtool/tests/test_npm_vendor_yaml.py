@@ -111,7 +111,7 @@ class _Case(unittest.TestCase):
             for name, content in (wheel_files() if files is None else files).items():
                 archive.writestr(name, content)
             for member in extra:
-                archive.writestr(member, b'synthetic')
+                archive.writestr(member, b'' if member.is_dir() else b'synthetic')
         return path
 
     def run_vendor(self, path, digest=None):
@@ -253,6 +253,33 @@ class UnsafeMemberTests(_Case):
                 path = self.make_wheel(
                     extra=[zip_member('yaml/special.py', file_type)])
                 self.assertRefusedWithoutOutput('SPECIAL_MEMBER', path)
+
+    def test_wheel_directory_type_on_a_file_entry(self):
+        files = wheel_files()
+        del files['yaml/loader.py']
+        unix = zip_member('yaml/loader.py', stat.S_IFDIR)
+        # MS-DOS directory attribute only, with no Unix file type recorded.
+        dos = zip_member('yaml/loader.py', 0)
+        dos.external_attr |= 0x10
+        for label, member in (('unix', unix), ('dos', dos)):
+            with self.subTest(label=label):
+                path = self.make_wheel(files, extra=[member])
+                self.assertRefusedWithoutOutput('SPECIAL_MEMBER', path)
+
+    def test_wheel_non_directory_type_on_a_directory_entry(self):
+        for file_type in (stat.S_IFREG, stat.S_IFCHR, stat.S_IFIFO):
+            with self.subTest(file_type=file_type):
+                path = self.make_wheel(
+                    extra=[zip_member('yaml/special.py/', file_type)])
+                self.assertRefusedWithoutOutput('SPECIAL_MEMBER', path)
+
+    def test_wheel_consistent_directory_entries_are_not_written(self):
+        typed = zip_member('yaml/typed.py/', stat.S_IFDIR)
+        typed.external_attr |= 0x10
+        untyped = zip_member('yaml/untyped.py/', 0)
+        path = self.make_wheel(extra=[typed, untyped])
+        self.assertEqual(self.run_vendor(path), EXPECTED)
+        self.assertEqual(self.written(), EXPECTED)
 
     def test_duplicate_member(self):
         duplicate = tar_member(SDIST_ROOT + '/lib/yaml/loader.py')
