@@ -133,9 +133,12 @@ def _validate_cwd(cwd):
 
 
 def _validate_timeout(timeout_seconds):
-    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+    if type(timeout_seconds) not in (int, float):
         raise LocalCheckError(LOCAL_CHECK_TIMEOUT_INVALID)
-    value = float(timeout_seconds)
+    try:
+        value = float(timeout_seconds)
+    except OverflowError:
+        raise LocalCheckError(LOCAL_CHECK_TIMEOUT_INVALID) from None
     if not math.isfinite(value) or value <= 0.0 or value > MAX_TIMEOUT_SECONDS:
         raise LocalCheckError(LOCAL_CHECK_TIMEOUT_INVALID)
     return value
@@ -171,6 +174,7 @@ class _StreamAccumulator:
         self._hasher = hashlib.sha256()
         self._seen = 0
         self._read = 0
+        self._lock = threading.Lock()
 
     def consume(self):
         try:
@@ -179,12 +183,13 @@ class _StreamAccumulator:
                 if not chunk:
                     break
                 chunk_len = len(chunk)
-                self._seen += chunk_len
-                remaining = self._max_bytes - self._read
-                if remaining > 0:
-                    to_hash = chunk[:remaining]
-                    self._hasher.update(to_hash)
-                    self._read += len(to_hash)
+                with self._lock:
+                    self._seen += chunk_len
+                    remaining = self._max_bytes - self._read
+                    if remaining > 0:
+                        to_hash = chunk[:remaining]
+                        self._hasher.update(to_hash)
+                        self._read += len(to_hash)
         except (OSError, ValueError):
             pass
         finally:
@@ -194,12 +199,13 @@ class _StreamAccumulator:
                 pass
 
     def digest(self) -> StreamDigest:
-        return StreamDigest(
-            sha256=self._hasher.hexdigest(),
-            bytes_seen=self._seen,
-            bytes_read=self._read,
-            bytes_truncated=self._seen - self._read,
-        )
+        with self._lock:
+            return StreamDigest(
+                sha256=self._hasher.hexdigest(),
+                bytes_seen=self._seen,
+                bytes_read=self._read,
+                bytes_truncated=self._seen - self._read,
+            )
 
 
 def _kill_process_group(pid):
@@ -207,6 +213,13 @@ def _kill_process_group(pid):
         os.killpg(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
         pass
+
+
+def _join_threads(threads, timeout_seconds):
+    deadline = time.monotonic() + timeout_seconds
+    for thread in threads:
+        remaining = max(0.0, deadline - time.monotonic())
+        thread.join(timeout=remaining)
 
 
 def run_local_check(argv, cwd, timeout_seconds, max_output_bytes, env) -> LocalCheckResult:
@@ -265,8 +278,13 @@ def run_local_check(argv, cwd, timeout_seconds, max_output_bytes, env) -> LocalC
         _kill_process_group(proc.pid)
         proc.wait()
 
-    stdout_thread.join(timeout=_THREAD_JOIN_TIMEOUT_SECONDS)
-    stderr_thread.join(timeout=_THREAD_JOIN_TIMEOUT_SECONDS)
+    threads = (stdout_thread, stderr_thread)
+    drain_timeout = min(_THREAD_JOIN_TIMEOUT_SECONDS, max(0.25, validated_timeout))
+    _join_threads(threads, drain_timeout)
+    if any(thread.is_alive() for thread in threads):
+        _kill_process_group(proc.pid)
+        _join_threads(threads, 0.5)
+
     duration = max(0.0, time.monotonic() - started)
 
     return LocalCheckResult(

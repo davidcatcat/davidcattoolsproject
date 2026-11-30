@@ -106,6 +106,43 @@ class LocalCheckRunnerTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(alive, 'grandchild process should be killed with process group')
 
+    def test_inherited_pipe_grandchild_does_not_hang_or_race(self):
+        pid_file = self.workdir / 'inherited.pid'
+        script = (
+            "import pathlib, subprocess, sys; "
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8'); "
+            "sys.stdout.write('parent-out'); "
+            "sys.stdout.flush()"
+        )
+        result = lcr.run_local_check(
+            [sys.executable, '-c', script],
+            cwd=str(self.workdir),
+            timeout_seconds=0.5,
+            max_output_bytes=1024,
+            env={},
+        )
+        self.assertEqual(result.status, lcr.STATUS_EXITED)
+        self.assertEqual(result.exit_code, 0)
+        self.assertLess(result.duration_seconds, 5.0)
+        self.assertEqual(result.stdout.sha256, hashlib.sha256(b'parent-out').hexdigest())
+        self.assertEqual(result.stdout.bytes_seen, 10)
+        self.assertEqual(result.stdout.bytes_read, 10)
+        self.assertEqual(result.stdout.bytes_truncated, 0)
+
+        self.assertTrue(pid_file.exists(), 'child did not record grandchild pid')
+        grandchild_pid = int(pid_file.read_text(encoding='utf-8').strip())
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, 'inherited-pipe grandchild should be killed after drain timeout')
+
     def test_output_bound_counts_seen_read_and_truncated(self):
         script = (
             "import sys; "
@@ -257,10 +294,15 @@ class LocalCheckRunnerTests(unittest.TestCase):
             True,
             False,
             0,
+            0.0,
+            -0.0,
             -5,
             float('nan'),
             float('inf'),
+            float('-inf'),
             lcr.MAX_TIMEOUT_SECONDS + 1,
+            10 ** 400,
+            -(10 ** 400),
             'sentinel-timeout',
         ):
             with self.subTest(bad_timeout=bad_timeout):
