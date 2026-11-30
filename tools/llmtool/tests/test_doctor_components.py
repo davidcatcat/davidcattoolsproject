@@ -240,6 +240,37 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertEqual((strict_status, strict_err), (1, ''))
         self.assertEqual(json.loads(strict_out)['summary']['fail'], 1)
 
+    def test_cli_doctor_json_handles_invalid_config_within_report(self):
+        config_path = self.user / '.config/llmtool/config.yaml'
+        config_path.write_text('providers:\n  default: [malformed\n', encoding='utf-8')
+        fake_components = [
+            doctor._component('runtime', 'RUNTIME_OK', 'PASS'),
+            doctor._component('install_mode', 'INSTALL_MODE_SOURCE', 'PASS'),
+            doctor._component('git', 'GIT_AVAILABLE', 'PASS'),
+            doctor._component('gh', 'GH_CLI_MISSING', 'SKIPPED'),
+            doctor._component('agent_clis', 'AGENT_CLIS_ALL_AVAILABLE', 'PASS'),
+            doctor._component('developer_routes', 'DEVELOPER_ROUTES_OK', 'PASS'),
+            doctor._component('dispatch_policy', 'DISPATCH_POLICY_OK', 'PASS'),
+            doctor._check_provider_probe(),
+        ]
+        with patch('llmtool.doctor.collect_doctor_components', return_value=fake_components):
+            status, out, err = self.invoke(('doctor', '--json'))
+            strict_status, strict_out, strict_err = self.invoke(('doctor', '--json', '--strict'))
+
+        self.assertEqual((status, err), (0, ''))
+        payload = json.loads(out)
+        self.assertEqual(payload['overall'], 'not-ready')
+        self.assertFalse(payload['degraded'])
+        self.assertEqual(payload['summary'], {'pass': 6, 'fail': 1, 'not_run': 1, 'skipped': 1})
+        by_name = {item['name']: item for item in payload['components']}
+        self.assertEqual(by_name['config'], {'name': 'config', 'code': 'CONFIG_INVALID', 'status': 'FAIL'})
+        self.assertNotIn('malformed', out + err)
+
+        self.assertEqual((strict_status, strict_err), (1, ''))
+        strict_payload = json.loads(strict_out)
+        self.assertEqual(strict_payload['overall'], 'not-ready')
+        self.assertEqual(strict_payload['summary']['fail'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

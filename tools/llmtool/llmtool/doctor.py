@@ -280,8 +280,17 @@ def collect_doctor_components():
 
 def doctor_json_output():
     """Build the JSON readiness report and return (json_text, degraded, overall, any_fail)."""
-    _, degraded, overall = doctor_output()
+    config_component = None
+    try:
+        _, degraded, overall = doctor_output()
+    except LLMToolError:
+        store = DiagnosticsReader().inspect_store()
+        degraded = store['metadata'] == 'degraded'
+        overall = 'not-ready'
+        config_component = _component('config', 'CONFIG_INVALID', 'FAIL')
     components = collect_doctor_components()
+    if config_component is not None:
+        components.append(config_component)
     any_fail = any(item['status'] == 'FAIL' for item in components)
     report = {
         'schema_version': 1,
