@@ -5994,7 +5994,9 @@ def _repair_chain_refusal(record, store, executor_task, d6):
     head than the D6 now has. task_submission_cli judges the chain. Its chain
     ends at the recorded D6 result, so its no-commit rule is also asked for the
     last repair against the observed head, which PUBLISH would otherwise record
-    first. Any doubt refuses. Writes no Task record.
+    first. A claimed (new or recovered) repair is not yet part of the chain and
+    is never judged as having moved the head. Any doubt refuses. Writes no Task
+    record.
     """
     developer = record.get('developer')
     if (type(developer) is not dict or developer.get('state') != 'DEVELOPER_RESPONDED' or
@@ -6028,8 +6030,17 @@ def _repair_chain_refusal(record, store, executor_task, d6):
         task_completion.ensure_main_commit(root, main_sha)
         # A graft file could rewrite the parents the chain check trusts.
         task_completion._reject_legacy_grafts(root)
+        # The completion check refuses any CLAIMED claim, which this step may be
+        # about to delegate. Only its copy of the record shows that claim as
+        # FAILED: left out of the chain, with the family attempt numbers whole.
+        chain_record = record
+        if type(claims) is list:
+            chain_record = dict(record, review_repair_claims=[
+                dict(claim, state='FAILED')
+                if type(claim) is dict and claim.get('state') == 'CLAIMED' else claim
+                for claim in claims])
         task_submission_cli._completion_repair_artifact_segments(
-            record, store, executor_task=executor_task,
+            chain_record, store, executor_task=executor_task,
             common_dir=d6.get('common_dir'), root=root, branch=d6.get('branch'),
             source_sha=developer.get('source_sha'), trusted_base_sha=main_sha)
         entries = claim_entries

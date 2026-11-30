@@ -252,6 +252,43 @@ class AdvanceChainPrecheckTests(unittest.TestCase):
             self._repair_record(REPAIR_ID,
                                 self._responded(self.original_head, self.head)))
         self._assert_remote_test_step(self._advance(store))
+        # The earlier claim made the full chain check run, and it passed.
+        self.main_read.assert_called_once()
+
+    # -- a recovered (claimed) repair -------------------------------------
+
+    def test_recovered_claim_is_not_judged_as_moving_the_head(self):
+        self.head = self.recorded = self._commit('# later head\n')
+        claim = dict(self._claim(1, self.original_head, BLOCKED_ID), state='CLAIMED')
+        store = _Store(self._root_record([claim]),
+                       self._repair_record(BLOCKED_ID, None))
+        self._assert_remote_test_step(self._advance(store))
+        self.main_read.assert_not_called()
+
+    def test_recovered_claim_after_a_normal_chain_passes_the_full_check(self):
+        self.head = self.recorded = self._commit('# review repair\n')
+        recovered = dict(self._claim(1, self.head, CONTINUATION_ID),
+                         family='pr-7-ec2', state='CLAIMED')
+        store = _Store(
+            self._root_record([self._claim(1, self.original_head, BLOCKED_ID),
+                               self._claim(2, self.original_head, REPAIR_ID),
+                               recovered]),
+            self._repair_record(BLOCKED_ID, self._blocked(self.original_head)),
+            self._repair_record(REPAIR_ID,
+                                self._responded(self.original_head, self.head)),
+            self._repair_record(CONTINUATION_ID, None))
+        self._assert_remote_test_step(self._advance(store))
+        self.main_read.assert_called_once()
+
+    def test_recovered_claim_does_not_hide_a_blocked_repair_commit(self):
+        store = self._blocked_with_commit(recorded=True)
+        recovered = dict(self._claim(1, self.head, CONTINUATION_ID),
+                         family='pr-7-ec2', state='CLAIMED')
+        store.records[ROOT_ID]['review_repair_claims'].append(recovered)
+        store.records[CONTINUATION_ID] = self._repair_record(CONTINUATION_ID, None)
+        self._assert_refused(self._advance(store))
+
+    # -- a healthy chain with no moved head -------------------------------
 
     def test_normal_repair_chain_passes(self):
         self.head = self.recorded = self._commit('# review repair\n')
