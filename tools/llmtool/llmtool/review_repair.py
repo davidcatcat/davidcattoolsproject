@@ -998,12 +998,21 @@ def _review_gate(task, attempts, packet, family, policy, counts=None, *, body=No
 _LIVE_CLAIM_STATES = ('CLAIMED', 'DISPATCHED', 'UNKNOWN')
 
 
-def _repair_answered_without_change(store, claim):
-    """True only when the claim's repair Task is read and its Developer answered BLOCKED.
+# The repair states task advance retries as REPAIR_RETRY (task_advance.decide
+# and _remote_fail_action): the Developer ended without a usable change.
+_MANUAL_RETRY_STATES = ('BLOCKED', 'UNAVAILABLE', 'OUTPUT_REJECTED')
+
+
+def _repair_retry_admitted(store, claim):
+    """True only when the claim's repair Task is read and its run ended without a change.
 
     #2974: task_advance.derive_repair_state gives BLOCKED for a no-change answer
     (Claude CLAUDE_NO_CHANGES, a Codex BLOCKED outcome, or a direct-route answer
-    with an empty diff). Any read doubt is False, which keeps the replay.
+    with an empty diff). UNAVAILABLE (for example a gw-agent run that ended
+    CONTEXT_EXHAUSTED) and OUTPUT_REJECTED are retried too, as advance does: an
+    auto review repair after the first is REVIEW_REPAIR_PM_REQUIRED, so without
+    this a manual repair only replayed the claim and no command could run it
+    again. Any read doubt is False, which keeps the replay.
     """
     from . import task_advance
     try:
@@ -1012,7 +1021,7 @@ def _repair_answered_without_change(store, claim):
         return False
     if type(record) is not dict or record.get('task_id') != claim.get('repair_task_id'):
         return False
-    return task_advance.derive_repair_state(record) == 'BLOCKED'
+    return task_advance.derive_repair_state(record) in _MANUAL_RETRY_STATES
 
 
 def _auto_replay_claim(store, task, task_id, existing):
@@ -1249,11 +1258,12 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         _refuse('REPAIR_CLAIM_UNAVAILABLE')
     if (retry_claim is None and not auto and not test_failure and existing is not None and
             existing.get('state') == 'DISPATCHED' and
-            _repair_answered_without_change(store, existing)):
+            _repair_retry_admitted(store, existing)):
         # #2974: a manual repair of the same verdict retries a repair whose
-        # Developer answered without a change (BLOCKED); a replay would leave the
-        # head with no Developer and no legal next repair. The old claim becomes
-        # FAILED and the retry is a new counted claim, as on the REPAIR_RETRY path.
+        # run ended without a change (BLOCKED, UNAVAILABLE or OUTPUT_REJECTED); a
+        # replay would leave the head with no Developer and no legal next repair.
+        # The old claim becomes FAILED and the retry is a new counted claim, as
+        # on the REPAIR_RETRY path.
         retry_claim = existing
         retry_claim_id = existing.get('repair_task_id')
     if existing is not None and existing is not retry_claim:
