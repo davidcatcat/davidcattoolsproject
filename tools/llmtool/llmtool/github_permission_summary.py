@@ -95,13 +95,15 @@ def summarize_github_permissions(results):
     if result_names != set(REQUIRED_PROBES):
         return GITHUB_PERMISSIONS_UNVERIFIABLE
 
+    accepted_values = PERMISSION_REFUSAL_CODES | {PASS}
     for probe in REQUIRED_PROBES:
         value = results[probe]
-        if value == PASS:
-            continue
-        if isinstance(value, str) and value in PERMISSION_REFUSAL_CODES:
-            continue
-        return GITHUB_PERMISSIONS_UNVERIFIABLE
+        # Require an exact built-in ``str`` and a known code before any
+        # equality check: a subclass or other object overriding ``__eq__``
+        # (or ``__hash__``) must not be able to compare equal to
+        # :data:`PASS`.
+        if type(value) is not str or value not in accepted_values:
+            return GITHUB_PERMISSIONS_UNVERIFIABLE
 
     for probe in REQUIRED_PROBES:
         value = results[probe]

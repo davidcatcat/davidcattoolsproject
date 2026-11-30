@@ -96,6 +96,40 @@ class SummarizeGithubPermissionsTests(unittest.TestCase):
                         GITHUB_PERMISSIONS_UNVERIFIABLE,
                     )
 
+    def test_equality_spoofing_result_is_unverifiable(self):
+        class _SpoofedPass:
+            def __eq__(self, other):
+                return True
+
+            def __hash__(self):
+                return hash(PASS)
+
+        for probe in REQUIRED_PROBES:
+            with self.subTest(probe=probe):
+                results = _all_pass()
+                results[probe] = _SpoofedPass()
+                self.assertEqual(
+                    summarize_github_permissions(results),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE,
+                )
+
+    def test_str_subclass_spoofing_result_is_unverifiable(self):
+        class _SpoofedStr(str):
+            def __eq__(self, other):
+                return True
+
+            def __hash__(self):
+                return hash(PASS)
+
+        for probe in REQUIRED_PROBES:
+            with self.subTest(probe=probe):
+                results = _all_pass()
+                results[probe] = _SpoofedStr("not-a-code")
+                self.assertEqual(
+                    summarize_github_permissions(results),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE,
+                )
+
     def test_extra_probe_is_unverifiable(self):
         results = _all_pass()
         results["extra_probe"] = PASS
