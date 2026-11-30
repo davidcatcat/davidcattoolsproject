@@ -25,22 +25,23 @@ CONTENT = 'synthetic assistant text must never reach the result'
 
 
 def _usage_line(model, *, input_tokens=0, output_tokens=0,
-                cache_creation=0, cache_read=0, content=CONTENT):
+                cache_creation=0, cache_read=0, content=CONTENT,
+                message_id=None):
     """One synthetic assistant transcript line with a usage block."""
-    return json.dumps({
-        'type': 'assistant',
-        'message': {
-            'role': 'assistant',
-            'model': model,
-            'content': [{'type': 'text', 'text': content}],
-            'usage': {
-                'input_tokens': input_tokens,
-                'output_tokens': output_tokens,
-                'cache_creation_input_tokens': cache_creation,
-                'cache_read_input_tokens': cache_read,
-            },
+    message = {
+        'role': 'assistant',
+        'model': model,
+        'content': [{'type': 'text', 'text': content}],
+        'usage': {
+            'input_tokens': input_tokens,
+            'output_tokens': output_tokens,
+            'cache_creation_input_tokens': cache_creation,
+            'cache_read_input_tokens': cache_read,
         },
-    })
+    }
+    if message_id is not None:
+        message['id'] = message_id
+    return json.dumps({'type': 'assistant', 'message': message})
 
 
 class SessionUsageTest(unittest.TestCase):
@@ -85,6 +86,33 @@ class SessionUsageTest(unittest.TestCase):
         self.assertEqual(models['model-b']['input_tokens'], 20)
         self.assertEqual(models['model-b']['output_tokens'], 2)
         self.assertEqual(models['model-b']['cache_read_input_tokens'], 8)
+
+    def test_repeated_message_id_is_counted_once(self):
+        line = _usage_line('model-a', input_tokens=10, output_tokens=5,
+                           cache_creation=2, cache_read=3,
+                           message_id='msg-synthetic-1')
+        result = pm_session_usage.summarize_session_usage(self.session([line, line]))
+        self.assertEqual(result['skipped_lines'], 0)
+        self.assertEqual(result['models']['model-a'], {
+            'input_tokens': 10,
+            'output_tokens': 5,
+            'cache_creation_input_tokens': 2,
+            'cache_read_input_tokens': 3,
+        })
+
+    def test_invalid_utf8_line_is_skipped(self):
+        path = Path(self._tmp.name) / 'session.jsonl'
+        path.write_bytes(
+            (_usage_line('model-a', input_tokens=10, output_tokens=5) + '\n')
+            .encode('utf-8')
+            + b'\xff\xfe{"message": "synthetic bad bytes"}\n'
+            + (_usage_line('model-a', input_tokens=1, output_tokens=2) + '\n')
+            .encode('utf-8')
+        )
+        result = pm_session_usage.summarize_session_usage(path)
+        self.assertEqual(result['skipped_lines'], 1)
+        self.assertEqual(result['models']['model-a']['input_tokens'], 11)
+        self.assertEqual(result['models']['model-a']['output_tokens'], 7)
 
     def test_malformed_lines_are_counted_as_skipped(self):
         path = self.session([
