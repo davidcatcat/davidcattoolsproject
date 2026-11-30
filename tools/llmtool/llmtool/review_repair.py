@@ -900,7 +900,7 @@ def _require_blocking_finding(task, packet, text):
 
 
 def _never_delegated_replay(store, task, attempts, *, executor_task, pr_number, packet,
-                            github_get):
+                            newest_body, github_get):
     """#2971: (claim, packet) to replay for a newer verdict on a claimed HEAD, or None.
 
     A delegate refusal before launch leaves the claim CLAIMED and its repair
@@ -913,6 +913,10 @@ def _never_delegated_replay(store, task, attempts, *, executor_task, pr_number, 
     repair Task, its acceptance and the stored digests all name that verdict.
     Nothing here writes or counts. Any miss returns None, which leaves the
     ordinary admission and its refusals unchanged.
+
+    packet and newest_body are the newest verdict's. A replay must also pass
+    that verdict's blocking gate: when it no longer blocks, this refuses
+    REPAIR_NO_BLOCKING_FINDING, as the claim's own verdict does.
     """
     from . import review_repair_recovery, start_failure
     head = packet['failed_head']
@@ -964,6 +968,11 @@ def _never_delegated_replay(store, task, attempts, *, executor_task, pr_number, 
             high_debug_report_sha256=digest)
     if not start_failure.repair_packet_matches(original, claim, task, store):
         return None
+    # The replay sends the claim's verdict, but it answers the newest one: a
+    # newer FAIL with no blocking finding left admits no repair.
+    _require_blocking_finding(
+        task, packet, newest_body if newest_body is not None
+        else packet['reviewer_text_excerpt_untrusted_data'])
     return claim, original
 
 
@@ -1167,7 +1176,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
 
     #2971: a manual review repair on a newer verdict of a HEAD whose only live
     claim was never delegated replays that claim (_never_delegated_replay); it
-    adds no claim and no count.
+    adds no claim and no count. The newer verdict must still have a blocking
+    finding.
     """
     if ci_failure is not None and remote_test_receipt is not None:
         _refuse('CI_FAILURE_INVALID')
@@ -1336,7 +1346,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         # packet_version stays the newest verdict's, so the next review follows it.
         held = _never_delegated_replay(
             store, task, attempts, executor_task=executor_task, pr_number=pr_number,
-            packet=packet, github_get=github_get)
+            packet=packet, newest_body=body_holder[0] if body_holder else None,
+            github_get=github_get)
         if held is not None:
             existing, packet = held
     if existing is not None and existing is not retry_claim:

@@ -123,11 +123,14 @@ class RefusedRepairClaim2971Tests(unittest.TestCase):
         self.assertEqual(self.dispatched, [])
         return claims[0]
 
-    def _confirm_debug_and_add_newer_verdict(self):
+    def _confirm_debug_and_add_newer_verdict(self, finding=None):
         """Step 2: High Debug confirms the cause and the head gets a newer FAIL."""
         record = self.store.get(TASK)
         entry, event = _high_debug_entry()
         newer = _comment(comment_id=_NEWER_COMMENT, version=2)
+        if finding is not None:
+            newer = dict(newer, body=newer['body'].replace(
+                'Finding: address the reported issue', finding))
         first_review = record['review_dispatch_claim'][0]
         newer_review = dict(first_review, version=2, review_result=dict(
             first_review['review_result'], review_text=newer['body']))
@@ -181,6 +184,40 @@ class RefusedRepairClaim2971Tests(unittest.TestCase):
         self._repair(**_DEBUG_REFS)
         self.assertEqual(self._claims(), [dict(claim, state='DISPATCHED')])
         self.assertEqual(len(self.dispatched), 1)
+
+    def _assert_not_blocking(self, claim):
+        with self.assertRaises(LLMToolError) as caught:
+            self._repair(**_DEBUG_REFS)
+        self.assertEqual(caught.exception.review_repair_code, 'REPAIR_NO_BLOCKING_FINDING')
+        self.assertEqual(self._claims(), [claim])
+        self.assertEqual(self.dispatched, [])
+
+    def test_newer_verdict_without_a_blocking_finding_is_not_replayed(self):
+        claim = self._refused_before_launch()
+        self._confirm_debug_and_add_newer_verdict(
+            'Finding: F1 [Low] a note\nFinding: F2 [Advisory] another note')
+
+        self._assert_not_blocking(claim)
+
+    def test_newer_verdict_with_its_blocking_finding_withdrawn_is_not_replayed(self):
+        claim = self._refused_before_launch()
+        self._confirm_debug_and_add_newer_verdict('Finding: F1 [High] a disputed issue')
+        self.store.compare_and_update(TASK, expected={}, review_disputes=[{
+            'finding_id': 'F1', 'pr': PR, 'head_sha': HEAD, 'review_version': 2,
+            'state': 'RULED', 'ruling': {'outcome': 'WITHDRAWN', 'head_sha': HEAD},
+        }])
+
+        self._assert_not_blocking(claim)
+
+    def test_newer_verdict_with_another_blocking_finding_replays_the_claim(self):
+        claim = self._refused_before_launch()
+        self._confirm_debug_and_add_newer_verdict('Finding: F2 [High] a different issue')
+
+        self._repair(**_DEBUG_REFS)
+
+        self.assertEqual(self._claims(), [dict(claim, state='DISPATCHED')])
+        self.assertEqual(len(self.dispatched), 1)
+        self.assertEqual(self.dispatched[0].repair_packet['version'], 1)
 
     def test_replayed_claim_carries_its_bound_root_cause(self):
         claim = self._refused_before_launch()
