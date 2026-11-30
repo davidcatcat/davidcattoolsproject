@@ -104,9 +104,9 @@ def user_state_dir(env, home):
     not set at all, the directory is ``.local/state/llmtool`` under
     ``home``. The inputs are used as given; no I/O is performed.
     """
-    raw = env.get(XDG_STATE_HOME_ENV)
-    if raw is None:
+    if XDG_STATE_HOME_ENV not in env:
         return join(home, _DEFAULT_RELATIVE)
+    raw = env[XDG_STATE_HOME_ENV]
     if _is_absolute(raw):
         return raw
     raise UserStateDirError(CODE_XDG_STATE_HOME_NOT_ABSOLUTE)

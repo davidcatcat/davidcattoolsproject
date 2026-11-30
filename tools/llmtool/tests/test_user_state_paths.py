@@ -49,6 +49,7 @@ class UserStateDirTests(unittest.TestCase):
             '.',
             '..',
             '/synthetic/bad\0path',
+            None,
             123,
             _StrSubclass('/synthetic/subclass'),
         )
