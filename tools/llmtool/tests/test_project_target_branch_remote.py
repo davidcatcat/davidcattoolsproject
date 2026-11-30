@@ -136,6 +136,31 @@ class ResolveTargetBranchShaTests(unittest.TestCase):
                         operation,
                     )
 
+    def test_malformed_other_head_ref_refuses_even_with_valid_target(self):
+        malformed_refs = (
+            "refs/heads/bad..name",
+            "refs/heads/bad name",
+            "refs/heads/-leading",
+            "refs/heads/.hidden",
+            "refs/heads/foo.lock",
+            "refs/heads/trailing/",
+        )
+        for bad_ref in malformed_refs:
+            listing = _listing(
+                _line(TARGET_SHA, "refs/heads/trunk"),
+                _line(OTHER_SHA, bad_ref),
+            )
+            for operation, code in OPERATIONS.items():
+                with self.subTest(bad_ref=bad_ref, operation=operation):
+                    _assert_code(
+                        self,
+                        code,
+                        resolve_target_branch_sha,
+                        "trunk",
+                        listing,
+                        operation,
+                    )
+
     def test_blank_line_is_malformed(self):
         listing = _line(TARGET_SHA, "refs/heads/trunk") + "\n\n"
         _assert_code(

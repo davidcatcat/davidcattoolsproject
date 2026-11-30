@@ -71,6 +71,8 @@ def resolve_target_branch_sha(target_branch, listing, operation):
         if any(character.isspace() or ord(character) < 0x20
                or ord(character) == 0x7F for character in ref):
             raise ProjectTargetBranchRemoteError(unavailable)
+        if not _valid_target_branch(ref[len(_REF_PREFIX):]):
+            raise ProjectTargetBranchRemoteError(unavailable)
         if ref in seen_refs:
             raise ProjectTargetBranchRemoteError(unavailable)
         seen_refs.add(ref)
