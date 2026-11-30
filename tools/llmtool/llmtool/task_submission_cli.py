@@ -11067,11 +11067,20 @@ def run_task_delegate_checked(args, *, store=None):
     if code is not None:
         raise LLMToolError(f'{code}: a fresh quota observation for {worker} is FAIL; '
                            'no Task or D6 write was made')
-    if worker is not None:
-        args = copy.copy(args)
-        args._quota_basis = _capture_quota_basis(store, worker)
-    return _delegate_with_scope_advice(
-        args, store, lambda: run_task_delegate(args, store=store))
+    if worker is None:
+        return _delegate_with_scope_advice(
+            args, store, lambda: run_task_delegate(args, store=store))
+    had_basis = hasattr(args, '_quota_basis')
+    prior_basis = getattr(args, '_quota_basis', None)
+    args._quota_basis = _capture_quota_basis(store, worker)
+    try:
+        return _delegate_with_scope_advice(
+            args, store, lambda: run_task_delegate(args, store=store))
+    finally:
+        if had_basis:
+            args._quota_basis = prior_basis
+        elif hasattr(args, '_quota_basis'):
+            delattr(args, '_quota_basis')
 
 
 # #2188 design section 3: the new developer of a start retry keeps these of D.

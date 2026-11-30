@@ -326,8 +326,10 @@ class DispatchGateQuotaBasisTests(unittest.TestCase):
             task_id=TASK, provider='agy', pm_session=None,
             owner_ref=None, executor_task='d6-task')
         captured = []
+        passed_objects = []
 
         def fake_delegate(passed_args, *, store):
+            passed_objects.append(passed_args)
             captured.append(getattr(passed_args, '_quota_basis', None))
             return 0
 
@@ -339,6 +341,7 @@ class DispatchGateQuotaBasisTests(unittest.TestCase):
             rc = cli.run_task_delegate_checked(args, store=self.store)
         self.assertEqual(rc, 0)
         self.assertEqual(len(captured), 1)
+        self.assertIs(passed_objects[0], args)
         self.assertEqual(captured[0]['status'], 'PASS')
         self.assertEqual(captured[0]['worker_key'], 'agy')
         self.assertEqual(captured[0]['evidence_sha256'], digest)
