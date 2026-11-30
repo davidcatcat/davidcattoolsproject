@@ -30,8 +30,9 @@ def _is_sequence(container):
     A sequence container provides ``len()`` and integer-indexed item
     access, which list, tuple, ``collections.UserList``,
     ``collections.deque`` and user-defined sequence classes all offer,
-    while str, bytes and mapping types such as dict are excluded by
-    type.
+    while str, bytes and mapping types (dict and ``collections.abc.Mapping``
+    objects such as ``collections.UserDict``) are excluded by type or by
+    the integer-index probe.
     """
     if isinstance(container, (str, bytes, dict)):
         return False
@@ -42,7 +43,7 @@ def _is_sequence(container):
     try:
         len(container)
         container[0]
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, KeyError):
         return False
     return True
 

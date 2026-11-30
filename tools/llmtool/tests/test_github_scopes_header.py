@@ -140,8 +140,10 @@ class GitHubScopesHeaderTests(unittest.TestCase):
             "X-OAuth-Scopes",
             {"X-OAuth-Scopes": "repo"},
             b"X-OAuth-Scopes",
+            collections.UserDict({"X-OAuth-Scopes": "repo"}),
+            collections.defaultdict(str, {"X-OAuth-Scopes": "repo"}),
         ):
-            with self.subTest(headers=headers):
+            with self.subTest(headers=type(headers).__name__):
                 self._assert_refuses(headers)
 
     def test_present_empty_value_is_returned_not_substituted(self):
@@ -155,8 +157,9 @@ class GitHubScopesHeaderTests(unittest.TestCase):
             [("X-OAuth-Scopes", marker), ("X-OAuth-Scopes", marker)],
             [(marker,)],
             {"X-OAuth-Scopes": marker},
+            collections.UserDict({"X-OAuth-Scopes": marker}),
         ):
-            with self.subTest(headers=headers):
+            with self.subTest(headers=type(headers).__name__):
                 with self.assertRaises(GitHubOAuthScopesError) as caught:
                     extract_oauth_scopes_header(headers)
                 self.assertEqual(
