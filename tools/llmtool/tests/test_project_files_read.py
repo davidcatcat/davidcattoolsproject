@@ -204,6 +204,14 @@ class ProjectFilesReadTest(unittest.TestCase):
         self.assertRefused("PROJECT_KEY_INVALID",
                            lambda: pfr.read_project_trust(self.home, "../demo"))
 
+    def test_invalid_home_is_refused_before_a_path_is_built(self):
+        for home in ("relative/home", str(self.home) + "/.", str(self.home) + "\x00"):
+            with self.subTest(home=home):
+                self.assertRefused("TRUST_HOME_INVALID",
+                                   lambda: pfr.read_registry(home))
+                self.assertRefused("TRUST_HOME_INVALID",
+                                   lambda: pfr.read_project_trust(home, "demo"))
+
     def test_readers_write_nothing_and_take_no_lock(self):
         registry = self.write_registry(VALID_REGISTRY)
         trust_file = self.write_project_trust(b'{"project_id":"demo"}')

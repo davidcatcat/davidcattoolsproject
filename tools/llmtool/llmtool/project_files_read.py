@@ -60,7 +60,7 @@ def _home_text(home):
     except TypeError:
         trust._fail("TRUST_HOME_INVALID")
     if (type(value) is not str or not os.path.isabs(value) or
-            os.path.normpath(value) != value):
+            os.path.normpath(value) != value or "\x00" in value):
         trust._fail("TRUST_HOME_INVALID")
     return value
 
