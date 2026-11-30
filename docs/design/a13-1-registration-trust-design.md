@@ -209,10 +209,12 @@ migration:
 
 - The project file is a separate format from the legacy file, whose key
   set is closed (section 5.2).
-- `_validate_roots` in `trust.py` requires `tasks_root` to be a strict child
-  of `workspace_root`. `_validate_roots` in `project_context.py` requires
-  all three roots to be pairwise non-overlapping. Roots accepted by the
-  first are therefore rejected by `ProjectContext.from_trust` (O1).
+- `_validate_roots` in `trust.py` requires `canonical_root` not to overlap
+  `workspace_root`, and `tasks_root` to be a strict child of `workspace_root`
+  (the layout every existing D6 uses). Under O1 (decided), `ProjectContext`
+  (`_validate_roots` in `project_context.py` / `ProjectContext.from_trust`)
+  adopts this same root relation instead of requiring all three roots to be
+  pairwise non-overlapping.
 - `ProjectContext.from_trust` takes a mapping with exactly `canonical_root`,
   `workspace_root`, `tasks_root` and `repository`, and requires lists.
   `load_trust` returns a `TrustConfig` whose lists are tuples. A proposed
@@ -250,6 +252,7 @@ Location: see section 2.2. Keys are exact at each level; only
     "merge": false
   },
   "ci_trust": null,
+  "checks": [],
   "tools": {"git": null, "gh_path": null, "lsof": null}
 }
 ```
@@ -257,12 +260,13 @@ Location: see section 2.2. Keys are exact at each level; only
 | Field | Proposed rule |
 |---|---|
 | Numeric IDs, devices, inodes | `int`, not `bool`; IDs are positive, devices and inodes non-negative |
-| Three roots | Existing rules of `_validate_schema` and `_validate_roots` in `trust.py`, subject to O1 |
+| Three roots | Existing rules of `_validate_schema` and `_validate_roots` in `trust.py`: `canonical_root` does not overlap `workspace_root`, and `tasks_root` is a strict child of `workspace_root` (O1 decided) |
 | `repository` | Existing slug and origin rules; `approval_refs`, when present, follows the existing rule. When absent, no approval reference is configured |
 | `target_branch` | 1 to 200 characters matching `[A-Za-z0-9][A-Za-z0-9._/-]*` and accepted by `git check-ref-format --branch`. A pull request base or merge target must equal it |
 | `github_identity` | `login` matches `[A-Za-z0-9][A-Za-z0-9-]{0,38}`; both values match the authenticated user (O11). No credential is stored |
 | `permissions` | Each value is a `bool`; only `true` permits that class of operation |
-| `ci_trust` | `null`, or an object under the existing rules, including at least one code check and one docs check. `null` supplies no CI evidence (O6) |
+| `ci_trust` | `null`, or an object under the existing rules. Required only when a `github` check exists in `checks`, in which case it must name a trusted workflow for each such check; the rule of at least one code check and one docs check stays for the legacy self-development project only. `null` supplies no CI evidence (O6 decided) |
+| `checks` | List of required check objects (may be empty). Each entry has a unique `name`, `mode` (`local`, `github` or `remote`) and exactly one of `command` (argument list, no shell, for `local` or `remote`) or a GitHub check-run name (for `github`). An empty list yields `NOT_TESTED` per head and prohibits automatic merge; manual acceptance is a separate record (O6 decided) |
 | `tools` | Existing rules of `_validate_schema` and `_validate_tools` |
 
 ### 4.3 Policy
@@ -275,8 +279,16 @@ Proposed:
 - The mandatory merge floor is in the ROADMAP. The format has no key that
   disables or weakens it.
 - Policy comes only from this file. Target repository content is untrusted.
-- Required validation checks and manual acceptance are not configured by
-  this format (O6). No operation may treat their absence as a passed check.
+- Required validation checks (O6 decided): each project has a `checks` list,
+  which may be empty; every entry is required in v1 (no optional checks). Each
+  entry has a unique `name`, a `mode` (`local`, `github`, or `remote`), and
+  exactly one of a `command` (an argument list, no shell, for `local` or
+  `remote`) or a GitHub check-run name (for `github`). `ci_trust` is required
+  only when a `github` check exists and must name a trusted workflow for each
+  such check; the rule of at least one code check and one docs check stays for
+  the legacy self-development project only. Manual acceptance is never a check
+  entry, but a separate record per project and head. An empty `checks` list
+  means `NOT_TESTED` per head and automatic merge is prohibited.
 - An existing project's file is not changed by any designed operation (O7).
 
 ## 5. Legacy self-development migration
@@ -392,8 +404,10 @@ with a user-chosen key. No other command triggers it.
    `repository`, `ci_trust` and `tools` unchanged, converting tuples to
    lists. The legacy `schema_version` and binding digest are not carried
    over.
-4. Take `target_branch`, `github_identity` and `permissions` from explicit
-   user input, with no defaults. Obtain the identity parts as in section 3.2.
+4. Take `target_branch`, `github_identity`, `permissions` and `checks`
+   (with at least one code check and one docs check for the legacy
+   self-development project under O6) from explicit user input, with no
+   defaults. Obtain the identity parts as in section 3.2.
 5. Validate as registration does (section 2.4, step 3, except the legacy
    separation check).
 6. Show the proposed file and require explicit confirmation.
@@ -403,8 +417,13 @@ with a user-chosen key. No other command triggers it.
 
 Interruption before the commit leaves the marker unset and may leave an
 orphan (section 2.3), whose effect on legacy entry points follows section
-5.1. Adoption of existing worktree records and Task state is open (O9).
-Rollback of a committed migration is open (O7).
+5.1. Existing worktree records and Task state are bound without a bulk
+rewrite (O9 decided): a record without a project binding counts as bound to
+the migrated legacy project only when `legacy_migration` names that project
+and the record's trust-binding digest equals `legacy_trust_sha256` recorded
+at migration, otherwise it refuses `PROJECT_RECORD_UNBOUND` (N34); records
+created after migration carry `project_id` explicitly, and legacy digest
+stamps are never recomputed. Rollback of a committed migration is open (O7).
 
 ## 6. Negative cases and refusal codes
 
@@ -438,7 +457,7 @@ may leave only the orphan or temporary file of section 2.3.
 | N12 | Wrong schema version | `TRUST_SCHEMA_VERSION_UNSUPPORTED` (E) |
 | N13 | Missing or extra key or invalid value, including a policy key that tries to relax the merge floor | `TRUST_SCHEMA_INVALID`, `TRUST_CI_INVALID` or `TRUST_TOOL_INVALID` (E) |
 | N14 | Root fails the existing file or overlap rules within one project | `TRUST_PATH_INVALID` or `TRUST_PATHS_OVERLAP` (E) |
-| N15 | `ProjectContext` rejects the mapping, which currently includes every trust-valid root layout (O1) | `PROJECT_CONTEXT_INVALID` (E) |
+| N15 | `ProjectContext` rejects the mapping (under O1 decided, `ProjectContext` adopts the `trust.py` root relation) | `PROJECT_CONTEXT_INVALID` (E) |
 | N16 | Operation's permission is `false` or the operation has no defined permission | `PROJECT_PERMISSION_DENIED` (P) |
 | N17 | Real external write without verifiable Owner authorization; currently each one (O5) | `PROJECT_EXTERNAL_WRITE_UNAUTHORIZED` (P) |
 | N18 | Pull request base or merge target differs from `target_branch` | `PROJECT_TARGET_BRANCH_MISMATCH` (P) |
@@ -467,7 +486,7 @@ may leave only the orphan or temporary file of section 2.3.
 | N31 | Legacy bytes change between load and commit | `TRUST_CHANGED_DURING_RUN` (P; name taken from the legacy design) |
 | N32 | A required new value or the confirmation is absent | `PROJECT_INPUT_REQUIRED` (P) |
 | N33 | Registration or migration requested before the entry point inventory is complete (O8) | `PROJECT_OPERATION_UNSUPPORTED` (P) |
-| N34 | Project-scoped mutation of a worktree record or Task state with no project binding (O9) | `PROJECT_RECORD_UNBOUND` (P) |
+| N34 | Project-scoped mutation of a worktree record or Task state with no explicit `project_id` where either no `legacy_migration` marker names that project or the record's trust-binding digest does not equal the `legacy_trust_sha256` recorded at migration (O9 decided) | `PROJECT_RECORD_UNBOUND` (P) |
 
 ## 7. Open questions
 
@@ -477,15 +496,15 @@ refusal.
 
 | ID | Question | Until decided |
 |---|---|---|
-| O1 | Which root rule applies (section 4.1)? Recommendation: change `ProjectContext` to require `canonical_root` separate from `workspace_root` and `tasks_root` strictly inside it, which keeps the legacy layout. This changes behaviour the handoff note passes on unchanged, so it needs a recorded decision | No registration or migration (N15) |
+| O1 | **Decided** (section 4.1): `ProjectContext` adopts the root relation trust validation already enforces: `canonical_root` does not overlap `workspace_root`, and `tasks_root` is a strict child of `workspace_root`; this is the layout every existing D6 uses. Ruling: [issuecomment-7276861852](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7276861852) | Non-compliant root layouts refuse (N14, N15) |
 | O2 | Are device numbers stable across reboot and remount on each supported platform? | A mismatch refuses (N22) |
 | O3 | May identity results be cached or local mutations run offline, and how is the interval between check and remote write closed? | No cache or offline mutation, and no offline legacy operation once a project is registered (N24); the interval, also after the legacy separation check, is an unclosed risk that must be decided before external writes are enabled |
 | O4 | Which local Git settings can redirect transport despite matching URLs, and how are they excluded? | External writes stay refused |
 | O5 | What record proves Owner authorization for an external write, and its scope and expiry? | Refused (N17) |
-| O6 | Format of required checks, execution modes and manual acceptance, and whether `ci_trust` may omit a code or docs check (A13.2) | Dependent operations refused (N19) |
+| O6 | **Decided** (sections 4.2, 4.3): each project has a `checks` list, which may be empty; every entry is required in v1 (no optional checks); each entry has a unique `name` and a `mode` (`local`, `github` or `remote`) and exactly one of a `command` (an argument list, no shell, for `local` or `remote`) or a GitHub check-run name (for `github`); `ci_trust` is required only when a `github` check exists and must name a trusted workflow for each such check; the rule of at least one code check and one docs check stays for the legacy self-development project only; manual acceptance is never a check entry but a separate record per project and head; an empty list means `NOT_TESTED` per head and automatic merge is prohibited. Ruling: [issuecomment-7276861852](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7276861852) | Missing required `ci_trust` or unconfigured policy refuses (N19); empty `checks` list yields `NOT_TESTED` per head and prohibits automatic merge |
 | O7 | Design of trust update and re-validation, unregistration, key reuse and migration rollback | Refused (N20); stale or mismatched projects stay refused |
 | O8 | **Answered** (section 5.1): inventory of `trust.load_trust` callers, embedded `_load_trust` copies and allowlisted built-in anchors (`tools/safe-git` is outside `test_owner_literal_guard.py`) | Registration and migration refused (N33) |
-| O9 | How are existing worktree records and Task state bound to the migrated project, including legacy digest stamps? | Refused (N34) |
+| O9 | **Decided** (section 5.3): no bulk rewrite; a record without a project binding counts as bound to the migrated legacy project only when the migration marker names that project and the record trust-binding digest equals the legacy file digest recorded at migration, otherwise it refuses `PROJECT_RECORD_UNBOUND` (N34); records created after migration carry the `project_id` explicitly; legacy digest stamps are never recomputed. Ruling: [issuecomment-7276861852](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7276861852) | Unbound records refuse (N34) |
 | O10 | Do the marker and the legacy separation check need a second anchor against older builds or removal of the registry? | Downgrade or removal is unsupported; no claim that either prevents it |
 | O11 | Are GitHub App or bot identities supported? | Not accepted (N13) |
 | O12 | Is 16 KiB enough for the registry, and what do macOS ACLs and filesystem case behaviour require? macOS behaviour is unverified | Oversize refuses (N5); no macOS support claim |
