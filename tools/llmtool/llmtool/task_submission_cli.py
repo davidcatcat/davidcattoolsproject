@@ -64,6 +64,7 @@ from .developer_routes import (AgyRoute, ClaudeRoute, GwAgentRoute, RouteError, 
 from .developer_routes.base import (WORKFLOW_GRANT_REFUSED, _git_status_paths,
                                     validate_workflow_grants)
 from .developer_routes.gw_agent import (_GATEWAY_DATA_CLASS, _normalize_gw_agent_usage,
+                                        _normalize_gw_agent_partial_usage,
                                         GATEWAY_SOURCE_DIR, GATEWAY_STALE_CODE,
                                         cleanup_audit_copies, installed_gateway_stale)
 from .developer_routes.agy import _CONVERSATION as AGY_CONVERSATION
@@ -771,6 +772,21 @@ def _print(value, stdout=None):
     stream.flush()
 
 
+# #1019: the error_cause of a gw-agent record whose usage counts cover only
+# the model calls that reported usage.
+_GW_AGENT_USAGE_PARTIAL = 'GW_AGENT_USAGE_PARTIAL'
+
+
+def _developer_usage_status(developer):
+    """UNKNOWN, PARTIAL or REPORTED for a Developer record's usage."""
+    if developer['usage'] is None:
+        return 'UNKNOWN'
+    if (developer.get('provider_profile') == 'gw-agent' and
+            developer.get('error_cause') == _GW_AGENT_USAGE_PARTIAL):
+        return 'PARTIAL'
+    return 'REPORTED'
+
+
 def _task_view(record):
     fields = (
         'schema_version', 'task_id', 'run_id', 'pm_session_id',
@@ -794,7 +810,7 @@ def _task_view(record):
         else:
             view['developer'] = {
                 **record['developer'],
-                'usage_status': ('UNKNOWN' if record['developer']['usage'] is None else 'REPORTED'),
+                'usage_status': _developer_usage_status(record['developer']),
                 'execution_result': {
                     'status': 'UNVERIFIED',
                     'code': 'EXECUTOR_EVIDENCE_NOT_ATTACHED',
@@ -8240,6 +8256,10 @@ def _gw_agent_refusal_usage(exc, route):
     carries none is still checked against the parsed gateway result, so a
     RouteError raised elsewhere on the same budget path keeps it. Only a
     BUDGET_EXCEEDED result is consulted; no other refusal gains usage.
+
+    When only some calls reported usage, their counts are returned with
+    ``partial`` set, so the failure writer marks them as not a run total
+    (#1019).
     """
     if getattr(exc, 'code', None) != 'GW_AGENT_BUDGET_EXCEEDED':
         return None
@@ -8255,9 +8275,13 @@ def _gw_agent_refusal_usage(exc, route):
         result = getattr(route, '_result', None)
         if type(result) is dict:
             usage = result.get('usage')
-    usage = _normalize_gw_agent_usage(usage)
+    reported = usage
+    usage = _normalize_gw_agent_usage(reported)
     if usage is None:
-        return None
+        usage = _normalize_gw_agent_partial_usage(reported)
+        if usage is None:
+            return None
+        usage['partial'] = True
     # #2812: the usage carries the served model to the failure writer, which
     # decides where the record keeps it. Only a verified gateway-reported model
     # is kept; an unverified one leaves no served model rather than inventing it.
@@ -8542,9 +8566,14 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
             # #2532 follow-up: the fixed code behind a refused result write
             # (e.g. TASK_STORE_ARTIFACT_SENSITIVE); never the refused content.
             failed['error_cause'] = error_cause
+        partial = False
         if usage is not None:
-            # #2812: only the gateway's fully reported token pair is kept.
+            # #2812: only a token pair the gateway reported is kept.
             failed['usage'] = dict(usage)
+            partial = failed['usage'].pop('partial', False)
+            if partial:
+                # #1019: these counts are not a run total; the record says so.
+                failed['error_cause'] = _GW_AGENT_USAGE_PARTIAL
             # #1019: a failure keeps the saved model. Replacing it (say the
             # routing alias) reads as a reassignment, and the refused write
             # would lose the usage. The served model goes to model_provenance;
@@ -8584,9 +8613,10 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
         _attach_stderr_excerpt(excerpt, stderr)
         if excerpt:
             records.insert(0, {**records[0], **excerpt})
-        if 'error_cause' in failed:
+        if 'error_cause' in failed and not partial:
             # The cause is diagnostic only: a store that refuses it must never
-            # block the failure record itself.
+            # block the failure record itself. The partial-usage mark is not:
+            # partial counts are never saved without it (#1019).
             records.append({key: value for key, value in failed.items()
                             if key != 'error_cause'})
         if usage is not None:

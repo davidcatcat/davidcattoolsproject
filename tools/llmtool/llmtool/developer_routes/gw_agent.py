@@ -76,6 +76,22 @@ def _normalize_gw_agent_usage(value):
             'total_tokens': prompt + completion}
 
 
+def _normalize_gw_agent_partial_usage(value):
+    """Return the token triplet of a PARTIAL gateway usage, or None.
+
+    The counts cover only the model calls that reported usage, so they are
+    never a run total: a caller that records them must mark them partial
+    (#1019). A PARTIAL usage whose call numbers do not show both a reported and
+    an unreported call gives None.
+    """
+    if type(value) is not dict or value.get('status') != 'PARTIAL':
+        return None
+    calls, unreported = value.get('calls'), value.get('calls_without_usage')
+    if type(calls) is not int or type(unreported) is not int or not 0 < unreported < calls:
+        return None
+    return _normalize_gw_agent_usage(dict(value, status='REPORTED'))
+
+
 def _last_tool_failure(audit_lines):
     """Return a bounded TOOL_CODE from verified audit metadata, or None.
 

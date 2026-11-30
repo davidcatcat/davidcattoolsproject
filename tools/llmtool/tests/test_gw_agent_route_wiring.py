@@ -3349,6 +3349,26 @@ class GwAgentRealStoreTests(unittest.TestCase):
         self.assertEqual(developer['model'], 'gw')
         self.assertEqual(developer['model_provenance']['provider_model'], 'qwen3.8-27b')
 
+    def test_budget_end_with_one_call_without_usage_records_partial_counts(self):
+        def two_turns(_route, request):
+            request['task']['budgets']['max_turns'] = 2
+
+        # The first reply reports usage; the one _budget_end adds does not.
+        self.server.script.append(self.reply(
+            self.tool_call('list_dir', path='.'), model='qwen3.8-27b', usage=(1026, 49)))
+        gateway, developer = self._budget_end(
+            'gw-agent-budget-partial.txt', 'TURN_BUDGET_EXCEEDED', two_turns,
+            usage=(None, None))
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual(
+            (gateway['status'], gateway['calls'], gateway['calls_without_usage'],
+             gateway['input_tokens'], gateway['output_tokens']),
+            ('PARTIAL', 2, 1, 1026, 49))
+        self.assertEqual(developer['usage'], {
+            'prompt_tokens': 1026, 'completion_tokens': 49, 'total_tokens': 1075})
+        self.assertEqual(developer['error_cause'], 'GW_AGENT_USAGE_PARTIAL')
+        self.assertEqual(developer['execution']['usage_source'], 'CLI_REPORTED')
+
     def _assert_zero_call_budget_end(self, target, reason, narrow):
         gateway, developer = self._budget_end(target, reason, narrow)
         self.assertEqual(self.server.requests, [])

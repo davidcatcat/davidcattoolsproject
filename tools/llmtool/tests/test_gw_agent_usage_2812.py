@@ -136,6 +136,23 @@ class _UsageRefusingStore:
         return self._base.compare_and_update(task_id, expected=expected, **updates)
 
 
+class _PartialMarkRefusingStore(_UsageRefusingStore):
+    """A real store whose writes of a partial-usage mark are refused."""
+
+    def compare_and_update(self, task_id, *, expected, **updates):
+        developer = updates.get('developer')
+        if type(developer) is dict and 'error_cause' in developer:
+            self.refused += 1
+            raise task_store.TaskStoreConflict('injected mark write rejection')
+        return self._base.compare_and_update(task_id, expected=expected, **updates)
+
+
+def _partial_usage():
+    """Two model calls, one of which returned no usage."""
+    return {'status': 'PARTIAL', 'calls': 2, 'calls_without_usage': 1,
+            'input_tokens': 1200, 'output_tokens': 340}
+
+
 class GwAgentUsage2812Tests(unittest.TestCase):
     def setUp(self):
         self.registration = SimpleNamespace(
@@ -312,14 +329,66 @@ class GwAgentUsage2812Tests(unittest.TestCase):
                 reloaded = task_store.TaskStore(store.root).get(TASK_ID)
                 self.assertEqual(reloaded['developer'], developer)
 
-    def test_budget_end_with_some_usage_missing_records_no_count(self):
-        status, developer, _store = self._run(_result(
+    def test_budget_end_with_some_usage_missing_records_marked_partial_counts(self):
+        status, developer, store = self._run(_result(
+            'BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED', _partial_usage()))
+        self.assertEqual(status, 1)
+        self.assertEqual(developer['usage'], {
+            'prompt_tokens': 1200, 'completion_tokens': 340, 'total_tokens': 1540,
+            'served_model': 'qwen-authorized'})
+        self.assertEqual(developer['error_cause'], 'GW_AGENT_USAGE_PARTIAL')
+        self.assertEqual(developer['execution']['usage_source'], 'CLI_REPORTED')
+        reloaded = task_store.TaskStore(store.root).get(TASK_ID)
+        self.assertEqual(reloaded['developer'], developer)
+        view = task_submission_cli._task_view(reloaded)
+        self.assertEqual(view['developer']['usage_status'], 'PARTIAL')
+
+    def test_fully_reported_budget_usage_carries_no_partial_mark(self):
+        _status, developer, store = self._run(_result(
             'BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED',
-            {'status': 'PARTIAL', 'calls': 2, 'calls_without_usage': 1,
-             'input_tokens': 1200, 'output_tokens': 340}))
+            {'status': 'REPORTED', 'input_tokens': 1200, 'output_tokens': 340}))
+        self.assertNotIn('error_cause', developer)
+        view = task_submission_cli._task_view(store.get(TASK_ID))
+        self.assertEqual(view['developer']['usage_status'], 'REPORTED')
+
+    def test_refused_partial_mark_never_leaves_unmarked_counts(self):
+        wrappers = []
+
+        def wrapper(base):
+            made = _PartialMarkRefusingStore(base)
+            wrappers.append(made)
+            return made
+
+        status, developer, store = self._run(_result(
+            'BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED', _partial_usage()),
+            store_wrapper=wrapper)
+        self.assertEqual(status, 1)
+        self.assertGreater(wrappers[0].refused, 0)
+        self.assertIsNone(developer['usage'])
+        self.assertNotIn('error_cause', developer)
+        self.assertEqual(developer['execution']['usage_source'], 'UNKNOWN')
+        self.assertEqual(store.get(TASK_ID)['developer'], developer)
+
+    def test_partial_usage_without_consistent_call_numbers_records_no_count(self):
+        for name, calls, unreported in (
+                ('none-missing', 2, 0), ('all-missing', 2, 2),
+                ('more-missing', 1, 2), ('absent', None, None)):
+            with self.subTest(case=name):
+                usage = _partial_usage()
+                usage.update(calls=calls, calls_without_usage=unreported)
+                status, developer, _store = self._run(_result(
+                    'BUDGET_EXCEEDED', 'TURN_BUDGET_EXCEEDED', usage))
+                self.assertEqual(status, 1)
+                self.assertIsNone(developer['usage'])
+                self.assertNotIn('error_cause', developer)
+                self.assertEqual(developer['execution']['usage_source'], 'UNKNOWN')
+
+    def test_non_budget_status_never_keeps_partial_usage(self):
+        status, developer, _store = self._run(_result(
+            'MODEL_ERROR', 'HTTP_500', _partial_usage()))
         self.assertEqual(status, 1)
         self.assertIsNone(developer['usage'])
-        self.assertEqual(developer['execution']['usage_source'], 'UNKNOWN')
+        self.assertNotIn('error_cause', developer)
 
     def test_non_budget_statuses_never_keep_reported_usage(self):
         for status_name, code in (
