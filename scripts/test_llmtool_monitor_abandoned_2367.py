@@ -15,6 +15,7 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -294,6 +295,60 @@ class ClearTests(AbandonedTestCase):
         self.assertEqual(self.lines(), [FINAL_LINE])
         for path in self.tasks.iterdir():
             os.utime(path, (NOW - 365 * 86400, NOW - 365 * 86400))
+        self.assertEqual(self.lines(), [FINAL_LINE])
+
+    def test_concurrent_clears_keep_both_rows_cleared(self):
+        self.write(*final_drop(), abandoned(), successor())
+        # One finished read, shared: only the marker step runs in the two threads.
+        found = mon.abandoned_records()
+        read, save = mon._read_abandoned_cleared, mon._save_abandoned_cleared
+        first_saving, release, second_read = (threading.Event(), threading.Event(),
+                                              threading.Event())
+        results = {}
+
+        def seen_read(path=None):
+            if threading.current_thread().name == "second":
+                second_read.set()
+            return read(path)
+
+        def held_save(keys, path=None):
+            if threading.current_thread().name == "first":
+                first_saving.set()
+                release.wait(10)
+            return save(keys, path)
+
+        def clear(wanted):
+            results[wanted] = mon.clear_abandoned(wanted)[0]
+
+        first = threading.Thread(target=clear, args=(ROOT,), name="first", daemon=True)
+        second = threading.Thread(target=clear, args=(OLD,), name="second", daemon=True)
+        with patch.object(mon, "abandoned_records", return_value=found), \
+                patch.object(mon, "_read_abandoned_cleared", side_effect=seen_read), \
+                patch.object(mon, "_save_abandoned_cleared", side_effect=held_save):
+            try:
+                first.start()
+                self.assertTrue(first_saving.wait(10))
+                second.start()
+                # The second clear must not read the marker while the first holds it.
+                self.assertFalse(second_read.wait(0.5))
+            finally:
+                release.set()
+                for thread in (first, second):
+                    if thread.ident is not None:
+                        thread.join(10)
+        self.assertEqual(results, {ROOT: True, OLD: True})
+        self.assertTrue(second_read.is_set())
+        self.assertEqual(json.loads(self.marker.read_text(encoding="utf-8"))["cleared"],
+                         [f"final:{ROOT}", f"successor:{OLD}"])
+        self.assertEqual(self.lines(), [])
+
+    def test_failed_lock_reports_not_cleared(self):
+        self.write(*final_drop())
+        with patch.object(mon.fcntl, "flock", side_effect=OSError("no lock")):
+            done, said = mon.clear_abandoned(ROOT)
+        self.assertFalse(done)
+        self.assertIn("無法寫入", said)
+        self.assertFalse(self.marker.exists())
         self.assertEqual(self.lines(), [FINAL_LINE])
 
     def test_clear_waits_for_the_whole_scan(self):

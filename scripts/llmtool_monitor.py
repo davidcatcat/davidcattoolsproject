@@ -50,6 +50,7 @@ import ctypes
 from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
+import fcntl
 import math
 import os
 import platform
@@ -8078,7 +8079,9 @@ def clear_abandoned(wanted: str, root: str | None = None,
                     path: str | None = None) -> tuple[bool, str]:
     """Clear the shown row(s) of one ROOT or abandoned Task, named by its 8 or
     32 hex characters; (done, message). Only the monitor's own marker file is
-    written, and a marker file that cannot be read is never overwritten."""
+    written, and a marker file that cannot be read is never overwritten. The
+    read and the replace of that file happen under an exclusive lock on its
+    folder (no lock file), so concurrent clears cannot drop each other's keys."""
     if type(wanted) is not str or not ABANDONED_ID.fullmatch(wanted):
         return False, "未清除：需要畫面上的 8 碼或完整 32 碼 task ID"
     for _ in range(ABANDONED_CLEAR_STEPS):
@@ -8092,11 +8095,23 @@ def clear_abandoned(wanted: str, root: str | None = None,
                        + (f"（{problem}）" if problem else ""))
     if len(tasks) > 1:
         return False, "未清除：這個 ID 對到多個 task，請用完整 32 碼：" + "、".join(tasks)
-    cleared, readable = _read_abandoned_cleared(path)
-    if not readable:
-        return False, "未清除：清除紀錄檔無法讀取，沒有覆寫"
-    if not _save_abandoned_cleared(cleared | {row.key for row in found}, path):
+    path = ABANDONED_CLEARED_FILE if path is None else path
+    folder = -1
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        folder = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(folder, fcntl.LOCK_EX)   # released by the close below
+        cleared, readable = _read_abandoned_cleared(path)
+        if not readable:
+            return False, "未清除：清除紀錄檔無法讀取，沒有覆寫"
+        if not _save_abandoned_cleared(cleared | {row.key for row in found}, path):
+            return False, "未清除：清除紀錄檔無法寫入"
+    except OSError:
         return False, "未清除：清除紀錄檔無法寫入"
+    finally:
+        if folder >= 0:
+            os.close(folder)
     return True, f"已清除放棄紀錄列：task {tasks[0][:8]}"
 
 
