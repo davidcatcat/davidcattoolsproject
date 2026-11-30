@@ -130,6 +130,7 @@ class GwProbeFinishTests(unittest.TestCase):
         self.workspace = None
         self.gateway_error = None
         self.returned_status = None
+        self.raise_refusal = False
         allowed = worker_dispatch.PolicyDecision(
             'gw-agent', True, 'OWNER_POLICY_ALLOWED', '0' * 64)
         gateway = {'base_url': 'http://gateway.invalid', 'model': 'gw',
@@ -177,6 +178,9 @@ class GwProbeFinishTests(unittest.TestCase):
             screener=_Screener(), history=gateway_agent.new_history(task),
             clock=lambda: 0.0, persist=lambda _history: None).run()
         self.outcomes.append(outcome)
+        if self.raise_refusal:
+            raise RouteError('GW_AGENT_' + outcome.status,
+                             facts={'gateway_code': outcome.code})
         return SimpleNamespace(status=outcome.status)
 
     def _calls(self, *calls):
@@ -257,18 +261,46 @@ class GwProbeFinishTests(unittest.TestCase):
 
     def test_blocked_finish_is_never_a_pass(self):
         self._calls(_finish('blocked'))
-        self._assert_held('unknown')
+        self._assert_held('GW_AGENT_BLOCKED')
         outcome = self.outcomes[-1]
         self.assertEqual((outcome.status, outcome.code),
                          ('BLOCKED', 'MODEL_REPORTED_BLOCKED'))
 
+    def test_refused_blocked_run_reports_the_gateway_code(self):
+        self._calls(_finish('blocked'))
+        self.raise_refusal = True
+        self._assert_held('GW_AGENT_BLOCKED_MODEL_REPORTED_BLOCKED')
+
     def test_other_non_done_statuses_are_never_a_pass(self):
-        for status, reason in (('BLOCKED', 'unknown'), ('MODEL_ERROR', 'unknown'),
-                               ('POLICY_REFUSED', 'unknown'),
-                               ('BUDGET_EXCEEDED', 'GW_AGENT_BUDGET_EXCEEDED')):
+        for status in ('BLOCKED', 'MODEL_ERROR', 'POLICY_REFUSED', 'BUDGET_EXCEEDED'):
             with self.subTest(status=status):
                 self.returned_status = status
-                self._assert_held(reason)
+                self._assert_held('GW_AGENT_' + status)
+
+    def test_refused_policy_run_keeps_its_reason(self):
+        self.gateway_error = RouteError(
+            'GW_AGENT_POLICY_REFUSED',
+            facts={'gateway_code': 'CONFINEMENT_VIOLATION'})
+        self._assert_held('GW_AGENT_POLICY_REFUSED_CONFINEMENT_VIOLATION')
+
+    def test_refused_model_error_keeps_its_reason_and_model_step(self):
+        before = self._hold()
+        self.gateway_error = RouteError(
+            'GW_AGENT_MODEL_ERROR', facts={'gateway_code': 'SYNTHETIC_MODEL_CODE'})
+        code, report = self._probe()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            (report['status'], report['reason'], report['inference']),
+            ('FAIL', 'GW_AGENT_MODEL_ERROR_SYNTHETIC_MODEL_CODE', 'FAIL'))
+        after = self.store.get_worker_observations()['gw-agent']
+        self.assertEqual(after['runtime'], before['runtime'])
+        self.assertEqual(after['inference']['status'], 'UNKNOWN')
+        self.assertEqual(wa.gw_agent_refusal(self.store), HELD)
+
+    def test_non_code_gateway_text_is_not_reported(self):
+        self.gateway_error = RouteError(
+            'GW_AGENT_BLOCKED', facts={'gateway_code': 'synthetic free text'})
+        self._assert_held('GW_AGENT_BLOCKED')
 
     def test_outage_classification_is_unchanged(self):
         class _ServerError(Exception):

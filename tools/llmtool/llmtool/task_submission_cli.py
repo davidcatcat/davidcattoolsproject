@@ -8216,7 +8216,11 @@ def _gw_agent_probe_call():
     if result.status == 'BUDGET_EXCEEDED':
         raise RouteError('GW_AGENT_BUDGET_EXCEEDED')
     if result.status != 'DONE':
-        raise RuntimeError('GW_AGENT_' + result.status)
+        # #1019: gateway_status names the reason in the probe report. It is not
+        # ``code``, so the failure classification does not read it.
+        refusal = RuntimeError('GW_AGENT_' + result.status)
+        refusal.gateway_status = 'GW_AGENT_' + result.status
+        raise refusal
     return {'tcp': 'PASS', 'auth': 'PASS', 'inference': 'PASS'}
 
 
