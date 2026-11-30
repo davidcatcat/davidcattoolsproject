@@ -144,6 +144,36 @@ This applies to `project register`, `project migrate-legacy` and `setup`.
 - Unknown fields, secret value fields (R2) and consent fields (R4) refuse
   `PLAN_CONFIG_INVALID` (proposed).
 
+### 3.6 Project trust file validation
+
+This applies to `project register` and `project migrate-legacy`.
+
+Per A13.1, `_validate_schema` in `trust.py` requires the legacy file to have
+exactly the top-level keys `schema_version`, `canonical_root`,
+`workspace_root`, `tasks_root`, `repository`, `ci_trust` and `tools`. The
+proposed project file also has `project_id`, `repository_identity`,
+`root_identity`, `target_branch`, `github_identity`, `permissions` and
+`checks`, so that function would refuse every proposed project file. It is not
+called on one, and the legacy format stays unchanged.
+
+A project-schema validator is needed and is **not merged**; its file and
+function are `UNKNOWN`. It checks the exact key sets of the A13.1 note,
+section 4.2, where only `repository.approval_refs` may be omitted.
+
+| Project file fields | Existing checks to reuse, per A13.1 | Needed in the project-schema validator |
+|---|---|---|
+| `canonical_root`, `workspace_root`, `tasks_root` | Root rules of `_validate_schema` and `_validate_roots` in `trust.py` | Applying them to the project file |
+| `repository` | Slug, origin and `approval_refs` rules | `approval_refs` may be absent; then no approval reference is configured |
+| `ci_trust` | Rules for the object form | `null` is allowed; the object is required only when a `github` check exists and must name a trusted workflow for each such check; the rule of at least one code check and one docs check stays for the legacy self-development project only |
+| `tools` | Rules of `_validate_schema` and `_validate_tools` in `trust.py` | Applying them to the project file |
+| `schema_version` | The refusal code name `TRUST_SCHEMA_VERSION_UNSUPPORTED` (N12) | The check of the project file version |
+| `project_id` | None of the legacy field checks | The key syntax of A13.1 section 2.1, which is narrower than `_validate_project_id` in `project_context.py` |
+| `repository_identity`, `root_identity`, `target_branch`, `github_identity`, `permissions`, `checks` | None of the legacy field checks | The rules of A13.1 section 4.2 |
+
+Reusing a rule does not mean calling `_validate_schema` with the project file.
+How the rules inside it are shared, and whether `_validate_roots` and
+`_validate_tools` can take project file values as they are, is `UNKNOWN`.
+
 ## 4. Commands
 
 ### 4.1 `project register`
@@ -157,7 +187,7 @@ This applies to `project register`, `project migrate-legacy` and `setup`.
 | Writes | Only under `<home>/.config/llmtool`, with the lock, order and single commit point of A13.1 sections 2.3 and 2.4 |
 | Exit codes | 0 registered, or plan produced; 1 refusal, with the A13.1 code (for example N1, N2, N5, N6, N13 to N15, N21 to N27, N29, N32, N33); 2; 130 |
 | JSON | None |
-| Calls | Per A13.1: `project_context.py` `_validate_project_id` and `ProjectContext.from_trust`; `trust.py` `verify_repository`, `_validate_schema`, `_validate_roots`, and `load_trust` for the legacy separation check. Registry reader, writer, key checks and planner: **not merged** |
+| Calls | Per A13.1: `project_context.py` `_validate_project_id` and `ProjectContext.from_trust`; `trust.py` `verify_repository`, the field checks that section 3.6 marks for reuse (not a call to `_validate_schema`), and `load_trust` for the legacy separation check. Whether `verify_repository` accepts project file values as it is: `UNKNOWN`. Project-schema validator (section 3.6), `ProjectContext` mapping adapter, further identity checks, registry reader, writer, key checks and planner: **not merged** |
 | Parser | Action of the new `project` group; no existing name changes |
 
 Per A13.1, registration and migration requested before the entry point
@@ -177,7 +207,7 @@ its section 5.1 rules. Whether the readers apply them is `UNKNOWN`.
 | Writes | The project trust file and one registry replacement that sets the migration marker. The legacy file is not edited |
 | Exit codes | 0 migrated, or plan produced; 1 refusal, with the A13.1 code (for example N28, N30 to N33); 2; 130 |
 | JSON | None |
-| Calls | Per A13.1: `trust.py` `load_trust` and `verify_repository`; `project_context.py` `ProjectContext.from_trust`. Migration, registry writer and planner: **not merged** |
+| Calls | Per A13.1: `trust.py` `load_trust` (legacy file only) and `verify_repository`; `project_context.py` `ProjectContext.from_trust`. The new project file is validated as section 3.6 states. Migration, project-schema validator, `ProjectContext` mapping adapter, further identity checks, registry writer and planner: **not merged** |
 | Parser | Action of the new `project` group; no existing name changes |
 
 Migration runs only when the user runs this command. `setup` and every other
@@ -374,3 +404,4 @@ not built past the stated limit until a reviewed decision answers it.
 | Q6 | Provider step (4.10) | Which interface configures a provider profile with environment variable name fields only, interactively and from a plan? | `setup` does not run the step |
 | Q7 | Policy onboarding (4.10) | A13.4 proposes materializing an all-paused worker policy. Which standalone command does this? | Not a `setup` step (R1) |
 | Q8 | Orchestrator (4.10) | How does a second apply treat a step that an earlier apply already committed? | The step's own refusal applies, for example N2 |
+| Q9 | Project-schema validator (3.6, 4.1, 4.2) | Which file and function validate the project trust file, and how are the existing field checks shared with it? | `project register` and `project migrate-legacy` write nothing |
