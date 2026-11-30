@@ -8140,13 +8140,20 @@ def _gw_agent_endpoint():
     return provider, {'max_tokens': gateway['max_output_tokens']}
 
 
+_GW_AGENT_PROBE_GOAL = (
+    'Call only the finish tool, exactly once, with status "done" and summary '
+    '"gw-agent probe ok". No other tool is allowed. Do not answer with text only.')
+
+
 def _gw_agent_probe_call():
     """One minimal authorized call through the existing gw-agent route.
 
     It uses the same gateway profile, credential handling, task/authorization
     files and API Agent Gateway run path as dispatch. The probe task has no
     write paths, reads one relative file only for schema validity, and asks the
-    model to call no tool. Nothing is written to the repository or a Task.
+    model to call only the finish tool, once: a gateway run completes only
+    through that tool, so a text reply cannot pass (#1019). Nothing is written
+    to the repository or a Task.
     Token and byte budgets are the route's own (#1019): smaller fixed values
     cannot fit one gateway turn. One turn and the wall bound still limit it.
     """
@@ -8184,8 +8191,8 @@ def _gw_agent_probe_call():
     task_input = {
         'schema_version': 1, 'task_id': 'probe-' + new_id(),
         'source_sha': snapshot.head,
-        'goal': 'Call no tool. Reply with exactly OK.',
-        'acceptance': ['The reply is OK.'],
+        'goal': _GW_AGENT_PROBE_GOAL,
+        'acceptance': ['The only tool call is one finish call.'],
         'read_paths': ['README.md'], 'write_paths': [],
         'budgets': {'max_turns': 1, 'max_wall_seconds': 120,
                     **{field: route_budgets.get(field) for field in (
@@ -8194,8 +8201,8 @@ def _gw_agent_probe_call():
         'egress_basis': 'Synthetic gateway availability probe; no repository content is sent.',
         'data_class': 'synthetic', 'findings': [],
     }
-    prompt = ('You are the gw-agent availability probe. Call no tool. '
-              'Reply with exactly OK.\nTASK_JSON=' + json.dumps(
+    prompt = ('You are the gw-agent availability probe. ' + _GW_AGENT_PROBE_GOAL +
+              '\nTASK_JSON=' + json.dumps(
                   task_input, ensure_ascii=True, sort_keys=True, separators=(',', ':')))
     try:
         result = run_route(route, {

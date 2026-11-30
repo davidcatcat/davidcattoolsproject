@@ -130,7 +130,10 @@ class GwProbeBudgetTests(unittest.TestCase):
                                 profile['context_cap_tokens'])
         self.assertGreaterEqual(task['budgets']['max_output_tokens'],
                                 profile['max_output_tokens'])
-        self.assertEqual(task['goal'], 'Call no tool. Reply with exactly OK.')
+        self.assertEqual(
+            task['goal'],
+            'Call only the finish tool, exactly once, with status "done" and summary '
+            '"gw-agent probe ok". No other tool is allowed. Do not answer with text only.')
         self.assertEqual(task['data_class'], 'synthetic')
         self.assertEqual((task['read_paths'], task['write_paths']), (['README.md'], []))
         self.assertEqual(request['write_paths'], [])
