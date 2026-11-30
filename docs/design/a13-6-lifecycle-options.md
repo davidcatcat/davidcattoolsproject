@@ -86,8 +86,8 @@ These options are defined once and referenced by each lifecycle case in section 
 ### 3.2 Preservation options
 
 - **P1 — Lifecycle never deletes per-user data.** Update, rollback, uninstall, and interrupted upgrade leave config, trust, registry, task state, runtime state, and the install record in place. Only an explicit purge or export command removes data, and uninstall prints the preserved location. Before any migration, the old file is backed up.
-- **P2 — Snapshot and restore around lifecycle operations.** Before update or migration, the per-user state is snapshotted (or a manifest of file versions and digests is written); rollback restores the matching snapshot; uninstall keeps the snapshot and the live state; interrupted upgrade resumes from the snapshot or rolls back to it.
-- **P3 — Portable export manifest (variant of P1 or P2).** Lifecycle operations write a version-independent export or manifest of per-user data so that a later install can import it. This does not by itself decide whether the live files are deleted.
+- **P2 — Snapshot and restore around lifecycle operations.** Before update or migration, a retained snapshot copies the per-user file contents into a snapshot location; a manifest of file versions and digests may be written beside it, but the manifest alone stores no contents. Rollback restores the matching retained snapshot; uninstall keeps the snapshot and the live state; interrupted upgrade resumes from the retained snapshot or rolls back to it. If only a manifest exists, manifest-only restore or resume is unavailable and the recovery path reports that it cannot restore data.
+- **P3 — Portable export (variant of P1 or P2).** Lifecycle operations write a version-independent export of per-user data — the file contents or a documented portable representation, plus a manifest of file names, versions and digests — so that a later install can import it. The manifest alone carries no restorable contents. This does not by itself decide whether the live files are deleted.
 
 ### 3.3 Doctor reporting principles
 
@@ -113,7 +113,7 @@ The proposed reporting rules below are requirements for the ruling, not implemen
 
 **Migration options.** M1 would read a version, back up, migrate to the newer schema, and refuse downgrades it cannot read. M2 would write the newer schema beside the old file and keep the old file readable for rollback. M3 would set how many versions the newer loader still accepts.
 
-**Preservation options.** P1 would leave every per-user file in place and back it up before migration. P2 would snapshot the pre-update state and record the snapshot beside the live data; P3 would also write a portable manifest.
+**Preservation options.** P1 would leave every per-user file in place and back it up before migration. P2 would retain a pre-update snapshot of the file contents beside the live data; P3 would also write a content-bearing portable export with its manifest.
 
 **Doctor should report.** The new package version and installed mode, the artifact identity status, the detected schema version of config, project trust, route/policy data, registry, task state, and the install record, the migration action and backup location, any refusal code, and `UNKNOWN` for any family the read files do not establish. Doctor must not print credential values or identity strings.
 
@@ -155,7 +155,7 @@ The proposed reporting rules below are requirements for the ruling, not implemen
 
 **Migration options.** M1 would journal the step, resume forward from the last completed step, and refuse if the journal is ambiguous. M2 would keep the old versioned file and restore it, rolling back the upgrade. M3 would decide how many versions the recovery path may cross.
 
-**Preservation options.** P1 would leave all per-user data untouched and refuse to delete anything during recovery. P2 would restore the pre-upgrade snapshot or resume from its recorded digest; P3 would keep an export as a last-resort import source.
+**Preservation options.** P1 would leave all per-user data untouched and refuse to delete anything during recovery. P2 would restore the retained pre-upgrade snapshot (file contents) or resume from that retained snapshot; a digest recorded only in a manifest cannot restore or resume on its own, so recovery without a retained snapshot or export is reported unavailable. P3 would keep a content-bearing export as a last-resort import source.
 
 **Doctor should report.** The last completed and first incomplete lifecycle step if a journal exists, the running package version versus the record version, artifact identity status, whether the tree is complete or mixed, the schema version and readability of each per-user family, any temporary or backup files, the recovery action available, and `UNKNOWN` where npm or the migration path does not establish the state. A doctor running from a mixed tree must report the mismatch and refuse “ready” rather than report the newer version as installed.
 
