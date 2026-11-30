@@ -4518,8 +4518,17 @@ def _refusal(exc, attribute):
         code = getattr(exc, key, None)
         if type(code) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', code):
             return code
-    # #2602 E1/E2: keep a reason (the exception type name, never its message),
-    # bounded and code-shaped, instead of a bare TASK_ADVANCE_REFUSED.
+    # #1019: many refusals only lead their message with the code. Keep that
+    # token, only when a colon or the message end follows; never any other text.
+    try:
+        message = str(exc)
+    except Exception:
+        message = ''  # An unreadable message still gets the type name below.
+    leading = re.match(r'([A-Z][A-Z0-9_]{2,63})(?::|\Z)', message)
+    if leading is not None:
+        return leading.group(1)
+    # #2602 E1/E2: otherwise keep a reason (the exception type name), bounded
+    # and code-shaped, instead of a bare TASK_ADVANCE_REFUSED.
     name = getattr(type(exc), '__name__', '')
     fixed = re.sub(r'[^A-Z0-9_]+', '_', str(name).upper()).strip('_')
     return fixed[:64] or 'TASK_ADVANCE_REFUSED'
