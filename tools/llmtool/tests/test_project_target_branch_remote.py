@@ -50,6 +50,52 @@ class ResolveTargetBranchShaTests(unittest.TestCase):
             TARGET_SHA,
         )
 
+    def test_unicode_space_branch_returns_exact_target_sha(self):
+        target_branch = "release\u00a0candidate"
+        listing = _listing(
+            _line(TARGET_SHA, "refs/heads/" + target_branch)
+        )
+        for operation in OPERATIONS:
+            with self.subTest(operation=operation):
+                self.assertEqual(
+                    resolve_target_branch_sha(
+                        target_branch, listing, operation
+                    ),
+                    TARGET_SHA,
+                )
+
+    def test_other_unicode_space_branch_names_resolve(self):
+        for target_branch in ("topic\u2003name", "release\u2028candidate"):
+            listing = _listing(
+                _line(TARGET_SHA, "refs/heads/" + target_branch)
+            )
+            for operation in OPERATIONS:
+                with self.subTest(
+                    target_branch=target_branch, operation=operation
+                ):
+                    self.assertEqual(
+                        resolve_target_branch_sha(
+                            target_branch, listing, operation
+                        ),
+                        TARGET_SHA,
+                    )
+
+    def test_ascii_space_does_not_substitute_for_unicode_space_target(self):
+        target_branch = "release\u00a0candidate"
+        listing = _listing(
+            _line(TARGET_SHA, "refs/heads/release candidate")
+        )
+        for operation, code in OPERATIONS.items():
+            with self.subTest(operation=operation):
+                _assert_code(
+                    self,
+                    code,
+                    resolve_target_branch_sha,
+                    target_branch,
+                    listing,
+                    operation,
+                )
+
     def test_returns_a_forty_hex_string(self):
         listing = _listing(_line(TARGET_SHA, "refs/heads/trunk"))
         result = resolve_target_branch_sha("trunk", listing, "publish")
@@ -166,6 +212,9 @@ class ResolveTargetBranchShaTests(unittest.TestCase):
             "refs/heads/-leading",
             "refs/heads/@",
             "refs/heads/refs/heads/topic",
+            "refs/heads/release\u00a0candidate",
+            "refs/heads/topic\u2003name",
+            "refs/heads/release\u2028candidate",
         )
         target_line = _line(TARGET_SHA, "refs/heads/trunk")
         for unrelated_ref in unrelated_refs:

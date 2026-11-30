@@ -52,8 +52,7 @@ def _valid_head_ref(ref):
     for character in name:
         if character in _INVALID_REF_CHARS:
             return False
-        if (character.isspace() or ord(character) < 0x20
-                or ord(character) == 0x7F):
+        if ord(character) < 0x20 or ord(character) == 0x7F:
             return False
     for component in name.split("/"):
         if (not component or component.startswith(".")
@@ -94,9 +93,6 @@ def resolve_target_branch_sha(target_branch, listing, operation):
         if not _valid_sha(sha):
             raise ProjectTargetBranchRemoteError(unavailable)
         if not ref.startswith(_REF_PREFIX):
-            raise ProjectTargetBranchRemoteError(unavailable)
-        if any(character.isspace() or ord(character) < 0x20
-               or ord(character) == 0x7F for character in ref):
             raise ProjectTargetBranchRemoteError(unavailable)
         if not _valid_head_ref(ref):
             raise ProjectTargetBranchRemoteError(unavailable)
