@@ -112,6 +112,16 @@ class EvidenceBindingTests(unittest.TestCase):
     def test_unknown_mode_is_unverified(self):
         self.assertRefused(evidence(mode='hosted'), EVIDENCE_UNVERIFIED)
 
+    def test_non_string_evidence_mode_is_refused(self):
+        # A truthy non-string mode must not reach set membership (which would
+        # raise TypeError) and must never be echoed in the refusal code.
+        for value in (['remote'], {'remote': True}, 1, True, None, b'remote'):
+            with self.subTest(value=value):
+                self.assertRefused(evidence(mode=value), EVIDENCE_UNVERIFIED)
+                _accepted, code = evidence_binding_status(
+                    evidence(mode=value), expected=expected())
+                self.assertNotIn(str(value), code)
+
     def test_selection_must_match_exactly(self):
         cases = (
             {'tests/test_alpha.py': 'PASS'},

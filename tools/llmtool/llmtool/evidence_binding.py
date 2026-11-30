@@ -40,6 +40,11 @@ def _abbreviated_commit(value):
             and all(character in _HEX for character in value))
 
 
+def _known_mode(value):
+    """True for one of the execution mode names; false for anything else."""
+    return type(value) is str and value in MODES
+
+
 def _expected_values(expected):
     """The normalized expected bindings, or None when they cannot be verified."""
     if type(expected) is not dict:
@@ -50,7 +55,7 @@ def _expected_values(expected):
     selection = expected.get('selection')
     if type(project) is not str or not project:
         return None
-    if not _full_commit(commit) or type(mode) is not str or mode not in MODES:
+    if not _full_commit(commit) or not _known_mode(mode):
         return None
     if type(selection) not in (list, tuple) or not selection:
         return None
@@ -101,9 +106,9 @@ def evidence_binding_status(evidence, *, expected):
         return False, EVIDENCE_COMMIT_MISMATCH
 
     value = evidence.get('mode', _MISSING)
-    if type(value) is not str or not value:
+    if value is _MISSING:
         return False, EVIDENCE_MISSING
-    if value not in MODES:
+    if not _known_mode(value):
         return False, EVIDENCE_UNVERIFIED
     if value != mode:
         return False, EVIDENCE_MODE_MISMATCH
