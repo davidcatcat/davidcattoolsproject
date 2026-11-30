@@ -19,6 +19,8 @@ import time
 
 from .errors import LLMToolError
 from . import developer_routes, github_identity, repair_policy, role_config, skill_manifest, task_completion, worker_dispatch
+from .resource_locator import (AMBIGUOUS_RESOURCE_CODE, ResourceLocatorError,
+                               locate_resource, script_candidate_dirs)
 
 
 # #1502 WP-G: no Reviewer default model is kept here. When no model is
@@ -117,11 +119,13 @@ def _unique_json_object(pairs):
 def _refuse(code, message='Reviewer dispatch refused; details omitted', *, reason=None,
             claim_reason=None, mismatch_keys=None, excerpt=None,
             reply_diagnostic=None, reply_diagnostic_label=None,
-            stream_diagnostic=None):
+            stream_diagnostic=None, bind_reason=None):
     error = LLMToolError(message)
     error.review_dispatch_code = code
     if reason is not None:
         error.review_failure_reason = reason
+    if bind_reason is not None:
+        error.review_bind_failure_reason = bind_reason
     if claim_reason is not None:
         error.review_claim_reason = claim_reason
     if mismatch_keys is not None:
@@ -142,6 +146,25 @@ def _refuse(code, message='Reviewer dispatch refused; details omitted', *, reaso
 
 def _now():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+
+
+def _helper_script(name, missing_code):
+    """#2793: locate one helper script: source layout first, package data second.
+
+    Raises ResourceLocatorError with missing_code, or with the locator's
+    ambiguous code when the two copies differ.
+    """
+    return locate_resource(name, script_candidate_dirs(Path(__file__).resolve()), missing_code)
+
+
+def _bind_failure_reason(exc):
+    """Return the fixed Reviewer session bind failure name exc carries, or None."""
+    if (type(exc) is RuntimeError and len(exc.args) == 1 and
+            exc.args[0] in REVIEWER_BIND_FAILURE_REASONS):
+        return exc.args[0]
+    # #2793: an ambiguous bind helper refuses under its own code but is still a failed bind.
+    reason = getattr(exc, 'review_bind_failure_reason', None)
+    return reason if reason in REVIEWER_BIND_FAILURE_REASONS else None
 
 
 # #1502 WP-F: formal Reviewer rule cards come only from the authenticated main
@@ -427,7 +450,10 @@ def _preflight(store, task_id, executor_task, pr_number, version, *, task=None,
 
 def _create_d6(*, task_id, base_sha, repo_root, executor_task, github_login,
                reviewer_key='claude-reviewer', lease_ref=None):
-    lifecycle = Path(__file__).resolve().parents[1] / 'scripts' / 'd6_worktree_lifecycle.py'
+    try:
+        lifecycle = _helper_script('d6_worktree_lifecycle.py', 'REVIEWER_D6_CREATE_FAILED')
+    except ResourceLocatorError as error:
+        _refuse(error.code, reason='REVIEWER_D6_CREATE_FAILED')
     lease = lease_ref or f'read-only formal review of executor task {executor_task} at {base_sha}'
     args = [sys.executable, '-B', str(lifecycle), '--task-id', task_id,
             '--agent-id', reviewer_key, '--session-ref', 'pending-' + task_id,
@@ -1422,8 +1448,16 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
               authorization_task_id=None, owner_assignment_ref=None):
     # #1502 WP-E R1: the admitted model is passed explicitly; the bridge checks it again.
     model = _admit_review_model('claude-reviewer', model)
-    script = Path(__file__).resolve().parents[1] / 'scripts' / 'claude_bg_dispatch.py'
-    args = [sys.executable, '-B', str(script), 'dispatch', '--new', '--name',
+    try:
+        script = _helper_script('claude_bg_dispatch.py', 'REVIEWER_DISPATCH_UNKNOWN')
+    except ResourceLocatorError as error:
+        # No process ran, so the claim must not suggest a provider failure.
+        if error.code == AMBIGUOUS_RESOURCE_CODE:
+            _refuse(error.code, claim_reason='REVIEWER_NOT_STARTED')
+        failure = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+        failure.review_claim_reason = 'REVIEWER_NOT_STARTED'
+        raise failure from None
+    args =[sys.executable, '-B', str(script), 'dispatch', '--new', '--name',
             'claude-reviewer', '--model', model, '--task-id', task_id, '--prompt', prompt,
             '--repo-root', str(repo_root)]
     if authorization_task_id is not None:
@@ -1459,8 +1493,13 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
 
 
 def _bind_d6(task_id, session_id, repo_root):
-    lifecycle = Path(__file__).resolve().parents[1] / 'scripts' / 'd6_worktree_lifecycle.py'
-    cmd = [sys.executable, '-B', str(lifecycle), '--bind-native-session-task-id', task_id,
+    try:
+        lifecycle = _helper_script('d6_worktree_lifecycle.py', 'REVIEWER_SESSION_BIND_FAILED')
+    except ResourceLocatorError as error:
+        if error.code == AMBIGUOUS_RESOURCE_CODE:
+            _refuse(error.code, bind_reason='REVIEWER_SESSION_BIND_FAILED')
+        raise RuntimeError('REVIEWER_SESSION_BIND_FAILED') from None
+    cmd =[sys.executable, '-B', str(lifecycle), '--bind-native-session-task-id', task_id,
            '--native-session-id', session_id, '--repo-root', str(repo_root)]
     try:
         result = subprocess.run(
@@ -2667,9 +2706,7 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
         if 'usage' in codex_usage:
             unknown['usage'] = codex_usage['usage']
         reason = getattr(exc, 'review_failure_reason', None)
-        bind_reason = (exc.args[0] if type(exc) is RuntimeError and
-                       len(exc.args) == 1 and
-                       exc.args[0] in REVIEWER_BIND_FAILURE_REASONS else None)
+        bind_reason = _bind_failure_reason(exc)
         if reason in REVIEW_FAILURE_REASONS:
             unknown['failure_reason'] = reason
         elif bind_reason is not None:
@@ -3173,9 +3210,9 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
                 reason = getattr(exc, 'review_failure_reason', None)
                 if reason in REVIEW_FAILURE_REASONS:
                     unknown['failure_reason'] = reason
-                if (type(exc) is RuntimeError and len(exc.args) == 1 and
-                        exc.args[0] in REVIEWER_BIND_FAILURE_REASONS):
-                    unknown['bind_failure_reason'] = exc.args[0]
+                bind_reason = _bind_failure_reason(exc)
+                if bind_reason is not None:
+                    unknown['bind_failure_reason'] = bind_reason
                 mismatch = getattr(exc, 'review_binding_mismatch_keys', None)
                 if reason == 'VERDICT_BINDING_MISMATCH' and type(mismatch) is tuple:
                     keys = [key for key in ('task_id', 'run_id', 'head') if key in mismatch]

@@ -17,6 +17,7 @@ import functools
 from .errors import LLMToolError
 from . import (ai_github_exec, role_config, skill_manifest, task_completion, task_store, trust,
                worker_dispatch)
+from .resource_locator import ResourceLocatorError, locate_resource, script_candidate_dirs
 from .test_output_excerpts import (
     _CLOUD_KEY, _SENSITIVE, _emitted_sensitive, _sensitive_jwt, _sensitive_url,
 )
@@ -996,8 +997,17 @@ def confirm_screen_batch(task_id, family, d6, batch, hits, classification, ref, 
     return progress
 
 
-_LIFECYCLE = Path(__file__).resolve().parents[1] / 'scripts' / 'd6_worktree_lifecycle.py'
 _LIFECYCLE_REJECTED = re.compile(rb'D6 lifecycle rejected \(([A-Z0-9_]{1,64})\)')
+
+
+def _lifecycle_script():
+    """#2793: locate the D6 lifecycle script: source layout first, package data second.
+
+    Looked up at call time, so a missing script never breaks the import.
+    """
+    return locate_resource('d6_worktree_lifecycle.py',
+                           script_candidate_dirs(Path(__file__).resolve()),
+                           'HIGH_DEBUG_D6_CREATE_FAILED')
 
 
 class _D6CreateRejected(Exception):
@@ -1012,7 +1022,12 @@ def _create_d6(*, task_id, base_sha, repo_root, executor_task, agent_id=None):
     if agent_id is None:
         # #1502 WP-G: the Codex Debug agent id names the configured default.
         agent_id = 'codex-high-debug-' + _debug_default_model('codex-debug')
-    argv = [sys.executable, '-B', str(_LIFECYCLE), '--task-id', task_id,
+    try:
+        lifecycle = _lifecycle_script()
+    except ResourceLocatorError as error:
+        # Missing keeps this site's code; two differing copies stay ambiguous.
+        _refuse(error.code)
+    argv = [sys.executable, '-B', str(lifecycle), '--task-id', task_id,
         '--agent-id', agent_id, '--session-ref', 'pending-' + task_id,
         '--lease-ref', f'high-debug {executor_task} at {base_sha}', '--branch',
         'llmtool/high-debug-' + task_id, '--base-sha', base_sha, '--repo-root', str(repo_root)]
