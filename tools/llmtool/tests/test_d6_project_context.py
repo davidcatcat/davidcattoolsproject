@@ -105,6 +105,21 @@ class D6ProjectContextTests(unittest.TestCase):
                     )
                 )
 
+    def test_refuses_mismatched_project_id_in_mapping(self):
+        mismatched_cases = (
+            ({"proj-a": self.proj_b}, "proj-a", self.proj_b.canonical_root),
+            ({"proj-a": self.proj_b, "proj-b": self.proj_b}, "proj-a", self.proj_b.canonical_root),
+            ({"proj-a": self.proj_b, "proj-b": self.proj_b}, "proj-a", self.proj_a.canonical_root),
+            ({"proj-a": self.proj_a, "proj-other": self.proj_b}, "proj-a", self.proj_a.canonical_root),
+        )
+        for mapping, key, path in mismatched_cases:
+            with self.subTest(mapping_keys=tuple(mapping), key=key, path=path):
+                self.assertInvalid(
+                    lambda m=mapping, k=key, p=path: require_d6_project_context(
+                        k, p, m
+                    )
+                )
+
     def test_refuses_non_absolute_or_unnormalized_paths(self):
         bad_paths = [
             None,

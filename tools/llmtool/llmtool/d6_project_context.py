@@ -48,7 +48,8 @@ def require_d6_project_context(project_key, path, projects):
     """Verify that ``path`` belongs unambiguously to ``project_key``.
 
     Returns ``None`` when ``project_key`` is a valid key in the non-empty
-    ``projects`` mapping of ``ProjectContext`` instances, ``path`` is a
+    ``projects`` mapping of ``ProjectContext`` instances (each with
+    ``context.project_id == key``), ``path`` is a
     resolved, normalized absolute path inside or equal to the selected
     project's ``canonical_root`` or ``workspace_root``, and ``path`` is not
     inside or equal to any root of any other project in ``projects``.
@@ -60,7 +61,10 @@ def require_d6_project_context(project_key, path, projects):
     if not isinstance(projects, Mapping) or not projects:
         _fail()
     for key, context in projects.items():
-        if type(key) is not str or not key or not isinstance(context, ProjectContext):
+        if (type(key) is not str or not key or
+                not isinstance(context, ProjectContext) or
+                type(context.project_id) is not str or
+                context.project_id != key):
             _fail()
     if type(project_key) is not str or not project_key or project_key not in projects:
         _fail()
