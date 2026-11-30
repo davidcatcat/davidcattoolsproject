@@ -45,8 +45,8 @@ class ValidatePackageNameTest(unittest.TestCase):
             ('@acme/lib', 'acme', 'lib'),
             ('@acme-2/lib_x', 'acme-2', 'lib_x'),
             ('@a/b', 'a', 'b'),
-            ('@' + 'a' * 210 + '/' + 'a' * 3,
-             'a' * 210, 'a' * 3),
+            ('@' + 'a' * 209 + '/' + 'a' * 3,
+             'a' * 209, 'a' * 3),
         )
         for value, scope, name in cases:
             self.assertValid(value, scope, name)
@@ -61,7 +61,7 @@ class ValidatePackageNameTest(unittest.TestCase):
                            npm_package_name.CODE_TOO_LONG)
 
     def test_uppercase_is_refused_as_malformed(self):
-        for value in ('left-pad', 'Left-Pad', 'LEFT-PAD',
+        for value in ('LeFt-pAD', 'Left-Pad', 'LEFT-PAD',
                       '@acme/Lib', '@Acme/lib', '@acme/libX'):
             self.assertRefuses(value, npm_package_name.CODE_MALFORMED)
 
@@ -88,7 +88,7 @@ class ValidatePackageNameTest(unittest.TestCase):
             self.assertRefuses(value, npm_package_name.CODE_NOT_A_STRING)
 
     def test_refusal_codes_are_fixed_and_value_free(self):
-        values = ('', 'x', 'x' * 215, 'UPPER', '@acme/Lib', 'bad name',
+        values = ('', 'x!', 'x' * 215, 'UPPER', '@acme/Lib', 'bad name',
                   None, 7)
         for value in values:
             with self.assertRaises(npm_package_name.ValidationError):
@@ -104,7 +104,7 @@ class ValidatePackageNameTest(unittest.TestCase):
                          'npm_package_name_malformed')
 
     def test_codes_never_embed_rejected_values(self):
-        rejected = ('weird!name', 'weird!name2', '@acme/weird', 'UPPER')
+        rejected = ('weird!name', 'weird!name2', '@weird/acme!', 'UPPER')
         for value in rejected:
             with self.assertRaises(
                     npm_package_name.ValidationError) as ctx:

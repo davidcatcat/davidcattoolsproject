@@ -47,8 +47,8 @@ def validate_package_name(value):
     lowercase, with each part starting with a letter or digit and then
     containing only lowercase letters, digits, hyphen, dot or
     underscore. ``scope`` is ``None`` for a bare name, or the scope
-    including its at sign for a scoped name; ``name`` is the final part
-    in either case. Anything else raises ``ValidationError`` with one
+    part without the at sign for a scoped name; ``name`` is the final
+    part in either case. Anything else raises ``ValidationError`` with one
     of the fixed codes, which never includes any part of ``value``.
     No I/O is performed and no registry is consulted.
     """
@@ -60,7 +60,7 @@ def validate_package_name(value):
         raise ValidationError(CODE_TOO_LONG)
     match = _SCOPED_RE.fullmatch(value)
     if match is not None:
-        return '@' + match.group(1), match.group(2)
+        return match.group(1), match.group(2)
     if _BARE_RE.fullmatch(value) is not None:
         return None, value
     raise ValidationError(CODE_MALFORMED)
