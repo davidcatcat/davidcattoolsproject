@@ -10,7 +10,7 @@ import unittest
 from llmtool.target_branch_suggest import (INVALID_BRANCH,
                                            suggest_target_branch)
 
-_REPO = {'full_name': 'example/example', 'id': 1}
+_OTHER = {'default_branch': 'other'}
 
 
 class TargetBranchSuggestTest(unittest.TestCase):
@@ -21,30 +21,49 @@ class TargetBranchSuggestTest(unittest.TestCase):
     def test_valid_default_branch_is_suggested(self):
         for branch in ('main', 'release/2.0', 'feature/x_y-z.1', '1'):
             with self.subTest(branch=branch):
-                mapping = {'default_branch': branch}
-                self.assertEqual(suggest_target_branch(_REPO, mapping),
+                repository = {'full_name': 'example/example',
+                              'id': 1,
+                              'default_branch': branch}
+                self.assertEqual(suggest_target_branch(repository, {}),
+                                 branch)
+                self.assertEqual(suggest_target_branch(repository, _OTHER),
                                  branch)
 
     def test_boundary_length_200_is_suggested(self):
         branch = 'a' * 200
-        self.assertEqual(suggest_target_branch(_REPO,
-                                               {'default_branch': branch}),
+        self.assertEqual(suggest_target_branch({'default_branch': branch},
+                                               {}),
                          branch)
 
+    def test_differing_repository_inputs_give_their_own_branch(self):
+        self.assertEqual(
+            suggest_target_branch({'default_branch': 'main'}, _OTHER),
+            'main')
+        self.assertEqual(
+            suggest_target_branch({'default_branch': 'release/2.0'}, {}),
+            'release/2.0')
+        self.assertEqual(
+            suggest_target_branch(
+                {'full_name': 'example/example', 'id': 1,
+                 'default_branch': 'feature/x_y-z.1'},
+                {'default_branch': 'other', 'target': 'main'}),
+            'feature/x_y-z.1')
+
     def test_missing_key_refuses_with_fixed_code(self):
-        self.assertRefuses(_REPO, {})
-        self.assertRefuses(_REPO, {'other_key': 'main'})
+        self.assertRefuses({}, {})
+        self.assertRefuses({'other_key': 'main'}, _OTHER)
 
     def test_wrong_value_types_refuse_with_fixed_code(self):
         for value in (3, 3.0, None, True, ['main'], b'main',
                       {'default_branch': 'main'}):
             with self.subTest(value=value):
-                self.assertRefuses(_REPO, {'default_branch': value})
+                self.assertRefuses({'default_branch': value}, {})
 
     def test_wrong_repository_or_mapping_type_refuses(self):
-        self.assertRefuses(None, {'default_branch': 'main'})
-        self.assertRefuses(_REPO, None)
-        self.assertRefuses(_REPO, 'main')
+        self.assertRefuses(None, {})
+        self.assertRefuses(['default_branch'], {})
+        self.assertRefuses({'default_branch': 'main'}, None)
+        self.assertRefuses({'default_branch': 'main'}, 'main')
 
     def test_each_invalid_form_refuses_with_fixed_code(self):
         invalid_forms = (
@@ -55,6 +74,7 @@ class TargetBranchSuggestTest(unittest.TestCase):
             '-main',            # starts with a hyphen
             'main branch',      # space is not allowed
             'ma\xcaf',          # non-ASCII letter is not allowed
+            'main\n',           # trailing newline (regression for $ anchor)
             'a..b',             # two consecutive dots
             'a/..b',            # two consecutive dots after a slash
             'main/',            # ends with a slash
@@ -63,10 +83,10 @@ class TargetBranchSuggestTest(unittest.TestCase):
         )
         for value in invalid_forms:
             with self.subTest(value=value):
-                self.assertRefuses(_REPO, {'default_branch': value})
+                self.assertRefuses({'default_branch': value}, {})
 
     def test_refusal_code_never_shows_the_value(self):
         value = 'a' * 201
-        code = suggest_target_branch(_REPO, {'default_branch': value})
+        code = suggest_target_branch({'default_branch': value}, {})
         self.assertEqual(code, INVALID_BRANCH)
         self.assertNotIn(value, code)
