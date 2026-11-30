@@ -2333,7 +2333,8 @@ class DispatchGateAgreementTests(_GateMixin, unittest.TestCase):
             "object switch": {"agy": {"dispatch": {}}},
             "date not a string": {"agy": {"decided_at": 20261022}},
             # gw-agent: only PAUSED + PM + exactly issues/120 (#120 WP3b),
-            # or ALLOWED + Owner + exactly the D1 = A comment (#120)
+            # ALLOWED + Owner + exactly the D1 = A comment (#120), or
+            # PAUSED + Owner + policy evidence (#2793)
             # #1502 WP-E: the retired key in place of gw-agent fails closed in both.
             "retired gw-agent key": {"gw-agent": None, LEGACY_WORKER_ID: dict(GW_AGENT_ENTRY)},
             "retired gw-agent key beside gw-agent": {LEGACY_WORKER_ID: dict(GW_AGENT_ENTRY)},
@@ -2391,6 +2392,40 @@ class DispatchGateAgreementTests(_GateMixin, unittest.TestCase):
                                                         "evidence": GW_AGENT_EVIDENCE}},
             "other key Owner #120": {"company-gw": {"evidence": GW_AGENT_EVIDENCE}},
         }
+        # #2793: policy evidence admits a gw-agent Owner pause, and nothing else.
+        pull = cases["evidence PR 283"]["company-gw"]["evidence"]
+        comment = "#issuecomment-7"
+        paused_accepted = {"gw-agent by Owner #289"}
+        paused_rejected = set()
+        for name, evidence in (("issue", POLICY_EVIDENCE), ("issue comment", ref),
+                               ("pull", pull), ("pull comment", pull + comment)):
+            label = f"gw-agent Owner paused, policy {name}"
+            cases[label] = {"gw-agent": {"decided_by": "Owner", "evidence": evidence}}
+            paused_accepted.add(label)
+            for dispatch, decided_by in (("PAUSED", "PM"), ("PAUSED", "Worker"),
+                                         ("ALLOWED", "Owner"), ("ALLOWED", "PM"),
+                                         ("OWNER_ASSIGNMENT_ONLY", "Owner"),
+                                         ("OWNER_ASSIGNMENT_ONLY", "PM")):
+                label = f"gw-agent {dispatch} by {decided_by}, policy {name}"
+                cases[label] = {"gw-agent": {"dispatch": dispatch, "decided_by": decided_by,
+                                             "evidence": evidence}}
+                paused_rejected.add(label)
+        label = "gw-agent Owner paused, policy evidence + assignment"
+        cases[label] = {"gw-agent": {"decided_by": "Owner", "evidence": POLICY_EVIDENCE,
+                                     "owner_assignments": [good]}}
+        paused_accepted.add(label)
+        for name, evidence in (
+                ("other repository", "https://github.com/example-org/example-repo/issues/289"),
+                ("longer issue number", POLICY_EVIDENCE + "0"),
+                ("longer pull number", pull + "0"),
+                ("comment zero", POLICY_EVIDENCE + "#issuecomment-0"),
+                ("trailing slash", POLICY_EVIDENCE + "/"),
+                ("trailing newline", POLICY_EVIDENCE + "\n"),
+                ("empty", ""),
+                ("not a string", None)):
+            label = f"gw-agent Owner paused, {name}"
+            cases[label] = {"gw-agent": {"decided_by": "Owner", "evidence": evidence}}
+            paused_rejected.add(label)
         for label, change in cases.items():
             with self.subTest(label):
                 self.agree(json.dumps(policy(change)).encode())
@@ -2433,6 +2468,16 @@ class DispatchGateAgreementTests(_GateMixin, unittest.TestCase):
             with self.subTest(must_reject=label):
                 self.assertEqual(mon.worker_dispatch(json.dumps(policy(cases[label])).encode())[1],
                                  "rejected")
+        for label in sorted(paused_accepted):
+            with self.subTest(must_accept=label):
+                raw = json.dumps(policy(cases[label])).encode()
+                self.assertTrue(self.agree(raw))
+                self.assertEqual(mon.worker_dispatch(raw)[0]["gw-agent"][:2], ("PAUSED", "Owner"))
+        for label in sorted(paused_rejected):
+            with self.subTest(must_reject=label):
+                raw = json.dumps(policy(cases[label])).encode()
+                self.assertFalse(self.agree(raw))
+                self.assertEqual(mon.worker_dispatch(raw)[1], "rejected")
 
     def test_worker_keys_match_the_gate(self):
         root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),

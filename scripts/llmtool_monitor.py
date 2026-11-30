@@ -8719,10 +8719,12 @@ DISPATCH_WORKERS = frozenset({"codex-developer", "claude-developer", "opencode-d
 # #1502 WP-B: the AI Debug keys are optional, as in the gate: a file without
 # them is valid, a file with only one of them is not.
 DISPATCH_DEBUG_WORKERS = frozenset({"codex-debug", "claude-debug"})
-# The gw Agent route (#120) accepts exactly one of two entries, as the gate
-# does: PAUSED by the PM with the bare issue as evidence (WP3b), or ALLOWED by
-# the Owner with exactly the 2026-11-10 standing authorization comment (#120).
-# Anything else for this key fails closed. Every other key still needs Owner.
+# The gw Agent route (#120) accepts only these entries, as the gate does:
+# PAUSED by the PM with the bare issue as evidence (WP3b), ALLOWED by the Owner
+# with exactly the 2026-11-10 standing authorization comment (#120), or PAUSED
+# by the Owner with the policy evidence every other Worker cites (#2793,
+# checked in _dispatch_entry_ok). Anything else for this key fails closed.
+# Every other key still needs Owner.
 DISPATCH_EXACT_ENTRIES = {"gw-agent": frozenset({
     ("PAUSED", "PM", "https://github.com/davidcatcat/davidcattoolsproject/issues/120"),
     ("ALLOWED", "Owner",
@@ -8817,7 +8819,10 @@ def _dispatch_entry_ok(key, item) -> bool:
     if exact is not None:
         authority_ok = (type(item.get("dispatch")) is str and type(item.get("decided_by")) is str and
                         type(evidence) is str and
-                        (item["dispatch"], item["decided_by"], evidence) in exact)
+                        ((item["dispatch"], item["decided_by"], evidence) in exact or
+                         # #2793: policy evidence admits an Owner pause only.
+                         ((item["dispatch"], item["decided_by"]) == ("PAUSED", "Owner") and
+                          DISPATCH_EVIDENCE.fullmatch(evidence) is not None)))
     else:
         authority_ok = (item.get("decided_by") == "Owner" and type(evidence) is str and
                         DISPATCH_EVIDENCE.fullmatch(evidence) is not None)
