@@ -30,9 +30,15 @@ Reading rules:
 - Sections 2 to 5 state what an accepted action requires. What is refused,
   and with which code, is in [section 6](#6-negative-cases-and-refusal-codes).
 - Open questions (`O1` to `O12`) are in [section 7](#7-open-questions).
-- A real write to an external repository or to GitHub needs separate Owner
-  authorization. Registration, migration, a trust file and a policy value
-  never supply it. The form of that record is open (O5).
+- A real write to an external repository or to GitHub needs separate Owner or
+  user authorization. Registration, migration, a trust file and a policy value
+  never supply it. The decided form (O5) is a per-user local authorization
+  record, created only by an explicit interactive confirmation from the human
+  user, bound to one project ID, the digest of that project trust record and
+  named operation classes (branch push, PR write, issue write and merge as
+  separate classes); it lapses when the project trust record changes or the
+  user revokes it, with no fixed time limit. For this repository, the
+  PM-relayed Owner record stays the Owner channel.
 
 ## 2. Project registry
 
@@ -405,7 +411,7 @@ may leave only the orphan or temporary file of section 2.3.
 | N14 | Root fails the existing file or overlap rules within one project | `TRUST_PATH_INVALID` or `TRUST_PATHS_OVERLAP` (E) |
 | N15 | `ProjectContext` rejects the mapping, which currently includes every trust-valid root layout (O1) | `PROJECT_CONTEXT_INVALID` (E) |
 | N16 | Operation's permission is `false` or the operation has no defined permission | `PROJECT_PERMISSION_DENIED` (P) |
-| N17 | Real external write without verifiable Owner authorization; currently each one (O5) | `PROJECT_EXTERNAL_WRITE_UNAUTHORIZED` (P) |
+| N17 | Real external write without a valid per-user local authorization record for that project ID, trust digest and operation class (or, for this repository, the PM-relayed Owner record) (O5) | `PROJECT_EXTERNAL_WRITE_UNAUTHORIZED` (P) |
 | N18 | Pull request base or merge target differs from `target_branch` | `PROJECT_TARGET_BRANCH_MISMATCH` (P) |
 | N19 | Operation needs an approval reference or CI evidence that is not configured, or a validation policy that is not designed | `PROJECT_POLICY_UNCONFIGURED` (P) |
 | N20 | Request to update, re-validate or unregister a project, or to roll back a migration (O7) | `PROJECT_OPERATION_UNSUPPORTED` (P) |
@@ -445,7 +451,7 @@ reviewed decision replaces that refusal.
 | O2 | Are device numbers stable across reboot and remount on each supported platform? | A mismatch refuses (N22) |
 | O3 | May identity results be cached or local mutations run offline, and how is the interval between check and remote write closed? | No cache or offline mutation, and no offline legacy operation once a project is registered (N24); the interval, also after the legacy separation check, is an unclosed risk that must be decided before external writes are enabled |
 | O4 | Which local Git settings can redirect transport despite matching URLs, and how are they excluded? | External writes stay refused |
-| O5 | What record proves Owner authorization for an external write, and its scope and expiry? | Refused (N17) |
+| O5 | **Decided** ([ruling](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781)): a per-user local authorization record, created only by an explicit interactive confirmation from the human user, bound to one project ID, the digest of that project trust record and named operation classes (branch push, PR write, issue write and merge as separate classes); it lapses when the project trust record changes or the user revokes it, with no fixed time limit; for this repository the PM-relayed Owner record stays the Owner channel | Missing, revoked or mismatched record refuses (N17) |
 | O6 | Format of required checks, execution modes and manual acceptance, and whether `ci_trust` may omit a code or docs check (A13.2) | Dependent operations refused (N19) |
 | O7 | Design of trust update and re-validation, unregistration, key reuse and migration rollback | Refused (N20); stale or mismatched projects stay refused |
 | O8 | Which entry points consume legacy trust or built-in anchors, and do embedded copies of the existing reader block exist that a shared reader must change? | Registration and migration refused (N33) |
