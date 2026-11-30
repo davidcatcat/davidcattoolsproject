@@ -35,9 +35,25 @@ _SUBPM_LEASE_ISOLATED = tempfile.TemporaryDirectory()
 _SUBPM_LEASE_PATCH = patch.object(
     mon, "SUBPM_LEASE_FILE",
     os.path.join(_SUBPM_LEASE_ISOLATED.name, "subpm-leases.json"))
+# The repository configuration the dispatch fixtures below are written for.
+THIS_REPOSITORY = {"slug": "davidcatcat/davidcattoolsproject",
+                   "dispatch_issue": 289, "dispatch_evidence_pr": 283}
+
+
+def repository_fixture(repository):
+    """Patch the repository configuration behind the monitor's dispatch reading:
+    hosted CI has no owner trust file, and no test reads a real one."""
+    config = mon._checkout_llmtool_module("config", "repository_config")
+    return patch.object(config, "repository_config", lambda home=None: dict(repository))
+
+
+_REPOSITORY_PATCH = None
 
 
 def setUpModule():
+    global _REPOSITORY_PATCH
+    _REPOSITORY_PATCH = repository_fixture(THIS_REPOSITORY)
+    _REPOSITORY_PATCH.start()
     # Never let a test read the developer's real agent sessions: a live session
     # changing state mid-test would add office events to unrelated assertions.
     for name in ("CODEX_SESSIONS", "CODEX_HISTORY", "CODEX_STATE", "CLAUDE_PROJECTS", "CLAUDE_OTHER_PROJECTS", "OPENCODE_DB", "KILO_DB", "LLMTOOL_TASKS", "GW_AUDIT_ROOT"):
@@ -52,6 +68,7 @@ def tearDownModule():
     _SUBPM_LEASE_PATCH.stop()
     _SUBPM_LEASE_ISOLATED.cleanup()
     _ISOLATED.cleanup()
+    _REPOSITORY_PATCH.stop()
 
 
 # The worker count every header ends with: the retired self-hosted runners are
@@ -2259,6 +2276,8 @@ def policy(workers):
 class _GateMixin:
     """Loads the llmtool gate from this checkout for the agreement tests."""
 
+    repository = THIS_REPOSITORY
+
     @classmethod
     def setUpClass(cls):
         root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -2271,10 +2290,7 @@ class _GateMixin:
         # Never compare against some other installed llmtool.
         if not os.path.realpath(worker_dispatch.__file__).startswith(os.path.realpath(root) + os.sep):
             raise AssertionError(f"llmtool gate loaded from {worker_dispatch.__file__}")
-        patterns = worker_dispatch._build_reference_patterns({
-            'slug': 'davidcatcat/davidcattoolsproject',
-            'dispatch_issue': 289, 'dispatch_evidence_pr': 283,
-        })
+        patterns = worker_dispatch._build_reference_patterns(cls.repository)
         cls.gate = staticmethod(lambda raw: worker_dispatch._parse_policy(raw, patterns))
         cls.gate_file = staticmethod(lambda path: worker_dispatch._parse_policy(
             worker_dispatch._read_policy_file(Path(path)), patterns))
@@ -2578,6 +2594,131 @@ class DispatchFileAgreementTests(_GateMixin, unittest.TestCase):
 
     def test_roster_workers_are_gate_workers(self):
         self.assertLessEqual({key for _, key, _ in mon.WORKER_ROSTER}, mon.DISPATCH_WORKERS)
+
+
+USER_REPOSITORY = {"slug": "example-org/example-repo",   # synthetic
+                   "dispatch_issue": 12, "dispatch_evidence_pr": 34}
+USER_ISSUE = "https://github.com/example-org/example-repo/issues/12"
+USER_PULL = "https://github.com/example-org/example-repo/pull/34"
+
+
+def user_policy(changes):
+    """policy() for the synthetic repository: every row cites its evidence and
+    gw-agent is paused by the Owner; `changes` overrides fields per Worker."""
+    workers = {key: {"evidence": USER_ISSUE} for key in mon.DISPATCH_WORKERS}
+    workers["gw-agent"] = {"dispatch": "PAUSED", "decided_by": "Owner", "evidence": USER_ISSUE}
+    for key, change in changes.items():
+        workers[key] = {**workers[key], **change}
+    return policy(workers)
+
+
+class UserRepositoryDispatchAgreementTests(_GateMixin, unittest.TestCase):
+    """#2793: the monitor and the gate agree for a repository configuration other
+    than this one."""
+
+    repository = USER_REPOSITORY
+
+    def setUp(self):
+        fixture = repository_fixture(self.repository)
+        fixture.start()
+        self.addCleanup(fixture.stop)
+
+    def check(self, value, expected):
+        raw = json.dumps(value).encode()
+        try:
+            self.gate(raw)
+            accepted = True
+        except ValueError:
+            accepted = False
+        self.assertEqual(accepted, expected)
+        self.assertEqual(mon.worker_dispatch(raw)[1], "" if expected else "rejected")
+
+    def test_trusted_references_are_accepted_by_both(self):
+        comment = USER_ISSUE + "#issuecomment-7"
+        for evidence in (USER_ISSUE, comment, USER_PULL, USER_PULL + "#issuecomment-8"):
+            with self.subTest(evidence=evidence):
+                self.check(user_policy({"agy": {"evidence": evidence},
+                                        "gw-agent": {"evidence": evidence}}), True)
+        assignment = {"task_id": "5" * 32, "owner_assignment_ref": comment}
+        self.check(user_policy({"claude-developer": {
+            "dispatch": "OWNER_ASSIGNMENT_ONLY", "owner_assignments": [assignment]}}), True)
+        switches, problem = mon.worker_dispatch(json.dumps(user_policy({})).encode())
+        self.assertEqual(problem, "")
+        self.assertEqual(switches["gw-agent"][:2], ("PAUSED", "Owner"))
+
+    def test_fixed_gw_agent_entries_stay_accepted_by_both(self):
+        for label, change in (
+                ("paused by PM", {"decided_by": "PM", "evidence": GW_AGENT_EVIDENCE}),
+                ("allowed by Owner", dict(GW_AGENT_OWNER_ALLOWED))):
+            with self.subTest(label):
+                self.check(user_policy({"gw-agent": change}), True)
+
+    def test_every_other_reference_is_refused_by_both(self):
+        cases = {
+            "this repository, other Worker": {"agy": {"evidence": POLICY_EVIDENCE}},
+            "this repository, gw-agent": {"gw-agent": {"evidence": POLICY_EVIDENCE}},
+            "other issue": {"gw-agent": {"evidence": USER_ISSUE + "0"}},
+            "other pull": {"agy": {"evidence": USER_PULL + "0"}},
+            "trailing newline": {"gw-agent": {"evidence": USER_ISSUE + "\n"}},
+            "gw-agent PM": {"gw-agent": {"decided_by": "PM"}},
+            "gw-agent allowed": {"gw-agent": {"dispatch": "ALLOWED"}},
+            "gw-agent assignment only": {"gw-agent": {"dispatch": "OWNER_ASSIGNMENT_ONLY"}},
+        }
+        for label, ref in (("pull", USER_PULL + "#issuecomment-8"), ("bare issue", USER_ISSUE),
+                           ("this repository", POLICY_EVIDENCE + "#issuecomment-7")):
+            cases[f"assignment ref: {label}"] = {"claude-developer": {"owner_assignments": [
+                {"task_id": "5" * 32, "owner_assignment_ref": ref}]}}
+        for label, change in cases.items():
+            with self.subTest(label):
+                self.check(user_policy(change), False)
+        self.check(policy({}), False)   # this repository's rows under another configuration
+
+
+class DispatchPolicyUnreadableTests(unittest.TestCase):
+    """Without the gate's code or a repository configuration the monitor reads no
+    switch at all: unreadable, never allowed."""
+
+    def setUp(self):
+        mon.waiting_scan_reset()
+        self.addCleanup(mon.waiting_scan_reset)
+        self.raw = json.dumps(policy({})).encode()
+
+    def assert_unreadable(self):
+        self.assertEqual(mon.worker_dispatch(self.raw), ({}, "unreadable"))
+        self.assertEqual(mon.worker_dispatch(None), ({}, "unreadable"))
+        self.assertEqual(mon.dispatch_reasons(self.raw), {})
+        with tempfile.TemporaryDirectory() as root:
+            dispatch = Path(root, "worker-dispatch.json")
+            dispatch.write_bytes(self.raw)
+            tasks = Path(root, "tasks")
+            tasks.mkdir()
+            rows = mon.monitor_routes([], [], RouteRowTests.BOARD, None, NOW, canonical=root,
+                                      dispatch=str(dispatch), root=str(tasks))
+        routes = [row for row in rows if row.name in mon.ROUTE_NAMES]
+        self.assertEqual([row.name for row in routes], mon.ROUTE_NAMES)
+        for row in routes:
+            self.assertEqual(row.state, mon.UNCHECKED)
+            self.assertIn(mon.DISPATCH_PROBLEMS["unreadable"], row.detail)
+
+    def test_the_same_file_is_readable_with_a_repository_configuration(self):
+        self.assertEqual(mon.worker_dispatch(self.raw)[1], "")
+
+    def test_refused_repository_configuration(self):
+        config = mon._checkout_llmtool_module("config", "repository_config")
+        for error in (config.RepositoryConfigError("TRUST_REPOSITORY_CONFIG_INVALID"),
+                      RuntimeError("synthetic")):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(config, "repository_config", side_effect=error):
+                self.assert_unreadable()
+
+    def test_module_that_cannot_be_loaded(self):
+        load = mon._checkout_llmtool_module
+        for missing in ("config", "worker_dispatch"):
+            with self.subTest(missing=missing), patch.object(
+                    mon, "_checkout_llmtool_module",
+                    side_effect=lambda name, required: (
+                        None if name == missing else load(name, required))):
+                self.assert_unreadable()
 
 
 class RuleAlertRemovedTests(unittest.TestCase):

@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 if SCRIPTS not in sys.path:
@@ -16,6 +17,23 @@ EVIDENCE = "https://github.com/davidcatcat/davidcattoolsproject/issues/289"
 GW_AGENT = {"dispatch": "PAUSED", "decided_by": "PM", "decided_at": "2026-11-03",
             "reason": "Paused pending the Owner decision tracked by #120",
             "evidence": "https://github.com/davidcatcat/davidcattoolsproject/issues/120"}
+# The repository configuration EVIDENCE belongs to.
+REPOSITORY = {"slug": "/".join(EVIDENCE.split("/")[3:5]),
+              "dispatch_issue": 289, "dispatch_evidence_pr": 283}
+_REPOSITORY_PATCH = None
+
+
+def setUpModule():
+    # Hosted CI has no owner trust file, and no test reads a real one.
+    global _REPOSITORY_PATCH
+    config = mon._checkout_llmtool_module("config", "repository_config")
+    _REPOSITORY_PATCH = patch.object(config, "repository_config",
+                                     lambda home=None: dict(REPOSITORY))
+    _REPOSITORY_PATCH.start()
+
+
+def tearDownModule():
+    _REPOSITORY_PATCH.stop()
 
 
 def raw(keys):
@@ -66,6 +84,15 @@ class DebugRosterTests(unittest.TestCase):
         rows = self._rows(mon.DISPATCH_WORKERS | mon.DISPATCH_DEBUG_WORKERS)
         for name in ("codex debug", "claude debug"):
             self.assertEqual((rows[name].state, rows[name].detail), (mon.IDLE, "可派工"))
+
+    def test_refused_repository_configuration_never_shows_a_usable_switch(self):
+        config = mon._checkout_llmtool_module("config", "repository_config")
+        with patch.object(config, "repository_config", side_effect=RuntimeError("synthetic")):
+            rows = self._rows(mon.DISPATCH_WORKERS | mon.DISPATCH_DEBUG_WORKERS)
+        for name in ("codex debug", "claude debug", "agy"):
+            self.assertEqual(rows[name].state, mon.UNCHECKED)
+            self.assertTrue(rows[name].detail.startswith(mon.DISPATCH_PROBLEMS["unreadable"]))
+            self.assertEqual(rows[name].authority, "")
 
     def test_older_file_without_debug_keys_has_no_debug_rows(self):
         rows = self._rows(mon.DISPATCH_WORKERS)
