@@ -110,7 +110,9 @@ class CheckExternalWriteMalformedTest(unittest.TestCase):
         self.assertMalformed(record(operations=('branch_push',)),
                              'tuple operations')
         self.assertMalformed(record(operations=[]), 'empty operations')
-        self.assertMalformed(record(operations=None), 'None operations')
+        built = record()
+        built['operations'] = None
+        self.assertMalformed(built, 'None operations')
 
     def test_operation_not_in_allowed_set_is_malformed(self):
         self.assertMalformed(
@@ -203,7 +205,7 @@ class ResultCodeTest(unittest.TestCase):
 
     def test_every_possible_outcome_is_a_fixed_code(self):
         outcomes = set()
-        for record, digest in (
+        for sample, digest in (
                 (record(), DIGEST_A),
                 (record(), DIGEST_B),
                 (record(digest=DIGEST_B), DIGEST_A),
@@ -212,7 +214,7 @@ class ResultCodeTest(unittest.TestCase):
             for key in (PROJECT, OTHER_PROJECT):
                 for operation in ('branch_push', 'deploy', None, 7):
                     outcomes.add(
-                        ewa.check_external_write(record, key, digest,
+                        ewa.check_external_write(sample, key, digest,
                                                  operation))
         self.assertEqual(
             outcomes,
