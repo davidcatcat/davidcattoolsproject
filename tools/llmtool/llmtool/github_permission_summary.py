@@ -87,6 +87,10 @@ def summarize_github_permissions(results):
     authority, then cross-repository write absence.
 
     A refusal never includes the offending value.
+
+    Each required probe is read exactly once.  Validation and the verdict
+    are selected from those captured values, so a mapping that changes
+    between reads cannot validate one value and return another.
     """
     if not isinstance(results, Mapping):
         return GITHUB_PERMISSIONS_UNVERIFIABLE
@@ -96,8 +100,9 @@ def summarize_github_permissions(results):
         return GITHUB_PERMISSIONS_UNVERIFIABLE
 
     accepted_values = PERMISSION_REFUSAL_CODES | {PASS}
-    for probe in REQUIRED_PROBES:
-        value = results[probe]
+    captured = [results.get(probe) for probe in REQUIRED_PROBES]
+
+    for value in captured:
         # Require an exact built-in ``str`` and a known code before any
         # equality check: a subclass or other object overriding ``__eq__``
         # (or ``__hash__``) must not be able to compare equal to
@@ -105,8 +110,7 @@ def summarize_github_permissions(results):
         if type(value) is not str or value not in accepted_values:
             return GITHUB_PERMISSIONS_UNVERIFIABLE
 
-    for probe in REQUIRED_PROBES:
-        value = results[probe]
+    for value in captured:
         if value != PASS:
             return value
     return PASS

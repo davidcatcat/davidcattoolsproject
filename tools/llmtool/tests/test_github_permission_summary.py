@@ -4,6 +4,7 @@ Tracking #2793.  The summary receives probe results as a mapping, so no
 network, git, gh or filesystem access is performed or needed.
 """
 
+from collections.abc import Mapping
 from pathlib import Path
 import unittest
 
@@ -152,6 +153,44 @@ class SummarizeGithubPermissionsTests(unittest.TestCase):
         self.assertEqual(
             summarize_github_permissions(MappingProxyType(_all_pass())), PASS
         )
+
+    def test_changing_mapping_is_read_once_and_never_passes_a_refusal(self):
+        class _ChangingMapping(Mapping):
+            def __init__(self, probe, values):
+                self._probe = probe
+                self._values = values
+                self._base = _all_pass()
+                self.reads = 0
+
+            def __getitem__(self, key):
+                if key == self._probe:
+                    index = min(self.reads, len(self._values) - 1)
+                    self.reads += 1
+                    return self._values[index]
+                return self._base[key]
+
+            def __iter__(self):
+                return iter(self._base)
+
+            def __len__(self):
+                return len(self._base)
+
+        refusal_then_pass = _ChangingMapping(
+            PROBE_CHECKS, (GITHUB_PERMISSIONS_UNVERIFIABLE, PASS)
+        )
+        self.assertEqual(
+            summarize_github_permissions(refusal_then_pass),
+            GITHUB_PERMISSIONS_UNVERIFIABLE,
+        )
+        self.assertEqual(refusal_then_pass.reads, 1)
+
+        pass_then_unknown = _ChangingMapping(
+            PROBE_CHECKS, (PASS, "unexpected-result")
+        )
+        verdict = summarize_github_permissions(pass_then_unknown)
+        self.assertEqual(verdict, PASS)
+        self.assertEqual(pass_then_unknown.reads, 1)
+        self.assertNotIn("unexpected-result", verdict)
 
     def test_refusal_is_a_code_not_the_offending_value(self):
         results = _all_pass()
