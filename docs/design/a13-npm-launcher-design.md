@@ -97,10 +97,12 @@ Proposed, not implemented: the published tarball is an allowlist, not an implici
 - Package data: the data files identified in the A13.4 note, shipped as package data at a location the resolver can find. Their final names and whether each is a shipped default or a per-user generated file remain open in the A13.4 note and are not decided here.
 - Helper scripts as package data: `scripts/d6_worktree_lifecycle.py` and `scripts/claude_bg_dispatch.py` are shipped as package data inside the artifact, not assumed to exist beside an installed package. They are found source-first, then installed, as section 6 describes.
 - Excluded: tests, local task workspaces, Git metadata, caches, per-user state, and any Owner-specific configuration. No Python runtime and no installer are packed.
+- Python dependencies: the core declares runtime dependencies in its Python package metadata, and `config.py` imports PyYAML. Because v1 ships no installer and the launcher creates no Python environment, the launcher does not run a package manager and does not install these dependencies into the user’s interpreter. How a clean user Python obtains them is not decided here; it is an open question in this section rather than a silent assumption. A missing required dependency must fail closed with a fixed refusal name and must not be worked around by bundling a different interpreter or environment.
 - Integrity: the published tarball is the unit npm records and the unit the install-time identity record names.
 
 Open questions:
 
+- Open: how should a clean user Python obtain the core’s declared runtime dependencies such as PyYAML, given that v1 has no installer and the launcher creates no Python environment? Options not yet chosen include vendoring the dependencies as package data, requiring the user to supply an interpreter that already has them, and another mechanism. What fixed refusal name should the launcher report when a required dependency is missing?
 - Open: should the Python core be packed as a Python package tree read by the launcher, or as a wheel nested inside the npm tarball and installed by a hook?
 - Open: do `worker-dispatch.json` and `developer-routes.json` ship as defaults, as templates, or not at all, given the unresolved A13.4 questions?
 - Open: which package-data directory and installed path should hold the two helper scripts, and should both scripts share one directory?
