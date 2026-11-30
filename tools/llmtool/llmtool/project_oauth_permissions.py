@@ -30,8 +30,7 @@ def validate_caller_deny_list(deny_list):
 
     The deny list must be an iterable of strings whose entries are
     hashable, so that it can be materialised into a set for scope
-    comparison.  The iterable is consumed exactly once, so a one-shot
-    iterable such as a generator is checked in full.
+    comparison.
 
     Iterability follows Python's iteration protocol: an object without
     ``__iter__`` whose ``__getitem__`` returns strings until IndexError
@@ -43,10 +42,15 @@ def validate_caller_deny_list(deny_list):
     cannot be computed, or an iterable that raises any exception while
     being obtained or consumed raises
     :class:`ProjectOAuthPermissionsError` carrying the refusal code
-    GITHUB_PERMISSIONS_UNVERIFIABLE.  The refusal message is a fixed
-    string and never contains the offending value.
+    GITHUB_PERMISSIONS_UNVERIFIABLE.  Any exception raised by
+    caller-controlled iteration is normalized, including one that carries
+    an offending value, so the refusal message is a fixed string and
+    never contains the offending value.
 
-    A deny list that satisfies the contract is returned unchanged.
+    A deny list that satisfies the contract is returned as a list of its
+    validated entries, so that a one-shot iterable such as a generator is
+    not left exhausted by validation and its entries stay usable after
+    the check.
     """
     if isinstance(deny_list, str):
         raise ProjectOAuthPermissionsError(ProjectOAuthPermissionsError.code)
@@ -58,6 +62,7 @@ def validate_caller_deny_list(deny_list):
         raise ProjectOAuthPermissionsError(
             ProjectOAuthPermissionsError.code
         ) from None
+    entries = []
     try:
         for entry in iterator:
             if not isinstance(entry, str):
@@ -67,16 +72,18 @@ def validate_caller_deny_list(deny_list):
             try:
                 hash(entry)
             except Exception:
+                # A hash failure, of any type, must become the fixed
+                # refusal and must not leak its original message.
                 raise ProjectOAuthPermissionsError(
                     ProjectOAuthPermissionsError.code
                 ) from None
-    except ProjectOAuthPermissionsError:
-        raise
+            entries.append(entry)
     except Exception:
-        # An iterable that fails to consume for any reason is not a valid
-        # iterable of strings, and its internal error message must not
+        # Any exception raised by caller-controlled iteration or hashing
+        # -- including one that carries the offending value -- is
+        # normalized to the fixed refusal; its original message must not
         # leak into the refusal.
         raise ProjectOAuthPermissionsError(
             ProjectOAuthPermissionsError.code
         ) from None
-    return deny_list
+    return entries

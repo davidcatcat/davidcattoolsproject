@@ -46,33 +46,53 @@ class _SequenceOnlyList:
         return self._entries[index]
 
 
-class ValidateCallerDenyListTests(unittest.TestCase):
-    def test_valid_lists_are_returned_unchanged(self):
-        for deny_list in (
-            (),
-            ["pull", "push"],
-            frozenset({"pull"}),
-            iter(["push"]),
-            ("pull",),
-        ):
-            with self.subTest(deny_list=deny_list):
-                self.assertIs(
-                    validate_caller_deny_list(deny_list), deny_list
-                )
+class _LeakingNext:
+    """An iterator whose ``__next__`` raises a value-bearing
+    :class:`ProjectOAuthPermissionsError`, a leaking-exception case."""
 
-    def test_valid_lists_may_hold_empty_or_duplicate_entries(self):
-        for deny_list in ([], ["pull", "pull", ""]):
-            with self.subTest(deny_list=deny_list):
-                self.assertIs(
-                    validate_caller_deny_list(deny_list), deny_list
-                )
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        raise ProjectOAuthPermissionsError("synthetic-offending-value")
+
+
+class ValidateCallerDenyListTests(unittest.TestCase):
+    def test_valid_entries_are_returned_as_a_usable_list(self):
+        for deny_list, expected in (
+            ([], []),
+            (["pull", "push"], ["pull", "push"]),
+            (frozenset({"pull"}), ["pull"]),
+            (iter(["push"]), ["push"]),
+            (("pull",), ["pull"]),
+        ):
+            with self.subTest(expected=expected):
+                result = validate_caller_deny_list(deny_list)
+                self.assertIsInstance(result, list)
+                self.assertEqual(result, expected)
+
+    def test_valid_entries_may_hold_empty_or_duplicate_values(self):
+        self.assertEqual(
+            validate_caller_deny_list(["pull", "pull", ""]),
+            ["pull", "pull", ""],
+        )
+
+    def test_valid_one_shot_iterable_stays_usable_after_validation(self):
+        one_shot = one_shot_scope_iter()
+        result = validate_caller_deny_list(one_shot)
+        # Validation must not leave the caller with an exhausted iterable;
+        # the returned representation is a fresh, fully consumable list of
+        # the entries.
+        self.assertIsNot(result, one_shot)
+        self.assertEqual(result, ["pull", "push"])
+        self.assertEqual(list(result), ["pull", "push"])
 
     def test_sequence_protocol_lists_are_accepted(self):
         for entries in ([], ["pull", "push"]):
             with self.subTest(entries=entries):
-                deny_list = _SequenceOnlyList(entries)
-                self.assertIs(
-                    validate_caller_deny_list(deny_list), deny_list
+                self.assertEqual(
+                    validate_caller_deny_list(_SequenceOnlyList(entries)),
+                    entries,
                 )
 
     def test_sequence_protocol_lists_with_non_string_entries_refuse(self):
@@ -127,6 +147,17 @@ class ValidateCallerDenyListTests(unittest.TestCase):
             validate_caller_deny_list(["pull", _ValueErrorHashStr("synthetic")])
         self.assertEqual(ctx.exception.code, GITHUB_PERMISSIONS_UNVERIFIABLE)
         self.assertEqual(str(ctx.exception), GITHUB_PERMISSIONS_UNVERIFIABLE)
+        self.assertNotIn("synthetic hash failure", str(ctx.exception))
+
+    def test_iterator_raising_permissions_error_is_normalized(self):
+        # An iterator that raises a value-bearing
+        # ProjectOAuthPermissionsError must be normalized to the fixed
+        # refusal code and must not leak the supplied message (F1).
+        with self.assertRaises(ProjectOAuthPermissionsError) as ctx:
+            validate_caller_deny_list(_LeakingNext())
+        self.assertEqual(ctx.exception.code, GITHUB_PERMISSIONS_UNVERIFIABLE)
+        self.assertEqual(str(ctx.exception), GITHUB_PERMISSIONS_UNVERIFIABLE)
+        self.assertNotIn("synthetic-offending-value", str(ctx.exception))
 
     def test_refusal_code_is_github_permissions_unverifiable(self):
         with self.assertRaises(ProjectOAuthPermissionsError) as ctx:
@@ -150,13 +181,7 @@ class ValidateCallerDenyListTests(unittest.TestCase):
                 self.assertNotIn(repr(value), str(ctx.exception))
                 self.assertNotIn(repr(value).lower(), str(ctx.exception).lower())
 
-    def test_one_shot_iterable_is_consumed_exactly_once_and_not_emptied(self):
-        def one_shot():
-            yield "pull"
-            yield "push"
-
-        one_shot_ref = one_shot()
-        self.assertIs(validate_caller_deny_list(one_shot_ref), one_shot_ref)
+    def test_one_shot_iterable_failure_refuses(self):
         with self.assertRaises(ProjectOAuthPermissionsError):
             validate_caller_deny_list(iterate_fail())
 
@@ -175,6 +200,12 @@ class ValidateCallerDenyListTests(unittest.TestCase):
         ):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, source)
+
+
+def one_shot_scope_iter():
+    """Yield two synthetic scope names; a one-shot iterable."""
+    yield "pull"
+    yield "push"
 
 
 def iterate_fail():
