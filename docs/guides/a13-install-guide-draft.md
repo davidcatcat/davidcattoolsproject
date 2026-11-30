@@ -76,15 +76,21 @@ itself.
   available on `PATH`. The launcher refuses when no candidate qualifies and
   does not install or upgrade Python (npm launcher design §3).
 - `LLMTOOL_PYTHON_INVALID` — `LLMTOOL_PYTHON` is set but is not an absolute
-  path to a usable Python 3.9 or newer; fix it or unset it (override behaviour
-  from npm launcher design §3; exact override variable and candidate order
-  are open there, so the variable name is UNKNOWN in the read design set).
+  path to a usable Python 3.9 or newer; fix it or unset it. The design calls
+  for an explicit user override without naming the variable; this draft uses
+  the name `LLMTOOL_PYTHON` from the Task's fixed refusal set, and the exact
+  candidate order is open there (npm launcher design §3).
 
 ## Step 2: Install the npm package
 
 ```sh
-npm install <PACKAGE_NAME>
+npm install '<PACKAGE_NAME>'
 ```
+
+**Before you run this:** this is a template, not a command to run unchanged.
+Replace `<PACKAGE_NAME>` with the published package name; that name is UNKNOWN
+until an Owner release decision, so the command cannot be used literally as
+written now (npm launcher design §7; ROADMAP, A13.4 milestone row).
 
 **What you see:** npm's own install output; the design does not define its exact
 text (UNKNOWN). The npm install is expected to write one per-user record that
@@ -112,10 +118,11 @@ Use an absolute path to a Python 3.9 or newer interpreter:
 export LLMTOOL_PYTHON=/absolute/path/to/python3
 ```
 
-**What you see:** setting the variable produces no launcher output; the next
-launcher command uses the override first (npm launcher design §3). The launcher
-prints no interpreter path or environment dump, only a fixed refusal name (npm
-launcher design §2).
+**What you see:** setting the variable produces no launcher output. The design
+describes candidates from an explicit user override and the usual `PATH` names,
+but leaves the exact candidate order and whether the override outranks every
+`PATH` entry open (npm launcher design §3). The launcher prints no interpreter
+path or environment dump, only a fixed refusal name (npm launcher design §2).
 
 **Refusals:**
 
@@ -123,10 +130,6 @@ launcher design §2).
   usable Python 3.9 or newer; fix or unset it.
 - `LLMTOOL_PYTHON_NOT_FOUND` — install Python 3.9 or newer and make `python3`
   available on `PATH`.
-
-The exact candidate order and whether the override outranks every `PATH` entry
-are open in the design (npm launcher design §3), so treat that precedence as
-UNKNOWN.
 
 ## Step 4: Run `llmtool doctor`
 
@@ -209,15 +212,17 @@ permissions are an upper bound rather than authorization for an external write
 **Refusal:** `PROJECT_INPUT_REQUIRED` — a required new value or the
 confirmation is absent (A13.1 design §6.4).
 
-## Step 8: First run when no checks are configured
+## First run when no checks are configured (NOT_TESTED)
 
-**Command:** UNKNOWN. The read designs define the `NOT_TESTED` outcome but not
-a command that produces it; it appears when a validation run is recorded for a
-project whose `checks` list is empty (A13.1 design §4.2, §4.3).
-
-A project may be configured with an empty `checks` list (A13.1 design §4.2,
-§4.3; A13.0 test-execution-modes note, "Execution modes" and "Manual
-acceptance, no-test path, and merge gates").
+This is an outcome, not a separate numbered command step. A project may be
+configured with an empty `checks` list (A13.1 design §4.2, §4.3; A13.0
+test-execution-modes note, "Execution modes" and "Manual acceptance, no-test
+path, and merge gates"). The read designs record `NOT_TESTED` as the outcome of
+a validation run for such a project; they do not define a separate command that
+produces it, and the validation-run command name is not fixed by the read
+design set (A13.1 design §4.2, §4.3; A13.0 test-execution-modes note, "No-test
+path"). No first-run command is required for this path; the outcome is recorded
+by the project's validation run.
 
 **What you see:** a `NOT_TESTED` record with scope and reason, never an
 automated `PASS` (A13.0 test-execution-modes note, "No-test path"). Automatic
