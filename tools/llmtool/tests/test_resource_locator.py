@@ -129,19 +129,18 @@ class ResourceLocatorTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, 'CALLER_MISSING')
 
-    def test_hard_linked_file_is_refused(self):
+    def test_hard_linked_regular_file_is_accepted(self):
         original = self.root / 'original.py'
         original.write_text('VALUE = 1\n', encoding='utf-8')
         hardlink = self.first_dir / 'helper.py'
         os.link(original, hardlink)
 
-        with self.assertRaises(resource_locator.ResourceLocatorError) as ctx:
-            resource_locator.locate_resource(
-                'helper.py',
-                [self.first_dir],
-                'CALLER_MISSING',
-            )
-        self.assertEqual(ctx.exception.code, 'CALLER_MISSING')
+        resolved = resource_locator.locate_resource(
+            'helper.py',
+            [self.first_dir],
+            'CALLER_MISSING',
+        )
+        self.assertEqual(resolved, hardlink)
 
     def test_oversize_file_is_refused(self):
         oversize = self.first_dir / 'helper.py'

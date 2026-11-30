@@ -54,8 +54,7 @@ def _read_regular_file(path, missing_code, max_bytes):
 
     try:
         before = os.fstat(fd)
-        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or
-                before.st_size > max_bytes):
+        if not stat.S_ISREG(before.st_mode) or before.st_size > max_bytes:
             raise ResourceLocatorError(missing_code)
         chunks = []
         remaining = max_bytes + 1
