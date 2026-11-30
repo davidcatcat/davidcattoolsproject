@@ -57,12 +57,19 @@ def resolve_target_branch_sha(target_branch, listing, operation):
     expected_ref = _REF_PREFIX + target_branch
     seen_refs = set()
     matched_sha = None
-    for line in listing.splitlines():
-        fields = line.split()
-        if len(fields) != 2 or not fields[1].startswith(_REF_PREFIX):
+    if listing.endswith("\n"):
+        listing = listing[:-1]
+    for line in listing.split("\n"):
+        fields = line.split("\t")
+        if len(fields) != 2:
             raise ProjectTargetBranchRemoteError(unavailable)
         sha, ref = fields
         if not _valid_sha(sha):
+            raise ProjectTargetBranchRemoteError(unavailable)
+        if not ref.startswith(_REF_PREFIX):
+            raise ProjectTargetBranchRemoteError(unavailable)
+        if any(character.isspace() or ord(character) < 0x20
+               or ord(character) == 0x7F for character in ref):
             raise ProjectTargetBranchRemoteError(unavailable)
         if ref in seen_refs:
             raise ProjectTargetBranchRemoteError(unavailable)

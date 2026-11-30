@@ -147,6 +147,33 @@ class ResolveTargetBranchShaTests(unittest.TestCase):
             "publish",
         )
 
+    def test_malformed_whitespace_and_separators_refuse(self):
+        target_line = _line(TARGET_SHA, "refs/heads/trunk")
+        other_line = _line(OTHER_SHA, "refs/heads/main")
+        listings = (
+            " " + target_line + "\n",
+            "\t" + target_line + "\n",
+            target_line + " \n",
+            target_line.replace("\t", " ") + "\n",
+            target_line + "\r\n",
+            target_line + "\v" + other_line + "\n",
+            target_line + "\f" + other_line + "\n",
+            target_line + "\u2028" + other_line + "\n",
+            target_line + "\n\v" + other_line + "\n",
+            _line(TARGET_SHA, "refs/heads/trunk\v") + "\n",
+        )
+        for listing in listings:
+            for operation, code in OPERATIONS.items():
+                with self.subTest(listing=repr(listing), operation=operation):
+                    _assert_code(
+                        self,
+                        code,
+                        resolve_target_branch_sha,
+                        "trunk",
+                        listing,
+                        operation,
+                    )
+
     def test_sha_not_forty_lowercase_hex_refuses(self):
         bad_shas = (
             TARGET_SHA.upper(),
