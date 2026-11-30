@@ -1,3 +1,4 @@
+import collections
 from pathlib import Path
 import unittest
 
@@ -22,6 +23,26 @@ class GitHubScopesHeaderTests(unittest.TestCase):
     def test_single_header_on_a_tuple_container_of_mixed_pairs(self):
         headers = (("X-OAuth-Scopes", "repo"), ["Content-Type", "plain"])
         self.assertEqual(extract_oauth_scopes_header(headers), "repo")
+
+    def test_sequence_containers_other_than_list_and_tuple(self):
+        for headers in (
+            collections.UserList([("X-OAuth-Scopes", "repo")]),
+            collections.deque([("X-OAuth-Scopes", "repo")]),
+        ):
+            with self.subTest(container=type(headers).__name__):
+                self.assertEqual(
+                    extract_oauth_scopes_header(headers), "repo",
+                )
+
+    def test_non_list_sequence_containers_still_refuse(self):
+        for headers in (
+            collections.UserList([]),
+            collections.UserList([("X-OAuth-Scopes", "repo"),
+                                  ("X-OAuth-Scopes", "gist")]),
+            collections.deque([("X-Auth-Scopes", "repo")]),
+        ):
+            with self.subTest(container=type(headers).__name__):
+                self._assert_refuses(headers)
 
     def test_header_name_matches_case_insensitively(self):
         for name in ("X-OAuth-Scopes", "x-oauth-scopes",

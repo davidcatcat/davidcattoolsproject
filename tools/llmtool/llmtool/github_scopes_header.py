@@ -12,6 +12,8 @@ filesystem access, and a refusal never carries the offending header
 value.
 """
 
+from collections import abc
+
 from llmtool.github_oauth_scopes import GitHubOAuthScopesError
 
 _HEADER_NAME = "x-oauth-scopes"
@@ -24,11 +26,21 @@ def _ascii_lower(name):
     )
 
 
+def _is_sequence(container):
+    """Return True for a sequence container, not for strings or bytes."""
+    return isinstance(container, abc.Sequence) and not isinstance(
+        container, (str, bytes),
+    )
+
+
 def extract_oauth_scopes_header(headers):
     """Return the raw value of the single ``X-OAuth-Scopes`` header.
 
-    ``headers`` must be a sequence of (name, value) pairs, each of whose
-    two elements is a string. Header names match case-insensitively
+    ``headers`` must be a sequence container of (name, value) pairs, each
+    of whose two elements is a string: lists, tuples and user-defined
+    sequences such as ``collections.UserList`` are accepted, while a
+    string or bytes object is not a sequence container. Header names
+    match case-insensitively
     (ASCII), as HTTP header names do. When exactly one X-OAuth-Scopes
     header is present, its raw value is returned unchanged and is not
     parsed here. A missing header, two or more such headers, a pair that
@@ -37,7 +49,7 @@ def extract_oauth_scopes_header(headers):
     value is never returned in place of a missing header, and the
     refusal message never shows the offending value.
     """
-    if not isinstance(headers, (list, tuple)):
+    if not _is_sequence(headers):
         raise GitHubOAuthScopesError(GitHubOAuthScopesError.code)
     values = []
     for pair in headers:
