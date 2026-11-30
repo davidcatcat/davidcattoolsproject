@@ -143,6 +143,26 @@ class GitHubEnvCacheTests(unittest.TestCase):
                 self.assertNotIn(_OffendingValue.text, str(caught.exception))
                 self.assertNotIn(_OffendingValue.text, repr(caught.exception))
 
+    def test_invalid_lookup_after_store_drops_the_entry(self):
+        self.cache.store(PROJECT, REVISION, CONFIG_DIR, LOGIN, dict(ENV))
+        self.assertTrue(self.cache.has_entry)
+
+        with self.assertRaises(GitHubEnvCacheError) as caught:
+            self.cache.get(PROJECT, _OffendingValue(), CONFIG_DIR, LOGIN)
+        self.assertEqual(
+            caught.exception.code, "GITHUB_ENV_CACHE_INPUT_INVALID"
+        )
+        self.assertEqual(
+            str(caught.exception), "GITHUB_ENV_CACHE_INPUT_INVALID"
+        )
+        self.assertNotIn(_OffendingValue.text, str(caught.exception))
+        self.assertNotIn(_OffendingValue.text, repr(caught.exception))
+
+        self.assertFalse(self.cache.has_entry)
+        self.assertIsNone(
+            self.cache.get(PROJECT, REVISION, CONFIG_DIR, LOGIN)
+        )
+
     def test_empty_inputs_refuse(self):
         cases = (
             ("", REVISION, CONFIG_DIR, LOGIN),

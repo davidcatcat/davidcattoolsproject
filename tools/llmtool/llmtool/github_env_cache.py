@@ -78,13 +78,19 @@ class GitHubEnvCache:
         """Return a copy of the cached environment, or ``None`` on a miss.
 
         A miss drops the entry, so a later lookup must verify and store again.
+        An invalid lookup also drops any entry before refusing, so a rejected
+        key can never leave a stale environment behind.
         """
-        key = make_cache_key(
-            project_identity,
-            config_revision,
-            ai_gh_config_dir,
-            expected_ai_login,
-        )
+        try:
+            key = make_cache_key(
+                project_identity,
+                config_revision,
+                ai_gh_config_dir,
+                expected_ai_login,
+            )
+        except GitHubEnvCacheError:
+            self.clear()
+            raise
         if self._key is not None and self._key == key:
             return dict(self._env)
         self.clear()
