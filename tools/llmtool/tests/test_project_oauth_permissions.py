@@ -392,6 +392,26 @@ class ReuseAndPurityTests(unittest.TestCase):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, source)
 
+    def test_module_source_keeps_the_fail_closed_gates(self):
+        # The unhashable-entry refusal is the core of the fail-closed
+        # contract. Pin the two gates directly in the module source so
+        # that a workdir whose project_oauth_permissions.py is out of
+        # sync with this test module fails loudly here, with explicit
+        # evidence, instead of surfacing as an unexplained 'pass' in
+        # the refusal tests.
+        source = self._module_source()
+        self.assertIn("_materialize_deny_list", source)
+        # Gate 1: the explicit per-entry hashability check.
+        self.assertIn("hash(", source)
+        # Gate 2: the refusal when the reused intersection cannot
+        # build its set.
+        self.assertIn("except TypeError", source)
+        # Fail-open is a defect: no TypeError handler may yield PASS.
+        self.assertNotRegex(
+            source,
+            r"except\s+TypeError[^:]*:\s*\n\s*return\s+PASS",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
