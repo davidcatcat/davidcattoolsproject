@@ -61,7 +61,8 @@ Artifact identity — every field the identity check expects:
 - `name`, `version`, and `integrity`, exactly those three non-empty text fields, as `check_artifact_identity()` requires.
 - `integrity` is the npm integrity value recorded for the installed tarball, for example the integrity field npm records for the package. It is public package-integrity data, not a credential.
 - The artifact identity is the npm integrity value recorded at install, not a digest computed after install. The install hook copies the value verbatim. It does not re-hash the installed tree, and it does not substitute a newly computed digest for the recorded integrity value.
-- On startup in installed mode the launcher or the core reads the observed `name`, `version`, and `integrity` of the running package and passes both mappings to `check_artifact_identity()`. A missing, unreadable, malformed, or different value fails closed with the fixed `ARTIFACT_RECORD_MISSING`, `ARTIFACT_RECORD_UNREADABLE`, or `ARTIFACT_IDENTITY_MISMATCH` code. Refusals never repeat the values.
+- `check_artifact_identity()` compares the recorded identity mapping with an observed mapping of the same three fields and fails closed with the fixed `ARTIFACT_RECORD_MISSING`, `ARTIFACT_RECORD_UNREADABLE`, or `ARTIFACT_IDENTITY_MISMATCH` code. Refusals never repeat the values.
+- What supplies the observed `integrity` for the running package is not established by this note. The unpacked package tree does not itself carry the tarball integrity value, so that value cannot simply be read back from the installed files. Until a source and its binding to the running artifact are chosen, the observed-integrity side is an unresolved design question, and installed mode is not claimed to be verified on that basis.
 
 Record shape and failure:
 
@@ -81,6 +82,7 @@ Relationships to existing code, proposed only:
 Open questions:
 
 - Open: how should the install hook fill `artifact_digest` with 64 lowercase hexadecimal characters while keeping the npm integrity value itself as the artifact identity, for example from a `sha256` integrity value when one is available?
+- Open: what independent source supplies the observed `integrity` for the running package, and how does that value bind to the exact unpacked artifact the launcher started? The unpacked tree does not carry the tarball integrity, so this is undecided and must be resolved before `check_artifact_identity()` can establish a match in installed mode.
 - Open: how a linked-directory install establishes an `artifact_digest`, given that it has no tarball bytes to hash, and whether such an install can select installed mode at all?
 - Open: what status vocabulary should installed mode use for a missing or mismatching identity record, given that reusing the source-mode codes may mislead?
 - Open: which install-hook mechanism writes the record for each supported package manager, and what fixed refusal name should an install with hooks skipped report?
