@@ -8,7 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
-from typing import Mapping, Optional, Union
+from typing import Mapping, NoReturn, Optional, Union
 
 from llmtool.merge_gate_decision import HumanAcceptance
 from llmtool.project_atomic_write import ProjectWriteError, write_project_file
@@ -110,6 +110,24 @@ def _dir_open_flags() -> int:
     )
 
 
+def _raise_directory_open_error(path: Path, exc: OSError) -> NoReturn:
+    if exc.errno == errno.ELOOP:
+        raise ManualAcceptanceStoreError(MANUAL_ACCEPTANCE_SYMLINK) from None
+    # On Linux, O_DIRECTORY | O_NOFOLLOW on a symlink fails with ENOTDIR
+    # rather than ELOOP; inspect the entry without following links.
+    if exc.errno == errno.ENOTDIR:
+        try:
+            if stat.S_ISLNK(os.lstat(path).st_mode):
+                raise ManualAcceptanceStoreError(
+                    MANUAL_ACCEPTANCE_SYMLINK
+                ) from None
+        except OSError:
+            pass
+    raise ManualAcceptanceStoreError(
+        MANUAL_ACCEPTANCE_DIRECTORY_UNSAFE
+    ) from None
+
+
 def _check_existing_directory(path: Path, *, require_owner_only: bool) -> None:
     descriptor = None
     try:
@@ -118,11 +136,7 @@ def _check_existing_directory(path: Path, *, require_owner_only: bool) -> None:
     except FileNotFoundError:
         raise
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ManualAcceptanceStoreError(MANUAL_ACCEPTANCE_SYMLINK) from None
-        raise ManualAcceptanceStoreError(
-            MANUAL_ACCEPTANCE_DIRECTORY_UNSAFE
-        ) from None
+        _raise_directory_open_error(path, exc)
     finally:
         if descriptor is not None:
             os.close(descriptor)
@@ -157,11 +171,7 @@ def _ensure_private_directory(path: Path, *, require_owner_only: bool) -> None:
         os.fchmod(descriptor, 0o700)
         info = os.fstat(descriptor)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ManualAcceptanceStoreError(MANUAL_ACCEPTANCE_SYMLINK) from None
-        raise ManualAcceptanceStoreError(
-            MANUAL_ACCEPTANCE_DIRECTORY_UNSAFE
-        ) from None
+        _raise_directory_open_error(path, exc)
     finally:
         if descriptor is not None:
             os.close(descriptor)

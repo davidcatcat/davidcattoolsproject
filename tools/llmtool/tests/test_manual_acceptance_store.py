@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -190,6 +191,40 @@ class ManualAcceptanceStoreTest(unittest.TestCase):
         project_dir.symlink_to(real_dir)
         self._assert_refusal(
             store.MANUAL_ACCEPTANCE_SYMLINK,
+            store.load_manual_acceptance,
+            PROJECT,
+            HEAD,
+            forbidden=(PROJECT, HEAD),
+        )
+
+    def test_load_refuses_symlinked_directory_on_enotdir_and_regular_file_unsafe(self):
+        target = store.acceptance_path(PROJECT, HEAD)
+        project_dir = target.parent
+        project_dir.parent.mkdir(parents=True, mode=0o700)
+        real_dir = Path(self.home) / "real-dir"
+        real_dir.mkdir(mode=0o700)
+        project_dir.symlink_to(real_dir)
+
+        real_open = os.open
+
+        def fake_open(path, flags, *args, **kwargs):
+            if Path(path) == project_dir:
+                raise OSError(errno.ENOTDIR, "Not a directory")
+            return real_open(path, flags, *args, **kwargs)
+
+        with patch("llmtool.manual_acceptance_store.os.open", side_effect=fake_open):
+            self._assert_refusal(
+                store.MANUAL_ACCEPTANCE_SYMLINK,
+                store.load_manual_acceptance,
+                PROJECT,
+                HEAD,
+                forbidden=(PROJECT, HEAD),
+            )
+
+        project_dir.unlink()
+        project_dir.write_text("not a directory", encoding="utf-8")
+        self._assert_refusal(
+            store.MANUAL_ACCEPTANCE_DIRECTORY_UNSAFE,
             store.load_manual_acceptance,
             PROJECT,
             HEAD,
