@@ -1,13 +1,22 @@
 """Offline configuration, executable-presence and read-only diagnostics inspection."""
 
+import importlib
+import json
 import os
+from pathlib import Path
 import shutil
+import subprocess
 import sys
+import sysconfig
 
 from .config import inspect_config
 from .diagnostics_reader import DiagnosticsReader, ReaderError
 from .diagnostics_store import persistence_supported
 from .errors import LLMToolError
+
+COMPONENT_STATUSES = frozenset(('PASS', 'FAIL', 'NOT_RUN', 'SKIPPED'))
+_AGENT_CLI_NAMES = ('claude', 'codex', 'agy', 'opencode')
+_GH_AUTH_TIMEOUT_SECONDS = 10
 
 
 def doctor_output():
@@ -68,8 +77,228 @@ def doctor_output():
     return '\n'.join(lines) + '\n', degraded, overall
 
 
-def run_doctor(strict=False):
+def _component(name, code, status, details=None):
+    """Build one validated component readiness entry."""
+    if status not in COMPONENT_STATUSES:
+        raise ValueError(f'invalid component status: {status}')
+    entry = {'name': name, 'code': code, 'status': status}
+    if details is not None:
+        entry['details'] = details
+    return entry
+
+
+def _has_abs_executable(name):
+    found = shutil.which(name)
+    return found is not None and os.path.isabs(found), found
+
+
+def _check_runtime():
+    """Check Python >= 3.9 and PyYAML availability."""
+    version_info = sys.version_info
+    version_str = f'{version_info[0]}.{version_info[1]}.{version_info[2]}'
+    if tuple(version_info[:2]) < (3, 9):
+        return _component(
+            'runtime',
+            'RUNTIME_PYTHON_UNSUPPORTED',
+            'FAIL',
+            {'python_version': version_str, 'pyyaml': False},
+        )
     try:
+        importlib.import_module('yaml')
+    except ImportError:
+        return _component(
+            'runtime',
+            'RUNTIME_PYYAML_MISSING',
+            'FAIL',
+            {'python_version': version_str, 'pyyaml': False},
+        )
+    return _component(
+        'runtime',
+        'RUNTIME_OK',
+        'PASS',
+        {'python_version': version_str, 'pyyaml': True},
+    )
+
+
+def _check_install_mode():
+    """Check source-checkout vs installed-artifact mode via install_mode."""
+    from .install_mode import InstallMode, decide_install_mode
+
+    package_dir = Path(__file__).resolve().parent
+    repo_root = package_dir.parents[2] if len(package_dir.parents) >= 3 else package_dir.parent
+    has_git_dir = os.path.lexists(repo_root / '.git')
+    candidates = (
+        package_dir / 'install-metadata.json',
+        package_dir.parent / 'install-metadata.json',
+        Path(sysconfig.get_path('data')) / 'llmtool' / 'install-metadata.json',
+    )
+    metadata = None
+    for candidate in candidates:
+        if os.path.lexists(candidate):
+            try:
+                metadata = json.loads(candidate.read_text(encoding='utf-8'))
+            except (OSError, UnicodeError, ValueError):
+                return _component('install_mode', 'LLMTOOL_ARTIFACT_METADATA_INVALID', 'FAIL')
+            break
+    if metadata is None and has_git_dir:
+        metadata = {'schema_version': 1, 'mode': InstallMode.SOURCE.value}
+    try:
+        decision = decide_install_mode(metadata, has_git_dir=has_git_dir)
+    except LLMToolError as exc:
+        code = getattr(exc, 'completion_code', None) or 'LLMTOOL_ARTIFACT_METADATA_INVALID'
+        return _component('install_mode', code, 'FAIL')
+    code = ('INSTALL_MODE_SOURCE' if decision.mode is InstallMode.SOURCE
+            else 'INSTALL_MODE_INSTALLED')
+    return _component('install_mode', code, 'PASS', {'mode': decision.mode.value})
+
+
+def _check_git():
+    """Check git executable presence without invoking it."""
+    available, _ = _has_abs_executable('git')
+    if available:
+        return _component('git', 'GIT_AVAILABLE', 'PASS', {'available': True})
+    return _component('git', 'GIT_MISSING', 'FAIL', {'available': False})
+
+
+def _check_gh():
+    """Check gh executable presence and read-only gh auth status."""
+    available, found = _has_abs_executable('gh')
+    if not available:
+        return _component('gh', 'GH_CLI_MISSING', 'SKIPPED', {'available': False})
+    try:
+        proc = subprocess.run(
+            [found, 'auth', 'status'],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=_GH_AUTH_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return _component('gh', 'GH_AUTH_TIMEOUT', 'FAIL', {'available': True})
+    except OSError:
+        return _component('gh', 'GH_AUTH_ERROR', 'FAIL', {'available': True})
+    if proc.returncode == 0:
+        return _component('gh', 'GH_AUTH_OK', 'PASS', {'available': True, 'authenticated': True})
+    return _component(
+        'gh',
+        'GH_AUTH_UNAUTHENTICATED',
+        'FAIL',
+        {'available': True, 'authenticated': False},
+    )
+
+
+def _check_agent_clis():
+    """Check agent CLI executables by presence only; never invoke them."""
+    presence = {name: _has_abs_executable(name)[0] for name in _AGENT_CLI_NAMES}
+    present_count = sum(1 for available in presence.values() if available)
+    if present_count == len(_AGENT_CLI_NAMES):
+        return _component('agent_clis', 'AGENT_CLIS_ALL_AVAILABLE', 'PASS', presence)
+    if present_count > 0:
+        return _component('agent_clis', 'AGENT_CLIS_PARTIAL', 'PASS', presence)
+    return _component('agent_clis', 'AGENT_CLIS_NONE_AVAILABLE', 'FAIL', presence)
+
+
+def _check_developer_routes():
+    """Validate developer routes using the real route configuration loader."""
+    from .developer_routes import RouteError, load_route_config
+
+    try:
+        config = load_route_config()
+    except (RouteError, OSError, ValueError, TypeError) as exc:
+        code = 'ROUTE_CONFIG_INVALID' if str(exc) == 'ROUTE_CONFIG_INVALID' else 'DEVELOPER_ROUTES_INVALID'
+        return _component('developer_routes', code, 'FAIL')
+    routes = sorted(config.get('routes', {}))
+    roles = sorted(config.get('roles', {})) if 'roles' in config else []
+    return _component(
+        'developer_routes',
+        'DEVELOPER_ROUTES_OK',
+        'PASS',
+        {'routes': routes, 'roles': roles},
+    )
+
+
+def _check_dispatch_policy():
+    """Validate dispatch policy through the real worker_dispatch policy parser."""
+    from . import worker_dispatch
+
+    worker_keys = sorted(worker_dispatch.WORKERS | worker_dispatch.DEBUG_WORKERS)
+    decisions = {}
+    policy_sha256 = None
+    parse_error_codes = {
+        'WORKER_REPOSITORY_CONFIG_INVALID',
+        'WORKER_POLICY_MISSING',
+        'WORKER_POLICY_AMBIGUOUS',
+        'WORKER_POLICY_CHANGED',
+        'WORKER_POLICY_INVALID',
+    }
+    for key in worker_keys:
+        decision = worker_dispatch.evaluate(key)
+        if decision.reason_code in parse_error_codes:
+            return _component('dispatch_policy', decision.reason_code, 'FAIL')
+        if policy_sha256 is None and decision.policy_sha256 is not None:
+            policy_sha256 = decision.policy_sha256
+        decisions[key] = decision.reason_code
+    return _component(
+        'dispatch_policy',
+        'DISPATCH_POLICY_OK',
+        'PASS',
+        {'policy_sha256': policy_sha256, 'workers': decisions},
+    )
+
+
+def _check_provider_probe():
+    """Report that no provider probe or inference runs by default."""
+    return _component(
+        'provider_probe',
+        'PROVIDER_PROBE_NOT_RUN',
+        'NOT_RUN',
+        {'probe_ran': False, 'inference_ran': False},
+    )
+
+
+def collect_doctor_components():
+    """Collect read-only readiness checks for all doctor components."""
+    return [
+        _check_runtime(),
+        _check_install_mode(),
+        _check_git(),
+        _check_gh(),
+        _check_agent_clis(),
+        _check_developer_routes(),
+        _check_dispatch_policy(),
+        _check_provider_probe(),
+    ]
+
+
+def doctor_json_output():
+    """Build the JSON readiness report and return (json_text, degraded, overall, any_fail)."""
+    _, degraded, overall = doctor_output()
+    components = collect_doctor_components()
+    any_fail = any(item['status'] == 'FAIL' for item in components)
+    report = {
+        'schema_version': 1,
+        'offline_only': True,
+        'overall': overall,
+        'degraded': degraded,
+        'components': components,
+        'summary': {
+            'pass': sum(1 for item in components if item['status'] == 'PASS'),
+            'fail': sum(1 for item in components if item['status'] == 'FAIL'),
+            'not_run': sum(1 for item in components if item['status'] == 'NOT_RUN'),
+            'skipped': sum(1 for item in components if item['status'] == 'SKIPPED'),
+        },
+    }
+    return json.dumps(report, ensure_ascii=True, indent=2) + '\n', degraded, overall, any_fail
+
+
+def run_doctor(strict=False, json_output=False):
+    try:
+        if json_output:
+            output, degraded, overall, any_fail = doctor_json_output()
+            sys.stdout.write(output)
+            sys.stdout.flush()
+            return 1 if degraded or (strict and (overall == 'not-ready' or any_fail)) else 0
         output, degraded, overall = doctor_output()
         sys.stdout.write(output)
         sys.stdout.flush()
