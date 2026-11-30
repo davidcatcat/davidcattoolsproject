@@ -8,8 +8,8 @@ the registration checks.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-import copy
+import gc
+from types import MappingProxyType
 from typing import Any
 
 from llmtool.trust import TrustError
@@ -18,14 +18,48 @@ from llmtool.trust import TrustError
 # ``ci_trust``, where it is a value the caller may choose explicitly.
 _ABSENT: Any = object()
 
+# Immutable built-in types, safe to reuse in the draft and to hash.
+_SCALAR_TYPES = (str, int, float, bool, type(None))
+
+
+def _is_scalar(value: Any) -> bool:
+    # Types are compared by identity: ``==`` or ``in`` could run a caller's
+    # metaclass hook.
+    kind = type(value)
+    return any(kind is allowed for allowed in _SCALAR_TYPES)
+
+
+def _scalar(value: Any) -> Any:
+    if not _is_scalar(value):
+        raise TrustError("TRUST_SCHEMA_INVALID")
+    return value
+
 
 def _to_plain(value: Any) -> Any:
-    """Recursively copy a value, using dicts for mappings and lists for tuples."""
-    if isinstance(value, Mapping):
-        return {key: _to_plain(item) for key, item in value.items()}
-    if isinstance(value, (tuple, list)):
+    """Copy a value of exact built-in types without running any caller code.
+
+    Dicts and read-only views of dicts become new dicts, lists and tuples
+    become new lists, and sets of scalars become new sets. Every other type,
+    including any subclass, is refused: reading or copying it could run its
+    own methods.
+    """
+    kind = type(value)
+    if kind is MappingProxyType:
+        # A view forwards each method to the object it wraps, so inspect that
+        # object directly and accept it only if it is an exact dict.
+        referents = gc.get_referents(value)
+        if len(referents) != 1 or type(referents[0]) is not dict:
+            raise TrustError("TRUST_SCHEMA_INVALID")
+        value = referents[0]
+        kind = dict
+    if kind is dict:
+        return {_scalar(key): _to_plain(item) for key, item in value.items()}
+    if kind is list or kind is tuple:
         return [_to_plain(item) for item in value]
-    return copy.deepcopy(value)
+    if kind is set:
+        # Every item is checked before the new set hashes any of them.
+        return set([_scalar(item) for item in value])
+    return _scalar(value)
 
 
 def build_registration_draft(
@@ -48,8 +82,8 @@ def build_registration_draft(
     Every argument must be passed. ``None`` counts as absent for each one
     except ``ci_trust``, where an explicit ``None`` is kept as the format's
     ``null``. An absent value raises ``PROJECT_INPUT_REQUIRED``. An input that
-    cannot be copied raises ``TRUST_SCHEMA_INVALID``. Neither refusal carries
-    an input value.
+    cannot be copied without running caller code, or that is nested too deeply,
+    raises ``TRUST_SCHEMA_INVALID``. Neither refusal carries an input value.
     """
     non_null_inputs = {
         "project_id": project_id,

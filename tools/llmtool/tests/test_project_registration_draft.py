@@ -1,6 +1,7 @@
 """Tests for the pure project registration draft builder."""
 
 import ast
+from collections.abc import Mapping
 import copy
 from pathlib import Path
 # Imported here so that patching them below triggers no import under the patches.
@@ -95,6 +96,109 @@ def _tuple_and_proxy_form(value):
     if isinstance(value, list):
         return tuple(_tuple_and_proxy_form(item) for item in value)
     return value
+
+
+def _hooked_values(calls):
+    """Return synthetic values whose methods record that they were run."""
+
+    class SelfCopying:
+        def __copy__(self):
+            calls.append("copy")
+            return self
+
+        def __deepcopy__(self, memo):
+            calls.append("deepcopy")
+            return self
+
+        def __reduce_ex__(self, protocol):
+            calls.append("reduce")
+            return super().__reduce_ex__(protocol)
+
+    class HookedMapping(Mapping):
+        def __getitem__(self, key):
+            calls.append("getitem")
+            raise KeyError(key)
+
+        def __iter__(self):
+            calls.append("iter")
+            return iter(())
+
+        def __len__(self):
+            calls.append("len")
+            return 0
+
+        def items(self):
+            calls.append("items")
+            return {}.items()
+
+    class HookedDict(dict):
+        def items(self):
+            calls.append("items")
+            return super().items()
+
+    class HookedList(list):
+        def __iter__(self):
+            calls.append("iter")
+            return super().__iter__()
+
+    class HookedTuple(tuple):
+        def __iter__(self):
+            calls.append("iter")
+            return super().__iter__()
+
+    class HookedSet(set):
+        def __iter__(self):
+            calls.append("iter")
+            return super().__iter__()
+
+    class HookedString(str):
+        def __deepcopy__(self, memo):
+            calls.append("deepcopy")
+            return self
+
+    class HookedKey:
+        def __hash__(self):
+            calls.append("hash")
+            return 1
+
+        def __eq__(self, other):
+            calls.append("eq")
+            return self is other
+
+    class ClaimedClass:
+        @property
+        def __class__(self):
+            calls.append("class")
+            return dict
+
+    class HookedMeta(type):
+        def __eq__(cls, other):
+            calls.append("type-eq")
+            return True
+
+        def __hash__(cls):
+            calls.append("type-hash")
+            return 1
+
+    class HookedType(metaclass=HookedMeta):
+        pass
+
+    return {
+        "self-copying": SelfCopying(),
+        "mapping": HookedMapping(),
+        "view-of-mapping": MappingProxyType(HookedMapping()),
+        "view-of-dict-subclass": MappingProxyType(HookedDict(key=1)),
+        "dict-subclass": HookedDict(key=1),
+        "list-subclass": HookedList([1]),
+        "tuple-subclass": HookedTuple((1,)),
+        "set-subclass": HookedSet([1]),
+        "string-subclass": HookedString("synthetic"),
+        "dict-key": {HookedKey(): 1},
+        "view-of-dict-key": MappingProxyType({HookedKey(): 1}),
+        "set-item": {HookedKey()},
+        "claimed-class": ClaimedClass(),
+        "metaclass": HookedType(),
+    }
 
 
 class ProjectRegistrationDraftTest(unittest.TestCase):
@@ -241,6 +345,29 @@ class ProjectRegistrationDraftTest(unittest.TestCase):
         )
         self.assertNotIn(_MARKER, rendered)
 
+    def test_values_with_caller_code_are_refused_without_running_it(self):
+        calls = []
+        for label in _hooked_values(calls):
+            for place in ("top-level", "nested"):
+                with self.subTest(value=label, place=place):
+                    value = _hooked_values(calls)[label]
+                    inputs = _synthetic_inputs()
+                    if place == "top-level":
+                        inputs["permissions"] = value
+                    else:
+                        inputs["permissions"]["merge"] = value
+                    # Building the values above may itself hash a key.
+                    calls.clear()
+                    self._assert_refused(inputs, "TRUST_SCHEMA_INVALID")
+                    self.assertEqual(calls, [])
+
+    def test_explicit_ci_trust_with_caller_code_is_refused(self):
+        calls = []
+        inputs = _synthetic_inputs()
+        inputs["ci_trust"] = _hooked_values(calls)["self-copying"]
+        self._assert_refused(inputs, "TRUST_SCHEMA_INVALID")
+        self.assertEqual(calls, [])
+
     def test_self_referencing_value_is_refused(self):
         inputs = _synthetic_inputs()
         cyclic = []
@@ -287,7 +414,7 @@ class ProjectRegistrationDraftTest(unittest.TestCase):
                 imported.add(node.module)
         self.assertEqual(
             imported,
-            {"__future__", "collections.abc", "copy", "typing", "llmtool.trust"},
+            {"__future__", "gc", "types", "typing", "llmtool.trust"},
         )
 
 
