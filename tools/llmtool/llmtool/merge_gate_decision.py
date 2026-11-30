@@ -9,6 +9,7 @@ MERGE_KINDS = frozenset({MERGE_KIND_AUTOMATIC, MERGE_KIND_MANUAL})
 EXECUTION_MODES = frozenset({'local', 'github', 'remote'})
 
 CHECK_STATE_PASSED = 'passed'
+TEST_OUTCOME_PASSED = 'passed'
 _BLOCKING_CHECK_CODES = {
     'failed': 'REQUIRED_CHECK_FAILED',
     'pending': 'REQUIRED_CHECK_PENDING',
@@ -31,8 +32,16 @@ class FormalPass:
 
 
 @dataclass(frozen=True)
+class TestOutcome:
+    """Recorded outcome for a single configured test in a required check."""
+
+    name: str
+    outcome: str
+
+
+@dataclass(frozen=True)
 class RequiredCheckEvidence:
-    """Evidence state (and optional bindings) for one required check."""
+    """Evidence state and required bindings for one required check."""
 
     name: str
     state: str
@@ -40,6 +49,8 @@ class RequiredCheckEvidence:
     head: Optional[str] = None
     expected_mode: Optional[str] = None
     recorded_mode: Optional[str] = None
+    selected_tests: Optional[Sequence[str]] = None
+    test_outcomes: Optional[Sequence[TestOutcome]] = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +106,56 @@ def _check_formal_pass(
     return None
 
 
+def _check_test_selection_and_outcomes(
+    selected_tests: object,
+    test_outcomes: object,
+) -> Optional[str]:
+    if selected_tests is None:
+        return 'REQUIRED_CHECK_MISSING'
+    if not isinstance(selected_tests, (tuple, list)):
+        return 'REQUIRED_CHECK_UNKNOWN'
+    if not selected_tests:
+        return 'REQUIRED_CHECK_MISSING'
+
+    selected_set: set = set()
+    for test_name in selected_tests:
+        if not _is_exact_nonempty_str(test_name):
+            return 'REQUIRED_CHECK_UNKNOWN'
+        if test_name in selected_set:
+            return 'REQUIRED_CHECK_MISMATCHED'
+        selected_set.add(test_name)
+
+    if test_outcomes is None:
+        return 'REQUIRED_CHECK_MISSING'
+    if not isinstance(test_outcomes, (tuple, list)):
+        return 'REQUIRED_CHECK_UNKNOWN'
+    if not test_outcomes:
+        return 'REQUIRED_CHECK_MISSING'
+
+    outcome_names: set = set()
+    for entry in test_outcomes:
+        if not isinstance(entry, TestOutcome):
+            return 'REQUIRED_CHECK_UNKNOWN'
+        if not _is_exact_nonempty_str(entry.name):
+            return 'REQUIRED_CHECK_UNKNOWN'
+        if entry.name in outcome_names:
+            return 'REQUIRED_CHECK_MISMATCHED'
+        outcome_names.add(entry.name)
+        if type(entry.outcome) is not str:
+            return 'REQUIRED_CHECK_UNKNOWN'
+        if entry.outcome != TEST_OUTCOME_PASSED:
+            if entry.outcome in _BLOCKING_CHECK_CODES:
+                return _BLOCKING_CHECK_CODES[entry.outcome]
+            if entry.outcome in ('error', 'skipped'):
+                return 'REQUIRED_CHECK_FAILED'
+            return 'REQUIRED_CHECK_UNKNOWN'
+
+    if outcome_names != selected_set:
+        return 'REQUIRED_CHECK_MISMATCHED'
+
+    return None
+
+
 def _check_single_required_check(
     item: object,
     seen_names: set,
@@ -114,35 +175,35 @@ def _check_single_required_check(
     if item.state != CHECK_STATE_PASSED:
         return _BLOCKING_CHECK_CODES.get(item.state, 'REQUIRED_CHECK_UNKNOWN')
 
-    if item.project is not None and (
+    if item.project is None:
+        return 'REQUIRED_CHECK_MISSING'
+    if (
         not _is_exact_nonempty_str(item.project)
         or item.project != target_project
     ):
         return 'REQUIRED_CHECK_MISMATCHED'
-    if item.head is not None and (
-        not _is_exact_nonempty_str(item.head)
-        or item.head != target_head
+
+    if item.head is None:
+        return 'REQUIRED_CHECK_MISSING'
+    if not _is_exact_nonempty_str(item.head) or item.head != target_head:
+        return 'REQUIRED_CHECK_MISMATCHED'
+
+    if item.expected_mode is None:
+        return 'REQUIRED_CHECK_MISSING'
+    if (
+        type(item.expected_mode) is not str
+        or item.expected_mode not in EXECUTION_MODES
+    ):
+        return 'REQUIRED_CHECK_UNKNOWN'
+    if (
+        type(item.recorded_mode) is not str
+        or item.recorded_mode != item.expected_mode
     ):
         return 'REQUIRED_CHECK_MISMATCHED'
 
-    if item.expected_mode is not None:
-        if (
-            type(item.expected_mode) is not str
-            or item.expected_mode not in EXECUTION_MODES
-        ):
-            return 'REQUIRED_CHECK_UNKNOWN'
-        if (
-            type(item.recorded_mode) is not str
-            or item.recorded_mode != item.expected_mode
-        ):
-            return 'REQUIRED_CHECK_MISMATCHED'
-    elif item.recorded_mode is not None and (
-        type(item.recorded_mode) is not str
-        or item.recorded_mode not in EXECUTION_MODES
-    ):
-        return 'REQUIRED_CHECK_UNKNOWN'
-
-    return None
+    return _check_test_selection_and_outcomes(
+        item.selected_tests, item.test_outcomes
+    )
 
 
 def _check_human_acceptance(
@@ -223,6 +284,14 @@ def decide_merge_gate(
 
     if merge_kind == MERGE_KIND_AUTOMATIC:
         return _refuse('NOT_TESTED_AUTO_MERGE_FORBIDDEN')
+
+    if required_checks:
+        return _refuse('NOT_TESTED_WITH_REQUIRED_CHECKS')
+
+    if not _is_exact_nonempty_str(not_tested.scope):
+        return _refuse('NOT_TESTED_SCOPE_MISSING')
+    if not _is_exact_nonempty_str(not_tested.reason):
+        return _refuse('NOT_TESTED_REASON_MISSING')
 
     acceptance_error = _check_human_acceptance(
         human_acceptance, project, head

@@ -10,6 +10,7 @@ from llmtool.merge_gate_decision import (
     MergeGateDecision,
     NotTestedStatus,
     RequiredCheckEvidence,
+    TestOutcome,
     decide_merge_gate,
 )
 
@@ -23,8 +24,15 @@ def _valid_pass(head=HEAD_A):
     return FormalPass(passed=True, head=head)
 
 
-def _passed_check(name='unit', project=PROJECT_A, head=HEAD_A,
-                  expected_mode='remote', recorded_mode='remote'):
+def _passed_check(
+    name='unit',
+    project=PROJECT_A,
+    head=HEAD_A,
+    expected_mode='remote',
+    recorded_mode='remote',
+    selected_tests=('test_one',),
+    test_outcomes=(TestOutcome(name='test_one', outcome='passed'),),
+):
     return RequiredCheckEvidence(
         name=name,
         state='passed',
@@ -32,6 +40,8 @@ def _passed_check(name='unit', project=PROJECT_A, head=HEAD_A,
         head=head,
         expected_mode=expected_mode,
         recorded_mode=recorded_mode,
+        selected_tests=selected_tests,
+        test_outcomes=test_outcomes,
     )
 
 
@@ -163,6 +173,113 @@ class RequiredCheckEvidenceTests(unittest.TestCase):
                     self.assertEqual(decision.code, expected_code)
                     self.assertNotIn(sample, repr(decision))
 
+    def test_missing_evidence_bindings_block_both_merges(self):
+        unbound_checks = (
+            (RequiredCheckEvidence(name='unit', state='passed'), 'REQUIRED_CHECK_MISSING'),
+            (_passed_check(project=None), 'REQUIRED_CHECK_MISSING'),
+            (_passed_check(head=None), 'REQUIRED_CHECK_MISSING'),
+            (_passed_check(expected_mode=None), 'REQUIRED_CHECK_MISSING'),
+            (_passed_check(selected_tests=None), 'REQUIRED_CHECK_MISSING'),
+            (_passed_check(selected_tests=()), 'REQUIRED_CHECK_MISSING'),
+            (_passed_check(test_outcomes=None), 'REQUIRED_CHECK_MISSING'),
+            (_passed_check(test_outcomes=()), 'REQUIRED_CHECK_MISSING'),
+        )
+        for bad_check, expected_code in unbound_checks:
+            for kind in (MERGE_KIND_AUTOMATIC, MERGE_KIND_MANUAL):
+                with self.subTest(kind=kind, bad_check=bad_check):
+                    decision = decide_merge_gate(
+                        merge_kind=kind,
+                        project=PROJECT_A,
+                        head=HEAD_A,
+                        formal_pass=_valid_pass(),
+                        required_checks=(bad_check,),
+                        not_tested=NotTestedStatus(active=False),
+                        human_acceptance=_valid_acceptance(),
+                    )
+                    self.assertFalse(decision.allowed)
+                    self.assertEqual(decision.code, expected_code)
+
+    def test_test_selection_and_outcome_mismatches_or_failures_block_both_merges(self):
+        cases = (
+            (
+                _passed_check(
+                    selected_tests=('test_one', 'test_two'),
+                    test_outcomes=(TestOutcome(name='test_one', outcome='passed'),),
+                ),
+                'REQUIRED_CHECK_MISMATCHED',
+                'test_two',
+            ),
+            (
+                _passed_check(
+                    selected_tests=('test_one',),
+                    test_outcomes=(
+                        TestOutcome(name='test_one', outcome='passed'),
+                        TestOutcome(name='test_extra', outcome='passed'),
+                    ),
+                ),
+                'REQUIRED_CHECK_MISMATCHED',
+                'test_extra',
+            ),
+            (
+                _passed_check(
+                    selected_tests=('test_dup', 'test_dup'),
+                    test_outcomes=(TestOutcome(name='test_dup', outcome='passed'),),
+                ),
+                'REQUIRED_CHECK_MISMATCHED',
+                'test_dup',
+            ),
+            (
+                _passed_check(
+                    selected_tests=('test_one',),
+                    test_outcomes=(
+                        TestOutcome(name='test_one', outcome='passed'),
+                        TestOutcome(name='test_one', outcome='passed'),
+                    ),
+                ),
+                'REQUIRED_CHECK_MISMATCHED',
+                'test_one',
+            ),
+            (
+                _passed_check(
+                    selected_tests=('test_one',),
+                    test_outcomes=(TestOutcome(name='test_one', outcome='failed'),),
+                ),
+                'REQUIRED_CHECK_FAILED',
+                'failed',
+            ),
+            (
+                _passed_check(
+                    selected_tests=('test_one',),
+                    test_outcomes=(TestOutcome(name='test_one', outcome='skipped'),),
+                ),
+                'REQUIRED_CHECK_FAILED',
+                'skipped',
+            ),
+            (
+                _passed_check(
+                    selected_tests=('test_one',),
+                    test_outcomes=(TestOutcome(name='test_one', outcome='bogus_result'),),
+                ),
+                'REQUIRED_CHECK_UNKNOWN',
+                'bogus_result',
+            ),
+        )
+        for bad_check, expected_code, sample in cases:
+            for kind in (MERGE_KIND_AUTOMATIC, MERGE_KIND_MANUAL):
+                with self.subTest(kind=kind, expected_code=expected_code, sample=sample):
+                    decision = decide_merge_gate(
+                        merge_kind=kind,
+                        project=PROJECT_A,
+                        head=HEAD_A,
+                        formal_pass=_valid_pass(),
+                        required_checks=(bad_check,),
+                        not_tested=NotTestedStatus(active=False),
+                        human_acceptance=_valid_acceptance(),
+                    )
+                    self.assertFalse(decision.allowed)
+                    self.assertEqual(decision.code, expected_code)
+                    self.assertNotIn(sample, repr(decision))
+
     def test_invalid_required_checks_container_or_duplicates_refused(self):
         for bad_checks, expected_code in (
             ('unit', 'REQUIRED_CHECKS_INVALID'),
@@ -241,8 +358,61 @@ class NotTestedAndAcceptanceTests(unittest.TestCase):
                     head=HEAD_A,
                     formal_pass=_valid_pass(),
                     required_checks=(),
-                    not_tested=NotTestedStatus(active=True),
+                    not_tested=NotTestedStatus(
+                        active=True,
+                        scope='docs',
+                        reason='zero automated checks configured',
+                    ),
                     human_acceptance=acceptance,
+                )
+                self.assertFalse(decision.allowed)
+                self.assertEqual(decision.code, expected_code)
+                if sample is not None:
+                    self.assertNotIn(sample, repr(decision))
+
+    def test_manual_not_tested_requires_scope_reason_and_zero_checks(self):
+        cases = (
+            (
+                (),
+                NotTestedStatus(active=True, scope=None, reason='zero checks'),
+                'NOT_TESTED_SCOPE_MISSING',
+                None,
+            ),
+            (
+                (),
+                NotTestedStatus(active=True, scope='  docs  ', reason='zero checks'),
+                'NOT_TESTED_SCOPE_MISSING',
+                'docs',
+            ),
+            (
+                (),
+                NotTestedStatus(active=True, scope='docs', reason=None),
+                'NOT_TESTED_REASON_MISSING',
+                None,
+            ),
+            (
+                (),
+                NotTestedStatus(active=True, scope='docs', reason=''),
+                'NOT_TESTED_REASON_MISSING',
+                None,
+            ),
+            (
+                (_passed_check(),),
+                NotTestedStatus(active=True, scope='docs', reason='zero checks'),
+                'NOT_TESTED_WITH_REQUIRED_CHECKS',
+                None,
+            ),
+        )
+        for checks, not_tested, expected_code, sample in cases:
+            with self.subTest(expected_code=expected_code, sample=sample):
+                decision = decide_merge_gate(
+                    merge_kind=MERGE_KIND_MANUAL,
+                    project=PROJECT_A,
+                    head=HEAD_A,
+                    formal_pass=_valid_pass(),
+                    required_checks=checks,
+                    not_tested=not_tested,
+                    human_acceptance=_valid_acceptance(),
                 )
                 self.assertFalse(decision.allowed)
                 self.assertEqual(decision.code, expected_code)
