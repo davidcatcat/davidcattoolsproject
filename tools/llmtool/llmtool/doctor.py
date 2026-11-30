@@ -288,7 +288,7 @@ def doctor_json_output():
         degraded = store['metadata'] == 'degraded'
         overall = 'not-ready'
         config_component = _component('config', 'CONFIG_INVALID', 'FAIL')
-    components = collect_doctor_components()
+    components = list(collect_doctor_components())
     if config_component is not None:
         components.append(config_component)
     any_fail = any(item['status'] == 'FAIL' for item in components)
