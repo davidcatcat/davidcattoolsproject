@@ -5,6 +5,7 @@ wizard still asks the user to confirm the target branch.
 """
 
 import re
+from collections.abc import Mapping
 
 # Registration design target branch rule: 1 to 200 characters, starts with
 # a letter or digit, then only letters, digits, dot, underscore, slash and
@@ -20,9 +21,10 @@ INVALID_BRANCH = 'invalid_target_branch'
 def suggest_target_branch(repository, branch_mapping):
     """Suggest the target branch from the parsed repository object.
 
-    ``repository`` is the parsed GitHub repository object (a mapping) and
-    ``branch_mapping`` is the mapping passed in. The suggestion is read
-    from ``repository['default_branch']``; ``branch_mapping`` is not the
+    ``repository`` is the parsed GitHub repository object and
+    ``branch_mapping`` is the mapping passed in; both are accepted as
+    ``collections.abc.Mapping`` instances. The suggestion is read from
+    ``repository['default_branch']``; ``branch_mapping`` is not the
     source of the value. When that value is a string of 1 to 200
     characters that starts with a letter or digit, then contains only
     letters, digits, dot, underscore, slash and hyphen; contains no two
@@ -31,9 +33,9 @@ def suggest_target_branch(repository, branch_mapping):
     branch rule), the value is returned. Otherwise the fixed refusal code
     ``INVALID_BRANCH`` is returned; it never shows a value.
     """
-    if not isinstance(repository, dict):
+    if not isinstance(repository, Mapping):
         return INVALID_BRANCH
-    if not isinstance(branch_mapping, dict):
+    if not isinstance(branch_mapping, Mapping):
         return INVALID_BRANCH
     if 'default_branch' not in repository:
         return INVALID_BRANCH

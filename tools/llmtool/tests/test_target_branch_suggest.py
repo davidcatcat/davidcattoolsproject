@@ -6,6 +6,7 @@ fixed code, which never shows the refused value.
 """
 
 import unittest
+from types import MappingProxyType
 
 from llmtool.target_branch_suggest import (INVALID_BRANCH,
                                            suggest_target_branch)
@@ -24,16 +25,27 @@ class TargetBranchSuggestTest(unittest.TestCase):
                 repository = {'full_name': 'example/example',
                               'id': 1,
                               'default_branch': branch}
-                self.assertEqual(suggest_target_branch(repository, {}),
-                                 branch)
-                self.assertEqual(suggest_target_branch(repository, _OTHER),
-                                 branch)
+                for mapping in ({}, _OTHER, MappingProxyType({})):
+                    self.assertEqual(
+                        suggest_target_branch(repository, mapping), branch)
 
     def test_boundary_length_200_is_suggested(self):
         branch = 'a' * 200
         self.assertEqual(suggest_target_branch({'default_branch': branch},
                                                {}),
                          branch)
+
+    def test_mapping_inputs_are_accepted(self):
+        self.assertEqual(suggest_target_branch(
+            {'default_branch': 'main'}, MappingProxyType({})),
+            'main')
+        self.assertEqual(suggest_target_branch(
+            {'default_branch': 'main'},
+            MappingProxyType({'default_branch': 'other'})),
+            'main')
+        self.assertEqual(suggest_target_branch(
+            MappingProxyType({'default_branch': 'release/2.0'}), {}),
+            'release/2.0')
 
     def test_differing_repository_inputs_give_their_own_branch(self):
         self.assertEqual(
