@@ -1,0 +1,297 @@
+# A13 version 1 install and first-run guide
+
+**Status: DRAFT. Not published. Nothing in this note is released.**
+
+This is a first draft only. It describes proposed version 1 behaviour from the
+design notes below. No npm package, install, Python probe, command run, or
+publication has occurred, and the read design notes do not establish that any
+command in this guide exists yet. The npm package name is shown only as
+`<PACKAGE_NAME>`; the real name is an Owner release decision. `llmtool` below
+is the CLI command name used by the proposed design, not the npm package name.
+
+Sources read for this draft:
+
+| Source | Used for |
+|---|---|
+| [A13 npm launcher design](../design/a13-npm-launcher-design.md) | Python discovery, launcher responsibilities, install record, pack layout, non-claims |
+| [A13.1 registration and trust design](../design/a13-1-registration-trust-design.md) | Project registration, confirmation, trust and policy, refusal names in that design |
+| [A13.0 test execution modes](../design/a13-test-execution-modes.md) | `NOT_TESTED`, validation checks, merge gates |
+| [llmtool ROADMAP](../../tools/llmtool/ROADMAP.md) | A13.4 doctor diagnostics, platform target, publication boundary |
+
+The design notes are proposed. Statements below cite the design section that
+supports them; where the read set does not settle a value, this guide says
+UNKNOWN instead of guessing.
+
+## What version 1 does not include
+
+- **No native Windows support.** Native Windows remains deferred
+  (ROADMAP, A13.4 milestone row; npm launcher design §3 lists a Windows
+  `py -3` question as open, not as shipped support).
+- **No bundled Python runtime.** There is no embedded interpreter, vendored
+  Python distribution, or runtime download during install or first run
+  (npm launcher design §1, §3, §7).
+- **No installer.** npm's own package install is the only install step. There
+  is no separate setup program, runtime provisioning step, or generated Python
+  environment; the launcher does not create state, policy, route files, or
+  shell configuration (npm launcher design §1, §2, §3, §7).
+- **No public publication implied.** Publishing, dist-tags, package-name
+  availability, provenance, and release approval need separate Owner
+  authorization and verification (npm launcher design §7; ROADMAP, A13.4
+  milestone row).
+- **No external-write authority from registration.** Registration, a trust
+  file, or a policy value never authorizes a real write to an external
+  repository or to GitHub; that needs separate Owner authorization
+  (A13.1 design §1).
+
+## Before you start
+
+Planned design targets are macOS (Intel and ARM) and Linux x86_64 and ARM64;
+Windows is deferred (ROADMAP, A13.4 milestone row). This guide makes no
+support claim for an untested platform, and macOS filesystem and ACL
+behaviour is unverified (A13.1 design O12).
+
+You need:
+
+- Python 3.9 or newer, available to the launcher (npm launcher design §3).
+- npm, because npm install is the only install step (npm launcher design §1,
+  §3, §5).
+- A GitHub identity and repository you are authorized to register
+  (A13.1 design §3.2, §4.2).
+
+## Step 1: Confirm Python 3.9 or newer
+
+```sh
+python3 --version
+```
+
+**What you see:** a version line such as `Python 3.9.x` or newer. The launcher
+qualifies a candidate only when a probe reports major version 3 and minor
+version at least 9; the first qualifying candidate is used (npm launcher design
+§3).
+
+**Refusals:** these names come from the launcher, not from `python3 --version`
+itself.
+
+- `LLMTOOL_PYTHON_NOT_FOUND` — install Python 3.9 or newer and make `python3`
+  available on `PATH`. The launcher refuses when no candidate qualifies and
+  does not install or upgrade Python (npm launcher design §3).
+- `LLMTOOL_PYTHON_INVALID` — `LLMTOOL_PYTHON` is set but is not an absolute
+  path to a usable Python 3.9 or newer; fix it or unset it. The design calls
+  for an explicit user override without naming the variable; this draft uses
+  the name `LLMTOOL_PYTHON` from the Task's fixed refusal set, and the exact
+  candidate order is open there (npm launcher design §3).
+
+## Step 2: Install the npm package
+
+```sh
+npm install '<PACKAGE_NAME>'
+```
+
+**Before you run this:** this is a template, not a command to run unchanged.
+Replace `<PACKAGE_NAME>` with the published package name; that name is UNKNOWN
+until an Owner release decision, so the command cannot be used literally as
+written now (npm launcher design §7; ROADMAP, A13.4 milestone row). The install
+scope is also UNKNOWN: the design proposes npm's own package install as the only
+install step and a launcher entry point under the package `bin`, but it does not
+say whether that install is global or project-local (npm launcher design §2, §5,
+§7). Because of that, the command that starts the CLI after install is UNKNOWN
+too. This guide therefore writes the CLI invocation as the unresolved template
+`<LLMTOOL_CLI>` in later steps; a bare `llmtool` command is not established by
+the read design set (npm launcher design §2, §5).
+
+**What you see:** npm's own install output; the design does not define its exact
+text (UNKNOWN). The npm install is expected to write one per-user record that
+identifies the installed artifact; the exact filename is UNKNOWN, and installed
+mode is not selected by a missing `.git` directory or a path guess (npm
+launcher design §4).
+
+**Refusals** (from the proposed install record, npm launcher design §4):
+
+- `ARTIFACT_RECORD_MISSING` — the per-user install record is missing.
+- `ARTIFACT_RECORD_UNREADABLE` — the record cannot be read.
+- `ARTIFACT_IDENTITY_MISMATCH` — the recorded identity does not match the
+  running artifact.
+
+A missing record, unreadable record, or mismatch fails closed and is never
+treated as fresh, approved, or equivalent to a source checkout (npm launcher
+design §4). How the observed identity is supplied for a running package is
+UNKNOWN (npm launcher design §4).
+
+## Step 3: Set `LLMTOOL_PYTHON` when needed
+
+Use an absolute path to a Python 3.9 or newer interpreter:
+
+```sh
+export LLMTOOL_PYTHON=/absolute/path/to/python3
+```
+
+**What you see:** setting the variable produces no launcher output. The design
+describes candidates from an explicit user override and the usual `PATH` names,
+but leaves the exact candidate order and whether the override outranks every
+`PATH` entry open (npm launcher design §3). The launcher prints no interpreter
+path or environment dump, only a fixed refusal name (npm launcher design §2).
+
+**Refusals:**
+
+- `LLMTOOL_PYTHON_INVALID` — `LLMTOOL_PYTHON` is not an absolute path to a
+  usable Python 3.9 or newer; fix or unset it.
+- `LLMTOOL_PYTHON_NOT_FOUND` — install Python 3.9 or newer and make `python3`
+  available on `PATH`.
+
+## Step 4: Run `llmtool doctor`
+
+**Command (unresolved template):**
+
+```sh
+<LLMTOOL_CLI> doctor
+```
+
+`<LLMTOOL_CLI>` stands for the CLI invocation left UNKNOWN in Step 2; the
+design does not establish that a bare `llmtool` command is available on `PATH`
+after install (npm launcher design §2, §5). Treat this step as a template until
+the install scope and invocation are decided.
+
+**What you see:** proposed version, configuration, project-registration, and
+doctor diagnostics (ROADMAP, A13.4 milestone row). The exact output format is
+UNKNOWN; the read set does not define it. Doctor is a planned diagnostic, not
+a released command.
+
+**Refusals:**
+
+- `LLMTOOL_PYTHON_INVALID` — `LLMTOOL_PYTHON` is not an absolute path to a
+  usable Python 3.9 or newer; fix or unset it.
+- `LLMTOOL_PYTHON_NOT_FOUND` — install Python 3.9 or newer and make `python3`
+  available on `PATH`.
+- `LLMTOOL_CORE_MISSING` — the installed package is incomplete; reinstall.
+  The launcher refuses when the packed Python core is missing rather than
+  falling back to a different package copy (npm launcher design §2).
+- `LLMTOOL_PYTHON_DEPENDENCY_MISSING` — the bundled dependency could not be
+  loaded; reinstall. The design requires a missing required dependency to fail
+  closed with a fixed refusal name and forbids working around it by bundling a
+  different interpreter or environment (npm launcher design §5); the exact
+  name and the dependency-provisioning mechanism are UNKNOWN in the read
+  design set.
+
+## Step 5: Run `llmtool setup`, or use the separate steps
+
+**Command (unresolved template):**
+
+```sh
+<LLMTOOL_CLI> setup
+```
+
+As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2.
+
+**What you see:** UNKNOWN. The read design notes do not define a `setup`
+command, its options, or its output. If it is unavailable, use the separate
+steps in this guide instead (Step 6 onward); the proposed registration command
+in A13.1 design §2.4 is the recorded path.
+
+**Refusals:**
+
+- `LLMTOOL_CORE_MISSING` — the installed package is incomplete; reinstall.
+- `LLMTOOL_PYTHON_DEPENDENCY_MISSING` — the bundled dependency could not be
+  loaded; reinstall.
+
+## Step 6: Register a project
+
+**Command (unresolved template):**
+
+```sh
+<LLMTOOL_CLI> project register <key>
+```
+
+As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2. The
+command name `project register` is itself proposed by the design (A13.1 design
+§2.4); it is not a released command.
+
+**What you see:** prompts for explicit trust values, then the proposed trust
+file, then a requirement for explicit confirmation (A13.1 design §2.4). A
+project key must fully match `[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?` and the
+raw input is never trimmed or rewritten (A13.1 design §2.1). Registration
+writes only under `<home>/.config/llmtool`; the three roots must already exist
+(A13.1 design §2.4). Read-only discovery may suggest a value, but repository
+content cannot set or approve one (A13.1 design §2.4).
+
+**Refusals:** registration has its own proposed codes in A13.1 design §6.1–6.4,
+including `PROJECT_KEY_INVALID` (the key fails the project-key syntax),
+`PROJECT_INPUT_REQUIRED` (a required value or the confirmation is absent), and
+`PROJECT_LEGACY_MIGRATION_REQUIRED` (ordinary registration targets or overlaps
+the unmigrated legacy repository). The four startup names in Step 4 still apply
+if the launcher cannot start the core.
+
+## Step 7: Grant consent interactively
+
+**Command:** the confirmation prompt from the Step 6 template
+(`<LLMTOOL_CLI> project register <key>`); there is no separate design-defined
+consent command. The invocation form remains the unresolved template from
+Step 2.
+
+**What you see:** the proposed trust file, including the requested
+`permissions`, followed by a prompt that requires explicit confirmation
+(A13.1 design §2.4, step 4; §4.2). The design's example shows each permission
+as `false` as a placeholder; only `true` permits that class of operation, and
+permissions are an upper bound rather than authorization for an external write
+(A13.1 design §4.2, §4.3, §1).
+
+**Refusal:** `PROJECT_INPUT_REQUIRED` — a required new value or the
+confirmation is absent (A13.1 design §6.4).
+
+## First run when no checks are configured (NOT_TESTED)
+
+This is an outcome, not a separate numbered command step. A project may be
+configured with an empty `checks` list (A13.1 design §4.2, §4.3; A13.0
+test-execution-modes note, "Execution modes" and "Manual acceptance, no-test
+path, and merge gates"). The read designs record `NOT_TESTED` as the outcome of
+a validation run for such a project; they do not define a separate command that
+produces it, and the validation-run command name is not fixed by the read
+design set (A13.1 design §4.2, §4.3; A13.0 test-execution-modes note, "No-test
+path"). A validation run is still required to record that outcome; the read
+designs do not define its command name or invocation, so that command is
+UNKNOWN. There is no separate `llmtool` subcommand for this path in the read
+design set, and this guide does not claim that no validation run is needed.
+
+**What you see:** a `NOT_TESTED` record with scope and reason, never an
+automated `PASS` (A13.0 test-execution-modes note, "No-test path"). Automatic
+merge of a `NOT_TESTED` revision is prohibited; a manual merge through llmtool
+needs separately recorded explicit authorized human acceptance for that exact
+project and head, independent formal PASS, and all applicable mandatory checks
+(A13.0 test-execution-modes note, "Merging `NOT_TESTED`"; A13.1 design §4.3).
+
+This is a gate, not a refusal: empty checks do not mean the revision passed.
+
+## The four fixed refusal names
+
+These are the four fixed names this draft must use. The read design notes
+require fixed refusal names and define the refusal conditions, but they do not
+print these four strings; the exact wording is therefore UNKNOWN in the read
+design set and is recorded here from the Task's fixed set.
+
+| Name | Meaning | Where it can appear |
+|---|---|---|
+| `LLMTOOL_PYTHON_INVALID` | `LLMTOOL_PYTHON` is not an absolute path to a usable Python 3.9 or newer; fix or unset it. | Steps 1, 3, 4 |
+| `LLMTOOL_PYTHON_NOT_FOUND` | Install Python 3.9 or newer and make `python3` available on `PATH`. | Steps 1, 3, 4 |
+| `LLMTOOL_CORE_MISSING` | The installed package is incomplete; reinstall. | Steps 4, 5 |
+| `LLMTOOL_PYTHON_DEPENDENCY_MISSING` | The bundled dependency could not be loaded; reinstall. | Steps 4, 5 |
+
+## UNKNOWN and open items
+
+- `<PACKAGE_NAME>`: the npm package name is an Owner release decision
+  (npm launcher design §7; ROADMAP, A13.4 milestone row).
+- The exact `npm install` scope (global or project-local), the resulting CLI
+  invocation, and the install record filename: UNKNOWN (npm launcher design
+  §2, §4, §5); Steps 4–7 use `<LLMTOOL_CLI>` as an unresolved template for that
+  invocation.
+- The source of the observed artifact identity for a running package: UNKNOWN
+  (npm launcher design §4).
+- The exact `LLMTOOL_PYTHON` override precedence and candidate order: open
+  (npm launcher design §3).
+- The validation-run command that records `NOT_TESTED` for an empty `checks`
+  list: UNKNOWN (A13.1 design §4.2, §4.3; A13.0 test-execution-modes note,
+  "No-test path").
+- The `llmtool setup` command and `llmtool doctor` output: UNKNOWN in the read
+  design set; doctor is only named as planned A13.4 diagnostics.
+- How a clean user Python obtains the core's declared runtime dependencies,
+  and the fixed dependency-refusal name: open (npm launcher design §5).
+- Native Windows support, bundled Python, and an installer: not supported in
+  version 1 (npm launcher design §1, §3, §7; ROADMAP, A13.4 milestone row).
