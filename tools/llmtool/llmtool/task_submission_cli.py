@@ -2197,8 +2197,16 @@ def _review_prompt_authoring_family(developer):
                 _REVIEW_PROMPT_FAMILY_NAME.match(recorded) is not None):
             return recorded
         derived = task_completion._reviewer_author_family(developer)
-        # 'other' is the placeholder for a model of no determinable family.
-        if (type(derived) is str and derived.upper() not in ('UNKNOWN', 'OTHER') and
+        if type(derived) is str and derived.upper() == 'OTHER':
+            # 'other' only says the family is neither claude nor codex; the
+            # recorded model, when it names a known family, gives that name.
+            from .developer_routes import MODEL_FAMILY_UNKNOWN, model_family
+            named = model_family(developer.get('model'))
+            if (type(named) is str and named != MODEL_FAMILY_UNKNOWN and
+                    named.upper() not in ('UNKNOWN', 'OTHER') and
+                    _REVIEW_PROMPT_FAMILY_NAME.match(named) is not None):
+                return named
+        elif (type(derived) is str and derived.upper() != 'UNKNOWN' and
                 _REVIEW_PROMPT_FAMILY_NAME.match(derived) is not None):
             return derived
     except Exception:

@@ -129,6 +129,24 @@ class ReviewModelFamilyPromptTests(unittest.TestCase):
                 self.assertIn(REVIEWER + 'codex', lines)
                 self.assertNotIn(AUTHORING + 'claude', lines)
 
+    def test_recorded_model_of_another_known_family_is_named_without_provenance(self):
+        cases = (('opencode', 'gemini-2.5-pro', 'gemini'),
+                 ('agy', 'gemini-2.5-pro', 'gemini'),
+                 ('opencode', 'deepseek-v3', 'deepseek'),
+                 ('opencode', 'qwen3-coder', 'qwen'))
+        for profile, model, family in cases:
+            with self.subTest(profile=profile, model=model):
+                developer = {'provider_profile': profile, 'model': model}
+                for identity in ('codex-reviewer', 'claude-reviewer', 'agy-reviewer'):
+                    lines = self.render(developer, identity)
+                    self.assertEqual([line for line in lines if line.startswith(AUTHORING)],
+                                     [AUTHORING + family])
+
+    def test_recorded_model_of_no_known_family_stays_unknown(self):
+        developer = {'provider_profile': 'opencode', 'model': 'mystery-model-1'}
+        lines = self.render(developer, 'codex-reviewer')
+        self.assertIn(AUTHORING + 'UNKNOWN', lines)
+
     def test_authoring_family_unknown_when_the_lookup_raises(self):
         developer = {'provider_profile': 'claude'}
         with patch.object(task_completion, '_reviewer_author_family',
