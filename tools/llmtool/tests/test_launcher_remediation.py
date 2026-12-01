@@ -1,9 +1,17 @@
 """Tests for llmtool.launcher_remediation.remediation_line.
 
-Each known launcher refusal code maps to one plain-English remediation
-line under 120 characters that names no path, no found version and no
-environment value. Any other code and any non-string input refuse with a
-fixed code. The mapping is pure: no I/O, no environment read.
+Every refusal code of the npm launcher maps to exactly the line the
+launcher prints, so the remediation and the launcher never drift. The
+Python launcher adds LLMTOOL_PYTHON_DEPENDENCY_MISSING with its own
+line. Every line stays under 120 characters and names no path, no found
+version and no environment value. Any other code and any non-string
+input refuse with a fixed code. The mapping is pure: no I/O, no
+environment read.
+
+One test reads tools/llmtool/npm/bin/llmtool.js, extracts its refusal
+table and fails on any launcher code the remediation module lacks or any
+line that differs. A missing or unparsable launcher file fails the test,
+never skips it.
 
 Issue #2793 ties the floor into the tests: every remediation line that
 names a Python version must name exactly the requires-python floor of the
@@ -24,6 +32,12 @@ from llmtool import launcher_remediation
 # to this tests/ directory.
 _PYPROJECT = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), os.pardir, 'pyproject.toml')
+# The npm launcher whose refusal table the remediation module must match
+# character for character (read relative to this tests/ directory, the
+# same way the floor test reads pyproject.toml).
+_LAUNCHER = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    os.pardir, 'npm', 'bin', 'llmtool.js')
 # A table header such as [project] starts at column 0; a key line names
 # its bare key first, so requires-python never matches a prefixed key.
 _SECTION_RE = re.compile(r'^\[(\S+)\]\s*$')
@@ -86,16 +100,17 @@ def _pyproject_floor_version(lines=None):
 
 
 LINES = {
+    # Exactly the lines of the npm launcher's refusal table
+    # (tools/llmtool/npm/bin/llmtool.js); the launcher sync test below
+    # keeps the two in lockstep.
     'LLMTOOL_PYTHON_INVALID': (
-        'LLMTOOL_PYTHON is not an absolute path to a usable Python 3.9 or '
-        'newer; fix it or unset it.'
+        'Set LLMTOOL_PYTHON to the absolute path of Python 3.9 or newer, '
+        'or unset it.'
     ),
-    'LLMTOOL_PYTHON_NOT_FOUND': (
-        'Install Python 3.9 or newer and make python3 available on PATH.'
-    ),
-    'LLMTOOL_CORE_MISSING': (
-        'The installed llmtool package is incomplete; reinstall llmtool.'
-    ),
+    'LLMTOOL_PYTHON_NOT_FOUND': 'Install Python 3.9 or newer.',
+    'LLMTOOL_CORE_MISSING': 'Reinstall the llmtool package.',
+    'LLMTOOL_LAUNCH_FAILED': 'The llmtool core could not be started.',
+    # Python-only code; keeps its own line, not the launcher's.
     'LLMTOOL_PYTHON_DEPENDENCY_MISSING': (
         'A bundled dependency could not be loaded; reinstall llmtool.'
     ),
@@ -107,6 +122,39 @@ class LauncherRemediationTest(unittest.TestCase):
         for code, line in LINES.items():
             self.assertEqual(launcher_remediation.remediation_line(code),
                              line, code)
+
+    def test_remediation_matches_the_npm_launcher_refusal_table(self):
+        # Every code the npm launcher prints is in the remediation module
+        # with exactly the launcher's line, character for character. A
+        # missing or unparsable launcher file fails here; nothing skips.
+        if not os.path.isfile(_LAUNCHER):
+            self.fail(
+                'the npm launcher is not found at %r; the sync test must '
+                'fail, never skip' % _LAUNCHER)
+        with open(_LAUNCHER, 'r', encoding='utf-8') as handle:
+            source = handle.read()
+        table = re.search(r'^const\s+REFUSALS\s*=\s*\{(.*)\};\s*$',
+                          source, re.M | re.S)
+        if table is None:
+            self.fail(
+                'the REFUSALS table cannot be extracted from %r; the sync '
+                'test must fail, never skip' % _LAUNCHER)
+        pairs = re.findall(
+            r'([A-Z][A-Z0-9_]*)\s*:\s*\n?\s*\'((?:[^\'\\]|\\.)*)\'',
+            table.group(1))
+        if not pairs:
+            self.fail(
+                'no refusal entries can be extracted from the REFUSALS '
+                'table in %r; the sync test must fail, never skip'
+                % _LAUNCHER)
+        for code, line in pairs:
+            self.assertIn(code, LINES,
+                          'the npm launcher prints refusal %r but the '
+                          'remediation module has no line for it' % code)
+            self.assertEqual(launcher_remediation.remediation_line(code),
+                             line,
+                             'the remediation line for %r differs from '
+                             'the line the npm launcher prints' % code)
 
     def test_lines_are_under_120_characters(self):
         for code, line in LINES.items():
