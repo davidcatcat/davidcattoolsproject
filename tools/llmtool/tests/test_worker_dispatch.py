@@ -117,6 +117,8 @@ class WorkerDispatchTests(unittest.TestCase):
                 # Control: the flipped file is a real refusal when it is the policy read.
                 with patch.object(worker_dispatch, '_POLICY_PATH', live), \
                         patch.object(worker_dispatch, '_DEFAULT_POLICY_PATH', live), \
+                        patch.object(worker_dispatch, '_checkout_policy_path',
+                                     return_value=live), \
                         patch.object(worker_dispatch, '_policy_candidates', return_value=[live]):
                     self.assertEqual(worker_dispatch.evaluate(key).reason_code, 'OWNER_PAUSED')
                 with patch.object(worker_dispatch, '_DEFAULT_POLICY_PATH', live), \

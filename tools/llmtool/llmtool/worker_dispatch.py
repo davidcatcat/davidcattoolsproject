@@ -80,6 +80,39 @@ def _user_policy_path():
     return Path(directory) / 'worker-dispatch.json'
 
 
+def _installed_layout():
+    """True only when this module is positively an installed copy.
+
+    The fact is the module's own location: its package directory is `llmtool`
+    directly under the interpreter's purelib or platlib directory. It does not
+    look at any policy file. Anything that cannot be decided (a sysconfig error,
+    an unusable path) and any other place, including an editable install that
+    runs from the source tree, counts as the source checkout (fail closed).
+    """
+    try:
+        package_dir = Path(os.path.realpath(Path(__file__).resolve().parent))
+        for name in ('purelib', 'platlib'):
+            root = sysconfig.get_path(name)
+            if (type(root) is str and root and
+                    Path(os.path.realpath(root)) / 'llmtool' == package_dir):
+                return True
+    except Exception:  # undecidable layout: fail closed as a source checkout
+        return False
+    return False
+
+
+def _checkout_policy_path():
+    """Return the source-checkout policy path, or None for an installed layout.
+
+    In this repository that file is the sole source of Owner dispatch authority;
+    a per-user file is only ever admitted beside an identical copy of it.
+    """
+    if _installed_layout():
+        return None
+    module = Path(__file__).resolve()
+    return Path(os.path.abspath(module.parent.parent / 'worker-dispatch.json'))
+
+
 def _policy_candidates():
     """List policy locations for this actual module layout, in authority order."""
     module = Path(__file__).resolve()
@@ -292,7 +325,15 @@ def evaluate(worker_key, owner_assignment_ref=None, task_id=None):
     digest = None
     path = _POLICY_PATH
     try:
-        raw = _read_policy_file(path)
+        # In the source-checkout layout the checkout policy must exist on every
+        # call, whichever file was selected; a per-user file never stands in for
+        # it. An installed layout has no checkout policy, so a valid per-user
+        # file may decide alone there.
+        checkout = _checkout_policy_path() if path == _DEFAULT_POLICY_PATH else None
+        checkout_raw = _read_policy_file(checkout) if checkout is not None else None
+        raw = checkout_raw if checkout == path else _read_policy_file(path)
+        if checkout_raw is not None and checkout_raw != raw:
+            return PolicyDecision(worker_key, False, 'WORKER_POLICY_AMBIGUOUS', None)
         # A per-user file, the source copy and an installed data-file copy can
         # exist together. The first one is read; any copy that differs from it
         # fails closed. With no per-user file, the source policy comes first and
