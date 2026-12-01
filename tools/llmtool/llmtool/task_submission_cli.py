@@ -2180,7 +2180,8 @@ def _review_write_paths_line(task):
     """Return the reviewed Task's authorized write paths as one data line (#3201).
 
     The list is the one the PM assignment recorded on the Task's Developer
-    binding. When it is absent, malformed or too large, the line says UNKNOWN.
+    binding. When it is absent, malformed (not a list of distinct non-empty
+    text entries) or too large, the line says UNKNOWN.
     A path the text screen refuses is not converted to UNKNOWN: the LLMToolError
     propagates and the caller refuses the prompt.
     """
@@ -2188,6 +2189,7 @@ def _review_write_paths_line(task):
     paths = developer.get('write_paths') if type(developer) is dict else None
     unknown = 'Authorized write paths: UNKNOWN'
     if (type(paths) is not list or not 1 <= len(paths) <= DEVELOPER_TASK_MAX_PATHS or
+            not all(type(path) is str and path.strip() for path in paths) or
             len(set(paths)) != len(paths)):
         return unknown
     for path in paths:
