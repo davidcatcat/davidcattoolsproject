@@ -73,7 +73,8 @@ class BuildManifestTests(_TreeTestCase):
 
     def test_invalid_paths_are_refused(self):
         for paths in (['../outside'], ['/absolute'], ['a/../b'], ['a//b'],
-                      [''], ['C:/windows'], ['a\\b'], [None], 'not-a-list'):
+                      [''], ['C:/windows'], ['a\\b'], ['\ud800'], [None],
+                      'not-a-list'):
             with self.subTest(paths=paths):
                 self.assertEqual(m.build_manifest(self.root, paths),
                                  m.ARTIFACT_MANIFEST_PATH_INVALID
@@ -241,6 +242,10 @@ class VerifyManifestTests(_TreeTestCase):
             {'path': '../a.txt', 'sha256': 'a' * 64, 'size': 5},
         ], sort_keys=True, separators=(',', ':')).encode('utf-8')
         self.assertEqual(m.verify_manifest(self.root, manifest),
+                         m.ARTIFACT_MANIFEST_PATH_INVALID)
+        surrogate = (b'[{"path":"\\ud800","sha256":"' + b'a' * 64
+                     + b'","size":5}]')
+        self.assertEqual(m.verify_manifest(self.root, surrogate),
                          m.ARTIFACT_MANIFEST_PATH_INVALID)
 
     def test_duplicate_manifest_path_is_refused(self):

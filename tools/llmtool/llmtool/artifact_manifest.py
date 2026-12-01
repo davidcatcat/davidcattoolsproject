@@ -49,6 +49,10 @@ def _validated_paths(relative_paths):
     for relative in relative_paths:
         if type(relative) is not str or not relative or '\x00' in relative:
             return ARTIFACT_MANIFEST_PATH_INVALID
+        try:
+            relative.encode('utf-8')
+        except UnicodeEncodeError:
+            return ARTIFACT_MANIFEST_PATH_INVALID
         if relative.startswith('/') or '\\' in relative:
             return ARTIFACT_MANIFEST_PATH_INVALID
         if relative[1:2] == ':':
