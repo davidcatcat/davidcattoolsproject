@@ -26,11 +26,13 @@ MANUAL_ACCEPTANCE_UNAUTHORIZED = "MANUAL_ACCEPTANCE_UNAUTHORIZED"
 MANUAL_ACCEPTANCE_HOME_INVALID = "MANUAL_ACCEPTANCE_HOME_INVALID"
 MANUAL_ACCEPTANCE_CONFIG_DIR_INVALID = "MANUAL_ACCEPTANCE_CONFIG_DIR_INVALID"
 MANUAL_ACCEPTANCE_DIRECTORY_UNSAFE = "MANUAL_ACCEPTANCE_DIRECTORY_UNSAFE"
+MANUAL_ACCEPTANCE_FILE_UNSAFE = "MANUAL_ACCEPTANCE_FILE_UNSAFE"
 MANUAL_ACCEPTANCE_SYMLINK = "MANUAL_ACCEPTANCE_SYMLINK"
 MANUAL_ACCEPTANCE_OVERSIZED = "MANUAL_ACCEPTANCE_OVERSIZED"
 MANUAL_ACCEPTANCE_MALFORMED = "MANUAL_ACCEPTANCE_MALFORMED"
 MANUAL_ACCEPTANCE_MISMATCHED = "MANUAL_ACCEPTANCE_MISMATCHED"
 MANUAL_ACCEPTANCE_WRITE_FAILED = "MANUAL_ACCEPTANCE_WRITE_FAILED"
+MANUAL_ACCEPTANCE_REMOVE_FAILED = "MANUAL_ACCEPTANCE_REMOVE_FAILED"
 
 _HEAD_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _RECORD_FIELDS = frozenset({"project", "head", "accepted", "authorized"})
@@ -201,7 +203,7 @@ def _check_existing_storage_tree(config_dir: Path, project: str) -> Optional[Pat
     project_dir = acceptances_dir / project
     for directory in (config_dir, acceptances_dir, project_dir):
         try:
-            _check_existing_directory(directory, require_owner_only=False)
+            _check_existing_directory(directory, require_owner_only=True)
         except FileNotFoundError:
             return None
     return project_dir
@@ -289,6 +291,8 @@ def load_manual_acceptance(
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise ManualAcceptanceStoreError(MANUAL_ACCEPTANCE_MALFORMED)
+        if info.st_uid != os.geteuid() or (stat.S_IMODE(info.st_mode) & 0o077) != 0:
+            raise ManualAcceptanceStoreError(MANUAL_ACCEPTANCE_FILE_UNSAFE)
         if info.st_size > MAX_RECORD_BYTES:
             raise ManualAcceptanceStoreError(MANUAL_ACCEPTANCE_OVERSIZED)
         with os.fdopen(descriptor, "rb", closefd=True) as stream:
@@ -368,6 +372,10 @@ def remove_manual_acceptance(
         os.unlink(target)
     except FileNotFoundError:
         return None
+    except OSError:
+        raise ManualAcceptanceStoreError(
+            MANUAL_ACCEPTANCE_REMOVE_FAILED
+        ) from None
     return None
 
 
@@ -375,6 +383,7 @@ __all__ = [
     "ACCEPTANCES_DIRNAME",
     "MANUAL_ACCEPTANCE_CONFIG_DIR_INVALID",
     "MANUAL_ACCEPTANCE_DIRECTORY_UNSAFE",
+    "MANUAL_ACCEPTANCE_FILE_UNSAFE",
     "MANUAL_ACCEPTANCE_HEAD_INVALID",
     "MANUAL_ACCEPTANCE_HOME_INVALID",
     "MANUAL_ACCEPTANCE_MALFORMED",
@@ -383,6 +392,7 @@ __all__ = [
     "MANUAL_ACCEPTANCE_OVERSIZED",
     "MANUAL_ACCEPTANCE_PROJECT_INVALID",
     "MANUAL_ACCEPTANCE_RECORD_INVALID",
+    "MANUAL_ACCEPTANCE_REMOVE_FAILED",
     "MANUAL_ACCEPTANCE_SYMLINK",
     "MANUAL_ACCEPTANCE_UNAUTHORIZED",
     "MANUAL_ACCEPTANCE_WRITE_FAILED",

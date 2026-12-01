@@ -342,6 +342,120 @@ class ManualAcceptanceStoreTest(unittest.TestCase):
                 forbidden=("relative/dir", PROJECT, HEAD),
             )
 
+    def test_load_and_remove_refuse_non_private_storage_directories(self):
+        record = HumanAcceptance(
+            accepted=True,
+            project=PROJECT,
+            head=HEAD,
+            authorized=True,
+        )
+        target = store.save_manual_acceptance(record)
+        project_dir = target.parent
+        acceptances_dir = project_dir.parent
+        config_dir = acceptances_dir.parent
+
+        for directory in (config_dir, acceptances_dir, project_dir):
+            with self.subTest(directory=directory.name):
+                directory.chmod(0o777)
+                try:
+                    self._assert_refusal(
+                        store.MANUAL_ACCEPTANCE_DIRECTORY_UNSAFE,
+                        store.load_manual_acceptance,
+                        PROJECT,
+                        HEAD,
+                        forbidden=(PROJECT, HEAD, str(directory)),
+                    )
+                    self._assert_refusal(
+                        store.MANUAL_ACCEPTANCE_DIRECTORY_UNSAFE,
+                        store.remove_manual_acceptance,
+                        PROJECT,
+                        HEAD,
+                        forbidden=(PROJECT, HEAD, str(directory)),
+                    )
+                    self.assertTrue(target.exists())
+                finally:
+                    directory.chmod(0o700)
+
+    def test_load_refuses_non_private_or_non_owner_record_file(self):
+        record = HumanAcceptance(
+            accepted=True,
+            project=PROJECT,
+            head=HEAD,
+            authorized=True,
+        )
+        target = store.save_manual_acceptance(record)
+        target.chmod(0o644)
+        self._assert_refusal(
+            store.MANUAL_ACCEPTANCE_FILE_UNSAFE,
+            store.load_manual_acceptance,
+            PROJECT,
+            HEAD,
+            forbidden=(PROJECT, HEAD, str(target)),
+        )
+
+        target.chmod(0o600)
+        real_fstat = os.fstat
+
+        def fake_fstat(fd):
+            st = real_fstat(fd)
+            return os.stat_result(
+                (
+                    st.st_mode,
+                    st.st_ino,
+                    st.st_dev,
+                    st.st_nlink,
+                    st.st_uid + 1,
+                    st.st_gid,
+                    st.st_size,
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                )
+            )
+
+        with patch("llmtool.manual_acceptance_store.os.fstat", side_effect=fake_fstat):
+            self._assert_refusal(
+                store.MANUAL_ACCEPTANCE_FILE_UNSAFE,
+                store.load_manual_acceptance,
+                PROJECT,
+                HEAD,
+                forbidden=(PROJECT, HEAD, str(target)),
+            )
+
+    def test_remove_sanitizes_unlink_oserror(self):
+        record = HumanAcceptance(
+            accepted=True,
+            project=PROJECT,
+            head=HEAD,
+            authorized=True,
+        )
+        target = store.save_manual_acceptance(record)
+        project_dir = target.parent
+
+        if os.geteuid() != 0:
+            project_dir.chmod(0o500)
+            self.addCleanup(project_dir.chmod, 0o700)
+            self._assert_refusal(
+                store.MANUAL_ACCEPTANCE_REMOVE_FAILED,
+                store.remove_manual_acceptance,
+                PROJECT,
+                HEAD,
+                forbidden=(PROJECT, HEAD, str(target)),
+            )
+            project_dir.chmod(0o700)
+
+        with patch(
+            "llmtool.manual_acceptance_store.os.unlink",
+            side_effect=PermissionError(errno.EACCES, "Permission denied", str(target)),
+        ):
+            self._assert_refusal(
+                store.MANUAL_ACCEPTANCE_REMOVE_FAILED,
+                store.remove_manual_acceptance,
+                PROJECT,
+                HEAD,
+                forbidden=(PROJECT, HEAD, str(target)),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
