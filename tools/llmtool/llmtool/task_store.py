@@ -939,6 +939,9 @@ ASSIGNMENTS_NAME = '.developer-assignments.json'
 ASSIGNMENTS_LOCK_NAME = '.developer-assignments.lock'
 # #1781: per-Task advance lease sidecar, '.<task_id>.json.advance.lock'.
 ADVANCE_LEASE_SUFFIX = '.advance.lock'
+# #1019: per-Task driver lock sidecar, '.<task_id>.json.driver.lock'. One
+# `task advance` or `task drive` process drives a Task at a time.
+DRIVER_LOCK_SUFFIX = '.driver.lock'
 # #1502 WP-D L1 phase 2: record-pm --continues checks and creates under one
 # store-wide lock; a review repair reads chain counts and writes its claim
 # under the chain lock '.<oldest_task_id>.json.chain.lock'.
@@ -6227,6 +6230,31 @@ class TaskStore:
         try:
             lock_fd = self._lock_sidecar(directory, self._advance_lease_name(task_id),
                                          exclusive=False, code='TASK_ADVANCE_LEASE')
+        finally:
+            os.close(directory)
+        try:
+            yield
+        finally:
+            self._unlock_sidecar(lock_fd)
+
+    @contextlib.contextmanager
+    def driver_lock(self, task_id):
+        """Hold this Task's driver lock exclusively, without waiting.
+
+        #1019: one driver per Task. The `task advance` (not --plan) and `task
+        drive` CLI commands hold it for their whole run, so a second driver of
+        the same Task refuses TASK_DRIVER_BUSY at once instead of racing the
+        first; PM helpers no longer infer a running driver from process lists.
+        It is a sidecar distinct from the advance lease (which stays shared for
+        split coordination) and is always taken before that lease, never while
+        holding it. An absent store root is not created: the Task is not found.
+        """
+        directory = self._dirfd(create=False)
+        if directory is None:
+            raise _TaskNotFound('task not found')
+        try:
+            lock_fd = self._lock_sidecar(directory, '.' + self._name(task_id) + DRIVER_LOCK_SUFFIX,
+                                         exclusive=True, code='TASK_DRIVER', timeout=0)
         finally:
             os.close(directory)
         try:

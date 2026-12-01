@@ -2738,12 +2738,19 @@ def run_task_advance(args, *, store=None, **adapters):
     plan = getattr(args, 'plan', False)
     step_call = plan_advance if plan else advance
     captured = io.StringIO()
-    with contextlib.redirect_stdout(captured):
-        result = step_call(task_id=args.task_id, store=store,
-            pr_number=getattr(args, 'pr', None),
-            integration_pr=getattr(args, 'integration_pr', None),
-            merge=getattr(args, 'merge', False),
-            reviewer_session_done=getattr(args, 'reviewer_session_done', False), **adapters)
+    with contextlib.ExitStack() as held:
+        # #1019: one driver per Task. --plan writes nothing and takes no lock.
+        if not plan:
+            refusal = _enter_driver_lock(held, store, args.task_id)
+            if refusal is not None:
+                _print(refusal)
+                return 1
+        with contextlib.redirect_stdout(captured):
+            result = step_call(task_id=args.task_id, store=store,
+                pr_number=getattr(args, 'pr', None),
+                integration_pr=getattr(args, 'integration_pr', None),
+                merge=getattr(args, 'merge', False),
+                reviewer_session_done=getattr(args, 'reviewer_session_done', False), **adapters)
     if plan:
         # Nothing ran: no session sweep and no Developer reply read.
         _print(result)
@@ -2773,7 +2780,13 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None, **adapter
     # #1781 (security v91): the drive holds the Task's advance lease for its whole
     # run, polls included, so no split reserves this Task mid-drive
     # (SPLIT_CHILD_ADVANCING); the PENDING check below then runs under the lease.
+    # #1019: the drive holds the Task's driver lock for its whole run, taken
+    # before the advance lease, so no other advance or drive runs this Task.
     with contextlib.ExitStack() as held:
+        refusal = _enter_driver_lock(held, store, args.task_id)
+        if refusal is not None:
+            _print(refusal)
+            return 1
         lease = getattr(store, 'advance_lease', None)
         if callable(lease):
             try:
@@ -2784,12 +2797,29 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None, **adapter
         return _run_task_drive_leased(args, store, caller_key, sleep, advance_call, adapters)
 
 
-def _advance_lease_refusal(task_id, exc):
+def _advance_lease_refusal(task_id, exc, fallback='TASK_ADVANCE_LEASE_UNAVAILABLE'):
     code = getattr(exc, 'task_store_error_code', None)
     if type(code) is not str or re.fullmatch(r'[A-Z0-9_]{1,64}', code) is None:
-        code = 'TASK_ADVANCE_LEASE_UNAVAILABLE'
+        code = fallback
     return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
             'next': 'REFUSED', 'codes': [code], 'acked': []}
+
+
+def _enter_driver_lock(held, store, task_id):
+    """#1019: enter the Task's driver lock on ``held``; return a refusal or None.
+
+    A second `task advance` or `task drive` of a Task another process drives
+    refuses TASK_DRIVER_BUSY without waiting. A store without the lock (test
+    doubles) is not locked, the same as the advance lease.
+    """
+    lock = getattr(store, 'driver_lock', None)
+    if not callable(lock):
+        return None
+    try:
+        held.enter_context(lock(task_id))
+    except LLMToolError as exc:
+        return _advance_lease_refusal(task_id, exc, fallback='TASK_DRIVER_UNAVAILABLE')
+    return None
 
 
 def _run_task_drive_leased(args, store, caller_key, sleep, advance_call, adapters):
