@@ -179,7 +179,7 @@ class DispatchRecordTests(_Case):
         args = SimpleNamespace(
             task_id=TASK, provider='opencode', mode='proposal', background=False,
             pm_session=None, owner_ref=None, executor_task='executor-d6',
-            selection_source='PM', timeout=None, read_path=['source.py'],
+            selection_source='PM', timeout=60, read_path=['source.py'],
             write_path=['source.py'], acceptance=['source changes'],
             egress_basis='Task authorized source files only.')
         registration = SimpleNamespace(
