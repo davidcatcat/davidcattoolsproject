@@ -43,6 +43,15 @@ class _Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.home, True)
         self.env = {'HOME': self.home}
         self.prompts = []
+        # The real prompt writer targets this file instead of /dev/tty. It
+        # lives outside HOME so it never counts as a stored record.
+        prompt_dir = os.path.realpath(tempfile.mkdtemp(prefix='llmtool-prompt-'))
+        self.addCleanup(shutil.rmtree, prompt_dir, True)
+        self.prompt_file = Path(prompt_dir, 'terminal')
+        prompt_device = mock.patch.object(
+            consent_cli, '_PROMPT_DEVICE', str(self.prompt_file))
+        prompt_device.start()
+        self.addCleanup(prompt_device.stop)
         self.set_trust(trust_bytes())
         self.read_registry = mock.Mock(side_effect=self._registry)
         self.read_trust = mock.Mock(side_effect=self._trust)
@@ -195,6 +204,7 @@ class GrantTest(_Base):
             with self.subTest(answers=answers):
                 result = self.run_consent(
                     ['grant', KEY, '--operation', 'merge'], answers=answers)
+                # No key, slug or operation on stdout; only the code on stderr.
                 self.assertRefused(result, 'CONFIRMATION_DECLINED')
                 self.assertIsNone(self.load())
                 self.assertEqual(self.stored_files(), [])
@@ -247,10 +257,11 @@ class RevokeTest(_Base):
             ['revoke', KEY], answers=['yes ' + KEY])
         self.assertEqual(status, 0)
         self.assertEqual(err, '')
-        self.assertIn('Consent revoked for project ' + KEY, out)
-        # The record is shown (on stdout) before the confirmation.
+        self.assertEqual(out, 'Consent revoked for project ' + KEY + '.\n')
+        # The record is shown on the prompt channel, with the confirmation,
+        # never on stdout.
         for text in ('operations: issue_write, merge', 'state: in force', SLUG):
-            self.assertIn(text, out)
+            self.assertIn(text, self.prompts[-1])
         self.assertIn('yes ' + KEY, self.prompts[-1])
         self.assertIsNone(self.load())
         self.assertEqual(self.stored_files(), [])
@@ -260,13 +271,11 @@ class RevokeTest(_Base):
         before = self.load()
         for answers in (['no'], ['yes'], []):
             with self.subTest(answers=answers):
-                status, out, err = self.run_consent(['revoke', KEY], answers=answers)
-                self.assertEqual(status, 1)
-                # The refusal stream holds only the code line.
-                self.assertEqual(err, 'llmtool: CONFIRMATION_DECLINED\n')
-                for value in (self.home, KEY, SLUG, self.sha, 'merge'):
-                    self.assertNotIn(value, err)
-                self.assertNotIn('Consent revoked', out)
+                result = self.run_consent(['revoke', KEY], answers=answers)
+                # Nothing on stdout, only the code line on stderr.
+                self.assertRefused(result, 'CONFIRMATION_DECLINED')
+                for value in ('merge',):
+                    self.assertNotIn(value, result[2])
                 self.assertEqual(self.load(), before)
 
     def test_revoke_with_nothing_recorded(self):
@@ -418,9 +427,12 @@ class InterruptTest(_Base):
 
 
 class RealPromptStreamTest(_Base):
-    """The real prompt reader (not the injected one) never writes the project
-    key, slug or operations to stderr, so a declined confirmation leaves only
-    the code line there."""
+    """The real prompt reader (not the injected one) writes the project key,
+    slug and operations to the terminal device only, so a declined
+    confirmation leaves nothing on stdout and only the code line on stderr."""
+
+    def prompt_text(self):
+        return self.prompt_file.read_text(encoding='utf-8')
 
     def run_real(self, argv, typed):
         args = cli.parser_for_cli().parse_args(['consent'] + list(argv))
@@ -436,12 +448,13 @@ class RealPromptStreamTest(_Base):
         for value in (self.home, KEY, SLUG, self.sha, 'merge'):
             self.assertNotIn(value, err)
 
-    def test_real_prompt_goes_to_stdout_on_a_grant(self):
+    def test_real_prompt_goes_to_the_terminal_on_a_grant(self):
         status, out, err = self.run_real(
             ['grant', KEY, '--operation', 'merge'], 'yes ' + KEY + '\n')
         self.assertEqual((status, err), (0, ''))
+        self.assertEqual(out, 'Consent recorded for project ' + KEY + '.\n')
         for text in (KEY, SLUG, 'merge', 'yes ' + KEY):
-            self.assertIn(text, out)
+            self.assertIn(text, self.prompt_text())
         self.assertEqual(self.load()['operations'], ['merge'])
 
     def test_declined_grant_with_the_real_prompt(self):
@@ -450,8 +463,9 @@ class RealPromptStreamTest(_Base):
                 status, out, err = self.run_real(
                     ['grant', KEY, '--operation', 'merge'], typed)
                 self.assertEqual(status, 1)
+                self.assertEqual(out, '')
                 self.assertOnlyCodeOnStderr(err, 'CONFIRMATION_DECLINED')
-                self.assertIn(SLUG, out)  # the prompt is on stdout
+                self.assertIn(SLUG, self.prompt_text())  # shown on the terminal
                 self.assertEqual(self.stored_files(), [])
 
     def test_declined_revoke_with_the_real_prompt(self):
@@ -461,16 +475,32 @@ class RealPromptStreamTest(_Base):
             with self.subTest(typed=typed):
                 status, out, err = self.run_real(['revoke', KEY], typed)
                 self.assertEqual(status, 1)
+                self.assertEqual(out, '')
                 self.assertOnlyCodeOnStderr(err, 'CONFIRMATION_DECLINED')
-                self.assertNotIn('Consent revoked', out)
+                for text in (KEY, SLUG, 'operations: merge'):
+                    self.assertIn(text, self.prompt_text())
                 self.assertEqual(self.load(), before)
 
     def test_confirmed_revoke_with_the_real_prompt(self):
         self.grant('merge')
         status, out, err = self.run_real(['revoke', KEY], 'yes ' + KEY + '\n')
         self.assertEqual((status, err), (0, ''))
-        self.assertIn('Consent revoked for project ' + KEY, out)
+        self.assertEqual(out, 'Consent revoked for project ' + KEY + '.\n')
         self.assertIsNone(self.load())
+
+    def test_unopenable_terminal_refuses_before_any_record_changes(self):
+        self.grant('merge')
+        before = self.load()
+        missing = str(self.prompt_file.parent / 'absent' / 'terminal')
+        with mock.patch.object(consent_cli, '_PROMPT_DEVICE', missing):
+            for argv in (['grant', KEY, '--operation', 'issue_write'],
+                         ['revoke', KEY]):
+                with self.subTest(action=argv[0]):
+                    status, out, err = self.run_real(argv, 'yes ' + KEY + '\n')
+                    self.assertEqual((status, out), (1, ''))
+                    self.assertOnlyCodeOnStderr(
+                        err, 'INTERACTIVE_TERMINAL_REQUIRED')
+        self.assertEqual(self.load(), before)
 
 
 class ConfigDirectoryRefusalTest(_Base):

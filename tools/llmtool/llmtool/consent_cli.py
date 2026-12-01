@@ -15,12 +15,15 @@ Wiring only. The rules live in the merged modules this file calls:
 All three actions are interactive only. They refuse with
 ``INTERACTIVE_TERMINAL_REQUIRED`` unless stdin and stderr are both
 terminals, before any record, registry or trust file is read or written.
-The confirmation prompt and the recorded consent shown before a revoke go to
-stdout, the interaction stream; stderr carries only refusals. A declined
-confirmation refuses with ``CONFIRMATION_DECLINED``. Every refusal prints a
-single ``llmtool: <CODE>`` line on stderr and nothing else: no path, project
-key or input value, and no prompt text, because the prompt is never written
-to stderr. An
+The confirmation prompt, and the recorded consent shown before a revoke, are
+written to the controlling terminal (``/dev/tty``), not to stdout or stderr.
+They name the project key and repository slug, which a refusal must never
+carry, so a declined or refused action leaves nothing on stdout and exactly
+one ``llmtool: <CODE>`` line on stderr: no path, project key, slug or input
+value. If the controlling terminal cannot be opened the action refuses with
+``INTERACTIVE_TERMINAL_REQUIRED``. Stdout carries only a successful result:
+``show`` output, the no-consent message, and the recorded or revoked line.
+A declined confirmation refuses with ``CONFIRMATION_DECLINED``. An
 interrupt of the confirmation ends with ``llmtool: interrupted`` and exit 130,
 not as a declined confirmation.
 
@@ -105,14 +108,23 @@ def _stdio_is_terminal():
         return False
 
 
-def _read_answer(text):
-    """Write the prompt to stdout and read one answer line from stdin.
+#: The controlling terminal that receives the prompt text.
+_PROMPT_DEVICE = '/dev/tty'
 
-    The prompt names the project key and repository slug, so it never goes to
-    stderr, which carries only the one-line refusal code.
+
+def _read_answer(text):
+    """Write the prompt to the terminal and read one answer line from stdin.
+
+    The prompt names the project key and repository slug, so it goes to
+    neither stdout nor stderr: a refusal leaves nothing on stdout and only
+    its code line on stderr.
     """
-    sys.stdout.write(text)
-    sys.stdout.flush()
+    try:
+        with open(_PROMPT_DEVICE, 'w', encoding='utf-8') as stream:
+            stream.write(text)
+            stream.flush()
+    except OSError:
+        raise _Refusal(INTERACTIVE_TERMINAL_REQUIRED) from None
     line = sys.stdin.readline()
     if line == '':
         raise EOFError
@@ -131,10 +143,12 @@ class _GuardedInput:
     def __init__(self, input_fn):
         self._input_fn = input_fn
         self.interrupted = False
+        #: Text shown on the prompt channel before the confirmation text.
+        self.preface = ''
 
     def __call__(self, text):
         try:
-            return self._input_fn(text)
+            return self._input_fn(self.preface + text)
         except KeyboardInterrupt:
             self.interrupted = True
             raise
@@ -259,9 +273,11 @@ def _revoke(args, env, home, input_fn):
     if record is None:
         print(NO_CONSENT_MESSAGE)
         return 0
-    print('Revoking the recorded external-write consent:')
-    for line in _record_lines(project, record):
-        print('  ' + line)
+    # The recorded consent is shown on the prompt channel with the
+    # confirmation, never on stdout, so a declined revoke leaves no value there.
+    input_fn.preface = '\n'.join(
+        ['Revoking the recorded external-write consent:']
+        + ['  ' + line for line in _record_lines(project, record)]) + '\n'
     confirmed = prompt_external_write_consent(
         project.key, project.slug, list(record['operations']),
         project.trust_sha256, input_fn, True)
