@@ -38,6 +38,12 @@ newest idle note of those routes under ``idle_route_notes`` (idle_route_notes,
 present only when there is one). Neither is a completion event or acknowledged.
 A wait also returns when an idle route has no valid note; each route is
 reminded at most once per 30 minutes, which only read and wait record.
+
+#3195: ``developer_routes`` also lists under ``pm_needed`` (present only when
+there is one) the Tasks whose next step needs the PM, per Developer route
+(idle_route_reminder.pm_needed). A route with such a Task has no valid note, so
+a note never silences its reminder, and ``--wake-on-new`` returns for a Task that
+newly needs the PM. This is a read of the Task records only.
 """
 
 import contextlib
@@ -1066,11 +1072,19 @@ def _wake_snapshot(inbox):
     for entry in inbox.get('unclaimed_assignments', []):
         if type(entry) is dict and type(entry.get('assignment_id')) is str:
             unclaimed.add(entry['assignment_id'])
+    needed = set()
+    for entry in routes.get('pm_needed', []):
+        if type(entry) is dict and type(entry.get('worker')) is str:
+            for item in entry.get('tasks', []):
+                if (type(item) is dict and type(item.get('task_id')) is str and
+                        type(item.get('code')) is str):
+                    needed.add((entry['worker'], item['task_id'], item['code']))
     return {
         'event_ids': {event['event_id'] for event in inbox.get('events', [])
                       if type(event) is dict and type(event.get('event_id')) is str},
         'blocked': blocked,
         'stale': stale,
+        'needed': needed,
         'unclaimed': unclaimed,
         'idle': set(routes.get('idle', ())),
         'notes': {note.get('worker'): note.get('valid') is True
@@ -1092,6 +1106,10 @@ def _wake_reason(baseline, previous, snapshot):
     if new_stale:
         worker, task_id = sorted(new_stale)[0]
         return {'kind': 'STALE_RUN', 'worker': worker, 'task_id': task_id}
+    new_needed = snapshot['needed'] - baseline['needed']
+    if new_needed:
+        worker, task_id, code = sorted(new_needed)[0]
+        return {'kind': 'PM_NEEDED', 'worker': worker, 'task_id': task_id, 'code': code}
     new_unclaimed = snapshot['unclaimed'] - baseline['unclaimed']
     if new_unclaimed:
         return {'kind': 'UNCLAIMED_ASSIGNMENT',
@@ -1117,8 +1135,9 @@ def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
     as before. With it the first read is a baseline: standing events, blocked
     entries, stale runs, idle routes and unclaimed assignments do not wake the
     wait, and it returns only for a new event ID, a newly blocked entry, a stale
-    run not listed at the start, a newly unclaimed assignment, a route that
-    became idle or an idle route whose note became invalid, or the timeout.
+    run not listed at the start, a Task that newly needs the PM (``pm_needed``
+    of ``developer_routes``), a newly unclaimed assignment, a route that became
+    idle or an idle route whose note became invalid, or the timeout.
     Every unacknowledged event is still returned; ``wake_reason`` names the item.
     """
     if type(timeout) is not int or not 0 <= timeout <= MAX_WAIT_SECONDS:

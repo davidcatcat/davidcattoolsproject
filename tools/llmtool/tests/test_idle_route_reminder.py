@@ -79,7 +79,19 @@ def _without(*routes):
 
 
 class _Case(unittest.TestCase):
+    # #3195: the decision of which Tasks need the PM is replaced by "none do", so
+    # these tests keep judging idle routes, notes and reminders on the Tasks they
+    # build (many end a run on purpose). test_pm_needed_3195 sets this to False
+    # to run the real decision, and sets ``pm_decision`` for the others.
+    fake_pm_decision = True
+
     def setUp(self):
+        self.pm_decision = None
+        if self.fake_pm_decision:
+            item = patch.object(idle_route_reminder, '_record_decision',
+                                return_value=('NO_PM_ACTION', []))
+            self.pm_decision = item.start()
+            self.addCleanup(item.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(os.path.realpath(temp.name))

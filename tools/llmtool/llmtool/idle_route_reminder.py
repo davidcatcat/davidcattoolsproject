@@ -49,11 +49,18 @@ Task records are parsed without full validation; the inbox passes
 ``unreadable_records`` from its own validated scan. Each TaskStore instance
 keeps a per-record summary in memory, reused only while the record file's
 metadata is unchanged, so a waiting inbox does not reparse unchanged records.
+
+#3195: ``pm_needed`` is a second, read-only derivation over the same records: the
+Tasks whose next step needs the PM, by Developer route (see there). It is no
+part of the route view of ``observe``; idle_route_notes adds it to the view the
+inbox shows and to the idle-note and reminder rules. It dispatches nothing and
+grants no authority.
 """
 
 import hashlib
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 from . import worker_availability, worker_dispatch
@@ -77,6 +84,21 @@ _FINISHED_STATES = frozenset((
 _GW_AGENT_FACTS = ('state', 'error_code', 'created_at')
 _MEMO = '_idle_route_memo'
 _SCAN_ATTEMPTS = 3
+# #3195: the steps of the advance decision after which the PM must act. A step
+# that task advance performs itself (publish, review dispatch, repair retry,
+# waiting for a live run) is not one of them.
+PM_NEEDED_STEPS = frozenset((
+    'DEVELOPER_ATTENTION', 'DEVELOPER_START_FAILED', 'REPAIR_OUTCOME_UNKNOWN',
+    'REVIEW_UNUSABLE_STOPPED', 'REVIEW_NOT_POSTED', 'REVIEWER_ATTENTION',
+    'NEEDS_ATTENTION'))
+REVIEW_REPAIR_PM_REQUIRED = 'REVIEW_REPAIR_PM_REQUIRED'
+REVIEW_RESULT_REFUSED = 'RECORD_REVIEW_RESULT_REFUSED'
+RECORD_UNAVAILABLE = 'TASK_RECORD_UNAVAILABLE'
+DECISION_UNAVAILABLE = 'TASK_DECISION_UNAVAILABLE'
+_PM_MEMO = '_pm_needed_memo'
+_HEX40 = re.compile(r'[0-9a-f]{40}')
+# Lineage states after which task advance takes no further step.
+_FINISHED_LINEAGE = frozenset(('CLOSED', 'DROPPED'))
 
 
 def _digest(value):
@@ -403,3 +425,226 @@ def _route_view(store, scan):
     except Exception:
         return _view(unknown=allowed, error_code=STORE_UNREADABLE)
     return _view(idle, busy_routes, excused, stale, stale_runs=stale_runs)
+
+
+def _developer_route(developer):
+    """The Developer route of a stored Developer block; raises when it names none."""
+    profile = worker_dispatch.stored_worker_id(developer['provider_profile'])
+    route = worker_dispatch.worker_key_for(profile)
+    if route not in DEVELOPER_ROUTES:
+        raise ValueError('unknown Developer route')
+    return route
+
+
+def _repair_ids(record):
+    """The repair Task IDs named by the review repair claims of a Task record."""
+    claims = record.get('review_repair_claims')
+    if type(claims) is not list:
+        return ()
+    return tuple(sorted({claim['repair_task_id'] for claim in claims
+                         if type(claim) is dict and
+                         type(claim.get('repair_task_id')) is str}))
+
+
+def _finished(record):
+    """True for an abandoned Task or one whose lineage takes no further step."""
+    line = record.get('lineage')
+    return (record.get('abandonment') is not None or
+            (type(line) is dict and line.get('state') in _FINISHED_LINEAGE))
+
+
+def _record_decision(store, record):
+    """(step, codes) that task advance would decide for this Task, from records alone.
+
+    The same ``task_advance.decide``, ``derive_repair_state`` and
+    ``unknown_repair_reason`` that task advance uses, over snapshots built from
+    the stored Task: no D6 is observed, no PR is read, and no Git command, GitHub
+    call, provider or process list is used. The published PR, if any, is taken as
+    open at its recorded head with a clean D6 at that head. A D6 that is not
+    observed cannot show that an unknown repair left nothing behind, so an
+    unknown repair outcome always stays one for the PM. A Developer run that is
+    still pending or dispatching is live: nothing is due from the PM yet.
+    """
+    from . import task_advance  # imported here: task_advance is a large module
+
+    developer = record['developer']
+    if developer.get('state') in _RUNNING_STATES:
+        return 'RUNNING', []
+    published = record.get('published_pr')
+    number = published.get('pr') if type(published) is dict else None
+    head = published.get('head_sha') if type(published) is dict else None
+    if (type(number) is int and not isinstance(number, bool) and 1 <= number <= 9999999
+            and type(head) is str and _HEX40.fullmatch(head) is not None):
+        pr = {'number': number, 'head': {'sha': head}, 'state': 'open', 'merged': False}
+        d6 = {'dirty': False, 'state': 'CLEAN', 'result_head': head,
+              'recorded_result_head': head}
+    else:
+        pr = d6 = None
+    stored = record.get('review_repair_claims')
+    repair_claims = []
+    for claim in stored if type(stored) is list else []:
+        if type(claim) is not dict:
+            continue
+        repair_record = None
+        try:
+            repair_record = store.get(claim['repair_task_id'])
+            state = (task_advance.derive_repair_state(repair_record)
+                     if type(repair_record) is dict else 'RECORD_UNAVAILABLE')
+        except Exception:
+            state = 'RECORD_UNAVAILABLE'
+        extra = {}
+        if state == 'UNKNOWN' and claim.get('state') == 'DISPATCHED':
+            try:
+                extra['unknown_reason'] = task_advance.unknown_repair_reason(
+                    repair_record, claim, None, None)
+            except Exception:
+                extra['unknown_reason'] = 'REPAIR_OUTCOME_CHECK_FAILED'
+        repair_claims.append(dict(claim, repair_state=state, **extra))
+    related = {'events': record.get('completion_events', []),
+               'repair_claims': repair_claims}
+    return task_advance.decide(record, d6, pr, related), []
+
+
+_DEFAULT_DECISION = _record_decision
+
+
+def _needed_code(step, codes):
+    """The fixed code for a decision that needs the PM, else None."""
+    if type(step) is not str or type(codes) is not list:
+        raise ValueError('decision has no step')
+    if step in PM_NEEDED_STEPS:
+        return step
+    if step == 'STOPPED' and REVIEW_REPAIR_PM_REQUIRED in codes:
+        return REVIEW_REPAIR_PM_REQUIRED
+    if step == 'RECORD_REVIEW_RESULT' and codes:
+        return REVIEW_RESULT_REFUSED
+    return None
+
+
+def _repair_routes(store, record):
+    """The routes of the readable repair Tasks of this Task's dispatched repairs."""
+    routes = set()
+    stored = record.get('review_repair_claims')
+    for claim in stored if type(stored) is list else []:
+        if type(claim) is dict and claim.get('state') == 'DISPATCHED':
+            try:
+                routes.add(_developer_route(store.get(claim['repair_task_id'])['developer']))
+            except Exception:
+                continue
+    return routes
+
+
+def _outcome(store, record, decision):
+    """None when no PM action is due for this Task, else (routes or None, code).
+
+    ``routes`` is None when the Task's route cannot be read: it then counts for
+    every route. A decision that fails counts as needing the PM.
+    """
+    if type(record) is not dict:
+        raise ValueError('record is not an object')
+    developer = record.get('developer')
+    if developer is None or _finished(record):
+        return None
+    route = _developer_route(developer)
+    try:
+        code = _needed_code(*decision(store, record))
+    except Exception:
+        code = DECISION_UNAVAILABLE
+    if code is None:
+        return None
+    return tuple(sorted({route} | _repair_routes(store, record))), code
+
+
+def _key(store, task_id):
+    """The record's file key, or None when it cannot be read (never cached)."""
+    try:
+        return record_key(store, task_id)
+    except Exception:
+        return None
+
+
+def _deps_current(store, deps):
+    return all(_key(store, task_id) == key for task_id, key in deps)
+
+
+def _task_entry(store, directory, task_id, decision, memo):
+    """(repair Task IDs, ``_outcome``) of one Task; an unreadable record is
+    (no repairs, (None, RECORD_UNAVAILABLE)).
+
+    With ``memo`` (the real decision only), the answer is reused while the record
+    file and those of its repair Tasks are unchanged.
+    """
+    key = _key(store, task_id)
+    cached = None if memo is None else memo.get(task_id)
+    if (key is not None and cached is not None and cached[0] == key and
+            _deps_current(store, cached[1])):
+        return cached[2], cached[3]
+    try:
+        record = store._read_at(directory, task_id, validate=False)
+        repairs = _repair_ids(record)
+        deps = tuple((repair_id, _key(store, repair_id)) for repair_id in repairs)
+        outcome = _outcome(store, record, decision)
+    except Exception:
+        if memo is not None:
+            memo.pop(task_id, None)
+        return (), (None, RECORD_UNAVAILABLE)
+    if memo is not None:
+        if (key is not None and all(dep[1] is not None for dep in deps) and
+                _key(store, task_id) == key):
+            memo[task_id] = (key, deps, repairs, outcome)
+        else:
+            memo.pop(task_id, None)
+    return repairs, outcome
+
+
+def pm_needed(store, *, decision=None, rescan=True):
+    """Route -> [{'task_id', 'code'}, ...]: Tasks whose next step needs the PM (#3195).
+
+    Read-only: the Task records are read and nothing is written, dispatched or
+    run. A Task is listed under its own Developer route (and under the route of
+    a dispatched repair), once, when the decision for it is one of
+    ``PM_NEEDED_STEPS``, a repair that needs the PM (``REVIEW_REPAIR_PM_REQUIRED``)
+    or a refused review-result record (``REVIEW_RESULT_REFUSED``). A Task with a
+    live run or repair, an abandoned or closed Task, a Task with no Developer
+    run and the repair Task of another Task (that Task decides for it) are not
+    listed. A record that cannot be read, or whose decision fails, is listed
+    with ``RECORD_UNAVAILABLE`` or ``DECISION_UNAVAILABLE``, and one whose route
+    is unknown under every Developer route. Only routes with an entry appear.
+
+    ``decision(store, record)`` returns (step, codes); it defaults to
+    ``_record_decision``. ``rescan=False`` reuses the last answer of this store
+    instance, for a caller that knows the store is unchanged. Raises OSError
+    when the Tasks cannot be listed.
+    """
+    chosen = _record_decision if decision is None else decision
+    memoize = chosen is _DEFAULT_DECISION
+    state = store.__dict__.setdefault(_PM_MEMO, {'records': {}})
+    if not rescan and memoize and 'result' in state:
+        return state['result']
+    state.pop('result', None)
+    task_ids = store.task_ids()
+    entries, repaired = [], set()
+    directory = store._dirfd(create=False) if task_ids else None
+    if task_ids and directory is None:
+        raise OSError('Task store root is gone')
+    try:
+        for task_id in task_ids:
+            repairs, outcome = _task_entry(store, directory, task_id, chosen,
+                                           state['records'] if memoize else None)
+            repaired.update(repairs)
+            if outcome is not None:
+                entries.append((task_id, outcome))
+    finally:
+        if directory is not None:
+            os.close(directory)
+    needed = {}
+    for task_id, (routes, code) in entries:
+        if task_id in repaired:
+            continue
+        for route in DEVELOPER_ROUTES if routes is None else routes:
+            needed.setdefault(route, []).append({'task_id': task_id, 'code': code})
+    result = {route: sorted(items, key=lambda item: item['task_id'])
+              for route, items in sorted(needed.items())}
+    if memoize:
+        state['result'] = result
+    return result

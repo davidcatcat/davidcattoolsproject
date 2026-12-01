@@ -29,6 +29,15 @@ route for no longer than 30 minutes from that read.
 
 An unreadable or unwritable file fails closed: no route is reported idle, the
 view carries a fixed ``error_code`` and no reminder is due.
+
+#3195: a route that has Tasks whose next step needs the PM (``pm_needed`` of
+idle_route_reminder) is never silenced by a note. The view lists those Tasks per
+route under ``pm_needed`` (present only when there is one); ``task idle-note``
+for such a route is refused with IDLE_NOTE_PM_NEEDED, naming the Task IDs and
+step codes, and records nothing; a note already stored for it is not valid, so
+the route is due for a reminder, still at most once per 30 minutes. Routes with
+no such Task are judged as before. If those Tasks cannot be listed, the view
+fails closed like an unreadable note file, with PM_NEEDED_UNREADABLE.
 """
 
 import json
@@ -48,6 +57,10 @@ NOTES_NAME = '.idle-route-notes.json'
 NOTES_LOCK_NAME = '.idle-route-notes.lock'
 NOTES_UNREADABLE = 'IDLE_ROUTE_NOTES_UNREADABLE'
 NOTES_UNWRITABLE = 'IDLE_ROUTE_NOTES_UNWRITABLE'
+PM_NEEDED_UNREADABLE = 'IDLE_ROUTE_PM_NEEDED_UNREADABLE'
+PM_NEEDED_REFUSAL = 'IDLE_NOTE_PM_NEEDED'
+PM_NEEDED_UNKNOWN_REFUSAL = 'IDLE_NOTE_PM_NEEDED_UNKNOWN'
+MAX_LISTED_TASKS = 50
 NOTE_VALID_FOR = timedelta(minutes=30)
 REMIND_EVERY = timedelta(minutes=30)
 MAX_REASON_CHARS = 500
@@ -61,11 +74,15 @@ _NOTE_FIELDS = frozenset(('kind', 'reason', 'reference', 'run', 'noted_at'))
 
 
 class IdleNoteRefused(LLMToolError):
-    """An idle note was refused; ``idle_note_code`` says why."""
+    """An idle note was refused; ``idle_note_code`` says why.
 
-    def __init__(self, code):
+    ``idle_note_tasks`` lists the Tasks that need the PM, for IDLE_NOTE_PM_NEEDED.
+    """
+
+    def __init__(self, code, tasks=None):
         super().__init__('idle route note refused; details omitted')
         self.idle_note_code = code
+        self.idle_note_tasks = tasks
 
 
 def _now():
@@ -189,6 +206,14 @@ def record(store, *, route, kind, reason, reference=None):
         raise IdleNoteRefused('IDLE_NOTE_RUN_UNREADABLE')
     if route not in view['idle']:
         raise IdleNoteRefused('IDLE_NOTE_ROUTE_NOT_IDLE')
+    # #3195: a Task that needs the PM is work for this route's PM; no note may say
+    # there is none. Nothing is written for a refused note.
+    try:
+        needed = idle_route_reminder.pm_needed(store).get(route, [])
+    except Exception:
+        raise IdleNoteRefused(PM_NEEDED_UNKNOWN_REFUSAL) from None
+    if needed:
+        raise IdleNoteRefused(PM_NEEDED_REFUSAL, tasks=needed[:MAX_LISTED_TASKS])
     note ={'kind': kind, 'reason': reason, 'reference': reference, 'run': runs[route]}
 
     def change(data):
@@ -204,14 +229,27 @@ def record(store, *, route, kind, reason, reference=None):
             'noted_at': note['noted_at']}
 
 
-def _evaluate(view, runs, data, now):
-    """(newest note of each idle route, idle or stale routes due for a reminder)."""
+def _with_pm_needed(view, needed):
+    """``view`` with the Tasks that need the PM per route; unchanged when there are none."""
+    if not needed:
+        return view
+    return dict(view, pm_needed=[
+        {'worker': route, 'count': len(items), 'tasks': items[:MAX_LISTED_TASKS]}
+        for route, items in sorted(needed.items())])
+
+
+def _evaluate(view, runs, data, now, needed=None):
+    """(newest note of each idle route, idle or stale routes due for a reminder).
+
+    A route in ``needed`` (it has Tasks that need the PM) has no valid note.
+    """
     notes, due = [], []
     for route in view['idle']:
         note = data['notes'].get(route)
         valid = False
         if note is not None:
             valid = (route in runs and runs[route] == note['run'] and
+                     route not in (needed or ()) and
                      _recent(note['noted_at'], now, NOTE_VALID_FOR))
             notes.append({'worker': route, 'kind': note['kind'], 'reason': note['reason'],
                           'reference': note['reference'], 'noted_at': note['noted_at'],
@@ -249,12 +287,16 @@ def _look(store, unreadable_records, rescan):
     if 'error_code' in view:
         return view, [], [], False
     try:
+        needed = idle_route_reminder.pm_needed(store, rescan=rescan)
+    except Exception:
+        return _doubt(view, PM_NEEDED_UNREADABLE), [], [], False
+    try:
         data, now = _load(store), _now()
-        notes, due = _evaluate(view, runs, data, now)
+        notes, due = _evaluate(view, runs, data, now, needed)
         ahead = bool(_ahead(data, now))
     except Exception:
         return _doubt(view, NOTES_UNREADABLE), [], [], False
-    return view, notes, due, ahead
+    return _with_pm_needed(view, needed), notes, due, ahead
 
 
 def remind(store, *, unreadable_records=False):
@@ -275,9 +317,12 @@ def remind(store, *, unreadable_records=False):
         current, runs = idle_route_reminder.observe_runs(
             store, unreadable_records=unreadable_records)
         now = _now()
-        found, routes = ([], []) if 'error_code' in current else _evaluate(
-            current, runs, data, now)
-        result.append((current, found, routes))
+        needed = {}
+        found, routes = [], []
+        if 'error_code' not in current:
+            needed = idle_route_reminder.pm_needed(store)
+            found, routes = _evaluate(current, runs, data, now, needed)
+        result.append((_with_pm_needed(current, needed), found, routes))
         # A route with a future time is never due, so the two lists are disjoint.
         stamped = routes + _ahead(data, now)
         for route in stamped:
@@ -305,7 +350,11 @@ def add_idle_note_parser(task_actions):
 
 
 def run_idle_note(args, store=None, stdout=None):
-    """Print the stored note, or a fixed refusal code with exit code 1."""
+    """Print the stored note, or a fixed refusal code with exit code 1.
+
+    A refusal for a route that has Tasks needing the PM also lists them as
+    ``tasks``: each with its Task ID and step code.
+    """
     stdout = sys.stdout if stdout is None else stdout
     try:
         result = record(TaskStore() if store is None else store, route=args.route,
@@ -315,6 +364,9 @@ def run_idle_note(args, store=None, stdout=None):
         result = {'code': (getattr(exc, 'idle_note_code', None) or
                            getattr(exc, 'task_store_error_code', None) or
                            'IDLE_NOTE_UNAVAILABLE')}
+        tasks = getattr(exc, 'idle_note_tasks', None)
+        if tasks:
+            result['tasks'] = tasks
         code = 1
     print(json.dumps(result, ensure_ascii=True, sort_keys=True), file=stdout)
     return code
