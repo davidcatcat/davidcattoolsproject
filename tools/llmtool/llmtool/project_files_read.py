@@ -217,7 +217,9 @@ def projects_directory_has_entries(home):
     fixed codes.  No entry name is returned and nothing is written.
     """
     home = _home_text(home)
-    path = registry_paths(home, _REGISTRY_PROBE_KEY)[3].parent
+    # The trust path is projects/<key>/trust.json; go up two directories to
+    # reach the registry's ``projects`` directory itself.
+    path = registry_paths(home, _REGISTRY_PROBE_KEY)[3].parent.parent
     if not trust._HAS_DIR_FD_SUPPORT or os.name != "posix":
         trust._fail("TRUST_UNSUPPORTED_PLATFORM")
     try:
