@@ -90,7 +90,14 @@ npm install '<PACKAGE_NAME>'
 **Before you run this:** this is a template, not a command to run unchanged.
 Replace `<PACKAGE_NAME>` with the published package name; that name is UNKNOWN
 until an Owner release decision, so the command cannot be used literally as
-written now (npm launcher design §7; ROADMAP, A13.4 milestone row).
+written now (npm launcher design §7; ROADMAP, A13.4 milestone row). The install
+scope is also UNKNOWN: the design proposes npm's own package install as the only
+install step and a launcher entry point under the package `bin`, but it does not
+say whether that install is global or project-local (npm launcher design §2, §5,
+§7). Because of that, the command that starts the CLI after install is UNKNOWN
+too. This guide therefore writes the CLI invocation as the unresolved template
+`<LLMTOOL_CLI>` in later steps; a bare `llmtool` command is not established by
+the read design set (npm launcher design §2, §5).
 
 **What you see:** npm's own install output; the design does not define its exact
 text (UNKNOWN). The npm install is expected to write one per-user record that
@@ -133,9 +140,16 @@ path or environment dump, only a fixed refusal name (npm launcher design §2).
 
 ## Step 4: Run `llmtool doctor`
 
+**Command (unresolved template):**
+
 ```sh
-llmtool doctor
+<LLMTOOL_CLI> doctor
 ```
+
+`<LLMTOOL_CLI>` stands for the CLI invocation left UNKNOWN in Step 2; the
+design does not establish that a bare `llmtool` command is available on `PATH`
+after install (npm launcher design §2, §5). Treat this step as a template until
+the install scope and invocation are decided.
 
 **What you see:** proposed version, configuration, project-registration, and
 doctor diagnostics (ROADMAP, A13.4 milestone row). The exact output format is
@@ -160,9 +174,13 @@ a released command.
 
 ## Step 5: Run `llmtool setup`, or use the separate steps
 
+**Command (unresolved template):**
+
 ```sh
-llmtool setup
+<LLMTOOL_CLI> setup
 ```
+
+As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2.
 
 **What you see:** UNKNOWN. The read design notes do not define a `setup`
 command, its options, or its output. If it is unavailable, use the separate
@@ -177,9 +195,15 @@ in A13.1 design §2.4 is the recorded path.
 
 ## Step 6: Register a project
 
+**Command (unresolved template):**
+
 ```sh
-llmtool project register <key>
+<LLMTOOL_CLI> project register <key>
 ```
+
+As in Step 4, `<LLMTOOL_CLI>` is the invocation left UNKNOWN in Step 2. The
+command name `project register` is itself proposed by the design (A13.1 design
+§2.4); it is not a released command.
 
 **What you see:** prompts for explicit trust values, then the proposed trust
 file, then a requirement for explicit confirmation (A13.1 design §2.4). A
@@ -198,9 +222,10 @@ if the launcher cannot start the core.
 
 ## Step 7: Grant consent interactively
 
-**Command:** the confirmation prompt from the Step 6 command
-(`llmtool project register <key>`); there is no separate design-defined
-consent command.
+**Command:** the confirmation prompt from the Step 6 template
+(`<LLMTOOL_CLI> project register <key>`); there is no separate design-defined
+consent command. The invocation form remains the unresolved template from
+Step 2.
 
 **What you see:** the proposed trust file, including the requested
 `permissions`, followed by a prompt that requires explicit confirmation
@@ -221,8 +246,10 @@ path, and merge gates"). The read designs record `NOT_TESTED` as the outcome of
 a validation run for such a project; they do not define a separate command that
 produces it, and the validation-run command name is not fixed by the read
 design set (A13.1 design §4.2, §4.3; A13.0 test-execution-modes note, "No-test
-path"). No first-run command is required for this path; the outcome is recorded
-by the project's validation run.
+path"). A validation run is still required to record that outcome; the read
+designs do not define its command name or invocation, so that command is
+UNKNOWN. There is no separate `llmtool` subcommand for this path in the read
+design set, and this guide does not claim that no validation run is needed.
 
 **What you see:** a `NOT_TESTED` record with scope and reason, never an
 automated `PASS` (A13.0 test-execution-modes note, "No-test path"). Automatic
@@ -251,12 +278,17 @@ design set and is recorded here from the Task's fixed set.
 
 - `<PACKAGE_NAME>`: the npm package name is an Owner release decision
   (npm launcher design §7; ROADMAP, A13.4 milestone row).
-- The exact `npm install` scope (global or project-local) and the install
-  record filename: UNKNOWN (npm launcher design §4).
+- The exact `npm install` scope (global or project-local), the resulting CLI
+  invocation, and the install record filename: UNKNOWN (npm launcher design
+  §2, §4, §5); Steps 4–7 use `<LLMTOOL_CLI>` as an unresolved template for that
+  invocation.
 - The source of the observed artifact identity for a running package: UNKNOWN
   (npm launcher design §4).
 - The exact `LLMTOOL_PYTHON` override precedence and candidate order: open
   (npm launcher design §3).
+- The validation-run command that records `NOT_TESTED` for an empty `checks`
+  list: UNKNOWN (A13.1 design §4.2, §4.3; A13.0 test-execution-modes note,
+  "No-test path").
 - The `llmtool setup` command and `llmtool doctor` output: UNKNOWN in the read
   design set; doctor is only named as planned A13.4 diagnostics.
 - How a clean user Python obtains the core's declared runtime dependencies,
