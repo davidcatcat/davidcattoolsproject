@@ -93,11 +93,22 @@ Each fact names its source.
 
 ### 3.2 The #289 and #529 anchors
 
-`approval_refs.retain_release_issues` (F2) already is a list of issue numbers for retain-release. **Recommendation: use it; no schema change, no new storage.**
+`approval_refs.retain_release_issues` (F2) already is a list of issue numbers for retain-release, so the schema needs no change. Whether the Owner's live file lists 289 and 529 in it is UNKNOWN, and the digest effect depends on the answer.
 
-* UNKNOWN: whether the Owner's live file lists 289 and 529 there.
 * UNKNOWN: whether `d6_worktree_lifecycle.py` already reads the field. One of its allowlisted lines builds its pattern from `trust["slug"]`, so it may read trust. The 289/529 literal line is separate, and the reason it remains is not visible.
-* If the live file lacks the two numbers, the Owner adds them with `trust init --replace`. That rotation changes the digest, so section 5.1 applies to it.
+* The field is required by the schema (1 to 8 ints, F2), so the live file has some value there. Only its content is UNKNOWN.
+
+**Options.**
+
+* **R1. The live field already lists 289 and 529.** Use it. `trust.json` bytes do not change, so no digest effect.
+* **R2. The field lacks them; rotate `trust.json` with `trust init --replace`.** Per F7 and F8 the Owner supplies a full draft (all existing `approval_refs` values plus the added numbers), confirms the old digest and runs it from the trusted checkout. The raw bytes change, so the digest changes and every consumer in the second column of the section 6 table applies. The binding changes only if the roots, slug or origins change, which a rotation from the same checkout does not do (F7). Even a draft with unchanged content may change the bytes, because `_init` writes its own formatting (sorted keys, indent 2). Whether the live file already has that form is UNKNOWN.
+* **R3. The field lacks them; hold them in the anchors file (A3).** An optional `retain_release_issues` list (1 to 8 ints) in `owner-anchors.json`, written by the Owner, read by the retain-release code as a supplement to the trust field. `trust.json` is untouched, so no digest effect. Cost: two homes for one kind of value, and the implementing Task must define how the lifecycle script combines them (UNKNOWN; it was not read). A union must not widen what the trust field permits for any other purpose.
+
+**Recommendation: a preflight decides, and the default avoids a digest change.**
+
+1. The Owner preflight (section 5.2, step 3) reports, with no values printed, whether the live field already covers 289 and 529. This needs a new status line, because `_show` prints no `approval_refs`.
+2. If yes: R1. No digest effect, nothing to write.
+3. If no: R3, so the "no consumer re-keys or lapses" result of section 6 stays true on every branch. R2 is the alternative only if the Owner wants one source of truth and accepts the re-consent cost in section 6.2.
 
 ### 3.3 The #120 anchors
 
@@ -146,7 +157,7 @@ The live `trust.json` is not migrated at all.
 
 1. Owner decision, relayed in PM chat and recorded by the PM as a relayed comment (`actor=PM`), approving the file name and values.
 2. Owner creates the anchors file on every host that runs llmtool or the monitor. The host list is UNKNOWN. It includes at least the host running the monitor and the host where the PM runs tests.
-3. A read-only preflight on each host reports OK or a code, and never prints the values. The check could be a new `trust` subcommand, or an extension of `_show`. The PM records its output in the PR.
+3. A read-only preflight on each host reports OK or a code, and never prints the values. It also reports whether the live `retain_release_issues` already covers 289 and 529, which selects R1 or R3 (section 3.2). The check could be a new `trust` subcommand, or an extension of `_show`. The PM records its output in the PR.
 4. Merge one change: the reader, `github_identity` using it, the removed literals, and the removed allowlist entries.
 
 A fully mechanical pre-merge check against a private home file is not available. CI may run on hosted runners (F18), which have no Owner home. The guard on a missed preflight is therefore twofold:
@@ -175,13 +186,29 @@ The Owner's `trust.json` is Owner authority, and the same holds for the anchors 
 
 **c3 is rejected.** Three places hash raw bytes independently: `load_trust`, the rotation double check in `_init`, and `check_project_selection` with `update_registry`. All would need one shared function. Defining the digest as "raw bytes when the block is absent, canonical form when present" is not stable. Excluding the logins would also mean an Owner edit lapses nothing, although they are trust anchors.
 
-**Recommendation: c4, with A3.** `trust.json` bytes, `sha256` and `binding_sha256` do not change, so no consumer re-keys or lapses. If the Owner chooses A1 or A2, c1 and c2 apply together and the third column shows the effect. The binding is not affected in either case, because the logins are not among its inputs.
+**Recommendation: c4, with A3, and with R1 or R3 for the #289 and #529 anchors (section 3.2).** On those paths `trust.json` bytes, `sha256` and `binding_sha256` do not change, so no consumer re-keys or lapses. The claim is conditional on that choice. It does not hold if the Owner picks A1, A2, or R2 (a rotation to add 289 and 529). In those cases c1 and c2 apply together and the third column shows the effect. The binding is not affected by a login-only change, because the logins are not among its inputs. A rotation from the same checkout (R2) keeps the binding too (F7).
 
-| Consumer (file, function) | Under the recommendation (A3) | Under A1 or A2 (digest changes) |
+### 6.1 Digest effects by branch
+
+| Branch | `trust.json` bytes | `sha256` | `binding_sha256` | Handling |
+| --- | --- | --- | --- | --- |
+| A3 with R1 | unchanged | unchanged | unchanged | none |
+| A3 with R3 | unchanged | unchanged | unchanged | none; the Owner writes only the anchors file |
+| A3 with R2 | rewritten by `trust init --replace` | changes | unchanged (same checkout) | section 6.2 |
+| A1 or A2 | rewritten | changes | unchanged | section 6.2, plus the two-merge order in section 5.1 |
+
+### 6.2 Handling when the digest changes (R2, A1, A2)
+
+* **Order.** The Owner rotates only when no run is active, because `check_trust_digest_unchanged` refuses a run that sees the file change. The rotation uses `--confirm-rotation` with the old digest (F8). The PM records the new `trust_sha256` and `affected_active_records` printed by `_init`.
+* **Lapse (c2), with no code change.** Every stored external-write authorization gives `REFUSE_TRUST_MISMATCH` (F11). Each project needs a fresh consent through `prompt_external_write_consent`. The PM must tell the Owner this before the rotation, because it is the cost of R2, A1 and A2.
+* **Re-key (c1), automatic.** `load_trust`, `_show`, new `update_registry` entries and new consent records take the new digest at their next call. Process caches (`_TRUST_CACHE`) need a restart to see it.
+* **Not covered by this note (UNKNOWN).** Existing D6 registry records keep the old `trust_sha256`; `_affected_active_records` does not count them when the binding is unchanged (F9). Who compares that field is UNKNOWN. The registry digest checks (`check_project_selection`, `check_legacy_operation_separation`) and the migration marker `legacy_trust_sha256` are affected only if the registry's trust bytes are the Owner file (F12, UNKNOWN). The implementing Task must resolve both before choosing R2 or A1/A2.
+
+| Consumer (file, function) | Under the recommendation (A3 with R1 or R3) | If the trust.json bytes change (A1, A2, or R2) |
 | --- | --- | --- |
 | `trust.py` `load_trust` (`sha256`, `binding_sha256`) | none | new `sha256`; `binding_sha256` unchanged |
-| `trust_cli.py` `_init` (rotation confirm, printed digest) | none | the confirm digest must be the old one; the new one is printed. `_init` must carry or require the block (F7) |
-| `trust_cli.py` `_show` | none. Add an anchors status line (OK or code, no values) for the preflight | prints the new digest |
+| `trust_cli.py` `_init` (rotation confirm, printed digest) | none | the confirm digest must be the old one; the new one is printed. For A1 or A2, `_init` must carry or require the block (F7). For R2 the draft must carry every existing `approval_refs` value |
+| `trust_cli.py` `_show` | none for the digest. Add a preflight status line (OK or code, no values) for the anchors file and for whether `retain_release_issues` covers 289 and 529 | prints the new digest |
 | `trust_cli.py` `_affected_active_records` | none | counts by binding, so a login-only change adds nothing; stale stored digests in D6 records are not counted (F9) |
 | `external_write_authorization.py` `check_external_write` | none | every stored authorization gives `REFUSE_TRUST_MISMATCH` until consent is given again |
 | `external_write_gate.py` `gate_external_write` | none | same, passed through |
@@ -212,7 +239,9 @@ These fall outside this Task's write scope and are for the implementing Task.
 ## 8. UNKNOWN, to be resolved by the implementing Task
 
 * The hosts that need the anchors file.
-* Whether the live `trust.json` already lists 289 and 529 in `retain_release_issues`, and whether `worker_dispatch_issue` is the #120 anchor.
+* Whether the live `trust.json` already lists 289 and 529 in `retain_release_issues` (this decides R1 against R2 or R3, and so whether the digest changes), and whether `worker_dispatch_issue` is the #120 anchor.
+* Whether the live `trust.json` bytes already match the formatting `_init` writes (affects whether an R2 rotation with unchanged content still changes the digest).
+* How the retain-release code should combine the trust field with an anchors-file supplement (R3).
 * How `d6_worktree_lifecycle.py`, `worker_dispatch.py` and `test_triage_worker.py` use their allowlisted lines (not read).
 * Where `current_trust_sha256` comes from for the external-write functions, and where the migration marker's `legacy_trust_sha256` and the D6 record digests are compared.
 * Whether the registry's `trust_bytes` are ever the Owner's `trust.json`.
@@ -227,8 +256,8 @@ These fall outside this Task's write scope and are for the implementing Task.
 | Question | Recommendation |
 | --- | --- |
 | (a) logins and #120 | A3: a separate Owner-controlled `owner-anchors.json` next to `trust.json`, with the #120 values if `worker_dispatch_issue` is not that anchor |
-| (a) #289 and #529 | reuse the existing `approval_refs.retain_release_issues` |
-| (b) migration | `trust.json` is not migrated. Owner writes the new file on each host first; PM preflight evidence is a merge precondition; the code fails closed. If A1 or A2 is chosen instead, two merges with the Owner write between them |
+| (a) #289 and #529 | preflight first. If the live `approval_refs.retain_release_issues` already lists them, reuse it (R1). If not, hold them in the anchors file (R3); a `trust init --replace` rotation (R2) is the costly alternative |
+| (b) migration | `trust.json` is not migrated. Owner writes the new file on each host first; PM preflight evidence is a merge precondition; the code fails closed. If A1, A2 or R2 is chosen instead, the digest changes and section 6.2 applies; A1 and A2 also need two merges with the Owner write between them |
 | (b) who writes | the Owner, after a relayed decision; no Developer or Reviewer session writes under the home directory |
-| (c) digest | c4: `trust.json` and its digest unchanged, so no consumer re-keys or lapses |
+| (c) digest | c4 with A3 and R1 or R3: `trust.json` and its digest unchanged, so no consumer re-keys or lapses. Conditional: under A1, A2 or R2 the digest changes, authorizations lapse and the section 6.2 handling applies |
 | (d) monitor | d2 now (by-path load of the stdlib-only reader); d1 once the venv fix has landed |
