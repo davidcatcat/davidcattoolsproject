@@ -238,6 +238,7 @@ def _check_dispatch_policy():
         'WORKER_POLICY_AMBIGUOUS',
         'WORKER_POLICY_CHANGED',
         'WORKER_POLICY_INVALID',
+        'WORKER_POLICY_ENTRY_MISSING',
     }
     for key in worker_keys:
         decision = worker_dispatch.evaluate(key)

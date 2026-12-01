@@ -188,13 +188,52 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertEqual((res['name'], res['code'], res['status']),
                          ('dispatch_policy', 'DISPATCH_POLICY_OK', 'PASS'))
 
-        for err_code in ('WORKER_POLICY_MISSING', 'WORKER_POLICY_INVALID', 'WORKER_REPOSITORY_CONFIG_INVALID'):
+        for err_code in (
+                'WORKER_POLICY_MISSING',
+                'WORKER_POLICY_INVALID',
+                'WORKER_REPOSITORY_CONFIG_INVALID',
+                'WORKER_POLICY_ENTRY_MISSING',
+        ):
             bad_decision = worker_dispatch.PolicyDecision('agy', False, err_code, None)
             with self.subTest(err_code=err_code), \
                     patch('llmtool.worker_dispatch.evaluate', return_value=bad_decision):
                 res = doctor._check_dispatch_policy()
             self.assertEqual((res['name'], res['code'], res['status']),
                              ('dispatch_policy', err_code, 'FAIL'))
+
+        legacy_workers = {}
+        for key in sorted(worker_dispatch.WORKERS):
+            if key == 'gw-agent':
+                legacy_workers[key] = {
+                    'dispatch': 'PAUSED',
+                    'decided_by': 'PM',
+                    'decided_at': '2026-11-11',
+                    'reason': 'synthetic legacy policy test',
+                    'evidence': 'https://github.com/davidcatcat/davidcattoolsproject/issues/120',
+                }
+            else:
+                legacy_workers[key] = {
+                    'dispatch': 'ALLOWED',
+                    'decided_by': 'Owner',
+                    'decided_at': '2026-11-11',
+                    'reason': 'synthetic legacy policy test',
+                    'evidence': 'https://github.com/davidcatcat/davidcattoolsproject/issues/289',
+                }
+        legacy_policy = self.base / 'worker-dispatch.json'
+        legacy_policy.write_text(
+            json.dumps({'schema_version': 1, 'workers': legacy_workers}),
+            encoding='utf-8',
+        )
+        repo_cfg = {
+            'slug': 'davidcatcat/davidcattoolsproject',
+            'dispatch_issue': 289,
+            'dispatch_evidence_pr': 1,
+        }
+        with patch.object(worker_dispatch, '_POLICY_PATH', legacy_policy), \
+                patch('llmtool.worker_dispatch.repository_config', return_value=repo_cfg):
+            res = doctor._check_dispatch_policy()
+        self.assertEqual((res['name'], res['code'], res['status']),
+                         ('dispatch_policy', 'WORKER_POLICY_ENTRY_MISSING', 'FAIL'))
 
     def test_cli_doctor_json_outputs_one_object_without_probe_or_inference(self):
         fake_components = [
