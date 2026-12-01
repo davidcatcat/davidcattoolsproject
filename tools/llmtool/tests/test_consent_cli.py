@@ -87,7 +87,10 @@ class _Base(unittest.TestCase):
             prompts.append(text)
             if not queue:
                 raise EOFError
-            return queue.pop(0)
+            item = queue.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
 
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -381,6 +384,53 @@ class RefusalTest(_Base):
         with mock.patch.object(consent_cli, '_resolve_project', side_effect=error):
             self.assertRefused(self.run_consent(['show', KEY]),
                                consent_cli.CONSENT_REFUSED)
+
+
+class InterruptTest(_Base):
+    """An interrupt of the confirmation is exit 130, never a decline."""
+
+    def assertInterrupted(self, result):
+        status, out, err = result
+        self.assertEqual((status, out), (130, ''))
+        self.assertEqual(err, 'llmtool: interrupted\n')
+
+    def test_interrupted_grant(self):
+        result = self.run_consent(['grant', KEY, '--operation', 'merge'],
+                                  answers=[KeyboardInterrupt()])
+        self.assertInterrupted(result)
+        self.assertEqual(len(self.prompts), 1)
+        self.assertIsNone(self.load())
+        self.assertEqual(self.stored_files(), [])
+
+    def test_interrupted_revoke_keeps_the_record(self):
+        self.grant('merge')
+        before = self.load()
+        result = self.run_consent(['revoke', KEY],
+                                  answers=[KeyboardInterrupt()])
+        status, out, err = result
+        self.assertEqual((status, out), (130, ''))
+        self.assertTrue(err.endswith('llmtool: interrupted\n'))
+        self.assertNotIn('CONFIRMATION_DECLINED', err)
+        self.assertEqual(self.load(), before)
+
+
+class ConfigDirectoryRefusalTest(_Base):
+    """A relative XDG_CONFIG_HOME makes the store refuse; the command prints
+    one fixed code line and exits 1, with no traceback and no value."""
+
+    def test_relative_config_home_refuses_every_action(self):
+        self.env = {'HOME': self.home, 'XDG_CONFIG_HOME': 'relative-config'}
+        for argv in RefusalTest.ACTIONS:
+            with self.subTest(action=argv[0]):
+                status, out, err = self.run_consent(
+                    argv, answers=['yes ' + KEY])
+                self.assertEqual((status, out), (1, ''))
+                self.assertRegex(err, r'\Allmtool: [A-Z][A-Z0-9_]*\n\Z')
+                self.assertNotIn('Traceback', err)
+                for value in ('relative-config', self.home, KEY, SLUG,
+                              self.sha):
+                    self.assertNotIn(value, err)
+        self.assertEqual(self.stored_files(), [])
 
 
 class RealValidatorTest(_Base):

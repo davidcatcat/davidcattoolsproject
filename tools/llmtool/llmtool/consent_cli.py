@@ -17,7 +17,9 @@ All three actions are interactive only. They refuse with
 terminals, before any record, registry or trust file is read or written.
 Prompts go to stderr. A declined confirmation refuses with
 ``CONFIRMATION_DECLINED``. Every refusal prints a single ``llmtool: <CODE>``
-line on stderr and nothing else: no path, project key or input value.
+line on stderr and nothing else: no path, project key or input value. An
+interrupt of the confirmation ends with ``llmtool: interrupted`` and exit 130,
+not as a declined confirmation.
 
 The command needs no configured provider; ``cli.main`` dispatches it before
 configuration is resolved.
@@ -41,6 +43,7 @@ from .project_files_read import read_project_trust, read_registry
 from .project_key import ProjectKeyError, check_key
 from .project_selection import check_project_selection
 from .project_trust_schema import validate_project_trust
+from .user_config_paths import UserConfigDirError
 
 INTERACTIVE_TERMINAL_REQUIRED = 'INTERACTIVE_TERMINAL_REQUIRED'
 CONFIRMATION_DECLINED = 'CONFIRMATION_DECLINED'
@@ -107,6 +110,31 @@ def _read_answer(text):
     if line == '':
         raise EOFError
     return line.rstrip('\r\n')
+
+
+class _GuardedInput:
+    """Wrap the prompt input and remember an interrupt.
+
+    ``prompt_external_write_consent`` treats an interrupt like any other
+    unconfirmed answer and returns no record. The wrapper records that an
+    interrupt happened, so the action can end with the interrupt exit status
+    instead of a declined confirmation.
+    """
+
+    def __init__(self, input_fn):
+        self._input_fn = input_fn
+        self.interrupted = False
+
+    def __call__(self, text):
+        try:
+            return self._input_fn(text)
+        except KeyboardInterrupt:
+            self.interrupted = True
+            raise
+
+    def raise_if_interrupted(self):
+        if self.interrupted:
+            raise KeyboardInterrupt
 
 
 def _refusal_code(exc):
@@ -200,6 +228,7 @@ def _grant(args, env, home, input_fn):
         project.key, project.slug, sorted(set(args.operations)),
         project.trust_sha256, input_fn, True)
     if record is None:
+        input_fn.raise_if_interrupted()
         raise _Refusal(CONFIRMATION_DECLINED)
     consent_store.save(env, home, record)
     print('Consent recorded for project ' + project.key + '.')
@@ -230,6 +259,7 @@ def _revoke(args, env, home, input_fn):
         project.key, project.slug, list(record['operations']),
         project.trust_sha256, input_fn, True)
     if confirmed is None:
+        input_fn.raise_if_interrupted()
         raise _Refusal(CONFIRMATION_DECLINED)
     consent_store.revoke(env, home, project.key)
     print('Consent revoked for project ' + project.key + '.')
@@ -237,7 +267,7 @@ def _revoke(args, env, home, input_fn):
 
 
 def run_consent(args, *, env=None, home=None, terminal=None, input_fn=None):
-    """Run one consent action and return its exit status (0 or 1).
+    """Run one consent action and return its exit status (0, 1, 2 or 130).
 
     ``env`` and ``home`` locate the per-user configuration; ``terminal`` and
     ``input_fn`` replace the real terminal check and prompt input. They
@@ -262,15 +292,20 @@ def run_consent(args, *, env=None, home=None, terminal=None, input_fn=None):
             home = os.path.expanduser('~')
         if input_fn is None:
             input_fn = _read_answer
+        input_fn = _GuardedInput(input_fn)
         if action == 'grant':
             return _grant(args, env, home, input_fn)
         if action == 'show':
             return _show(args, env, home)
         return _revoke(args, env, home, input_fn)
     except (_Refusal, trust.TrustError, ProjectKeyError,
-            consent_store.ConsentStoreError, ConsentPromptError) as exc:
+            consent_store.ConsentStoreError, ConsentPromptError,
+            UserConfigDirError) as exc:
         print('llmtool: ' + _refusal_code(exc), file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print('llmtool: interrupted', file=sys.stderr)
+        return 130
 
 __all__ = (
     'CONFIRMATION_DECLINED',
