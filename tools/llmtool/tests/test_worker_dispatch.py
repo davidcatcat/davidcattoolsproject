@@ -15,6 +15,9 @@ from unittest.mock import patch
 _MODULE_HOME = tempfile.TemporaryDirectory()
 _IMPORT_HOME_PATCH = patch.dict(os.environ, {'HOME': _MODULE_HOME.name})
 _IMPORT_HOME_PATCH.start()
+# #2793: an inherited XDG_CONFIG_HOME would name a per-user policy outside the
+# temporary HOME. patch.dict restores it on stop.
+os.environ.pop('XDG_CONFIG_HOME', None)
 from llmtool import worker_dispatch
 from llmtool.errors import LLMToolError
 from llmtool.task_store import TaskStore, new_id
@@ -30,7 +33,8 @@ def setUpModule():
     global _MODULE_HOME_PATCH
     _MODULE_HOME_PATCH = patch.dict(os.environ, {'HOME': _MODULE_HOME.name})
     _MODULE_HOME_PATCH.start()
-    user_config = Path(_MODULE_HOME.name) / '.config' / 'llmtool' / 'config.yaml'
+    os.environ.pop('XDG_CONFIG_HOME', None)
+    user_config =Path(_MODULE_HOME.name) / '.config' / 'llmtool' / 'config.yaml'
     user_config.parent.mkdir(parents=True)
     user_config.write_text('generation: {}\n', encoding='utf-8')
 
@@ -113,6 +117,8 @@ class WorkerDispatchTests(unittest.TestCase):
                 # Control: the flipped file is a real refusal when it is the policy read.
                 with patch.object(worker_dispatch, '_POLICY_PATH', live), \
                         patch.object(worker_dispatch, '_DEFAULT_POLICY_PATH', live), \
+                        patch.object(worker_dispatch, '_checkout_policy_path',
+                                     return_value=live), \
                         patch.object(worker_dispatch, '_policy_candidates', return_value=[live]):
                     self.assertEqual(worker_dispatch.evaluate(key).reason_code, 'OWNER_PAUSED')
                 with patch.object(worker_dispatch, '_DEFAULT_POLICY_PATH', live), \
