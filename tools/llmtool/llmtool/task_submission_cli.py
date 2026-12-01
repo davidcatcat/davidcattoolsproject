@@ -2186,7 +2186,9 @@ def _review_prompt_authoring_family(developer):
     """#3193: the authoring model family a Task records for its Developer, or UNKNOWN.
 
     The family is the model_provenance family recorded for the run when it is a
-    well-formed name other than UNKNOWN; otherwise the family task_completion
+    well-formed name other than UNKNOWN. When the provider reported a served
+    model whose family is not established, the result is UNKNOWN and the
+    requested model is not consulted. Otherwise it is the family task_completion
     reads from the recorded Developer route and model, when that is a plain
     family name. Anything else is UNKNOWN, never a guess. Never raises.
     """
@@ -2196,6 +2198,12 @@ def _review_prompt_authoring_family(developer):
         if (type(recorded) is str and recorded.upper() != 'UNKNOWN' and
                 _REVIEW_PROMPT_FAMILY_NAME.match(recorded) is not None):
             return recorded
+        reported = provenance.get('provider_model') if type(provenance) is dict else None
+        if type(reported) is str and reported:
+            # The provider reported the model it served, and its family could
+            # not be read from it. The requested model is not what served the
+            # run, so the family is not established: never fall back to it.
+            return 'UNKNOWN'
         derived = task_completion._reviewer_author_family(developer)
         if type(derived) is str and derived.upper() == 'OTHER':
             # 'other' only says the family is neither claude nor codex; the

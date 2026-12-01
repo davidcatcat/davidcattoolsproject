@@ -117,6 +117,25 @@ class ReviewModelFamilyPromptTests(unittest.TestCase):
         lines = self.render(developer, 'codex-reviewer')
         self.assertIn(AUTHORING + 'claude', lines)
 
+    def test_unrecognized_provider_model_keeps_unknown_despite_requested_model(self):
+        provenance = dict(_provenance('UNKNOWN'), provider_model='mystery-model-1')
+        developer = {'provider_profile': 'claude', 'model': 'claude-sonnet-5-5',
+                     'model_provenance': provenance}
+        for identity in ('codex-reviewer', 'claude-reviewer', 'agy-reviewer'):
+            with self.subTest(reviewer=identity):
+                lines = self.render(developer, identity)
+                self.assertEqual([line for line in lines if line.startswith(AUTHORING)],
+                                 [AUTHORING + 'UNKNOWN'])
+                self.assertNotIn(AUTHORING + 'claude', lines)
+
+    def test_recognized_provider_model_family_is_still_named(self):
+        provenance = dict(_provenance('codex'), provider_model='gpt-5')
+        developer = {'provider_profile': 'claude', 'model': 'claude-sonnet-5-5',
+                     'model_provenance': provenance}
+        lines = self.render(developer, 'claude-reviewer')
+        self.assertEqual([line for line in lines if line.startswith(AUTHORING)],
+                         [AUTHORING + 'codex'])
+
     def test_authoring_family_unknown_when_it_cannot_be_established(self):
         for developer_family in (None, 'other family!', 'UNKNOWN', 'other', 7):
             with self.subTest(derived=developer_family):
