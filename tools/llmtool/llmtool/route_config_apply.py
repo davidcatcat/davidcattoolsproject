@@ -19,6 +19,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import secrets
 import stat
 import tempfile
 
@@ -182,6 +183,7 @@ def _canonicalize_and_validate(document: Mapping[str, object]) -> bytes:
 def _read_regular_file_bytes(path: Path) -> bytes:
     flags = (
         os.O_RDONLY
+        | getattr(os, 'O_NONBLOCK', 0)
         | getattr(os, 'O_NOFOLLOW', 0)
         | getattr(os, 'O_CLOEXEC', 0)
     )
@@ -229,6 +231,89 @@ def _ensure_owner_only_config_dir(config_dir: Path) -> None:
         create_project_directory(config_dir)
     except ProjectWriteError as exc:
         raise RouteConfigApplyError(exc.code) from None
+
+
+def _fsync_directory(directory: Path) -> None:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, 'O_DIRECTORY', 0)
+        | getattr(os, 'O_NOFOLLOW', 0)
+        | getattr(os, 'O_CLOEXEC', 0)
+    )
+    descriptor = os.open(directory, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _verify_existing_regular_target(
+    target_path: Path,
+    expected_stat: os.stat_result,
+) -> None:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, 'O_NONBLOCK', 0)
+        | getattr(os, 'O_NOFOLLOW', 0)
+        | getattr(os, 'O_CLOEXEC', 0)
+    )
+    try:
+        descriptor = os.open(target_path, flags)
+    except OSError:
+        raise RouteConfigApplyError(USER_OVERRIDE_INVALID_CODE) from None
+    try:
+        info = os.fstat(descriptor)
+    except OSError:
+        raise RouteConfigApplyError(USER_OVERRIDE_INVALID_CODE) from None
+    finally:
+        os.close(descriptor)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_ino != expected_stat.st_ino
+        or info.st_dev != expected_stat.st_dev
+    ):
+        raise RouteConfigApplyError(USER_OVERRIDE_INVALID_CODE)
+
+
+def _write_target_via_project_helper(
+    config_dir: Path,
+    target_path: Path,
+    raw: bytes,
+    expected_target_stat: os.stat_result | None,
+) -> None:
+    staging_path = config_dir / (
+        '.' + DEVELOPER_ROUTES_RESOURCE + '.' + secrets.token_hex(12)
+    )
+    try:
+        write_project_file(staging_path, raw)
+    except ProjectWriteError as exc:
+        raise RouteConfigApplyError(exc.code) from None
+
+    try:
+        if expected_target_stat is None:
+            try:
+                os.link(staging_path, target_path)
+            except FileExistsError:
+                raise RouteConfigApplyError(USER_OVERRIDE_INVALID_CODE) from None
+            except OSError:
+                raise RouteConfigApplyError('PROJECT_WRITE_FAILED') from None
+            try:
+                os.unlink(staging_path)
+                _fsync_directory(config_dir)
+            except OSError:
+                raise RouteConfigApplyError('PROJECT_WRITE_FAILED') from None
+        else:
+            _verify_existing_regular_target(target_path, expected_target_stat)
+            try:
+                os.replace(staging_path, target_path)
+                _fsync_directory(config_dir)
+            except OSError:
+                raise RouteConfigApplyError('PROJECT_WRITE_FAILED') from None
+    finally:
+        try:
+            staging_path.unlink()
+        except OSError:
+            pass
 
 
 def preview_route_config(
@@ -335,10 +420,12 @@ def apply_route_config(
                 wrote=False,
             )
 
-    try:
-        write_project_file(target_path, preview.canonical_bytes)
-    except ProjectWriteError as exc:
-        raise RouteConfigApplyError(exc.code) from None
+    _write_target_via_project_helper(
+        config_dir,
+        target_path,
+        preview.canonical_bytes,
+        target_stat,
+    )
 
     return RouteConfigApplyResult(
         path=target_path,

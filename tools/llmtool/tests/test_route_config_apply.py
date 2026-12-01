@@ -184,6 +184,63 @@ class RouteConfigApplyTests(unittest.TestCase):
         self.assertFalse(self._target_file.is_symlink())
         self.assertEqual(marker.read_text(encoding='utf-8'), 'keep')
 
+    def test_symlink_swapped_before_write_helper_when_missing_refuses_and_stays_untouched(self) -> None:
+        doc = _valid_route_document(effort='low')
+        preview = preview_route_config(doc)
+        outside_target = self.home / 'outside-sentinel.json'
+        outside_target.write_text('{"sentinel": "keep"}\n', encoding='utf-8')
+
+        from llmtool import route_config_apply as apply_mod
+
+        real_write = apply_mod.write_project_file
+
+        def swap_before_write(path: Path, raw: bytes) -> Path:
+            self._target_file.symlink_to(outside_target)
+            return real_write(path, raw)
+
+        with mock.patch.object(apply_mod, 'write_project_file', side_effect=swap_before_write):
+            with self.assertRaises(RouteConfigApplyError) as ctx:
+                apply_route_config(preview.sha256, doc)
+
+        self.assertEqual(ctx.exception.code, USER_OVERRIDE_INVALID_CODE)
+        self.assertTrue(self._target_file.is_symlink())
+        self.assertEqual(list(self._config_dir.iterdir()), [self._target_file])
+        self.assertEqual(
+            outside_target.read_text(encoding='utf-8'),
+            '{"sentinel": "keep"}\n',
+        )
+
+    def test_symlink_swapped_before_write_helper_when_regular_exists_refuses_and_stays_untouched(self) -> None:
+        doc_v1 = _valid_route_document(effort='low')
+        preview_v1 = preview_route_config(doc_v1)
+        apply_route_config(preview_v1.sha256, doc_v1)
+
+        doc_v2 = _valid_route_document(effort='high')
+        preview_v2 = preview_route_config(doc_v2)
+        outside_target = self.home / 'outside-sentinel.json'
+        outside_target.write_text('{"sentinel": "keep"}\n', encoding='utf-8')
+
+        from llmtool import route_config_apply as apply_mod
+
+        real_write = apply_mod.write_project_file
+
+        def swap_before_write(path: Path, raw: bytes) -> Path:
+            self._target_file.unlink()
+            self._target_file.symlink_to(outside_target)
+            return real_write(path, raw)
+
+        with mock.patch.object(apply_mod, 'write_project_file', side_effect=swap_before_write):
+            with self.assertRaises(RouteConfigApplyError) as ctx:
+                apply_route_config(preview_v2.sha256, doc_v2)
+
+        self.assertEqual(ctx.exception.code, USER_OVERRIDE_INVALID_CODE)
+        self.assertTrue(self._target_file.is_symlink())
+        self.assertEqual(list(self._config_dir.iterdir()), [self._target_file])
+        self.assertEqual(
+            outside_target.read_text(encoding='utf-8'),
+            '{"sentinel": "keep"}\n',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
