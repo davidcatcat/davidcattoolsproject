@@ -7,6 +7,7 @@ network and assert that building or verifying a manifest writes nothing.
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import socket
 import tempfile
@@ -228,6 +229,49 @@ class VerifyManifestTests(_TreeTestCase):
         self.assertEqual(m.verify_manifest(self.root, self.manifest,
                                            include_unlisted=True),
                          m.ARTIFACT_VERIFY_UNLISTED)
+
+    def test_unlisted_scan_nested_error_is_unreadable(self):
+        self.write('hidden/extra.txt', b'extra')
+        hidden = self.root / 'hidden'
+        real_scandir = os.scandir
+        reached = []
+
+        def failing_scandir(path='.'):
+            if Path(path) == hidden:
+                reached.append(Path(path))
+                raise PermissionError('synthetic traversal failure')
+            return real_scandir(path)
+
+        with mock.patch('os.scandir', side_effect=failing_scandir):
+            result = m.verify_manifest(self.root, self.manifest,
+                                       include_unlisted=True)
+        self.assertTrue(reached)
+        self.assertEqual(result, m.ARTIFACT_VERIFY_UNREADABLE)
+
+    def test_unlisted_scan_root_error_is_unreadable(self):
+        reached = []
+
+        def failing_scandir(path='.'):
+            reached.append(Path(path))
+            raise PermissionError('synthetic traversal failure')
+
+        with mock.patch('os.scandir', side_effect=failing_scandir):
+            result = m.verify_manifest(self.root, self.manifest,
+                                       include_unlisted=True)
+        self.assertTrue(reached)
+        self.assertEqual(result, m.ARTIFACT_VERIFY_UNREADABLE)
+
+    def test_unlisted_scan_is_optional_on_error(self):
+        calls = []
+
+        def failing_scandir(path='.'):
+            calls.append(Path(path))
+            raise PermissionError('synthetic traversal failure')
+
+        with mock.patch('os.scandir', side_effect=failing_scandir):
+            result = m.verify_manifest(self.root, self.manifest)
+        self.assertEqual(result, m.ARTIFACT_VERIFY_MATCH)
+        self.assertEqual(calls, [])
 
     def test_malformed_manifest_is_refused(self):
         for value in (b'not json', b'{}', b'[] trailing', None,

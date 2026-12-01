@@ -255,8 +255,16 @@ def _parse_manifest(manifest_bytes):
 
 
 def _unlisted_file(root_value, listed):
-    """Return True when the tree holds one file whose path is not listed."""
-    for directory, _directories, filenames in os.walk(root_value, followlinks=False):
+    """Return True when the tree holds one file whose path is not listed.
+
+    A directory that cannot be scanned raises its ``OSError`` instead of being
+    skipped, so an incomplete scan never reads as a tree with no extras.
+    """
+    def _raise(error):
+        raise error
+
+    for directory, _directories, filenames in os.walk(
+            root_value, followlinks=False, onerror=_raise):
         for name in filenames:
             relative = os.path.relpath(
                 os.path.join(directory, name), root_value
@@ -299,8 +307,13 @@ def verify_manifest(root, manifest_bytes, *, include_unlisted=False):
                 return ARTIFACT_VERIFY_WRONG_SIZE
             if hashlib.sha256(data).hexdigest() != expected_digest:
                 return ARTIFACT_VERIFY_CHANGED
-        if include_unlisted and _unlisted_file(root_value, listed):
-            return ARTIFACT_VERIFY_UNLISTED
+        if include_unlisted:
+            try:
+                has_unlisted = _unlisted_file(root_value, listed)
+            except OSError:
+                return ARTIFACT_VERIFY_UNREADABLE
+            if has_unlisted:
+                return ARTIFACT_VERIFY_UNLISTED
         return ARTIFACT_VERIFY_MATCH
     finally:
         os.close(root_descriptor)
