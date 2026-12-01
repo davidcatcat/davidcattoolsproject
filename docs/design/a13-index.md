@@ -18,10 +18,10 @@ Tracking: [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/279
 | [a13-profile-wiring-revision-rollback.md](a13-profile-wiring-revision-rollback.md) | A13.0 | Provides the rollout and rollback checklist for A13.0 profile wiring. | UNKNOWN |
 | [a13-profile-wiring-verification.md](a13-profile-wiring-verification.md) | A13.0 | Provides the A13.0 profile-wiring verification checklist. | UNKNOWN |
 | [a13-project-context-consumer-handoff.md](a13-project-context-consumer-handoff.md) | A13.0 | Records the explicit deferral of unwired ProjectContext consumers required by the A13.0 exit checklist. | UNKNOWN |
-| [a13-test-execution-modes.md](a13-test-execution-modes.md) | A13.0 | Defines the A13.0 test-mode interface and its phase boundaries. | decided |
-| [a13-1-github-target-identity-design.md](a13-1-github-target-identity-design.md) | A13.1 | Designs the target branch, GitHub identity, and permissions boundary. | proposed |
-| [a13-1-registration-trust-design.md](a13-1-registration-trust-design.md) | A13.1 | Designs the project registry, stable repository identity, project-scoped trust file and policy, and legacy self-development migration. | proposed |
-| [a13-1-worktree-environment-design.md](a13-1-worktree-environment-design.md) | A13.1 | Designs the canonical root, worktree boundary, D6 environment, and repository/origin verification. | proposed |
+| [a13-test-execution-modes.md](a13-test-execution-modes.md) | A13.0 | Defines the A13.0 test-mode interface and its phase boundaries. | UNKNOWN |
+| [a13-1-github-target-identity-design.md](a13-1-github-target-identity-design.md) | A13.1 | UNKNOWN | proposed |
+| [a13-1-registration-trust-design.md](a13-1-registration-trust-design.md) | A13.1 | UNKNOWN | proposed |
+| [a13-1-worktree-environment-design.md](a13-1-worktree-environment-design.md) | A13.1 | UNKNOWN | proposed |
 | [a13-git-layout-boundary.md](a13-git-layout-boundary.md) | A13.1 | Records where current code refuses a Git layout with a differently named common directory and hands broader support to project registration. | UNKNOWN |
 | [a13-osr-trust-roots-crosswalk.md](a13-osr-trust-roots-crosswalk.md) | A13.1 | Inventories traceable rows for trusted D6 roots (OSR-04) and protected evidence locations (OSR-05). | UNKNOWN |
 | [a13-3-state-inventory.md](a13-3-state-inventory.md) | A13.3 | Inventories every place llmtool keeps or reads per-user state outside a repository. | inventory |
