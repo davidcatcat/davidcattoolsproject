@@ -4,12 +4,14 @@ One function under test, one test class. All owner and repository names
 are made up. The function is pure, so the tests exercise it directly with
 no I/O, mocks or network: accepted origins yield the slug, rebuilding the
 same form from the slug gives back exactly the input, and every other
-form is refused with the one fixed code that shows no value.
+form is refused with the one fixed code that shows no value. A returned
+slug always passes the trust.py repository slug rule.
 """
 
 import unittest
 
 from llmtool.origin_slug import OriginSlugError, slug_from_origin
+from llmtool.trust import _SLUG as TRUST_SLUG
 
 
 class OriginSlugTest(unittest.TestCase):
@@ -40,6 +42,8 @@ class OriginSlugTest(unittest.TestCase):
         'git@github.com:/beta.git',
         'git@github.com:' + 'a' * 40 + '/beta.git',
         'git@github.com:under_score/beta.git',
+        'git@github.com:-alpha/beta.git',
+        'https://github.com/-alpha/beta.git',
         'git@github.com:alpha/' + 'b' * 101 + '.git',
         'git@github.com:alpha/..git',
         'https://github.com/alpha/...git',
@@ -56,6 +60,18 @@ class OriginSlugTest(unittest.TestCase):
             origin = prefix + slug + '.git'
             rebuilt = prefix + slug_from_origin(origin) + '.git'
             self.assertEqual(rebuilt, origin, repr(origin))
+
+    def test_hyphen_leading_owner_is_refused_in_both_forms(self):
+        for prefix in ('git@github.com:', 'https://github.com/'):
+            origin = prefix + '-alpha/beta.git'
+            with self.assertRaises(OriginSlugError, msg=origin):
+                slug_from_origin(origin)
+
+    def test_every_returned_slug_passes_the_trust_repository_rule(self):
+        for prefix, slug in self.ACCEPTED:
+            result = slug_from_origin(prefix + slug + '.git')
+            self.assertIsNotNone(TRUST_SLUG.fullmatch(result), result)
+            self.assertNotIn(result.split('/', 1)[1], ('.', '..'), result)
 
     def test_every_other_form_refuses_with_the_fixed_code_showing_no_value(self):
         for origin in self.REFUSED:
