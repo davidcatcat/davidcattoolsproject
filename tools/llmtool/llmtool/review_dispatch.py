@@ -119,7 +119,7 @@ def _unique_json_object(pairs):
 def _refuse(code, message='Reviewer dispatch refused; details omitted', *, reason=None,
             claim_reason=None, mismatch_keys=None, excerpt=None,
             reply_diagnostic=None, reply_diagnostic_label=None,
-            stream_diagnostic=None, bind_reason=None):
+            stream_diagnostic=None, bind_reason=None, binding_diagnostic=None):
     error = LLMToolError(message)
     error.review_dispatch_code = code
     if reason is not None:
@@ -141,6 +141,9 @@ def _refuse(code, message='Reviewer dispatch refused; details omitted', *, reaso
     if stream_diagnostic is not None:
         # Fixed-word stream position/category and bounded counts only; never stream text.
         error.review_stream_diagnostic = stream_diagnostic
+    if binding_diagnostic is not None:
+        # #3188: fixed words, booleans and counts only; never reply text or values.
+        error.review_binding_diagnostic = binding_diagnostic
     raise error from None
 
 
@@ -667,7 +670,10 @@ def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, ve
     if len(lines) < 3 or lines[0] != expected_marker or lines[1] != expected_status:
         _refuse('REVIEW_NOT_POSTED', reason='REVIEW_HEADER_MISMATCH')
     if binding_line not in lines:
-        _refuse('REVIEW_NOT_POSTED', reason='REVIEW_BINDING_LINE_MISSING')
+        _refuse('REVIEW_NOT_POSTED', reason='REVIEW_BINDING_LINE_MISSING',
+                binding_diagnostic=_binding_diagnostic(
+                    verdict['review'], task_id=task_id, run_id=run_id,
+                    contract_digest=contract_digest, head=head))
     # Use the persisted-result classifier as the authority for the body shape.
     # This keeps direct Codex results and later comment classification in parity.
     from . import review_result
@@ -867,6 +873,66 @@ def _reply_diagnostic_for_raw(raw):
     return _reply_diagnostic(text), None
 
 
+# #3188: the only words a binding diagnosis may hold, in a fixed order.
+_BINDING_PREFIX = 'LLMTOOL-REVIEW-BINDING v1 '
+_BINDING_DIAGNOSTIC_FIELDS = ('task', 'run', 'contract', 'head')
+
+
+def _binding_diagnostic(review, *, task_id, run_id, contract_digest, head):
+    """#3188: content-free diagnosis of a missing review binding line.
+
+    It uses the binding rule of review_result (``_CODEX_BINDING``). It keeps
+    only whether a line starts with the binding prefix, line counts, and which
+    of task, run, contract and head differ in the closest well-formed line.
+    It never keeps reply text or any binding value.
+    """
+    from . import review_result
+    prefix_lines = 0
+    well_formed = 0
+    differs = None
+    for line in review.splitlines():
+        if not line.lstrip().startswith(_BINDING_PREFIX):
+            continue
+        prefix_lines += 1
+        match = review_result._CODEX_BINDING.fullmatch(line.strip())
+        if match is None:
+            continue
+        well_formed += 1
+        current = [name for name, value, expected in zip(
+            _BINDING_DIAGNOSTIC_FIELDS, match.groups(),
+            (task_id, run_id, contract_digest, head)) if value != expected]
+        if differs is None or len(current) < len(differs):
+            differs = current
+    return {
+        'binding_line_present': prefix_lines > 0,
+        'prefix_lines': prefix_lines,
+        'well_formed_lines': well_formed,
+        'differs': differs if differs is not None else [],
+    }
+
+
+def _clean_binding_diagnostic(value):
+    """Return a binding diagnosis rebuilt from fixed keys and types, or None."""
+    if type(value) is not dict:
+        return None
+    present = value.get('binding_line_present')
+    prefix_lines = value.get('prefix_lines')
+    well_formed = value.get('well_formed_lines')
+    differs = value.get('differs')
+    if (type(present) is not bool or
+            type(prefix_lines) is not int or type(well_formed) is not int or
+            type(differs) is not list or
+            any(type(item) is not str or item not in _BINDING_DIAGNOSTIC_FIELDS
+                for item in differs)):
+        return None
+    return {
+        'binding_line_present': present,
+        'prefix_lines': prefix_lines,
+        'well_formed_lines': well_formed,
+        'differs': [name for name in _BINDING_DIAGNOSTIC_FIELDS if name in differs],
+    }
+
+
 def _codex_final_message(raw):
     """Return the last complete Codex agent message when its JSONL is readable."""
     if type(raw) is not bytes or len(raw) > _CODEX_REVIEW_STREAM_CEILING:
@@ -962,6 +1028,8 @@ def _parse_codex_review(raw, *, task_id, run_id, contract_digest, head, version=
         final = _codex_final_message(raw)
         stream_diagnostic = (_codex_stream_diagnostic(raw)
                              if reason == 'OUTPUT_NOT_JSONL' else None)
+        # #3188: the content-free binding diagnosis survives the re-raise below.
+        binding_diagnostic = getattr(exc, 'review_binding_diagnostic', None)
         if reason == 'OUTPUT_NOT_JSONL' and (final is None or not final.strip()):
             # #1163 keeps the fixed-word shape of the bad line. #2486 adds a
             # content-free diagnostic; #2487 never persists the raw reply text.
@@ -971,19 +1039,22 @@ def _parse_codex_review(raw, *, task_id, run_id, contract_digest, head, version=
                     stream_diagnostic=stream_diagnostic)
         if final is None or not final.strip():
             _refuse('REVIEW_NOT_POSTED', reason=reason, excerpt=REVIEW_OUTPUT_ABSENT,
-                    stream_diagnostic=stream_diagnostic)
+                    stream_diagnostic=stream_diagnostic,
+                    binding_diagnostic=binding_diagnostic)
         from .task_submission_cli import _screen_text
         try:
             _screen_text(final, _CODEX_REVIEW_MAX_OUTPUT)
         except LLMToolError:
             _refuse('REVIEW_NOT_POSTED', reason=reason, excerpt=REVIEW_OUTPUT_WITHHELD,
-                    stream_diagnostic=stream_diagnostic)
+                    stream_diagnostic=stream_diagnostic,
+                    binding_diagnostic=binding_diagnostic)
         cut = '\n'.join(final.splitlines()[:40]).encode('utf-8')[:2048].decode('utf-8', 'ignore')
         try:
             excerpt = _screen_text(cut, 2048)
         except LLMToolError:
             _refuse('REVIEW_NOT_POSTED', reason=reason, excerpt=REVIEW_OUTPUT_WITHHELD,
-                    stream_diagnostic=stream_diagnostic)
+                    stream_diagnostic=stream_diagnostic,
+                    binding_diagnostic=binding_diagnostic)
         # #1938: the message holds fixed words and the reply shape, never reply text.
         # #2487: the receipt diagnostic is fixed words/counts, never reply text.
         _refuse('REVIEW_NOT_POSTED', 'Reviewer dispatch refused: %s; %s' % (
@@ -992,7 +1063,8 @@ def _parse_codex_review(raw, *, task_id, run_id, contract_digest, head, version=
                 reason=reason, excerpt=excerpt,
                 reply_diagnostic=(_reply_diagnostic(final)
                                   if reason == 'OUTPUT_NOT_JSONL' else None),
-                stream_diagnostic=stream_diagnostic)
+                stream_diagnostic=stream_diagnostic,
+                binding_diagnostic=binding_diagnostic)
 
 
 def _review_return(claim, result):
@@ -1351,7 +1423,10 @@ def _parse_agy_review(raw, *, task, head, version=1):
     if len(lines) < 3 or lines[0] != expected_marker or lines[1] != expected_status:
         _refuse('REVIEW_NOT_POSTED', reason='REVIEW_HEADER_MISMATCH')
     if binding_line not in lines:
-        _refuse('REVIEW_NOT_POSTED', reason='REVIEW_BINDING_LINE_MISSING')
+        _refuse('REVIEW_NOT_POSTED', reason='REVIEW_BINDING_LINE_MISSING',
+                binding_diagnostic=_binding_diagnostic(
+                    review, task_id=task_id, run_id=run_id,
+                    contract_digest=contract_digest, head=head))
     from . import review_result
     classified = review_result._comment_verdict(
         {'id': 0, 'body': review,
@@ -1547,7 +1622,8 @@ def _prune_receipts(directory, limit=_RECEIPT_PRUNE_LIMIT):
 def _write_refusal_receipt(*, store, task_id, pr_number, head, version,
                            reviewer_task, reason, excerpt_key, excerpt_val,
                            reply_diagnostic=None, stream_diagnostic=None,
-                           contract_digest=None, automatic_rerun=False):
+                           contract_digest=None, automatic_rerun=False,
+                           binding_diagnostic=None):
     root = getattr(store, 'root', None)
     if not isinstance(root, Path):
         return None
@@ -1574,6 +1650,11 @@ def _write_refusal_receipt(*, store, task_id, pr_number, head, version,
     if stream_diagnostic is not None:
         # Fixed-word stream position/category and bounded counts only; no text.
         record['stream_diagnostic'] = stream_diagnostic
+    cleaned_binding = _clean_binding_diagnostic(binding_diagnostic)
+    if cleaned_binding is not None:
+        # #3188: fixed words, booleans and counts about the binding line; no
+        # reply text and no binding value. Older receipts simply lack the key.
+        record['binding_diagnostic'] = cleaned_binding
     if type(contract_digest) is str:
         # #2486: the contract this refusal was bound to, so a re-run can prove
         # the Task contract has not changed since.
@@ -2734,6 +2815,9 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             reply_diagnostic = getattr(exc, 'review_reply_diagnostic', None)
             reply_label = getattr(exc, 'review_reply_diagnostic_label', None)
             stream_diagnostic = getattr(exc, 'review_stream_diagnostic', None)
+            binding_diagnostic = (
+                getattr(exc, 'review_binding_diagnostic', None)
+                if reason == 'REVIEW_BINDING_LINE_MISSING' else None)
             if reply_label is not None:
                 # #2486: a fixed word when the screen refused or bytes did not decode.
                 excerpt_key = 'label'
@@ -2767,7 +2851,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                     reply_diagnostic=reply_diagnostic,
                     stream_diagnostic=stream_diagnostic,
                     contract_digest=contract_digest,
-                    automatic_rerun=refusal_rerun)
+                    automatic_rerun=refusal_rerun,
+                    binding_diagnostic=binding_diagnostic)
                 # #1927: task advance accepts only a str receipt path or None.
                 refusal['receipt_path'] = (None if receipt_path is None
                                            else str(receipt_path))
