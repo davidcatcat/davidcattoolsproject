@@ -232,8 +232,19 @@ An extra digest for the anchors file does not fit the consent record. `REQUIRED_
 These fall outside this Task's write scope and are for the implementing Task.
 
 1. Each of the eight `ALLOWLIST` entries must be deleted in the same change that removes its line, or `stale_entries` fails the test (F17). The `GITHUB_LOGINS` entry goes with the literal tuple.
-2. The guard's AI-login scan rule uses the real login through `github_identity.ai_login()` (F17). Once the login is private, the test can no longer know it without reading the home file, which its docstring says it never does.
-   * **Recommendation:** keep `find_hits` parameterised (its unit tests already use a fake login), and run the real scan with the login from the new reader where that reader works. Where it does not, the test must say it skipped that rule, not pass silently. The Owner or PM should confirm this is acceptable (it weakens the scan on a host with no file).
+2. The guard's AI-login scan rule uses the real login through `github_identity.ai_login()` (F17). Once the login is private, the test can no longer know it without reading the home file, which its docstring says it never does. Hosted CI has no Owner home file (F18), so a scan that needs the file would stop detecting a hard-coded bare AI login on exactly the runs that gate a merge, while still passing. That is not acceptable; the scan must stay effective with no file.
+
+   **Options.**
+
+   * **G1. Require the identity source.** The test fails when the reader cannot supply the AI login. The scan is never weakened, but a hosted CI job that has no Owner home file goes red. This is workable only if CI can be given the file or the value. Whether it can, and how without storing the login in the repository, is UNKNOWN (F18; no CI file was read).
+   * **G2. A committed fingerprint, plus a cross-check where the file exists.** The test fixture holds a SHA-256 digest of each login in lower case, and its string length, not the login. `find_hits` takes the fingerprints as a parameter. For each line and each stored length, it hashes every window of that length (lower-cased) and reports a hit on a match. This is a substring match, as the current `re.escape(ai_login)` rule is, and it needs no home file, so it runs the same on hosted CI and on the Owner's hosts.
+     * A second, separate test method loads the real logins through the new reader and asserts that their digests equal the committed fingerprints. This catches a login change that left the fingerprint stale (a stale fingerprint would stop detecting the new login). Where the reader has no file, only this method is skipped, with a visible skip reason. The scan method is never skipped.
+     * Against: a digest of a short public name can be recovered by guessing, so it is obfuscation, not secrecy. The Owner decides whether a committed digest is acceptable under "do not hard-code" (UNKNOWN). The fingerprint must be updated in the same change as a login change, and the stale case is caught only on a host where the cross-check runs. Which CI or EC2 hosts have the file is UNKNOWN.
+     * The fixture is test code and is not scanned by the guard (F17). A hex digest is not a credential, but it is hex-shaped, so the implementing Task must expect the sensitive screen could flag it. On a refusal the Task returns BLOCKED with metadata only and does not reshape the value (common core rule 5).
+   * **G3. A structural rule only.** Flag any string literal that is login-shaped (the pattern in F14) in a position that reads as an identity (for example compared with, or assigned to, a name containing `login`, `author` or `owner`). It needs no value, but it is a heuristic. It would miss a bare login in any other position and would flag generic code, so it cannot replace a scan of the real value.
+
+   **Recommendation: G2.** It is the only option that is effective with no file, needs no CI provisioning and is mechanical. Use G1 in addition where a host does have the reader, as the cross-check above. Do not use G3 as the only rule; it may be added as an extra static rule after the implementer counts its hits on the current tree (UNKNOWN). The unit tests of `find_hits` keep a fake login and compute its digest at run time in the test, so no real login appears in them. One further test proves the scan is effective without a file: it runs `find_hits` with the fixture fingerprints on a line that holds a login whose digest the test builds itself, and expects a hit. The test docstring must be updated, because the cross-check method reads the anchors file through the reader; the scan method still reads no `trust.json`, starts no subprocess and uses no network. The same test must drop `self.assertTrue(login)` on `github_identity.ai_login()` once the accessor can fail (section 6, last paragraph).
+   * Extending the fingerprint to the Owner login would also flag it in production Python, which the guard does not do today except through the repository URL rule. How many lines that adds is UNKNOWN; the implementer counts them first.
 3. Unit tests must never contain a real login or credential-shaped string. They inject the reader (the same pattern as mocking a screen function) and still check the real validation: pattern, distinctness, `GITHUB_IDENTITY_INVALID`, and the strict key set. They do not weaken production checks.
 
 ## 8. UNKNOWN, to be resolved by the implementing Task
@@ -250,6 +261,8 @@ These fall outside this Task's write scope and are for the implementing Task.
 * What `task_submission_cli.py` does with the bootstrap digest.
 * Callers of `owner_login()` and `ai_login()`, including any that run at import time.
 * Whether AGENTS.md lets an AI session run the Owner write command when the Owner has instructed it.
+* Whether the Owner accepts a committed login digest as the guard's fingerprint (section 7, G2), and which CI and EC2 hosts have the anchors file for the cross-check.
+* How many production lines the Owner login would add as a fingerprint rule (section 7).
 
 ## 9. Summary of recommendations
 
@@ -261,3 +274,4 @@ These fall outside this Task's write scope and are for the implementing Task.
 | (b) who writes | the Owner, after a relayed decision; no Developer or Reviewer session writes under the home directory |
 | (c) digest | c4 with A3 and R1 or R3: `trust.json` and its digest unchanged, so no consumer re-keys or lapses. Conditional: under A1, A2 or R2 the digest changes, authorizations lapse and the section 6.2 handling applies |
 | (d) monitor | d2 now (by-path load of the stdlib-only reader); d1 once the venv fix has landed |
+| guard test (section 7) | G2: the AI-login scan uses a committed digest fingerprint, so it stays effective on hosted CI with no home file. A separate cross-check test compares the fingerprint with the real login where the reader works, and is skipped visibly elsewhere. The scan is never skipped |
