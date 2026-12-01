@@ -8953,14 +8953,35 @@ def checkout_venv_python(repo_root: str) -> str | None:
     return candidate
 
 
+VENV_PROBE_TOKEN = "llmtool-monitor-venv-ok"
+VENV_PROBE_TIMEOUT = 15.0
+
+
+def interpreter_loads_pyyaml(path: str) -> bool:
+    """True only when path really is a Python interpreter that can import PyYAML:
+    it is run once, isolated, and must print the probe token. An executable that
+    is not Python (a shell script, a broken link) or a venv without PyYAML does
+    not qualify, so the monitor is never replaced by something that cannot run it."""
+    try:
+        done = subprocess.run(
+            [path, "-I", "-c", f"import sys, yaml; sys.stdout.write({VENV_PROBE_TOKEN!r})"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=VENV_PROBE_TIMEOUT, check=False)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    return done.returncode == 0 and done.stdout == VENV_PROBE_TOKEN.encode("ascii")
+
+
 def switch_to_checkout_venv(argv: list[str] | None = None, *, script: str | None = None,
                             executable: str | None = None, environ=None, execv=None,
-                            pyyaml_missing=None) -> bool:
+                            pyyaml_missing=None, probe=None) -> bool:
     """Replace this process with the checkout's venv interpreter, with the same
     arguments, when this interpreter cannot load PyYAML. At most once: a mark in
     the environment stops any second switch, and an interpreter already inside
-    the checkout venv never switches. Returns False when it did not switch (the
-    screen then names the missing dependency); on success execv does not return."""
+    the checkout venv never switches. The target must first prove it is a Python
+    that loads PyYAML (interpreter_loads_pyyaml). Returns False when it did not
+    switch (the screen then names the missing dependency); on success execv does
+    not return."""
     environ = os.environ if environ is None else environ
     execv = os.execv if execv is None else execv
     script = os.path.abspath(script or __file__)
@@ -8974,6 +8995,9 @@ def switch_to_checkout_venv(argv: list[str] | None = None, *, script: str | None
     repo_root = os.path.dirname(os.path.dirname(script))
     target = checkout_venv_python(repo_root)
     if target is None or os.path.abspath(executable) == target:
+        return False
+    probe = interpreter_loads_pyyaml if probe is None else probe
+    if not probe(target):
         return False
     environ[VENV_SWITCH_MARK] = "1"
     try:

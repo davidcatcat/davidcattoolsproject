@@ -83,11 +83,12 @@ class VenvSwitchTests(unittest.TestCase):
         return python
 
     def _switch(self, argv=("--once", "--no-github"), *, missing=True, executable="/usr/bin/python3",
-                execv=None):
+                execv=None, probe=lambda path: True):
+        # probe=None uses the real interpreter probe (runs the target once).
         return mon.switch_to_checkout_venv(
             list(argv), script=self.script, executable=executable, environ=self.environ,
             execv=execv or (lambda path, args: self.calls.append((path, args))),
-            pyyaml_missing=lambda config: missing)
+            pyyaml_missing=lambda config: missing, probe=probe)
 
     def test_switches_to_the_checkout_venv_with_the_same_arguments(self):
         target = self._make_venv()
@@ -144,6 +145,47 @@ class VenvSwitchTests(unittest.TestCase):
         os.chmod(target, 0o644)
         self.assertIsNone(mon.checkout_venv_python(self.root))
         self.assertFalse(self._switch())
+
+    def test_an_executable_that_is_not_python_is_not_switched_to(self):
+        # The stand-in is an executable shell script that exits quietly; the real
+        # probe runs it once and must refuse it, so execv is never reached.
+        self._make_venv()
+        self.assertFalse(self._switch(probe=None))
+        self.assertEqual(self.calls, [])
+        self.assertNotIn(mon.VENV_SWITCH_MARK, self.environ)
+
+    def test_an_executable_that_cannot_start_is_not_switched_to(self):
+        target = self._make_venv()
+        Path(target).write_text("#!/nonexistent/interpreter\n", encoding="utf-8")
+        self.assertFalse(self._switch(probe=None))
+        self.assertEqual(self.calls, [])
+        self.assertNotIn(mon.VENV_SWITCH_MARK, self.environ)
+
+    def test_a_probe_refusal_means_no_switch_and_no_mark(self):
+        self._make_venv()
+        self.assertFalse(self._switch(probe=lambda path: False))
+        self.assertEqual(self.calls, [])
+        self.assertNotIn(mon.VENV_SWITCH_MARK, self.environ)
+
+    def test_the_probe_accepts_an_interpreter_that_prints_its_token(self):
+        target = self._make_venv()
+        Path(target).write_text(f"#!/bin/sh\nprintf %s {mon.VENV_PROBE_TOKEN}\n", encoding="utf-8")
+        self.assertTrue(mon.interpreter_loads_pyyaml(target))
+        self.assertTrue(self._switch(probe=None))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_the_probe_refuses_an_interpreter_that_fails(self):
+        target = self._make_venv()
+        Path(target).write_text(f"#!/bin/sh\nprintf %s {mon.VENV_PROBE_TOKEN}\nexit 1\n",
+                                encoding="utf-8")
+        self.assertFalse(mon.interpreter_loads_pyyaml(target))
+
+    def test_the_probe_is_the_default_before_exec(self):
+        self._make_venv()
+        with patch.object(mon, "interpreter_loads_pyyaml", return_value=False) as probe:
+            self.assertFalse(self._switch(probe=None))
+        probe.assert_called_once()
+        self.assertEqual(self.calls, [])
 
     def test_a_failed_exec_does_not_switch_and_leaves_no_mark(self):
         self._make_venv()
