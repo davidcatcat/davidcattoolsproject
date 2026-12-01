@@ -310,7 +310,10 @@ class ContentTests(_Case):
             'NO_PURE_PYTHON_PACKAGE', self.make_wheel(files))
 
     def test_out_of_range_version(self):
-        for version in ('5.4.1', '7', '7.0', '7.0rc1', '6.0b1', '60.0', ''):
+        for version in ('5.4.1', '7', '7.0', '7.0rc1', '6.0b1', '60.0', '',
+                        '5.4.1+local', '7+local', '7.0.post1', '1!6.0',
+                        '6.1rc1', '6.1.dev1', '6.1.post1.dev1', '6.1rc1+local',
+                        '6.1+', '6.1+local..1', '6.1+_local', '6.1 local'):
             for make, files in ((self.make_sdist, sdist_files),
                                 (self.make_wheel, wheel_files)):
                 with self.subTest(version=version, make=make.__name__):
@@ -318,11 +321,22 @@ class ContentTests(_Case):
                         'VERSION_OUT_OF_RANGE', make(files(version)))
 
     def test_in_range_versions(self):
-        for index, version in enumerate(('6', '6.0', '6.99.1', '6.0.post1')):
-            with self.subTest(version=version):
-                self.vendor = self.root / str(index) / '_vendor'
-                self.assertEqual(
-                    self.run_vendor(self.make_wheel(wheel_files(version))), EXPECTED)
+        versions = (
+            '6', '6.0', '6.99.1', '6.0.post1',
+            # Local labels, including the review reproduction 6.1+local.
+            '6.1+local', '6+local', '6.0+Local.1-x_2', '6.0.post1+local',
+            # Other PEP 440 spellings of in-range final and post releases.
+            'v6.0', '0!6.0', '06.0', '6.0-1', '6.0.POST1', '6.0post',
+            '6.0_rev_2', '6.0r3',
+        )
+        for index, version in enumerate(versions):
+            for make, files in ((self.make_sdist, sdist_files),
+                                (self.make_wheel, wheel_files)):
+                with self.subTest(version=version, make=make.__name__):
+                    self.vendor = (
+                        self.root / str(index) / make.__name__ / '_vendor')
+                    self.assertEqual(
+                        self.run_vendor(make(files(version))), EXPECTED)
 
     def test_missing_metadata(self):
         sdist = sdist_files()

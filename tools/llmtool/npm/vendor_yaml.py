@@ -27,8 +27,15 @@ _VENDOR_DIR_NAME = '_vendor'
 # MS-DOS directory attribute in the low byte of a zip external_attr.
 _DOS_DIRECTORY = 0x10
 _SHA256 = re.compile(r'[0-9a-fA-F]{64}')
-# PyYAML>=6.0,<7 as declared in pyproject.toml: final and post releases only.
-_VERSION = re.compile(r'6(?:\.[0-9]+)*(?:\.post[0-9]+)?')
+# PyYAML>=6.0,<7 as declared in pyproject.toml, in any PEP 440 spelling: epoch
+# zero, major release 6, an optional post release and an optional local label
+# (ignored by that range). Pre-releases and development releases are refused,
+# as PEP 440 excludes them from a range by default.
+_VERSION = re.compile(
+    r'v?(?:0+!)?0*6(?:\.[0-9]+)*'
+    r'(?:-[0-9]+|[-_.]?(?:post|rev|r)[-_.]?[0-9]*)?'
+    r'(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?',
+    re.IGNORECASE | re.ASCII)
 _ARCHIVE_ERRORS = (tarfile.TarError, zipfile.BadZipFile, zlib.error, EOFError,
                    OSError, ValueError, RuntimeError, NotImplementedError)
 
