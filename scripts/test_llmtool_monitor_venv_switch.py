@@ -167,17 +167,63 @@ class VenvSwitchTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertNotIn(mon.VENV_SWITCH_MARK, self.environ)
 
-    def test_the_probe_accepts_an_interpreter_that_prints_its_token(self):
+    def test_a_script_that_prints_a_fixed_answer_and_ignores_its_arguments_is_refused(self):
+        # F1: a script that ignores -I and -c and prints a fixed string (even
+        # the right digest for some other nonce) is not Python and never wins.
         target = self._make_venv()
-        Path(target).write_text(f"#!/bin/sh\nprintf %s {mon.VENV_PROBE_TOKEN}\n", encoding="utf-8")
+        stale = mon._venv_probe_answer("n-some-other-nonce").decode("ascii")
+        Path(target).write_text(f"#!/bin/sh\nprintf %s {stale}\n", encoding="utf-8")
+        self.assertFalse(mon.interpreter_loads_pyyaml(target))
+        self.assertFalse(self._switch(probe=None))
+        self.assertEqual(self.calls, [])
+        self.assertNotIn(mon.VENV_SWITCH_MARK, self.environ)
+
+    def test_the_probe_nonce_is_fresh_for_every_run(self):
+        target = self._make_venv()
+        seen = []
+        real_run = mon.subprocess.run
+
+        def record(cmd, **kwargs):
+            seen.append(cmd[-1])
+            return real_run(cmd, **kwargs)
+        with patch.object(mon.subprocess, "run", side_effect=record):
+            mon.interpreter_loads_pyyaml(target)
+            mon.interpreter_loads_pyyaml(target)
+        self.assertEqual(len(seen), 2)
+        self.assertNotEqual(seen[0], seen[1])
+
+    def test_the_probe_refuses_an_interpreter_that_fails(self):
+        target = self._make_venv()
+        nonce = "n-fixed"
+        answer = mon._venv_probe_answer(nonce).decode("ascii")
+        Path(target).write_text(f"#!/bin/sh\nprintf %s {answer}\nexit 1\n", encoding="utf-8")
+        self.assertFalse(mon.interpreter_loads_pyyaml(target, nonce))
+
+    def test_the_probe_accepts_a_real_python_with_pyyaml(self):
+        # A real interpreter runs the probe code; only meaningful where PyYAML loads.
+        try:
+            import yaml   # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML is not installed in this interpreter")
+        target = self._make_venv()
+        Path(target).write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
         self.assertTrue(mon.interpreter_loads_pyyaml(target))
         self.assertTrue(self._switch(probe=None))
         self.assertEqual(len(self.calls), 1)
 
-    def test_the_probe_refuses_an_interpreter_that_fails(self):
+    def test_the_probe_refuses_a_real_python_without_pyyaml(self):
+        # -S leaves out site-packages, where PyYAML lives, so the real Python
+        # runs the probe code but cannot import yaml.
         target = self._make_venv()
-        Path(target).write_text(f"#!/bin/sh\nprintf %s {mon.VENV_PROBE_TOKEN}\nexit 1\n",
-                                encoding="utf-8")
+        Path(target).write_text(f'#!/bin/sh\nexec "{sys.executable}" -S "$@"\n', encoding="utf-8")
+        try:
+            import subprocess
+            has_stdlib_yaml = subprocess.run(
+                [sys.executable, "-S", "-c", "import yaml"], capture_output=True).returncode == 0
+        except OSError:
+            has_stdlib_yaml = True
+        if has_stdlib_yaml:
+            self.skipTest("PyYAML loads even without site-packages here")
         self.assertFalse(mon.interpreter_loads_pyyaml(target))
 
     def test_the_probe_is_the_default_before_exec(self):

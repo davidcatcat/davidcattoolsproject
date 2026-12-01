@@ -8953,23 +8953,39 @@ def checkout_venv_python(repo_root: str) -> str | None:
     return candidate
 
 
-VENV_PROBE_TOKEN = "llmtool-monitor-venv-ok"
 VENV_PROBE_TIMEOUT = 15.0
+# Run by the target with -I -c; argv[1] is a fresh nonce. The answer is a digest
+# of work only a Python with PyYAML does with that nonce (PyYAML parses a
+# document holding it), so a fixed output, as a script that ignores its
+# arguments would print, never matches.
+VENV_PROBE_CODE = (
+    "import hashlib, sys, yaml\n"
+    "doc = yaml.safe_load('k: ' + sys.argv[1] + '\\n')\n"
+    "sys.stdout.write(hashlib.sha256(('py%d:%s' % (sys.version_info[0], doc['k'])).encode()).hexdigest())\n"
+)
 
 
-def interpreter_loads_pyyaml(path: str) -> bool:
-    """True only when path really is a Python interpreter that can import PyYAML:
-    it is run once, isolated, and must print the probe token. An executable that
-    is not Python (a shell script, a broken link) or a venv without PyYAML does
-    not qualify, so the monitor is never replaced by something that cannot run it."""
+def _venv_probe_answer(nonce: str) -> bytes:
+    """The output a Python 3 that loads PyYAML gives VENV_PROBE_CODE for nonce."""
+    return hashlib.sha256(f"py3:{nonce}".encode("ascii")).hexdigest().encode("ascii")
+
+
+def interpreter_loads_pyyaml(path: str, nonce: str | None = None) -> bool:
+    """True only when path really executes Python and loads PyYAML: it is run
+    once, isolated, with a fresh nonce, and must print the digest that only
+    VENV_PROBE_CODE, run by Python 3 with PyYAML, produces for that nonce. A
+    shell script or other executable that ignores its arguments, a broken link
+    or a venv without PyYAML does not qualify, so the monitor is never replaced
+    by something that cannot run it."""
+    nonce = nonce or ("n" + secrets.token_hex(16))
     try:
         done = subprocess.run(
-            [path, "-I", "-c", f"import sys, yaml; sys.stdout.write({VENV_PROBE_TOKEN!r})"],
+            [path, "-I", "-c", VENV_PROBE_CODE, nonce],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=VENV_PROBE_TIMEOUT, check=False)
     except (OSError, subprocess.SubprocessError, ValueError):
         return False
-    return done.returncode == 0 and done.stdout == VENV_PROBE_TOKEN.encode("ascii")
+    return done.returncode == 0 and done.stdout == _venv_probe_answer(nonce)
 
 
 def switch_to_checkout_venv(argv: list[str] | None = None, *, script: str | None = None,
