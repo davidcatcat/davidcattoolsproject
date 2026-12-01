@@ -1,5 +1,9 @@
 """Real readers for ``project_mutation_preflight`` (design section 3.2).
 
+Boundary: the readers make read-only GET requests to the GitHub API with the
+AI identity environment, plus allowlisted read-only git queries; they make no
+writes, keep no cache and put no values in errors.
+
 Each ``make_*`` function returns one reader that can be passed to
 ``verify_project_mutation_preflight`` under the matching keyword.
 
@@ -24,14 +28,14 @@ Contract:
     output line. Empty output gives an empty list, which the check refuses.
     Failure code: ``TrustError`` ``TRUST_REPOSITORY_INVALID``.
 
-``make_repository_reader()`` -> ``repository_reader(slug)``
+``make_repository_reader(project)`` -> ``repository_reader(slug)``
     Makes one GitHub API ``GET repos/<slug>`` call and returns a mapping with
     exactly ``host`` (always ``github.com``, the host the call is pinned to),
     ``repository_id`` and ``slug``. A malformed slug is refused before a
     process starts. Failure code: ``TrustError``
     ``PROJECT_IDENTITY_UNVERIFIED``.
 
-``make_github_user_reader()`` -> ``github_user_reader()``
+``make_github_user_reader(project)`` -> ``github_user_reader()``
     Makes one GitHub API ``GET user`` call and returns a mapping with exactly
     ``login`` and ``user_id``. Failure code: ``ProjectGitHubUserError``
     ``PROJECT_IDENTITY_UNVERIFIED``.
@@ -41,11 +45,20 @@ use ``project["canonical_root"]`` and ``project["tools"]["git"]``; when that
 entry is ``None`` they use ``/usr/bin/git``, as ``trust.verify_repository``
 does, with the same isolated Git environment.
 
-The GitHub readers take their environment only from
+The GitHub readers find ``gh`` only in a trusted directory list: the project's
+``tools["gh_path"]`` (a colon-separated list that ``trust.py`` validates) when
+it is set, otherwise the package's fixed ``task_completion._GH_PATH``, read at
+call time and not copied. They run ``gh`` by its absolute path with the child
+``PATH`` set to that same list; the caller ``PATH`` and any project-controlled
+lookup are never used, for the login check as well as for the API call. When
+no ``gh`` is found there, the reader refuses before any process starts.
+
+The GitHub readers take their environment from
 ``ai_github_exec.verified_ai_env``, which isolates the AI GitHub configuration,
-drops inherited GitHub variables and verifies the AI login. When it refuses,
-the reader refuses: there is no fallback to any other credential. ``base_env``
-and ``home`` are passed to that helper unchanged.
+drops inherited GitHub variables and verifies the AI login; only ``PATH`` is
+then replaced by the trusted list. When the helper refuses, the reader
+refuses: there is no fallback to any other credential. ``base_env`` and
+``home`` are passed to that helper unchanged.
 
 Concurrent reader calls verify one at a time, and each API call uses only the
 environment that its own login check ran with. If a caller outside this module
@@ -65,10 +78,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 import json
 import os
+import shutil
 import subprocess
 import threading
 
-from . import ai_github_exec, trust
+from . import ai_github_exec, task_completion, trust
 from .project_github_user import ProjectGitHubUserError
 from .trust import TrustError
 
@@ -177,20 +191,43 @@ def make_origin_urls_reader(project, *, runner=None):
     return origin_urls_reader
 
 
-def _own_verified_env(base_env, home, run):
+def _trusted_gh(project):
+    """Return ``(absolute gh path, trusted PATH list)``, or ``None``."""
+    try:
+        tools = project["tools"]
+        configured = tools["gh_path"] if isinstance(tools, Mapping) else False
+    except Exception:
+        return None
+    if configured is None:
+        configured = task_completion._GH_PATH
+    if type(configured) is not str:
+        return None
+    parts = configured.split(":")
+    if not 1 <= len(parts) <= 6 or not all(_absolute_path(p) for p in parts):
+        return None
+    gh = shutil.which("gh", path=configured)
+    if not _absolute_path(gh):
+        return None
+    return gh, configured
+
+
+def _own_verified_env(base_env, home, run, gh, search_path):
     """Return the environment verified by this call, or ``None``.
 
     The helper keeps one process-wide result. The lock stops these readers from
     sharing it. A caller outside this module does not take the lock, so the
     helper's return value is not used: the result is the environment that this
     call's own login check ran with. If that check did not run, because another
-    result was already cached, the call fails.
+    result was already cached, the call fails. The helper starts ``gh`` by
+    name with the caller ``PATH``; the wrapper runs the trusted absolute
+    ``gh`` with the trusted ``PATH`` instead.
     """
     checked = []
 
     def login_runner(argv, **kwargs):
-        checked.append(dict(kwargs["env"]))
-        return run(argv, **kwargs)
+        env = dict(kwargs["env"], PATH=search_path)
+        checked.append(dict(env))
+        return run([gh, *argv[1:]], **dict(kwargs, env=env))
 
     with _VERIFY_LOCK:
         # Verify afresh and leave nothing behind.
@@ -206,15 +243,19 @@ def _own_verified_env(base_env, home, run):
     return checked[0] if len(checked) == 1 else None
 
 
-def _github_object(path, jq, *, base_env, home, runner):
+def _github_object(project, path, jq, *, base_env, home, runner):
     """Return one GitHub API result object, or ``None`` on any failure."""
     run = subprocess.run if runner is None else runner
-    env = _own_verified_env(base_env, home, run)
+    trusted = _trusted_gh(project)
+    if trusted is None:
+        return None
+    gh, search_path = trusted
+    env = _own_verified_env(base_env, home, run, gh, search_path)
     if env is None:
         return None
     output = _run_text(
         run,
-        ["gh", "api", "--hostname", _GITHUB_HOST, "--method", "GET", path,
+        [gh, "api", "--hostname", _GITHUB_HOST, "--method", "GET", path,
          "--jq", jq],
         env,
         _GH_TIMEOUT,
@@ -237,13 +278,14 @@ def _positive_int(value):
     return type(value) is int and value > 0
 
 
-def make_repository_reader(*, base_env=None, home=None, runner=None):
+def make_repository_reader(project, *, base_env=None, home=None, runner=None):
     """Return ``repository_reader(slug)`` for a fresh repository observation."""
 
     def repository_reader(slug):
         if not _valid_slug(slug):
             raise TrustError(_IDENTITY_UNVERIFIED)
         value = _github_object(
+            project,
             "repos/" + slug,
             "{id: .id, full_name: .full_name}",
             base_env=base_env,
@@ -262,11 +304,12 @@ def make_repository_reader(*, base_env=None, home=None, runner=None):
     return repository_reader
 
 
-def make_github_user_reader(*, base_env=None, home=None, runner=None):
+def make_github_user_reader(project, *, base_env=None, home=None, runner=None):
     """Return ``github_user_reader()`` for a fresh authenticated user probe."""
 
     def github_user_reader():
         value = _github_object(
+            project,
             "user",
             "{login: .login, id: .id}",
             base_env=base_env,

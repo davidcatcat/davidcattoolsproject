@@ -35,15 +35,32 @@ GIT_DIR = ("rev-parse", "--absolute-git-dir")
 FETCH_URLS = ("remote", "get-url", "--all", "origin")
 PUSH_URLS = ("remote", "get-url", "--push", "--all", "origin")
 
-LOGIN_ARGV = ("gh", "api", "user", "--jq", ".login")
-REPOSITORY_ARGV = (
-    "gh", "api", "--hostname", "github.com", "--method", "GET",
-    "repos/" + SLUG, "--jq", "{id: .id, full_name: .full_name}",
-)
-USER_ARGV = (
-    "gh", "api", "--hostname", "github.com", "--method", "GET",
-    "user", "--jq", "{login: .login, id: .id}",
-)
+def _login_argv(gh):
+    return (gh, "api", "user", "--jq", ".login")
+
+
+def _repository_argv(gh):
+    return (
+        gh, "api", "--hostname", "github.com", "--method", "GET",
+        "repos/" + SLUG, "--jq", "{id: .id, full_name: .full_name}",
+    )
+
+
+def _user_argv(gh):
+    return (
+        gh, "api", "--hostname", "github.com", "--method", "GET",
+        "user", "--jq", "{login: .login, id: .id}",
+    )
+
+
+def _make_fake_gh(directory):
+    """Create an executable file named gh; it is never run."""
+    os.makedirs(directory)
+    path = os.path.join(directory, "gh")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("#!/bin/sh\n")
+    os.chmod(path, 0o755)
+    return path
 
 GIT_ENV = {
     "PATH": "/usr/bin:/bin", "HOME": os.devnull, "LC_ALL": "C",
@@ -108,7 +125,19 @@ class _ReaderCase(unittest.TestCase):
         self.root = os.path.join(base, "checkout")
         os.makedirs(os.path.join(self.root, ".git"))
 
-        self.base_env = {"HOME": self.home, "PATH": "/usr/bin:/bin"}
+        self.trusted_dir = os.path.join(base, "trusted", "bin")
+        self.fallback_dir = os.path.join(base, "fallback", "bin")
+        self.caller_dir = os.path.join(base, "caller", "bin")
+        self.trusted_gh = _make_fake_gh(self.trusted_dir)
+        self.fallback_gh = _make_fake_gh(self.fallback_dir)
+        self.caller_gh = _make_fake_gh(self.caller_dir)
+        self.login_argv = _login_argv(self.trusted_gh)
+        self.repository_argv = _repository_argv(self.trusted_gh)
+        self.user_argv = _user_argv(self.trusted_gh)
+
+        self.base_env = {
+            "HOME": self.home, "PATH": self.caller_dir + ":/usr/bin:/bin",
+        }
         self.base_env.update(dict.fromkeys(INHERITED_NAMES, INHERITED_VALUE))
         self.project = {
             "canonical_root": self.root,
@@ -120,8 +149,14 @@ class _ReaderCase(unittest.TestCase):
             "github_identity": {
                 "login": github_identity.ai_login(), "user_id": USER_ID,
             },
-            "tools": {"git": None, "gh_path": None, "lsof": None},
+            "tools": {"git": None, "gh_path": self.trusted_dir, "lsof": None},
         }
+
+    def expected_env(self, base_env, home, search_path=None):
+        """The AI identity environment with only PATH replaced."""
+        env = github_identity.ai_github_env(base_env, home)
+        env["PATH"] = self.trusted_dir if search_path is None else search_path
+        return env
 
     def responses(self):
         git_dir = os.path.join(self.root, ".git")
@@ -131,23 +166,30 @@ class _ReaderCase(unittest.TestCase):
             _git_argv(self.root, GIT_DIR): _ok(git_dir + "\n"),
             _git_argv(self.root, FETCH_URLS): _ok(ORIGIN + "\n"),
             _git_argv(self.root, PUSH_URLS): _ok(SSH_ORIGIN + "\n" + ORIGIN + "\n"),
-            LOGIN_ARGV: _ok(github_identity.ai_login() + "\n"),
-            REPOSITORY_ARGV: _ok(json.dumps(
+            self.login_argv: _ok(github_identity.ai_login() + "\n"),
+            self.repository_argv: _ok(json.dumps(
                 {"id": REPOSITORY_ID, "full_name": SLUG}
             )),
-            USER_ARGV: _ok(json.dumps(
+            self.user_argv: _ok(json.dumps(
                 {"login": github_identity.ai_login(), "id": USER_ID}
             )),
         }
 
+    def bare_login_runner(self):
+        """A runner for code outside this module that starts gh by name."""
+        return FakeRunner({
+            ("gh", "api", "user", "--jq", ".login"):
+                _ok(github_identity.ai_login() + "\n"),
+        })
+
     def repository_reader(self, runner):
         return project_observers.make_repository_reader(
-            base_env=self.base_env, home=self.home, runner=runner
+            self.project, base_env=self.base_env, home=self.home, runner=runner
         )
 
     def user_reader(self, runner):
         return project_observers.make_github_user_reader(
-            base_env=self.base_env, home=self.home, runner=runner
+            self.project, base_env=self.base_env, home=self.home, runner=runner
         )
 
     def assert_bounded_call(self, kwargs, timeout):
@@ -310,15 +352,15 @@ class GitHubReaderTests(_ReaderCase):
     def cases(self):
         """Yield each GitHub reader with its API vector and refusal."""
         return (
-            ("repository", REPOSITORY_ARGV, TrustError,
+            ("repository", self.repository_argv, TrustError,
              lambda runner: lambda: self.repository_reader(runner)(SLUG)),
-            ("user", USER_ARGV, ProjectGitHubUserError,
+            ("user", self.user_argv, ProjectGitHubUserError,
              lambda runner: lambda: self.user_reader(runner)()),
         )
 
     def test_repository_reader_returns_only_the_identity_fields(self):
         responses = self.responses()
-        responses[REPOSITORY_ARGV] = _ok(json.dumps(
+        responses[self.repository_argv] = _ok(json.dumps(
             {"id": REPOSITORY_ID, "full_name": SLUG, "extra": MARKER}
         ))
         runner = FakeRunner(responses)
@@ -327,22 +369,24 @@ class GitHubReaderTests(_ReaderCase):
             "repository_id": REPOSITORY_ID,
             "slug": SLUG,
         })
-        self.assertEqual(runner.vectors, [LOGIN_ARGV, REPOSITORY_ARGV])
+        self.assertEqual(
+            runner.vectors, [self.login_argv, self.repository_argv]
+        )
 
     def test_user_reader_returns_only_login_and_user_id(self):
         runner = FakeRunner(self.responses())
         self.assertEqual(self.user_reader(runner)(), {
             "login": github_identity.ai_login(), "user_id": USER_ID,
         })
-        self.assertEqual(runner.vectors, [LOGIN_ARGV, USER_ARGV])
+        self.assertEqual(runner.vectors, [self.login_argv, self.user_argv])
 
     def test_environment_is_the_ai_identity_without_inherited_variables(self):
-        expected = github_identity.ai_github_env(self.base_env, self.home)
+        expected = self.expected_env(self.base_env, self.home)
         for name, argv, _, make in self.cases():
             with self.subTest(reader=name):
                 runner = FakeRunner(self.responses())
                 make(runner)()
-                self.assertEqual(runner.vectors, [LOGIN_ARGV, argv])
+                self.assertEqual(runner.vectors, [self.login_argv, argv])
                 for _, kwargs in runner.calls:
                     self.assert_bounded_call(kwargs, 30)
                     env = kwargs["env"]
@@ -357,15 +401,17 @@ class GitHubReaderTests(_ReaderCase):
         for name, argv, _, make in self.cases():
             with self.subTest(reader=name):
                 runner = FakeRunner(self.responses())
+                # Another caller fills the helper's cache first.
                 ai_github_exec.verified_ai_env(
-                    base_env=self.base_env, home=self.home, runner=runner
+                    base_env=self.base_env, home=self.home,
+                    runner=self.bare_login_runner(),
                 )
-                runner.calls.clear()
                 call = make(runner)
                 call()
                 call()
                 self.assertEqual(
-                    runner.vectors, [LOGIN_ARGV, argv, LOGIN_ARGV, argv]
+                    runner.vectors,
+                    [self.login_argv, argv, self.login_argv, argv],
                 )
                 self.assertIsNone(ai_github_exec._verified_env)
 
@@ -381,7 +427,8 @@ class GitHubReaderTests(_ReaderCase):
         second_runner = FakeRunner(self.responses())
         first = self.user_reader(first_runner)
         second = project_observers.make_github_user_reader(
-            base_env=other_env, home=other_home, runner=second_runner
+            self.project, base_env=other_env, home=other_home,
+            runner=second_runner,
         )
         real = ai_github_exec.verified_ai_env
         first_waiting = threading.Event()
@@ -415,8 +462,10 @@ class GitHubReaderTests(_ReaderCase):
             (first_runner, self.base_env, self.home),
             (second_runner, other_env, other_home),
         ):
-            expected = github_identity.ai_github_env(base_env, home)
-            self.assertEqual(runner.vectors, [LOGIN_ARGV, USER_ARGV])
+            expected = self.expected_env(base_env, home)
+            self.assertEqual(
+                runner.vectors, [self.login_argv, self.user_argv]
+            )
             for _, kwargs in runner.calls:
                 self.assertEqual(kwargs["env"], expected)
         self.assertIsNone(ai_github_exec._verified_env)
@@ -427,7 +476,7 @@ class GitHubReaderTests(_ReaderCase):
 
         def preempted(**kwargs):
             real(base_env=other_env, home=other_home,
-                 runner=FakeRunner(self.responses()))
+                 runner=self.bare_login_runner())
             return real(**kwargs)
 
         for name, _, error_type, make in self.cases():
@@ -445,7 +494,7 @@ class GitHubReaderTests(_ReaderCase):
     def test_replaced_helper_result_is_not_used(self):
         other_env, other_home = self.other_identity()
         replacement = github_identity.ai_github_env(other_env, other_home)
-        expected = github_identity.ai_github_env(self.base_env, self.home)
+        expected = self.expected_env(self.base_env, self.home)
         real = ai_github_exec.verified_ai_env
 
         def replaced(**kwargs):
@@ -459,7 +508,7 @@ class GitHubReaderTests(_ReaderCase):
                     ai_github_exec, "verified_ai_env", replaced
                 ):
                     make(runner)()
-                self.assertEqual(runner.vectors, [LOGIN_ARGV, argv])
+                self.assertEqual(runner.vectors, [self.login_argv, argv])
                 self.assertEqual(runner.calls[1][1]["env"], expected)
 
     def test_missing_ai_config_refuses_without_any_process(self):
@@ -481,11 +530,11 @@ class GitHubReaderTests(_ReaderCase):
         for name, _, error_type, make in self.cases():
             for failure in failures:
                 with self.subTest(reader=name, failure=type(failure).__name__):
-                    runner = FakeRunner({LOGIN_ARGV: failure})
+                    runner = FakeRunner({self.login_argv: failure})
                     self.assert_refused(
                         error_type, "PROJECT_IDENTITY_UNVERIFIED", make(runner)
                     )
-                    self.assertEqual(runner.vectors, [LOGIN_ARGV])
+                    self.assertEqual(runner.vectors, [self.login_argv])
 
     def test_api_timeout_non_zero_exit_and_malformed_output_are_refused(self):
         failures = (
@@ -509,7 +558,7 @@ class GitHubReaderTests(_ReaderCase):
                     self.assert_refused(
                         error_type, "PROJECT_IDENTITY_UNVERIFIED", make(runner)
                     )
-                    self.assertEqual(runner.vectors, [LOGIN_ARGV, argv])
+                    self.assertEqual(runner.vectors, [self.login_argv, argv])
 
     def test_malformed_slug_is_refused_without_a_process(self):
         runner = FakeRunner({})
@@ -522,6 +571,140 @@ class GitHubReaderTests(_ReaderCase):
                     lambda: reader(slug),
                 )
         self.assertEqual(runner.calls, [])
+
+
+class GhResolutionTests(_ReaderCase):
+    """gh comes only from the trusted list (CWE-426), never the caller PATH."""
+
+    def set_gh_path(self, value):
+        self.project["tools"]["gh_path"] = value
+
+    def run_both(self, gh):
+        """Run both readers over a runner that answers for ``gh``."""
+        runner = FakeRunner({
+            _login_argv(gh): _ok(github_identity.ai_login() + "\n"),
+            _repository_argv(gh): self.responses()[self.repository_argv],
+            _user_argv(gh): self.responses()[self.user_argv],
+        })
+        self.repository_reader(runner)(SLUG)
+        self.user_reader(runner)()
+        return runner
+
+    def test_set_gh_path_wins_over_the_fallback_and_the_caller_path(self):
+        with mock.patch.object(
+            project_observers.task_completion, "_GH_PATH", self.fallback_dir
+        ):
+            runner = self.run_both(self.trusted_gh)
+        self.assertEqual(len(runner.calls), 4)
+        for argv, kwargs in runner.calls:
+            self.assertEqual(argv[0], self.trusted_gh)
+            self.assertEqual(kwargs["env"]["PATH"], self.trusted_dir)
+
+    def test_first_directory_of_the_list_that_has_gh_is_used(self):
+        empty_dir = os.path.join(os.path.dirname(self.trusted_dir), "empty")
+        os.makedirs(empty_dir)
+        search = empty_dir + ":" + self.trusted_dir
+        self.set_gh_path(search)
+        runner = self.run_both(self.trusted_gh)
+        for argv, kwargs in runner.calls:
+            self.assertEqual(argv[0], self.trusted_gh)
+            self.assertEqual(kwargs["env"]["PATH"], search)
+
+    def test_null_gh_path_uses_the_package_fixed_trusted_path(self):
+        self.set_gh_path(None)
+        with mock.patch.object(
+            project_observers.task_completion, "_GH_PATH", self.fallback_dir
+        ):
+            runner = self.run_both(self.fallback_gh)
+        self.assertEqual(len(runner.calls), 4)
+        for argv, kwargs in runner.calls:
+            self.assertEqual(argv[0], self.fallback_gh)
+            self.assertEqual(kwargs["env"]["PATH"], self.fallback_dir)
+            self.assertEqual(
+                kwargs["env"],
+                self.expected_env(self.base_env, self.home, self.fallback_dir),
+            )
+
+    def test_fixed_trusted_path_is_the_package_constant_not_a_copy(self):
+        self.set_gh_path(None)
+        seen = []
+        real_which = project_observers.shutil.which
+
+        def which(name, path=None, **kwargs):
+            seen.append(path)
+            return real_which(name, path=self.fallback_dir, **kwargs)
+
+        runner = FakeRunner(self.responses())
+        with mock.patch.object(project_observers.shutil, "which", which):
+            with self.assertRaises(TrustError):
+                # The fallback gh is not the one the responses name.
+                self.repository_reader(runner)(SLUG)
+        self.assertEqual(
+            seen, [project_observers.task_completion._GH_PATH]
+        )
+
+    def test_a_fake_gh_on_the_caller_path_is_never_used(self):
+        self.assertIn(self.caller_dir, self.base_env["PATH"])
+        runner = self.run_both(self.trusted_gh)
+        for argv, kwargs in runner.calls:
+            self.assertNotEqual(argv[0], self.caller_gh)
+            self.assertNotEqual(argv[0], "gh")
+            self.assertNotIn(self.caller_dir, kwargs["env"]["PATH"])
+
+    def test_caller_path_alone_never_supplies_gh(self):
+        os.remove(self.trusted_gh)
+        for name, _, error_type, make in GitHubReaderTests.cases(self):
+            with self.subTest(reader=name):
+                runner = FakeRunner({})
+                self.assert_refused(
+                    error_type, "PROJECT_IDENTITY_UNVERIFIED", make(runner)
+                )
+                self.assertEqual(runner.calls, [])
+
+    def test_missing_gh_in_the_fallback_path_refuses_without_a_process(self):
+        self.set_gh_path(None)
+        os.remove(self.fallback_gh)
+        with mock.patch.object(
+            project_observers.task_completion, "_GH_PATH", self.fallback_dir
+        ):
+            for name, _, error_type, make in GitHubReaderTests.cases(self):
+                with self.subTest(reader=name):
+                    runner = FakeRunner({})
+                    self.assert_refused(
+                        error_type, "PROJECT_IDENTITY_UNVERIFIED", make(runner)
+                    )
+                    self.assertEqual(runner.calls, [])
+
+    def test_unsafe_gh_path_values_refuse_without_a_process(self):
+        for value in ("", "relative/bin", self.trusted_dir + ":", 7,
+                      ":".join([self.trusted_dir] * 7)):
+            self.set_gh_path(value)
+            for name, _, error_type, make in GitHubReaderTests.cases(self):
+                with self.subTest(reader=name, value=value):
+                    runner = FakeRunner({})
+                    self.assert_refused(
+                        error_type, "PROJECT_IDENTITY_UNVERIFIED", make(runner)
+                    )
+                    self.assertEqual(runner.calls, [])
+
+    def test_malformed_tools_entry_refuses_without_a_process(self):
+        for tools in (None, {}, "gh"):
+            self.project["tools"] = tools
+            for name, _, error_type, make in GitHubReaderTests.cases(self):
+                with self.subTest(reader=name, tools=tools):
+                    runner = FakeRunner({})
+                    self.assert_refused(
+                        error_type, "PROJECT_IDENTITY_UNVERIFIED", make(runner)
+                    )
+                    self.assertEqual(runner.calls, [])
+
+    def test_module_docstring_states_the_read_only_boundary(self):
+        text = " ".join(project_observers.__doc__.split())
+        self.assertIn("read-only GET requests to the GitHub API", text)
+        self.assertIn("AI identity environment", text)
+        self.assertIn("allowlisted read-only git queries", text)
+        self.assertIn("no writes", text)
+        self.assertIn("no cache", text)
 
 
 class PreflightEndToEndTests(_ReaderCase):
@@ -544,10 +727,10 @@ class PreflightEndToEndTests(_ReaderCase):
             _git_argv(self.root, GIT_DIR),
             _git_argv(self.root, FETCH_URLS),
             _git_argv(self.root, PUSH_URLS),
-            LOGIN_ARGV,
-            REPOSITORY_ARGV,
-            LOGIN_ARGV,
-            USER_ARGV,
+            self.login_argv,
+            self.repository_argv,
+            self.login_argv,
+            self.user_argv,
         ])
 
 
