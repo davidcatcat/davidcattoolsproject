@@ -13,7 +13,6 @@ The caller remains responsible for what this plan does not do:
   digest, and loading the legacy file with all of its checks;
 - the local Git checks of section 3.2 (``verify_repository`` and the fetch and
   push URL checks) and ``git check-ref-format`` for the target branch;
-- constructing a ``ProjectContext`` (section 2.4 step 3);
 - confirmation, repeating the checks and writing.
 """
 
@@ -26,6 +25,8 @@ import json
 import os
 from typing import Any
 
+from .project_context import PROJECT_CONTEXT_INVALID, ProjectContextError
+from .project_context_adapter import project_context_from_trust_document
 from .project_github_user import ProjectGitHubUserError, verify_project_github_user
 from .project_identity import check_identity_uniqueness, verify_repository_identity
 from .project_legacy_separation import (
@@ -105,6 +106,18 @@ def _validate_content(document: object, home: str) -> None:
     except (OSError, TypeError, ValueError):
         # For example a NUL character in a tool or home path.
         _refuse(_TRUST_SCHEMA_INVALID)
+
+
+def _check_context(document: dict[str, Any]) -> None:
+    """Construct the ``ProjectContext`` of section 2.4 step 3 or refuse.
+
+    The context is only constructed to prove the content is accepted; it is
+    not part of the plan.
+    """
+    try:
+        project_context_from_trust_document(document)
+    except (ProjectContextError, OSError, TypeError, ValueError):
+        _refuse(PROJECT_CONTEXT_INVALID)
 
 
 def _query_repository(
@@ -259,6 +272,7 @@ def _plan(
     update_registry(registry_document, key, b"", names)
 
     _validate_content(document, home)
+    _check_context(document)
 
     slug = document["repository"]["slug"]
     repository_id, observed_slug = _query_repository(query_repository, slug)

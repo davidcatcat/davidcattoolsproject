@@ -11,7 +11,9 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
+from llmtool.project_context import ProjectContextError
 from llmtool.project_register_plan import (
     ProjectRegisterPlanError,
     build_registration_plan,
@@ -346,6 +348,35 @@ class ContentRefusalTests(RegistrationPlanTestCase):
             "not_run_checks": [text(number) for number in range(8)],
         }
         self.assertRefused("TRUST_TOO_LARGE")
+
+
+class ContextRefusalTests(RegistrationPlanTestCase):
+    _CONSTRUCTOR = "llmtool.project_register_plan.project_context_from_trust_document"
+
+    def test_context_is_constructed_from_the_validated_document(self):
+        with mock.patch(self._CONSTRUCTOR) as constructor:
+            self._plan()
+
+        constructor.assert_called_once()
+        (document,), _ = constructor.call_args
+        self.assertEqual(document["project_id"], self.values["project_id"])
+        self.assertEqual(document["canonical_root"],
+                         self.values["canonical_root"])
+
+    def test_context_refusal_returns_its_fixed_code(self):
+        with mock.patch(self._CONSTRUCTOR, side_effect=ProjectContextError()):
+            self.assertRefused("PROJECT_CONTEXT_INVALID")
+
+    def test_context_refusal_happens_before_any_observation(self):
+        with mock.patch(self._CONSTRUCTOR, side_effect=ProjectContextError()):
+            self.assertRefused("PROJECT_CONTEXT_INVALID")
+        self.assertEqual(self.repositories.queried, [])
+        self.assertEqual(self.stat.identities, {})
+
+    def test_unexpected_context_failure_is_refused_without_detail(self):
+        with mock.patch(self._CONSTRUCTOR,
+                        side_effect=ValueError(self.base)):
+            self.assertRefused("PROJECT_CONTEXT_INVALID")
 
 
 class IdentityRefusalTests(RegistrationPlanTestCase):
