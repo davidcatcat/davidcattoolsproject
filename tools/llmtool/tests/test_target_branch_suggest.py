@@ -1,17 +1,33 @@
 """Tests for ``llmtool.target_branch_suggest.suggest_target_branch``.
 
-One test class. Made-up branch names only. The function is pure (no I/O),
-so the tests call it directly and check that every refusal returns the
-fixed code, which never shows the refused value.
+Two test classes. Made-up branch names only. The function is pure
+(no I/O), so the tests call it directly and check that every refusal
+returns the fixed code, which never shows the refused value. Both
+classes exercise the same registration design rule:
+``suggest_target_branch`` applies the length and charset half itself
+and the ``git check-ref-format`` half via the existing target-branch
+validator ``project_github_identity._valid_target_branch``.
 """
 
 import unittest
 from types import MappingProxyType
 
+from llmtool.project_github_identity import _valid_target_branch
 from llmtool.target_branch_suggest import (INVALID_BRANCH,
                                            suggest_target_branch)
 
 _OTHER = {'default_branch': 'other'}
+
+# Every branch value the suggest tests accept. They must also be
+# accepted by the project_github_identity.py target-branch validator
+# (the check-ref-format half of the design rule).
+VALID_BRANCHES = (
+    'main',
+    'release/2.0',
+    'feature/x_y-z.1',
+    '1',
+    'a' * 200,
+)
 
 
 class TargetBranchSuggestTest(unittest.TestCase):
@@ -92,6 +108,9 @@ class TargetBranchSuggestTest(unittest.TestCase):
             'main/',            # ends with a slash
             'package.lock',     # ends with .lock
             'a/b.lock',         # ends with .lock after a slash
+            'a//b',             # consecutive slashes (check-ref-format)
+            'a/.b',             # path component starts with a dot
+            'a/b.lock/c',       # .lock component that is not the last
         )
         for value in invalid_forms:
             with self.subTest(value=value):
@@ -102,3 +121,17 @@ class TargetBranchSuggestTest(unittest.TestCase):
         code = suggest_target_branch({'default_branch': value}, {})
         self.assertEqual(code, INVALID_BRANCH)
         self.assertNotIn(value, code)
+
+
+class TargetBranchSuggestAgreementTest(unittest.TestCase):
+    def test_accepted_values_are_also_accepted_by_the_target_branch_validator
+            (self):
+        # Every value the suggest tests accept must also be accepted by
+        # the project_github_identity.py target-branch validator, which
+        # owns the check-ref-format half of the design rule.
+        for branch in VALID_BRANCHES:
+            with self.subTest(branch=branch):
+                self.assertEqual(suggest_target_branch(
+                    {'default_branch': branch}, {}),
+                    branch)
+                self.assertTrue(_valid_target_branch(branch), branch)
