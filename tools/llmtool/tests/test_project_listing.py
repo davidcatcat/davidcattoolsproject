@@ -226,6 +226,25 @@ class ProjectListingTests(unittest.TestCase):
 
         self.assertEqual(rows[0].status, listing.TRUST_SCHEMA_INVALID)
 
+    def test_missing_checks_field_is_not_reported_ok(self):
+        document = _trust("alpha", "example/alpha", "main")
+        del document["checks"]
+        alpha_raw = _raw(document)
+        registry = _registry({"alpha": _entry(alpha_raw)})
+
+        rows = listing.list_projects(registry, {"alpha": alpha_raw})
+
+        self.assertEqual(rows[0].status, listing.TRUST_SCHEMA_INVALID)
+
+    def test_invalid_checks_list_is_refused_with_the_checks_code(self):
+        alpha_raw = _raw(_trust(
+            "alpha", "example/alpha", "main", checks="not-a-list"))
+        registry = _registry({"alpha": _entry(alpha_raw)})
+
+        rows = listing.list_projects(registry, {"alpha": alpha_raw})
+
+        self.assertEqual(rows[0].status, "PROJECT_CHECKS_INVALID")
+
     def test_wrong_schema_version_is_not_reported_ok(self):
         alpha_raw = _raw(_trust(
             "alpha", "example/alpha", "main", schema_version=2))
