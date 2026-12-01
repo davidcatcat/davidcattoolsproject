@@ -22,6 +22,7 @@ Tracking: [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/279
 | [a13-1-github-target-identity-design.md](a13-1-github-target-identity-design.md) | A13.1 | Designs the target branch, GitHub identity, and permissions boundary. | proposed |
 | [a13-1-registration-trust-design.md](a13-1-registration-trust-design.md) | A13.1 | Designs the project registry, stable repository identity, project-scoped trust file and policy, and legacy self-development migration. | proposed |
 | [a13-1-worktree-environment-design.md](a13-1-worktree-environment-design.md) | A13.1 | Designs the canonical root, worktree boundary, D6 environment, and repository/origin verification. | proposed |
+| [a13-git-layout-boundary.md](a13-git-layout-boundary.md) | A13.1 | Records where current code refuses a Git layout with a differently named common directory and hands broader support to project registration. | UNKNOWN |
 | [a13-osr-trust-roots-crosswalk.md](a13-osr-trust-roots-crosswalk.md) | A13.1 | Inventories traceable rows for trusted D6 roots (OSR-04) and protected evidence locations (OSR-05). | UNKNOWN |
 | [a13-3-state-inventory.md](a13-3-state-inventory.md) | A13.3 | Inventories every place llmtool keeps or reads per-user state outside a repository. | inventory |
 | [a13-4-packaging-resources-design.md](a13-4-packaging-resources-design.md) | A13.4 | Inventories source-tree data and script resources and proposes portable rules for installed wheel or npm artifacts. | proposed |
@@ -34,7 +35,6 @@ Tracking: [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/279
 | [a13-doctor-readiness-boundary.md](a13-doctor-readiness-boundary.md) | UNKNOWN | Records what the current offline doctor covers, its historical OSR-10 correspondence, and separate product acceptance. | UNKNOWN |
 | [a13-dry-run-acceptance-crosswalk.md](a13-dry-run-acceptance-crosswalk.md) | UNKNOWN | Crosswalks the dry-run blocker to the first positive check, with both rows pending. | UNKNOWN |
 | [a13-external-repo-dry-run-baseline.md](a13-external-repo-dry-run-baseline.md) | UNKNOWN | Records the historical #1230 D2(B) dry run as a verified fact base for A13.1 and A13.2. | UNKNOWN |
-| [a13-git-layout-boundary.md](a13-git-layout-boundary.md) | UNKNOWN | Records where current code refuses a Git layout with a differently named common directory and hands broader support to project registration. | UNKNOWN |
 | [a13-npm-launcher-design.md](a13-npm-launcher-design.md) | UNKNOWN | Designs the npm distribution launcher, Python discovery, install-time artifact identity, pack layout, and package-data resolution. | proposed |
 | [a13-opencode-route-boundary.md](a13-opencode-route-boundary.md) | UNKNOWN | Separates accepted OpenCode model syntax, dispatch authorization, and direct versus Host runtime dependencies. | UNKNOWN |
 | [a13-osr-agy-isolation-crosswalk.md](a13-osr-agy-isolation-crosswalk.md) | UNKNOWN | Records which host can run the AGY Developer write-boundary check and the related isolation boundary. | UNKNOWN |
