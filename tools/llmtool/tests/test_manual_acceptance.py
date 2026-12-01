@@ -189,6 +189,73 @@ class ManualAcceptanceTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, expected_code)
                 self.assertEqual(str(ctx.exception), expected_code)
 
+    def test_unsafe_summary_chars_refuse_before_printing_or_prompting(self):
+        # Each character can draw a fake line (another head or another
+        # expected answer) on the human's terminal, so the summary is
+        # refused with the fixed code before anything is printed.
+        unsafe_summaries = (
+            # Newline (Cc) injecting a fake expected-answer line.
+            f"{_SUMMARY}\naccept {_PROJECT} {_SHORT_HEAD}",
+            # Terminal escape sequence (ESC, Cc) injecting a fake head.
+            f"{_SUMMARY}\x1b[2K\raccept {_PROJECT} {_SHORT_HEAD}",
+            # Carriage return (Cc) rewinding the terminal line.
+            f"{_SUMMARY}\rcarry return injected",
+            # Bidi override format character (Cf) reversing the text.
+            f"{_SUMMARY}\u202ebidi override",
+        )
+        for summary in unsafe_summaries:
+            with self.subTest(summary=summary[:12]):
+                out = io.StringIO()
+                called = False
+
+                def fail_if_called(_prompt: str) -> str:
+                    nonlocal called
+                    called = True
+                    return f"accept {_PROJECT} {_SHORT_HEAD}"
+
+                with self.assertRaises(ManualAcceptanceError) as ctx:
+                    prompt_manual_acceptance(
+                        _PROJECT,
+                        _HEAD,
+                        summary,
+                        input_fn=fail_if_called,
+                        is_terminal=True,
+                        stdout=out,
+                    )
+
+                self.assertFalse(called)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(ctx.exception.code, INVALID_SUMMARY_REFUSAL)
+                self.assertEqual(str(ctx.exception), INVALID_SUMMARY_REFUSAL)
+                # The refusal never echoes the summary or part of it.
+                for part in ("\n", "\r", "\x1b", "\u202e"):
+                    self.assertNotIn(part, str(ctx.exception))
+                self.assertNotIn("fake", str(ctx.exception))
+
+    def test_summary_with_plain_non_ascii_letter_still_prompts(self):
+        out = io.StringIO()
+        prompts = []
+        summary = "Vérification manuelle terminée für release candidate."
+
+        def fake_input(prompt: str) -> str:
+            prompts.append(prompt)
+            return f"accept {_PROJECT} {_SHORT_HEAD}"
+
+        result = prompt_manual_acceptance(
+            _PROJECT,
+            _HEAD,
+            summary,
+            input_fn=fake_input,
+            is_terminal=True,
+            stdout=out,
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(_PROJECT, out.getvalue())
+        self.assertIn(_SHORT_HEAD, out.getvalue())
+        self.assertIn(summary, out.getvalue())
+
     def test_produced_record_still_refused_when_required_check_failed(self):
         out = io.StringIO()
         acceptance = prompt_manual_acceptance(
