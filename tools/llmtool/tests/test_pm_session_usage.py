@@ -151,6 +151,31 @@ class SessionUsageTest(unittest.TestCase):
             'cache_read_input_tokens': 0,
         })
 
+    def test_malformed_usage_before_valid_same_id_is_skipped(self):
+        malformed = json.dumps({'message': {
+            'id': 'msg-synthetic-f1',
+            'model': 'model-a',
+            'content': [{'type': 'text', 'text': CONTENT}],
+            'usage': {
+                'input_tokens': '12',
+                'output_tokens': None,
+                'cache_creation_input_tokens': True,
+                'cache_read_input_tokens': '3',
+            },
+        }})
+        valid = _usage_line('model-a', input_tokens=7, output_tokens=2,
+                            cache_creation=4, cache_read=6,
+                            message_id='msg-synthetic-f1')
+        result = pm_session_usage.summarize_session_usage(
+            self.session([malformed, valid]))
+        self.assertEqual(result['skipped_lines'], 1)
+        self.assertEqual(result['models']['model-a'], {
+            'input_tokens': 7,
+            'output_tokens': 2,
+            'cache_creation_input_tokens': 4,
+            'cache_read_input_tokens': 6,
+        })
+
     def test_result_and_output_contain_no_message_content(self):
         path = self.session([
             _usage_line('model-a', input_tokens=3, output_tokens=4),

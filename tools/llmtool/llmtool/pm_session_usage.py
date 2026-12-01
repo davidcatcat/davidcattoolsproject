@@ -20,11 +20,13 @@ def summarize_session_usage(path):
     Only the usage fields above are summed, and only when their value is a
     non-boolean integer; any other value is ignored. A line that is not valid
     UTF-8, is blank, not JSON, not a JSON object, or carries a malformed
-    usage/model shape is counted in ``skipped_lines``. A valid line with no
-    usage (a user or system entry) is ignored without counting as skipped.
-    Repeated assistant records that share a message id are counted once, as an
-    existing transcript counts each message id once. Message content is never
-    read into the result, logged or printed.
+    usage/model shape is counted in ``skipped_lines``; usage is malformed when
+    none of the usage fields holds a non-boolean integer. A valid line with no
+    usage at all (a user or system entry) is ignored without counting as
+    skipped. Repeated assistant records that share a message id are counted
+    once, after their usage is validated, as an existing transcript counts each
+    message id once. Message content is never read into the result, logged or
+    printed.
     """
     models = {}
     skipped_lines = 0
@@ -53,14 +55,21 @@ def summarize_session_usage(path):
             if type(usage) is not dict or type(model) is not str or not model:
                 skipped_lines += 1
                 continue
+            totals = {}
+            for field in USAGE_FIELDS:
+                value = usage.get(field)
+                if type(value) is int:
+                    totals[field] = value
+            if not totals:
+                skipped_lines += 1
+                continue
             message_id = message.get('id') if type(message) is dict else None
             if type(message_id) is str and message_id:
                 if message_id in seen_message_ids:
                     continue
                 seen_message_ids.add(message_id)
-            totals = models.setdefault(model, {field: 0 for field in USAGE_FIELDS})
-            for field in USAGE_FIELDS:
-                value = usage.get(field)
-                if type(value) is int:
-                    totals[field] += value
+            model_totals = models.setdefault(
+                model, {field: 0 for field in USAGE_FIELDS})
+            for field, value in totals.items():
+                model_totals[field] += value
     return {'models': models, 'skipped_lines': skipped_lines}
