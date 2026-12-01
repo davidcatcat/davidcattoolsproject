@@ -162,6 +162,26 @@ class ProjectListingTests(unittest.TestCase):
 
         self.assertEqual(rows[0].status, listing.TRUST_MALFORMED)
 
+    def test_oversized_trust_bytes_use_the_existing_reader_code(self):
+        alpha_raw = _raw(_trust("alpha", "example/alpha", "main"))
+        beta_raw = _raw(_trust("beta", "example/beta", "main")) + b" " * (
+            16 * 1024)
+        registry = _registry({
+            "alpha": _entry(alpha_raw),
+            "beta": _entry(beta_raw),
+        })
+
+        rows = listing.list_projects(
+            registry, {"alpha": alpha_raw, "beta": beta_raw})
+
+        self.assertEqual(
+            [(row.key, row.status) for row in rows],
+            [
+                ("alpha", listing.OK),
+                ("beta", listing.TRUST_TOO_LARGE),
+            ],
+        )
+
     def test_invalid_registry_entry_is_reported_without_hiding_others(self):
         alpha_raw = _raw(_trust("alpha", "example/alpha", "main"))
         registry = _registry({

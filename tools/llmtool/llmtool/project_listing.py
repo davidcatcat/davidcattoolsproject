@@ -9,8 +9,9 @@ entry, or the code raised by
 :func:`llmtool.project_selection.check_project_selection` for the selection
 binding. One bad entry never hides the other rows.
 
-Parsing follows the existing trust reader: strict UTF-8 (no BOM), JSON with
-no duplicate keys and no non-finite constants; malformed bytes refuse with
+Parsing follows the existing trust reader: the same 16 KiB byte cap, strict
+UTF-8 (no BOM), JSON with no duplicate keys and no non-finite constants;
+oversized bytes refuse with ``TRUST_TOO_LARGE`` and malformed bytes with
 ``TRUST_MALFORMED``. A parsed document is checked against the section 4.2
 trust schema before it may be reported as ``OK``.
 
@@ -30,7 +31,10 @@ from llmtool.project_selection import check_project_selection
 OK = "OK"
 TRUST_MISSING = "TRUST_MISSING"
 TRUST_MALFORMED = "TRUST_MALFORMED"
+TRUST_TOO_LARGE = "TRUST_TOO_LARGE"
 TRUST_SCHEMA_INVALID = "TRUST_SCHEMA_INVALID"
+# The existing trust reader's size cap (design section 2.2, O12).
+_MAX_TRUST_BYTES = 16 * 1024
 PROJECT_REGISTRY_INVALID = project_key.PROJECT_REGISTRY_INVALID
 
 
@@ -63,8 +67,11 @@ def _parse_trust(raw):
 
     Strict UTF-8 (a BOM is refused), duplicate keys and non-finite constants
     are refused as ``TRUST_MALFORMED``; a document that is not a JSON object
-    is refused as invalid schema. No file access is made.
+    is refused as invalid schema. Bytes over the reader's size cap are
+    refused as ``TRUST_TOO_LARGE`` before parsing. No file access is made.
     """
+    if len(raw) > _MAX_TRUST_BYTES:
+        trust._fail(TRUST_TOO_LARGE)
     try:
         text = raw.decode("utf-8")
         document = json.loads(
@@ -171,5 +178,6 @@ __all__ = [
     "TRUST_MALFORMED",
     "TRUST_MISSING",
     "TRUST_SCHEMA_INVALID",
+    "TRUST_TOO_LARGE",
     "list_projects",
 ]
