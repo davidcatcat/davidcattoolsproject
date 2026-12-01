@@ -237,7 +237,7 @@ class OpenCodeWorkflowGrantTests(unittest.TestCase):
                              return_value=('', 'd' * 64)), \
                 patch.object(task_submission_cli, '_opencode_developer_profile',
                              return_value=(
-                                 task_submission_cli.opencode_direct_developer.MODEL, 3)), \
+                                 task_submission_cli.opencode_direct_developer.MODEL, 60)), \
                 patch.object(task_submission_cli, '_bootstrap_registered_d6'), \
                 patch.object(task_submission_cli, '_refresh_d6_binding_after_bootstrap',
                              return_value=registration), \

@@ -194,7 +194,7 @@ class DispatchRecordTests(_Case):
             '_assignment_paths': (['source.py'], ['source.py']),
             '_validate_delegate_workflow_grants': None,
             '_opencode_developer_prompt': 'bounded task prompt',
-            '_opencode_developer_profile': ('fixture-model', 3),
+            '_opencode_developer_profile': ('fixture-model', 60),
             '_developer_card_prefix': ('', 'd' * 64),
             '_remote_receipt_test_policy': None, '_direct_result_callback': None,
         }
