@@ -68,13 +68,20 @@ CASES = (
      ('closest of two lines is kept',
       [_differing('task', 'run'), _differing('head')],
       _expected(present=True, prefix=2, well_formed=2, differs=('head',))),
-     # review_result matches the unstripped line, so surrounding whitespace
-     # makes a line not well formed and no field is reported as differing.
+     # review_result matches the unstripped line, so trailing whitespace makes a
+     # line not well formed (no field is reported as differing), and leading
+     # whitespace means the line does not start with the prefix at all.
      ('exact line followed by a space',
       [_binding_line() + ' '],
       _expected(present=True, prefix=1, well_formed=0)),
      ('exact line preceded by a space',
       [' ' + _binding_line()],
+      _expected(present=False, prefix=0, well_formed=0)),
+     ('exact line preceded by a tab',
+      ['\t' + _binding_line()],
+      _expected(present=False, prefix=0, well_formed=0)),
+     ('indented line next to an unindented malformed line',
+      [' ' + _binding_line(), f'LLMTOOL-REVIEW-BINDING v1 task={TASK}'],
       _expected(present=True, prefix=1, well_formed=0)),
      ('differing line followed by a space',
       [_differing('head') + ' '],

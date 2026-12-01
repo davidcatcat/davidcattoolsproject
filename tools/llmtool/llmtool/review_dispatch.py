@@ -891,11 +891,12 @@ def _binding_diagnostic(review, *, task_id, run_id, contract_digest, head):
     well_formed = 0
     differs = None
     for line in review.splitlines():
-        if not line.lstrip().startswith(_BINDING_PREFIX):
+        # The binding rule matches the unstripped line, so a line with leading
+        # whitespace does not start with the prefix and is not counted.
+        if not line.startswith(_BINDING_PREFIX):
             continue
         prefix_lines += 1
-        # review_result._comment_verdict matches the unstripped line, so a line
-        # with surrounding whitespace is not well formed here either.
+        # Trailing whitespace keeps the prefix but makes the line not well formed.
         match = review_result._CODEX_BINDING.fullmatch(line)
         if match is None:
             continue
