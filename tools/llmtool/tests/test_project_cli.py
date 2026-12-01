@@ -1,0 +1,269 @@
+"""Tests for the offline, read-only ``llmtool project list`` command.
+
+Every test uses a temporary HOME only; no test reads the real home, prompts,
+uses the network or needs Git.  All fixture values are synthetic.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import site
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ENTRYPOINT = Path(__file__).resolve().parents[1] / "llmtool.py"
+DIGEST = "a" * 64
+
+
+def _trust(project_id, slug, target_branch):
+    return {
+        "schema_version": 1,
+        "project_id": project_id,
+        "repository_identity": {"host": "github.com", "repository_id": 1},
+        "root_identity": {
+            "canonical_root": {"device": 1, "inode": 1},
+            "git_dir": {"device": 1, "inode": 2},
+        },
+        "canonical_root": "/synthetic/%s/canonical" % project_id,
+        "workspace_root": "/synthetic/%s/workspace" % project_id,
+        "tasks_root": "/synthetic/%s/workspace/tasks" % project_id,
+        "repository": {
+            "slug": slug,
+            "allowed_origins": ["https://github.com/%s.git" % slug],
+        },
+        "target_branch": target_branch,
+        "github_identity": {"login": "synthetic-user", "user_id": 1},
+        "permissions": {
+            "worktree_write": False,
+            "branch_push": False,
+            "pull_request_write": False,
+            "issue_write": False,
+            "merge": False,
+        },
+        "ci_trust": None,
+        "tools": {"git": None, "gh_path": None, "lsof": None},
+    }
+
+
+def _raw(document):
+    return json.dumps(document, sort_keys=True).encode("utf-8")
+
+
+def _entry(raw):
+    return {"trust_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _registry(projects, legacy=None):
+    return {
+        "schema_version": 1,
+        "projects": projects,
+        "legacy_migration": legacy,
+    }
+
+
+def _snapshot(root):
+    found = {}
+    for path in sorted(root.rglob("*")):
+        info = path.lstat()
+        relative = str(path.relative_to(root))
+        if stat.S_ISLNK(info.st_mode):
+            found[relative] = ("link", os.readlink(path))
+        elif stat.S_ISDIR(info.st_mode):
+            found[relative] = ("dir", stat.S_IMODE(info.st_mode))
+        else:
+            found[relative] = ("file", stat.S_IMODE(info.st_mode),
+                               path.read_bytes())
+    return found
+
+
+class ProjectListCLITests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.mkdtemp(prefix="llmtool-project-cli-")
+        self.addCleanup(shutil.rmtree, self._temp, True)
+        # Resolve the macOS /var -> /private/var symlink: the readers refuse
+        # every symlink on their ancestor walk.
+        self.home = Path(self._temp).resolve()
+        self.root = self.home / ".config" / "llmtool"
+        self.env = {
+            "PYTHONUSERBASE": site.getuserbase(),
+            "HOME": str(self.home),
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(ENTRYPOINT), *args],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, cwd=str(self.home), env=self.env,
+            timeout=20, check=False,
+        )
+
+    def make_root(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.root.parent.chmod(0o755)
+        self.root.chmod(0o700)
+        return self.root
+
+    def make_projects(self):
+        projects = self.make_root() / "projects"
+        projects.mkdir(exist_ok=True)
+        projects.chmod(0o700)
+        return projects
+
+    def write_registry(self, document):
+        path = self.make_root() / "registry.json"
+        path.write_bytes(document)
+        path.chmod(0o600)
+        return path
+
+    def write_trust(self, key, raw):
+        project = self.make_projects() / key
+        project.mkdir(exist_ok=True)
+        project.chmod(0o700)
+        path = project / "trust.json"
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        return path
+
+    def test_no_registry_and_no_projects_directory_lists_empty(self):
+        result = self.run_cli("project", "list")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr, b"")
+
+        result = self.run_cli("project", "list", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"schema_version": 1, "projects": []},
+        )
+
+    def test_no_registry_and_empty_projects_directory_lists_empty(self):
+        self.make_projects()
+        result = self.run_cli("project", "list", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count(b"project_id"), 0)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {"schema_version": 1, "projects": []},
+        )
+
+    def test_no_registry_and_non_empty_projects_directory_refuses(self):
+        project = self.make_projects() / "demo"
+        project.mkdir()
+        project.chmod(0o700)
+        result = self.run_cli("project", "list")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr, b"llmtool: PROJECT_REGISTRY_MISSING\n")
+
+    def test_symlinked_projects_directory_is_refused(self):
+        self.make_root()
+        real = self.home / "real-projects"
+        real.mkdir()
+        real.chmod(0o700)
+        (self.root / "projects").symlink_to(real, target_is_directory=True)
+        result = self.run_cli("project", "list")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr, b"llmtool: TRUST_ANCESTOR_INVALID\n")
+
+    def test_bad_rows_keep_their_codes_and_other_rows_still_list(self):
+        alpha_raw = _raw(_trust("alpha", "example/alpha", "main"))
+        malformed = b"{"
+        delta_raw = _raw(_trust("delta", "example/delta", "main"))
+        registry = _registry({
+            "alpha": _entry(alpha_raw),
+            "beta": _entry(b"missing trust bytes"),
+            "gamma": _entry(malformed),
+            "delta": _entry(b"different registered bytes"),
+        })
+        self.write_registry(
+            json.dumps(registry, sort_keys=True).encode("utf-8"))
+        self.write_trust("alpha", alpha_raw)
+        self.write_trust("gamma", malformed)
+        self.write_trust("delta", delta_raw)
+
+        result = self.run_cli("project", "list", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
+        rows = {row["project_id"]: row
+                for row in json.loads(result.stdout)["projects"]}
+        self.assertEqual(
+            list(rows), ["alpha", "beta", "delta", "gamma"])
+        self.assertEqual(rows["alpha"], {
+            "project_id": "alpha",
+            "repository": "example/alpha",
+            "target_branch": "main",
+            "status": "OK",
+            "legacy_migrated": False,
+        })
+        self.assertEqual(rows["beta"]["status"], "TRUST_MISSING")
+        self.assertEqual(rows["gamma"]["status"], "TRUST_MALFORMED")
+        self.assertEqual(
+            rows["delta"]["status"], "PROJECT_TRUST_DIGEST_MISMATCH")
+        for key in ("beta", "gamma", "delta"):
+            self.assertIsNone(rows[key]["repository"])
+            self.assertIsNone(rows[key]["target_branch"])
+
+    def test_text_is_sorted_and_marks_the_legacy_migration(self):
+        alpha_raw = _raw(_trust("alpha", "example/alpha", "main"))
+        beta_raw = _raw(_trust("beta", "example/beta", "release-1"))
+        registry = _registry(
+            {"beta": _entry(beta_raw), "alpha": _entry(alpha_raw)},
+            legacy={"project_id": "alpha", "legacy_trust_sha256": DIGEST},
+        )
+        self.write_registry(
+            json.dumps(registry, sort_keys=True).encode("utf-8"))
+        self.write_trust("alpha", alpha_raw)
+        self.write_trust("beta", beta_raw)
+
+        result = self.run_cli("project", "list")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(
+            result.stdout.decode("utf-8").splitlines(),
+            ["alpha OK legacy-migrated", "beta OK"],
+        )
+
+        result = self.run_cli("project", "list", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(result.stdout)["projects"]
+        self.assertEqual(
+            [(row["project_id"], row["legacy_migrated"]) for row in rows],
+            [("alpha", True), ("beta", False)],
+        )
+
+    def test_usage_errors_exit_2_and_take_no_key(self):
+        for args in (("project", "list", "extra"),
+                     ("project", "list", "--unknown")):
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, b"")
+                self.assertTrue(result.stderr.startswith(b"llmtool:"))
+
+    def test_list_writes_nothing_and_takes_no_lock(self):
+        alpha_raw = _raw(_trust("alpha", "example/alpha", "main"))
+        self.write_registry(json.dumps(
+            _registry({"alpha": _entry(alpha_raw)}),
+            sort_keys=True).encode("utf-8"))
+        self.write_trust("alpha", alpha_raw)
+        before = _snapshot(self.home)
+
+        result = self.run_cli("project", "list", "--json")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(_snapshot(self.home), before)
+        self.assertFalse((self.root / "registry.lock").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
