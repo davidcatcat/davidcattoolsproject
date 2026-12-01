@@ -8,6 +8,7 @@ from llmtool.project_github_identity import (
     ProjectGitHubIdentity,
     ProjectTargetBranchError,
     project_github_identity,
+    valid_registration_target_branch,
 )
 
 
@@ -171,6 +172,36 @@ class ProjectGitHubIdentityTests(unittest.TestCase):
             / "project_github_identity.py"
         )
         return source_path.read_text(encoding="utf-8")
+
+
+class ValidRegistrationTargetBranchTests(unittest.TestCase):
+    def test_accepted_names_pass_the_full_registration_rule(self):
+        for branch in ("main", "release/1.2", "a" * 200):
+            with self.subTest(branch=branch):
+                self.assertTrue(valid_registration_target_branch(branch))
+
+    def test_refused_names_fail_the_full_registration_rule(self):
+        cases = (
+            "a" * 201,  # longer than 200 characters
+            ".hidden",  # leading dot
+            "_hidden",  # leading underscore
+            "-main",    # leading hyphen
+            "a//b",     # consecutive slashes
+            "a/.b",     # component that starts with a dot
+            "a/b.lock/c",  # .lock component that is not the last
+            "release candidate 1.2",  # release candidate name
+            "main branch",  # embedded space
+            "main\n",   # trailing newline
+            "",         # empty string
+        )
+        for branch in cases:
+            with self.subTest(branch=branch):
+                self.assertFalse(valid_registration_target_branch(branch))
+
+    def test_non_string_values_refuse(self):
+        for value in (None, 1, True, ["main"], b"main"):
+            with self.subTest(value=value):
+                self.assertFalse(valid_registration_target_branch(value))
 
 
 if __name__ == "__main__":
