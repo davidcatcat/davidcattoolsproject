@@ -32,7 +32,7 @@ class ValidatePackageNameTest(unittest.TestCase):
     def test_bare_names_are_valid(self):
         cases = (
             ('a', None, 'a'),
-            ('left-pad', None, 'left-pad'),
+            ('kqxw-zvbl', None, 'kqxw-zvbl'),
             ('tool1', None, 'tool1'),
             ('a_b.c-d', None, 'a_b.c-d'),
             ('a' * self.MAX_LENGTH, None, 'a' * self.MAX_LENGTH),
@@ -61,7 +61,7 @@ class ValidatePackageNameTest(unittest.TestCase):
                            npm_package_name.CODE_TOO_LONG)
 
     def test_uppercase_is_refused_as_malformed(self):
-        for value in ('LeFt-pAD', 'Left-Pad', 'LEFT-PAD',
+        for value in ('KqXw-Zvbl', 'Kqxw-Zvbl', 'KQXW-ZVBL',
                       '@acme/Lib', '@Acme/lib', '@acme/libX'):
             self.assertRefuses(value, npm_package_name.CODE_MALFORMED)
 
@@ -83,8 +83,8 @@ class ValidatePackageNameTest(unittest.TestCase):
             self.assertRefuses(value, npm_package_name.CODE_MALFORMED)
 
     def test_non_string_values_are_refused(self):
-        for value in (None, 12345, b'left-pad', ['left-pad'],
-                      {'name': 'left-pad'}):
+        for value in (None, 12345, b'kqxw-zvbl', ['kqxw-zvbl'],
+                      {'name': 'kqxw-zvbl'}):
             self.assertRefuses(value, npm_package_name.CODE_NOT_A_STRING)
 
     def test_refusal_codes_are_fixed_and_value_free(self):
