@@ -1,29 +1,35 @@
 # A13.5 Route Loader Constraints
 
 Status: factual note for the A13.5 ruling on a neutral route default for independent users. Docs only. No code change or new file format is proposed.
-Source inspection basis: Task source SHA `dc297c974e7cb8f8971adfbc9d03fbae57d744c2`; tracking #2793.
-Read-only sources inspected: `docs/design/a13-5-provider-inventory.md`, `tools/llmtool/developer-routes.json`, `tools/llmtool/llmtool/developer_routes/__init__.py`, and `tools/llmtool/llmtool/role_config.py`.
+Source inspection basis: Task source SHA `962092003c5e95f646a05ee4e35cc541d17cf781`; tracking #2793.
+Read-only sources inspected: `docs/design/a13-5-provider-inventory.md`, `tools/llmtool/developer-routes.json`, `tools/llmtool/llmtool/developer_routes/__init__.py`, `tools/llmtool/llmtool/developer_routes/base.py`, `tools/llmtool/llmtool/developer_routes/write_boundary.py`, and `tools/llmtool/llmtool/role_config.py`.
 Scope rule: facts come only from these files; anything they do not establish is marked `UNKNOWN`. Code references name file and function (or module-level name), without line anchors. Nothing was run; every statement comes from reading the source.
 
 Short file names used below:
 
 - **DR** = `tools/llmtool/llmtool/developer_routes/__init__.py`
+- **BASE** = `tools/llmtool/llmtool/developer_routes/base.py`
+- **WB** = `tools/llmtool/llmtool/developer_routes/write_boundary.py`
 - **RC** = `tools/llmtool/llmtool/role_config.py`
 
-## 1. Limit of this note: `developer_routes/base.py`
+## 1. Limit fields defined in `base.py`
 
-**DR** imports the following from `developer_routes/base.py`, which was not read. Their definitions are `UNKNOWN`:
+**DR** imports these names from **BASE** and applies them in `load_route_config()`. Their definitions:
 
-- `ROUTE_LIMIT_KEYS`: the keys that every per-route key-set check in **DR** · `load_route_config()` subtracts before comparing.
-- `TIMEOUT_KEYS` (as `_TIMEOUT_KEYS`) and `timeout_limits_ok` (as `_timeout_limits_ok`).
-- `max_diff_bytes_ok`, `max_task_paths_ok`, `max_prompt_bytes_ok`, `max_source_file_bytes_ok`, `max_source_total_bytes_ok`: the accepted types and ranges of the five size and count limits.
-- `HARD_TIMEOUT_CAP_SECONDS`: **DR** comments describe it as 5 hours, and the **DR** · `_gw_agent_budgets_ok()` docstring gives `18000` s for `max_timeout`. The defined value is `UNKNOWN`.
-- `RouteError`: the exception class. **RC** · `check_registry_model()` reads its `code` attribute.
+| Name in **BASE** | Definition |
+|---|---|
+| `TIMEOUT_KEYS` (imported by **DR** as `_TIMEOUT_KEYS`) | `{default_timeout, max_timeout}` |
+| `ROUTE_LIMIT_KEYS` | `TIMEOUT_KEYS` plus `max_diff_bytes`, `max_task_paths`, `max_prompt_bytes`, `max_source_file_bytes`, `max_source_total_bytes` |
+| `HARD_TIMEOUT_CAP_SECONDS` | `18000` |
+| `timeout_limits_ok()` | True only when both values are integers (`type(...) is int`, so booleans and floats are refused) with `1 <= default <= maximum <= HARD_TIMEOUT_CAP_SECONDS` |
+| `max_diff_bytes_ok()` | Integer (not boolean) from `1024` (`MIN_MAX_DIFF_BYTES`) to `5242880` (`HARD_MAX_BYTE_BOUND`) |
+| `max_prompt_bytes_ok()` | Integer (not boolean) from `1` to `5242880` |
+| `max_source_file_bytes_ok()` | Integer (not boolean) from `1` to `5242880` |
+| `max_source_total_bytes_ok()` | Integer (not boolean) from `1` to `5242880` |
+| `max_task_paths_ok()` | Integer (not boolean) from `1` to `1024` (`HARD_MAX_TASK_PATHS`) |
+| `RouteError` | Exception carrying `code`. A `code` that is not a string fully matching `[A-Z0-9_]{1,64}` becomes `ROUTE_ERROR`. |
 
-What can be established about `ROUTE_LIMIT_KEYS` without reading it:
-
-- For the committed `developer-routes.json` to load, it must contain `default_timeout`, `max_timeout`, `max_diff_bytes`, `max_prompt_bytes`, `max_source_file_bytes`, and `max_source_total_bytes`, because the committed entries use these keys and no per-route expected key set in **DR** · `load_route_config()` lists them. Whether the committed file loads was not run here.
-- Whether it contains `max_task_paths`, or any other key, is `UNKNOWN`. **DR** · `load_route_config()` validates `max_task_paths` when present, but whether a file carrying it passes the key-set check depends on `ROUTE_LIMIT_KEYS`.
+Consequence for the per-route key checks in **DR** · `load_route_config()`: each of the seven keys in `ROUTE_LIMIT_KEYS` is accepted on every route (`agy`, `claude`, `gw-agent`, `opencode`) and is never required by the key-set comparison. Section 3.1 gives the value each key takes when absent.
 
 ## 2. File-level rules
 
@@ -54,20 +60,22 @@ All refusals in this section are `ROUTE_CONFIG_INVALID`.
 
 Every route present must be an object, else `ROUTE_CONFIG_INVALID` (**DR** · `load_route_config()`).
 
-The smallest content the loader accepts, from the rules in sections 2 to 4, is `schema_version` and `routes.agy` with its five required fields.
+The smallest content the loader accepts is `schema_version: 1` and `routes` holding only `agy`, with its five required fields `executable`, `default_model`, `default_effort`, `denied_dirs`, and `state_dirs` (section 4.1). Every limit field in section 3.1 and `allowed_models` may be omitted.
 
 ### 3.1 Limit fields on any route
 
-These checks run over every route present, `gw-agent` included. Each refusal is `ROUTE_CONFIG_INVALID`.
+These checks run over every route present, `gw-agent` included. Each loader refusal is `ROUTE_CONFIG_INVALID`. Values in the last column are what **BASE** resolvers return when the key is absent.
 
-| Field | Required or optional | Rule | File and function |
-|---|---|---|---|
-| `default_timeout`, `max_timeout` | Optional, as a pair | Both absent is accepted; one without the other is refused. The docstring states integers with `1 <= default_timeout <= max_timeout <= HARD_TIMEOUT_CAP_SECONDS`; the implementation is `UNKNOWN` (`base.py`). The docstring also states that a route without the pair keeps a 600-second default and maximum. | **DR** · `_route_timeouts_ok()` |
-| `max_diff_bytes` | Optional | Checked when present by `max_diff_bytes_ok`; range `UNKNOWN`. | **DR** · `load_route_config()` |
-| `max_task_paths` | `UNKNOWN` whether accepted (section 1) | Checked when present by `max_task_paths_ok`; range `UNKNOWN`. | **DR** · `load_route_config()` |
-| `max_prompt_bytes` | Optional | Checked when present by `max_prompt_bytes_ok`; range `UNKNOWN`. | **DR** · `load_route_config()` |
-| `max_source_file_bytes` | Optional | Checked when present by `max_source_file_bytes_ok`; range `UNKNOWN`. | **DR** · `load_route_config()` |
-| `max_source_total_bytes` | Optional | Checked when present by `max_source_total_bytes_ok`; range `UNKNOWN`. | **DR** · `load_route_config()` |
+| Field | Required or optional | Loader rule | Value when absent | File and function |
+|---|---|---|---|---|
+| `default_timeout`, `max_timeout` | Optional, as a pair | Both absent is accepted; one without the other is refused. When both are present: `timeout_limits_ok()` (section 1). | `600` s default and `600` s maximum | **DR** · `_route_timeouts_ok()`; **BASE** · `timeout_limits_ok()`, `_route_timeout_limits()` |
+| `max_diff_bytes` | Optional | `max_diff_bytes_ok()` | `65536` (`DEFAULT_MAX_DIFF_BYTES`) | **DR** · `load_route_config()`; **BASE** · `resolve_route_max_diff_bytes()` |
+| `max_task_paths` | Optional | `max_task_paths_ok()` | `1024` (`DEFAULT_MAX_TASK_PATHS`) | **DR** · `load_route_config()`; **BASE** · `resolve_route_max_task_paths()` |
+| `max_prompt_bytes` | Optional | `max_prompt_bytes_ok()` | `5242880` | **DR** · `load_route_config()`; **BASE** · `resolve_route_max_prompt_bytes()` |
+| `max_source_file_bytes` | Optional | `max_source_file_bytes_ok()` | `5242880` | **DR** · `load_route_config()`; **BASE** · `resolve_route_max_source_file_bytes()` |
+| `max_source_total_bytes` | Optional | `max_source_total_bytes_ok()` | `5242880` | **DR** · `load_route_config()`; **BASE** · `resolve_route_max_source_total_bytes()` |
+
+The `BASE` resolvers refuse with `ROUTE_CONFIG_INVALID` when a route name given as a string is not in the loaded `routes` (so an omitted optional route is refused there), when the entry or config is not a mapping, or when a present value fails its check. `resolve_route_timeout()` additionally refuses a requested value (section 8).
 
 ## 4. Route fields
 
@@ -184,7 +192,7 @@ Fields of each role entry (**DR** · `_role_models()`; refusals are `ROUTE_CONFI
 |---|---|---|
 | `default_model` | At least one of `default_model` and `allowed_models` | Passes the role's model check. |
 | `allowed_models` | At least one of `default_model` and `allowed_models` | `_listed_models_ok()`: 1 to 16 unique strings, each passing the role's model check. It need not contain `default_model`. |
-| `timeout` | Optional | `_timeout_value_ok()`: integer from `1` to `HARD_TIMEOUT_CAP_SECONDS`. When absent, `role_timeout()` returns `10800`. |
+| `timeout` | Optional | `_timeout_value_ok()`: integer (not boolean) from `1` to `HARD_TIMEOUT_CAP_SECONDS` (`18000`). When absent, `role_timeout()` returns `10800`. |
 | Any other key | Refused | Entry keys are limited to `_ROLE_ENTRY_KEYS`. |
 
 Effect of omitting `roles`:
@@ -243,7 +251,7 @@ All functions are in **DR**.
 
 ## 8. Refusal codes
 
-This lists the codes raised or assigned in **DR** and **RC**. Codes raised in modules that were not read (including `base.py`, the adapter modules, `config.py`, and `owner_override.py`) are `UNKNOWN`.
+### 8.1 Codes raised or assigned in **DR** and **RC**
 
 | Code | File and function | When |
 |---|---|---|
@@ -271,11 +279,55 @@ This lists the codes raised or assigned in **DR** and **RC**. Codes raised in mo
 | `ROLE_CONFIG_ROLE_INVALID` | **RC** · `resolve_role()` | Invalid role name. |
 | `OWNER_OVERRIDE_INVALID` | **RC** · `_default_repository()` | Repository configuration lookup fails. No caller of this function is in **RC**; other callers are `UNKNOWN`. |
 
+### 8.2 Codes raised in **BASE** for route limits and the route configuration
+
+| Code | File and function | When |
+|---|---|---|
+| `ROUTE_CONFIG_INVALID` | **BASE** · `_route_timeout_limits()` (used by `resolve_route_timeout()`) | Route is neither a string nor a `DeveloperRoute`; a route name given as a string is not in `routes`; config or entry is not a mapping; the timeout keys are not a valid pair. |
+| `ROUTE_CONFIG_INVALID` | **BASE** · `resolve_route_max_diff_bytes()`, `resolve_route_max_task_paths()`, `resolve_route_max_prompt_bytes()`, `resolve_route_max_source_file_bytes()`, `resolve_route_max_source_total_bytes()` | Same route and config conditions as above; or a present value fails its check. For prompt and source limits, a value in the adapter's own `config` is also checked when no config is passed. |
+| `TIMEOUT_INVALID` | **BASE** · `resolve_route_timeout()` | Requested timeout is not an integer (boolean and float included) or is below `1`. |
+| `TIMEOUT_OVER_HARD_CAP` | **BASE** · `resolve_route_timeout()` | Requested timeout is above `18000`. |
+| `TIMEOUT_OVER_ROUTE_MAX` | **BASE** · `resolve_route_timeout()` | Requested timeout is above the route's `max_timeout` (`600` when the route has no pair). |
+| `<NAME>_REQUEST_INVALID` (`<NAME>` is the route `name` upper-cased) | **BASE** · `DeveloperRoute.validate_request()`, `run_route()` | Request is not a mapping or lacks `root`, `model`, `effort`, `expected_branch`, `expected_head`, `write_paths`, or `executable`; `root` is not an existing directory; `executable` is not an absolute path; a write path is empty, absolute, contains `\`, or has an empty, `.`, or `..` part; branch or head (40 lowercase hex) is invalid; `timeout` is `None` when given (its `facts` carry the `resolve_route_timeout()` code on a timeout refusal); invalid callbacks; invalid `state_dirs`; or an exception while preparing files, environment, or argv. |
+
+### 8.3 Other codes raised in **BASE** · `run_route()` and helpers
+
+These apply when a route runs, not when the file loads. `<NAME>` is the route `name` upper-cased (`_route_code()`).
+
+| Code | File and function | When |
+|---|---|---|
+| `WORKFLOW_GRANT_REFUSED` | **BASE** · `validate_workflow_grants()`, `_request_grant_field()` | A `.github/workflows` read or write path is not granted, or the request carries conflicting grant identities. |
+| `<NAME>_DISPATCH_DENIED` | **BASE** · `run_route()` | `gate` is not callable, raises, or does not allow. The last case also sets `blocked_reason` `OWNER_DISPATCH_DENIED`. |
+| `<NAME>_D6_BINDING_INVALID` | **BASE** · `run_route()` | Git snapshot fails, or branch, head, or cleanliness differs from the request. |
+| `<NAME>_GIT_STATE_CHANGED_<label>` | **BASE** · `_git_state_refusal()` | Label is one of `SNAPSHOT`, `IDENTITY`, `HEAD`, `BRANCH`, `BRANCH_REF`, `GIT_DIR`, `INDEX`, `STASH`, `POINTER`, `CONFIG_WORKTREE`, `CONFIG_COMMON`, `REFS`. |
+| `BLOCKED_WRITE_ISOLATION` | **BASE** · `run_route()` | Boundary is unsupported or fails to prepare or verify; `blocked_reason` is `UNSUPPORTED_BOUNDARY`, `BOUNDARY_PREPARATION_FAILED`, or `BOUNDARY_UNVERIFIED`. |
+| `ROUTE_GIT_INSPECTION_FAILED` | **BASE** · `capture_snapshot()` | A Git read fails. |
+| `ROUTE_GIT_STATUS_INVALID` | **BASE** · `_git_status_paths()` | A porcelain record is malformed. |
+| `ROUTE_SNAPSHOT_INVALID` | **BASE** · `_snapshot_value()` | Snapshot is neither a mapping nor has `__dict__`. |
+| `ROUTE_OUTPUT_TOO_LARGE` | **BASE** · `_default_runner()` | Stdout exceeds `5242880` bytes or stderr exceeds `65536` bytes. |
+| `<NAME>_TIMEOUT` | **BASE** · `run_route()` | Runner raises `TimeoutError` or `subprocess.TimeoutExpired`. |
+| `<NAME>_RUNNER_FAILED` | **BASE** · `run_route()` | Runner raises another exception. |
+| `<NAME>_COLLECT_FAILED` | **BASE** · `run_route()` | Route `collect()` raises a non-`RouteError` exception. |
+| `<NAME>_RUNNER_RESULT_INVALID` | **BASE** · `run_route()` | Runner result has wrong types or sizes. |
+| `<NAME>_WRITE_SCOPE_VIOLATION` | **BASE** · `run_route()` | A changed path or new status path is outside `write_paths`, or a symlink changed. |
+| `<NAME>_OUTPUT_INVALID` | **BASE** · `run_route()` | Output parse, exit, status, quota-classifier, or result-building step fails or returns the wrong type. |
+| `<NAME>_QUOTA_EXHAUSTED` | **BASE** · `run_route()` | The route's `quota_exhausted()` returns true and no scope violation was found first. |
+| `<NAME>_MODEL_UNVERIFIED` | **BASE** · `run_route()` | Log over `5242880` bytes, `verified_model()` raises, or it returns `None`. |
+| `<NAME>_MODEL_MISMATCH` | **BASE** · `run_route()` | Verified model differs from the requested model. |
+| `<NAME>_INTERRUPTED` | **BASE** · `run_route()` | Process exit code is negative. |
+| `<NAME>_EXIT_NONZERO` | **BASE** · `run_route()` | Process exit code is non-zero. |
+| `<NAME>_DELIVERY_CALLBACK_FAILED` | **BASE** · `_fire_delivered()` | `on_delivered` raises a non-`RouteError` exception. |
+| `ROUTE_ERROR` | **BASE** · `RouteError.__init__()` | Substitute for a code that does not match `[A-Z0-9_]{1,64}`. |
+
+Codes raised by the adapter modules (`agy.py`, `claude.py`, `gw_agent.py`), `config.py`, and `owner_override.py` are `UNKNOWN`. **WB** raises only `ValueError` and `OSError` (section 10); it defines no refusal codes.
+
 ## 9. Owner-specific fields: accepted without the Owner value?
 
-Question answered per field: can **DR** · `load_route_config()` accept the file without the Owner's value, with no code change? "Can" means by omitting the field or by using another value, as stated. Each "cannot" names the refusing rule. Acceptance by the loader says nothing about adapter, dispatch, or run-time behaviour, which is `UNKNOWN`. Owner values are those listed in `docs/design/a13-5-provider-inventory.md`.
+Question answered per field: can **DR** · `load_route_config()` accept the file without the Owner's value, with no code change? "Can" means by omitting the field or by using another value, as stated. Each "cannot" names the refusing rule. Acceptance by the loader says nothing about adapter, dispatch, or run-time behaviour, which is `UNKNOWN` unless a section above states it. Owner values are those listed in `docs/design/a13-5-provider-inventory.md`.
 
 For the optional routes `claude`, `gw-agent`, and `opencode`, omitting the whole route also loads and removes all of that route's values (for the effect on bound roles, see section 7.3). The answers in 9.2 to 9.4 assume the route is kept. `agy` cannot be omitted: **DR** · `load_route_config()` requires `'agy' in routes`.
+
+In the tables, "pair rule" means `timeout_limits_ok()` (section 1): both integers, `1 <= default_timeout <= max_timeout <= 18000`.
 
 ### 9.1 `routes.agy`
 
@@ -285,10 +337,10 @@ For the optional routes `claude`, `gw-agent`, and `opencode`, omitting the whole
 | `default_model` (`gemini-4-hydrogen-medium`) | **Can**, by another value | Refused | Any value passing `_agy_model_ok()` | Omission: exact key set. |
 | `allowed_models` | **Can** | Accepted | Valid list | None. |
 | `default_effort` (`medium`) | **Can**, by another value | Refused | `minimal`, `low`, `high` | Omission: exact key set. |
-| `default_timeout` (`10800`) | **Can** | Accepted only with `max_timeout` also omitted | Within the pair rule (`UNKNOWN` implementation) | Omitting one alone: `_route_timeouts_ok()`. |
-| `max_timeout` (`18000`) | **Can** | Accepted only with `default_timeout` also omitted | Within the pair rule (`UNKNOWN` implementation) | Omitting one alone: `_route_timeouts_ok()`. |
-| `max_diff_bytes` (`5242880`) | **Can** | Accepted | Range `UNKNOWN` | None for omission. |
-| `max_prompt_bytes` (`5242880`) | **Can** | Accepted | Range `UNKNOWN` | None for omission. |
+| `default_timeout` (`10800`) | **Can** | Accepted only with `max_timeout` also omitted (then `600` s applies) | Pair rule | Omitting one alone: **DR** · `_route_timeouts_ok()`. |
+| `max_timeout` (`18000`) | **Can** | Accepted only with `default_timeout` also omitted (then `600` s applies) | Pair rule | Omitting one alone: **DR** · `_route_timeouts_ok()`. |
+| `max_diff_bytes` (`5242880`) | **Can** | Accepted (`65536` applies) | Integer `1024` to `5242880` | Other values: **BASE** · `max_diff_bytes_ok()`. |
+| `max_prompt_bytes` (`5242880`) | **Can** | Accepted (`5242880` applies) | Integer `1` to `5242880` | Other values: **BASE** · `max_prompt_bytes_ok()`. |
 
 ### 9.2 `routes.claude`
 
@@ -298,10 +350,10 @@ For the optional routes `claude`, `gw-agent`, and `opencode`, omitting the whole
 | `default_model` (`claude-opus-5-5`) | **Can**, by another value | Refused | Any value passing `_developer_model_ok()` | Omission: exact key set. |
 | `allowed_models` | **Can** | Accepted | Valid list | None. |
 | `default_effort` (`high`) | **Can**, by another value | Refused | `low`, `medium`, `xhigh`, `max` | Omission: exact key set. |
-| `default_timeout` (`10800`) | **Can** | Only as a pair | Pair rule (`UNKNOWN` implementation) | `_route_timeouts_ok()`. |
-| `max_timeout` (`18000`) | **Can** | Only as a pair | Pair rule (`UNKNOWN` implementation) | `_route_timeouts_ok()`. |
-| `max_diff_bytes` (`5242880`) | **Can** | Accepted | Range `UNKNOWN` | None for omission. |
-| `max_prompt_bytes` (`5242880`) | **Can** | Accepted | Range `UNKNOWN` | None for omission. |
+| `default_timeout` (`10800`) | **Can** | Only as a pair (then `600` s applies) | Pair rule | **DR** · `_route_timeouts_ok()`. |
+| `max_timeout` (`18000`) | **Can** | Only as a pair (then `600` s applies) | Pair rule | **DR** · `_route_timeouts_ok()`. |
+| `max_diff_bytes` (`5242880`) | **Can** | Accepted (`65536` applies) | Integer `1024` to `5242880` | Other values: **BASE** · `max_diff_bytes_ok()`. |
+| `max_prompt_bytes` (`5242880`) | **Can** | Accepted (`5242880` applies) | Integer `1` to `5242880` | Other values: **BASE** · `max_prompt_bytes_ok()`. |
 
 ### 9.3 `routes.gw-agent`
 
@@ -328,8 +380,8 @@ For the optional routes `claude`, `gw-agent`, and `opencode`, omitting the whole
 | `budgets.max_wall_seconds` (`10800`) | **Can**, by another value | Refused | `1` to `86400` | Omission: `_gw_agent_budgets_ok()` key set. |
 | `budgets.max_tool_result_bytes` (`262144`) | **Can**, by another value | Refused | `256` to `1048576` | Omission: `_gw_agent_budgets_ok()` key set. |
 | `budgets.max_sent_bytes` (`16777216`) | **Can**, by another value | Refused | `1024` to `536870912` | Omission: `_gw_agent_budgets_ok()` key set. |
-| `default_timeout` (`10800`) | **Can** | Only as a pair | Pair rule (`UNKNOWN` implementation) | `_route_timeouts_ok()`. |
-| `max_timeout` (`18000`) | **Can** | Only as a pair | Pair rule (`UNKNOWN` implementation) | `_route_timeouts_ok()`. |
+| `default_timeout` (`10800`) | **Can** | Only as a pair (then `600` s applies) | Pair rule | **DR** · `_route_timeouts_ok()`. |
+| `max_timeout` (`18000`) | **Can** | Only as a pair (then `600` s applies) | Pair rule | **DR** · `_route_timeouts_ok()`. |
 | `_GW_AGENT_PAUSED_REF`, `_GW_AGENT_OWNER_REF` | Loader: **Can** (not fields of this file). Dispatch policy: `UNKNOWN` | Not applicable | Not applicable | No loader rule. The inventory reports them as hardcoded in `worker_dispatch.py` · `_parse_policy()`; that file was not read for this note. |
 
 ### 9.4 `routes.opencode`
@@ -340,12 +392,12 @@ For the optional routes `claude`, `gw-agent`, and `opencode`, omitting the whole
 | `default_model` (`opencode/deepseek-v4.1-flash-free`) | **Can**, by another value | Refused | Any value passing `_opencode_model_ok()` | Omission: exact key set. |
 | `allowed_models` | **Can** | Accepted | Valid list | None. |
 | `default_effort` (`high`) | **Can**, by another value | Refused | `low`, `medium` | Omission: exact key set. |
-| `default_timeout` (`10800`) | **Can** | Only as a pair | Pair rule (`UNKNOWN` implementation) | `_route_timeouts_ok()`. |
-| `max_timeout` (`18000`) | **Can** | Only as a pair | Pair rule (`UNKNOWN` implementation) | `_route_timeouts_ok()`. |
-| `max_diff_bytes` (`5242880`) | **Can** | Accepted | Range `UNKNOWN` | None for omission. |
-| `max_prompt_bytes` (`5242880`) | **Can** | Accepted | Range `UNKNOWN` | None for omission. |
-| `max_source_file_bytes` (`5242880`) | **Can** | Accepted | Range `UNKNOWN` | None for omission. |
-| `max_source_total_bytes` (`5242880`) | **Can** | Accepted | Range `UNKNOWN` | None for omission. |
+| `default_timeout` (`10800`) | **Can** | Only as a pair (then `600` s applies) | Pair rule | **DR** · `_route_timeouts_ok()`. |
+| `max_timeout` (`18000`) | **Can** | Only as a pair (then `600` s applies) | Pair rule | **DR** · `_route_timeouts_ok()`. |
+| `max_diff_bytes` (`5242880`) | **Can** | Accepted (`65536` applies) | Integer `1024` to `5242880` | Other values: **BASE** · `max_diff_bytes_ok()`. |
+| `max_prompt_bytes` (`5242880`) | **Can** | Accepted (`5242880` applies) | Integer `1` to `5242880` | Other values: **BASE** · `max_prompt_bytes_ok()`. |
+| `max_source_file_bytes` (`5242880`) | **Can** | Accepted (`5242880` applies) | Integer `1` to `5242880` | Other values: **BASE** · `max_source_file_bytes_ok()`. |
+| `max_source_total_bytes` (`5242880`) | **Can** | Accepted (`5242880` applies) | Integer `1` to `5242880` | Other values: **BASE** · `max_source_total_bytes_ok()`. |
 
 ### 9.5 Reviewer and Debug roles
 
@@ -358,7 +410,7 @@ For every row: the whole `roles` object can be omitted for loading (effects in s
 | `roles.agy-reviewer.allowed_models` (`["claude-sonnet-5-5-medium"]`) | **Can**, by another Claude-family value; a non-Claude value **cannot** | `_claude_role_model_ok()` | **DR** · `_role_models()` |
 | `roles.codex-debug.allowed_models` (`["gpt-6.1-sol"]`) | **Can**, by another Codex-family value; a non-Codex value **cannot** | `_codex_role_model_ok()` | **DR** · `_role_models()` |
 | `roles.claude-debug.allowed_models` (`["claude-opus-5-5"]`) | **Can**, by another Claude-family value; a non-Claude value **cannot** | `_claude_role_model_ok()` | **DR** · `_role_models()` |
-| `roles.<role>.timeout` (absent in the Owner file) | **Can** be absent or present | Integer `1` to `HARD_TIMEOUT_CAP_SECONDS` | **DR** · `_role_models()` |
+| `roles.<role>.timeout` (absent in the Owner file) | **Can** be absent or present | Integer `1` to `18000` | **DR** · `_role_models()` |
 
 ### 9.6 Inventory entries that are not fields of the routes file
 
@@ -368,3 +420,12 @@ For every row: the whole `roles` object can be omitted for loading (effects in s
 | `company-gw`: profile values in `config.yaml` (`UNKNOWN`) | **Can** (not read by this loader) | A `company-gw` route key is refused. `config.py` rules were not read for this note. |
 | Owner's local account `config_dir` (`UNKNOWN`) | **Can** (not read by this loader) | User-config rules are in section 7. |
 | Live `worker-dispatch.json` state (`UNKNOWN`) | **Can** (not read by this loader) | Dispatch rules are `UNKNOWN` here. |
+
+## 10. Write boundary (`write_boundary.py`)
+
+**WB** holds no rule about the contents of `developer-routes.json`. Facts that touch route entries:
+
+- **WB** · `SandboxExecBoundary.__init__()` takes `denied_dirs` as a constructor argument. **WB** · `SandboxExecBoundary._policy()` accepts each item only as a relative path under the user's home directory, without `..`, `.`, empty parts, `\`, or control characters; otherwise it raises `ValueError('invalid denied directory')`. **BASE** · `run_route()` turns a boundary `prepare()` or `verify()` exception into `BLOCKED_WRITE_ISOLATION` with `blocked_reason` `BOUNDARY_PREPARATION_FAILED`. Which module passes the route's `denied_dirs` value (`.gemini`, `.claude`) to the constructor is `UNKNOWN` (adapter modules not read).
+- **WB** · `for_platform()` returns `SandboxExecBoundary` when the platform is `darwin`, else `UnsupportedBoundary`. `UnsupportedBoundary.prepare()` returns an empty prefix and a `None` digest; **BASE** · `run_route()` refuses a non-string digest with `BLOCKED_WRITE_ISOLATION` (`BOUNDARY_PREPARATION_FAILED`). Whether the adapters obtain their boundary through `for_platform()` is `UNKNOWN`.
+- **WB** · `SandboxExecBoundary.prepare()` requires `/usr/bin/sandbox-exec` (the default `executable`) to exist and be executable, else `OSError`, reported as `BLOCKED_WRITE_ISOLATION` as above. The module docstring states that Apple deprecates `sandbox-exec` and that a real Mac acceptance run remains required.
+- **WB** · `SandboxExecBoundary._policy()` refuses, with `ValueError`, a write path that is a symlink, intersects the Git directory, the Git common directory, or a denied directory, or equals the root; a missing Git pointer; an unreadable common Git directory; and a state path outside the temporary directory, non-private, or intersecting a denied path.
