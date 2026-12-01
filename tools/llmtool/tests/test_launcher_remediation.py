@@ -4,13 +4,47 @@ Each known launcher refusal code maps to one plain-English remediation
 line under 120 characters that names no path, no found version and no
 environment value. Any other code and any non-string input refuse with a
 fixed code. The mapping is pure: no I/O, no environment read.
+
+Issue #2793 ties the floor into the tests: every remediation line that
+names a Python version must name exactly the requires-python floor from
+the pyproject.toml next to this tests/ directory (the same source of
+truth test_python_support_label checks, read the same way).
 """
 
 import os
+import re
 import unittest
 from unittest import mock
 
 from llmtool import launcher_remediation
+
+# The single source of truth for the Python floor (issue #2793): the
+# requires-python key in the pyproject.toml next to this tests/ directory.
+_PYPROJECT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), os.pardir, 'pyproject.toml')
+_FLOOR_RE = re.compile(r'^\s*requires-python\s*=\s*">=3\.(\d+)"\s*$')
+_PYTHON_VERSION_RE = re.compile(r'Python (\d+(?:\.\d+)*)')
+
+
+def _pyproject_floor_version():
+    """Read the ``>=3.N`` floor from pyproject.toml (Python 3.9 friendly).
+
+    No tomllib is needed: the key is read with one line-anchored regular
+    expression. A missing file, a missing key or any other value shape
+    fails the caller with a clear message; nothing here skips.
+    """
+    if not os.path.isfile(_PYPROJECT):
+        raise AssertionError(
+            'pyproject.toml not found at %r; the floor test must fail, '
+            'never skip' % _PYPROJECT)
+    with open(_PYPROJECT, 'r', encoding='utf-8') as handle:
+        for line in handle:
+            match = _FLOOR_RE.match(line)
+            if match:
+                return (3, int(match.group(1)))
+    raise AssertionError(
+        'requires-python is missing from %r or is not of the form '
+        '\">=3.N\"' % _PYPROJECT)
 
 
 LINES = {
@@ -67,6 +101,18 @@ class LauncherRemediationTest(unittest.TestCase):
                       {'LLMTOOL_CORE_MISSING': 1}):
             self.assertEqual(launcher_remediation.remediation_line(value),
                              launcher_remediation.UNKNOWN_CODE, repr(value))
+
+    def test_lines_naming_python_name_exactly_the_pyproject_floor(self):
+        # Issue #2793: every remediation line that names a Python version
+        # names exactly the requires-python floor from pyproject.toml.
+        major, minor = _pyproject_floor_version()
+        floor = '%d.%d' % (major, minor)
+        named = 0
+        for code, line in LINES.items():
+            for match in _PYTHON_VERSION_RE.finditer(line):
+                named += 1
+                self.assertEqual(match.group(1), floor, code)
+        self.assertGreater(named, 0, 'no line names a Python version')
 
 
 if __name__ == '__main__':
