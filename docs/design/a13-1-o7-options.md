@@ -5,7 +5,7 @@ only; this note grants no authority.
 Tracking: [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793).
 
 Facts below were read from the files named in each row at Task source
-`dc297c974e7cb8f8971adfbc9d03fbae57d744c2`. Where the read files do not
+`3bfdabf48da81124bedd749addf68899f10c11dc`. Where the read files do not
 establish a fact it is marked `UNKNOWN`. "Proposed" means the proposed A13.1
 design in `docs/design/a13-1-registration-trust-design.md`; it is not
 implemented.
@@ -72,7 +72,8 @@ the operation changes them.
   legacy file (section 5.2). Deletion is therefore an explicit, separately
   confirmed act, or is not done at all. Replacing a file's content is not a
   deletion of the file, but `os.replace` keeps no copy of the prior bytes;
-  whether those bytes must be retained is decided in the update section.
+  whether those bytes must be retained is raised in the update section and
+  left to the Advisor.
 - **Registry lock behaviour.** A writer holds the exclusive lock from reading
   the registry until its commit; a legacy operation holds a shared lock for
   its whole run. A timeout or unsafe lock file refuses with
@@ -110,12 +111,14 @@ the operation changes them.
 - Identity and root checks of design section 3.2 are proposed as required
   before each mutating operation. Whether an update re-runs them, and whether
   a root or repository identity may change in an update, is `UNKNOWN`.
-- Retention of prior trust bytes is unresolved for the replacement options.
-  Option B writes through `project_atomic_write.write_project_file`, whose
-  `os.replace` removes the old bytes at `projects/<key>/trust.json` and keeps
-  no copy, so option B does not meet "no deletion of user data by default" as
-  written. Whether the prior bytes must be retained, and where, is `UNKNOWN`
-  (the design defines no history file).
+- Retention of prior trust bytes is unresolved. Option B writes through
+  `project_atomic_write.write_project_file`, whose `os.replace` removes the old
+  bytes at `projects/<key>/trust.json` and keeps no copy; the loss of those
+  bytes is option B's risk. Whether replacing a file's content is compatible
+  with "no deletion of user data by default" (replacement is not deletion of
+  the file), and whether the prior bytes must be retained, and where, is
+  `UNKNOWN`: the design defines no history file and its orphan rule addresses
+  only an unreferenced project directory.
 - Runs under the exclusive registry lock; legacy readers wait and otherwise
   refuse `PROJECT_REGISTRY_LOCKED` after the timeout.
 
@@ -173,8 +176,11 @@ project's trust file. The exact acceptable intermediate state is `UNKNOWN`.
 - Identity checks, where run, follow design section 3.2 and refuse
   `PROJECT_ROOT_STALE`, `PROJECT_IDENTITY_STALE`, `PROJECT_IDENTITY_UNVERIFIED`
   or `PROJECT_GITHUB_IDENTITY_MISMATCH` (proposed).
-- No result is cached or inferred from an earlier operation (design O3,
-  proposed); a fresh query per run is the current rule until O3 is decided.
+- Design section 7 (O3) settles the caching point: identity results are not
+  cached and no local mutation runs offline, so each re-validation queries
+  identity afresh. The interval between an identity check and any later remote
+  write remains an unclosed risk that section 7 leaves to be decided before
+  external writes are enabled.
 - No cross-project effect and no fallback to the legacy file or another
   project.
 
@@ -302,9 +308,11 @@ removing the last record also removes `registry.json` atomically is `UNKNOWN`.
   checked.
 - No deletion of user data by default; the legacy file stays, and the project
   directory follows the orphan rule unless explicitly deleted.
-- Runs under the exclusive registry lock; a digest that changes during the
-  run is refused (N31). Whether rollback re-reads the legacy bytes and
-  compares them with the recorded digest, as migration does, is `UNKNOWN`.
+- Runs under the exclusive registry lock. N31 binds a migration's legacy
+  bytes from load to commit, and the design defines no rollback read of the
+  legacy bytes. Whether rollback re-reads them and compares them with the
+  recorded digest, and whether a digest that changes during rollback is
+  refused, is `UNKNOWN`.
 
 ### Options
 
@@ -356,8 +364,9 @@ entry-point state in that case is `UNKNOWN`.
 5. Is re-validation required to be read-only, or may it persist a result;
    if persisted, where, with what lifetime, and may it adopt a manually
    changed file by rewriting the registry digest?
-6. Which lock mode does a read-only re-validation take, and does the no-cache
-   rule (O3) require a fresh GitHub identity query on every re-validation?
+6. Which lock mode does a read-only re-validation take, and given that section 7
+   (O3) forbids caching, does every re-validation require a fresh GitHub
+   identity query or only a digest comparison?
 7. Does unregistration remove only the registry record and leave the orphan
    directory per design section 2.3, or must the directory and trust file be
    deleted, and with what confirmation?
