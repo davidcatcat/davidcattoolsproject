@@ -64,6 +64,37 @@ def _valid_target_branch(target_branch):
     return True
 
 
+_REGISTRATION_BRANCH_MAX_LENGTH = 200
+_REGISTRATION_LEADING_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyz"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "0123456789")
+_REGISTRATION_BODY_CHARS = (
+    _REGISTRATION_LEADING_CHARS | frozenset("._/-"))
+
+
+def valid_registration_target_branch(target_branch):
+    """Apply the full registration input target branch rule.
+
+    A value passes only if it is a string of 1 to 200 characters that
+    starts with a letter or digit, then contains only letters, digits,
+    dot, underscore, slash and hyphen, and also passes the existing
+    target branch validator ``_valid_target_branch`` (the ``git
+    check-ref-format`` half of the rule). The charset half also
+    refuses a trailing newline.
+    """
+    if not isinstance(target_branch, str) or not target_branch:
+        return False
+    if len(target_branch) > _REGISTRATION_BRANCH_MAX_LENGTH:
+        return False
+    if target_branch[0] not in _REGISTRATION_LEADING_CHARS:
+        return False
+    for character in target_branch[1:]:
+        if character not in _REGISTRATION_BODY_CHARS:
+            return False
+    return _valid_target_branch(target_branch)
+
+
 def project_github_identity(owner_login, ai_login, ai_gh_config_dir,
                             target_branch, task_branch_prefix,
                             reviewer_branch_prefix):
