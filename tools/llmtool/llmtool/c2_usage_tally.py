@@ -28,20 +28,6 @@ _REASON = "unknown_reason"
 _MISSING = object()
 
 
-def _new_route_entry():
-    """A fresh per-route tally with every cell at zero."""
-    splits = {kind: {outcome: {category: 0
-                               for category in USAGE_CATEGORIES}
-                     for outcome in OUTCOMES}
-              for kind in KINDS}
-    return {"run_count": 0,
-            "unreadable": 0,
-            "with_usage": 0,
-            "without_usage_with_reason": 0,
-            "without_usage_without_reason": 0,
-            "splits": splits}
-
-
 def summarize_runs(run_summaries):
     """Tally per-route usage counts from run summaries.
 
@@ -83,7 +69,18 @@ def summarize_runs(run_summaries):
         if not isinstance(route, str) or not route.strip():
             unreadable += 1
             continue
-        entry = routes.setdefault(route, _new_route_entry())
+        entry = routes.get(route)
+        if entry is None:
+            entry = {"run_count": 0,
+                     "unreadable": 0,
+                     "with_usage": 0,
+                     "without_usage_with_reason": 0,
+                     "without_usage_without_reason": 0,
+                     "splits": {kind: {outcome: {category: 0
+                                                for category in USAGE_CATEGORIES}
+                                       for outcome in OUTCOMES}
+                                for kind in KINDS}}
+            routes[route] = entry
         kind = summary.get(_KIND, _MISSING)
         outcome = summary.get(_OUTCOME, _MISSING)
         has_usage = summary.get(_HAS_USAGE, _MISSING)
