@@ -246,12 +246,14 @@ class SourceLayoutUserPolicyTests(_LayoutTestCase):
         self.assertEqual(self._select(), self.user)
         self._assert_refused('WORKER_POLICY_INVALID')
 
-    def test_invalid_user_file_is_refused(self):
+    def test_unparsable_user_file_is_refused_as_ambiguous(self):
+        # A readable user file that is not byte-identical to the checkout policy
+        # is refused as ambiguous before any parsing; it never decides.
         self._write(self.source)
         self.user.parent.mkdir(parents=True)
         self.user.write_text('{broken', encoding='utf-8')
         self.assertEqual(self._select(), self.user)
-        self._assert_refused('WORKER_POLICY_INVALID')
+        self.assertIsNone(self._assert_refused('WORKER_POLICY_AMBIGUOUS').policy_sha256)
 
     def test_oversize_user_file_is_refused(self):
         self._write(self.source)
