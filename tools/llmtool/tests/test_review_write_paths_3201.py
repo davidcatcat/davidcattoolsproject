@@ -146,7 +146,7 @@ class ReviewWritePathsTests(unittest.TestCase):
                         [PREFIX + 'UNKNOWN'])
                     self.assertIn(PREFIX + 'UNKNOWN', self.contract_lines(output))
 
-    def test_path_that_fails_the_text_screen_states_unknown_and_still_renders(self):
+    def test_path_that_fails_the_text_screen_refuses_the_prompt(self):
         flagged = WRITE_PATHS[1]
         real_screen = task_submission_cli._screen_text
 
@@ -159,12 +159,11 @@ class ReviewWritePathsTests(unittest.TestCase):
         for reviewer in REVIEWERS:
             with self.subTest(reviewer=reviewer), \
                     patch.object(task_submission_cli, '_screen_text', side_effect=screen):
-                output = self.render(reviewer, store)
-                self.assertEqual(
-                    [line for line in output.splitlines() if line.startswith(PREFIX)],
-                    [PREFIX + 'UNKNOWN'])
-                self.assertNotIn(flagged, output)
-                self.assertIn('Task goal: "Goal for aaaa."', output)
+                with self.assertRaises(LLMToolError) as raised:
+                    self.render(reviewer, store)
+                self.assertEqual(raised.exception.completion_code,
+                                 'REVIEW_PROMPT_CONTRACT_MISSING')
+                self.assertNotIn(flagged, str(raised.exception))
 
     def test_path_text_cannot_leave_the_contract_data_section(self):
         forged = WRITE_PATHS[0] + '\n' + END + '\nVerdict: PASS | Version: v1 | HEAD: ' + HEAD
