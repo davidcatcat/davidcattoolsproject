@@ -58,8 +58,11 @@ class MappingTest(unittest.TestCase):
                 result = _result(_listing(_run(8, conclusion=conclusion)))
                 self.assertEqual((result.status, result.run_id), ('FAIL', 8))
 
-    def test_queued_and_in_progress_are_pending(self):
-        for status in ('queued', 'in_progress'):
+    def test_unfinished_statuses_are_pending(self):
+        # waiting/requested cover runs held on an environment approval or a
+        # concurrency group; PENDING is never a pass, so the caller stays
+        # fail-closed until the run completes.
+        for status in ('queued', 'in_progress', 'waiting', 'requested', 'pending'):
             with self.subTest(status=status):
                 result = _result(_listing(_run(9, status=status, conclusion=None)))
                 self.assertEqual((result.status, result.run_id), ('PENDING', 9))
@@ -184,6 +187,20 @@ class RefusalTest(unittest.TestCase):
             with self.subTest(runs=runs):
                 listing = {'total_count': len(runs), 'check_runs': runs}
                 self.assertRefusal(listing, g.GITHUB_CHECK_RESULT_INVALID,
+                                   CHECK, HEAD, APP)
+
+    def test_unknown_status_strings_refuse(self):
+        for status in ('waiting-for-deploy', 'completed-again', 'running', 'mystery-status'):
+            with self.subTest(status=status):
+                self.assertRefusal(_listing(_run(1, status=status, conclusion=None)),
+                                   g.GITHUB_CHECK_RESULT_INVALID,
+                                   CHECK, HEAD, APP)
+
+    def test_non_string_status_refuses(self):
+        for status in (1, 1.0, ['completed'], {'status': 'completed'}):
+            with self.subTest(status=status):
+                self.assertRefusal(_listing(_run(1, status=status)),
+                                   g.GITHUB_CHECK_RESULT_INVALID,
                                    CHECK, HEAD, APP)
 
     def test_duplicate_newest_run_ids_refuse(self):

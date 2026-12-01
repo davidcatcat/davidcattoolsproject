@@ -37,7 +37,9 @@ _REFUSAL_CODES = frozenset((
 ))
 
 _COMPLETED = 'completed'
-_PENDING_STATUSES = frozenset(('queued', 'in_progress'))
+_PENDING_STATUSES = frozenset(
+    ('queued', 'in_progress', 'waiting', 'requested', 'pending'),
+)
 
 _PASS_CONCLUSIONS = frozenset(('success',))
 _FAIL_CONCLUSIONS = frozenset(('failure', 'timed_out'))
