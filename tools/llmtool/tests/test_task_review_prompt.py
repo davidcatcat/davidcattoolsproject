@@ -354,6 +354,7 @@ class TaskReviewPromptTests(unittest.TestCase):
             'Task goal: "Preserve review binding."',
             '1. "Prompt includes the PM goal."',
             '2. "Prompt includes every acceptance item."',
+            'Authorized write paths: UNKNOWN',
             'Verdict FAIL if any acceptance item is unmet; a required test absent from the diff is unmet, and a test not run here is not unmet.',
             '<<< END PM TASK CONTRACT DATA >>>',
             '',
