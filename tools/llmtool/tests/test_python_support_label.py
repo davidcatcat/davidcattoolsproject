@@ -54,8 +54,11 @@ def _pyproject_floor_version(lines=None):
     for index, line in enumerate(lines):
         match = _SECTION_RE.match(line)
         if match:
-            if project_start is None and match.group(1) == 'project':
-                project_start = index
+            if project_start is None:
+                # Only the [project] header opens the window; earlier
+                # table headers (e.g. [build-system]) are skipped.
+                if match.group(1) == 'project':
+                    project_start = index
             else:
                 project_end = index
                 break
