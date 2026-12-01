@@ -119,6 +119,35 @@ class ProjectGitHubIdentityTests(unittest.TestCase):
                     "PROJECT_TARGET_BRANCH_INVALID",
                 )
 
+    def test_record_builder_refuses_what_the_full_registration_rule_refuses(self):
+        # These pass the ref-format check alone but fail the full rule.
+        cases = (
+            "café",  # non-ASCII letter
+            "a b",  # unicode no-break space
+            "a b",  # unicode em space
+            "a　b",  # unicode ideographic space
+            ".hidden",  # leading dot
+            "_hidden",  # leading underscore
+            "a" * 201,  # longer than 200 characters
+            "a#b",  # character outside the registration charset
+            "main\n",  # trailing newline
+        )
+        for branch in cases:
+            with self.subTest(branch=branch):
+                with self.assertRaises(ProjectTargetBranchError) as caught:
+                    _record(target_branch=branch)
+                self.assertEqual(
+                    caught.exception.code,
+                    "PROJECT_TARGET_BRANCH_INVALID",
+                )
+
+    def test_record_builder_accepts_what_the_full_registration_rule_accepts(self):
+        for branch in ("a" * 200, "A", "0", "a/b_c.d-e", "release/1.2"):
+            with self.subTest(branch=branch):
+                self.assertTrue(valid_registration_target_branch(branch))
+                self.assertEqual(
+                    _record(target_branch=branch).target_branch, branch)
+
     def test_target_branch_starting_with_hyphen_refuses(self):
         # git check-ref-format --branch rejects a branch name beginning "-".
         for branch in ("-leading-dash", "--option-like", "-", "-main"):

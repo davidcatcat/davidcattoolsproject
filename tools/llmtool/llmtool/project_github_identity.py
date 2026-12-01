@@ -104,7 +104,7 @@ def project_github_identity(owner_login, ai_login, ai_gh_config_dir,
             or owner_login == ai_login
             or not _valid_ai_gh_config_dir(ai_gh_config_dir)):
         raise GitHubIdentityError(GitHubIdentityError.code)
-    if (not _valid_target_branch(target_branch)
+    if (not valid_registration_target_branch(target_branch)
             or target_branch == task_branch_prefix
             or target_branch == reviewer_branch_prefix):
         raise ProjectTargetBranchError(ProjectTargetBranchError.code)
