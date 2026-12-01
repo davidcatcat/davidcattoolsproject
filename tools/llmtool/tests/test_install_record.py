@@ -356,41 +356,36 @@ class InstallRecordTest(unittest.TestCase):
             install_record.INSTALL_RECORD_NOT_REGULAR_FILE,
         )
 
-    def test_read_refuses_oversized_file(self) -> None:
+    def _write_raw_record(self, raw: bytes) -> Path:
         record_path = self._record_path()
-        record_path.parent.mkdir(parents=True, mode=0o700)
+        record_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         os.chmod(record_path.parent, 0o700)
-        record_path.write_bytes(b'x' * (install_record.MAX_RECORD_BYTES + 1))
+        record_path.write_bytes(raw)
+        os.chmod(record_path, 0o600)
+        return record_path
+
+    def test_read_refuses_oversized_file(self) -> None:
+        self._write_raw_record(b'x' * (install_record.MAX_RECORD_BYTES + 1))
 
         with self.assertRaises(install_record.InstallRecordError) as ctx:
             install_record.read_install_record()
         self.assertEqual(ctx.exception.code, install_record.INSTALL_RECORD_TOO_LARGE)
 
     def test_read_refuses_non_utf8(self) -> None:
-        record_path = self._record_path()
-        record_path.parent.mkdir(parents=True, mode=0o700)
-        os.chmod(record_path.parent, 0o700)
-        record_path.write_bytes(b'\xff\xfe\xfd')
+        self._write_raw_record(b'\xff\xfe\xfd')
 
         with self.assertRaises(install_record.InstallRecordError) as ctx:
             install_record.read_install_record()
         self.assertEqual(ctx.exception.code, install_record.INSTALL_RECORD_INVALID_UTF8)
 
     def test_read_refuses_non_json(self) -> None:
-        record_path = self._record_path()
-        record_path.parent.mkdir(parents=True, mode=0o700)
-        os.chmod(record_path.parent, 0o700)
-        record_path.write_text('{not-valid-json', encoding='utf-8')
+        self._write_raw_record(b'{not-valid-json')
 
         with self.assertRaises(install_record.InstallRecordError) as ctx:
             install_record.read_install_record()
         self.assertEqual(ctx.exception.code, install_record.INSTALL_RECORD_INVALID_JSON)
 
     def test_read_refuses_wrongly_shaped_json(self) -> None:
-        record_path = self._record_path()
-        record_path.parent.mkdir(parents=True, mode=0o700)
-        os.chmod(record_path.parent, 0o700)
-
         invalid_payloads = (
             [],
             {'name': self.name, 'version': self.version},
@@ -418,7 +413,7 @@ class InstallRecordTest(unittest.TestCase):
         )
         for payload in invalid_payloads:
             with self.subTest(payload=payload):
-                record_path.write_text(json.dumps(payload), encoding='utf-8')
+                self._write_raw_record(json.dumps(payload).encode('utf-8'))
                 with self.assertRaises(install_record.InstallRecordError) as ctx:
                     install_record.read_install_record()
                 self.assertEqual(
