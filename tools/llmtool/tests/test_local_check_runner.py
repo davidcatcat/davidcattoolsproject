@@ -122,8 +122,10 @@ class LocalCheckRunnerTests(unittest.TestCase):
             max_output_bytes=1024,
             env={},
         )
-        self.assertEqual(result.status, lcr.STATUS_EXITED)
-        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.status, lcr.STATUS_TIMEOUT)
+        self.assertIsNone(result.exit_code)
+        self.assertTrue(result.timed_out)
+        self.assertGreaterEqual(result.duration_seconds, 0.4)
         self.assertLess(result.duration_seconds, 5.0)
         self.assertEqual(result.stdout.sha256, hashlib.sha256(b'parent-out').hexdigest())
         self.assertEqual(result.stdout.bytes_seen, 10)
@@ -141,7 +143,30 @@ class LocalCheckRunnerTests(unittest.TestCase):
                 alive = False
                 break
             time.sleep(0.05)
-        self.assertFalse(alive, 'inherited-pipe grandchild should be killed after drain timeout')
+        self.assertFalse(alive, 'inherited-pipe grandchild should be killed on timeout')
+
+    def test_child_output_after_parent_exit_within_timeout_is_accounted(self):
+        script = (
+            "import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', "
+            "'import sys, time; time.sleep(0.1); sys.stdout.write(\"child-out\"); sys.stdout.flush()']); "
+            "sys.stdout.write('parent-out'); "
+            "sys.stdout.flush()"
+        )
+        result = lcr.run_local_check(
+            [sys.executable, '-c', script],
+            cwd=str(self.workdir),
+            timeout_seconds=5.0,
+            max_output_bytes=1024,
+            env={},
+        )
+        self.assertEqual(result.status, lcr.STATUS_EXITED)
+        self.assertEqual(result.exit_code, 0)
+        self.assertFalse(result.timed_out)
+        self.assertEqual(result.stdout.sha256, hashlib.sha256(b'parent-outchild-out').hexdigest())
+        self.assertEqual(result.stdout.bytes_seen, 19)
+        self.assertEqual(result.stdout.bytes_read, 19)
+        self.assertEqual(result.stdout.bytes_truncated, 0)
 
     def test_output_bound_counts_seen_read_and_truncated(self):
         script = (

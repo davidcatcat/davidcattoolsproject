@@ -51,7 +51,7 @@ MAX_TIMEOUT_SECONDS = 3600.0
 MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 
 _READ_CHUNK_SIZE = 8192
-_THREAD_JOIN_TIMEOUT_SECONDS = 2.0
+_POST_KILL_DRAIN_SECONDS = 2.0
 
 LOCAL_CHECK_ARGV_INVALID = 'LOCAL_CHECK_ARGV_INVALID'
 LOCAL_CHECK_CWD_INVALID = 'LOCAL_CHECK_CWD_INVALID'
@@ -248,6 +248,7 @@ def run_local_check(argv, cwd, timeout_seconds, max_output_bytes, env) -> LocalC
     validated_env = _validate_env(env)
 
     started = time.monotonic()
+    deadline = started + validated_timeout
     try:
         proc = subprocess.Popen(
             validated_argv,
@@ -268,22 +269,28 @@ def run_local_check(argv, cwd, timeout_seconds, max_output_bytes, env) -> LocalC
     stderr_thread = threading.Thread(target=stderr_acc.consume, daemon=True)
     stdout_thread.start()
     stderr_thread.start()
+    threads = (stdout_thread, stderr_thread)
 
     timed_out = False
     try:
-        exit_code = proc.wait(timeout=validated_timeout)
+        remaining = max(0.0, deadline - time.monotonic())
+        exit_code = proc.wait(timeout=remaining)
     except subprocess.TimeoutExpired:
         timed_out = True
         exit_code = None
         _kill_process_group(proc.pid)
         proc.wait()
 
-    threads = (stdout_thread, stderr_thread)
-    drain_timeout = min(_THREAD_JOIN_TIMEOUT_SECONDS, max(0.25, validated_timeout))
-    _join_threads(threads, drain_timeout)
+    if not timed_out:
+        remaining = max(0.0, deadline - time.monotonic())
+        _join_threads(threads, remaining)
+        if any(thread.is_alive() for thread in threads):
+            timed_out = True
+            exit_code = None
+            _kill_process_group(proc.pid)
+
     if any(thread.is_alive() for thread in threads):
-        _kill_process_group(proc.pid)
-        _join_threads(threads, 0.5)
+        _join_threads(threads, _POST_KILL_DRAIN_SECONDS)
 
     duration = max(0.0, time.monotonic() - started)
 
