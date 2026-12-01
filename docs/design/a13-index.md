@@ -50,7 +50,7 @@ Tracking: [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/279
 | [a13-platform-coverage.md](a13-platform-coverage.md) | UNKNOWN | Provides the evidence matrix for the A13 platform coverage slice of OSR-16, OSR-23, and OSR-25. | UNKNOWN |
 | [a13-pm-runtime-binding-boundary.md](a13-pm-runtime-binding-boundary.md) | UNKNOWN | Compares historical and current PM runtime selection and the installed-runtime evidence still needed. | UNKNOWN |
 | [a13-profile-wiring-evidence.md](a13-profile-wiring-evidence.md) | UNKNOWN | Records the wiring subset of the A13 portability inventory; evidence index only, not a design document or a rollout runbook. | UNKNOWN |
-| [a13-remote-test-profile-boundary.md](a13-remote-test-profile-boundary.md) | UNKNOWN | UNKNOWN | UNKNOWN |
+| [a13-remote-test-profile-boundary.md](a13-remote-test-profile-boundary.md) | UNKNOWN | Lists the advisor-verified selection paths on pinned main and the regression cases a behaviour-neutral wiring change must preserve. | UNKNOWN |
 | [a13-role-session-assumptions.md](a13-role-session-assumptions.md) | UNKNOWN | Records a verified subset of historical provider and session portability findings. | UNKNOWN |
 | [a13-state-location-boundary.md](a13-state-location-boundary.md) | UNKNOWN | Records current state-location behaviour at a pinned commit without choosing a universal state directory. | UNKNOWN |
 | [a13-tool-lookup-boundary.md](a13-tool-lookup-boundary.md) | UNKNOWN | Separates three tool lookup styles and their boundaries. | UNKNOWN |
