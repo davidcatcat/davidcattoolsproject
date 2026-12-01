@@ -1,16 +1,23 @@
 """Decide target-branch merge and bypass permission from parsed GitHub data.
 
-The check is pure. Callers pass the parsed branch-protection response, the
-parsed branch-rules response, the Owner login and the AI login. The function
-returns ``None`` when the Owner may merge and the AI has no bypass authority,
-otherwise exactly one fixed refusal code.
+The check is pure. Callers pass the parsed classic branch-protection response,
+the parsed branch-rules listing, the Owner login and the AI login. When the
+branch rules come from repository rulesets, callers also pass the parsed
+rulesets that apply to the target branch. The function returns ``None`` when
+the Owner may merge and the AI has no bypass authority, otherwise exactly one
+fixed refusal code.
+
+The branch-rules listing endpoint does not expose ruleset bypass actors. A
+caller that omits ``rulesets`` while branch rules are present therefore leaves
+bypass authority uninspectable and the check refuses instead of passing.
 
 Fail-closed rules:
 
 * a missing, partial or unknown-shape response is unverifiable;
 * an unknown rule type is unverifiable;
 * a bypass or restriction actor whose membership cannot be inspected (for
-  example a team) is unverifiable;
+  example a team, app or repository role) is unverifiable;
+* branch rules without inspectable ruleset bypass actors are unverifiable;
 * the AI appearing in a bypass list is excessive;
 * an Owner blocked by a merge rule is missing permission.
 
@@ -52,18 +59,56 @@ _PARAMETERLESS_RULE_TYPES = frozenset({
     "required_signatures",
 })
 
+_PROTECTION_KEYS = frozenset({
+    "allow_deletions",
+    "allow_force_pushes",
+    "allow_fork_syncing",
+    "block_creations",
+    "enforce_admins",
+    "lock_branch",
+    "required_conversation_resolution",
+    "required_linear_history",
+    "required_pull_request_reviews",
+    "required_status_checks",
+    "restrictions",
+})
+
+_ENABLED_PROTECTION_KEYS = frozenset({
+    "allow_deletions",
+    "allow_force_pushes",
+    "allow_fork_syncing",
+    "block_creations",
+    "enforce_admins",
+    "lock_branch",
+    "required_conversation_resolution",
+    "required_linear_history",
+})
+
+_UNINSPECTABLE_ACTOR_TYPES = frozenset({
+    "app",
+    "deploy_key",
+    "deploykey",
+    "integration",
+    "organization_admin",
+    "organizationadmin",
+    "repository_role",
+    "repositoryrole",
+    "team",
+})
+
 _INVALID = object()
 
 
 def check_branch_permissions(branch_protection, branch_rules,
-                             owner_login, ai_login):
+                             owner_login, ai_login, rulesets=None):
     """Return ``None`` on pass, else one fixed refusal code.
 
     ``branch_protection`` is the parsed classic branch-protection response.
     ``branch_rules`` is the parsed list of branch rules. A rule may carry
-    ``bypass_actors`` (ruleset bypass actors) or
-    ``bypass_pull_request_allowances``. User actors must expose ``login``;
-    numeric-only or team actors make bypass authority uninspectable.
+    ``bypass_actors`` or ``bypass_pull_request_allowances``; the real listing
+    endpoint does not, so ``rulesets`` carries the parsed rulesets that apply
+    to the target branch. User actors must expose ``login``; numeric-only,
+    team, app and repository-role actors make bypass authority uninspectable.
     """
     if (not _is_login(owner_login) or not _is_login(ai_login)
             or owner_login == ai_login):
@@ -71,15 +116,33 @@ def check_branch_permissions(branch_protection, branch_rules,
 
     protection = _parse_protection(branch_protection)
     rules = _parse_rules(branch_rules)
-    if protection is None or rules is None:
+    parsed_rulesets = _parse_rulesets(rulesets)
+    if protection is None or rules is None or parsed_rulesets is None:
         return GITHUB_PERMISSIONS_UNVERIFIABLE
 
+    ruleset_users, ruleset_uninspectable, rulesets_supplied = (
+        parsed_rulesets
+    )
     bypass_users = set(protection["review_bypass_users"])
-    uninspectable = protection["review_bypass_uninspectable"]
+    bypass_users.update(ruleset_users)
+    rule_bypass_users = set(ruleset_users)
+    bypass_uninspectable = (
+        protection["review_bypass_uninspectable"] or ruleset_uninspectable
+    )
     for rule in rules:
         bypass_users.update(rule["bypass_users"])
-        uninspectable = uninspectable or rule["bypass_uninspectable"]
-    if uninspectable:
+        rule_bypass_users.update(rule["bypass_users"])
+        bypass_uninspectable = (
+            bypass_uninspectable or rule["bypass_uninspectable"]
+        )
+
+    # The branch-rules listing omits ruleset bypass actors. Without applicable
+    # rulesets (or explicit per-rule bypass data) the bypass answer is unknown.
+    rules_bypass_unknown = bool(rules) and not (
+        all(rule["bypass_known"] for rule in rules) or rulesets_supplied
+    )
+
+    if bypass_uninspectable or rules_bypass_unknown:
         return GITHUB_PERMISSIONS_UNVERIFIABLE
     if ai_login in bypass_users:
         return AI_PERMISSION_EXCESSIVE
@@ -90,6 +153,10 @@ def check_branch_permissions(branch_protection, branch_rules,
                 return GITHUB_PERMISSIONS_UNVERIFIABLE
             return OWNER_PERMISSION_MISSING
 
+    owner_bypass = owner_login in bypass_users
+    if protection["lock_branch"] and not owner_bypass:
+        return OWNER_PERMISSION_MISSING
+
     if (protection["review_count"] > 0
             and protection["enforce_admins"]
             and owner_login not in protection["review_bypass_users"]):
@@ -97,7 +164,7 @@ def check_branch_permissions(branch_protection, branch_rules,
 
     for rule in rules:
         if (rule["required_reviews"] > 0
-                and owner_login not in rule["bypass_users"]):
+                and owner_login not in rule_bypass_users):
             return OWNER_PERMISSION_MISSING
 
     return None
@@ -106,15 +173,26 @@ def check_branch_permissions(branch_protection, branch_rules,
 def _parse_protection(protection):
     if not isinstance(protection, Mapping):
         return None
-    if not all(name in protection for name in (
-            "enforce_admins",
-            "required_pull_request_reviews",
-            "restrictions")):
+    if not _PROTECTION_KEYS.issubset(protection):
         return None
 
-    enforce_admins = _enabled(protection["enforce_admins"])
-    if enforce_admins is _INVALID:
-        return None
+    flags = {}
+    for name in _ENABLED_PROTECTION_KEYS:
+        enabled = _enabled(protection[name])
+        if enabled is _INVALID:
+            return None
+        flags[name] = enabled
+
+    status_checks = protection["required_status_checks"]
+    if status_checks is not None:
+        if not isinstance(status_checks, Mapping):
+            return None
+        if not isinstance(status_checks.get("strict"), bool):
+            return None
+        if not isinstance(status_checks.get("contexts"), (list, tuple)):
+            return None
+        if not isinstance(status_checks.get("checks"), (list, tuple)):
+            return None
 
     review_count = 0
     review_bypass_users = frozenset()
@@ -156,13 +234,35 @@ def _parse_protection(protection):
         restriction_users, restriction_teams, _ = parsed
 
     return {
-        "enforce_admins": enforce_admins,
+        "enforce_admins": flags["enforce_admins"],
+        "lock_branch": flags["lock_branch"],
         "review_count": review_count,
         "review_bypass_users": review_bypass_users,
         "review_bypass_uninspectable": review_bypass_uninspectable,
         "restriction_users": restriction_users,
         "restriction_teams": restriction_teams,
     }
+
+
+def _parse_rulesets(rulesets):
+    if rulesets is None:
+        return frozenset(), False, False
+    if not isinstance(rulesets, (list, tuple)):
+        return None
+    users = set()
+    uninspectable = False
+    for ruleset in rulesets:
+        if not isinstance(ruleset, Mapping):
+            return None
+        if "bypass_actors" not in ruleset:
+            return None
+        parsed = _parse_bypass_actors(ruleset["bypass_actors"])
+        if parsed is None:
+            return None
+        actor_users, actor_uninspectable = parsed
+        users.update(actor_users)
+        uninspectable = uninspectable or actor_uninspectable
+    return frozenset(users), uninspectable, bool(rulesets)
 
 
 def _parse_rules(rules):
@@ -173,15 +273,18 @@ def _parse_rules(rules):
         if not isinstance(rule, Mapping):
             return None
         rule_type = rule.get("type")
-        if not isinstance(rule_type, str) or rule_type not in _KNOWN_RULE_TYPES:
+        if (not isinstance(rule_type, str)
+                or rule_type not in _KNOWN_RULE_TYPES):
             return None
 
         parsed_bypass = _parse_rule_bypass(rule)
         if parsed_bypass is None:
             return None
-        bypass_users, bypass_uninspectable = parsed_bypass
+        bypass_users, bypass_uninspectable, bypass_known = parsed_bypass
 
         parameters = rule.get("parameters")
+        if parameters is not None and not isinstance(parameters, Mapping):
+            return None
         if rule_type not in _PARAMETERLESS_RULE_TYPES:
             if not isinstance(parameters, Mapping):
                 return None
@@ -197,6 +300,7 @@ def _parse_rules(rules):
             "required_reviews": required_reviews,
             "bypass_users": bypass_users,
             "bypass_uninspectable": bypass_uninspectable,
+            "bypass_known": bypass_known,
         })
     return parsed_rules
 
@@ -204,7 +308,9 @@ def _parse_rules(rules):
 def _parse_rule_bypass(rule):
     users = frozenset()
     uninspectable = False
+    known = False
     if "bypass_actors" in rule:
+        known = True
         parsed = _parse_bypass_actors(rule["bypass_actors"])
         if parsed is None:
             return None
@@ -212,13 +318,14 @@ def _parse_rule_bypass(rule):
         users = users | actor_users
         uninspectable = uninspectable or actor_uninspectable
     if "bypass_pull_request_allowances" in rule:
+        known = True
         parsed = _parse_actor_list(rule["bypass_pull_request_allowances"])
         if parsed is None:
             return None
         actor_users, teams, apps = parsed
         users = users | actor_users
         uninspectable = uninspectable or teams or apps
-    return users, uninspectable
+    return users, uninspectable, known
 
 
 def _parse_bypass_actors(actors):
@@ -231,10 +338,6 @@ def _parse_bypass_actors(actors):
             return None
         actor_type = actor.get("actor_type")
         login = actor.get("login")
-        if not _is_login(login):
-            actor_id = actor.get("actor_id")
-            if isinstance(actor_id, str) and actor_id:
-                login = actor_id
         if actor_type is None:
             if not _is_login(login):
                 return None
@@ -242,13 +345,13 @@ def _parse_bypass_actors(actors):
             continue
         if not isinstance(actor_type, str):
             return None
-        kind = actor_type.lower()
+        kind = actor_type.replace(" ", "_").lower()
         if kind == "user":
             if _is_login(login):
                 users.add(login)
             else:
                 uninspectable = True
-        elif kind in ("app", "integration", "team"):
+        elif kind in _UNINSPECTABLE_ACTOR_TYPES:
             uninspectable = True
         else:
             return None

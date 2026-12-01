@@ -11,10 +11,12 @@ from llmtool.github_branch_rules import (
 OWNER = "owner-sample"
 AI = "ai-sample"
 
+_NO_BYPASS_RULESET = {"bypass_actors": []}
+
 
 def _protection(enforce_admins=True, review_count=None, bypass_users=(),
                 bypass_teams=(), restriction_users=None,
-                restriction_teams=()):
+                restriction_teams=(), lock_branch=False):
     reviews = None
     if review_count is not None:
         reviews = {
@@ -34,8 +36,20 @@ def _protection(enforce_admins=True, review_count=None, bypass_users=(),
         }
     return {
         "enforce_admins": {"enabled": enforce_admins},
+        "required_status_checks": {
+            "strict": False,
+            "contexts": [],
+            "checks": [],
+        },
         "required_pull_request_reviews": reviews,
         "restrictions": restrictions,
+        "required_linear_history": {"enabled": False},
+        "allow_force_pushes": {"enabled": False},
+        "allow_deletions": {"enabled": False},
+        "block_creations": {"enabled": False},
+        "required_conversation_resolution": {"enabled": False},
+        "lock_branch": {"enabled": lock_branch},
+        "allow_fork_syncing": {"enabled": False},
     }
 
 
@@ -75,10 +89,11 @@ class BranchPermissionPassTests(unittest.TestCase):
         self.assertIsNone(check_branch_permissions(
             _protection(), rules, OWNER, AI))
 
-    def test_passes_with_a_non_review_rule(self):
+    def test_passes_with_a_non_review_rule_and_inspected_bypass(self):
         rules = [{"type": "non_fast_forward"}]
         self.assertIsNone(check_branch_permissions(
-            _protection(), rules, OWNER, AI))
+            _protection(), rules, OWNER, AI,
+            rulesets=[_NO_BYPASS_RULESET]))
 
     def test_passes_with_a_parameterised_non_review_rule(self):
         rules = [{
@@ -86,7 +101,23 @@ class BranchPermissionPassTests(unittest.TestCase):
             "parameters": {"required_status_checks": []},
         }]
         self.assertIsNone(check_branch_permissions(
-            _protection(), rules, OWNER, AI))
+            _protection(), rules, OWNER, AI,
+            rulesets=[_NO_BYPASS_RULESET]))
+
+    def test_passes_when_owner_bypasses_a_rule_via_ruleset(self):
+        rules = [_review_rule()]
+        rulesets = [{"bypass_actors": [_user_actor(OWNER)]}]
+        self.assertIsNone(check_branch_permissions(
+            _protection(), rules, OWNER, AI, rulesets=rulesets))
+
+    def test_passes_with_a_non_bypassing_ruleset(self):
+        rulesets = [{"bypass_actors": [_user_actor(OWNER)]}]
+        self.assertIsNone(check_branch_permissions(
+            _protection(), [], OWNER, AI, rulesets=rulesets))
+
+    def test_passes_when_lock_branch_is_disabled(self):
+        self.assertIsNone(check_branch_permissions(
+            _protection(lock_branch=False), [], OWNER, AI))
 
 
 class BranchPermissionOwnerMissingTests(unittest.TestCase):
@@ -107,7 +138,12 @@ class BranchPermissionOwnerMissingTests(unittest.TestCase):
     def test_owner_blocked_by_pull_request_rule(self):
         self.assertEqual(
             check_branch_permissions(
-                _protection(), [_review_rule()], OWNER, AI),
+                _protection(),
+                [_review_rule()],
+                OWNER,
+                AI,
+                rulesets=[_NO_BYPASS_RULESET],
+            ),
             OWNER_PERMISSION_MISSING,
         )
 
@@ -118,7 +154,15 @@ class BranchPermissionOwnerMissingTests(unittest.TestCase):
                 [_review_rule()],
                 OWNER,
                 AI,
+                rulesets=[_NO_BYPASS_RULESET],
             ),
+            OWNER_PERMISSION_MISSING,
+        )
+
+    def test_owner_blocked_by_enabled_lock_branch(self):
+        self.assertEqual(
+            check_branch_permissions(
+                _protection(lock_branch=True), [], OWNER, AI),
             OWNER_PERMISSION_MISSING,
         )
 
@@ -155,6 +199,15 @@ class BranchPermissionAiExcessTests(unittest.TestCase):
         }
         self.assertEqual(
             check_branch_permissions(_protection(), [rule], OWNER, AI),
+            AI_PERMISSION_EXCESSIVE,
+        )
+
+    def test_ai_in_ruleset_bypass_actor_is_excessive(self):
+        rules = [{"type": "non_fast_forward"}]
+        rulesets = [{"bypass_actors": [_user_actor(AI)]}]
+        self.assertEqual(
+            check_branch_permissions(
+                _protection(), rules, OWNER, AI, rulesets=rulesets),
             AI_PERMISSION_EXCESSIVE,
         )
 
@@ -195,8 +248,27 @@ class BranchPermissionUnverifiableTests(unittest.TestCase):
                 )
 
     def test_partial_protection_is_unverifiable(self):
+        for name in (
+                "allow_deletions",
+                "allow_force_pushes",
+                "allow_fork_syncing",
+                "block_creations",
+                "enforce_admins",
+                "lock_branch",
+                "required_conversation_resolution",
+                "required_linear_history",
+                "required_pull_request_reviews",
+                "required_status_checks",
+                "restrictions"):
+            protection = _protection()
+            del protection[name]
+            with self.subTest(name=name):
+                self.assertEqual(
+                    check_branch_permissions(protection, [], OWNER, AI),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE,
+                )
+
         cases = (
-            {"enforce_admins": {"enabled": True}},
             {
                 "enforce_admins": {"enabled": True},
                 "required_pull_request_reviews": None,
@@ -230,6 +302,25 @@ class BranchPermissionUnverifiableTests(unittest.TestCase):
                     check_branch_permissions(protection, [], OWNER, AI),
                     GITHUB_PERMISSIONS_UNVERIFIABLE,
                 )
+        for lock_branch in ("yes", {"enabled": "yes"}, {}, None):
+            protection = _protection()
+            protection["lock_branch"] = lock_branch
+            with self.subTest(lock_branch=lock_branch):
+                self.assertEqual(
+                    check_branch_permissions(protection, [], OWNER, AI),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE,
+                )
+        for status_checks in ("yes", {}, {"strict": "yes",
+                                          "contexts": [], "checks": []},
+                              {"strict": False, "contexts": [],
+                               "checks": {}}):
+            protection = _protection()
+            protection["required_status_checks"] = status_checks
+            with self.subTest(status_checks=status_checks):
+                self.assertEqual(
+                    check_branch_permissions(protection, [], OWNER, AI),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE,
+                )
         for count in (-1, True, "1"):
             protection = _protection(review_count=count)
             with self.subTest(count=count):
@@ -253,12 +344,43 @@ class BranchPermissionUnverifiableTests(unittest.TestCase):
              "parameters": {"required_approving_review_count": -1}},
             {"type": "pull_request",
              "parameters": {"required_approving_review_count": True}},
+            {"type": "non_fast_forward", "parameters": "invalid"},
         )
         for rule in cases:
             with self.subTest(rule=rule):
                 self.assertEqual(
                     check_branch_permissions(
-                        _protection(), [rule], OWNER, AI),
+                        _protection(), [rule], OWNER, AI,
+                        rulesets=[_NO_BYPASS_RULESET]),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE,
+                )
+
+    def test_rules_without_inspectable_ruleset_bypass_are_unverifiable(self):
+        rules = [{"type": "non_fast_forward"}]
+        for rulesets in (None, []):
+            with self.subTest(rulesets=rulesets):
+                self.assertEqual(
+                    check_branch_permissions(
+                        _protection(), rules, OWNER, AI, rulesets=rulesets),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE,
+                )
+
+    def test_malformed_rulesets_are_unverifiable(self):
+        rules = [{"type": "non_fast_forward"}]
+        cases = (
+            [None],
+            [{}],
+            [{"bypass_actors": None}],
+            [{"bypass_actors": ["owner-sample"]}],
+            [{"bypass_actors": [{"actor_type": "User", "actor_id": 7}]}],
+            [{"bypass_actors": [{"actor_type": "Robot"}]}],
+            "rulesets",
+        )
+        for rulesets in cases:
+            with self.subTest(rulesets=rulesets):
+                self.assertEqual(
+                    check_branch_permissions(
+                        _protection(), rules, OWNER, AI, rulesets=rulesets),
                     GITHUB_PERMISSIONS_UNVERIFIABLE,
                 )
 
@@ -285,6 +407,24 @@ class BranchPermissionUnverifiableTests(unittest.TestCase):
             check_branch_permissions(_protection(), rules, OWNER, AI),
             GITHUB_PERMISSIONS_UNVERIFIABLE,
         )
+
+    def test_uninspectable_ruleset_actor_is_unverifiable(self):
+        rules = [{"type": "non_fast_forward"}]
+        for actor in (
+                _user_actor(AI),
+                {"actor_type": "Team", "actor_id": 7},
+                {"actor_type": "RepositoryRole", "actor_id": 5},
+                {"actor_type": "OrganizationAdmin"},
+                {"actor_type": "Integration", "actor_id": 7}):
+            rulesets = [{"bypass_actors": [actor]}]
+            with self.subTest(actor=actor):
+                self.assertEqual(
+                    check_branch_permissions(
+                        _protection(), rules, OWNER, AI, rulesets=rulesets),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE
+                    if actor != _user_actor(AI)
+                    else AI_PERMISSION_EXCESSIVE,
+                )
 
     def test_unmappable_user_actor_and_unknown_actor_are_unverifiable(self):
         cases = (
