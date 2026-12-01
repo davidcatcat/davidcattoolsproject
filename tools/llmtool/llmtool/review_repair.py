@@ -7,10 +7,12 @@ import io
 import json
 import re
 import shutil
+import sys
 import threading
 from argparse import Namespace
 
-from . import review_result, run_budget, sensitive_paths, task_completion, worker_availability, worker_dispatch
+from . import (read_scope_advice, review_result, run_budget, sensitive_paths, task_completion,
+               worker_availability, worker_dispatch)
 from .errors import LLMToolError
 from .task_store import REVIEW_DISPUTE_DEFERRABLE, REVIEW_DISPUTE_SEVERITIES, _json_bytes, new_id
 
@@ -1069,6 +1071,88 @@ def _auto_replay_claim(store, task, task_id, existing):
         release_chain()
 
 
+# #3202: a review repair whose blocking findings name an existing repository
+# file that is in neither read nor write cannot succeed (the Developer cannot
+# read it). It is refused before any claim or count, with this fixed code.
+REPAIR_READ_SCOPE_MISSING = 'REPAIR_READ_SCOPE_MISSING'
+SPEC_CORRECTION_ROUTE = (
+    'correct the Task spec: add each file to read_paths (or write_paths if it must '
+    'change) in a corrected PM assignment, then resend the Task; no repair was spent')
+_MAX_SCOPE_PATHS_LISTED = 8
+_FINDING_ID_SEVERITY = re.compile(r'Finding: (F[1-9][0-9]{0,3}) \[([A-Za-z]+)\]')
+
+
+def _blocking_finding_text(task, packet, body):
+    """The blocking, not withdrawn Finding lines of the verdict, joined; '' when none.
+
+    A Low or Advisory finding, and a finding an arbiter withdrew, does not need
+    a repair, so a file it names never refuses one. A Finding line without an ID
+    stays blocking, as in _review_gate.
+    """
+    text = body if type(body) is str else packet.get('reviewer_text_excerpt_untrusted_data')
+    if type(text) is not str:
+        return ''
+    withdrawn = withdrawn_findings(task, packet.get('pr'), packet.get('failed_head'),
+                                   packet.get('version'))
+    lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith('Finding:'):
+            continue
+        match = _FINDING_ID_SEVERITY.match(line)
+        if match is not None and (match.group(2) in review_result.NON_BLOCKING_SEVERITIES or
+                                  match.group(1) in withdrawn):
+            continue
+        lines.append(line)
+    return '\n'.join(lines)
+
+
+def _reviewed_commit_files(task, executor_task, commit):
+    """The repository files at the reviewed commit in the registered D6; None when unknown."""
+    try:
+        registration, _snapshot = _registered_d6(task, executor_task)
+        return read_scope_advice.repo_files(registration.root, commit)
+    except Exception:
+        return None
+
+
+def _refuse_findings_outside_scope(*, task, executor_task, packet, developer, body=None):
+    """#3202: refuse a review repair whose findings name a file the Developer cannot read.
+
+    The blocking findings are resolved (full path, short path or module path,
+    each to exactly one file at the reviewed commit). An ambiguous name is never
+    guessed and a name that is no file is ignored. When a resolved file is in
+    neither read nor write, the repair is refused with REPAIR_READ_SCOPE_MISSING
+    and the listed paths. Nothing is written: this runs before any claim, repair
+    Task or count. When the files cannot be listed the check does not refuse.
+    """
+    text = _blocking_finding_text(task, packet, body)
+    if not text or not read_scope_advice.has_path_candidates(text):
+        return
+    files = _reviewed_commit_files(task, executor_task, packet['failed_head'])
+    if not files:
+        return
+    missing, _ambiguous = read_scope_advice.out_of_scope_paths(
+        texts=[text], read_paths=developer.get('read_paths'),
+        write_paths=developer.get('write_paths'), files=files)
+    if not missing:
+        return
+    listed = ', '.join(missing[:_MAX_SCOPE_PATHS_LISTED])
+    if len(missing) > _MAX_SCOPE_PATHS_LISTED:
+        listed += ' and %d more' % (len(missing) - _MAX_SCOPE_PATHS_LISTED)
+    message = ('%s: the review findings name files in neither read nor write: %s; %s'
+               % (REPAIR_READ_SCOPE_MISSING, listed, SPEC_CORRECTION_ROUTE))
+    error = LLMToolError(message)
+    error.review_repair_code = REPAIR_READ_SCOPE_MISSING
+    error.review_repair_paths = tuple(missing)
+    try:
+        # task advance keeps only the code; the paths and the route stay visible here.
+        print(message, file=sys.stderr)
+    except Exception:
+        pass
+    raise error from None
+
+
 def repair_review(*, store, task_id, executor_task, pr_number, family=None, github_get=None,
                   dispatch_adapter=None, current_head=None, auto_review=False,
                   review_dispatcher=None, delegate_callable=None,
@@ -1159,6 +1243,12 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
     # #1502 WP-D D13: no review repair while a dispute on this PR head is OPEN.
     if not test_failure and dispute_open_on(task, pr_number, packet['failed_head']):
         _refuse('REPAIR_DISPUTE_OPEN')
+    # #3202: a review repair (manual or from advance) whose findings name a file
+    # outside read and write is refused here, before any claim, Task or count.
+    if not test_failure:
+        _refuse_findings_outside_scope(
+            task=task, executor_task=executor_task, packet=packet, developer=developer,
+            body=body_holder[0] if body_holder else None)
     policy_task = executor_task if claude_cli else task_id
     def require_original_worker():
         decision = worker_dispatch.evaluate(

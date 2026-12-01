@@ -6,6 +6,11 @@ that is not in read_paths, the Developer stops (AGY answers BLOCKED) or works
 from incomplete code (#2494). These checks only list such problems as advice
 items. They never block a dispatch: the caller shows the list to the PM and
 records it on the Task with the PM's optional reason.
+
+#3202: names resolve from full paths, short paths and module paths to exactly
+one file at a commit (resolve_named). The same resolution backs the refusal of a
+review repair whose findings name a file outside read and write (see
+review_repair, _refuse_findings_outside_scope); initial dispatch stays advisory.
 """
 
 from __future__ import annotations
@@ -57,12 +62,164 @@ def named_paths(*sources):
     return found
 
 
-def missing_read_paths(*, texts, read_paths, write_paths, exists):
-    """Sorted paths named in texts that exist (per exists()) and are in neither read nor write."""
+def missing_read_paths(*, texts, read_paths, write_paths, exists, files=None):
+    """Sorted paths named in texts that exist and are in neither read nor write.
+
+    Without files, a path exists when exists() says so and only full repository
+    paths are found. With files (the file list at the reviewed commit, see
+    repo_files), short repository paths and module paths that resolve to exactly
+    one file are found too; exists() is not used (#3202).
+    """
     allowed = {path.strip('/') for path in list(read_paths or []) + list(write_paths or [])
                if type(path) is str}
+    if files:
+        resolved, _ambiguous = resolve_named(texts, files)
+        return sorted(path for path in resolved if path not in allowed)[:MAX_ITEMS]
     return sorted(path for path in named_paths(texts)
                   if path not in allowed and exists(path))[:MAX_ITEMS]
+
+
+# --- #3202: short repository paths and module paths -------------------------
+
+READ_AMBIGUOUS = 'READ_AMBIGUOUS'
+MAX_TOKENS = 256
+MAX_AMBIGUOUS_SHOWN = 4
+_SCAN_SUFFIXES = ('.py', '.md', '.json')
+# A repository path written without its leading directories, for example
+# developer_routes/base.py or base.py; also matches every full path.
+_SHORT_PATH_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_./-])"
+    r"((?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_][A-Za-z0-9_-]*\.(?:py|md|json))"
+    r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])"
+)
+# A dotted module path such as llmtool.developer_routes.base.
+_MODULE_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_./-])"
+    r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)"
+    r"(?![A-Za-z0-9_/-])"
+)
+
+
+def has_path_candidates(text):
+    """Cheap pre-check: True when text holds anything that could name a repository file."""
+    if type(text) is not str:
+        return False
+    text = text[:MAX_TEXT_CHARS]
+    return bool(REPO_PATH_PATTERN.search(text) or _SHORT_PATH_PATTERN.search(text) or
+                _MODULE_PATTERN.search(text))
+
+
+def repo_files(root, commit='HEAD', runner=None):
+    """Sorted .py, .md and .json files at commit in root, or None when they cannot be listed."""
+    run = runner or subprocess.run
+    try:
+        result = run(['git', '-C', str(root), 'ls-tree', '-r', '-z', '--name-only', commit],
+                     stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False)
+        if getattr(result, 'returncode', 1) != 0:
+            return None
+        out = result.stdout
+        if type(out) is bytes:
+            out = out.decode('utf-8', 'replace')
+        if type(out) is not str:
+            return None
+        names = {name for name in out.split('\0')
+                 if name.endswith(_SCAN_SUFFIXES) and len(name) <= MAX_PATH_CHARS}
+    except Exception:
+        return None
+    return sorted(names) or None
+
+
+def _name_candidates(texts):
+    """(label, file suffixes to look up) per path or module named in texts, first-seen order."""
+    found = []
+    labels = set()
+
+    def add(label, suffixes):
+        if (label not in labels and len(label) <= MAX_PATH_CHARS and
+                '..' not in label.split('/') and len(found) < MAX_TOKENS):
+            labels.add(label)
+            found.append((label, suffixes))
+
+    for path in named_paths(texts):
+        add(path, (path,))
+    given = _texts(texts)
+    for text in given:
+        for path in _SHORT_PATH_PATTERN.findall(text):
+            path = path.strip('/')
+            add(path, (path,))
+    for text in given:
+        for dotted in _MODULE_PATTERN.findall(text):
+            base = dotted.replace('.', '/')
+            add(dotted, (base + '.py', base + '/__init__.py'))
+    return found
+
+
+def resolve_named(texts, files):
+    """(resolved, ambiguous) for the repository files named in texts, given the file list.
+
+    A full path, a short path (leading directories left out) or a dotted module
+    path resolves only when it matches exactly one file in files. A name that
+    matches several files is ambiguous and never guessed; ambiguous holds
+    (name, matching files) pairs. A name that matches no file is ignored.
+    """
+    files = sorted(set(path for path in files or [] if type(path) is str))
+    known = set(files)
+    resolved, ambiguous = [], []
+    for label, suffixes in _name_candidates(texts):
+        matches = []
+        for suffix in suffixes:
+            if suffix in known:
+                found = [suffix]
+            else:
+                tail = '/' + suffix
+                found = [path for path in files if path.endswith(tail)]
+            for path in found:
+                if path not in matches:
+                    matches.append(path)
+        if len(matches) == 1:
+            if matches[0] not in resolved:
+                resolved.append(matches[0])
+        elif len(matches) > 1:
+            ambiguous.append((label, tuple(matches)))
+    return resolved, ambiguous
+
+
+def _covered(path, entries):
+    """True when path is an entry or lies under a directory entry."""
+    for entry in entries:
+        entry = entry.strip('/')
+        if entry and (path == entry or path.startswith(entry + '/')):
+            return True
+    return False
+
+
+def out_of_scope_paths(*, texts, read_paths, write_paths, files):
+    """(missing, ambiguous): files named in texts that are in neither read nor write.
+
+    missing is the sorted list of resolved files outside every read and write
+    entry (a directory entry covers the files under it). ambiguous is as in
+    resolve_named and is never part of missing.
+    """
+    resolved, ambiguous = resolve_named(texts, files)
+    allowed = [path for path in list(read_paths or []) + list(write_paths or [])
+               if type(path) is str]
+    missing = sorted(path for path in resolved if not _covered(path, allowed))
+    return missing[:MAX_ITEMS], ambiguous
+
+
+def ambiguous_items(*, texts, files):
+    """READ_AMBIGUOUS advice items for names that match more than one file."""
+    if not files:
+        return []
+    _resolved, ambiguous = resolve_named(texts, files)
+    items = []
+    for label, matches in ambiguous:
+        shown = ', '.join(matches[:MAX_AMBIGUOUS_SHOWN])
+        more = len(matches) - MAX_AMBIGUOUS_SHOWN
+        note = ('matches %d files, none chosen: %s%s'
+                % (len(matches), shown, ' and %d more' % more if more > 0 else ''))
+        items.append(item(READ_AMBIGUOUS, label, note[:MAX_NOTE_CHARS]))
+    return items[:MAX_ITEMS]
 
 
 def git_exists(root, commit='HEAD'):

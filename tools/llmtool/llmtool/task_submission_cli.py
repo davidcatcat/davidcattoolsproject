@@ -10708,12 +10708,16 @@ def _scope_advice_items(args, store):
 
     texts = [goal, getattr(args, 'acceptance', None),
              getattr(args, 'repair_packet', None), reports]
+    # #3202: the file list resolves short and module paths to one file; None
+    # (not a repository, or a listing error) keeps the full-path-only advice.
+    files = read_scope_advice.repo_files(root)
     add(lambda: [read_scope_advice.item(read_scope_advice.READ_MISSING, path,
                                         'named in the spec, findings or RCA but not in read')
                  for path in read_scope_advice.missing_read_paths(
                      texts=texts,
                      read_paths=read_paths, write_paths=write_paths,
-                     exists=read_scope_advice.git_exists(root))])
+                     exists=read_scope_advice.git_exists(root), files=files)])
+    add(lambda: read_scope_advice.ambiguous_items(texts=texts, files=files))
     add(lambda: read_scope_advice.companion_items(
         read_paths=read_paths, write_paths=write_paths))
     add(lambda: read_scope_advice.referencing_tests(
