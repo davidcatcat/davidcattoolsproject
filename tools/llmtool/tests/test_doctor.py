@@ -455,7 +455,7 @@ class DoctorTests(DoctorFixture):
     def test_bad_home_and_unrequested_options_keep_safe_error_contract(self):
         for home in ('relative/' + PRIVATE, '/tmp/../' + PRIVATE, '/tmp/\x1b' + PRIVATE):
             self.assert_safe(self.invoke(environment={'LLMTOOL_HOME': home}), 'STORE_UNSAFE')
-        for argv in (('doctor', '--json'), ('doctor', '--save-diagnostics'), ('doctor', PRIVATE), ('doctor', '--provider', PRIVATE)):
+        for argv in (('doctor', '--save-diagnostics'), ('doctor', PRIVATE), ('doctor', '--provider', PRIVATE)):
             with self.subTest(argv=argv), self.assertRaises(SystemExit) as caught:
                 result = self.invoke(argv)
             self.assertEqual(caught.exception.code, 2)

@@ -269,7 +269,7 @@ Location: see section 2.2. Keys are exact at each level; only
 | Numeric IDs, devices, inodes | `int`, not `bool`; IDs are positive, devices and inodes non-negative |
 | Three roots | Existing rules of `_validate_schema` and `_validate_roots` in `trust.py`: `canonical_root` does not overlap `workspace_root`, and `tasks_root` is a strict child of `workspace_root` (O1 decided) |
 | `repository` | Existing slug and origin rules; `approval_refs`, when present, follows the existing rule. When absent, no approval reference is configured |
-| `target_branch` | 1 to 200 characters matching `[A-Za-z0-9][A-Za-z0-9._/-]*` and accepted by `git check-ref-format --branch`. A pull request base or merge target must equal it |
+| `target_branch` | 1 to 200 characters matching `[A-Za-z0-9][A-Za-z0-9._/-]*` and accepted by `git check-ref-format --branch`. A pull request base or merge target must equal it. The record builder applies this full rule, and the resolver and guards keep the ref-format check as defence |
 | `github_identity` | `login` matches `[A-Za-z0-9][A-Za-z0-9-]{0,38}`; both values match the authenticated user (O11). No credential is stored |
 | `permissions` | Each value is a `bool`; only `true` permits that class of operation |
 | `ci_trust` | `null`, or an object under the existing rules. Required only when a `github` check exists in `checks`, in which case it must name a trusted workflow for each such check; the rule of at least one code check and one docs check stays for the legacy self-development project only. `null` supplies no CI evidence (O6 decided) |

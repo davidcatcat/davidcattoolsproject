@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import re
 import sys
 import unicodedata
 from typing import Callable, Optional, TextIO
 
-from .merge_gate_decision import HumanAcceptance
+from .merge_gate_decision import HumanAcceptance, is_full_commit_head
 from .project_key import check_key
 
 NON_TERMINAL_REFUSAL = "MANUAL_ACCEPTANCE_NON_TERMINAL"
 INVALID_HEAD_REFUSAL = "MANUAL_ACCEPTANCE_HEAD_INVALID"
 INVALID_SUMMARY_REFUSAL = "MANUAL_ACCEPTANCE_SUMMARY_INVALID"
 
-_HEAD_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _SHORT_HEAD_LEN = 12
 _UNSAFE_SUMMARY_CATEGORIES = frozenset(("Cc", "Cf", "Zl", "Zp"))
 
@@ -66,7 +64,7 @@ def prompt_manual_acceptance(
         raise ManualAcceptanceError(NON_TERMINAL_REFUSAL)
 
     check_key(project)
-    if type(head) is not str or _HEAD_RE.fullmatch(head) is None:
+    if not is_full_commit_head(head):
         raise ManualAcceptanceError(INVALID_HEAD_REFUSAL)
     if (
         type(summary) is not str

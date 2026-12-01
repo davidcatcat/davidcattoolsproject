@@ -8,6 +8,7 @@ from llmtool.project_github_identity import (
     ProjectGitHubIdentity,
     ProjectTargetBranchError,
     project_github_identity,
+    valid_registration_target_branch,
 )
 
 
@@ -118,6 +119,35 @@ class ProjectGitHubIdentityTests(unittest.TestCase):
                     "PROJECT_TARGET_BRANCH_INVALID",
                 )
 
+    def test_record_builder_refuses_what_the_full_registration_rule_refuses(self):
+        # These pass the ref-format check alone but fail the full rule.
+        cases = (
+            "café",  # non-ASCII letter
+            "a b",  # unicode no-break space
+            "a b",  # unicode em space
+            "a　b",  # unicode ideographic space
+            ".hidden",  # leading dot
+            "_hidden",  # leading underscore
+            "a" * 201,  # longer than 200 characters
+            "a#b",  # character outside the registration charset
+            "main\n",  # trailing newline
+        )
+        for branch in cases:
+            with self.subTest(branch=branch):
+                with self.assertRaises(ProjectTargetBranchError) as caught:
+                    _record(target_branch=branch)
+                self.assertEqual(
+                    caught.exception.code,
+                    "PROJECT_TARGET_BRANCH_INVALID",
+                )
+
+    def test_record_builder_accepts_what_the_full_registration_rule_accepts(self):
+        for branch in ("a" * 200, "A", "0", "a/b_c.d-e", "release/1.2"):
+            with self.subTest(branch=branch):
+                self.assertTrue(valid_registration_target_branch(branch))
+                self.assertEqual(
+                    _record(target_branch=branch).target_branch, branch)
+
     def test_target_branch_starting_with_hyphen_refuses(self):
         # git check-ref-format --branch rejects a branch name beginning "-".
         for branch in ("-leading-dash", "--option-like", "-", "-main"):
@@ -171,6 +201,36 @@ class ProjectGitHubIdentityTests(unittest.TestCase):
             / "project_github_identity.py"
         )
         return source_path.read_text(encoding="utf-8")
+
+
+class ValidRegistrationTargetBranchTests(unittest.TestCase):
+    def test_accepted_names_pass_the_full_registration_rule(self):
+        for branch in ("main", "release/1.2", "a" * 200):
+            with self.subTest(branch=branch):
+                self.assertTrue(valid_registration_target_branch(branch))
+
+    def test_refused_names_fail_the_full_registration_rule(self):
+        cases = (
+            "a" * 201,  # longer than 200 characters
+            ".hidden",  # leading dot
+            "_hidden",  # leading underscore
+            "-main",    # leading hyphen
+            "a//b",     # consecutive slashes
+            "a/.b",     # component that starts with a dot
+            "a/b.lock/c",  # .lock component that is not the last
+            "release candidate 1.2",  # release candidate name
+            "main branch",  # embedded space
+            "main\n",   # trailing newline
+            "",         # empty string
+        )
+        for branch in cases:
+            with self.subTest(branch=branch):
+                self.assertFalse(valid_registration_target_branch(branch))
+
+    def test_non_string_values_refuse(self):
+        for value in (None, 1, True, ["main"], b"main"):
+            with self.subTest(value=value):
+                self.assertFalse(valid_registration_target_branch(value))
 
 
 if __name__ == "__main__":

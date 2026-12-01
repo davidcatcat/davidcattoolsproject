@@ -7048,6 +7048,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             step, codes = 'STOPPED', ['TEST_FAIL_LIMIT_REACHED']
                         elif code == 'REVIEW_REPAIR_PM_REQUIRED':
                             step, codes = 'STOPPED', ['REVIEW_REPAIR_PM_REQUIRED']
+                        elif code in ('REPAIR_READ_SCOPE_MISSING', 'REPAIR_NO_CODE_FINDING'):
+                            # #3202: no repair can fix it; the PM corrects the spec
+                            # or the review input. Nothing was claimed or counted.
+                            step, codes = 'STOPPED', [code]
                         else:
                             codes.append(code)
     elif step == 'RUN_TASK_COMPLETE':
