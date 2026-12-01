@@ -418,7 +418,7 @@ class RunTests(ReservationCase):
                  True)):
             with self.subTest(case=name):
                 script.write_text(source, encoding='utf-8')
-                with patch.object(high_debug, '_LIFECYCLE', script):
+                with patch.object(high_debug, '_lifecycle_script', return_value=script):
                     task_id, runner = self.create_fails(high_debug._create_d6, real=True)
                 stored = self.entries(task_id)
                 if kept:
