@@ -127,6 +127,31 @@ class SpreadTests(_SelectionCase):
                         review_dispatch._select_reviewer(_task(developer, pr)),
                         'agy-reviewer')
 
+    def test_agy_reviewer_in_the_order_is_never_an_implicit_candidate(self):
+        for order in (['agy-reviewer', 'codex-reviewer', 'claude-reviewer'],
+                      ['codex-reviewer', 'agy-reviewer', 'claude-reviewer'],
+                      ['codex-reviewer', 'claude-reviewer', 'agy-reviewer'],
+                      ['agy-reviewer']):
+            for developer in (*CLAUDE_AUTHORS, *NON_CLAUDE_AUTHORS):
+                for pr in (None, EVEN_PR, ODD_PR, EVEN_PR + 1, ODD_PR + 1):
+                    with self.subTest(order=order, developer=developer, pr=pr):
+                        task = _task(developer, pr)
+                        if order == ['agy-reviewer']:
+                            self._refused('REVIEWER_NOT_ALLOWED', task, order=order)
+                        else:
+                            self.assertNotEqual(self._select(task, order=order),
+                                                'agy-reviewer')
+
+    def test_agy_reviewer_in_the_order_leaves_the_spread_over_the_other_keys(self):
+        order = ['agy-reviewer', 'codex-reviewer', 'claude-reviewer']
+        for pr, expected in ((EVEN_PR, 'codex-reviewer'), (ODD_PR, 'claude-reviewer')):
+            with self.subTest(pr=pr):
+                self.assertEqual(
+                    self._select(_task(NON_CLAUDE_AUTHORS[0], pr), order=order),
+                    expected)
+        self.assertEqual(
+            self._select(_task(NON_CLAUDE_AUTHORS[0]), order=order), 'codex-reviewer')
+
     def test_existing_refusal_codes_are_unchanged(self):
         for pr in (None, EVEN_PR, ODD_PR):
             with self.subTest(pr=pr):

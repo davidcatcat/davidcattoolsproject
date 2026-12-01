@@ -337,11 +337,14 @@ def _select_reviewer(task, requested=None):
         order = _formal_reviewer_order()
         if order is not None:
             # #289, #1019: the eligible keys are the cross-family keys of the
-            # order whose route is ALLOWED. If none qualifies, the existing
-            # Reviewer refusal applies; no key outside the order is chosen.
+            # order whose route is ALLOWED. agy-reviewer is explicit-only, so
+            # it is never an implicit candidate even when the order lists it.
+            # If none qualifies, the existing Reviewer refusal applies; no key
+            # outside the order is chosen.
             chosen = _spread_reviewer(task, (
                 key for key in order
-                if _reviewer_family(key) != family and _policy(task, key).allowed))
+                if key != 'agy-reviewer' and _reviewer_family(key) != family and
+                _policy(task, key).allowed))
             if chosen is None:
                 _refuse('REVIEWER_NOT_ALLOWED')
             return chosen
