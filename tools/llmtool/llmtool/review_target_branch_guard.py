@@ -3,38 +3,19 @@
 Performs no file, Git, gh, or network access and never includes offending
 branch values in refusal messages.
 """
-import re
-
+from .project_github_identity import _valid_target_branch
 from .task_review import reject
-
-_CONTROL_CHAR_RE = re.compile(r'[\x00-\x1f\x7f]')
-_FORBIDDEN_REF_SUBSTRINGS = ('..', '//', '@{', '\\', '~', '^', ':', '?', '*', '[')
 
 
 def validate_target_branch(target_branch: str) -> str:
     """Validate an explicit Git target branch name without a refs/heads/ prefix.
 
-    Refuses missing, non-string, prefixed, or malformed branch names fail-closed
-    with PROJECT_TARGET_BRANCH_INVALID without echoing the offending value.
+    Delegates to ``project_github_identity._valid_target_branch`` so target
+    branch validation uses one package rule set, and refuses missing,
+    non-string, prefixed, or malformed branch names fail-closed with
+    PROJECT_TARGET_BRANCH_INVALID without echoing the offending value.
     """
-    if type(target_branch) is not str or not target_branch:
-        reject('PROJECT_TARGET_BRANCH_INVALID')
-    if (
-        target_branch != target_branch.strip()
-        or any(ch.isspace() for ch in target_branch)
-        or _CONTROL_CHAR_RE.search(target_branch) is not None
-    ):
-        reject('PROJECT_TARGET_BRANCH_INVALID')
-    if target_branch.startswith('refs/heads/'):
-        reject('PROJECT_TARGET_BRANCH_INVALID')
-    if (
-        target_branch == '@'
-        or target_branch.startswith(('-', '/', '.'))
-        or target_branch.endswith(('/', '.', '.lock'))
-        or any(token in target_branch for token in _FORBIDDEN_REF_SUBSTRINGS)
-    ):
-        reject('PROJECT_TARGET_BRANCH_INVALID')
-    if any(part.startswith('.') or part.endswith('.lock') for part in target_branch.split('/')):
+    if not _valid_target_branch(target_branch):
         reject('PROJECT_TARGET_BRANCH_INVALID')
     return target_branch
 

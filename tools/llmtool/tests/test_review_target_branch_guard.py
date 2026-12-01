@@ -2,6 +2,7 @@
 import unittest
 
 from llmtool.errors import LLMToolError
+from llmtool.project_github_identity import _valid_target_branch
 from llmtool.review_target_branch_guard import (
     check_host_authorship_branch,
     check_registered_agent_branch_prefix,
@@ -138,3 +139,57 @@ class ReviewTargetBranchGuardTests(unittest.TestCase):
                         expected_code='PROJECT_TARGET_BRANCH_INVALID',
                         hidden_value=hidden,
                     )
+
+    def test_validate_target_branch_matches_project_validator_decisions(self):
+        class SyntheticBranchStr(str):
+            pass
+
+        accepted_by_project_validator = (
+            'release/\xa0v1',
+            'feat/synth\u2003work',
+            SyntheticBranchStr('release/synth-sub'),
+        )
+        for name in accepted_by_project_validator:
+            with self.subTest(accepted=name):
+                self.assertTrue(_valid_target_branch(name))
+                self.assertEqual(validate_target_branch(name), name)
+                self._assert_refused(
+                    check_review_observation_branch,
+                    name,
+                    name,
+                    expected_code='REVIEW_BRANCH_INVALID',
+                    hidden_value=str(name),
+                )
+                self._assert_refused(
+                    check_registered_agent_branch_prefix,
+                    name,
+                    name,
+                    expected_code='REVIEW_REGISTRATION_INVALID',
+                    hidden_value=str(name),
+                )
+                self._assert_refused(
+                    check_host_authorship_branch,
+                    name,
+                    name,
+                    expected_code='REVIEW_IDENTITY_NOT_ATTESTED',
+                    hidden_value=str(name),
+                )
+
+        refused_by_project_validator = (
+            'refs/heads/main',
+            'a//b',
+            'dir/.hidden',
+            'dir/sub.lock',
+            '-leading',
+            '@',
+            'bad branch',
+        )
+        for name in refused_by_project_validator:
+            with self.subTest(refused=name):
+                self.assertFalse(_valid_target_branch(name))
+                self._assert_refused(
+                    validate_target_branch,
+                    name,
+                    expected_code='PROJECT_TARGET_BRANCH_INVALID',
+                    hidden_value=name,
+                )
