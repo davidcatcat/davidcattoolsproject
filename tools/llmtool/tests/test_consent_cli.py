@@ -205,6 +205,9 @@ class GrantTest(_Base):
 class ShowTest(_Base):
     def test_show_in_force(self):
         self.grant('pull_request_write', 'branch_push')
+        # The grant asked once; showing must not ask again.
+        self.assertEqual(len(self.prompts), 1)
+        del self.prompts[:]
         status, out, err = self.run_consent(['show', KEY])
         self.assertEqual((status, err), (0, ''))
         self.assertEqual(out.splitlines(), [
@@ -297,7 +300,7 @@ class RefusalTest(_Base):
         self.read_registry.assert_not_called()
         self.read_trust.assert_not_called()
         self.validate.assert_not_called()
-        self.assertEqual(self.prompts, [self.prompts[0]])  # only the earlier grant
+        self.assertEqual(len(self.prompts), 1)  # only the earlier grant
         self.assertEqual(self.load(), before)
         self.assertEqual(self.stored_files(), files)
 
