@@ -40,6 +40,22 @@ class ManualAcceptanceStoreTest(unittest.TestCase):
             self.assertNotIn(item, str(exc))
         return exc
 
+    def _ensure_private_dir_chain(self, leaf_dir: Path, private_count: int) -> None:
+        dirs = []
+        current = leaf_dir
+        for _ in range(private_count):
+            dirs.append(current)
+            current = current.parent
+        current.mkdir(parents=True, exist_ok=True)
+        for directory in reversed(dirs):
+            directory.mkdir(exist_ok=True)
+            directory.chmod(0o700)
+
+    def _write_private_target(self, target: Path, payload: bytes) -> None:
+        self._ensure_private_dir_chain(target.parent, private_count=3)
+        target.write_bytes(payload)
+        target.chmod(0o600)
+
     def test_load_and_remove_when_absent_do_not_create_anything(self):
         self.assertIsNone(store.load_manual_acceptance(PROJECT, HEAD))
         store.remove_manual_acceptance(PROJECT, HEAD)
@@ -200,9 +216,10 @@ class ManualAcceptanceStoreTest(unittest.TestCase):
     def test_load_refuses_symlinked_directory_on_enotdir_and_regular_file_unsafe(self):
         target = store.acceptance_path(PROJECT, HEAD)
         project_dir = target.parent
-        project_dir.parent.mkdir(parents=True, mode=0o700)
+        self._ensure_private_dir_chain(project_dir.parent, private_count=2)
         real_dir = Path(self.home) / "real-dir"
-        real_dir.mkdir(mode=0o700)
+        real_dir.mkdir()
+        real_dir.chmod(0o700)
         project_dir.symlink_to(real_dir)
 
         real_open = os.open
@@ -233,7 +250,6 @@ class ManualAcceptanceStoreTest(unittest.TestCase):
 
     def test_load_refuses_oversized_file(self):
         target = store.acceptance_path(PROJECT, HEAD)
-        target.parent.mkdir(parents=True, mode=0o700)
         oversized = json.dumps(
             {
                 "project": PROJECT,
@@ -243,7 +259,7 @@ class ManualAcceptanceStoreTest(unittest.TestCase):
                 "pad": "x" * (store.MAX_RECORD_BYTES + 128),
             }
         )
-        target.write_text(oversized, encoding="utf-8")
+        self._write_private_target(target, oversized.encode("utf-8"))
         self._assert_refusal(
             store.MANUAL_ACCEPTANCE_OVERSIZED,
             store.load_manual_acceptance,
@@ -254,7 +270,6 @@ class ManualAcceptanceStoreTest(unittest.TestCase):
 
     def test_load_refuses_malformed_files(self):
         target = store.acceptance_path(PROJECT, HEAD)
-        target.parent.mkdir(parents=True, mode=0o700)
         malformed_payloads = (
             b"\xff\xfe\xfd",
             b"{not-json",
@@ -296,7 +311,7 @@ class ManualAcceptanceStoreTest(unittest.TestCase):
         )
         for payload in malformed_payloads:
             with self.subTest(payload=payload):
-                target.write_bytes(payload)
+                self._write_private_target(target, payload)
                 self._assert_refusal(
                     store.MANUAL_ACCEPTANCE_MALFORMED,
                     store.load_manual_acceptance,
@@ -307,13 +322,13 @@ class ManualAcceptanceStoreTest(unittest.TestCase):
 
     def test_load_refuses_mismatched_project_or_head(self):
         target = store.acceptance_path(PROJECT, HEAD)
-        target.parent.mkdir(parents=True, mode=0o700)
         for bad_project, bad_head in (
             (OTHER_PROJECT, HEAD),
             (PROJECT, OTHER_HEAD),
         ):
             with self.subTest(bad_project=bad_project, bad_head=bad_head):
-                target.write_text(
+                self._write_private_target(
+                    target,
                     json.dumps(
                         {
                             "project": bad_project,
@@ -321,8 +336,7 @@ class ManualAcceptanceStoreTest(unittest.TestCase):
                             "accepted": True,
                             "authorized": True,
                         }
-                    ),
-                    encoding="utf-8",
+                    ).encode("utf-8"),
                 )
                 self._assert_refusal(
                     store.MANUAL_ACCEPTANCE_MISMATCHED,
