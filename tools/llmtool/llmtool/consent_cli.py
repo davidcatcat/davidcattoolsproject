@@ -15,9 +15,12 @@ Wiring only. The rules live in the merged modules this file calls:
 All three actions are interactive only. They refuse with
 ``INTERACTIVE_TERMINAL_REQUIRED`` unless stdin and stderr are both
 terminals, before any record, registry or trust file is read or written.
-Prompts go to stderr. A declined confirmation refuses with
-``CONFIRMATION_DECLINED``. Every refusal prints a single ``llmtool: <CODE>``
-line on stderr and nothing else: no path, project key or input value. An
+The confirmation prompt and the recorded consent shown before a revoke go to
+stdout, the interaction stream; stderr carries only refusals. A declined
+confirmation refuses with ``CONFIRMATION_DECLINED``. Every refusal prints a
+single ``llmtool: <CODE>`` line on stderr and nothing else: no path, project
+key or input value, and no prompt text, because the prompt is never written
+to stderr. An
 interrupt of the confirmation ends with ``llmtool: interrupted`` and exit 130,
 not as a declined confirmation.
 
@@ -103,9 +106,13 @@ def _stdio_is_terminal():
 
 
 def _read_answer(text):
-    """Write the prompt to stderr and read one answer line from stdin."""
-    sys.stderr.write(text)
-    sys.stderr.flush()
+    """Write the prompt to stdout and read one answer line from stdin.
+
+    The prompt names the project key and repository slug, so it never goes to
+    stderr, which carries only the one-line refusal code.
+    """
+    sys.stdout.write(text)
+    sys.stdout.flush()
     line = sys.stdin.readline()
     if line == '':
         raise EOFError
@@ -252,9 +259,9 @@ def _revoke(args, env, home, input_fn):
     if record is None:
         print(NO_CONSENT_MESSAGE)
         return 0
-    print('Revoking the recorded external-write consent:', file=sys.stderr)
+    print('Revoking the recorded external-write consent:')
     for line in _record_lines(project, record):
-        print('  ' + line, file=sys.stderr)
+        print('  ' + line)
     confirmed = prompt_external_write_consent(
         project.key, project.slug, list(record['operations']),
         project.trust_sha256, input_fn, True)
@@ -272,7 +279,7 @@ def run_consent(args, *, env=None, home=None, terminal=None, input_fn=None):
     ``env`` and ``home`` locate the per-user configuration; ``terminal`` and
     ``input_fn`` replace the real terminal check and prompt input. They
     default to the process environment, the user's home, the real stdin and
-    stderr terminal state and a stderr prompt.
+    stderr terminal state and a stdout prompt.
     """
     action = getattr(args, 'action', None)
     if action not in ('grant', 'show', 'revoke'):
