@@ -3,16 +3,23 @@
 :func:`build_registration_plan` runs the checks of section 2.4 step 3 by
 calling the existing project modules and returns what a later confirmed
 registration would write. It writes nothing, starts no process and uses no
-network. Its own observations come only from three injected readers; the
-reused trust schema validation performs its read-only root and tool checks.
+network. Its own observations come only from four injected readers (Git,
+the GitHub repository query, the authenticated GitHub user and the directory
+stat); the reused trust schema validation performs its read-only root and tool
+checks.
+
+The local Git checks of section 3.2 items 1 and 2 reuse ``verify_repository``
+in ``trust.py`` rather than copying it. That function starts Git through the
+``subprocess`` name of the ``trust`` module, so for the duration of one call
+this module points that name at a shim that hands each command to the injected
+Git reader. The shim is removed again before the call returns.
 
 The caller remains responsible for what this plan does not do:
 
 - holding the writer lock, and listing the ``projects/`` entry names;
 - loading each registered trust file, binding its bytes to the registry
   digest, and loading the legacy file with all of its checks;
-- the local Git checks of section 3.2 (``verify_repository`` and the fetch and
-  push URL checks) and ``git check-ref-format`` for the target branch;
+- ``git check-ref-format`` for the target branch;
 - confirmation, repeating the checks and writing.
 """
 
@@ -23,8 +30,12 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
+import subprocess
+import threading
+from types import SimpleNamespace
 from typing import Any
 
+from . import trust
 from .project_context import PROJECT_CONTEXT_INVALID, ProjectContextError
 from .project_context_adapter import project_context_from_trust_document
 from .project_github_user import ProjectGitHubUserError, verify_project_github_user
@@ -45,8 +56,19 @@ _PROJECT_IDENTITY_UNVERIFIED = "PROJECT_IDENTITY_UNVERIFIED"
 _PROJECT_INPUT_REQUIRED = "PROJECT_INPUT_REQUIRED"
 _PROJECT_REGISTRY_INVALID = "PROJECT_REGISTRY_INVALID"
 _PROJECT_UNIQUENESS_UNVERIFIED = "PROJECT_UNIQUENESS_UNVERIFIED"
+_TRUST_REPOSITORY_INVALID = "TRUST_REPOSITORY_INVALID"
 _TRUST_SCHEMA_INVALID = "TRUST_SCHEMA_INVALID"
 _TRUST_TOO_LARGE = "TRUST_TOO_LARGE"
+
+# ``trust.verify_repository`` runs Git as
+# ``[git, "-c", "core.hooksPath=/dev/null", "-C", root, *arguments]``.
+_GIT_PREFIX_LENGTH = 5
+_ALL_URL_QUERIES = (
+    ("remote", "get-url", "--all", "origin"),
+    ("remote", "get-url", "--push", "--all", "origin"),
+)
+# The swap of ``trust.subprocess`` is process-wide; one swap at a time.
+_SWAP_LOCK = threading.Lock()
 
 # The trust document values the user supplies. ``repository_identity`` and
 # ``root_identity`` are observed (section 3.2) and are never accepted here.
@@ -118,6 +140,80 @@ def _check_context(document: dict[str, Any]) -> None:
         project_context_from_trust_document(document)
     except (ProjectContextError, OSError, TypeError, ValueError):
         _refuse(PROJECT_CONTEXT_INVALID)
+
+
+class _GitReads:
+    """Stand-in for ``subprocess`` inside ``trust.verify_repository``.
+
+    Every command goes to the injected reader; nothing is started here. The
+    first command's prefix (Git, options and ``-C`` root) and environment are
+    kept so the further URL queries use the same ones.
+    """
+
+    PIPE = subprocess.PIPE
+    DEVNULL = subprocess.DEVNULL
+    TimeoutExpired = subprocess.TimeoutExpired
+
+    def __init__(self, read_git: Callable[[tuple[str, ...], dict[str, str]], object]):
+        self._read_git = read_git
+        self.prefix: tuple[str, ...] | None = None
+        self.env: dict[str, str] | None = None
+
+    def run(self, command: object, **kwargs: Any) -> SimpleNamespace:
+        # ``verify_repository`` treats OSError as a failed Git run, so every
+        # reader failure or malformed reply is reported that way.
+        try:
+            command = tuple(command)  # type: ignore[call-overload]
+            env = dict(kwargs["env"])
+            if self.prefix is None:
+                self.prefix = command[:_GIT_PREFIX_LENGTH]
+                self.env = env
+            reply = self._read_git(command, env)
+            returncode = reply["returncode"]  # type: ignore[index]
+            stdout = reply["stdout"]  # type: ignore[index]
+        except Exception:
+            raise OSError from None
+        if type(returncode) is not int or type(stdout) is not bytes:
+            raise OSError
+        return SimpleNamespace(returncode=returncode, stdout=stdout)
+
+
+def _check_all_urls(reads: _GitReads, document: dict[str, Any]) -> None:
+    """Section 3.2 item 2: every fetch and push URL is in ``allowed_origins``."""
+    allowed = document["repository"]["allowed_origins"]
+    if reads.prefix is None:
+        _refuse(_TRUST_REPOSITORY_INVALID)
+    for arguments in _ALL_URL_QUERIES:
+        try:
+            reply = reads.run((*reads.prefix, *arguments), env=reads.env)  # type: ignore[misc]
+            output = reply.stdout.decode("utf-8", "strict")
+        except (OSError, UnicodeError):
+            _refuse(_TRUST_REPOSITORY_INVALID)
+        if reply.returncode or not output.strip():
+            _refuse(_TRUST_REPOSITORY_INVALID)
+        if any(url not in allowed for url in output.strip().split("\n")):
+            _refuse(_TRUST_REPOSITORY_INVALID)
+
+
+def _check_local_repository(
+    document: dict[str, Any],
+    read_git: Callable[[tuple[str, ...], dict[str, str]], object],
+) -> None:
+    """Section 3.2 items 1 and 2 through the injected Git reader."""
+    reads = _GitReads(read_git)
+    configuration = SimpleNamespace(
+        canonical_root=document["canonical_root"],
+        tools=document["tools"],
+        repository=document["repository"],
+    )
+    with _SWAP_LOCK:
+        original = trust.subprocess
+        trust.subprocess = reads
+        try:
+            trust.verify_repository(configuration)
+        finally:
+            trust.subprocess = original
+    _check_all_urls(reads, document)
 
 
 def _query_repository(
@@ -244,6 +340,7 @@ def _plan(
     entry_names: object,
     registered_documents: object,
     legacy_trust: object,
+    read_git: Callable[[tuple[str, ...], dict[str, str]], object],
     query_repository: Callable[[str], object],
     query_user: Callable[[], object],
     stat_directory: Callable[[str], object],
@@ -273,6 +370,7 @@ def _plan(
 
     _validate_content(document, home)
     _check_context(document)
+    _check_local_repository(document, read_git)
 
     slug = document["repository"]["slug"]
     repository_id, observed_slug = _query_repository(query_repository, slug)
@@ -344,6 +442,7 @@ def build_registration_plan(
     entry_names: list[str] | tuple[str, ...],
     registered_documents: Mapping[str, dict[str, Any]],
     legacy_trust: Mapping[str, Any] | None,
+    read_git: Callable[[tuple[str, ...], dict[str, str]], object],
     query_repository: Callable[[str], object],
     query_user: Callable[[], object],
     stat_directory: Callable[[str], object],
@@ -362,6 +461,13 @@ def build_registration_plan(
         ``workspace_root``, ``tasks_root`` and ``repository.slug``, or ``None``
         only when no legacy file exists. It is not consulted once the registry
         records a legacy migration.
+    read_git: given the full Git command (Git executable, ``-c`` option,
+        ``-C`` canonical root and arguments) and the environment to use,
+        returns a mapping with ``returncode`` (``int``) and ``stdout``
+        (``bytes``). It runs the command as given, without a shell. The plan
+        sends it the ``verify_repository`` queries of ``trust.py`` (top level,
+        both Git directory queries, ``remote get-url origin``) and the
+        ``remote get-url --all`` and ``--push --all`` queries of origin.
     query_repository: given a slug, returns a mapping with ``host``,
         ``repository_id`` and ``slug`` from an authenticated GitHub query.
     query_user: returns a mapping with the authenticated ``login`` and
@@ -376,8 +482,8 @@ def build_registration_plan(
     """
     try:
         return _plan(user_values, home, registry_document, entry_names,
-                     registered_documents, legacy_trust, query_repository,
-                     query_user, stat_directory)
+                     registered_documents, legacy_trust, read_git,
+                     query_repository, query_user, stat_directory)
     except (TrustError, ProjectGitHubUserError, ProjectRegistryUpdateError,
             ProjectRootUniquenessError) as exc:
         raise ProjectRegisterPlanError(exc.code) from None

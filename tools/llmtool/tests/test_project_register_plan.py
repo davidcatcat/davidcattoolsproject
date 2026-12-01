@@ -1,6 +1,7 @@
 """Tests for the A13.1 registration plan step (section 2.4).
 
-All values are synthetic. The three readers are fakes. Root directories are
+All values are synthetic. The four readers (Git, repository query, user query, directory stat) are
+fakes, so no real Git runs. Root directories are
 created in a temporary directory because the reused trust schema validation
 checks them on the filesystem.
 """
@@ -9,10 +10,12 @@ import copy
 import hashlib
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
+from llmtool import trust
 from llmtool.project_context import ProjectContextError
 from llmtool.project_register_plan import (
     ProjectRegisterPlanError,
@@ -56,6 +59,53 @@ class FakeRepositories:
         return dict(self.replies[slug])
 
 
+class FakeGit:
+    """Answers the Git commands of the local repository checks.
+
+    The checkout root is taken from the ``-C`` option of each command, so the
+    defaults are consistent for whichever root a test uses. Nothing is run.
+    """
+
+    ALL_FETCH = ("remote", "get-url", "--all", "origin")
+    ALL_PUSH = ("remote", "get-url", "--push", "--all", "origin")
+
+    def __init__(self, origin):
+        self.origin = origin
+        self.calls = []
+        self.environments = []
+        self.top = None
+        self.common_dir = None
+        self.git_dir = None
+        self.origin_reply = origin
+        self.fetch_urls = [origin]
+        self.push_urls = [origin]
+        self.raw = {}
+        self.failing = set()
+
+    def __call__(self, command, env):
+        self.calls.append(tuple(command))
+        self.environments.append(env)
+        root = command[4]
+        expected_git = os.path.join(root, ".git")
+        arguments = tuple(command[5:])
+        text = {
+            ("rev-parse", "--show-toplevel"):
+                root if self.top is None else self.top,
+            ("rev-parse", "--path-format=absolute", "--git-common-dir"):
+                expected_git if self.common_dir is None else self.common_dir,
+            ("rev-parse", "--absolute-git-dir"):
+                expected_git if self.git_dir is None else self.git_dir,
+            ("remote", "get-url", "origin"): self.origin_reply,
+            self.ALL_FETCH: "\n".join(self.fetch_urls),
+            self.ALL_PUSH: "\n".join(self.push_urls),
+        }[arguments]
+        if arguments in self.failing:
+            return {"returncode": 2, "stdout": b""}
+        if arguments in self.raw:
+            return self.raw[arguments]
+        return {"returncode": 0, "stdout": (text + "\n").encode()}
+
+
 def _raising(*_args):
     raise RuntimeError("synthetic reader failure")
 
@@ -68,6 +118,7 @@ class RegistrationPlanTestCase(unittest.TestCase):
         self.home = self._directory("home")
         self.stat = FakeStat()
         self.repositories = FakeRepositories()
+        self.git = FakeGit(f"https://github.com/{NEW_SLUG}.git")
         self.values = self._values("new-project", "new", NEW_SLUG)
 
     def _directory(self, *parts):
@@ -140,6 +191,7 @@ class RegistrationPlanTestCase(unittest.TestCase):
             "entry_names": [],
             "registered_documents": {},
             "legacy_trust": None,
+            "read_git": self.git,
             "query_repository": self.repositories,
             "query_user": lambda: dict(USER),
             "stat_directory": self.stat,
@@ -372,11 +424,141 @@ class ContextRefusalTests(RegistrationPlanTestCase):
             self.assertRefused("PROJECT_CONTEXT_INVALID")
         self.assertEqual(self.repositories.queried, [])
         self.assertEqual(self.stat.identities, {})
+        self.assertEqual(self.git.calls, [])
 
     def test_unexpected_context_failure_is_refused_without_detail(self):
         with mock.patch(self._CONSTRUCTOR,
                         side_effect=ValueError(self.base)):
             self.assertRefused("PROJECT_CONTEXT_INVALID")
+
+
+class LocalRepositoryTests(RegistrationPlanTestCase):
+    """Section 3.2 items 1 and 2, answered only by the injected Git reader."""
+
+    def test_checks_use_the_reader_and_start_no_process(self):
+        with mock.patch("subprocess.run") as run, \
+                mock.patch("subprocess.Popen") as popen:
+            self._plan()
+
+        run.assert_not_called()
+        popen.assert_not_called()
+        root = self.values["canonical_root"]
+        prefix = ("/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-C", root)
+        self.assertEqual([call[:5] for call in self.git.calls],
+                         [prefix] * len(self.git.calls))
+        self.assertEqual([call[5:] for call in self.git.calls], [
+            ("rev-parse", "--show-toplevel"),
+            ("rev-parse", "--path-format=absolute", "--git-common-dir"),
+            ("rev-parse", "--absolute-git-dir"),
+            ("remote", "get-url", "origin"),
+            FakeGit.ALL_FETCH,
+            FakeGit.ALL_PUSH,
+        ])
+
+    def test_environment_is_the_one_trust_verification_supplies(self):
+        self._plan()
+
+        self.assertEqual(len(self.git.environments), 6)
+        self.assertEqual(self.git.environments[0]["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(self.git.environments[4], self.git.environments[0])
+        self.assertEqual(self.git.environments[5], self.git.environments[0])
+
+    def test_trust_module_is_restored_after_success_and_refusal(self):
+        self._plan()
+        self.assertIs(trust.subprocess, subprocess)
+
+        self.git.top = "/elsewhere"
+        self.assertRefused("TRUST_REPOSITORY_INVALID")
+        self.assertIs(trust.subprocess, subprocess)
+
+    def test_wrong_top_level(self):
+        self.git.top = os.path.join(self.values["canonical_root"], "nested")
+        self.assertRefused("TRUST_REPOSITORY_INVALID")
+        self.assertEqual(self.repositories.queried, [])
+        self.assertEqual(self.stat.identities, {})
+
+    def test_wrong_common_git_directory(self):
+        self.git.common_dir = os.path.join(self.base, "other", ".git")
+        self.assertRefused("TRUST_REPOSITORY_INVALID")
+
+    def test_wrong_absolute_git_directory(self):
+        self.git.git_dir = os.path.join(self.base, "other", ".git")
+        self.assertRefused("TRUST_REPOSITORY_INVALID")
+
+    def test_origin_outside_allowed_origins(self):
+        # Valid for this slug in general, but not in this document's list.
+        self.git.origin_reply = f"git@github.com:{NEW_SLUG}.git"
+        self.assertRefused("TRUST_REPOSITORY_INVALID")
+        self.assertEqual(self.repositories.queried, [])
+
+    def test_origin_of_another_repository(self):
+        self.git.origin_reply = f"https://github.com/{OLD_SLUG}.git"
+        self.assertRefused("TRUST_REPOSITORY_INVALID")
+
+    def test_extra_fetch_url(self):
+        self.git.fetch_urls = [self.git.origin, "https://example.invalid/x.git"]
+        self.assertRefused("TRUST_REPOSITORY_INVALID")
+
+    def test_push_url_outside_allowed_origins(self):
+        self.git.push_urls = ["https://example.invalid/x.git"]
+        self.assertRefused("TRUST_REPOSITORY_INVALID")
+
+    def test_extra_push_url(self):
+        self.git.push_urls = [self.git.origin, f"git@github.com:{NEW_SLUG}.git"]
+        self.assertRefused("TRUST_REPOSITORY_INVALID")
+
+    def test_allowed_origin_listed_twice_is_accepted(self):
+        self.git.push_urls = [self.git.origin, self.git.origin]
+        self.assertEqual(self._plan().trust_document["repository"]["slug"],
+                         NEW_SLUG)
+
+    def test_no_url_output(self):
+        for arguments in (FakeGit.ALL_FETCH, FakeGit.ALL_PUSH):
+            with self.subTest(arguments=arguments):
+                self.git.raw = {arguments: {"returncode": 0, "stdout": b"\n"}}
+                self.assertRefused("TRUST_REPOSITORY_INVALID")
+
+    def test_git_command_fails(self):
+        every_command = (
+            ("rev-parse", "--show-toplevel"),
+            ("rev-parse", "--path-format=absolute", "--git-common-dir"),
+            ("rev-parse", "--absolute-git-dir"),
+            ("remote", "get-url", "origin"),
+            FakeGit.ALL_FETCH,
+            FakeGit.ALL_PUSH,
+        )
+        for arguments in every_command:
+            with self.subTest(arguments=arguments):
+                self.git.failing = {arguments}
+                self.assertRefused("TRUST_REPOSITORY_INVALID")
+
+    def test_reader_fails_or_replies_incompletely(self):
+        replies = [
+            None,
+            {},
+            {"returncode": 0},
+            {"stdout": b"x"},
+            {"returncode": True, "stdout": b"x"},
+            {"returncode": 0, "stdout": "text, not bytes"},
+            {"returncode": 0, "stdout": b"\xff\xfe"},
+        ]
+        self.assertRefused("TRUST_REPOSITORY_INVALID", read_git=_raising)
+        for reply in replies:
+            with self.subTest(reply=reply):
+                self.assertRefused("TRUST_REPOSITORY_INVALID",
+                                   read_git=lambda _command, _env: reply)
+        self.assertIs(trust.subprocess, subprocess)
+
+    def test_later_url_reply_that_is_not_text(self):
+        self.git.raw = {FakeGit.ALL_PUSH: {"returncode": 0, "stdout": b"\xff"}}
+        self.assertRefused("TRUST_REPOSITORY_INVALID")
+
+    def test_refusal_shows_no_value(self):
+        self.git.top = self.base + "/synthetic-place"
+        with self.assertRaises(ProjectRegisterPlanError) as caught:
+            self._plan()
+        self.assertNotIn("synthetic-place", str(caught.exception))
+        self.assertNotIn(self.base, repr(caught.exception))
 
 
 class IdentityRefusalTests(RegistrationPlanTestCase):
