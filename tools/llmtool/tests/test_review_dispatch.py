@@ -2660,8 +2660,10 @@ class CodexQuotaRecordingTests(unittest.TestCase):
         self.quota_file.parent.mkdir(parents=True, exist_ok=True)
         real_stat = Path.stat
 
-        def fake_stat(path_obj):
-            st = real_stat(path_obj)
+        # Accept every argument the real Path.stat accepts: Python 3.10 added
+        # follow_symlinks, and Path.lstat on 3.13 calls stat with it.
+        def fake_stat(path_obj, *args, **kwargs):
+            st = real_stat(path_obj, *args, **kwargs)
             if path_obj == self.quota_file.parent:
                 return SimpleNamespace(
                     st_mode=st.st_mode,
@@ -2669,7 +2671,7 @@ class CodexQuotaRecordingTests(unittest.TestCase):
                 )
             return st
 
-        with patch.object(Path, 'stat', side_effect=fake_stat):
+        with patch.object(Path, 'stat', fake_stat):
             res = self._dispatch(stdout)
         self.assertEqual(res['verdict'], 'PASS')
         self.assertFalse(self.quota_file.exists())

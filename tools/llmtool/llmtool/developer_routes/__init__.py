@@ -442,15 +442,16 @@ def check_registry_role_model(config, role, model):
 
     #1502 WP-E invariant R1: the one shared launch check for codex-reviewer,
     claude-reviewer, codex-debug and claude-debug. config is a
-    load_route_config() result; None loads the repository file. Every refusal
-    fails closed with RouteError('ROLE_MODEL_NOT_ALLOWED'):
+    load_route_config() result; None loads the default file (a per-user file,
+    else the shipped one). Every refusal fails closed with
+    RouteError('ROLE_MODEL_NOT_ALLOWED'), except the last case below:
 
     * the file is unreadable or invalid, or its roles registry is absent or
       invalid (a route-only config admits no review/debug model);
     * role is not one of the canonical ids (aliases are mapped by the caller);
     * model is not a str, or its full identifier is not of the role's model
       family (no provider-prefix stripping, no case folding);
-    * an unloadable repository file refuses ROUTE_CONFIG_UNAVAILABLE (#2027).
+    * an unloadable default file refuses ROUTE_CONFIG_UNAVAILABLE (#2027).
 
     Owner #2302 P2: any model of the role's own family is admitted; the
     role's allowed_models is not a membership list. There is no
@@ -472,14 +473,43 @@ def check_registry_role_model(config, role, model):
     return model
 
 
+def _default_route_config_path():
+    """Return the routes file to load when no path is passed (#2793, A13.4).
+
+    A valid per-user file in the user configuration directory wins. With no
+    per-user file the shipped default is used: the source-layout directory,
+    then the installed package-data location (the llmtool package directory).
+    Every resolver refusal, and an undeterminable home directory, raises
+    RouteError('ROUTE_CONFIG_UNAVAILABLE'); there is no fallback.
+    """
+    import os
+    from pathlib import Path
+
+    from ..config_override import resolve_config_resource
+    from ..resource_locator import ResourceLocatorError
+
+    module_path = Path(__file__).resolve()
+    try:
+        path, _source = resolve_config_resource(
+            os.environ, Path.home(), 'developer-routes.json',
+            (module_path.parents[2], module_path.parents[1]))
+    except (ResourceLocatorError, RuntimeError):
+        raise RouteError('ROUTE_CONFIG_UNAVAILABLE') from None
+    return path
+
+
 def load_route_config(path=None):
-    """Load and strictly validate the provider-neutral route configuration."""
+    """Load and strictly validate the provider-neutral route configuration.
+
+    path None resolves the file with _default_route_config_path(); an explicit
+    path is read as given and consults no per-user or shipped file.
+    """
     import json
     import re
     from pathlib import Path
 
     if path is None:
-        path = Path(__file__).resolve().parents[2] / 'developer-routes.json'
+        path = _default_route_config_path()
     try:
         raw = Path(path).read_text(encoding='utf-8')
         value = json.loads(raw, object_pairs_hook=_unique_config_pairs,
