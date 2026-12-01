@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+import unicodedata
 from typing import Callable, Optional, TextIO
 
 from .merge_gate_decision import HumanAcceptance
@@ -15,6 +16,7 @@ INVALID_SUMMARY_REFUSAL = "MANUAL_ACCEPTANCE_SUMMARY_INVALID"
 
 _HEAD_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _SHORT_HEAD_LEN = 12
+_UNSAFE_SUMMARY_CATEGORIES = frozenset(("Cc", "Cf", "Zl", "Zp"))
 
 
 class ManualAcceptanceError(ValueError):
@@ -29,6 +31,18 @@ def _is_interactive_terminal(is_terminal: Optional[bool]) -> bool:
     if is_terminal is None:
         return bool(getattr(sys.stdin, "isatty", lambda: False)())
     return is_terminal is True
+
+
+def _summary_has_unsafe_chars(summary: str) -> bool:
+    """True if ``summary`` can draw extra terminal lines.
+
+    Covers Unicode control characters (Cc), format characters (Cf), and
+    line/paragraph separators (Zl/Zp), which a printed summary could use to
+    forge another head or expected answer on the human's terminal.
+    """
+    return any(
+        unicodedata.category(ch) in _UNSAFE_SUMMARY_CATEGORIES for ch in summary
+    )
 
 
 def prompt_manual_acceptance(
@@ -54,7 +68,11 @@ def prompt_manual_acceptance(
     check_key(project)
     if type(head) is not str or _HEAD_RE.fullmatch(head) is None:
         raise ManualAcceptanceError(INVALID_HEAD_REFUSAL)
-    if type(summary) is not str or not summary.strip():
+    if (
+        type(summary) is not str
+        or not summary.strip()
+        or _summary_has_unsafe_chars(summary)
+    ):
         raise ManualAcceptanceError(INVALID_SUMMARY_REFUSAL)
 
     out = sys.stdout if stdout is None else stdout
