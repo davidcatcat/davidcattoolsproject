@@ -387,8 +387,8 @@ class RealDecisionTests(fixture._Case):
         return task_id
 
     def test_an_ended_run_needs_the_pm_and_a_live_or_answered_one_does_not(self):
-        pending, _developer = self._pending_task('agy', session=self.other_session)
-        running, developer = self._pending_task('claude', session=self.other_session)
+        pending, _developer = self._pending_task('claude', session=self.other_session)
+        running, developer = self._pending_task('agy', session=self.other_session)
         self._dispatch(running, developer)
         responded = self._raw_record({
             'provider_profile': 'codex', 'state': 'DEVELOPER_RESPONDED',
