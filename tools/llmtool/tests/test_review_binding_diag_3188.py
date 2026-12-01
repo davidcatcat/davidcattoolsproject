@@ -68,9 +68,17 @@ CASES = (
      ('closest of two lines is kept',
       [_differing('task', 'run'), _differing('head')],
       _expected(present=True, prefix=2, well_formed=2, differs=('head',))),
-     ('exact line only with trailing space',
+     # review_result matches the unstripped line, so surrounding whitespace
+     # makes a line not well formed and no field is reported as differing.
+     ('exact line followed by a space',
       [_binding_line() + ' '],
-      _expected(present=True, prefix=1, well_formed=1))])
+      _expected(present=True, prefix=1, well_formed=0)),
+     ('exact line preceded by a space',
+      [' ' + _binding_line()],
+      _expected(present=True, prefix=1, well_formed=0)),
+     ('differing line followed by a space',
+      [_differing('head') + ' '],
+      _expected(present=True, prefix=1, well_formed=0))])
 
 
 def _diagnose(review):
@@ -104,7 +112,7 @@ class BindingDiagnosisTests(unittest.TestCase):
         from llmtool import review_result
         for name, lines, expected in CASES:
             with self.subTest(case=name):
-                matches = [review_result._CODEX_BINDING.fullmatch(line.strip())
+                matches = [review_result._CODEX_BINDING.fullmatch(line)
                            for line in lines]
                 self.assertEqual(sum(m is not None for m in matches),
                                  expected['well_formed_lines'])

@@ -894,7 +894,9 @@ def _binding_diagnostic(review, *, task_id, run_id, contract_digest, head):
         if not line.lstrip().startswith(_BINDING_PREFIX):
             continue
         prefix_lines += 1
-        match = review_result._CODEX_BINDING.fullmatch(line.strip())
+        # review_result._comment_verdict matches the unstripped line, so a line
+        # with surrounding whitespace is not well formed here either.
+        match = review_result._CODEX_BINDING.fullmatch(line)
         if match is None:
             continue
         well_formed += 1
