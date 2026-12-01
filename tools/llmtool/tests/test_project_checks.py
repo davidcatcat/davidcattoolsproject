@@ -147,6 +147,47 @@ class ProjectChecksValidTest(unittest.TestCase):
                     ),
                 )
 
+    def test_valid_github_single_check_without_docs_or_code_check(self):
+        code_only = _synthetic_ci_trust()
+        code_only['workflows'][0]['docs_check'] = None
+        result = validate_project_checks(
+            [{'name': 'ci-code', 'mode': 'github', 'github_check': 'synthetic-code-check'}],
+            ci_trust=code_only,
+        )
+        self.assertEqual(result.status, CONFIGURED)
+        self.assertEqual(
+            result.checks,
+            (
+                ProjectCheck(
+                    name='ci-code',
+                    mode='github',
+                    command=None,
+                    github_check='synthetic-code-check',
+                    required=True,
+                ),
+            ),
+        )
+
+        docs_only = _synthetic_ci_trust()
+        docs_only['workflows'][0]['code_check'] = None
+        docs_result = validate_project_checks(
+            [{'name': 'ci-docs', 'mode': 'github', 'github_check': 'synthetic-docs-check'}],
+            ci_trust=docs_only,
+        )
+        self.assertEqual(docs_result.status, CONFIGURED)
+        self.assertEqual(
+            docs_result.checks,
+            (
+                ProjectCheck(
+                    name='ci-docs',
+                    mode='github',
+                    command=None,
+                    github_check='synthetic-docs-check',
+                    required=True,
+                ),
+            ),
+        )
+
     def test_valid_mixed_modes(self):
         result = validate_project_checks(
             [
@@ -345,8 +386,9 @@ class ProjectChecksRefusalTest(unittest.TestCase):
         bad_runner_names = _synthetic_ci_trust()
         bad_runner_names['workflows'][0]['runner_names'] = ['synthetic-runner']
 
-        missing_docs_check = _synthetic_ci_trust()
-        missing_docs_check['workflows'][0]['docs_check'] = None
+        no_checks_covered = _synthetic_ci_trust()
+        no_checks_covered['workflows'][0]['code_check'] = None
+        no_checks_covered['workflows'][0]['docs_check'] = None
 
         for bad_trust in (
             minimal_untrusted,
@@ -354,7 +396,7 @@ class ProjectChecksRefusalTest(unittest.TestCase):
             bad_workflow_path,
             bad_runner_labels,
             bad_runner_names,
-            missing_docs_check,
+            no_checks_covered,
         ):
             self.assertRefuses(
                 PROJECT_CHECK_GITHUB_UNTRUSTED,

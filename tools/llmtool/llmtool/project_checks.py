@@ -177,8 +177,6 @@ def _covered_github_checks(ci_trust):
 
     paths = set()
     covered = set()
-    has_code = False
-    has_docs = False
 
     for workflow in workflows:
         if not isinstance(workflow, Mapping) or set(workflow.keys()) != _WORKFLOW_KEYS:
@@ -219,13 +217,6 @@ def _covered_github_checks(ci_trust):
                 if not _is_valid_short_text(check_name) or check_name in covered:
                     return frozenset()
                 covered.add(check_name)
-                if field == 'code_check':
-                    has_code = True
-                else:
-                    has_docs = True
-
-    if not has_code or not has_docs:
-        return frozenset()
 
     return frozenset(covered)
 
