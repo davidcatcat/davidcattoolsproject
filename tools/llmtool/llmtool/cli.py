@@ -842,6 +842,13 @@ def main(argv=None):
                         re.fullmatch(r'[A-Za-z0-9_,= .:-]+', reason) and
                         re.fullmatch(r'[A-Za-z0-9_,= .:-]+', since)):
                     line += ' (reason=' + reason + ' waiting_since=' + since + ')'
+            # #3202: name the repository files a repair refusal found outside read.
+            paths = getattr(exc, 'review_repair_paths', None)
+            if (getattr(args, 'action', None) == 'repair' and type(paths) is tuple and
+                    paths and all(type(path) is str and
+                                  re.fullmatch(r'[A-Za-z0-9_./-]{1,256}', path)
+                                  for path in paths)):
+                line += ' (read_missing=' + ','.join(paths) + ')'
             print(line, file=sys.stderr)
         elif (getattr(args, 'command', None) == 'task' and
                 getattr(args, 'action', None) == 'record-pm' and

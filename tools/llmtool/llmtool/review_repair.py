@@ -879,6 +879,85 @@ def _policy():
         _refuse('REPAIR_POLICY_INVALID')
 
 
+# #3202: an explicit finding line (the formal "Finding:" form or a priority
+# mark); Low and Advisory findings are not blocking. Plain bullets are not used,
+# because a verdict also lists met acceptance items as bullets.
+_NON_BLOCKING_FINDING = re.compile(r'^Finding: F[0-9]+ \[(?:Low|Advisory)\]')
+
+
+def _blocking_finding_lines(text):
+    """The blocking explicit finding lines of one verdict text, in order."""
+    if type(text) is not str:
+        return []
+    lines = []
+    for line in text.splitlines()[2:]:
+        stripped = line.strip()
+        if not (re.match(r'(?i)^finding\b', stripped) or
+                review_result._PRIORITY_FINDING.match(stripped)):
+            continue
+        if _NON_BLOCKING_FINDING.match(stripped):
+            continue
+        lines.append(stripped)
+    return lines
+
+
+def _no_code_finding(task, packet):
+    """#3202: True when a completed structured review FAIL counted no finding line.
+
+    Mirrors task advance (REVIEW_NO_CODE_FINDING): only a COMPLETED review claim
+    for this PR, head and version carries a reliable count, and a FAIL with zero
+    finding lines leaves a Developer nothing to repair, so the PM decides.
+    """
+    if packet.get('findings_count') != 0 or type(packet.get('findings_count')) is not int:
+        return False
+    claims = task.get('review_dispatch_claim')
+    claims = [claims] if type(claims) is dict else claims
+    if type(claims) is not list:
+        return False
+    return any(type(claim) is dict and 'purpose' not in claim and
+               claim.get('state') == 'COMPLETED' and
+               claim.get('pr') == packet.get('pr') and
+               claim.get('head_sha') == packet.get('failed_head') and
+               claim.get('version') == packet.get('version')
+               for claim in claims)
+
+
+def _read_scope_gate(task, developer, packet, executor_task, text):
+    """#3202: refuse a review repair whose findings name a file outside its scope.
+
+    A repair keeps the parent's read list (#2503), so a finding about a file the
+    Developer cannot read can never be repaired (#2494, #3154). The finding
+    lines are resolved against the files tracked at the failed head, short
+    paths included; a uniquely resolved file in neither read nor write refuses
+    REPAIR_READ_SCOPE_MISSING before any claim or count, naming the files. The
+    PM corrects the spec (PM_SPEC_CORRECTION) instead. An ambiguous short path
+    never refuses. When the D6 registration or its file list cannot be read,
+    the gate does not decide: the delegate's own D6 checks still refuse a
+    broken D6 later, and the #2503 advice still lists the paths.
+    """
+    from . import read_scope_advice
+    lines = _blocking_finding_lines(text)
+    if not any(read_scope_advice.SHORT_PATH_PATTERN.search(line) for line in lines):
+        return
+    read_paths = developer.get('read_paths')
+    write_paths = developer.get('write_paths')
+    if type(read_paths) is not list or type(write_paths) is not list:
+        return  # the delegate refuses REPAIR_DEVELOPER_BINDING_INVALID itself
+    try:
+        registration, _snapshot = _registered_d6(task, executor_task)
+        tracked = read_scope_advice.git_tracked_files(registration.root, packet['failed_head'])
+    except Exception:
+        return
+    resolved, _ambiguous = read_scope_advice.resolve_named_paths(lines, tracked)
+    allowed = {path.strip('/') for path in read_paths + write_paths if type(path) is str}
+    missing = [path for path in resolved if path not in allowed]
+    if missing:
+        error = LLMToolError('Review repair refused; details omitted')
+        error.review_repair_code = 'REPAIR_READ_SCOPE_MISSING'
+        error.review_repair_paths = tuple(missing[:8])
+        raise error from None
+
+
 def _review_gate(task, attempts, packet, family, policy, counts=None, *, body=None, inherited=None, debug_used=0):
     """#1502 WP-D (O2, D1, D3): admit one review repair from the valid FAILs per HEAD.
 
@@ -898,6 +977,10 @@ def _review_gate(task, attempts, packet, family, policy, counts=None, *, body=No
     """
     from . import repair_policy
     text = body if body is not None else packet['reviewer_text_excerpt_untrusted_data']
+    if _no_code_finding(task, packet):
+        # #3202: same rule as task advance (REVIEW_NO_CODE_FINDING); a manual
+        # repair no longer spends a repair on a FAIL with nothing to repair.
+        _refuse('REPAIR_NO_CODE_FINDING')
     if review_result.blocking_findings(text) == []:
         _refuse('REPAIR_NO_BLOCKING_FINDING')
     # #1502 WP-D D13: a FAIL whose every blocking finding an arbiter withdrew
@@ -1383,6 +1466,11 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             rca_entry = _review_gate(task, attempts, packet, family, _policy(), counts=counts,
                                      body=body, inherited=inherited[1] if inherited else None,
                                      debug_used=debug_used)
+            # #3202: a finding about a file outside the repair's read scope stops
+            # here, before any claim or count, for a PM spec correction.
+            _read_scope_gate(task, developer, packet, executor_task,
+                             body if body is not None
+                             else packet['reviewer_text_excerpt_untrusted_data'])
             if rca_entry is not None:
                 packet = dict(packet,
                               high_debug_report_untrusted_data=rca_entry['report'][:6000],

@@ -65,6 +65,60 @@ def missing_read_paths(*, texts, read_paths, write_paths, exists):
                   if path not in allowed and exists(path))[:MAX_ITEMS]
 
 
+# #3202: a finding often names a file by a short repository path such as
+# "developer_routes/base.py" or "llmtool/foo.py:12". Any token with at least one
+# slash and a .py, .md or .json suffix is a candidate; it is resolved only
+# against the files tracked at one commit and never guessed.
+SHORT_PATH_PATTERN = re.compile(
+    r"(?<![a-zA-Z0-9_./-])"
+    r"((?:[a-zA-Z0-9_.-]+/)+[a-zA-Z0-9_.-]+\.(?:py|md|json))"
+    r"(?![a-zA-Z0-9_/-]|\.[a-zA-Z0-9])"
+)
+
+
+def resolve_named_paths(texts, tracked):
+    """#3202: resolve repository paths named in texts against tracked files.
+
+    tracked is the list of repository-relative files at one commit. A full
+    path resolves to itself; a short path resolves when exactly one tracked
+    file ends with "/<short path>". Returns (resolved, ambiguous): resolved
+    tracked paths and the short paths with more than one match, each in
+    first-seen order without duplicates. A token that matches nothing is
+    ignored. No path is ever guessed.
+    """
+    files = [path for path in tracked if type(path) is str and path]
+    known = set(files)
+    resolved, ambiguous = [], []
+    for text in _texts([texts]):
+        for token in SHORT_PATH_PATTERN.findall(text):
+            token = token.strip('/')
+            if (not token or len(token) > MAX_PATH_CHARS or
+                    '..' in token.split('/') or token.startswith('./')):
+                continue
+            if token in known:
+                matches = [token]
+            else:
+                matches = [path for path in files if path.endswith('/' + token)]
+            if len(matches) == 1:
+                if matches[0] not in resolved:
+                    resolved.append(matches[0])
+            elif len(matches) > 1 and token not in ambiguous:
+                ambiguous.append(token)
+    return resolved[:MAX_ITEMS], ambiguous[:MAX_ITEMS]
+
+
+def git_tracked_files(root, commit):
+    """Repository-relative files tracked at commit in root; raises OSError on failure."""
+    result = subprocess.run(
+        ['git', '-C', str(root), 'ls-tree', '-r', '-z', '--name-only', commit],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=30, check=False)
+    if result.returncode != 0:
+        raise OSError('git ls-tree failed')
+    return [name for name in result.stdout.decode('utf-8', 'surrogateescape').split('\0')
+            if name]
+
+
 def git_exists(root, commit='HEAD'):
     """exists() for missing_read_paths: the path is a file at commit in root."""
     def exists(path):
