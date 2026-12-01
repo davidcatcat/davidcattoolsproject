@@ -2180,18 +2180,32 @@ def _review_original_task(store, task, task_id, executor_task):
 _REVIEW_PROMPT_REVIEWER_FAMILIES = {
     'codex-reviewer': 'codex', 'claude-reviewer': 'claude', 'agy-reviewer': 'claude'}
 _REVIEW_PROMPT_FAMILY_NAME = re.compile(r'[a-z0-9][a-z0-9._-]{0,31}\Z')
+# The canonical model families of the developer_routes classifier. A family
+# label is data only when it is exactly one of these names; a well-formed but
+# unrecognized label establishes no family.
+_REVIEW_PROMPT_KNOWN_FAMILIES = frozenset((
+    'claude', 'codex', 'gemini', 'qwen', 'deepseek',
+    'kimi', 'glm', 'llama', 'mistral', 'grok'))
+
+
+def _review_prompt_recognized_family(value):
+    """#3193: True only when value is exactly a canonical model family name."""
+    return (type(value) is str and value in _REVIEW_PROMPT_KNOWN_FAMILIES and
+            _REVIEW_PROMPT_FAMILY_NAME.match(value) is not None)
 
 
 def _review_prompt_authoring_family(developer):
     """#3193: the authoring model family a Task records for its Developer, or UNKNOWN.
 
-    The family is the model_provenance family recorded for the run when it is a
-    well-formed name other than UNKNOWN. A recorded 'other' names no family and
-    is UNKNOWN. When the provider reported a served
-    model whose family is not established, the result is UNKNOWN and the
-    requested model is not consulted. Otherwise it is the family task_completion
-    reads from the recorded Developer route and model, when that is a plain
-    family name. Anything else is UNKNOWN, never a guess. Never raises.
+    The family is the model_provenance family recorded for the run when it is
+    exactly a recognized canonical family name. A recorded 'other', or a
+    well-formed label that is not a recognized family, names no family and is
+    UNKNOWN; it never falls through to the requested model or route. When the
+    provider reported a served model whose family is not established, the
+    result is UNKNOWN and the requested model is not consulted. Otherwise it is
+    the family task_completion reads from the recorded Developer route and
+    model, when that is a recognized family name. Anything else is UNKNOWN,
+    never a guess. Never raises.
     """
     try:
         provenance = developer.get('model_provenance') if type(developer) is dict else None
@@ -2202,7 +2216,9 @@ def _review_prompt_authoring_family(developer):
             return 'UNKNOWN'
         if (type(recorded) is str and recorded.upper() != 'UNKNOWN' and
                 _REVIEW_PROMPT_FAMILY_NAME.match(recorded) is not None):
-            return recorded
+            # A well-formed label is evidence only when it is a recognized
+            # family; otherwise no family is established.
+            return recorded if _review_prompt_recognized_family(recorded) else 'UNKNOWN'
         reported = provenance.get('provider_model') if type(provenance) is dict else None
         if type(reported) is str and reported:
             # The provider reported the model it served, and its family could
@@ -2215,12 +2231,10 @@ def _review_prompt_authoring_family(developer):
             # recorded model, when it names a known family, gives that name.
             from .developer_routes import MODEL_FAMILY_UNKNOWN, model_family
             named = model_family(developer.get('model'))
-            if (type(named) is str and named != MODEL_FAMILY_UNKNOWN and
-                    named.upper() not in ('UNKNOWN', 'OTHER') and
-                    _REVIEW_PROMPT_FAMILY_NAME.match(named) is not None):
+            if (named != MODEL_FAMILY_UNKNOWN and
+                    _review_prompt_recognized_family(named)):
                 return named
-        elif (type(derived) is str and derived.upper() != 'UNKNOWN' and
-                _REVIEW_PROMPT_FAMILY_NAME.match(derived) is not None):
+        elif _review_prompt_recognized_family(derived):
             return derived
     except Exception:
         pass

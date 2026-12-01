@@ -143,6 +143,51 @@ class ReviewModelFamilyPromptTests(unittest.TestCase):
                         [line for line in lines if line.startswith(REVIEWER)],
                         [REVIEWER + task_family(identity)])
 
+    def test_unrecognized_recorded_family_is_unknown_in_every_prompt(self):
+        for recorded, provider_model in (('mystery', 'mystery-model-1'),
+                                         ('mystery', None),
+                                         ('claude-custom', None),
+                                         ('claude-custom', 'claude-custom-1')):
+            provenance = dict(_provenance(recorded), provider_model=provider_model)
+            developer = {'provider_profile': 'claude', 'model': 'claude-sonnet-5-5',
+                         'model_provenance': provenance}
+            for identity in ('codex-reviewer', 'claude-reviewer', 'agy-reviewer'):
+                with self.subTest(recorded=recorded, provider=provider_model,
+                                  reviewer=identity):
+                    lines = self.render(developer, identity)
+                    self.assertEqual([line for line in lines if line.startswith(AUTHORING)],
+                                     [AUTHORING + 'UNKNOWN'])
+                    self.assertEqual(
+                        [line for line in lines if line.startswith(REVIEWER)],
+                        [REVIEWER + task_family(identity)])
+
+    def test_every_recognized_canonical_family_is_named(self):
+        families = ('claude', 'codex', 'gemini', 'qwen', 'deepseek',
+                    'kimi', 'glm', 'llama', 'mistral', 'grok')
+        for family in families:
+            developer = {'provider_profile': 'claude',
+                         'model_provenance': _provenance(family)}
+            for identity in ('codex-reviewer', 'claude-reviewer', 'agy-reviewer'):
+                with self.subTest(family=family, reviewer=identity):
+                    lines = self.render(developer, identity)
+                    self.assertEqual([line for line in lines if line.startswith(AUTHORING)],
+                                     [AUTHORING + family])
+                    self.assertEqual(
+                        [line for line in lines if line.startswith(REVIEWER)],
+                        [REVIEWER + task_family(identity)])
+
+    def test_derived_family_must_be_recognized(self):
+        developer = {'provider_profile': 'claude',
+                     'model_provenance': _provenance('UNKNOWN')}
+        for derived, expected in (('mystery', 'UNKNOWN'), ('claude-custom', 'UNKNOWN'),
+                                  ('gemini', 'gemini')):
+            with self.subTest(derived=derived):
+                with patch.object(task_completion, '_reviewer_author_family',
+                                  side_effect=lambda _d, value=derived: value):
+                    lines = self.render(developer, 'codex-reviewer')
+                self.assertEqual([line for line in lines if line.startswith(AUTHORING)],
+                                 [AUTHORING + expected])
+
     def test_recognized_provider_model_family_is_still_named(self):
         provenance = dict(_provenance('codex'), provider_model='gpt-5')
         developer = {'provider_profile': 'claude', 'model': 'claude-sonnet-5-5',
