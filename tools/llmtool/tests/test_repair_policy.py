@@ -38,6 +38,7 @@ class PolicyFileTests(unittest.TestCase):
                          dict(OWNER, timeout_continuation_max=1,
                               route_failure_pause_after=3,
                               formal_reviewer_order=['codex-reviewer', 'claude-reviewer'],
+                              formal_reviewer_by_author_route={'gw-agent': 'claude-reviewer'},
                               **LIMIT_TABLE_2281))
         self.assertEqual(rp.policy_path().name, 'policy.json')
 

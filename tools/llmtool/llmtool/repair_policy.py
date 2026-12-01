@@ -32,6 +32,16 @@ POLICY_KEYS = ('repair_max', 'parent_debug_max', 'group_debug_max', 'child_max',
 # #1019: agy-reviewer is a known key, so a later Owner decision may order it;
 # this file's policy.json keeps its current order unchanged.
 FORMAL_REVIEWER_KEYS = ('claude-reviewer', 'codex-reviewer', 'agy-reviewer')
+# #1019 (Owner decision, comment 7289909251): the optional
+# formal_reviewer_by_author_route key maps a Developer route to the formal
+# Reviewer tried first for its Tasks. Both sides are closed lists. Only the
+# claude and codex routes name one model family, so only their same-family
+# pairs can be refused here; selection checks the actual author family of every
+# route again (llmtool.review_dispatch._select_reviewer).
+AUTHOR_ROUTE_NAMES = ('claude', 'codex', 'agy', 'opencode', 'company-gw', 'gw-agent')
+SAME_FAMILY_ROUTE_REVIEWERS = frozenset((
+    ('claude', 'claude-reviewer'), ('claude', 'agy-reviewer'),
+    ('codex', 'codex-reviewer')))
 # #1815 T3: optional limits as key -> (min, max); an absent key keeps its caller default.
 OPTIONAL_POLICY_LIMITS = {'timeout_continuation_max': (0, 3)}
 # #2281 L0b: optional AI-set limits from the #2281 limit table, each a positive
@@ -210,6 +220,15 @@ def policy_path():
     return Path(os.path.abspath(candidates[0]))
 
 
+def _author_route_map_ok(value):
+    """True for a non-empty map of known routes to cross-family Reviewer keys."""
+    return (type(value) is dict and bool(value) and
+            all(route in AUTHOR_ROUTE_NAMES and type(key) is str and
+                key in FORMAL_REVIEWER_KEYS and
+                (route, key) not in SAME_FAMILY_ROUTE_REVIEWERS
+                for route, key in value.items()))
+
+
 def load_policy(path=None):
     """Read and strictly check policy.json; any doubt refuses POLICY_INVALID."""
     try:
@@ -221,7 +240,8 @@ def load_policy(path=None):
     except (OSError, ValueError, UnicodeError):
         _refuse('POLICY_INVALID')
     allowed = {'schema_version', *POLICY_KEYS, *OPTIONAL_POLICY_LIMITS,
-               *OPTIONAL_POSITIVE_POLICY_KEYS, 'formal_reviewer_order'}
+               *OPTIONAL_POSITIVE_POLICY_KEYS, 'formal_reviewer_order',
+               'formal_reviewer_by_author_route'}
     if (type(data) is not dict or not {'schema_version', *POLICY_KEYS} <= set(data) <= allowed or
             any(key in data and (type(data[key]) is not int or not low <= data[key] <= high)
                 for key, (low, high) in OPTIONAL_POLICY_LIMITS.items()) or
@@ -234,6 +254,8 @@ def load_policy(path=None):
                   for key in data['formal_reviewer_order']) or
               len(set(data['formal_reviewer_order'])) !=
               len(data['formal_reviewer_order']))) or
+            ('formal_reviewer_by_author_route' in data and
+             not _author_route_map_ok(data['formal_reviewer_by_author_route'])) or
             type(data['schema_version']) is not int or data['schema_version'] != 1 or
             any(type(data[key]) is not int or not 0 <= data[key] <= 1000
                 for key in POLICY_KEYS)):
@@ -251,6 +273,15 @@ def formal_reviewer_order(path=None):
     if 'formal_reviewer_order' not in policy:
         return None
     return list(policy['formal_reviewer_order'])
+
+
+def formal_reviewer_by_author_route(path=None):
+    """#1019: the optional Developer route to formal Reviewer map.
+
+    The loader validates every route and Reviewer key and refuses a same-family
+    pair; an absent key gives an empty map.
+    """
+    return dict(load_policy(path).get('formal_reviewer_by_author_route', {}))
 
 
 def repair_attempts_max(path=None):

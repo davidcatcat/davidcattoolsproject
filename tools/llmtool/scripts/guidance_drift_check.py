@@ -156,6 +156,19 @@ class Obj:
         return errors
 
 
+class NonEmpty:
+    """An Obj that must have at least one key (#1019)."""
+
+    def __init__(self, inner: Obj):
+        self.inner = inner
+
+    def errors(self, value: Any, where: str) -> list[str]:
+        errors = self.inner.errors(value, where)
+        if type(value) is dict and not value:
+            errors.append(f"{where} needs at least 1 key(s)")
+        return errors
+
+
 class TimeoutPair:
     """An Obj whose default_timeout must not exceed its max_timeout (#1815)."""
 
@@ -373,6 +386,15 @@ RULE_SCHEMAS: dict[str, Any] = {
         # known Reviewer key, with no repeats and at least one entry.
         "formal_reviewer_order": ListOf(
             OneOf("claude-reviewer", "codex-reviewer", "agy-reviewer"), min_items=1),
+        # #1019: optional Developer route to formal Reviewer map. Same rule as
+        # repair_policy.py: known routes and Reviewer keys only, at least one
+        # entry, and no same-family pair for the claude and codex routes.
+        "formal_reviewer_by_author_route": NonEmpty(Obj({}, {
+            "claude": OneOf("codex-reviewer"),
+            "codex": OneOf("claude-reviewer", "agy-reviewer"),
+            **{route: OneOf("claude-reviewer", "codex-reviewer", "agy-reviewer")
+               for route in ("agy", "opencode", "company-gw", "gw-agent")},
+        })),
     }),
     "worker-dispatch.json": Obj({
         "schema_version": Const(1),

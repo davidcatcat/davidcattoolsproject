@@ -172,8 +172,11 @@ class ReviewDispatchTests(unittest.TestCase):
 
             with self.subTest(family=family, reviewer='default'):
                 # #289: the shipped order prefers codex-reviewer; a codex-family
-                # author skips it and gets claude-reviewer instead.
-                expected = 'claude-reviewer' if family == 'codex' else 'codex-reviewer'
+                # author skips it and gets claude-reviewer instead. #1019: the
+                # shipped policy maps the gw-agent route to claude-reviewer.
+                expected = ('claude-reviewer'
+                            if family in ('codex', 'gw-agent', 'company-gw-agent')
+                            else 'codex-reviewer')
                 with patch.object(
                         review_dispatch.worker_dispatch, 'evaluate',
                         return_value=SimpleNamespace(allowed=True)):
@@ -2736,21 +2739,23 @@ class AgyReviewerTests(unittest.TestCase):
                                      'REVIEWER_SAME_FAMILY')
 
     def test_implicit_selection_follows_only_the_policy_order(self):
-        task = self._task('gw-agent')
+        # #1019: an author route with no formal_reviewer_by_author_route entry.
+        task = self._task('opencode')
         with patch.object(review_dispatch.worker_dispatch, 'evaluate',
                           return_value=SimpleNamespace(
                               allowed=True, reason_code='OWNER_POLICY_ALLOWED')):
             # The shipped formal_reviewer_order does not name agy-reviewer, so
             # an implicit selection keeps its existing default.
             self.assertEqual(review_dispatch._select_reviewer(task), 'codex-reviewer')
-        # A policy order that names agy-reviewer would select it: that is an
-        # Owner-controlled policy change, not a default this route adds.
+        # agy-reviewer is explicit-only (AGENTS.md): even a policy order that
+        # lists it first never makes it an implicit choice, so the next
+        # eligible key is selected.
         with patch.object(review_dispatch.repair_policy, 'formal_reviewer_order',
                           return_value=['agy-reviewer', 'codex-reviewer']), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(
                                  allowed=True, reason_code='OWNER_POLICY_ALLOWED')):
-            self.assertEqual(review_dispatch._select_reviewer(task), 'agy-reviewer')
+            self.assertEqual(review_dispatch._select_reviewer(task), 'codex-reviewer')
 
     def test_paused_row_refuses_the_route(self):
         with patch.object(review_dispatch.worker_dispatch, 'evaluate',

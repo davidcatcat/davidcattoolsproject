@@ -398,7 +398,9 @@ class PolicyLimitKeysTests(unittest.TestCase):
         # #2622 adds route_failure_pause_after at its Owner value, 3.
         self.assertEqual(set(policy), {*BASE, 'timeout_continuation_max', *LIMITS,
                                        *LATER_LIMITS, ROUTE_FAILURE_KEY,
-                                       FORMAL_REVIEWER_ORDER_KEY})
+                                       FORMAL_REVIEWER_ORDER_KEY,
+                                       # #1019: the author route to Reviewer map.
+                                       'formal_reviewer_by_author_route'})
         self.assertEqual(policy[ROUTE_FAILURE_KEY], 3)
         self.assertEqual(policy[FORMAL_REVIEWER_ORDER_KEY], FORMAL_REVIEWER_ORDER)
         self.assertNotIn(PACKET_ROW12_KEY, policy)
