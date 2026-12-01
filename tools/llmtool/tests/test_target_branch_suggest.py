@@ -124,11 +124,10 @@ class TargetBranchSuggestTest(unittest.TestCase):
 
 
 class TargetBranchSuggestAgreementTest(unittest.TestCase):
-    def test_accepted_values_are_also_accepted_by_the_target_branch_validator
-            (self):
-        # Every value the suggest tests accept must also be accepted by
-        # the project_github_identity.py target-branch validator, which
-        # owns the check-ref-format half of the design rule.
+    def test_accepted_values_also_pass_the_validator(self):
+        # Every value the suggest tests accept must also be accepted
+        # by the project_github_identity.py target-branch validator,
+        # which owns the check-ref-format half of the design rule.
         for branch in VALID_BRANCHES:
             with self.subTest(branch=branch):
                 self.assertEqual(suggest_target_branch(
