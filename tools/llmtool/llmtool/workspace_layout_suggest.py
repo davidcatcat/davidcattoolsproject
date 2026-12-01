@@ -35,37 +35,22 @@ def suggest_workspace_layout(home, key):
 
     Any other input raises ``ValueError(INVALID_LAYOUT_INPUT)``.
     """
-    if not _valid_home(home):
+    # Home: absolute, normalized string, not the filesystem root.
+    if (not isinstance(home, str)
+            or not home.startswith('/')
+            or posixpath.normpath(home) != home
+            or home.rstrip('/') == ''):
         raise ValueError(INVALID_LAYOUT_INPUT)
-    if not _valid_key(key):
+    # Key: 1..64 chars, lowercase letters/digits/hyphens, alnum at the
+    # first and last position.
+    if (not isinstance(key, str)
+            or not (_KEY_MIN_LENGTH <= len(key) <= _KEY_MAX_LENGTH)
+            or key[0] not in _KEY_END
+            or key[-1] not in _KEY_END
+            or not all(ch in _KEY_MIDDLE for ch in key[1:-1])):
         raise ValueError(INVALID_LAYOUT_INPUT)
     workspace_root = posixpath.join(home, _WORKSPACES_SEGMENT,
                                     _WORKSPACES_SUBDIR,
                                     _WORKSPACES_NAME, key)
     tasks_root = posixpath.join(workspace_root, _TASKS_DIR)
     return workspace_root, tasks_root
-
-
-def _valid_home(home):
-    """True iff ``home`` is an absolute, normalized non-root path string."""
-    if not isinstance(home, str):
-        return False
-    if not home.startswith('/'):
-        return False
-    if posixpath.normpath(home) != home:
-        return False
-    if home.rstrip('/') == '':
-        # the filesystem root itself
-        return False
-    return True
-
-
-def _valid_key(key):
-    """True iff ``key`` matches the project key character and length rules."""
-    if not isinstance(key, str):
-        return False
-    if not (_KEY_MIN_LENGTH <= len(key) <= _KEY_MAX_LENGTH):
-        return False
-    if key[0] not in _KEY_END or key[-1] not in _KEY_END:
-        return False
-    return all(ch in _KEY_MIDDLE for ch in key[1:-1])
