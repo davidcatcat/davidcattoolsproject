@@ -6,11 +6,10 @@ import errno
 import json
 import os
 from pathlib import Path, PurePosixPath
-import re
 import stat
 from typing import Mapping, NoReturn, Optional, Union
 
-from llmtool.merge_gate_decision import HumanAcceptance
+from llmtool.merge_gate_decision import HumanAcceptance, is_full_commit_head
 from llmtool.project_atomic_write import ProjectWriteError, write_project_file
 from llmtool.project_key import ProjectKeyError, check_key
 from llmtool.user_config_paths import UserConfigDirError, user_config_dir
@@ -34,7 +33,6 @@ MANUAL_ACCEPTANCE_MISMATCHED = "MANUAL_ACCEPTANCE_MISMATCHED"
 MANUAL_ACCEPTANCE_WRITE_FAILED = "MANUAL_ACCEPTANCE_WRITE_FAILED"
 MANUAL_ACCEPTANCE_REMOVE_FAILED = "MANUAL_ACCEPTANCE_REMOVE_FAILED"
 
-_HEAD_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _RECORD_FIELDS = frozenset({"project", "head", "accepted", "authorized"})
 
 
@@ -54,7 +52,7 @@ def _validate_project(project: object) -> str:
 
 
 def _validate_head(head: object) -> str:
-    if type(head) is not str or _HEAD_RE.fullmatch(head) is None:
+    if not is_full_commit_head(head):
         raise ManualAcceptanceStoreError(MANUAL_ACCEPTANCE_HEAD_INVALID)
     return head
 

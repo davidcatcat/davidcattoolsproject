@@ -153,6 +153,42 @@ class ManualAcceptanceStoreTest(unittest.TestCase):
                     authorized=True,
                 ),
             ),
+            (
+                store.MANUAL_ACCEPTANCE_HEAD_INVALID,
+                HumanAcceptance(
+                    accepted=True,
+                    project=PROJECT,
+                    head="a" * 41,
+                    authorized=True,
+                ),
+            ),
+            (
+                store.MANUAL_ACCEPTANCE_HEAD_INVALID,
+                HumanAcceptance(
+                    accepted=True,
+                    project=PROJECT,
+                    head="a" * 12,
+                    authorized=True,
+                ),
+            ),
+            (
+                store.MANUAL_ACCEPTANCE_HEAD_INVALID,
+                HumanAcceptance(
+                    accepted=True,
+                    project=PROJECT,
+                    head=HEAD + "\n",
+                    authorized=True,
+                ),
+            ),
+            (
+                store.MANUAL_ACCEPTANCE_HEAD_INVALID,
+                HumanAcceptance(
+                    accepted=True,
+                    project=PROJECT,
+                    head=None,
+                    authorized=True,
+                ),
+            ),
         )
         for code, bad_record in bad_records:
             with self.subTest(code=code, bad_record=bad_record):
