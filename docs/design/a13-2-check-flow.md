@@ -15,7 +15,7 @@ This note traces how one configured required check travels from project configur
 | 2c | `remote` check runner | Missing (no module yet) | — | — |
 | 3 | Evidence binding check | Merged (not wired in) | `tools/llmtool/llmtool/evidence_binding.py` | `evidence_binding_status` |
 | 4a | `github` check gate | In flight (PR number `UNKNOWN`) | `UNKNOWN` | `UNKNOWN` |
-| 4b | `local` check glue | Missing (not yet cut) | — | — |
+| 4b | `local` check glue | Merged (not wired in) | `tools/llmtool/llmtool/local_check_gate.py` | `build_required_check_evidence` |
 | 4c | `remote` check glue | Missing | — | — |
 | 5a | `NOT_TESTED` value builder | Merged (not wired in) | `tools/llmtool/llmtool/not_tested_record.py` | `build_not_tested_record` |
 | 5b | `NOT_TESTED` gate | In flight (PR number `UNKNOWN`) | `UNKNOWN` | `UNKNOWN` |
@@ -77,8 +77,8 @@ Per `docs/design/a13-test-execution-modes.md`, each automated check has one expl
   - Status: **in flight** (PR number `UNKNOWN`).
   - File, function, and data shape: `UNKNOWN`.
 - **`local` check glue**:
-  - Status: **missing** (local glue not yet cut).
-  - File, function, and data shape: `UNKNOWN`.
+  - Status: **merged** (pure; not wired into any caller).
+  - File and function: `tools/llmtool/llmtool/local_check_gate.py` — `build_required_check_evidence(project, head, configured_check, result)`.
 - **`remote` check glue**:
   - Status: **missing** (no `remote` runner module yet).
   - File, function, and data shape: `UNKNOWN`.
