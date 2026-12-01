@@ -13,9 +13,11 @@ values.
 from __future__ import annotations
 
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
+import secrets
 import stat
 
 from llmtool.npm_integrity import parse_npm_integrity
@@ -170,27 +172,88 @@ def _ensure_private_directory(directory: Path) -> None:
     os.close(fd)
 
 
-def _check_existing_target(target: Path) -> None:
-    """Refuse if *target* exists as a symlink, non-regular file, or wrong owner."""
+def _open_existing_regular_target(
+    dir_fd: int,
+    name: str,
+) -> tuple[int, os.stat_result] | None:
+    """Open an existing regular owner-owned target without following symlinks."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, 'O_NONBLOCK', 0)
+        | getattr(os, 'O_NOFOLLOW', 0)
+        | getattr(os, 'O_CLOEXEC', 0)
+    )
     try:
-        info = os.lstat(target)
+        fd = os.open(name, flags, dir_fd=dir_fd)
     except FileNotFoundError:
-        return
+        return None
     except OSError:
         raise InstallRecordError(INSTALL_RECORD_UNSAFE_TARGET) from None
 
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise InstallRecordError(INSTALL_RECORD_UNSAFE_TARGET)
+    except Exception:
+        os.close(fd)
+        raise
+    return fd, info
+
+
+def _commit_staged_target(
+    dir_fd: int,
+    staging_name: str,
+    target_name: str,
+    expected_stat: os.stat_result | None,
+) -> None:
+    """Atomically publish *staging_name* to *target_name* without replacing symlinks."""
+    if expected_stat is None:
+        try:
+            os.link(
+                staging_name,
+                target_name,
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+            )
+        except FileExistsError:
+            raise InstallRecordError(INSTALL_RECORD_UNSAFE_TARGET) from None
+        except OSError:
+            raise InstallRecordError(INSTALL_RECORD_WRITE_FAILED) from None
+        try:
+            os.unlink(staging_name, dir_fd=dir_fd)
+        except OSError:
+            raise InstallRecordError(INSTALL_RECORD_WRITE_FAILED) from None
+        return
+
+    try:
+        current = os.lstat(target_name, dir_fd=dir_fd)
+    except (FileNotFoundError, OSError):
+        raise InstallRecordError(INSTALL_RECORD_UNSAFE_TARGET) from None
+
+    if (
+        stat.S_ISLNK(current.st_mode)
+        or not stat.S_ISREG(current.st_mode)
+        or current.st_uid != os.geteuid()
+        or (current.st_dev, current.st_ino)
+        != (expected_stat.st_dev, expected_stat.st_ino)
+    ):
         raise InstallRecordError(INSTALL_RECORD_UNSAFE_TARGET)
-    if info.st_uid != os.geteuid():
-        raise InstallRecordError(INSTALL_RECORD_UNSAFE_TARGET)
+
+    try:
+        os.replace(
+            staging_name,
+            target_name,
+            src_dir_fd=dir_fd,
+            dst_dir_fd=dir_fd,
+        )
+    except OSError:
+        raise InstallRecordError(INSTALL_RECORD_WRITE_FAILED) from None
 
 
 def write_install_record(name, version, integrity, *, env=None, home=None) -> Path:
     """Validate and atomically write the per-user install record JSON file."""
     _validate_fields(name, version, integrity)
     target = install_record_path(env=env, home=home)
-    _ensure_private_directory(target.parent)
-    _check_existing_target(target)
 
     payload = {
         'name': name,
@@ -201,10 +264,64 @@ def write_install_record(name, version, integrity, *, env=None, home=None) -> Pa
     if len(raw) > MAX_RECORD_BYTES:
         raise InstallRecordError(INSTALL_RECORD_TOO_LARGE)
 
+    _ensure_private_directory(target.parent)
+    dir_fd = None
+    existing_fd = None
+    staging_path = None
     try:
-        write_project_file(target, raw)
-    except ProjectWriteError:
-        raise InstallRecordError(INSTALL_RECORD_WRITE_FAILED) from None
+        try:
+            dir_fd = _open_private_directory(target.parent)
+        except InstallRecordError:
+            raise
+        except OSError:
+            raise InstallRecordError(
+                INSTALL_RECORD_DIRECTORY_NOT_PRIVATE
+            ) from None
+
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        except OSError:
+            pass
+
+        existing_info = _open_existing_regular_target(dir_fd, target.name)
+        if existing_info is not None:
+            existing_fd, expected_stat = existing_info
+        else:
+            expected_stat = None
+
+        staging_path = target.parent / (
+            '.' + INSTALL_RECORD_FILENAME + '.staging.' + secrets.token_hex(12)
+        )
+        try:
+            write_project_file(staging_path, raw)
+        except ProjectWriteError:
+            raise InstallRecordError(INSTALL_RECORD_WRITE_FAILED) from None
+
+        _commit_staged_target(
+            dir_fd,
+            staging_path.name,
+            target.name,
+            expected_stat,
+        )
+        staging_path = None
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            raise InstallRecordError(INSTALL_RECORD_WRITE_FAILED) from None
+    finally:
+        if staging_path is not None:
+            try:
+                if dir_fd is not None:
+                    os.unlink(staging_path.name, dir_fd=dir_fd)
+                else:
+                    staging_path.unlink()
+            except OSError:
+                pass
+        if existing_fd is not None:
+            os.close(existing_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
+
     return target
 
 
@@ -251,7 +368,10 @@ def read_install_record(*, env=None, home=None) -> dict[str, str] | None:
         info = os.fstat(file_fd)
         if not stat.S_ISREG(info.st_mode):
             raise InstallRecordError(INSTALL_RECORD_NOT_REGULAR_FILE)
-        if info.st_uid != os.geteuid():
+        if (
+            info.st_uid != os.geteuid()
+            or (stat.S_IMODE(info.st_mode) & 0o077) != 0
+        ):
             raise InstallRecordError(INSTALL_RECORD_UNREADABLE)
         if info.st_size > MAX_RECORD_BYTES:
             raise InstallRecordError(INSTALL_RECORD_TOO_LARGE)

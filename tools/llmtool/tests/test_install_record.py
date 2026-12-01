@@ -200,6 +200,67 @@ class InstallRecordTest(unittest.TestCase):
         self.assertTrue(record_path.is_symlink())
         self.assertEqual(target.read_text(encoding='utf-8'), 'original')
 
+    def test_write_refuses_concurrent_symlink_when_initially_absent(self) -> None:
+        record_path = self._record_path()
+        target = Path(self.home) / 'untouched-absent.txt'
+        target.write_text('original', encoding='utf-8')
+        real_write = install_record.write_project_file
+
+        def place_symlink_during_write(path: Path, raw: bytes) -> Path:
+            result = real_write(path, raw)
+            record_path.symlink_to(target)
+            return result
+
+        with mock.patch.object(
+            install_record,
+            'write_project_file',
+            side_effect=place_symlink_during_write,
+        ):
+            with self.assertRaises(install_record.InstallRecordError) as ctx:
+                install_record.write_install_record(
+                    self.name,
+                    self.version,
+                    self.integrity,
+                )
+        self.assertEqual(ctx.exception.code, install_record.INSTALL_RECORD_UNSAFE_TARGET)
+        self.assertTrue(record_path.is_symlink())
+        self.assertEqual(target.read_text(encoding='utf-8'), 'original')
+        entries = [p.name for p in record_path.parent.iterdir()]
+        self.assertEqual(entries, [install_record.INSTALL_RECORD_FILENAME])
+
+    def test_write_refuses_concurrent_symlink_replacing_existing_file(self) -> None:
+        record_path = install_record.write_install_record(
+            self.name,
+            '1.0.0',
+            self.integrity,
+        )
+        target = Path(self.home) / 'untouched-existing.txt'
+        target.write_text('original', encoding='utf-8')
+        real_write = install_record.write_project_file
+
+        def swap_symlink_during_write(path: Path, raw: bytes) -> Path:
+            result = real_write(path, raw)
+            record_path.unlink()
+            record_path.symlink_to(target)
+            return result
+
+        with mock.patch.object(
+            install_record,
+            'write_project_file',
+            side_effect=swap_symlink_during_write,
+        ):
+            with self.assertRaises(install_record.InstallRecordError) as ctx:
+                install_record.write_install_record(
+                    self.name,
+                    self.version,
+                    self.integrity,
+                )
+        self.assertEqual(ctx.exception.code, install_record.INSTALL_RECORD_UNSAFE_TARGET)
+        self.assertTrue(record_path.is_symlink())
+        self.assertEqual(target.read_text(encoding='utf-8'), 'original')
+        entries = [p.name for p in record_path.parent.iterdir()]
+        self.assertEqual(entries, [install_record.INSTALL_RECORD_FILENAME])
+
     def test_write_refuses_existing_directory_at_record_path(self) -> None:
         record_path = self._record_path()
         record_path.parent.mkdir(parents=True, mode=0o700)
@@ -262,6 +323,25 @@ class InstallRecordTest(unittest.TestCase):
         self._assert_no_values_leaked(
             ctx.exception, self.name, self.version, self.integrity
         )
+
+    def test_read_refuses_non_owner_only_file_mode(self) -> None:
+        record_path = install_record.write_install_record(
+            self.name,
+            self.version,
+            self.integrity,
+        )
+        for mode in (0o644, 0o640, 0o604):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(record_path, mode)
+                with self.assertRaises(install_record.InstallRecordError) as ctx:
+                    install_record.read_install_record()
+                self.assertEqual(
+                    ctx.exception.code,
+                    install_record.INSTALL_RECORD_UNREADABLE,
+                )
+                self._assert_no_values_leaked(
+                    ctx.exception, self.name, self.version, self.integrity
+                )
 
     def test_read_refuses_non_regular_file(self) -> None:
         record_path = self._record_path()
