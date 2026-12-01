@@ -128,6 +128,21 @@ class ReviewModelFamilyPromptTests(unittest.TestCase):
                                  [AUTHORING + 'UNKNOWN'])
                 self.assertNotIn(AUTHORING + 'claude', lines)
 
+    def test_recorded_other_family_is_unknown_in_every_prompt(self):
+        for recorded in ('other', 'OTHER', 'Other'):
+            developer = {'provider_profile': 'claude', 'model': 'claude-sonnet-5-5',
+                         'model_provenance': _provenance(recorded)}
+            for identity in ('codex-reviewer', 'claude-reviewer', 'agy-reviewer'):
+                with self.subTest(recorded=recorded, reviewer=identity):
+                    lines = self.render(developer, identity)
+                    self.assertEqual([line for line in lines if line.startswith(AUTHORING)],
+                                     [AUTHORING + 'UNKNOWN'])
+                    self.assertNotIn(AUTHORING + 'other', lines)
+                    self.assertNotIn(AUTHORING + 'claude', lines)
+                    self.assertEqual(
+                        [line for line in lines if line.startswith(REVIEWER)],
+                        [REVIEWER + task_family(identity)])
+
     def test_recognized_provider_model_family_is_still_named(self):
         provenance = dict(_provenance('codex'), provider_model='gpt-5')
         developer = {'provider_profile': 'claude', 'model': 'claude-sonnet-5-5',
