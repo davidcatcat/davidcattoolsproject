@@ -162,6 +162,20 @@ class RealGitAutoFastForwardTests(unittest.TestCase):
         self.assertEqual(self.head_ref(), 'refs/heads/feature')
         self.assert_nothing_changed()
 
+    def test_branch_switch_right_before_read_tree_is_reported_and_undone(self):
+        # The HEAD check before read-tree has passed; the switch lands in the
+        # gap before read-tree, which then succeeds on the other branch's index.
+        self.publish({'b.txt': 'new\n'})
+        runner = self.runner({'read-tree': self.switch_to_feature})
+        self.assertEqual(_REAL_UPDATE(self.common_dir, git_runner=runner), FAILED)
+        self.assertEqual(self.head_ref(), 'refs/heads/feature')
+        self.assert_nothing_changed()
+        self.assertEqual(self.rev('refs/heads/main'), self.old)
+        self.assertEqual(self.rev('refs/heads/feature'), self.old)
+        self.assertFalse(os.path.exists(os.path.join(self.canonical, 'b.txt')))
+        self.assertEqual(_run_git(self.canonical, 'status', '--porcelain'), '')
+        self.assertEqual(_run_git(self.canonical, 'diff', '--cached', '--name-only'), '')
+
     def test_main_moved_meanwhile_changes_no_branch(self):
         self.publish({'b.txt': 'new\n'})
         moved = []

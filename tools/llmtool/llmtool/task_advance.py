@@ -6010,14 +6010,16 @@ def _ff_update(runner, root):
     value); no command here is relative to HEAD, so a branch switch at any
     point never moves another branch. The working tree then follows with a
     two-tree read-tree from the old to the new tree, which refuses to
-    overwrite local files; ignored files are refused beforehand. If anything
-    after the swap fails, or HEAD no longer points to main, main is put back.
+    overwrite local files; ignored files are refused beforehand. HEAD must
+    point to main both before and after that read-tree. If anything after the
+    swap fails, or HEAD is not main at either check, main is put back and a
+    completed working-tree step is reversed.
     """
     fetched = _ff_run(runner, root, ['fetch', '--no-tags', '--no-recurse-submodules',
                                      'origin', _FF_MAIN_REF])
     if getattr(fetched, 'returncode', 1) != 0:
         raise _FastForwardRefused()
-    new =_ff_sha(runner, root, ['rev-parse', '--verify', '-q', 'FETCH_HEAD^{commit}'])
+    new = _ff_sha(runner, root, ['rev-parse', '--verify', '-q', 'FETCH_HEAD^{commit}'])
     _ff_head_on_main(runner, root)
     if _ff_text(runner, root, ['status', '--porcelain=v1', '-z',
                                '--untracked-files=all']) != '':
@@ -6038,17 +6040,29 @@ def _ff_update(runner, root):
                                      _FF_MAIN_REF, new, old])
     if getattr(swapped, 'returncode', 1) != 0:
         raise _FastForwardRefused()
+    tree_updated = False
     try:
         _ff_head_on_main(runner, root)
         updated = _ff_run(runner, root, ['read-tree', '-m', '-u', old, new])
         if getattr(updated, 'returncode', 1) != 0:
             raise _FastForwardRefused()
+        tree_updated = True
+        # A switch between the check above and read-tree lets read-tree succeed
+        # on another branch's index; HEAD must still be main once it has run.
+        _ff_head_on_main(runner, root)
     except BaseException:
         # Put main back; the compare-and-swap moves only main and only from new.
         try:
             runner(root, ['update-ref', '-m', _FF_REFLOG, _FF_MAIN_REF, old, new])
         except Exception:
             pass
+        if tree_updated:
+            # Undo the working-tree step; the two-tree read-tree only touches
+            # paths whose index entry matched, and it never moves a branch.
+            try:
+                runner(root, ['read-tree', '-m', '-u', new, old])
+            except Exception:
+                pass
         raise
 
 
