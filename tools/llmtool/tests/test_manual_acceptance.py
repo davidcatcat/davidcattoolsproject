@@ -162,6 +162,10 @@ class ManualAcceptanceTests(unittest.TestCase):
             ("Bad_Key", _HEAD, _SUMMARY, ProjectKeyError, PROJECT_KEY_INVALID),
             (_PROJECT, "0123456789ab", _SUMMARY, ManualAcceptanceError, INVALID_HEAD_REFUSAL),
             (_PROJECT, _HEAD.upper(), _SUMMARY, ManualAcceptanceError, INVALID_HEAD_REFUSAL),
+            (_PROJECT, _HEAD[:-1], _SUMMARY, ManualAcceptanceError, INVALID_HEAD_REFUSAL),
+            (_PROJECT, _HEAD + "0", _SUMMARY, ManualAcceptanceError, INVALID_HEAD_REFUSAL),
+            (_PROJECT, _HEAD + "\n", _SUMMARY, ManualAcceptanceError, INVALID_HEAD_REFUSAL),
+            (_PROJECT, None, _SUMMARY, ManualAcceptanceError, INVALID_HEAD_REFUSAL),
             (_PROJECT, _HEAD, "   ", ManualAcceptanceError, INVALID_SUMMARY_REFUSAL),
         )
         for project, head, summary, exc_cls, expected_code in cases:

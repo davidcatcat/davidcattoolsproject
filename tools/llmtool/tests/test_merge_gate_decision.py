@@ -13,6 +13,7 @@ from llmtool.merge_gate_decision import (
     RequiredCheckEvidence,
     TestOutcome,
     decide_merge_gate,
+    is_full_commit_head,
 )
 
 PROJECT_A = 'example/project-alpha'
@@ -697,6 +698,7 @@ class InputValidationAndNoLeakTests(unittest.TestCase):
             ('1111111', '1111111'),
             ('a' * 39, 'a' * 39),
             ('a' * 41, 'a' * 41),
+            ('a' * 12, 'a' * 12),
             ('A' * 40, 'A' * 40),
             ('g' * 40, 'g' * 40),
             (HEAD_A + '\n', HEAD_A),
@@ -742,6 +744,23 @@ class InputValidationAndNoLeakTests(unittest.TestCase):
                 self.assertEqual(decision.code, 'TARGET_HEAD_INVALID')
                 if sample is not None:
                     self.assertNotIn(sample, repr(decision))
+
+
+class FullCommitHeadCheckTests(unittest.TestCase):
+    def test_public_check_accepts_only_a_full_lowercase_hex_commit(self):
+        self.assertTrue(is_full_commit_head(HEAD_A))
+        refused = (
+            'A' * 40,
+            'a' * 39,
+            'a' * 41,
+            'a' * 12,
+            HEAD_A + '\n',
+            None,
+            12345,
+        )
+        for value in refused:
+            with self.subTest(value=value):
+                self.assertFalse(is_full_commit_head(value))
 
 
 if __name__ == '__main__':
