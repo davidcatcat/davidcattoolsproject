@@ -40,6 +40,7 @@ def _valid_project_document(canonical, workspace, tasks):
             "merge": False,
         },
         "ci_trust": None,
+        "checks": [],
         "tools": {"git": None, "gh_path": None, "lsof": None},
     }
 
@@ -136,6 +137,43 @@ class ProjectTrustSchemaTest(unittest.TestCase):
         bad_ci["ci_trust"] = _sample_ci_trust()
         bad_ci["ci_trust"]["workflows"][1]["docs_check"] = None
         self._assert_error(bad_ci, "TRUST_CI_INVALID")
+
+    def test_checks_missing_invalid_empty_and_valid(self):
+        missing = copy.deepcopy(self.data)
+        del missing["checks"]
+        self._assert_error(missing, "TRUST_SCHEMA_INVALID")
+
+        for bad_checks in (None, "x", {}, [1], [{"name": "a", "mode": "local"}]):
+            with self.subTest(checks=bad_checks):
+                doc = copy.deepcopy(self.data)
+                doc["checks"] = bad_checks
+                with self.assertRaises(TrustError) as caught:
+                    self._validate(doc)
+                self.assertTrue(caught.exception.code.startswith("PROJECT_CHECK"))
+
+        doc = copy.deepcopy(self.data)
+        doc["checks"] = None
+        self._assert_error(doc, "PROJECT_CHECKS_INVALID")
+
+        empty = copy.deepcopy(self.data)
+        empty["checks"] = []
+        self._validate(empty)
+
+        valid = copy.deepcopy(self.data)
+        valid["checks"] = [
+            {"name": "unit", "mode": "local", "command": ["unit-runner"]},
+        ]
+        self._validate(valid)
+
+    def test_github_check_must_be_covered_by_ci_trust(self):
+        doc = copy.deepcopy(self.data)
+        doc["checks"] = [
+            {"name": "ci", "mode": "github", "github_check": "check (code)"},
+        ]
+        self._assert_error(doc, "PROJECT_CHECK_GITHUB_UNTRUSTED")
+
+        doc["ci_trust"] = _sample_ci_trust()
+        self._validate(doc)
 
     def test_wrong_or_extra_keys_at_each_level(self):
         mutations = [

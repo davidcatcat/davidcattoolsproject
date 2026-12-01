@@ -39,6 +39,7 @@ def _trust(project_id, slug, target_branch, **overrides):
             "merge": False,
         },
         "ci_trust": None,
+        "checks": [],
         "tools": {"git": None, "gh_path": None, "lsof": None},
     }
     document.update(overrides)

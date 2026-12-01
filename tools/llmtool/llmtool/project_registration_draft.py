@@ -73,6 +73,7 @@ def build_registration_draft(
     github_identity: dict[str, Any] = _ABSENT,
     permissions: dict[str, Any] = _ABSENT,
     ci_trust: dict[str, Any] | None = _ABSENT,
+    checks: list[Any] = _ABSENT,
     tools: dict[str, Any] = _ABSENT,
 ) -> dict[str, Any]:
     """Assemble the proposed project trust document from explicit inputs.
@@ -97,6 +98,7 @@ def build_registration_draft(
         "github_identity": github_identity,
         "permissions": permissions,
         "ci_trust": ci_trust,
+        "checks": checks,
         "tools": tools,
     }
     for name, value in inputs.items():

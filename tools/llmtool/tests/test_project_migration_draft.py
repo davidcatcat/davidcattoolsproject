@@ -81,6 +81,9 @@ def _synthetic_user_inputs():
             "canonical_root": {"device": 1, "inode": 10},
             "git_dir": {"device": 1, "inode": 11},
         },
+        "checks": [
+            {"name": "unit", "mode": "local", "command": ["unit-runner"]},
+        ],
     }
 
 
@@ -149,6 +152,22 @@ class ProjectMigrationDraftTest(unittest.TestCase):
         self.assertIs(type(draft["ci_trust"]["not_run_checks"]), list)
         self.assertIs(type(draft["tools"]), dict)
 
+    def test_checks_are_passed_into_the_document(self):
+        draft = self._build()
+        self.assertEqual(draft["checks"], self.inputs["checks"])
+        self.assertIsNot(draft["checks"], self.inputs["checks"])
+
+        empty = copy.deepcopy(self.inputs)
+        empty["checks"] = []
+        self.assertEqual(self._build(inputs=empty)["checks"], [])
+
+    def test_invalid_checks_are_refused_with_the_checks_code(self):
+        bad = copy.deepcopy(self.inputs)
+        bad["checks"] = "not-a-list"
+        with self.assertRaises(TrustError) as caught:
+            self._build(inputs=bad)
+        self.assertEqual(caught.exception.code, "PROJECT_CHECKS_INVALID")
+
     def test_schema_version_and_binding_digest_not_carried_over(self):
         legacy = dict(self.legacy)
         legacy["schema_version"] = 99
@@ -165,6 +184,7 @@ class ProjectMigrationDraftTest(unittest.TestCase):
             "permissions",
             "repository_identity",
             "root_identity",
+            "checks",
         ):
             with self.subTest(missing=field):
                 omitted = copy.deepcopy(self.inputs)

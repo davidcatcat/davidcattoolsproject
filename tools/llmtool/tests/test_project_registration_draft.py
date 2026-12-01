@@ -26,6 +26,7 @@ _FIELDS = (
     "github_identity",
     "permissions",
     "ci_trust",
+    "checks",
     "tools",
 )
 
@@ -81,6 +82,9 @@ def _synthetic_inputs():
             ],
             "not_run_checks": [],
         },
+        "checks": [
+            {"name": "unit", "mode": "local", "command": ["unit-runner"]},
+        ],
         "tools": {"git": None, "gh_path": None, "lsof": None},
     }
 
@@ -147,6 +151,19 @@ class ProjectRegistrationDraftTest(unittest.TestCase):
         draft = build_registration_draft(**inputs)
         self.assertIn("ci_trust", draft)
         self.assertIsNone(draft["ci_trust"])
+
+    def test_checks_are_passed_through_and_empty_list_is_kept(self):
+        inputs = _synthetic_inputs()
+        inputs["checks"] = ()
+        draft = build_registration_draft(**inputs)
+        self.assertEqual(draft["checks"], [])
+        self.assertIs(type(draft["checks"]), list)
+
+        inputs = _synthetic_inputs()
+        inputs["checks"][0]["command"] = ("unit-runner",)
+        draft = build_registration_draft(**inputs)
+        self.assertEqual(draft["checks"], _synthetic_inputs()["checks"])
+        self.assertIs(type(draft["checks"][0]["command"]), list)
 
     def test_absent_input_is_reported_before_unsupported_value(self):
         inputs = _synthetic_inputs()

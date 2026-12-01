@@ -41,6 +41,7 @@ def build_migration_draft(
     permissions: Mapping[str, Any] | None = None,
     repository_identity: Mapping[str, Any] | None = None,
     root_identity: Mapping[str, Any] | None = None,
+    checks: list[Any] | tuple[Any, ...] | None = None,
     uid: int | None = None,
     home: str | None = None,
 ) -> dict[str, Any]:
@@ -53,6 +54,7 @@ def build_migration_draft(
         permissions,
         repository_identity,
         root_identity,
+        checks,
     )
     if any(value is None for value in required_inputs):
         raise TrustError("PROJECT_INPUT_REQUIRED")
@@ -72,6 +74,7 @@ def build_migration_draft(
         "target_branch": target_branch,
         "github_identity": _to_plain(github_identity),
         "permissions": _to_plain(permissions),
+        "checks": _to_plain(checks),
     }
     for key in _LEGACY_COPY_KEYS:
         draft[key] = _to_plain(legacy[key])
