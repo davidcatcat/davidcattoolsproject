@@ -114,6 +114,13 @@ class BuildManifestTests(_TreeTestCase):
             self.assertEqual(m.build_manifest(self.root, ['linked/b.bin']),
                              m.ARTIFACT_MANIFEST_NOT_REGULAR)
 
+    def test_listed_files_are_read_without_a_path_open(self):
+        with mock.patch('builtins.open',
+                        side_effect=AssertionError('path open follows symlinks')):
+            manifest = m.build_manifest(self.root, ['a.txt', 'sub/b.bin'])
+            self.assertEqual(m.verify_manifest(self.root, manifest),
+                             m.ARTIFACT_VERIFY_MATCH)
+
     def test_bad_root_is_refused(self):
         self.assertEqual(m.build_manifest(None, ['a.txt']),
                          m.ARTIFACT_MANIFEST_INVALID)
@@ -151,6 +158,18 @@ class VerifyManifestTests(_TreeTestCase):
         self.assertEqual(m.verify_manifest(self.root, self.manifest,
                                            include_unlisted=True),
                          m.ARTIFACT_VERIFY_MATCH)
+
+    def test_empty_manifest_requires_readable_root_directory(self):
+        empty = m.build_manifest(self.root, [])
+        self.assertEqual(m.verify_manifest(self.root, empty),
+                         m.ARTIFACT_VERIFY_MATCH)
+        self.assertEqual(m.verify_manifest(self.root / 'absent', empty),
+                         m.ARTIFACT_VERIFY_MISSING)
+        not_a_directory = self.write('not-a-directory', b'x')
+        self.assertEqual(m.verify_manifest(not_a_directory, empty),
+                         m.ARTIFACT_VERIFY_UNREADABLE)
+        self.assertEqual(m.verify_manifest(None, empty),
+                         m.ARTIFACT_MANIFEST_INVALID)
 
     def test_missing_file(self):
         (self.root / 'a.txt').unlink()
