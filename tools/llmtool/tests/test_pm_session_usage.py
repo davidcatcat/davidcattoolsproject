@@ -130,6 +130,17 @@ class SessionUsageTest(unittest.TestCase):
         self.assertEqual(set(result['models']), {'model-a'})
         self.assertEqual(result['models']['model-a']['input_tokens'], 10)
 
+    def test_malformed_assistant_message_shape_is_skipped(self):
+        path = self.session([
+            _usage_line('model-a', input_tokens=10, output_tokens=5),
+            json.dumps({'type': 'assistant', 'message': 'bad'}),
+            json.dumps({'type': 'assistant', 'message': None}),
+        ])
+        result = pm_session_usage.summarize_session_usage(path)
+        self.assertEqual(result['skipped_lines'], 2)
+        self.assertEqual(set(result['models']), {'model-a'})
+        self.assertEqual(result['models']['model-a']['input_tokens'], 10)
+
     def test_non_numeric_usage_values_are_ignored(self):
         path = self.session([json.dumps({'message': {
             'model': 'model-a',

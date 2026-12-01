@@ -21,12 +21,13 @@ def summarize_session_usage(path):
     non-boolean integer; any other value is ignored. A line that is not valid
     UTF-8, is blank, not JSON, not a JSON object, or carries a malformed
     usage/model shape is counted in ``skipped_lines``; usage is malformed when
-    none of the usage fields holds a non-boolean integer. A valid line with no
-    usage at all (a user or system entry) is ignored without counting as
-    skipped. Repeated assistant records that share a message id are counted
-    once, after their usage is validated, as an existing transcript counts each
-    message id once. Message content is never read into the result, logged or
-    printed.
+    none of the usage fields holds a non-boolean integer, and an assistant
+    record whose ``message`` is not a JSON object is malformed too. A valid
+    line with no usage at all (a user or system entry) is ignored without
+    counting as skipped. Repeated assistant records that share a message id are
+    counted once, after their usage is validated, as an existing transcript
+    counts each message id once. Message content is never read into the result,
+    logged or printed.
     """
     models = {}
     skipped_lines = 0
@@ -47,6 +48,10 @@ def summarize_session_usage(path):
                 skipped_lines += 1
                 continue
             message = entry.get('message')
+            if entry.get('type') == 'assistant' and type(message) is not dict:
+                # A malformed assistant message shape, not a usage-less entry.
+                skipped_lines += 1
+                continue
             source = message if type(message) is dict else entry
             model = source.get('model')
             usage = source.get('usage')
