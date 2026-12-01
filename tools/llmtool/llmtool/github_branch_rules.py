@@ -138,10 +138,14 @@ def check_branch_permissions(branch_protection, branch_rules,
     ``bypass_actors``; a rule's ``ruleset_id`` selects the ruleset that owns
     it. User actors must expose ``login``; numeric-only, team, app and
     repository-role actors make bypass authority uninspectable.
+
+    GitHub logins are compared case-insensitively.
     """
     if (not _is_login(owner_login) or not _is_login(ai_login)
-            or owner_login == ai_login):
+            or owner_login.casefold() == ai_login.casefold()):
         return GITHUB_PERMISSIONS_UNVERIFIABLE
+    owner_key = owner_login.casefold()
+    ai_key = ai_login.casefold()
 
     protection = _parse_protection(branch_protection)
     rules = _parse_rules(branch_rules)
@@ -169,30 +173,30 @@ def check_branch_permissions(branch_protection, branch_rules,
 
     if bypass_uninspectable:
         return GITHUB_PERMISSIONS_UNVERIFIABLE
-    if ai_login in bypass_users:
+    if ai_key in bypass_users:
         return AI_PERMISSION_EXCESSIVE
 
     if protection["restriction_users"] is not None:
-        if owner_login not in protection["restriction_users"]:
+        if owner_key not in protection["restriction_users"]:
             if protection["restriction_teams"]:
                 return GITHUB_PERMISSIONS_UNVERIFIABLE
             return OWNER_PERMISSION_MISSING
 
-    owner_bypass = owner_login in protection["review_bypass_users"]
+    owner_bypass = owner_key in protection["review_bypass_users"]
     if protection["lock_branch"] and not owner_bypass:
         return OWNER_PERMISSION_MISSING
 
     if (protection["review_count"] > 0
             and protection["enforce_admins"]
-            and owner_login not in protection["review_bypass_users"]):
+            and owner_key not in protection["review_bypass_users"]):
         return OWNER_PERMISSION_MISSING
 
     for rule, rule_bypass_users in resolved_rules:
         if (rule["required_reviews"] > 0
-                and owner_login not in rule_bypass_users):
+                and owner_key not in rule_bypass_users):
             return OWNER_PERMISSION_MISSING
         if (rule["rule_type"] == "update"
-                and owner_login not in rule_bypass_users):
+                and owner_key not in rule_bypass_users):
             return OWNER_PERMISSION_MISSING
 
     return None
@@ -494,14 +498,14 @@ def _parse_bypass_actors(actors):
         if actor_type is None:
             if not _is_login(login):
                 return None
-            users.add(login)
+            users.add(login.casefold())
             continue
         if not isinstance(actor_type, str):
             return None
         kind = actor_type.replace(" ", "_").lower()
         if kind == "user":
             if _is_login(login):
-                users.add(login)
+                users.add(login.casefold())
             else:
                 uninspectable = True
         elif kind in _UNINSPECTABLE_ACTOR_TYPES:
@@ -525,7 +529,7 @@ def _parse_actor_list(container):
         login = _login_entry(entry)
         if login is None:
             return None
-        users.add(login)
+        users.add(login.casefold())
 
     teams = container["teams"]
     apps = container["apps"]

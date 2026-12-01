@@ -142,6 +142,11 @@ class BranchPermissionPassTests(unittest.TestCase):
         self.assertIsNone(check_branch_permissions(
             _protection(lock_branch=False), [], OWNER, AI))
 
+    def test_owner_bypass_matches_different_login_case(self):
+        self.assertIsNone(check_branch_permissions(
+            _protection(review_count=1, bypass_users=(OWNER.upper(),)),
+            [], OWNER, AI))
+
 
 class BranchPermissionOwnerMissingTests(unittest.TestCase):
     def test_owner_blocked_by_enforced_review_requirement(self):
@@ -289,6 +294,26 @@ class BranchPermissionAiExcessTests(unittest.TestCase):
                 OWNER,
                 AI,
             ),
+            AI_PERMISSION_EXCESSIVE,
+        )
+
+    def test_ai_bypass_matches_different_login_case(self):
+        self.assertEqual(
+            check_branch_permissions(
+                _protection(review_count=1, bypass_users=(OWNER, AI.upper())),
+                [],
+                OWNER,
+                AI,
+            ),
+            AI_PERMISSION_EXCESSIVE,
+        )
+
+    def test_ai_ruleset_bypass_matches_different_login_case(self):
+        rules = [{"type": "non_fast_forward"}]
+        rulesets = [{"bypass_actors": [_user_actor(AI.upper())]}]
+        self.assertEqual(
+            check_branch_permissions(
+                _protection(), rules, OWNER, AI, rulesets=rulesets),
             AI_PERMISSION_EXCESSIVE,
         )
 
@@ -582,6 +607,13 @@ class BranchPermissionUnverifiableTests(unittest.TestCase):
                     check_branch_permissions(_protection(), [], owner, ai),
                     GITHUB_PERMISSIONS_UNVERIFIABLE,
                 )
+
+    def test_logins_equal_ignoring_case_are_unverifiable(self):
+        self.assertEqual(
+            check_branch_permissions(
+                _protection(), [], OWNER, OWNER.upper()),
+            GITHUB_PERMISSIONS_UNVERIFIABLE,
+        )
 
 
 if __name__ == "__main__":
