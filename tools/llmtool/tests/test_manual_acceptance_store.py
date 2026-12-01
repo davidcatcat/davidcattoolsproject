@@ -412,6 +412,8 @@ class ManualAcceptanceStoreTest(unittest.TestCase):
 
         def fake_fstat(fd):
             st = real_fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return st
             return os.stat_result(
                 (
                     st.st_mode,
