@@ -38,6 +38,13 @@ newest idle note of those routes under ``idle_route_notes`` (idle_route_notes,
 present only when there is one). Neither is a completion event or acknowledged.
 A wait also returns when an idle route has no valid note; each route is
 reminded at most once per 30 minutes, which only read and wait record.
+
+#3195: ``task inbox`` read and wait also report, under ``pm_needed`` (present only
+when there is one), each Developer route with the Tasks that need a PM action
+(idle_route_reminder.pm_needed). A Task needs the PM unless its next step is in
+that module's list of automatic or already-running steps. An idle route with such
+a Task stays due for a reminder even when a valid idle note exists, under the same
+30-minute limit. ``pm_needed`` does not change ``status`` and is not an event.
 """
 
 import contextlib
@@ -49,7 +56,7 @@ import stat
 import time
 from pathlib import Path
 
-from . import idle_route_notes
+from . import idle_route_notes, idle_route_reminder
 from .errors import LLMToolError
 from .store_fingerprint import fingerprint_directory
 from .task_index import TaskStatusIndex, record_key
@@ -786,6 +793,12 @@ def _inbox(store, session_key, *, reconcile):
     routes_code = None if routes is None else routes.get('error_code')
     # A stale run is an open Developer record the PM must close.
     routes_attention = bool(routes is not None and routes.get('stale_runs'))
+    # #3195: the Tasks that need the PM. None (doubt) shows nothing here: the
+    # route view of the same unreadable scan already carries its error code.
+    needs = (idle_route_reminder.pm_needed(
+        store, unreadable_records=bool(unreadable or store_code)) if reconcile else None)
+    if needs and routes is not None:
+        reminded = list(reminded) + _remind_pm_needed(store, routes, needs, reminded)
     view = _Inbox(
         {'pm_session_id': session_key,
          'status': ('ATTENTION' if blocked or unreadable or unclaimed or assignments_code
@@ -797,9 +810,56 @@ def _inbox(store, session_key, *, reconcile):
          **({'store_error_code': store_code} if store_code else {}),
          **({'assignments_error_code': assignments_code} if assignments_code else {}),
          **({'developer_routes': routes} if reconcile else {'pending': pending}),
-         **({'idle_route_notes': notes} if notes else {})})
+         **({'idle_route_notes': notes} if notes else {}),
+         **({'pm_needed': [{'worker': route, 'task_ids': task_ids}
+                           for route, task_ids in needs.items()]} if needs else {})})
     view.idle_reminders = tuple(reminded)
     return view
+
+
+def _remind_pm_needed(store, routes, needs, reminded):
+    """Remind idle routes that hold a PM-needed Task, valid idle note or not (#3195).
+
+    ``routes`` is the route view of this read and ``reminded`` the routes it
+    already reminded. The same stored reminder time and 30-minute limit as
+    idle_route_notes apply, so a route is reminded once per limit, never twice.
+    Returns the routes whose reminder time this call stored; a failed write
+    reminds nobody. A busy, excused or unknown route is never reminded.
+    """
+    wanted = [route for route in routes.get('idle', ())
+              if route in needs and route not in reminded]
+    if not wanted or routes.get('error_code'):
+        return []
+    stamped = []
+
+    def change(data):
+        now = idle_route_notes._now()
+        for route in wanted:
+            if not idle_route_notes._limited(data['reminders'].get(route), now):
+                data['reminders'][route] = now.strftime(idle_route_notes._UTC_SECONDS)
+                stamped.append(route)
+        return bool(stamped)
+
+    try:
+        idle_route_notes._update(store, change)
+    except Exception:
+        return []
+    return stamped
+
+
+def _pm_needed_due(store, routes):
+    """True when an idle route with a PM-needed Task may be reminded now; writes nothing."""
+    needs = idle_route_reminder.pm_needed(store)
+    wanted = [route for route in routes.get('idle', ()) if needs and route in needs]
+    if not wanted or routes.get('error_code'):
+        return False
+    try:
+        reminders = idle_route_notes._load(store)['reminders']
+        now = idle_route_notes._now()
+        return any(not idle_route_notes._limited(reminders.get(route), now)
+                   for route in wanted)
+    except Exception:
+        return False
 
 
 def _developer_assignments(store, session_key):
@@ -1043,7 +1103,8 @@ def _developer_routes_changed(store, last_inbox):
     if last is None:
         return False
     routes, notes, due = idle_route_notes.pending(store)
-    return bool(due) or routes != last or notes != last_inbox.get('idle_route_notes', [])
+    return (bool(due) or routes != last or notes != last_inbox.get('idle_route_notes', [])
+            or _pm_needed_due(store, routes))
 
 
 def _wake_snapshot(inbox):
@@ -1066,10 +1127,17 @@ def _wake_snapshot(inbox):
     for entry in inbox.get('unclaimed_assignments', []):
         if type(entry) is dict and type(entry.get('assignment_id')) is str:
             unclaimed.add(entry['assignment_id'])
+    pm_needed = set()
+    for entry in inbox.get('pm_needed', []):
+        if type(entry) is dict and type(entry.get('worker')) is str:
+            for task_id in entry.get('task_ids', []):
+                if type(task_id) is str:
+                    pm_needed.add((entry['worker'], task_id))
     return {
         'event_ids': {event['event_id'] for event in inbox.get('events', [])
                       if type(event) is dict and type(event.get('event_id')) is str},
         'blocked': blocked,
+        'pm_needed': pm_needed,
         'stale': stale,
         'unclaimed': unclaimed,
         'idle': set(routes.get('idle', ())),
@@ -1105,6 +1173,11 @@ def _wake_reason(baseline, previous, snapshot):
         snapshot['notes'].get(worker) is not True)
     if invalid_notes:
         return {'kind': 'IDLE_ROUTE_NOTE_INVALID', 'worker': invalid_notes[0]}
+    # #3195: last, so a route that became idle keeps its own reason.
+    new_pm_needed = snapshot['pm_needed'] - baseline['pm_needed']
+    if new_pm_needed:
+        worker, task_id = sorted(new_pm_needed)[0]
+        return {'kind': 'PM_NEEDED', 'worker': worker, 'task_id': task_id}
     return None
 
 
@@ -1118,8 +1191,10 @@ def wait_inbox(store, session_key, *, wait=False, timeout=DEFAULT_WAIT_SECONDS,
     entries, stale runs, idle routes and unclaimed assignments do not wake the
     wait, and it returns only for a new event ID, a newly blocked entry, a stale
     run not listed at the start, a newly unclaimed assignment, a route that
-    became idle or an idle route whose note became invalid, or the timeout.
-    Every unacknowledged event is still returned; ``wake_reason`` names the item.
+    became idle or an idle route whose note became invalid, a Task that needs a
+    PM action (#3195, ``pm_needed``) and was not listed at the start, or the
+    timeout. Every unacknowledged event is still returned; ``wake_reason`` names
+    the item.
     """
     if type(timeout) is not int or not 0 <= timeout <= MAX_WAIT_SECONDS:
         raise LLMToolError('inbox timeout must be 0 to %d seconds' % MAX_WAIT_SECONDS)
