@@ -46,6 +46,7 @@ def _trust(project_id, slug, target_branch):
             "merge": False,
         },
         "ci_trust": None,
+        "checks": [],
         "tools": {"git": None, "gh_path": None, "lsof": None},
     }
 
