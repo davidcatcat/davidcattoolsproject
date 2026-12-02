@@ -1152,6 +1152,36 @@ def _undelegated_head_claim(store, attempts, pr_number, head):
     return live[0]
 
 
+def _stale_retry_head_claim(store, attempts, pr_number, head, version):
+    """#3232: the one DISPATCHED claim of this head, from an older verdict, to retry.
+
+    A repair whose run ended without a change (BLOCKED, UNAVAILABLE or
+    OUTPUT_REJECTED) is retried by a manual repair of the same verdict (#2974).
+    When a newer formal verdict was posted on the same, unchanged head, the
+    version-keyed lookup no longer finds that claim, #2971 admits only CLAIMED
+    claims, and the head was refused REPAIR_HEAD_ALREADY_CLAIMED with no legal
+    command. Returning the claim lets the caller retry it exactly as #2974
+    does: the old claim becomes FAILED and a new counted claim carries the
+    newer verdict.
+
+    None unless the head holds exactly one live claim in this family, it is
+    DISPATCHED, its version is an int older than ``version``, and its repair
+    Task is read and ended without a change. Nothing here writes.
+    """
+    live = [claim for claim in attempts
+            if type(claim) is dict and claim.get('pr') == pr_number and
+            claim.get('head_sha') == head and
+            claim.get('state') in _LIVE_CLAIM_STATES]
+    if len(live) != 1 or live[0].get('state') != 'DISPATCHED':
+        return None
+    claim_version = live[0].get('version')
+    if type(claim_version) is not int or type(version) is not int or claim_version >= version:
+        return None
+    if not _repair_retry_admitted(store, live[0]):
+        return None
+    return live[0]
+
+
 def _claim_bound_packet(task, claim, newer_body, *, executor_task, pr_number, github_get):
     """#2971: the packet of the verdict an undelegated claim is bound to, or refuse.
 
@@ -1444,6 +1474,14 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         # on the REPAIR_RETRY path.
         retry_claim = existing
         retry_claim_id = existing.get('repair_task_id')
+    if (retry_claim is None and not auto and not test_failure and existing is None and
+            packet_version != 0):
+        # #3232: the same retry when a newer verdict was posted on the unchanged head.
+        stale = _stale_retry_head_claim(store, attempts, pr_number,
+                                        packet['failed_head'], packet_version)
+        if stale is not None:
+            retry_claim = stale
+            retry_claim_id = stale.get('repair_task_id')
     if existing is not None and existing is not retry_claim:
         # #2438: an already-counted direct repair can continue on a replacement
         # assignment. The delegate serializes the old controller and handoff,
