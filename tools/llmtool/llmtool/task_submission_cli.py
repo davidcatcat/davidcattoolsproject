@@ -2176,6 +2176,27 @@ def _review_original_task(store, task, task_id, executor_task):
     return [(original_id, record) for _, original_id, record in candidates]
 
 
+def _review_write_paths_line(task):
+    """Return the reviewed Task's authorized write paths as one data line (#3201).
+
+    The list is the one the PM assignment recorded on the Task's Developer
+    binding. When it is absent, malformed (not a list of distinct non-empty
+    text entries) or too large, the line says UNKNOWN.
+    A path the text screen refuses is not converted to UNKNOWN: the LLMToolError
+    propagates and the caller refuses the prompt.
+    """
+    developer = task.get('developer') if type(task) is dict else None
+    paths = developer.get('write_paths') if type(developer) is dict else None
+    unknown = 'Authorized write paths: UNKNOWN'
+    if (type(paths) is not list or not 1 <= len(paths) <= DEVELOPER_TASK_MAX_PATHS or
+            not all(type(path) is str and path.strip() for path in paths) or
+            len(set(paths)) != len(paths)):
+        return unknown
+    for path in paths:
+        _screen_text(path, RESPONSE_LIMIT)
+    return 'Authorized write paths: ' + json.dumps(paths, ensure_ascii=True)
+
+
 def run_task_review_prompt(args, *, store=None):
     """Print a read-only Reviewer prompt only for one exact, mutually bound HEAD."""
     store = TaskStore() if store is None else store
@@ -2363,6 +2384,11 @@ def run_task_review_prompt(args, *, store=None):
     lines.extend(
         f'{index}. {json.dumps(item, ensure_ascii=True)}'
         for index, item in enumerate(pm_assignment['acceptance'], 1))
+    try:
+        write_paths_line = _review_write_paths_line(task)
+    except LLMToolError:
+        refuse('REVIEW_PROMPT_CONTRACT_MISSING')
+    lines.append(write_paths_line)
     if reviewer_actor in ('Codex', 'AGY'):
         lines.extend((
             '<<< END PM TASK CONTRACT DATA >>>',
