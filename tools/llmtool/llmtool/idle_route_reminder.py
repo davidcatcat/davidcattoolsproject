@@ -60,7 +60,9 @@ record. The D6 head and the pull request are taken from what the record says
 one of these stops needs the PM, attributed to its Developer route:
 DEVELOPER_ATTENTION, DEVELOPER_START_FAILED, REPAIR_OUTCOME_UNKNOWN,
 REVIEW_UNUSABLE_STOPPED, REVIEW_NO_CODE_FINDING, REVIEWER_ATTENTION and
-REVIEW_NOT_POSTED (reported as REVIEW_RESULT_REFUSED). A review repair step
+REVIEW_NOT_POSTED (reported as REVIEW_RESULT_REFUSED). RECORD_REVIEW_RESULT is
+reported the same way: task advance refuses it as REVIEW_NOT_POSTED when the
+verdict cannot be posted, which records alone cannot rule out. A review repair step
 (REPAIR_REVIEW or REPAIR_RETRY on a head that has a review claim) needs the PM
 (REVIEW_REPAIR_PM_REQUIRED) unless the chain holds no review repair claim yet,
 because an automatic review repair is refused once one exists. A repair that is
@@ -70,7 +72,7 @@ pending or dispatching is running and is left to ``stale_runs``.
 Doubt is never "no PM action". These count as needing the PM: a review rerun
 whose eligibility needs a GitHub read (REVIEW_UNUSABLE_STOPPED with reason
 REVIEW_RERUN_UNDECIDABLE, or a fixed REVIEW_RERUN_* refusal reason), more than
-one review claim on one PR head, finished or live, a stored refusal apart
+one review claim on one PR head, finished, live or a stored refusal
 (REVIEW_CLAIMS_AMBIGUOUS), a record that
 cannot be read (PM_NEEDED_RECORD_UNREADABLE), a live repair claim whose repair
 Task cannot be read (REPAIR_TASK_RECORD_UNAVAILABLE), a repair chain in doubt
@@ -127,6 +129,10 @@ _PM_STEP_CODES = {
     'REVIEW_NO_CODE_FINDING': 'REVIEW_NO_CODE_FINDING',
     'REVIEWER_ATTENTION': 'REVIEWER_ATTENTION',
     'REVIEW_NOT_POSTED': 'REVIEW_RESULT_REFUSED',
+    # Task advance records the result itself, but it refuses with REVIEW_NOT_POSTED
+    # when the verdict cannot be posted. With records alone that is undecidable,
+    # so a Task waiting to record a review result counts as needing the PM.
+    'RECORD_REVIEW_RESULT': 'REVIEW_RESULT_REFUSED',
 }
 _LIVE_REPAIR_CLAIM_STATES = ('CLAIMED', 'DISPATCHED', 'UNKNOWN')
 _HEX40 = re.compile(r'[0-9a-f]{40}')
@@ -356,19 +362,16 @@ def _related(view, record):
 def _claims_ambiguous(record, number, head):
     """True when more than one review claim stands on one PR head.
 
-    A claim counts whatever its state (CLAIMED, DISPATCHED, COMPLETED or an
-    UNKNOWN that may still be running), so two finished claims are as much in
-    doubt as two live ones. Only a stored fixed-word refusal (UNKNOWN with a
-    failure_reason) ended with nothing posted and is left out, so the one
-    bounded rerun of a refused review is not counted against itself.
+    A claim counts whatever its state (CLAIMED, DISPATCHED, COMPLETED, a stored
+    fixed-word refusal or an UNKNOWN that may still be running), so a refused
+    claim followed by a completed one is as much in doubt as two live ones. A
+    single refused claim is one claim and is judged by the rerun stop.
     """
     from . import task_advance
     return sum(
         1 for claim in task_advance._non_ruling_claims(record)
         if type(claim) is dict and claim.get('pr') == number and
-        claim.get('head_sha') == head and
-        not (claim.get('state') == 'UNKNOWN' and
-             task_advance._failure_reason(claim.get('failure_reason')) is not None)) > 1
+        claim.get('head_sha') == head) > 1
 
 
 def _repair_stop(view, record, d6, pr):

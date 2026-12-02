@@ -125,11 +125,35 @@ class StopTests(unittest.TestCase):
             _claim('UNKNOWN', 1, failure_reason=reason),
             _claim('UNKNOWN', 2, failure_reason=reason)])
         found = _derive((task_id, record), decide=_fake('REVIEW_UNUSABLE_STOPPED'))
-        self.assertEqual([item['code'] for item in found], ['REVIEW_UNUSABLE_STOPPED'])
+        self.assertEqual([item['code'] for item in found], ['REVIEW_CLAIMS_AMBIGUOUS'])
+
+    def test_a_task_waiting_to_record_a_review_result_needs_the_pm(self):
+        # Task advance records the result itself but refuses it when the verdict
+        # cannot be posted; with records alone that is undecidable, so it is
+        # reported, never dropped.
+        task_id, record = _task()
+        self.assertEqual(
+            _derive((task_id, record), decide=_fake('RECORD_REVIEW_RESULT')),
+            [_entry(task_id, 'REVIEW_RESULT_REFUSED')])
+
+    def test_the_real_decision_to_record_a_result_is_reported_as_refusable(self):
+        # A review claim that finished with no reviewer event recorded: the real
+        # decision answers RECORD_REVIEW_RESULT.
+        for state in ('DISPATCHED', 'COMPLETED'):
+            with self.subTest(state=state):
+                task_id, record = _task(review_dispatch_claim=[_claim(state)])
+                self.assertEqual(_derive((task_id, record)),
+                                 [_entry(task_id, 'REVIEW_RESULT_REFUSED')])
+
+    def test_a_result_recorded_by_a_reviewer_event_is_not_reported_as_refusable(self):
+        task_id, record = _task(review_dispatch_claim=[_claim()],
+                                completion_events=[_event('REVIEW_PASS')])
+        self.assertNotIn('REVIEW_RESULT_REFUSED',
+                         [item['code'] for item in _derive((task_id, record))])
 
     def test_steps_that_task_advance_takes_itself_are_not_reported(self):
         for step in ('PUBLISH', 'WAITING_REPAIR', 'DISPATCH_REVIEW', 'RUN_REMOTE_TEST',
-                     'RECORD_REVIEW_RESULT', 'RUN_TASK_COMPLETE', 'READY_FOR_INTEGRATION',
+                     'RUN_TASK_COMPLETE', 'READY_FOR_INTEGRATION',
                      'WAITING_OWNER', 'SOME_OTHER_STEP'):
             with self.subTest(step=step):
                 self.assertEqual(_derive(_task(), decide=_fake(step)), [])
@@ -272,15 +296,28 @@ class UndecidableTests(unittest.TestCase):
                 self.assertEqual(_derive((task_id, record)),
                                  [_entry(task_id, 'REVIEW_CLAIMS_AMBIGUOUS')])
 
-    def test_one_claim_per_head_is_decided_and_a_stored_refusal_is_not_counted(self):
+    def test_a_refused_claim_followed_by_another_claim_on_one_head_needs_the_pm(self):
+        reason = sorted(review_dispatch.REVIEW_FAILURE_REASONS)[0]
+        for state in ('COMPLETED', 'DISPATCHED', 'CLAIMED'):
+            with self.subTest(state=state):
+                task_id, record = _task(review_dispatch_claim=[
+                    _claim('UNKNOWN', 1, failure_reason=reason), _claim(state, 2)])
+                self.assertEqual(_derive((task_id, record)),
+                                 [_entry(task_id, 'REVIEW_CLAIMS_AMBIGUOUS')])
+
+    def test_one_claim_on_the_head_is_not_ambiguous(self):
+        # A claim on an older head does not count against the current head.
+        task_id, record = _task(review_dispatch_claim=[
+            _claim('COMPLETED', 1, head=OLD_HEAD),
+            _claim('COMPLETED', 2, head=HEAD, version=2)],
+            completion_events=[_event('REVIEW_PASS', version=2)])
+        self.assertNotIn('REVIEW_CLAIMS_AMBIGUOUS',
+                         [item['code'] for item in _derive((task_id, record))])
         reason = sorted(review_dispatch.REVIEW_FAILURE_REASONS)[0]
         task_id, record = _task(review_dispatch_claim=[
-            _claim('COMPLETED', 1, head=OLD_HEAD), _claim('COMPLETED', 2)])
-        self.assertEqual(_derive((task_id, record)), [])
-        task_id, record = _task(review_dispatch_claim=[
-            _claim('UNKNOWN', 1, failure_reason=reason), _claim('COMPLETED', 2)])
-        found = _derive((task_id, record))
-        self.assertNotIn('REVIEW_CLAIMS_AMBIGUOUS', [item['code'] for item in found])
+            _claim('UNKNOWN', 1, failure_reason=reason)])
+        self.assertNotIn('REVIEW_CLAIMS_AMBIGUOUS',
+                         [item['code'] for item in _derive((task_id, record))])
 
     def test_an_unreadable_record_needs_the_pm_and_has_no_route(self):
         unreadable = uuid.uuid4().hex
