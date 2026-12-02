@@ -179,7 +179,7 @@ class DispatchRecordTests(_Case):
         args = SimpleNamespace(
             task_id=TASK, provider='opencode', mode='proposal', background=False,
             pm_session=None, owner_ref=None, executor_task='executor-d6',
-            selection_source='PM', timeout=None, read_path=['source.py'],
+            selection_source='PM', timeout=600, read_path=['source.py'],
             write_path=['source.py'], acceptance=['source changes'],
             egress_basis='Task authorized source files only.')
         registration = SimpleNamespace(
@@ -194,7 +194,7 @@ class DispatchRecordTests(_Case):
             '_assignment_paths': (['source.py'], ['source.py']),
             '_validate_delegate_workflow_grants': None,
             '_opencode_developer_prompt': 'bounded task prompt',
-            '_opencode_developer_profile': ('fixture-model', 3),
+            '_opencode_developer_profile': ('fixture-model', 600),
             '_developer_card_prefix': ('', 'd' * 64),
             '_remote_receipt_test_policy': None, '_direct_result_callback': None,
         }
