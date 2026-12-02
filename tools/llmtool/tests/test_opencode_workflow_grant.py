@@ -163,7 +163,7 @@ class OpenCodeWorkflowGrantTests(unittest.TestCase):
                 root=self.root, read_paths=read_paths, write_paths=write_paths,
                 prompt='bounded task prompt', prelaunch_validate=lambda: True,
                 dispatch_store=_Store(), dispatch_task_id='a' * 32,
-                timeout_seconds=60, executable=str(self.cli),
+                timeout_seconds=600, executable=str(self.cli),
                 workflow_grant_base_commit=base_commit,
                 workflow_grant_issue=issue)
 
@@ -224,7 +224,7 @@ class OpenCodeWorkflowGrantTests(unittest.TestCase):
             task_id=task['task_id'], provider='opencode', selection_source='PM',
             executor_task='executor-task-1', read_path=list(read_paths),
             write_path=list(write_paths), acceptance=['bounded'],
-            egress_basis='Owner approved synthetic workflow scope', timeout=60)
+            egress_basis='Owner approved synthetic workflow scope', timeout=600)
         with patch.object(task_submission_cli, '_delegate_d6_binding',
                           return_value=(registration, snapshot)), \
                 patch.object(task_submission_cli.task_completion, 'bind_executor_task',
@@ -237,7 +237,7 @@ class OpenCodeWorkflowGrantTests(unittest.TestCase):
                              return_value=('', 'd' * 64)), \
                 patch.object(task_submission_cli, '_opencode_developer_profile',
                              return_value=(
-                                 task_submission_cli.opencode_direct_developer.MODEL, 60)), \
+                                 task_submission_cli.opencode_direct_developer.MODEL, 600)), \
                 patch.object(task_submission_cli, '_bootstrap_registered_d6'), \
                 patch.object(task_submission_cli, '_refresh_d6_binding_after_bootstrap',
                              return_value=registration), \
@@ -251,7 +251,7 @@ class OpenCodeWorkflowGrantTests(unittest.TestCase):
                 patch.object(task_submission_cli.worker_dispatch, 'authorize_dispatch'), \
                 patch.object(task_submission_cli, '_check_delegate_repair_cap'), \
                 patch.object(task_submission_cli, '_delegate_timeout',
-                             return_value=60), \
+                             return_value=600), \
                 patch.object(task_submission_cli, '_auto_direct_replacement',
                              new=lambda args, _store: args), \
                 patch.object(task_submission_cli, '_with_quota_observation',
