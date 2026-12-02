@@ -16,7 +16,7 @@ from io import StringIO
 from unittest.mock import patch
 
 from llmtool import active_pm_inbox, idle_route_notes, idle_route_reminder
-from llmtool import task_advance, task_submission_cli
+from llmtool import lineage_counts, review_repair, task_advance, task_submission_cli
 from llmtool.errors import LLMToolError
 import test_idle_route_notes as notes_fixture
 import test_idle_route_reminder as fixture
@@ -429,6 +429,228 @@ class RealDecisionTests(fixture._Case, unittest.TestCase):
             self.assertEqual(decide.call_count, 1)
             self.assertEqual(self._needed(), first)
             self.assertEqual(decide.call_count, 2)
+
+
+DIGEST = 'd' * 64
+OTHER_HEAD = 'e' * 40
+REPAIR_STOP = 'REVIEW_REPAIR_PM_REQUIRED'
+REFUSED = 'RECORD_REVIEW_RESULT_REFUSED'
+
+
+class _StoredCase(fixture._Case, unittest.TestCase):
+    """The real decision on synthetic records written straight into the store."""
+
+    fake_pm_decision = False
+
+    def _needed(self, **options):
+        return idle_route_reminder.pm_needed(self.store, **options)
+
+    def _write(self, **fields):
+        task_id = uuid.uuid4().hex
+        value = {'task_id': task_id,
+                 'developer': {'provider_profile': 'codex', 'state': 'DEVELOPER_RESPONDED',
+                               'assignment_id': uuid.uuid4().hex,
+                               'created_at': '2026-11-01T00:00:00Z'},
+                 'published_pr': {'pr': 7, 'head_sha': HEAD}}
+        value.update(fields)
+        path = self.store.root / (task_id + '.json')
+        path.write_text(json.dumps(value), encoding='utf-8')
+        os.chmod(path, 0o600)
+        return task_id
+
+    def _snapshot(self):
+        return {str(path.relative_to(self.base)): path.read_bytes()
+                for path in sorted(self.base.rglob('*')) if path.is_file()}
+
+
+class ReviewRepairStopTests(_StoredCase):
+    """F1: the repair dispatcher's stop for the PM, read from stored claims."""
+
+    def _claim(self, state='FAILED', head=HEAD, **fields):
+        return dict({'repair_task_id': uuid.uuid4().hex, 'state': state, 'pr': 7,
+                     'head_sha': head, 'version': 1, 'attempt': 1, 'family': 'pr-7'},
+                    **fields)
+
+    def _failed_review(self, claims, **fields):
+        """A Task whose reviewer failed the PR head, with these repair claims."""
+        return self._write(
+            review_dispatch_claim=[{'pr': 7, 'head_sha': HEAD, 'version': 1,
+                                    'state': 'COMPLETED'}],
+            completion_events=[{'source': 'REVIEWER', 'source_sha': HEAD, 'version': 1,
+                                'outcome': 'REVIEW_FAIL', 'findings_count': 2}],
+            review_repair_claims=claims, **fields)
+
+    def _stop(self, task_id):
+        return {'task_id': task_id, 'code': REPAIR_STOP}
+
+    def test_a_first_repair_is_left_to_task_advance(self):
+        self._failed_review([])
+        self.assertEqual(self._needed(), {})
+
+    def test_a_repair_after_a_spent_one_needs_the_pm(self):
+        task_id = self._failed_review([self._claim('FAILED')])
+        self.assertEqual(self._needed(), {CODEX: [self._stop(task_id)]})
+
+    def test_a_repair_after_a_spent_one_on_another_head_needs_the_pm(self):
+        task_id = self._failed_review([self._claim('FAILED', head=OTHER_HEAD)])
+        self.assertEqual(self._needed(), {CODEX: [self._stop(task_id)]})
+
+    def test_a_retry_of_a_dispatched_repair_needs_the_pm(self):
+        repair_id, _developer = self._pending_task('codex', session=self.other_session)
+        task_id = self._failed_review([self._claim('DISPATCHED', repair_task_id=repair_id)])
+        # The repair Task is read as ended without a usable change: advance would
+        # retry it, and the dispatcher refuses an automatic retry.
+        with patch.object(task_advance, 'derive_repair_state', return_value='UNAVAILABLE'):
+            self.assertEqual(self._needed(), {CODEX: [self._stop(task_id)]})
+
+    def test_the_replay_of_the_only_live_claim_is_left_to_task_advance(self):
+        self._failed_review([self._claim('CLAIMED')])
+        self.assertEqual(self._needed(), {})
+
+    def test_a_replay_with_another_claim_in_the_chain_needs_the_pm(self):
+        task_id = self._failed_review([self._claim('FAILED', head=OTHER_HEAD),
+                                       self._claim('CLAIMED')])
+        self.assertEqual(self._needed(), {CODEX: [self._stop(task_id)]})
+
+    def test_an_ec2_family_claim_is_not_a_review_repair(self):
+        self._failed_review([self._claim('FAILED', family='pr-7-ec2')])
+        self.assertEqual(self._needed(), {})
+
+    def test_a_chain_in_doubt_counts_as_used(self):
+        # The Task continues a Task that does not exist: the count is UNKNOWN.
+        task_id = self._failed_review([], continues='f' * 32)
+        self.assertEqual(self._needed(), {CODEX: [self._stop(task_id)]})
+
+    def test_a_count_from_the_rest_of_the_chain_is_used(self):
+        task_id = self._failed_review([self._claim('CLAIMED')])
+        for count, expected in ((1, {}), (2, {CODEX: [self._stop(task_id)]}),
+                                (lineage_counts.UNKNOWN, {CODEX: [self._stop(task_id)]})):
+            with self.subTest(count=count):
+                with patch.object(lineage_counts, 'chain_review_repairs',
+                                  return_value=count):
+                    self.assertEqual(self._needed(), expected)
+
+    def test_the_answer_is_not_reused_for_a_change_outside_the_task(self):
+        task_id = self._failed_review([self._claim('CLAIMED')])
+        with patch.object(lineage_counts, 'chain_review_repairs', side_effect=[1, 2]):
+            self.assertEqual(self._needed(), {})
+            # No record changed, yet the chain count did: the Task is judged again.
+            self.assertEqual(self._needed(), {CODEX: [self._stop(task_id)]})
+
+    def test_the_dispatcher_is_not_called_and_nothing_is_claimed_or_written(self):
+        # One Task only: the chain count reads every other Task with a validated read.
+        task_id = self._failed_review([self._claim('FAILED')])
+        before = self._snapshot()
+        with patch.object(review_repair, 'repair_review',
+                          side_effect=AssertionError('dispatcher called')) as dispatcher, \
+                patch.object(lineage_counts, 'acquire_chain_lock',
+                             side_effect=AssertionError('chain lock taken')) as lock:
+            needed = self._needed()
+        self.assertEqual(needed, {CODEX: [self._stop(task_id)]})
+        dispatcher.assert_not_called()
+        lock.assert_not_called()
+        self.assertEqual(self._snapshot(), before)
+
+    def test_an_unknown_repair_outcome_is_reported_by_the_real_decision(self):
+        repair_id, _developer = self._pending_task('codex', session=self.other_session)
+        task_id = self._failed_review([self._claim('DISPATCHED', repair_task_id=repair_id)])
+        with patch.object(task_advance, 'derive_repair_state', return_value='UNKNOWN'):
+            self.assertEqual(self._needed(), {CODEX: [
+                {'task_id': task_id, 'code': 'REPAIR_OUTCOME_UNKNOWN'}]})
+
+
+class StoredReviewRefusalTests(_StoredCase):
+    """F2: a refused review, from the stored claim and its refusal receipt only."""
+
+    def setUp(self):
+        super().setUp()
+        # Every head here passed its remote test, so a refused review is re-run.
+        patcher = patch.object(task_advance, '_remote_test_status',
+                               return_value=('PASS', None, None))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _claim(self, **fields):
+        return dict({'pr': 7, 'head_sha': HEAD, 'version': 1, 'state': 'UNKNOWN',
+                     'failure_reason': 'VERDICT_NOT_JSON',
+                     'reviewer_task': 'synthetic-reviewer'}, **fields)
+
+    def _receipt(self, task_id, claim, **fields):
+        directory = self.store.root.parent / 'review-refusals'
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = directory / ('%s-%s-%s.json' % (task_id, claim['head_sha'], claim['version']))
+        path.write_text(json.dumps(dict({
+            'task_id': task_id, 'pr': claim['pr'], 'head': claim['head_sha'],
+            'version': claim['version'], 'reviewer_task': claim['reviewer_task'],
+            'not_a_verdict': True, 'failure_reason': claim['failure_reason'],
+            'contract_digest': DIGEST}, **fields)), encoding='utf-8')
+        os.chmod(path, 0o600)
+
+    def _refused(self, *, receipt=True, receipt_fields=None, claim_fields=None, digest=DIGEST):
+        """A Task whose one review claim was refused (UNKNOWN with a failure reason)."""
+        claim = self._claim(**(claim_fields or {}))
+        task_id = self._write(review_dispatch_claim=[claim],
+                              task_binding={'contract_digest': digest})
+        if receipt:
+            self._receipt(task_id, claim, **(receipt_fields or {}))
+        return task_id
+
+    def _refusal(self, task_id):
+        return {CODEX: [{'task_id': task_id, 'code': REFUSED}]}
+
+    def test_a_refusal_the_receipt_lets_task_advance_re_run_is_not_listed(self):
+        self._refused()
+        self.assertEqual(self._needed(), {})
+
+    def test_a_refusal_without_a_receipt_needs_the_pm(self):
+        self.assertEqual(self._needed(), {})
+        task_id = self._refused(receipt=False)
+        self.assertEqual(self._needed(), self._refusal(task_id))
+
+    def test_a_refusal_that_was_already_re_run_needs_the_pm(self):
+        for label, fields in (('rerun', {'rerun': {'version': 2}}),
+                              ('automatic', {'automatic_rerun': True})):
+            with self.subTest(label=label):
+                task_id = self._refused(receipt_fields=fields)
+                self.assertEqual(self._needed(), self._refusal(task_id))
+                os.unlink(self.store.root / (task_id + '.json'))
+
+    def test_a_refusal_bound_to_another_contract_needs_the_pm(self):
+        task_id = self._refused(digest='a' * 64)
+        self.assertEqual(self._needed(), self._refusal(task_id))
+
+    def test_a_refusal_whose_reviewer_may_still_run_needs_the_pm(self):
+        task_id = self._refused(claim_fields={'native_session_id': 'synthetic-session'})
+        self.assertEqual(self._needed(), self._refusal(task_id))
+
+    def test_a_second_claim_on_the_head_is_an_unusable_review(self):
+        older = self._claim(version=1)
+        newer = self._claim(version=2)
+        task_id = self._write(review_dispatch_claim=[older, newer],
+                              task_binding={'contract_digest': DIGEST})
+        self.assertEqual(self._needed(), {CODEX: [
+            {'task_id': task_id, 'code': 'REVIEW_UNUSABLE_STOPPED'}]})
+
+    def test_no_github_read_is_made_and_nothing_is_written(self):
+        self._refused(receipt=False)
+        before = self._snapshot()
+        with patch.object(task_advance, '_review_refusal_rerun',
+                          wraps=task_advance._review_refusal_rerun) as check:
+            self.assertEqual(len(self._needed()[CODEX]), 1)
+        github_get = check.call_args.args[5]
+        with self.assertRaises(OSError):
+            github_get('issues/7/comments?per_page=100')
+        self.assertEqual(self._snapshot(), before)
+
+    def test_the_idle_note_is_refused_for_such_a_refusal(self):
+        task_id = self._refused(receipt=False)
+        with self.assertRaises(LLMToolError) as raised:
+            idle_route_notes.record(self.store, route=CODEX, kind='NO_ELIGIBLE_WORK',
+                                    reason='Synthetic reason.')
+        self.assertEqual(raised.exception.idle_note_code, 'IDLE_NOTE_PM_NEEDED')
+        self.assertEqual(raised.exception.idle_note_tasks,
+                         [{'task_id': task_id, 'code': REFUSED}])
+        self.assertFalse((self.store.root / idle_route_notes.NOTES_NAME).exists())
 
 
 if __name__ == '__main__':

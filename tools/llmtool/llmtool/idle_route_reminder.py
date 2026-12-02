@@ -96,6 +96,8 @@ REVIEW_RESULT_REFUSED = 'RECORD_REVIEW_RESULT_REFUSED'
 RECORD_UNAVAILABLE = 'TASK_RECORD_UNAVAILABLE'
 DECISION_UNAVAILABLE = 'TASK_DECISION_UNAVAILABLE'
 _PM_MEMO = '_pm_needed_memo'
+# Stored repair claim states that keep a repair live (review_repair._LIVE_CLAIM_STATES).
+_LIVE_REPAIR_CLAIMS = ('CLAIMED', 'DISPATCHED', 'UNKNOWN')
 _HEX40 = re.compile(r'[0-9a-f]{40}')
 # Lineage states after which task advance takes no further step.
 _FINISHED_LINEAGE = frozenset(('CLOSED', 'DROPPED'))
@@ -453,8 +455,88 @@ def _finished(record):
             (type(line) is dict and line.get('state') in _FINISHED_LINEAGE))
 
 
+def _no_github(_path):
+    """The GitHub reader handed to task advance's stored-refusal check: it never reads."""
+    raise OSError('the idle reminder reads no GitHub')
+
+
+def _repair_claim_family(claim):
+    """The family of a stored repair claim, as review_repair names it."""
+    return claim.get('family', 'pr-%s' % (claim.get('pr'),))
+
+
+def _repair_stops_for_pm(store, record, step, number, head):
+    """True when the review repair dispatcher would stop this Task for the PM (F1).
+
+    Reproduces, from the stored repair claims and the chain's review repair
+    count alone, the conditions under which ``review_repair.repair_review`` with
+    ``auto=True`` refuses ``REVIEW_REPAIR_PM_REQUIRED``. Nothing is claimed,
+    locked, written or dispatched, and ``review_repair`` is not called.
+
+    - the chain count (``lineage_counts.chain_review_repairs``: the Task, its
+      predecessors and successors, every PR family except ``-ec2``) is in doubt:
+      the dispatcher treats a count in doubt as used;
+    - the step is a repair retry: the retried claim is itself counted, so the
+      count is never 0;
+    - the step is a new repair and the count is not 0, unless the head already
+      holds one live claim of this Task's own PR family (CLAIMED, DISPATCHED or
+      UNKNOWN) and it is the only review repair of the whole chain: the
+      dispatcher then replays that claim instead of spending another repair.
+
+    Assumed, because the review packet is not read: a live claim of this head
+    is the claim the dispatcher would replay. A replay of a direct-route claim
+    whose dispatch boundary is still PREPARED is not exempted here, so such a
+    Task is listed (the cautious side).
+    """
+    from . import lineage_counts
+
+    try:
+        used = lineage_counts.chain_review_repairs(store, record)
+    except Exception:
+        return True
+    if type(used) is not int or isinstance(used, bool):
+        return True
+    if used == 0:
+        return False
+    if step == 'REPAIR_RETRY' or used != 1:
+        return True
+    claims = record.get('review_repair_claims')
+    family = 'pr-%s' % (number,)
+    live = [claim for claim in claims if type(claim) is dict and
+            claim.get('pr') == number and claim.get('head_sha') == head and
+            _repair_claim_family(claim) == family and
+            claim.get('state') in _LIVE_REPAIR_CLAIMS] if type(claims) is list else []
+    return len(live) != 1
+
+
+def _stored_refusal_stop(store, record, number, head, d6, pr):
+    """The fixed code when a stored review refusal cannot be re-run, else None (F2).
+
+    A review claim left UNKNOWN with a fixed failure reason is a refused
+    review: nothing was posted. Task advance re-runs it once, and only when the
+    stored signals allow it. This asks the same ``task_advance`` check, with a
+    GitHub reader that never reads, so only the signals stored in the TaskStore
+    and the refusal receipt are used: the receipt (missing or invalid), a re-run
+    already done, a changed Task contract, or an attempt that may still be live.
+    What only GitHub can show (whether a verdict was posted after all) is not
+    read: such a refusal is not listed here.
+    """
+    from . import task_advance
+
+    claim = task_advance._head_review_claim(record, number, head)
+    _version, code = task_advance._review_refusal_rerun(
+        record, claim, d6, pr, store, _no_github)
+    return code
+
+
 def _record_decision(store, record):
-    """(step, codes) that task advance would decide for this Task, from records alone.
+    """(step, codes) that task advance would decide for this Task, from records alone."""
+    step, codes, _volatile = _decide_record(store, record)
+    return step, codes
+
+
+def _decide_record(store, record):
+    """(step, codes, volatile) that task advance would decide for this Task.
 
     The same ``task_advance.decide``, ``derive_repair_state`` and
     ``unknown_repair_reason`` that task advance uses, over snapshots built from
@@ -464,12 +546,24 @@ def _record_decision(store, record):
     observed cannot show that an unknown repair left nothing behind, so an
     unknown repair outcome always stays one for the PM. A Developer run that is
     still pending or dispatching is live: nothing is due from the PM yet.
+
+    Two stops that task advance finds only while it acts are derived read-only
+    (#3195 F1, F2): a repair the dispatcher would refuse ``REVIEW_REPAIR_PM_REQUIRED``
+    (``_repair_stops_for_pm``), returned as ``STOPPED`` with that code, and a
+    stored review refusal that cannot be re-run (``_stored_refusal_stop``),
+    returned as ``RECORD_REVIEW_RESULT`` with its fixed code. A refusal of
+    ``review_result.record_review_result`` that leaves nothing stored in the
+    TaskStore is out of scope: it cannot be told from the records.
+
+    ``volatile`` is True when the answer also depends on records other than this
+    Task and its repair Tasks (the chain's claims, the refusal receipt), so it
+    must not be reused.
     """
     from . import task_advance  # imported here: task_advance is a large module
 
     developer = record['developer']
     if developer.get('state') in _RUNNING_STATES:
-        return 'RUNNING', []
+        return 'RUNNING', [], False
     published = record.get('published_pr')
     number = published.get('pr') if type(published) is dict else None
     head = published.get('head_sha') if type(published) is dict else None
@@ -502,7 +596,19 @@ def _record_decision(store, record):
         repair_claims.append(dict(claim, repair_state=state, **extra))
     related = {'events': record.get('completion_events', []),
                'repair_claims': repair_claims}
-    return task_advance.decide(record, d6, pr, related), []
+    step = task_advance.decide(record, d6, pr, related)
+    if pr is None:
+        return step, [], False
+    if step in ('REPAIR_REVIEW', 'REPAIR_RETRY'):
+        if _repair_stops_for_pm(store, record, step, number, head):
+            return 'STOPPED', [REVIEW_REPAIR_PM_REQUIRED], True
+        return step, [], True
+    if step == 'REVIEW_REDISPATCH':
+        code = _stored_refusal_stop(store, record, number, head, d6, pr)
+        if code is not None:
+            return 'RECORD_REVIEW_RESULT', [code], True
+        return step, [], True
+    return step, [], False
 
 
 _DEFAULT_DECISION = _record_decision
@@ -535,24 +641,34 @@ def _repair_routes(store, record):
 
 
 def _outcome(store, record, decision):
-    """None when no PM action is due for this Task, else (routes or None, code).
+    """(``None`` when no PM action is due for this Task, else (routes or None, code),
+    volatile).
 
     ``routes`` is None when the Task's route cannot be read: it then counts for
-    every route. A decision that fails counts as needing the PM.
+    every route. A decision that fails counts as needing the PM. ``volatile``
+    is True when the answer depends on more than this Task's record and those
+    of its repair Tasks (see ``_decide_record``), so it is never cached; it is
+    only ever True for the real decision.
     """
     if type(record) is not dict:
         raise ValueError('record is not an object')
     developer = record.get('developer')
     if developer is None or _finished(record):
-        return None
+        return None, False
     route = _developer_route(developer)
+    volatile = False
     try:
-        code = _needed_code(*decision(store, record))
+        if decision is _DEFAULT_DECISION:
+            step, codes, volatile = _decide_record(store, record)
+        else:
+            step, codes = decision(store, record)
+        code = _needed_code(step, codes)
     except Exception:
         code = DECISION_UNAVAILABLE
+        volatile = decision is _DEFAULT_DECISION
     if code is None:
-        return None
-    return tuple(sorted({route} | _repair_routes(store, record))), code
+        return None, volatile
+    return (tuple(sorted({route} | _repair_routes(store, record))), code), volatile
 
 
 def _key(store, task_id):
@@ -583,13 +699,13 @@ def _task_entry(store, directory, task_id, decision, memo):
         record = store._read_at(directory, task_id, validate=False)
         repairs = _repair_ids(record)
         deps = tuple((repair_id, _key(store, repair_id)) for repair_id in repairs)
-        outcome = _outcome(store, record, decision)
+        outcome, volatile = _outcome(store, record, decision)
     except Exception:
         if memo is not None:
             memo.pop(task_id, None)
         return (), (None, RECORD_UNAVAILABLE)
     if memo is not None:
-        if (key is not None and all(dep[1] is not None for dep in deps) and
+        if (not volatile and key is not None and all(dep[1] is not None for dep in deps) and
                 _key(store, task_id) == key):
             memo[task_id] = (key, deps, repairs, outcome)
         else:
@@ -610,6 +726,14 @@ def pm_needed(store, *, decision=None, rescan=True):
     listed. A record that cannot be read, or whose decision fails, is listed
     with ``RECORD_UNAVAILABLE`` or ``DECISION_UNAVAILABLE``, and one whose route
     is unknown under every Developer route. Only routes with an entry appear.
+
+    With the default decision, ``REVIEW_REPAIR_PM_REQUIRED`` is derived from the
+    stored repair claims and the chain's review repair count, and
+    ``REVIEW_RESULT_REFUSED`` from a review claim stored UNKNOWN with a failure
+    reason whose refusal receipt does not allow the one re-run (``_decide_record``).
+    Not covered, because the records do not show it: a refusal of the review
+    result record that leaves nothing stored, and a verdict that only GitHub
+    shows was posted (no GitHub read is made).
 
     ``decision(store, record)`` returns (step, codes); it defaults to
     ``_record_decision``. ``rescan=False`` reuses the last answer of this store
