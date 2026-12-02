@@ -69,6 +69,15 @@ def _reject_constant(_value):
     raise ValueError('invalid JSON constant')
 
 
+def _is_protected_write_path(path):
+    """#3236: True when a write path is .claude or lies under a .claude directory.
+
+    Only an exact path component counts, so a near-miss name such as
+    ``not.claude`` is not refused. The check runs before any process starts.
+    """
+    return any(part.casefold() == '.claude' for part in path.split('/'))
+
+
 def _is_canonical_uuid(value):
     if type(value) is not str:
         return False
@@ -137,6 +146,11 @@ class ClaudeRoute(DeveloperRoute):
 
     def validate_request(self, request):
         value = super().validate_request(request)
+        # #3236: Claude Code protects its own .claude directory, so a headless
+        # run cannot edit it even when the Task write list names it. Refuse the
+        # request before the dispatch gate and before any process starts.
+        if any(_is_protected_write_path(path) for path in value['write_paths']):
+            raise RouteError('CLAUDE_PROTECTED_WRITE')
         prompt = value.get('prompt')
         try:
             prompt_size = len(prompt.encode('utf-8')) if type(prompt) is str else None
