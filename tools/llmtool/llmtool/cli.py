@@ -85,6 +85,10 @@ TASK_ACTIONS = {
     'split': ('run_task_split', False),
     'status': ('run_task_status', False),
     'submit': ('run_task_submit', False),
+    # #3215: PM-only branch update; refuses while a review repair claim of the
+    # PR is live. The handler lives in task_update_branch and is re-exported by
+    # task_submission_cli. It keeps the test_cli freshness set unchanged.
+    'update-branch': ('run_task_update_branch', False),
 }
 
 # #1019: long-running Task actions load the whole package before their handler
