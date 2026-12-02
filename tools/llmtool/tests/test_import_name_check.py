@@ -289,6 +289,75 @@ class ShadowedAliasTest(unittest.TestCase):
              'local_only'),
         ])
 
+    def test_import_rebind_suppresses_read_on_original_module(self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'def kept():\n    return 1\n',
+            'tools/llmtool/llmtool/replacement.py': 'local_only = 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target as t\n'
+                'import llmtool.replacement as t\n'
+                'x = t.local_only\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [])
+
+    def test_from_import_rebind_suppresses_read_on_original_module(self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'def kept():\n    return 1\n',
+            'tools/llmtool/llmtool/replacement.py': 'local_only = 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target as t\n'
+                'from llmtool import replacement as t\n'
+                'x = t.local_only\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [])
+
+    def test_conditional_import_rebind_suppresses_ambiguous_read(self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'def kept():\n    return 1\n',
+            'tools/llmtool/llmtool/replacement.py': 'local_only = 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target as t\n'
+                'if True:\n'
+                '    import llmtool.replacement as t\n'
+                'x = t.local_only\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [])
+
+    def test_function_scoped_import_rebind_does_not_suppress_module_read(
+            self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'def kept():\n    return 1\n',
+            'tools/llmtool/llmtool/replacement.py': 'local_only = 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target as t\n\n'
+                'def f():\n'
+                '    import llmtool.replacement as t\n'
+                '    return t.local_only\n\n'
+                'def g():\n'
+                '    return t.gone\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [
+            ('tools/llmtool/llmtool/importer.py', 'llmtool.target', 'gone'),
+        ])
+
+    def test_same_top_level_package_imports_still_report_missing(self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'def kept():\n    return 1\n',
+            'tools/llmtool/llmtool/replacement.py': 'local_only = 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target\n'
+                'import llmtool.replacement\n'
+                'x = llmtool.target.gone\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [
+            ('tools/llmtool/llmtool/importer.py', 'llmtool.target', 'gone'),
+        ])
+
 
 class UnparsableImporterTest(unittest.TestCase):
     def test_unparsable_importer_is_listed_not_reported(self):
