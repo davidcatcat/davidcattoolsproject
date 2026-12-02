@@ -260,10 +260,20 @@ def _parse_protection(protection):
             return None
         if not isinstance(status_checks.get("strict"), bool):
             return None
-        if not isinstance(status_checks.get("contexts"), (list, tuple)):
+        contexts = status_checks.get("contexts")
+        checks = status_checks.get("checks")
+        if not isinstance(contexts, (list, tuple)):
             return None
-        if not isinstance(status_checks.get("checks"), (list, tuple)):
+        if not isinstance(checks, (list, tuple)):
             return None
+        for context in contexts:
+            if not _is_name(context):
+                return None
+        for check in checks:
+            if not isinstance(check, Mapping):
+                return None
+            if not _is_name(check.get("context")):
+                return None
 
     review_count = 0
     review_bypass_users = frozenset()

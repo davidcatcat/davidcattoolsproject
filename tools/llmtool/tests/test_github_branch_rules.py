@@ -122,6 +122,21 @@ class BranchPermissionPassTests(unittest.TestCase):
             _protection(), rules, OWNER, AI,
             rulesets=[_NO_BYPASS_RULESET]))
 
+    def test_passes_with_valid_classic_status_check_entries(self):
+        cases = (
+            {"strict": False, "contexts": ["context-sample"], "checks": []},
+            {"strict": True, "contexts": [],
+             "checks": [{"context": "check-sample"}]},
+            {"strict": False, "contexts": ["context-sample"],
+             "checks": [{"context": "check-sample", "app_id": 7}]},
+        )
+        for status_checks in cases:
+            protection = _protection()
+            protection["required_status_checks"] = status_checks
+            with self.subTest(status_checks=status_checks):
+                self.assertIsNone(check_branch_permissions(
+                    protection, [], OWNER, AI))
+
     def test_passes_when_owner_bypasses_a_rule_via_ruleset(self):
         rules = [_review_rule()]
         rulesets = [{"bypass_actors": [_user_actor(OWNER)]}]
@@ -486,6 +501,33 @@ class BranchPermissionUnverifiableTests(unittest.TestCase):
             check_branch_permissions(protection, [], OWNER, AI),
             GITHUB_PERMISSIONS_UNVERIFIABLE,
         )
+
+    def test_malformed_classic_status_check_entries_are_unverifiable(self):
+        cases = (
+            {"contexts": [None], "checks": []},
+            {"contexts": [""], "checks": []},
+            {"contexts": [7], "checks": []},
+            {"contexts": ["context-sample", None], "checks": []},
+            {"contexts": [], "checks": [{}]},
+            {"contexts": [], "checks": [{"app_id": 7}]},
+            {"contexts": [], "checks": [None]},
+            {"contexts": [], "checks": ["check-sample"]},
+            {"contexts": [], "checks": [{"context": ""}]},
+            {"contexts": [], "checks": [{"context": None}]},
+            {"contexts": [], "checks": [{"context": "check-sample"}, {}]},
+            {"contexts": [None], "checks": [{}]},
+        )
+        for status_checks in cases:
+            protection = _protection()
+            protection["required_status_checks"] = {
+                "strict": False,
+                **status_checks,
+            }
+            with self.subTest(status_checks=status_checks):
+                self.assertEqual(
+                    check_branch_permissions(protection, [], OWNER, AI),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE,
+                )
 
     def test_pull_request_rule_without_parameters_is_unverifiable(self):
         cases = (
