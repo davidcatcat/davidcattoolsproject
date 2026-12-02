@@ -50,13 +50,11 @@ def _valid_test_id(test_id: str, repo_root: Path) -> bool:
     except (OSError, UnicodeDecodeError, SyntaxError):
         return False
     if len(parts) == 1:
-        return any(isinstance(node, ast.ClassDef) and _is_test_case(node, tree)
-                   for node in tree.body) or any(
-                       isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                       and node.name.startswith("test_") for node in tree.body
-                   )
-    return any(isinstance(node, ast.ClassDef) and node.name == parts[1]
-               and _is_test_case(node, tree) for node in tree.body)
+        return bool(_test_case_classes(tree, repo_root, parts[0])) or any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name.startswith("test_") for node in tree.body
+        )
+    return parts[1] in _test_case_classes(tree, repo_root, parts[0])
 
 
 def _is_test_case(class_node: ast.ClassDef, module: ast.Module) -> bool:
@@ -79,6 +77,79 @@ def _is_test_case(class_node: ast.ClassDef, module: ast.Module) -> bool:
                 and isinstance(base.value, ast.Name) and base.value.id in unittest_names):
             return True
     return False
+
+
+def _flat_test_module_tree(name: str, repo_root: Path) -> ast.Module | None:
+    """Parse one flat test module by import name; None when absent or unreadable."""
+    if not name.startswith("test_") or not name.isidentifier():
+        return None
+    test_path = repo_root / TEST_ROOT / (name + ".py")
+    if not test_path.is_file():
+        return None
+    try:
+        return ast.parse(test_path.read_text(encoding="utf-8"), filename=str(test_path))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+        return None
+
+
+def _test_case_classes(
+    tree: ast.Module, repo_root: Path, module: str,
+    visiting: frozenset[str] = frozenset(),
+) -> set[str]:
+    """Return top-level class names in a module that are unittest.TestCase types.
+
+    Besides a direct unittest.TestCase base, a class counts when a base is a
+    TestCase class defined earlier in the same module, or defined in another
+    flat test module this module imports (``from test_x import Base`` or
+    ``import test_x`` then ``test_x.Base``), through any chain. A base that
+    does not lead to unittest.TestCase never counts. Modules already being
+    resolved are skipped, so a cycle of test modules terminates.
+    """
+    visiting = visiting | {module}
+    imported_names: dict[str, tuple[str, str]] = {}
+    module_aliases: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    module_aliases[alias.asname] = alias.name
+                elif "." not in alias.name:
+                    module_aliases[alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            for alias in node.names:
+                if alias.name != "*":
+                    imported_names[alias.asname or alias.name] = (node.module, alias.name)
+
+    def other_module_classes(name: str) -> set[str]:
+        if name in visiting:
+            return set()
+        other = _flat_test_module_tree(name, repo_root)
+        if other is None:
+            return set()
+        return _test_case_classes(other, repo_root, name, visiting)
+
+    found: set[str] = set()
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        if _is_test_case(node, tree):
+            found.add(node.name)
+            continue
+        for base in node.bases:
+            if isinstance(base, ast.Name):
+                if base.id in found:
+                    found.add(node.name)
+                    break
+                source = imported_names.get(base.id)
+                if source and source[1] in other_module_classes(source[0]):
+                    found.add(node.name)
+                    break
+            elif (isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name)
+                  and base.value.id in module_aliases
+                  and base.attr in other_module_classes(module_aliases[base.value.id])):
+                found.add(node.name)
+                break
+    return found
 
 
 def required_test_ids(repo_root: Path = DEFAULT_REPO_ROOT) -> set[str]:
@@ -117,11 +188,10 @@ def _module_id(path: str, repo_root: Path) -> str | None:
         tree = ast.parse(test_path.read_text(encoding="utf-8"), filename=str(test_path))
     except (OSError, UnicodeDecodeError, SyntaxError):
         return None
-    if not (any(isinstance(node, ast.ClassDef) and _is_test_case(node, tree)
-                for node in tree.body) or any(
-                    isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    and node.name.startswith("test_") for node in tree.body
-                )):
+    if not (_test_case_classes(tree, repo_root, module) or any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name.startswith("test_") for node in tree.body
+    )):
         return None
     return module
 
