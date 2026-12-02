@@ -28,9 +28,12 @@ from .errors import LLMToolError
 
 SOURCE_ROOT = 'tools/llmtool/'
 SOURCE_SUFFIX = '.py'
-MAX_FILES = 2048
-MAX_FILE_BYTES = 512 * 1024
-MAX_TOTAL_BYTES = 8 * 1024 * 1024
+# Sized for the real tree (#3210 repair): at the reviewed HEAD tools/llmtool holds
+# 1,062 Python files, 20.7 MB in all, the largest 699 KB. Each bound keeps
+# several times that headroom and still caps memory (one show holds all blobs).
+MAX_FILES = 8192
+MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_TOTAL_BYTES = 96 * 1024 * 1024
 _MERGE_OUTPUT_LIMIT = 1024 * 1024
 _LISTING_LIMIT = 8 * 1024 * 1024
 

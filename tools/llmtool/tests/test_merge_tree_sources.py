@@ -184,6 +184,27 @@ class MergeTreeSourcesTests(unittest.TestCase):
         self.assertLessEqual(merge_tree_sources.MAX_FILE_BYTES,
                              merge_tree_sources.MAX_TOTAL_BYTES)
 
+    def test_limits_admit_the_size_of_the_real_tree(self):
+        # Measured at the reviewed HEAD: 1,062 files, 20,700,971 bytes, largest 699,393.
+        self.assertGreaterEqual(merge_tree_sources.MAX_FILES, 2 * 1062)
+        self.assertGreaterEqual(merge_tree_sources.MAX_FILE_BYTES, 2 * 699393)
+        self.assertGreaterEqual(merge_tree_sources.MAX_TOTAL_BYTES, 2 * 20700971)
+
+    def test_a_repository_sized_tree_is_read_completely(self):
+        count, per_file = 1100, 20 * 1024
+        files = {PKG + 'bulk_%04d.py' % number:
+                 'DATA_%04d = "%s"\n' % (number, 'x' * per_file)
+                 for number in range(count)}
+        files[PKG + 'big.py'] = 'BIG = "%s"\n' % ('y' * 700000)
+        main_sha, head_sha = self._clean_pair(files)
+        total = sum(len(text.encode('utf-8')) for text in files.values())
+        self.assertGreater(total, 20 * 1024 * 1024)
+        result = read_merged_python_sources(str(self.root), main_sha, head_sha)
+        self.assertIsInstance(result, MergedSources)
+        for path, text in files.items():
+            self.assertEqual(result.sources[path], text)
+        self.assertEqual(list(result.sources), sorted(result.sources))
+
     def test_non_utf8_python_file_is_refused(self):
         main_sha, head_sha = self._clean_pair({PKG + 'bad.py': b'\xff\xfe\x00 not text\n'})
         self._refused(merge_tree_sources.SOURCE_INVALID, main_sha, head_sha)
