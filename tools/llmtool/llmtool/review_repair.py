@@ -563,7 +563,12 @@ def _current_d6_head(task, executor_task, current_head):
 
 
 def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=None,
-                  body_out=None):
+                  body_out=None, version=None):
+    """The repair packet of the newest pending FAIL event, or of one review version.
+
+    #2971: version names the review version whose own packet is wanted (the
+    verdict an undelegated repair claim is bound to). None keeps the newest.
+    """
     claims = task.get('review_dispatch_claim')
     claims = [claims] if type(claims) is dict else claims
     if type(claims) is not list:
@@ -581,6 +586,7 @@ def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=Non
                            item.get('head_sha') == event.get('source_sha') and
                            type(item.get('version')) is int and
                            1 <= item['version'] <= 9999 and
+                           (version is None or item['version'] == version) and
                            event.get('session_id') == 'review-' + event.get('event_id')]
         if matching_claims:
             claim = max(matching_claims, key=lambda item: item['version'])
@@ -1112,6 +1118,77 @@ def _repair_retry_admitted(store, claim):
     return task_advance.derive_repair_state(record) in _MANUAL_RETRY_STATES
 
 
+def _undelegated_head_claim(store, attempts, pr_number, head):
+    """#2971: the one CLAIMED claim of this head whose repair Task never got a Developer.
+
+    A repair whose delegate refused before launch (for example a missing High
+    Debug reference) leaves its claim CLAIMED, counted, and its repair Task
+    without a Developer. A later repair of the same head on a newer verdict
+    carries another version, so the version-keyed lookup cannot see that claim
+    and the head was refused REPAIR_HEAD_ALREADY_CLAIMED with no legal
+    command. Returning the claim lets the caller replay it: the same claim and
+    repair Task are delegated again, so no second counted attempt is made.
+
+    None (the head stays refused) unless the head holds exactly one live claim
+    in this family, it is CLAIMED, and its repair Task is read and still has
+    no Developer. Any read doubt is None. Nothing here writes.
+    """
+    live = [claim for claim in attempts
+            if type(claim) is dict and claim.get('pr') == pr_number and
+            claim.get('head_sha') == head and
+            claim.get('state') in _LIVE_CLAIM_STATES]
+    if len(live) != 1 or live[0].get('state') != 'CLAIMED':
+        return None
+    repair_task_id = live[0].get('repair_task_id')
+    if type(repair_task_id) is not str:
+        return None
+    try:
+        repair_task = store.get(repair_task_id)
+    except Exception:
+        return None
+    if (type(repair_task) is not dict or repair_task.get('task_id') != repair_task_id or
+            'developer' not in repair_task or repair_task['developer'] is not None):
+        return None
+    return live[0]
+
+
+def _claim_bound_packet(task, claim, newer_body, *, executor_task, pr_number, github_get):
+    """#2971: the packet of the verdict an undelegated claim is bound to, or refuse.
+
+    A claim is immutable and bound to its own verdict: the delegate checks the
+    repair packet against the claim's version, comment ID and packet digest
+    (start_failure.repair_packet_matches), and task advance closes the
+    verdict's event only for a claim of that same version and comment ID. So a
+    newer verdict of the head never replaces the claim's packet. The claim is
+    replayed with the packet of its own verdict, rebuilt from the formal
+    comments and accepted only when its digest equals the claim's. The newer
+    verdict must also add no blocking finding the claimed verdict lacks, so a
+    changed finding set never runs under the claim's diagnosis. Any doubt
+    refuses REPAIR_HEAD_ALREADY_CLAIMED, the head's former state; nothing here
+    writes.
+    """
+    old_body = []
+    try:
+        packet, _event = _failed_event(
+            task, executor_task=executor_task, pr_number=pr_number,
+            github_get=github_get, body_holder=old_body, version=claim.get('version'))
+    except LLMToolError:
+        _refuse('REPAIR_HEAD_ALREADY_CLAIMED')
+    digest = hashlib.sha256(json.dumps(
+        packet, ensure_ascii=True, sort_keys=True,
+        separators=(',', ':')).encode('utf-8')).hexdigest()
+    if (packet.get('failed_head') != claim.get('head_sha') or
+            packet.get('version') != claim.get('version') or
+            packet.get('verdict_comment_id') != claim.get('comment_id') or
+            digest != claim.get('packet_sha256') or not old_body):
+        _refuse('REPAIR_HEAD_ALREADY_CLAIMED')
+    old_lines = _blocking_finding_lines(old_body[0])
+    new_lines = _blocking_finding_lines(newer_body)
+    if not new_lines or any(line not in old_lines for line in new_lines):
+        _refuse('REPAIR_HEAD_ALREADY_CLAIMED')
+    return packet
+
+
 def _auto_replay_claim(store, task, task_id, existing):
     """Admit an auto replay of a live review claim only when it is the chain's only one.
 
@@ -1335,6 +1412,19 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                          claim.get('head_sha') == packet['failed_head'] and
                          claim.get('version') == packet_version and
                          claim.get('state') in ('CLAIMED', 'DISPATCHED', 'UNKNOWN')), None)
+        if existing is None:
+            # #2971: a newer verdict of a head whose claim was never delegated
+            # replays that claim instead of refusing the head as claimed. The
+            # claim stays bound to its own verdict, so the replay carries that
+            # verdict's packet; packet_version stays the newer verdict's, which
+            # only names the next review.
+            existing = _undelegated_head_claim(
+                store, attempts, pr_number, packet['failed_head'])
+            if existing is not None:
+                packet = _claim_bound_packet(
+                    task, existing, body_holder[0] if body_holder else None,
+                    executor_task=executor_task, pr_number=pr_number,
+                    github_get=github_get)
         claim_version = packet_version
     retry_claim = next((claim for claim in attempts
                         if retry_claim_id is not None and
