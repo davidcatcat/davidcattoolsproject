@@ -1138,6 +1138,9 @@ def add_task_submission_parsers(actions):
                        help='maximum advance calls, including a requested merge (default: 100)')
     drive.add_argument('--poll-seconds', type=float, default=5,
                        help='seconds to wait between pending checks (default: 5)')
+    drive.add_argument('--restart-on-source-change', action='store_true', default=False,
+                       help=('restart in a fresh process when the llmtool code tree changes, '
+                             f'at most {MAX_DRIVE_SOURCE_RESTARTS} times per invocation'))
     drive.add_argument('--pr', type=int, help='public GitHub pull request number')
     drive.add_argument('--integration-pr', type=int,
                        help='merged integration PR containing the reviewed head')
@@ -2843,11 +2846,68 @@ def run_task_advance(args, *, store=None, **adapters):
     return _advance_exit_code(result)
 
 
-def run_task_drive(args, *, store=None, sleep=None, advance_call=None, **adapters):
+# #3261: opt-in drive restart after the llmtool code tree changes mid-run.
+# A fresh process re-reads the new code; the child carries its restart history
+# in this environment value, so the final output can report every restart.
+MAX_DRIVE_SOURCE_RESTARTS = 2
+_DRIVE_RESTART_ENV = 'LLMTOOL_DRIVE_SOURCE_RESTARTS'
+
+
+def _drive_source_changed(result):
+    """True only for the existing LLMTOOL_SOURCE_CHANGED restart stop."""
+    return (type(result) is dict and result.get('step') == 'RESTART_REQUIRED' and
+            type(result.get('codes')) is list and
+            'LLMTOOL_SOURCE_CHANGED' in result['codes'])
+
+
+def _drive_restart_report(result, history):
+    """Add the restart count and old/new tree digests to a drive result."""
+    return dict(result, restart_count=len(history),
+                restarts=[dict(item) for item in history])
+
+
+def _drive_restart_history():
+    """Read the restarts already performed by this restart chain, else []."""
+    raw = os.environ.get(_DRIVE_RESTART_ENV)
+    if not raw:
+        return []
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if type(value) is not list or len(value) > MAX_DRIVE_SOURCE_RESTARTS:
+        return []
+    history = []
+    for item in value:
+        if (type(item) is not dict or set(item) != {'old', 'new'} or
+                type(item.get('old')) is not str or type(item.get('new')) is not str):
+            return []
+        history.append({'old': item['old'], 'new': item['new']})
+    return history
+
+
+def _drive_restart_argv():
+    """The same command and arguments this process was started with."""
+    if not sys.argv:
+        return []
+    return [sys.executable, *sys.argv]
+
+
+def _launch_drive_process(argv, env):
+    """Start the fresh process and wait for its exit code."""
+    return subprocess.run(argv, env=env, check=False).returncode
+
+
+def run_task_drive(args, *, store=None, sleep=None, advance_call=None,
+                   process_launcher=None, code_tree_read=None, **adapters):
     """Drive Task steps; stop without polling if its initial Developer is unfinished.
 
     #1124: the caller's PM session must own the Task before the drive starts,
     and ownership is re-checked before every advance and Mac CI label call.
+
+    #3261: with ``--restart-on-source-change`` a stop on LLMTOOL_SOURCE_CHANGED
+    starts a fresh process of this command with the same arguments, at most
+    MAX_DRIVE_SOURCE_RESTARTS times per invocation.
     """
     from . import pm_caller
     store = TaskStore() if store is None else store
@@ -2857,6 +2917,16 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None, **adapter
     except pm_caller.PMCallerRefused as exc:
         _print(pm_caller.refusal(args.task_id, exc.code))
         return 1
+    restart_enabled = bool(getattr(args, 'restart_on_source_change', False))
+    restart_history = _drive_restart_history() if restart_enabled else []
+    read_tree = source_freshness.code_tree if code_tree_read is None else code_tree_read
+    tree_reads = []
+
+    def recording_tree_read():
+        value = read_tree()
+        tree_reads.append(value)
+        return value
+
     # #1781 (security v91): the drive holds the Task's advance lease for its whole
     # run, polls included, so no split reserves this Task mid-drive
     # (SPLIT_CHILD_ADVANCING); the PENDING check below then runs under the lease.
@@ -2874,7 +2944,34 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None, **adapter
             except LLMToolError as exc:
                 _print(_advance_lease_refusal(args.task_id, exc))
                 return 1
-        return _run_task_drive_leased(args, store, caller_key, sleep, advance_call, adapters)
+        exit_code, result = _run_task_drive_leased(
+            args, store, caller_key, sleep, advance_call, adapters,
+            code_tree_read=recording_tree_read)
+    if not restart_enabled:
+        _print(result)
+        return exit_code
+    if type(result) is dict and 'steps' in result:
+        result = _drive_restart_report(result, restart_history)
+    if _drive_source_changed(result):
+        old_tree = tree_reads[0] if tree_reads else None
+        new_tree = tree_reads[-1] if tree_reads else None
+        if len(restart_history) < MAX_DRIVE_SOURCE_RESTARTS:
+            next_history = restart_history + [{'old': old_tree, 'new': new_tree}]
+            env = dict(os.environ)
+            env[_DRIVE_RESTART_ENV] = json.dumps(
+                next_history, sort_keys=True, separators=(',', ':'))
+            argv = _drive_restart_argv()
+            if argv:
+                launcher = (_launch_drive_process if process_launcher is None
+                            else process_launcher)
+                try:
+                    launched = launcher(argv, env)
+                except OSError:
+                    launched = None
+                if type(launched) is int:
+                    return launched
+    _print(result)
+    return exit_code
 
 
 def _advance_lease_refusal(task_id, exc, fallback='TASK_ADVANCE_LEASE_UNAVAILABLE'):
@@ -2902,14 +2999,18 @@ def _enter_driver_lock(held, store, task_id):
     return None
 
 
-def _run_task_drive_leased(args, store, caller_key, sleep, advance_call, adapters):
+def _run_task_drive_leased(args, store, caller_key, sleep, advance_call, adapters,
+                           code_tree_read=None):
+    """Run one leased drive attempt; return (exit code, result) without printing."""
     from . import task_advance
     from .task_drive import drive
     from . import pm_caller
     pending = _pending_split_refusal(store, args.task_id)
     if pending is not None:
-        _print(pending)
-        return 1
+        return 1, pending
+    adapters = dict(adapters)
+    if code_tree_read is not None:
+        adapters['code_tree_read'] = code_tree_read
     label_call = adapters.pop('label_mac_ci_call', None)
     advance_call = pm_caller.guarded(
         task_advance.advance if advance_call is None else advance_call,
@@ -2931,16 +3032,14 @@ def _run_task_drive_leased(args, store, caller_key, sleep, advance_call, adapter
     except pm_caller.PMCallerRefused as exc:
         # A guarded call found the Task adopted away: stop the drive here,
         # whatever step budget remains, and report only the refusal.
-        _print(pm_caller.refusal(args.task_id, exc.code))
-        return 1
+        return 1, pm_caller.refusal(args.task_id, exc.code)
     if result.get('step') == 'CLOSED':
         from . import gw_agent_sessions
         gw_agent_sessions.sweep_quietly(store)
-    _print(result)
     codes = result.get('codes')
     if not codes and result.get('step') not in _DRIVE_EMPTY_CODES_EXIT_ZERO_STEPS:
-        return 1
-    return _advance_exit_code(result)
+        return 1, result
+    return _advance_exit_code(result), result
 
 
 def run_task_claude_result(args, *, store=None, stdout=None):
