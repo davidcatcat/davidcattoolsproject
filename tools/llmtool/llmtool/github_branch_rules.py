@@ -20,8 +20,11 @@ rule owned by another.
 Fail-closed rules:
 
 * a missing, partial or unknown-shape response is unverifiable;
-* an unknown rule type or incomplete parameters for a known rule type is
-  unverifiable;
+* an unknown rule type, unrecognized ``pull_request`` parameter, or incomplete
+  parameters for a known rule type is unverifiable;
+* an enabled ``required_conversation_resolution`` makes mergeability
+  unverifiable because this interface cannot establish whether conversations
+  are resolved;
 * a bypass or restriction actor whose membership cannot be inspected (for
   example a team, app or repository role) is unverifiable;
 * a rule whose owning ruleset bypass actors cannot be identified is
@@ -91,6 +94,15 @@ _PATTERN_OPERATORS = frozenset({
 })
 
 _MERGE_QUEUE_METHODS = frozenset({"MERGE", "REBASE", "SQUASH"})
+
+_PULL_REQUEST_PARAMETER_KEYS = frozenset({
+    "allowed_merge_methods",
+    "dismiss_stale_reviews_on_push",
+    "require_code_owner_review",
+    "require_last_push_approval",
+    "required_approving_review_count",
+    "required_review_thread_resolution",
+})
 
 _PROTECTION_KEYS = frozenset({
     "allow_deletions",
@@ -190,6 +202,9 @@ def check_branch_permissions(branch_protection, branch_rules,
     if (protection["review_count"] > 0
             and not owner_review_bypass
             and not protection["enforce_admins"]):
+        return GITHUB_PERMISSIONS_UNVERIFIABLE
+
+    if protection["required_conversation_resolution"]:
         return GITHUB_PERMISSIONS_UNVERIFIABLE
 
     if ai_key in bypass_users:
@@ -317,6 +332,9 @@ def _parse_protection(protection):
     return {
         "enforce_admins": flags["enforce_admins"],
         "lock_branch": flags["lock_branch"],
+        "required_conversation_resolution": flags[
+            "required_conversation_resolution"
+        ],
         "review_count": review_count,
         "review_bypass_users": review_bypass_users,
         "review_bypass_uninspectable": review_bypass_uninspectable,
@@ -397,6 +415,8 @@ def _parse_rule_parameters(rule_type, parameters):
         return _INVALID
 
     if rule_type == "pull_request":
+        if not _PULL_REQUEST_PARAMETER_KEYS.issuperset(parameters):
+            return _INVALID
         count = parameters.get("required_approving_review_count")
         if not _is_count(count):
             return _INVALID

@@ -20,7 +20,8 @@ def _ruleset(ruleset_id, bypass_actors=()):
 
 def _protection(enforce_admins=True, review_count=None, bypass_users=(),
                 bypass_teams=(), restriction_users=None,
-                restriction_teams=(), lock_branch=False):
+                restriction_teams=(), lock_branch=False,
+                required_conversation_resolution=False):
     reviews = None
     if review_count is not None:
         reviews = {
@@ -51,7 +52,9 @@ def _protection(enforce_admins=True, review_count=None, bypass_users=(),
         "allow_force_pushes": {"enabled": False},
         "allow_deletions": {"enabled": False},
         "block_creations": {"enabled": False},
-        "required_conversation_resolution": {"enabled": False},
+        "required_conversation_resolution": {
+            "enabled": required_conversation_resolution,
+        },
         "lock_branch": {"enabled": lock_branch},
         "allow_fork_syncing": {"enabled": False},
     }
@@ -544,6 +547,43 @@ class BranchPermissionUnverifiableTests(unittest.TestCase):
              "parameters": {"required_approving_review_count": 1,
                             "allowed_merge_methods": ["fast-forward"]}},
             {"type": "non_fast_forward", "parameters": "invalid"},
+        )
+        for rule in cases:
+            with self.subTest(rule=rule):
+                self.assertEqual(
+                    check_branch_permissions(
+                        _protection(), [rule], OWNER, AI,
+                        rulesets=[_NO_BYPASS_RULESET]),
+                    GITHUB_PERMISSIONS_UNVERIFIABLE,
+                )
+
+    def test_required_conversation_resolution_enabled_is_unverifiable(self):
+        self.assertEqual(
+            check_branch_permissions(
+                _protection(required_conversation_resolution=True),
+                [],
+                OWNER,
+                AI,
+            ),
+            GITHUB_PERMISSIONS_UNVERIFIABLE,
+        )
+
+    def test_pull_request_rule_with_unrecognized_parameter_is_unverifiable(self):
+        cases = (
+            {
+                "type": "pull_request",
+                "parameters": {
+                    "required_approving_review_count": 0,
+                    "unknown_gate": True,
+                },
+            },
+            {
+                "type": "pull_request",
+                "parameters": {
+                    "required_approving_review_count": 1,
+                    "require_future_check": False,
+                },
+            },
         )
         for rule in cases:
             with self.subTest(rule=rule):
