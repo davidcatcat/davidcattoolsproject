@@ -7855,6 +7855,9 @@ ABANDON_KEY = re.compile(r"^(?:final|abandoned):[0-9a-f]{32}$")
 ABANDON_ID = re.compile(r"^[0-9a-f]{32}$")
 ABANDON_ARG = re.compile(r"^[A-Za-z0-9:_-]{1,70}$")
 _ABANDON_REPLAN_ENDS = ("CLOSED", "DROPPED", "STOPPED", "FAILED_FINAL")
+# End states that can be the cause of a final abandonment. A STOPPED member
+# that no replan or replacement covers counts as a failure (review #2985 v3 F1).
+_ABANDON_TERMINAL_STATES = ("DROPPED", "STOPPED", "FAILED_FINAL")
 _abandon_cache: dict = {}   # root -> (checked, complete, {name: (file key, fact or None)}, problem)
 _abandon_lock = threading.Lock()
 
@@ -7947,7 +7950,7 @@ def abandon_rows(facts) -> list[AbandonRow]:
     """Every abandonment the facts show, newest first (before any clear marker).
 
     A ROOT in FAILED_FINAL gives one row. The cause is the terminal lineage
-    fact: among the lineage's members that ended DROPPED or FAILED_FINAL, those
+    fact: among the lineage's members that ended DROPPED, STOPPED or FAILED_FINAL, those
     a replan or a replacement split child of that lineage supersedes (lists in
     its replaces, in any end state) are left out (an earlier dropped child is
     not the cause once its replacement ended), and the latest of the rest wins,
@@ -7967,7 +7970,7 @@ def abandon_rows(facts) -> list[AbandonRow]:
         superseded = {item for member in group
                       for item in member.replaces if item != member.task}
         terminal = max((member for member in group
-                        if member.state in ("DROPPED", "FAILED_FINAL")
+                        if member.state in _ABANDON_TERMINAL_STATES
                         and member.task not in superseded),
                        key=lambda member: (member.at, member.task), default=None)
         if terminal is None:

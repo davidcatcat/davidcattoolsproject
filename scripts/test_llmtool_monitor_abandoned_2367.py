@@ -126,6 +126,29 @@ class AbandonedRowsCase(unittest.TestCase):
         self.assertNotIn("first approach was wrong", line)
         self.assertNotIn("2026-12-01 10:00 UTC", line)
 
+    def test_dropped_child_superseded_by_a_stopped_replan_shows_the_replan(self):
+        # review #2985 v3 F1: a STOPPED replan replaces the dropped child and the
+        # ROOT ends FAILED_FINAL; the row shows the replan, not the child or ROOT.
+        root, child, replan = tid(1), tid(2), tid(3)
+        self.put(root, lineage=lineage("root", root, "FAILED_FINAL", "root level reason", T3))
+        self.put(child, lineage=lineage("child", root, "DROPPED", "first approach was wrong", T1))
+        self.put(replan, lineage=lineage("replan", root, "STOPPED", "replan was stopped", T2,
+                                         replaces=[child]))
+        rows, problem = self.read()
+        self.assertEqual(problem, "")
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row.task, row.other), (root[:8], replan[:8]))
+        self.assertEqual(row.reason, "replan was stopped")
+        self.assertEqual(row.at, mon._dispatch_time(T2))
+        line = self.text(rows)
+        self.assertIn(replan[:8], line)
+        self.assertIn("replan was stopped", line)
+        self.assertIn("2026-12-01 12:30 UTC", line)
+        self.assertNotIn(child[:8], line)
+        self.assertNotIn("first approach was wrong", line)
+        self.assertNotIn("root level reason", line)
+
     def test_dropped_child_covered_by_a_closed_replacement_child_is_not_the_cause(self):
         # review #2985 v3 F1: child B dropped first, child A dropped later, then a
         # replacement split child that replaces A ended CLOSED. The ROOT is
