@@ -89,6 +89,9 @@ _QUOTA_OR_USAGE_LIMIT_RE = re.compile(
     r'resource[_ -]?exhausted)\b|(?:status|code|http|error)\s*[:=]?\s*429\b)',
     re.IGNORECASE)
 _NONZERO_SCAN_BYTES = 256 * 1024
+# #3253: content-free exit facts of a Reviewer process that ended abnormally.
+EXIT_FACTS_KEYS = frozenset(('exit_code', 'session_seen', 'elapsed_seconds'))
+_EXIT_FACTS_MAX_SECONDS = 7 * 24 * 3600
 # #1909 item 1: fixed codes for a Reviewer session bind that failed after the session started; kept apart from REVIEW_FAILURE_REASONS (nothing-posted reasons).
 REVIEWER_BIND_FAILURE_REASONS = frozenset(('REVIEWER_SESSION_BIND_FAILED', 'REVIEWER_SESSION_BIND_TIMEOUT'))
 REVIEW_OUTPUT_WITHHELD = 'REVIEW_OUTPUT_WITHHELD'
@@ -121,9 +124,13 @@ def _unique_json_object(pairs):
 def _refuse(code, message='Reviewer dispatch refused; details omitted', *, reason=None,
             claim_reason=None, mismatch_keys=None, excerpt=None,
             reply_diagnostic=None, reply_diagnostic_label=None,
-            stream_diagnostic=None, bind_reason=None, binding_diagnostic=None):
+            stream_diagnostic=None, bind_reason=None, binding_diagnostic=None,
+            exit_facts=None):
     error = LLMToolError(message)
     error.review_dispatch_code = code
+    if exit_facts is not None:
+        # #3253: an exit code, a boolean and a number of seconds; never output text.
+        error.review_exit_facts = dict(exit_facts)
     if reason is not None:
         error.review_failure_reason = reason
     if bind_reason is not None:
@@ -1269,6 +1276,59 @@ def _nonzero_exit_claim_reason(stdout, stderr):
     return 'CAUSE_NOT_ESTABLISHED'
 
 
+def valid_exit_facts(value):
+    """Return whether ``value`` is exactly the #3253 content-free exit facts."""
+    if type(value) is not dict or set(value) != EXIT_FACTS_KEYS:
+        return False
+    code = value['exit_code']
+    seconds = value['elapsed_seconds']
+    return (type(code) is int and -255 <= code <= 255 and
+            type(value['session_seen']) is bool and
+            type(seconds) is int and 0 <= seconds <= _EXIT_FACTS_MAX_SECONDS)
+
+
+def _exit_facts(returncode, session_seen, started):
+    """Build the exit facts of an ended Reviewer process, or None when out of range."""
+    if type(returncode) is not int or type(started) not in (int, float):
+        return None
+    facts = {'exit_code': returncode, 'session_seen': bool(session_seen),
+             'elapsed_seconds': max(0, int(time.monotonic() - started))}
+    return facts if valid_exit_facts(facts) else None
+
+
+def _codex_session_seen(raw):
+    """True when a Codex JSONL stream holds a thread.started event with a thread id.
+
+    Only the fact is returned; no text of the stream is kept.
+    """
+    if type(raw) is not bytes:
+        return False
+    try:
+        for line in _iter_jsonl_lines(raw[:_NONZERO_SCAN_BYTES]):
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if (type(event) is dict and event.get('type') == 'thread.started' and
+                    type(event.get('thread_id')) is str and event['thread_id']):
+                return True
+    except (UnicodeError, ValueError, RecursionError):
+        return False
+    return False
+
+
+def _agy_session_seen(raw):
+    """True when an AGY JSON envelope holds a conversation id; no text is kept."""
+    if type(raw) is not bytes or len(raw) > _AGY_REVIEW_MAX_OUTPUT:
+        return False
+    try:
+        obj = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError, TypeError, RecursionError):
+        return False
+    return (type(obj) is dict and type(obj.get('conversation_id')) is str and
+            bool(obj['conversation_id']))
+
+
 def _unknown_claim_reason(exc, *, reviewer_started):
     """Return one closed-list reason for an UNKNOWN formal review claim."""
     claim_reason = getattr(exc, 'review_claim_reason', None)
@@ -1326,6 +1386,7 @@ def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
                **({'CODEX_HOME': config_dir} if config_dir is not None else {})}
         home = env.get('HOME') or os.path.expanduser('~')
         env = github_identity.ai_github_env(env, home)
+        started = time.monotonic()
         result = subprocess.run(
             _codex_argv(executable, reviewer_root, model=model, effort=effort),
             cwd=str(reviewer_root),
@@ -1347,7 +1408,9 @@ def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
     if result.returncode:
         # #1946 (as #1938): fixed words only; stderr text never reaches the message.
         _refuse('REVIEW_NOT_POSTED', 'Codex Reviewer exited unsuccessfully; details omitted',
-                claim_reason=_nonzero_exit_claim_reason(result.stdout, result.stderr))
+                claim_reason=_nonzero_exit_claim_reason(result.stdout, result.stderr),
+                exit_facts=_exit_facts(result.returncode,
+                                       _codex_session_seen(result.stdout), started))
     binding = task.get('task_binding')
     if type(binding) is not dict:
         _refuse('REVIEW_PROMPT_BINDING_MISSING')
@@ -1515,6 +1578,7 @@ def _dispatch_agy(*, reviewer_root, prompt, task, head, version=1,
                    'NO_COLOR': '1', 'TMPDIR': workdir}
             # The AGY Reviewer never posts or fetches: no gh credential helper
             # and no GitHub/SSH credential variables reach this provider.
+            started = time.monotonic()
             result = subprocess.run(
                 _agy_review_argv(executable, prompt=prompt, model=model,
                                  effort=effort or _AGY_REVIEW_EFFORT,
@@ -1536,7 +1600,9 @@ def _dispatch_agy(*, reviewer_root, prompt, task, head, version=1,
             # Fixed words only; stderr text never reaches the message.
             _refuse('REVIEW_NOT_POSTED',
                     'AGY Reviewer exited unsuccessfully; details omitted',
-                    claim_reason=_nonzero_exit_claim_reason(result.stdout, result.stderr))
+                    claim_reason=_nonzero_exit_claim_reason(result.stdout, result.stderr),
+                    exit_facts=_exit_facts(result.returncode,
+                                           _agy_session_seen(result.stdout), started))
         try:
             with open(log_path, 'rb') as handle:
                 log_text = handle.read(_AGY_REVIEW_MAX_LOG).decode('utf-8', 'replace')
@@ -2840,6 +2906,10 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
         else:
             unknown['unknown_reason'] = _unknown_claim_reason(
                 exc, reviewer_started=reviewer_started)
+        exit_facts = getattr(exc, 'review_exit_facts', None)
+        if valid_exit_facts(exit_facts):
+            # #3253: exit code, session-seen flag and elapsed seconds only.
+            unknown['exit_facts'] = dict(exit_facts)
         mismatch = getattr(exc, 'review_binding_mismatch_keys', None)
         if reason == 'VERDICT_BINDING_MISMATCH' and type(mismatch) is tuple:
             # Keep only the fixed JSON key names; never a returned or expected value.

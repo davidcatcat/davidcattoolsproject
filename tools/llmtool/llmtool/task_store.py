@@ -1647,6 +1647,12 @@ def _known_review_unknown_reason(value):
     return type(value) is str and value in UNKNOWN_CLAIM_REASONS
 
 
+def _known_review_exit_facts(value):
+    """Return whether ``value`` is exactly the content-free exit facts (#3253)."""
+    from .review_dispatch import valid_exit_facts
+    return valid_exit_facts(value)
+
+
 _BINDING_MISMATCH_KEY_NAMES = frozenset(('task_id', 'run_id', 'head'))
 
 
@@ -3015,7 +3021,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
             if (type(item) is not dict or
                     set(item) - frozenset(('failure_reason', 'binding_mismatch_keys',
                                            'rules_sha256', 'bind_failure_reason',
-                                           'unknown_reason',
+                                           'unknown_reason', 'exit_facts',
                                            'review_kind', 'purpose', 'dispute',
                                            'reviewer', 'launch_refusal',
                                            'usage', 'usage_unknown',
@@ -3050,6 +3056,10 @@ def _validate(record, *, strict=True, repository_pattern=None):
                       'bind_failure_reason' in item)) or
                     ('binding_mismatch_keys' in item and
                      not _valid_binding_mismatch_keys(item)) or
+                    # #3253: content-free exit facts; older claims simply lack the key.
+                    ('exit_facts' in item and
+                     (not _known_review_exit_facts(item['exit_facts']) or
+                      'purpose' in item)) or
                     # #1502 WP-F: sha256 of the exact Reviewer rule prefix sent.
                     ('rules_sha256' in item and
                      (type(item['rules_sha256']) is not str or

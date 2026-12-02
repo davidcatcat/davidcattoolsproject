@@ -3734,6 +3734,22 @@ def _reviewer_process_live(claim):
     return True
 
 
+def _unknown_claim_next_version(record, claim):
+    """#3253: the next free review version for an UNKNOWN claim with no failure reason.
+
+    Return None for any other claim (a CLAIMED claim keeps its stop, and an
+    UNKNOWN claim with a failure reason keeps the automatic re-run). The version
+    is one above every stored claim version, ruling claims included. Nothing runs.
+    """
+    if (type(claim) is not dict or claim.get('state') != 'UNKNOWN' or
+            claim.get('failure_reason') is not None):
+        return None
+    versions = [item.get('version') for item in _claims(record)
+                if type(item) is dict and type(item.get('version')) is int and
+                not isinstance(item.get('version'), bool)]
+    return max(versions, default=0) + 1
+
+
 def _review_refusal_rerun(record, claim, d6, pr, store, github_get):
     """Check one bounded automatic re-run of a stored refusal.
 
@@ -6954,6 +6970,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         return _advance_refused(task_id, chain_code)
     step = decide(record, d6, pr, related)
     result, codes, refusal_dict = None, [], None
+    review_next_action = None
     redispatch_reason = None
     ci_routed = False
     rerun_version = None
@@ -7568,11 +7585,22 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         failure = _failure_reason(claim.get('failure_reason')) if claim else None
         if failure is not None:
             codes.append(failure)
+        elif step == 'REVIEW_OUTCOME_UNKNOWN':
+            # #3253: an UNKNOWN claim with no failure reason names the next free
+            # version on the same head. Naming it runs nothing.
+            unknown_next_version = _unknown_claim_next_version(record, claim)
+            if unknown_next_version is not None:
+                review_next_action = (
+                    f'dispatch review version {unknown_next_version} on the same head')
+                result = {'next_review_version': unknown_next_version,
+                          'pr': claim.get('pr'), 'head_sha': claim.get('head_sha')}
     elif step in ('WAITING_REPAIR', 'NEEDS_CWD', 'RUNTIME_NOT_ON_PATH',
                   'REVIEW_NO_CODE_FINDING'):
         codes.append(step)
     next_action =('resume the reviewer to post its verdict' if step == 'REVIEW_NOT_POSTED'
                    else step)
+    if review_next_action is not None and step == 'REVIEW_OUTCOME_UNKNOWN':
+        next_action = review_next_action
     advance_result = {'task_id': task_id, 'step': step, 'result': result,
                       'next': next_action, 'codes': codes}
     if refusal_dict is not None:
