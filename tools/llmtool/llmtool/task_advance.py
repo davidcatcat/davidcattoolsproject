@@ -3858,6 +3858,24 @@ FORMAL_REVIEW_MAX_VERSION = 90
 REVIEW_VERSION_RANGE_EXHAUSTED = 'REVIEW_VERSION_RANGE_EXHAUSTED'
 
 
+def _older_attempt_may_be_live(item):
+    """#3253 F1: True when another claim on the head may still have a running reviewer.
+
+    COMPLETED has ended. An UNKNOWN claim has ended only when it carries neither
+    a native session id nor a bind failure (the session may live on after a bind
+    failure). Any other state, or a non-dict claim, is doubt and counts as live.
+    """
+    if type(item) is not dict:
+        return True
+    state = item.get('state')
+    if state == 'COMPLETED':
+        return False
+    if state == 'UNKNOWN':
+        return (item.get('native_session_id') is not None or
+                'bind_failure_reason' in item)
+    return True
+
+
 def _unknown_claim_next_dispatch(record, claim):
     """#3253: name the next review dispatch for an UNKNOWN claim without a failure reason.
 
@@ -3868,7 +3886,9 @@ def _unknown_claim_next_dispatch(record, claim):
 
     A claim qualifies only when no reviewer attempt for the head may still be
     running: it has no failure_reason, no bind failure (the session may live on),
-    no native session id, and no other claim on the head is CLAIMED or DISPATCHED.
+    no native session id, and no other claim on the head (ruling claims included)
+    may still be running: CLAIMED, DISPATCHED, or UNKNOWN with a native session id
+    or a bind failure.
     """
     if (type(claim) is not dict or claim.get('state') != 'UNKNOWN' or
             'failure_reason' in claim or 'bind_failure_reason' in claim or
@@ -3880,14 +3900,15 @@ def _unknown_claim_next_dispatch(record, claim):
     pr, head = claim['pr'], claim['head_sha']
     versions = []
     for item in _claims(record):
-        if type(item) is not dict or item.get('pr') != pr:
+        if type(item) is not dict:
+            return None
+        if item.get('pr') != pr:
             continue
         version = item.get('version')
         if type(version) is int and not isinstance(version, bool):
             versions.append(version)
         if (item is not claim and item.get('head_sha') == head and
-                'purpose' not in item and
-                item.get('state') in ('CLAIMED', 'DISPATCHED')):
+                _older_attempt_may_be_live(item)):
             return None
     next_version = max(versions, default=0) + 1
     if next_version > FORMAL_REVIEW_MAX_VERSION:

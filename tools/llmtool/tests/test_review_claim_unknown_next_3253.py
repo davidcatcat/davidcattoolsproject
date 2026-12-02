@@ -184,6 +184,44 @@ class UnknownClaimLiveSessionTests(unittest.TestCase):
                 claim = record['review_dispatch_claim'][1]
                 self.assertIsNone(task_advance._unknown_claim_next_dispatch(record, claim))
 
+    def test_older_bind_failure_session_blocks_a_later_sessionless_unknown(self):
+        # F1 sequence: v1 UNKNOWN with a bind failure and a native session id,
+        # then v2 UNKNOWN with no reason and no session on the same head.
+        older = unknown_claim(1, bind_failure_reason='REVIEWER_SESSION_BIND_TIMEOUT',
+                              native_session_id='session-synthetic-1')
+        later = unknown_claim(2)
+        record = base_record(review_dispatch_claim=[older, later])
+        self.assertIsNone(task_advance._unknown_claim_next_dispatch(record, later))
+        result, dispatched, _ = run_advance(record)
+        self.assertEqual(result['step'], 'REVIEW_OUTCOME_UNKNOWN')
+        self.assertEqual(result['next'], 'REVIEW_OUTCOME_UNKNOWN')
+        self.assertIsNone(result['result'])
+        self.assertEqual(dispatched, [])
+
+    def test_older_unknown_with_session_or_bind_failure_alone_blocks(self):
+        for extra in ({'native_session_id': 'session-synthetic-1'},
+                      {'bind_failure_reason': 'REVIEWER_SESSION_BIND_FAILED'}):
+            with self.subTest(extra=extra):
+                older = unknown_claim(1, **extra)
+                later = unknown_claim(2)
+                record = base_record(review_dispatch_claim=[older, later])
+                self.assertIsNone(task_advance._unknown_claim_next_dispatch(record, later))
+
+    def test_older_ended_claims_do_not_block(self):
+        completed = dict(unknown_claim(1), state='COMPLETED')
+        sessionless = unknown_claim(2)
+        later = unknown_claim(3)
+        record = base_record(review_dispatch_claim=[completed, sessionless, later])
+        self.assertEqual(task_advance._unknown_claim_next_dispatch(record, later),
+                         {'version': 4})
+
+    def test_open_ruling_claim_on_the_head_blocks(self):
+        ruling = {'executor_task': 'executor-1', 'pr': 17, 'head_sha': HEAD, 'version': 91,
+                  'state': 'DISPATCHED', 'purpose': 'dispute_ruling'}
+        later = unknown_claim(1)
+        record = base_record(review_dispatch_claim=[later, ruling])
+        self.assertIsNone(task_advance._unknown_claim_next_dispatch(record, later))
+
 
 class UnknownClaimVersionRangeTests(unittest.TestCase):
     """F2: a next version above the formal maximum is an explicit range stop."""
