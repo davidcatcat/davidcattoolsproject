@@ -249,6 +249,37 @@ class ChainCountTests(unittest.TestCase):
             unreadable_store, task_id=PSC_TASK, family=FAMILY,
             failed_corrections=2)
 
+        class _NoTaskIdsStore:
+            def __init__(self, records):
+                self._inner = _ChainStore(records)
+                self.records = self._inner.records
+
+            def get(self, task_id):
+                return self._inner.get(task_id)
+
+        without_task_ids = _NoTaskIdsStore({
+            PSC_TASK: _task_record(
+                PSC_TASK,
+                repair_claims=[{'family': FAMILY, 'pr': PR}] * 2,
+                claims=[review_claim(task_id=PSC_TASK)]),
+        })
+        self.assert_argument_invalid(
+            without_task_ids, task_id=PSC_TASK, family=FAMILY,
+            failed_corrections=2)
+
+        class _NonCallableTaskIdsStore(_ChainStore):
+            task_ids = None
+
+        non_callable_task_ids = _NonCallableTaskIdsStore({
+            PSC_TASK: _task_record(
+                PSC_TASK,
+                repair_claims=[{'family': FAMILY, 'pr': PR}] * 2,
+                claims=[review_claim(task_id=PSC_TASK)]),
+        })
+        self.assert_argument_invalid(
+            non_callable_task_ids, task_id=PSC_TASK, family=FAMILY,
+            failed_corrections=2)
+
 
 if __name__ == '__main__':
     unittest.main()

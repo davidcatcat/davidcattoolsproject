@@ -1823,7 +1823,7 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
         base_family = family[:-len('-ec2')] if is_ec2 else family
         counts = lineage_counts.lineage_counts(
             store, task, base_family=base_family,
-            include_successors=callable(getattr(store, 'task_ids', None)))
+            include_successors=True)
         count = counts['test_fails' if is_ec2 else 'review_repairs']
         if type(count) is not int or count < failed_corrections:
             _refuse('HIGH_DEBUG_ARGUMENT_INVALID')
