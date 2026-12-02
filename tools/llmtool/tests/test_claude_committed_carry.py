@@ -158,7 +158,7 @@ class ClaudeCommittedCarryTests(unittest.TestCase):
     def test_3184_spec_correction_continuation_carries_its_lineage_head(self):
         delivered = {'developer': {'executor_task_id': 'executor-d6',
                                    'state': 'DEVELOPER_RESPONDED'}}
-        root_id, repair_id = 'a' * 32, 'b' * 32
+        root_id, repair_id = '7' * 32, '8' * 32
         status_code, task, direct_event = self.run_case(
             linked={root_id: delivered, repair_id: delivered},
             lineage=frozenset({root_id, repair_id}))
@@ -173,7 +173,7 @@ class ClaudeCommittedCarryTests(unittest.TestCase):
         delivered = {'developer': {'executor_task_id': 'executor-d6',
                                    'state': 'DEVELOPER_RESPONDED'}}
         self.assert_no_carry(self.run_case(
-            linked={'a' * 32: delivered, 'c' * 32: delivered}, lineage=frozenset({'a' * 32})))
+            linked={'7' * 32: delivered, '9' * 32: delivered}, lineage=frozenset({'7' * 32})))
 
     def test_a_refused_store_write_keeps_the_launch_source(self):
         self.assert_no_carry(self.run_case(
