@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from llmtool import cli, read_scope_advice, review_repair, task_advance
+from llmtool import cli, read_scope_advice, review_repair, review_result, task_advance
 from llmtool.errors import LLMToolError
 
 TRACKED = [
@@ -100,6 +100,14 @@ class FindingLinesTests(unittest.TestCase):
         self.assertEqual(review_repair._blocking_finding_lines('a\nb\n[P1] x/y.py'), ['[P1] x/y.py'])
         self.assertEqual(review_repair._blocking_finding_lines(None), [])
 
+    def test_inline_structured_finding_is_a_finding_line(self):
+        # #3121: "Formal review of the specified diff. Finding: F1 [Medium] ..."
+        text = ('a\nb\nFormal review. Finding: F1 [Medium] docs/x.md:4 claim is wrong.\n'
+                'Intro. Finding: F2 [Low] docs/x.md:5 wording.\n'
+                'Mentions the word Finding: without an ID.')
+        self.assertEqual(review_repair._blocking_finding_lines(text),
+                         ['Finding: F1 [Medium] docs/x.md:4 claim is wrong.'])
+
 
 class ReadScopeGateTests(unittest.TestCase):
     def setUp(self):
@@ -162,6 +170,37 @@ class NoCodeFindingTests(unittest.TestCase):
         self.assertFalse(review_repair._no_code_finding(
             self._task('COMPLETED'), dict(base, version=2)))
         self.assertTrue(review_repair._no_code_finding(self._task('COMPLETED'), base))
+
+
+class InlineFindingCountTests(unittest.TestCase):
+    """#3121: the verdict finding count sees a structured finding written mid-line."""
+
+    def _count(self, finding_line):
+        head = 'a' * 40
+        body = ('<!-- activity: type=review_verdict actor=PM target=PM status=FIX -->\n'
+                'Verdict: FAIL | Version: v2 | HEAD: ' + head + '\n' + finding_line + '\n')
+        comment = {'id': 5, 'body': body, 'created_at': 't', 'updated_at': 't'}
+        task = {'task_id': 'b' * 32, 'run_id': 'c' * 32, 'developer': None,
+                'task_binding': {'contract_digest': 'd' * 64}}
+        result = review_result._comment_verdict(comment, head=head, version=2, task=task)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[2], 'REVIEW_FAIL')
+        return result[3]
+
+    def test_mid_line_finding_counts(self):
+        self.assertEqual(self._count(
+            'Formal review of the specified diff. Finding: F1 [Medium] docs/x.md:42 '
+            'the note is wrong.'), 1)
+
+    def test_prose_without_structured_finding_still_counts_zero(self):
+        self.assertEqual(self._count('No code defect found; Finding: none.'), 0)
+
+    def test_completed_claim_with_mid_line_finding_is_not_no_code(self):
+        task = {'review_dispatch_claim': [
+            {'pr': 7, 'head_sha': 'a' * 40, 'version': 2, 'state': 'COMPLETED'}]}
+        packet = {'pr': 7, 'failed_head': 'a' * 40, 'version': 2,
+                  'findings_count': self._count('Lead. Finding: F1 [High] a.md:1 x')}
+        self.assertFalse(review_repair._no_code_finding(task, packet))
 
 
 class WiringTests(unittest.TestCase):
