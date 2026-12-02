@@ -6028,6 +6028,216 @@ def _lineage_after_merge(result, store, task_id, record, *, merged_now=False):
     return result
 
 
+INSTALLED_CHECKOUT_FAST_FORWARD_FAILED = 'INSTALLED_CHECKOUT_FAST_FORWARD_FAILED'
+_FF_MAIN_REF = 'refs/heads/main'
+
+
+class _FastForwardRefused(Exception):
+    """A fast-forward step refused or failed; reason is a short internal label."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _ff_git(run, root, args, reason, *, allowed=(0,)):
+    """Run one git command; any exception or unexpected exit code refuses.
+
+    _ExternalActionRefused is a BaseException; it is caught here so a per-action
+    re-check can never change the merge result (the merge is already done).
+    """
+    try:
+        result = run(root, args)
+    except (Exception, _ExternalActionRefused):
+        raise _FastForwardRefused(reason) from None
+    if getattr(result, 'returncode', None) not in allowed:
+        raise _FastForwardRefused(reason)
+    return result
+
+
+def _ff_text(result, reason):
+    out = getattr(result, 'stdout', None)
+    if type(out) is bytes:
+        try:
+            return out.decode('utf-8')
+        except UnicodeDecodeError:
+            raise _FastForwardRefused(reason) from None
+    if type(out) is str:
+        return out
+    raise _FastForwardRefused(reason)
+
+
+def _ff_sha(run, root, args, reason):
+    value = _ff_text(_ff_git(run, root, args, reason), reason).strip()
+    if not _HEX40.fullmatch(value):
+        raise _FastForwardRefused(reason)
+    return value
+
+
+def _ff_head_on_main(run, root):
+    """True when HEAD is the symbolic ref refs/heads/main (never a detached HEAD)."""
+    result = _ff_git(run, root, ['symbolic-ref', '-q', 'HEAD'], 'NOT_ON_MAIN',
+                     allowed=(0, 1))
+    return (getattr(result, 'returncode', None) == 0 and
+            _ff_text(result, 'NOT_ON_MAIN').strip() == _FF_MAIN_REF)
+
+
+def _ff_would_overwrite(root, added_paths):
+    """True when a path the update adds, or a parent of it, is already on disk.
+
+    An added path is not tracked at the verified commit, so anything there is a
+    local file: untracked or ignored. The update must refuse rather than
+    replace it, whatever git's own ignore rules would allow.
+    """
+    for path in added_paths:
+        parts = path.split('/')
+        if (not path or path.startswith('/') or any(p in ('', '.', '..') for p in parts)):
+            return True
+        if os.path.lexists(os.path.join(root, *parts)):
+            return True
+        for depth in range(1, len(parts)):
+            parent = os.path.join(root, *parts[:depth])
+            if os.path.lexists(parent) and (os.path.islink(parent) or
+                                            not os.path.isdir(parent)):
+                return True
+    return False
+
+
+def _fast_forward_steps(root, run):
+    """Fast-forward main of the installed checkout; raise _FastForwardRefused.
+
+    The only ref this changes is refs/heads/main, only by update-ref with the
+    verified local SHA as the old value (one compare-and-swap) and the fetched
+    SHA as the new value. Nothing here is relative to HEAD: no merge, reset,
+    checkout or pull. The working tree is updated with read-tree between the two
+    explicit commits. HEAD is re-read right before the tree update, after it and
+    after the ref update, so a branch switch by another process can never make
+    a branch other than main move; the run then fails. The write order is: tree
+    update (refuses, all or nothing, on any local change), then the ref CAS.
+    """
+    if (type(root) is not str or not os.path.isabs(root) or
+            not os.path.isdir(os.path.join(root, '.git'))):
+        raise _FastForwardRefused('ROOT_INVALID')
+    # The fetched SHA is an exact value named by the remote, fetched, then
+    # required to be a commit present locally.
+    listed = _ff_text(_ff_git(run, root, ['ls-remote', '--heads', 'origin', _FF_MAIN_REF],
+                              'FETCH_FAILED'), 'FETCH_FAILED').split()
+    if len(listed) != 2 or listed[1] != _FF_MAIN_REF or not _HEX40.fullmatch(listed[0]):
+        raise _FastForwardRefused('FETCH_FAILED')
+    target = listed[0]
+    _ff_git(run, root, ['fetch', '--no-tags', 'origin', _FF_MAIN_REF], 'FETCH_FAILED')
+    _ff_git(run, root, ['cat-file', '-e', f'{target}^{{commit}}'], 'FETCH_FAILED')
+
+    if not _ff_head_on_main(run, root):
+        raise _FastForwardRefused('NOT_ON_MAIN')
+    local = _ff_sha(run, root, ['rev-parse', '--verify', f'{_FF_MAIN_REF}^{{commit}}'],
+                    'LOCAL_MAIN_UNKNOWN')
+    status = _ff_text(_ff_git(run, root, ['status', '--porcelain=v1', '-z',
+                                          '--untracked-files=all'], 'DIRTY'), 'DIRTY')
+    if status:
+        raise _FastForwardRefused('DIRTY')
+    if local == target:
+        return
+    ancestor = _ff_git(run, root, ['merge-base', '--is-ancestor', local, target],
+                       'NOT_FAST_FORWARD', allowed=(0, 1))
+    if getattr(ancestor, 'returncode', None) != 0:
+        raise _FastForwardRefused('NOT_FAST_FORWARD')
+    added = _ff_text(_ff_git(run, root, ['diff', '--no-renames', '--name-only', '-z',
+                                         '--diff-filter=A', local, target],
+                             'WOULD_OVERWRITE'), 'WOULD_OVERWRITE')
+    if _ff_would_overwrite(root, [p for p in added.split('\0') if p]):
+        raise _FastForwardRefused('WOULD_OVERWRITE')
+
+    def undo_tree():
+        # Best effort, only with HEAD on main: the index is then main's. Any
+        # failure is ignored; the run already reports FAILED.
+        try:
+            if _ff_head_on_main(run, root):
+                _ff_git(run, root, ['read-tree', '-m', '-u', target, local], 'UNDO')
+        except _FastForwardRefused:
+            pass
+
+    if not _ff_head_on_main(run, root):
+        raise _FastForwardRefused('NOT_ON_MAIN')
+    # Tree update between two explicit commits: independent of HEAD. It refuses
+    # (changing nothing) when a local or ignored file is in the way.
+    _ff_git(run, root, ['read-tree', '-m', '-u', local, target], 'WORKTREE_UPDATE_REFUSED')
+    try:
+        still_main = _ff_head_on_main(run, root)
+    except _FastForwardRefused:
+        still_main = False
+    if not still_main:
+        undo_tree()
+        raise _FastForwardRefused('NOT_ON_MAIN')
+    try:
+        _ff_git(run, root, ['update-ref', '-m', 'llmtool: fast-forward main to origin/main',
+                            _FF_MAIN_REF, target, local], 'MAIN_MOVED')
+    except _FastForwardRefused:
+        undo_tree()
+        raise
+    # Final re-verification: HEAD is still main and main is at the expected SHA.
+    try:
+        on_main = _ff_head_on_main(run, root)
+    except _FastForwardRefused:
+        on_main = False
+    try:
+        tip = _ff_sha(run, root, ['rev-parse', '--verify', f'{_FF_MAIN_REF}^{{commit}}'],
+                      'MAIN_UNVERIFIED')
+    except _FastForwardRefused:
+        tip = None
+    if on_main and tip == target:
+        return
+    if tip == target and not on_main:
+        # HEAD left main after the check: put main back, one compare-and-swap.
+        try:
+            _ff_git(run, root, ['update-ref', '-m', 'llmtool: undo fast-forward',
+                                _FF_MAIN_REF, local, target], 'UNDO')
+        except _FastForwardRefused:
+            pass
+    raise _FastForwardRefused('HEAD_OR_MAIN_CHANGED')
+
+
+def _fast_forward_installed_checkout(root, git_runner):
+    """Fast-forward main of the installed (canonical) checkout; None on success.
+
+    Returns None when main is now at origin's main (or already was), else the
+    short reason for the refusal or failure: ROOT_INVALID, FETCH_FAILED,
+    NOT_ON_MAIN, DIRTY, NOT_FAST_FORWARD, WOULD_OVERWRITE,
+    WORKTREE_UPDATE_REFUSED, MAIN_MOVED, HEAD_OR_MAIN_CHANGED, LOCAL_MAIN_UNKNOWN
+    or UNKNOWN. It never raises.
+    """
+    try:
+        _fast_forward_steps(root, git_runner)
+    except _FastForwardRefused as refused:
+        return refused.reason
+    except (Exception, _ExternalActionRefused):
+        return 'UNKNOWN'
+    return None
+
+
+def _fast_forward_after_merge(result, d6, git_runner):
+    """#1019: fast-forward the installed checkout after a merge; the result never changes.
+
+    The canonical checkout is the parent of the D6 common dir. A refused or
+    failed fast-forward only appends INSTALLED_CHECKOUT_FAST_FORWARD_FAILED to
+    result['codes']; the step, result and Task state are left as they are.
+    """
+    common_dir = d6.get('common_dir') if type(d6) is dict else None
+    root = None
+    if (type(common_dir) is str and os.path.isabs(common_dir) and
+            os.path.basename(common_dir.rstrip('/')) == '.git'):
+        root = str(Path(common_dir.rstrip('/')).parent)
+    reason = _fast_forward_installed_checkout(root, git_runner)
+    if reason is not None:
+        codes = result.get('codes')
+        if type(codes) is not list:
+            codes = list(codes) if type(codes) is tuple else []
+            result['codes'] = codes
+        if INSTALLED_CHECKOUT_FAST_FORWARD_FAILED not in codes:
+            codes.append(INSTALLED_CHECKOUT_FAST_FORWARD_FAILED)
+    return result
+
+
 def _recorded_merge_lineage_close(record, store, task_id, pr_number, github_get, *,
                                   plan=False):
     """#2491: close an OPEN lineage member whose merge advance already recorded.
@@ -6301,6 +6511,7 @@ def advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                     guard, repair_review_call or review_repair.repair_review),
                 publish_git_runner=_guarded_runner(
                     guard, publish_git_runner or _publish_run_git, gh=False),
+                installed_git_runner=publish_git_runner or _publish_run_git,
                 publish_gh_runner=_guarded_runner(
                     guard, publish_gh_runner or _publish_run_gh, gh=True),
                 merge_gh_runner=_guarded_runner(
@@ -6451,8 +6662,13 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                   record_result_call=None, merge_gh_runner, label_gh_runner=None,
                   owner_acceptance=None, owner_exception=None, executor_task=None,
                   sleep_fn=None, sleep=None, ci_job_log_fetch=None, job_log_fetch=None,
-                  profile=_UNSET, ack_context=None, plan=False):
+                  profile=_UNSET, ack_context=None, plan=False, installed_git_runner=None):
     """One advance step; the caller holds the advance lease and passes guarded runners.
+
+    installed_git_runner is the unguarded git runner for the installed-checkout
+    fast-forward after a merge (#1019): that update acts on the canonical
+    checkout, not on the Task, and runs after the merge has closed a lineage
+    member, so the Task's external-action guard (I4) would refuse its fetch.
 
     ack_context carries to _ack_remote_test_events, _ack_reviewer_events and
     _ack_lineage_events what this call read at its start, whether it published
@@ -6650,6 +6866,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             replay.update(task_id=task_id, next=replay['step'])
             if not plan:
                 _lineage_after_merge(replay, store, task_id, record)
+                # #1019: a replay also fast-forwards the installed checkout.
+                _fast_forward_after_merge(replay, d6, installed_git_runner or publish_git_runner)
             return consume(replay, record, store, d6['result_head'])
         merge_result = _merge_once(store=store, record=record, number=number,
             head=d6['result_head'], pr=pr, events=related['events'], github_get=get,
@@ -6685,6 +6903,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         merge_result.update(task_id=task_id, next=merge_result['step'])
         if not plan and merge_result.get('step') == 'MERGED':
             _lineage_after_merge(merge_result, store, task_id, record, merged_now=True)
+            # #1019: the installed checkout must not run stale source; a refused
+            # or failed fast-forward only appends its code (the merge stands).
+            _fast_forward_after_merge(merge_result, d6, installed_git_runner or publish_git_runner)
         return consume(merge_result, record, store, d6['result_head'])
     if type(d6) is dict and d6.get('state') == 'D6_BINDING_UNAVAILABLE':
         code = d6.get('code') if type(d6.get('code')) is str else 'D6_BINDING_UNAVAILABLE'
