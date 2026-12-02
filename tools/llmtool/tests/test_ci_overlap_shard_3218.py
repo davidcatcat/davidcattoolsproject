@@ -226,6 +226,60 @@ class CiOverlapShardTests(unittest.TestCase):
         repair.assert_called_once()
         dispatch.assert_not_called()
 
+    def test_shard_log_fetched_once_and_skips_unreadable_first_shard(self):
+        files = [{'filename': 'tools/llmtool/llmtool/task_store.py', 'status': 'modified'}]
+        run = _sharded_failed_run(output=None)
+        second_shard_id = SHARD_JOB_ID + 1
+        shard_jobs = [
+            {
+                'id': AGGREGATE_JOB_ID,
+                'run_id': WORKFLOW_RUN_ID,
+                'run_attempt': 1,
+                'head_sha': HEAD,
+                'name': LINUX_CHECK,
+                'status': 'completed',
+                'conclusion': 'failure',
+            },
+            {
+                'id': SHARD_JOB_ID,
+                'run_id': WORKFLOW_RUN_ID,
+                'run_attempt': 1,
+                'head_sha': HEAD,
+                'name': 'linux shard 1/3 (3.14)',
+                'status': 'completed',
+                'conclusion': 'failure',
+            },
+            {
+                'id': second_shard_id,
+                'run_id': WORKFLOW_RUN_ID,
+                'run_attempt': 1,
+                'head_sha': HEAD,
+                'name': 'linux shard 2/3 (3.14)',
+                'status': 'completed',
+                'conclusion': 'failure',
+            },
+        ]
+        log = (
+            '2026-12-02T00:00:00.0000000Z '
+            'FAIL: test_save (test_task_store.TaskStoreTests)\n'
+            '2026-12-02T00:00:01.0000000Z AssertionError\n'
+        )
+        fetched = []
+
+        def fetch(job_id):
+            fetched.append(job_id)
+            return log if job_id == second_shard_id else None
+
+        result, repair, dispatch = self._advance(
+            _base_record(), _make_github(files, run, shard_jobs=shard_jobs), fetch)
+
+        self.assertEqual(result['step'], 'CI_FAILED')
+        self.assertEqual(result['codes'], [])
+        self.assertEqual(fetched, [SHARD_JOB_ID, second_shard_id])
+        repair.assert_called_once()
+        self.assertEqual(repair.call_args.kwargs['ci_failure']['job_id'], second_shard_id)
+        dispatch.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

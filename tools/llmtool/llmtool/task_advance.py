@@ -1275,6 +1275,8 @@ def _pr_changed_paths(number, github_get):
 
 def _declared_test_modules(record):
     """Return the Task's declared test modules as a tuple, or None if unreadable."""
+    if type(record) is not dict or not record:
+        return None
     try:
         modules = remote_test.remote_required_modules(record)
     except Exception:
@@ -1291,24 +1293,21 @@ def _declared_test_modules(record):
 
 
 def _shard_log_failing_modules(shard_job_ids, job_log_fetch=None):
-    """Extract candidate failing test module names from failed shard job logs."""
+    """Extract candidate failing test module names from the first usable failed shard log."""
     if not shard_job_ids:
         return []
     fetch = _read_ci_job_log if job_log_fetch is None else job_log_fetch
-    found = []
-    seen = set()
     for shard_job_id in shard_job_ids:
         try:
             log_text = _ci_job_log_text(fetch(shard_job_id))
         except Exception:
-            return []
+            continue
         if log_text is None:
-            return []
-        for module in _ci_log_failing_modules(log_text):
-            if module not in seen:
-                seen.add(module)
-                found.append(module)
-    return found
+            continue
+        if not _failing_test_names(log_text):
+            continue
+        return _ci_log_failing_modules(log_text)
+    return []
 
 
 def _ci_failure_overlap_status(run, record, number, github_get, *,
@@ -1320,11 +1319,11 @@ def _ci_failure_overlap_status(run, record, number, github_get, *,
             shard_job_ids, job_log_fetch=job_log_fetch)
     if not failing_modules:
         return ci_failure_overlap.UNKNOWN, []
-    changed_paths = _pr_changed_paths(number, github_get)
-    if changed_paths is None:
-        return ci_failure_overlap.UNKNOWN, failing_modules
     declared_modules = _declared_test_modules(record)
     if declared_modules is None:
+        return ci_failure_overlap.UNKNOWN, failing_modules
+    changed_paths = _pr_changed_paths(number, github_get)
+    if changed_paths is None:
         return ci_failure_overlap.UNKNOWN, failing_modules
     status = ci_failure_overlap.overlap(failing_modules, changed_paths, declared_modules)
     return status, failing_modules
@@ -1603,6 +1602,20 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         return 'REPAIR_RESULT_NOT_PUBLISHED', ['REPAIR_RESULT_NOT_PUBLISHED'], None
     retry_claim_id = None
     shard_job_ids = None
+    fetch_log = _read_ci_job_log if job_log_fetch is None else job_log_fetch
+    fetched_logs = {}
+
+    def cached_job_log_fetch(target_job_id):
+        if target_job_id not in fetched_logs:
+            try:
+                fetched_logs[target_job_id] = (True, fetch_log(target_job_id))
+            except Exception as exc:
+                fetched_logs[target_job_id] = (False, exc)
+        ok, payload = fetched_logs[target_job_id]
+        if not ok:
+            raise payload
+        return payload
+
     if action == 'REPAIR_RETRY':
         retry = next((item for item in reversed(related.get('repair_claims', []))
                       if type(item) is dict and item.get('head_sha') == head and
@@ -1616,7 +1629,7 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
             shard_job_ids = _failed_linux_shard_job_ids(run, head, github_get)
         overlap_status, failing_modules = _ci_failure_overlap_status(
             run, record, number, github_get,
-            shard_job_ids=shard_job_ids or (), job_log_fetch=job_log_fetch)
+            shard_job_ids=shard_job_ids or (), job_log_fetch=cached_job_log_fetch)
         if overlap_status == ci_failure_overlap.NO_OVERLAP:
             return (
                 'WAITING_ENV',
@@ -1650,7 +1663,7 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         shard_job_ids = (_failed_linux_shard_job_ids(run, head, github_get)
                          if conclusion == 'failure' and run.get('name') == linux_check else [])
     excerpt, failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable = (
-        _ci_failure_details(run, d6.get('root'), job_log_fetch=job_log_fetch,
+        _ci_failure_details(run, d6.get('root'), job_log_fetch=cached_job_log_fetch,
                             shard_job_ids=shard_job_ids))
     ci_failure = {
         'head': head,
