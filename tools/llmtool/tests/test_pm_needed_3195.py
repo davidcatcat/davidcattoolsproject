@@ -309,7 +309,7 @@ class UndecidableTests(unittest.TestCase):
         # A claim on an older head does not count against the current head.
         task_id, record = _task(review_dispatch_claim=[
             _claim('COMPLETED', 1, head=OLD_HEAD),
-            _claim('COMPLETED', 2, head=HEAD, version=2)],
+            _claim('COMPLETED', 2, head=HEAD)],
             completion_events=[_event('REVIEW_PASS', version=2)])
         self.assertNotIn('REVIEW_CLAIMS_AMBIGUOUS',
                          [item['code'] for item in _derive((task_id, record))])
