@@ -96,6 +96,8 @@ class StopTests(unittest.TestCase):
         stops = (
             ('DEVELOPER_ATTENTION', 'DEVELOPER_ATTENTION'),
             ('DEVELOPER_START_FAILED', 'DEVELOPER_START_FAILED'),
+            # An exact-head remote-test receipt of SHA_MISMATCH or NOT_EXECUTED.
+            ('NEEDS_ATTENTION', 'NEEDS_ATTENTION'),
             ('REPAIR_OUTCOME_UNKNOWN', 'REPAIR_OUTCOME_UNKNOWN'),
             ('REVIEW_NO_CODE_FINDING', 'REVIEW_NO_CODE_FINDING'),
             ('REVIEWER_ATTENTION', 'REVIEWER_ATTENTION'),
@@ -260,6 +262,40 @@ class RepairTests(unittest.TestCase):
                     [_entry(task_id, 'REPAIR_TASK_RECORD_UNAVAILABLE')] + own,
                     key=lambda item: item['task_id'])
                 self.assertEqual(_derive((task_id, record), extra=extra), expected)
+
+    def test_an_unreadable_repair_child_needs_the_pm_whatever_the_claim_state(self):
+        for state in ('CLAIMED', 'DISPATCHED', 'UNKNOWN', 'FAILED', 'COMPLETED',
+                      'SOME_OTHER_STATE'):
+            for name, extra in (('missing', {}), ('unreadable', 'unreadable')):
+                with self.subTest(state=state, child=name):
+                    child = uuid.uuid4().hex
+                    task_id, record = _failed_review(review_repair_claims=[
+                        _repair_claim(state, HEAD, repair_id=child)])
+                    own = []
+                    if extra == 'unreadable':
+                        extra = {child: None}
+                        own = [_entry(child, 'PM_NEEDED_RECORD_UNREADABLE', None)]
+                    expected = sorted(
+                        [_entry(task_id, 'REPAIR_TASK_RECORD_UNAVAILABLE')] + own,
+                        key=lambda item: item['task_id'])
+                    self.assertEqual(_derive((task_id, record), extra=extra), expected)
+
+    def test_a_failed_test_repair_claim_with_an_unreadable_child_needs_the_pm(self):
+        # A test-failure repair: the head has no review claim, and the claim
+        # FAILED. Its child record is gone, so the chain is in doubt.
+        child = uuid.uuid4().hex
+        task_id, record = _task(review_repair_claims=[
+            _repair_claim('FAILED', HEAD, repair_id=child)])
+        self.assertEqual(_derive((task_id, record)),
+                         [_entry(task_id, 'REPAIR_TASK_RECORD_UNAVAILABLE')])
+        self.assertEqual(_derive((task_id, record), decide=_fake('REPAIR_RETRY')),
+                         [_entry(task_id, 'REPAIR_TASK_RECORD_UNAVAILABLE')])
+
+    def test_a_repair_claim_that_names_no_child_needs_the_pm(self):
+        task_id, record = _task(review_repair_claims=[
+            _repair_claim('FAILED', HEAD, repair_id=None, repair_task_id=None)])
+        self.assertEqual(_derive((task_id, record)),
+                         [_entry(task_id, 'REPAIR_TASK_RECORD_UNAVAILABLE')])
 
     def test_a_chain_in_doubt_counts_as_a_repair_already_used(self):
         task_id, record = _failed_review(continues='f' * 32)

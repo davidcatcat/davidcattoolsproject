@@ -58,7 +58,8 @@ function task advance uses (``task_advance.decide``) on snapshots built from the
 record. The D6 head and the pull request are taken from what the record says
 (completion result head, published PR); nothing is observed. A Task whose step is
 one of these stops needs the PM, attributed to its Developer route:
-DEVELOPER_ATTENTION, DEVELOPER_START_FAILED, REPAIR_OUTCOME_UNKNOWN,
+DEVELOPER_ATTENTION, DEVELOPER_START_FAILED, NEEDS_ATTENTION (an exact-head
+remote-test receipt of SHA_MISMATCH or NOT_EXECUTED), REPAIR_OUTCOME_UNKNOWN,
 REVIEW_UNUSABLE_STOPPED, REVIEW_NO_CODE_FINDING, REVIEWER_ATTENTION and
 REVIEW_NOT_POSTED (reported as REVIEW_RESULT_REFUSED). RECORD_REVIEW_RESULT is
 reported the same way: task advance refuses it as REVIEW_NOT_POSTED when the
@@ -75,7 +76,7 @@ REVIEW_RERUN_UNDECIDABLE, or a fixed REVIEW_RERUN_* refusal reason), more than
 one review claim on one PR head, finished, live or a stored refusal
 (REVIEW_CLAIMS_AMBIGUOUS), a record that
 cannot be read (PM_NEEDED_RECORD_UNREADABLE), a live repair claim whose repair
-Task cannot be read (REPAIR_TASK_RECORD_UNAVAILABLE), a repair chain in doubt
+Task cannot be read, whatever the claim state (REPAIR_TASK_RECORD_UNAVAILABLE), a repair chain in doubt
 (REVIEW_REPAIR_PM_REQUIRED) and any exception from the decision or a malformed
 record (PM_NEEDED_UNDECIDABLE). When the route scan finds a record it
 cannot read, the route view carries its ``error_code`` and
@@ -128,13 +129,14 @@ _PM_STEP_CODES = {
     'REPAIR_OUTCOME_UNKNOWN': 'REPAIR_OUTCOME_UNKNOWN',
     'REVIEW_NO_CODE_FINDING': 'REVIEW_NO_CODE_FINDING',
     'REVIEWER_ATTENTION': 'REVIEWER_ATTENTION',
+    # An exact-head remote-test receipt of SHA_MISMATCH or NOT_EXECUTED.
+    'NEEDS_ATTENTION': 'NEEDS_ATTENTION',
     'REVIEW_NOT_POSTED': 'REVIEW_RESULT_REFUSED',
     # Task advance records the result itself, but it refuses with REVIEW_NOT_POSTED
     # when the verdict cannot be posted. With records alone that is undecidable,
     # so a Task waiting to record a review result counts as needing the PM.
     'RECORD_REVIEW_RESULT': 'REVIEW_RESULT_REFUSED',
 }
-_LIVE_REPAIR_CLAIM_STATES = ('CLAIMED', 'DISPATCHED', 'UNKNOWN')
 _HEX40 = re.compile(r'[0-9a-f]{40}')
 
 
@@ -351,8 +353,10 @@ def _related(view, record):
                 raise ValueError('repair Task is not named')
             state = task_advance.derive_repair_state(view.get(repair_id))
         except Exception:
+            # Whatever the claim state (FAILED included), a repair child that
+            # cannot be read leaves the chain in doubt.
             state = 'RECORD_UNAVAILABLE'
-            unreadable = unreadable or claim.get('state') in _LIVE_REPAIR_CLAIM_STATES
+            unreadable = True
         repairs.append(dict(claim, repair_state=state))
     events = record.get('completion_events')
     events = [event for event in events if type(event) is dict] if type(events) is list else []
