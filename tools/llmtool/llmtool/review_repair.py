@@ -1094,8 +1094,9 @@ def _repair_retry_admitted(store, claim):
     """True only when the claim's repair Task is read and its run ended without a change.
 
     #2974: task_advance.derive_repair_state gives BLOCKED for a no-change answer
-    (Claude CLAUDE_NO_CHANGES, a Codex BLOCKED outcome, or a direct-route answer
-    with an empty diff). UNAVAILABLE (for example a gw-agent run that ended
+    (Claude CLAUDE_NO_CHANGES, a Codex BLOCKED outcome, an AGY AGY_BLOCKED
+    answer whose run ended with cleanup CONFIRMED (#3190), or a direct-route
+    answer with an empty diff). UNAVAILABLE (for example a gw-agent run that ended
     CONTEXT_EXHAUSTED) and OUTPUT_REJECTED are retried too, as advance does: an
     auto review repair after the first is REVIEW_REPAIR_PM_REQUIRED, so without
     this a manual repair only replayed the claim and no command could run it

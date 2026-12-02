@@ -3949,6 +3949,23 @@ def _start_failed_repair(related, head):
     return {'repair_task_id': repair_task}
 
 
+def _agy_blocked_run_ended(developer):
+    """#3190: True only for an AGY BLOCKED answer whose run ended and cleaned up.
+
+    task_submission_cli's AGY direct run records state BLOCKED with error code
+    AGY_BLOCKED only after the run returned with no change and a final reply
+    that starts with BLOCKED. The run is known to have ended only when its
+    recorded execution cleanup is CONFIRMED; a missing or unconfirmed cleanup
+    stays an unknown outcome. Such an answer counts as a no-change result like
+    Claude's CLAUDE_NO_CHANGES.
+    """
+    if (type(developer) is not dict or developer.get('state') != 'BLOCKED' or
+            developer.get('error_code') != 'AGY_BLOCKED'):
+        return False
+    execution = developer.get('execution')
+    return type(execution) is dict and execution.get('cleanup_status') == 'CONFIRMED'
+
+
 def derive_repair_state(repair_record):
     """Normalize a repair Task record into the state used by the advance loop.
 
@@ -3963,6 +3980,8 @@ def derive_repair_state(repair_record):
     # This failure updates only the developer field, so check it before the
     # top-level state, which may still read PM_PENDING.
     if state == 'BLOCKED' and developer.get('error_code') == 'CLAUDE_NO_CHANGES':
+        return 'BLOCKED'
+    if _agy_blocked_run_ended(developer):
         return 'BLOCKED'
     if state == 'BLOCKED' and start_failure.record_checks(repair_record).start_failure:
         return 'START_FAILED'

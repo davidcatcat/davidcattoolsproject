@@ -12,8 +12,8 @@ from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
 from llmtool.task_store import TaskStoreConflict
-from llmtool import (review_dispatch, skill_ledger, skill_manifest, task_completion,
-                     task_submission_cli, worker_dispatch)
+from llmtool import (review_dispatch, skill_ledger, skill_manifest, task_advance,
+                     task_completion, task_submission_cli, worker_dispatch)
 from llmtool.developer_routes import (RouteError, resolve_route_max_diff_bytes,
                                      resolve_route_max_prompt_bytes)
 from llmtool.developer_routes.agy import owner_assignment_gate
@@ -665,6 +665,9 @@ class AgyRouteWiringTests(unittest.TestCase):
         self.assertEqual(events, [])
         self.assertEqual(developer['reported'], {'summary': reply.strip()})
         self.assertEqual(developer['execution']['stdout_sha256'], 'e' * 64)
+        # #3190: the ended run with confirmed cleanup is a no-change repair result.
+        self.assertEqual(developer['execution']['cleanup_status'], 'CONFIRMED')
+        self.assertEqual(task_advance.derive_repair_state(task), 'BLOCKED')
 
     def test_agy_casual_blocked_mention_with_empty_diff_stays_responded(self):
         for reply in (
