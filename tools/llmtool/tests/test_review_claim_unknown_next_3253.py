@@ -86,6 +86,63 @@ class UnknownClaimNamesNextVersionTests(unittest.TestCase):
                 self.assertEqual(result['result']['next_review_version'], 2)
                 self.assertEqual(dispatched, [])
 
+    def _assert_plain_stop(self, claims):
+        result, dispatched, _ = _advance(self, claims)
+        self.assertEqual(result['step'], 'REVIEW_OUTCOME_UNKNOWN')
+        self.assertEqual(result['codes'], ['REVIEW_OUTCOME_UNKNOWN'])
+        self.assertEqual(result['next'], 'REVIEW_OUTCOME_UNKNOWN')
+        self.assertIsNone(result['result'])
+        self.assertEqual(dispatched, [])
+
+    def test_bind_failure_with_a_bound_session_names_no_next_version(self):
+        # The reviewer session may still be running, so no second dispatch is named.
+        claim = _unknown(1, bind_failure_reason='REVIEWER_SESSION_BIND_TIMEOUT',
+                         native_session_id='0123456789abcdef')
+        self._assert_plain_stop([claim])
+        self.assertIsNone(task_advance._unknown_claim_next_version(
+            ta.base_record(review_dispatch_claim=[claim]), claim))
+
+    def test_bind_failure_without_a_session_names_no_next_version(self):
+        self._assert_plain_stop(
+            [_unknown(1, bind_failure_reason='REVIEWER_SESSION_BIND_TIMEOUT')])
+
+    def test_bound_session_without_a_reason_names_no_next_version(self):
+        self._assert_plain_stop([_unknown(1, native_session_id='0123456789abcdef')])
+
+    def test_last_formal_version_names_no_next_version(self):
+        # Version 90 is the last formal version; 91 would be refused by dispatch.
+        self._assert_plain_stop([_unknown(90)])
+        result, _, _ = _advance(self, [_unknown(89)])
+        self.assertEqual(result['result']['next_review_version'], 90)
+
+    def test_ruling_claim_holding_the_last_version_names_no_next_version(self):
+        ruling = dict(ta.unusable_claim(90, None, head='b' * 40), purpose='ruling',
+                      state='COMPLETED')
+        formal = _unknown(1)
+        record = ta.base_record(review_dispatch_claim=[formal, ruling])
+        self.assertIsNone(task_advance._unknown_claim_next_version(record, formal))
+
+    def test_ruling_claim_raises_the_named_version(self):
+        ruling = dict(ta.unusable_claim(5, None, head='b' * 40), purpose='ruling',
+                      state='COMPLETED')
+        formal = _unknown(1)
+        record = ta.base_record(review_dispatch_claim=[formal, ruling])
+        self.assertEqual(task_advance._unknown_claim_next_version(record, formal), 6)
+
+    def test_security_claim_does_not_move_the_formal_version(self):
+        security = dict(ta.unusable_claim(91, None, head='b' * 40),
+                        review_kind='security', state='COMPLETED')
+        formal = _unknown(1)
+        record = ta.base_record(review_dispatch_claim=[formal, security])
+        self.assertEqual(task_advance._unknown_claim_next_version(record, formal), 2)
+
+    def test_security_unknown_claim_names_no_next_version(self):
+        # A stored security claim at version 91 is not a formal claim: no formal
+        # next version is named from it (dispatch would refuse 92 as a formal one).
+        security = dict(_unknown(91), review_kind='security')
+        self.assertIsNone(task_advance._unknown_claim_next_version(
+            ta.base_record(review_dispatch_claim=[security]), security))
+
     def test_claimed_claim_keeps_the_existing_stop(self):
         claimed = dict(_unknown(1), state='CLAIMED')
         result, dispatched, _ = _advance(self, [claimed])

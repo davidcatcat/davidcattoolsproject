@@ -3738,16 +3738,33 @@ def _unknown_claim_next_version(record, claim):
     """#3253: the next free review version for an UNKNOWN claim with no failure reason.
 
     Return None for any other claim (a CLAIMED claim keeps its stop, and an
-    UNKNOWN claim with a failure reason keeps the automatic re-run). The version
-    is one above every stored claim version, ruling claims included. Nothing runs.
+    UNKNOWN claim with a failure reason keeps the automatic re-run). It is also
+    None for a claim whose reviewer may still be running (a bind failure or a
+    bound native session id), for a claim that is not a formal one, and when the
+    next formal version would pass 90. The version is computed as the dispatch
+    does: one above every ruling claim version for the PR and every formal claim
+    version of the same executor task. Nothing runs.
     """
     if (type(claim) is not dict or claim.get('state') != 'UNKNOWN' or
-            claim.get('failure_reason') is not None):
+            claim.get('failure_reason') is not None or
+            'bind_failure_reason' in claim or
+            claim.get('native_session_id') is not None):
         return None
-    versions = [item.get('version') for item in _claims(record)
-                if type(item) is dict and type(item.get('version')) is int and
-                not isinstance(item.get('version'), bool)]
-    return max(versions, default=0) + 1
+    if review_result.review_kind(claim) != 'formal':
+        return None
+    pr_number = claim.get('pr')
+    executor_task = claim.get('executor_task')
+    versions = [item['version'] for item in _claims(record)
+                if type(item) is dict and item.get('pr') == pr_number and
+                type(item.get('version')) is int and
+                not isinstance(item.get('version'), bool) and
+                ('purpose' in item or
+                 (item.get('executor_task') == executor_task and
+                  review_result.review_kind(item) == 'formal'))]
+    next_version = max(versions, default=0) + 1
+    if next_version > 90:
+        return None
+    return next_version
 
 
 def _review_refusal_rerun(record, claim, d6, pr, store, github_get):
