@@ -2110,6 +2110,34 @@ def _ensure_completed_codex_posted(*, store, task, task_id, claim, root, github_
             not isinstance(comment_id, bool) and comment_id > 0 else None)
 
 
+# #3256: GitHub can list a just-posted verdict comment a moment late. When the
+# first read returns no comment id, read again this many times, this long apart.
+VERDICT_REREAD_COUNT = 2
+VERDICT_REREAD_DELAY_SECONDS = 1.5
+VERDICT_NOT_POSTED_NEXT = ('re-run task advance or task drive; llmtool posts the '
+                           'Codex verdict, there is no reviewer to resume')
+
+
+def _verdict_reread_pause(seconds):
+    time.sleep(seconds)
+
+
+def _ensure_completed_codex_posted_reread(**kwargs):
+    """Run _ensure_completed_codex_posted, re-reading a bounded number of times.
+
+    Each pass goes through the same posting guard, so a verdict already posted
+    or receipted is matched by its marker and never posted twice. An exception
+    is not retried. Returns the comment id, or None when none came back.
+    """
+    comment_id = _ensure_completed_codex_posted(**kwargs)
+    for _ in range(VERDICT_REREAD_COUNT):
+        if comment_id is not None:
+            break
+        _verdict_reread_pause(VERDICT_REREAD_DELAY_SECONDS)
+        comment_id = _ensure_completed_codex_posted(**kwargs)
+    return comment_id
+
+
 def _record_completed_codex_result(*, store, task, claim, comment_id):
     """Record one COMPLETED Codex event bound to its real posted comment id."""
     latest, _legacy_event_id = review_result._completed_claim_result(
@@ -7232,7 +7260,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 else (cwd or os.getcwd()))
         comment_id = None
         try:
-            comment_id = _ensure_completed_codex_posted(
+            comment_id = _ensure_completed_codex_posted_reread(
                 store=store, task=record, task_id=task_id, claim=claim,
                 root=root, github_get=get)
         except Exception as exc:
@@ -7571,8 +7599,14 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     elif step in ('WAITING_REPAIR', 'NEEDS_CWD', 'RUNTIME_NOT_ON_PATH',
                   'REVIEW_NO_CODE_FINDING'):
         codes.append(step)
-    next_action =('resume the reviewer to post its verdict' if step == 'REVIEW_NOT_POSTED'
-                   else step)
+    if step == 'REVIEW_NOT_POSTED':
+        stop_claim = (_head_record_claim(record, number, d6.get('result_head'))
+                      if type(d6) is dict else None)
+        # #3256: a COMPLETED Codex claim has no reviewer to resume; llmtool posts it.
+        next_action = (VERDICT_NOT_POSTED_NEXT if _completed_codex_claim(stop_claim)
+                       else 'resume the reviewer to post its verdict')
+    else:
+        next_action = step
     advance_result = {'task_id': task_id, 'step': step, 'result': result,
                       'next': next_action, 'codes': codes}
     if refusal_dict is not None:
