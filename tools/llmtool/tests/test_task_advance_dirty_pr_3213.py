@@ -2,6 +2,7 @@
 
 import contextlib
 import copy
+import json
 import unittest
 from unittest.mock import patch
 
@@ -39,6 +40,13 @@ def completion_record():
     event = {'event_id': '4' * 32, 'source': 'REVIEWER', 'source_sha': HEAD,
              'version': 1, 'outcome': 'REVIEW_PASS'}
     return base_record(review_dispatch_claim=[claim], completion_events=[event])
+
+
+def bound(record):
+    """The record once PUBLISH has recorded the PR at the result head."""
+    record = copy.deepcopy(record)
+    record['published_pr'] = {'pr': PR_NUMBER, 'head_sha': HEAD}
+    return record
 
 
 def d6():
@@ -108,12 +116,16 @@ class Store:
 
 class DirtyPullRequestTests(unittest.TestCase):
     def run_one(self, entry, record, *, mergeable_state, checks_pending=False,
-                pr_number=PR_NUMBER, **options):
+                pr_number=PR_NUMBER, listed_head=None, **options):
         store = Store(record)
         gh_calls = []
 
         def gh_runner(_root, args):
             gh_calls.append(list(args))
+            if listed_head is not None and list(args[:2]) == ['pr', 'list']:
+                stdout = json.dumps([
+                    {'number': PR_NUMBER, 'headRefOid': listed_head}]).encode()
+                return type('R', (), {'returncode': 0, 'stdout': stdout})()
             return type('R', (), {'returncode': 0, 'stdout': b''})()
 
         def git_runner(_root, _args):
@@ -132,16 +144,16 @@ class DirtyPullRequestTests(unittest.TestCase):
                 merge_gh_runner=gh_runner,
                 dispatch_review_call=lambda **_kwargs: {'state': 'DISPATCHED'},
                 **options)
-        return result, gh_calls
+        return result, gh_calls, store
 
     def test_dirty_pr_stops_waiting_ci_and_adds_no_mac_ci_label(self):
-        baseline, _ = self.run_one(
-            task_advance.plan_advance, base_record(),
+        baseline, _, _ = self.run_one(
+            task_advance.plan_advance, bound(base_record()),
             mergeable_state='clean', checks_pending=True)
         self.assertEqual(baseline['step'], 'WAITING_CI')
 
-        result, gh_calls = self.run_one(
-            task_advance.advance, base_record(),
+        result, gh_calls, _ = self.run_one(
+            task_advance.advance, bound(base_record()),
             mergeable_state='dirty', checks_pending=True)
 
         self.assertEqual(result['step'], 'STOPPED')
@@ -150,10 +162,11 @@ class DirtyPullRequestTests(unittest.TestCase):
                              for args in gh_calls))
 
     def test_dirty_pr_stops_run_task_complete_in_plan_and_real(self):
-        planned, _ = self.run_one(
-            task_advance.plan_advance, completion_record(), mergeable_state='dirty')
-        real, _ = self.run_one(
-            task_advance.advance, completion_record(), mergeable_state='dirty')
+        planned, _, _ = self.run_one(
+            task_advance.plan_advance, bound(completion_record()),
+            mergeable_state='dirty')
+        real, _, _ = self.run_one(
+            task_advance.advance, bound(completion_record()), mergeable_state='dirty')
 
         self.assertEqual(planned['step'], 'STOPPED')
         self.assertEqual(real['step'], 'STOPPED')
@@ -163,21 +176,53 @@ class DirtyPullRequestTests(unittest.TestCase):
     def test_other_mergeable_states_keep_run_task_complete(self):
         for state in ('clean', 'behind', 'unknown', None, _ABSENT):
             with self.subTest(mergeable_state=state):
-                planned, _ = self.run_one(
-                    task_advance.plan_advance, completion_record(),
+                planned, _, _ = self.run_one(
+                    task_advance.plan_advance, bound(completion_record()),
                     mergeable_state=state)
-                real, _ = self.run_one(
-                    task_advance.advance, completion_record(),
+                real, _, _ = self.run_one(
+                    task_advance.advance, bound(completion_record()),
                     mergeable_state=state)
                 self.assertEqual(planned['step'], 'RUN_TASK_COMPLETE')
                 self.assertEqual(real['step'], 'RUN_TASK_COMPLETE')
                 self.assertNotIn('MERGE_PR_CONFLICT', real['codes'])
 
     def test_pr_before_publish_is_unaffected(self):
-        planned, _ = self.run_one(
+        planned, _, _ = self.run_one(
             task_advance.plan_advance, base_record(),
             mergeable_state='dirty', pr_number=None)
         self.assertEqual(planned['step'], 'PUBLISH')
+
+    def test_recovered_pr_is_bound_before_a_dirty_stop(self):
+        # #3230 F1: a crash after GitHub created the PR leaves published_pr
+        # absent. The dirty guard must not stop before record_published_pr.
+        record = base_record()
+        planned, _, _ = self.run_one(
+            task_advance.plan_advance, record, mergeable_state='dirty',
+            pr_number=None, listed_head=HEAD)
+        real, _, store = self.run_one(
+            task_advance.advance, record, mergeable_state='dirty',
+            pr_number=None, listed_head=HEAD)
+
+        self.assertNotEqual(planned['step'], 'STOPPED')
+        self.assertNotEqual(real['step'], 'STOPPED')
+        self.assertNotIn('MERGE_PR_CONFLICT', planned['codes'])
+        self.assertNotIn('MERGE_PR_CONFLICT', real['codes'])
+        self.assertIn('store.record_published_pr', store.calls)
+
+    def test_stale_published_binding_is_not_a_dirty_stop(self):
+        # #3230 F1: published_pr names an older head, so decide publishes this
+        # new head. The dirty guard must not pre-empt that PUBLISH step.
+        record = completion_record()
+        record['published_pr'] = {'pr': PR_NUMBER, 'head_sha': 'b' * 40}
+        planned, _, _ = self.run_one(
+            task_advance.plan_advance, record, mergeable_state='dirty')
+        real, _, _ = self.run_one(
+            task_advance.advance, record, mergeable_state='dirty')
+
+        self.assertEqual(planned['step'], 'PUBLISH')
+        self.assertNotEqual(real.get('step'), 'STOPPED')
+        self.assertNotIn('MERGE_PR_CONFLICT', planned['codes'])
+        self.assertNotIn('MERGE_PR_CONFLICT', real.get('codes', []))
 
 
 class DirtyPullRequestDriveTests(unittest.TestCase):

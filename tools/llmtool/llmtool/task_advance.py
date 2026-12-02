@@ -4674,24 +4674,30 @@ def _pr_snapshot(number, github_get):
     return value if type(value) is dict else None
 
 
-def _dirty_bound_pr(pr, number, d6):
+def _dirty_bound_pr(pr, number, d6, record):
     """True when the bound open PR snapshot at the result head is 'dirty' (#3213).
 
     Only a clean D6 is bound: a dirty D6 still has to publish first. The PR
     must name this number, be open and unmerged at the D6 result head, and its
-    GitHub snapshot must say mergeable_state 'dirty'. A PR before publish (no
-    bound number or snapshot), a merged or closed PR, and every other
-    mergeable_state keep their existing step.
+    GitHub snapshot must say mergeable_state 'dirty'. It must also be this
+    Task's current published binding at that head: a PR recovered before
+    record_published_pr, or a published_pr naming an older head, still takes
+    its normal PUBLISH step so the binding can be recorded or renewed (#3230
+    F1). A PR before publish (no bound number or snapshot), a merged or closed
+    PR, and every other mergeable_state keep their existing step.
     """
     head = d6.get('result_head') if type(d6) is dict else None
     pr_head = pr.get('head') if type(pr) is dict else None
+    published = record.get('published_pr') if type(record) is dict else None
     return (type(number) is int and 1 <= number <= 9999999 and
             type(pr) is dict and pr.get('number', number) == number and
             type(pr_head) is dict and pr_head.get('sha') == head and
             type(head) is str and _HEX40.fullmatch(head) is not None and
             d6.get('dirty') is not True and d6.get('state') != 'DIRTY' and
             pr.get('state') in (None, 'open') and pr.get('merged') is not True and
-            pr.get('mergeable_state') == 'dirty')
+            pr.get('mergeable_state') == 'dirty' and
+            type(published) is dict and published.get('pr') == number and
+            published.get('head_sha') == head)
 
 
 _REMOTE_TEST_EVENT_SOURCES = ('EC2_REMOTE_TEST', 'GITHUB_REMOTE_TEST')
@@ -6790,7 +6796,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             pr = None
     except Exception:
         pr = None
-    if not merge and _dirty_bound_pr(pr, number, d6):
+    if not merge and _dirty_bound_pr(pr, number, d6, record):
         # #3213: GitHub starts no Mac CI run on a PR conflicting with main, so a
         # WAITING_CI wait would never end. Stop every ordinary step, plan or real,
         # before any label, review or EC2 action and let the PM reapply the branch.
