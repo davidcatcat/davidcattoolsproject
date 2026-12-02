@@ -6628,6 +6628,42 @@ def _plan_action(record, step, codes):
     return {'step': step, 'codes': list(codes)}
 
 
+def _claim_version(claim):
+    """The integer version of one review claim, or None when it names none."""
+    version = claim.get('version') if type(claim) is dict else None
+    return version if type(version) is int and not isinstance(version, bool) else None
+
+
+def _next_review_version(record, rerun_version):
+    """The version the next review dispatch will use (the dispatch rule)."""
+    if rerun_version is not None:
+        return rerun_version
+    versions = [_claim_version(c) for c in _claims(record)]
+    return max((v for v in versions if v is not None), default=0) + 1
+
+
+def _redispatch_attribution(from_version, reason, to_version, to_codes=None):
+    """#3227: name the version whose refusal caused a re-dispatch.
+
+    The flat codes keep their existing order (REVIEW_REDISPATCHED, reason, then
+    the new version's own codes). This record ties the reason to the refused
+    version and keeps the new version's own outcome codes apart, so an earlier
+    version's reason is never read as the new version's outcome.
+    """
+    old = f'v{from_version}' if from_version is not None else 'the previous claim'
+    new = f'v{to_version}' if to_version is not None else 'the new version'
+    attribution = {
+        'from_version': from_version,
+        'reason': reason,
+        'to_version': to_version,
+        'note': f'{old} was refused: {reason}; {new} is dispatched as a new run. '
+                f'The reason belongs to {old}, not to {new}.',
+    }
+    if to_codes is not None:
+        attribution['to_version_codes'] = list(to_codes)
+    return attribution
+
+
 def _plan_unacked(result, _record, _store, _result_head):
     """The plan's _ack_consumed_events: acknowledge nothing."""
     return result
@@ -6648,9 +6684,12 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
     """
     def answer(result):
         codes = result.get('codes')
-        return {'task_id': task_id, 'plan': True, 'advisory': True,
-                'step': result.get('step'),
-                'codes': list(codes) if type(codes) is list else []}
+        planned = {'task_id': task_id, 'plan': True, 'advisory': True,
+                   'step': result.get('step'),
+                   'codes': list(codes) if type(codes) is list else []}
+        if type(result.get('redispatch')) is dict:
+            planned['redispatch'] = dict(result['redispatch'])
+        return planned
 
     if owner_acceptance is not None and not merge:
         return answer(_advance_refused(task_id, 'OWNER_ACCEPTANCE_REQUIRES_MERGE'))
@@ -6955,6 +6994,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     step = decide(record, d6, pr, related)
     result, codes, refusal_dict = None, [], None
     redispatch_reason = None
+    redispatch_from = None       # #3227: version of the claim whose refusal caused it
+    redispatch_info = None
     ci_routed = False
     rerun_version = None
     rerun_claim = None
@@ -7002,6 +7043,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             rerun_contract = (binding.get('contract_digest')
                               if type(binding) is dict else None)
             redispatch_reason = _failure_reason(candidate.get('failure_reason'))
+            redispatch_from = _claim_version(candidate)
         elif rerun_refusal_code is not None:
             step = 'REVIEW_UNUSABLE_STOPPED'
     if step == 'REVIEW_REDISPATCH':
@@ -7011,6 +7053,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         elif unusable is not None and _review_verdict_absent(unusable, get):
             step = 'DISPATCH_REVIEW'
             redispatch_reason = _failure_reason(unusable.get('failure_reason'))
+            redispatch_from = _claim_version(unusable)
         else:
             step = 'REVIEW_OUTCOME_UNKNOWN'
     blocked_reviewer = None
@@ -7097,7 +7140,13 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # #1019: the decision is made; everything below here acts on it.
         if step == 'DISPATCH_REVIEW' and redispatch_reason is not None:
             codes.extend(('REVIEW_REDISPATCHED', redispatch_reason))
-        return _plan_action(record, step, codes)
+        planned = _plan_action(record, step, codes)
+        if (step == 'DISPATCH_REVIEW' and redispatch_reason is not None and
+                planned.get('step') == 'DISPATCH_REVIEW'):
+            planned['redispatch'] = _redispatch_attribution(
+                redispatch_from, redispatch_reason,
+                _next_review_version(record, rerun_version))
+        return planned
     if step == 'RUN_REMOTE_TEST':
         guard()  # #1781: an EC2 run is an external action
         try:
@@ -7151,8 +7200,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             version = (rerun_version if rerun_version is not None
                        else max(versions, default=0) + 1)
             invoke = dispatch_review_call or review_dispatch.dispatch_review
+            redispatch_codes_start = None
             if redispatch_reason is not None:
                 codes.extend(('REVIEW_REDISPATCHED', redispatch_reason))
+                redispatch_codes_start = len(codes)
             rerun_kwargs = ({} if rerun_version is None else {'refusal_rerun': True})
             # #289: select the implicit Reviewer once and pass it explicitly, so
             # the Reviewer dispatch actually attempts is the one the fallback
@@ -7208,6 +7259,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 if failure is not None:
                     codes.append(failure)
                 refusal_dict = _well_formed_review_refusal(getattr(exc, 'review_refusal', None))
+            if redispatch_codes_start is not None:
+                # #3227: the codes after this index are the new version's own.
+                redispatch_info = (redispatch_codes_start, version)
         if type(result) is dict:
             review_text = result.get('review_text')
             if (result.get('state') == 'COMPLETED' and
@@ -7577,6 +7631,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                       'next': next_action, 'codes': codes}
     if refusal_dict is not None:
         advance_result['review_refusal'] = refusal_dict
+    if redispatch_info is not None and redispatch_reason is not None:
+        advance_result['redispatch'] = _redispatch_attribution(
+            redispatch_from, redispatch_reason, redispatch_info[1],
+            to_codes=codes[redispatch_info[0]:])
     return consume(
         advance_result, record, store,
         d6.get('result_head') if type(d6) is dict else None)
