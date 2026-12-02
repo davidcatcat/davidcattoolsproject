@@ -1,0 +1,273 @@
+"""Tests for scripts/llmtool_board.py (read-only task board). Synthetic records only."""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import llmtool_board as board  # noqa: E402
+
+NOW = 1_800_000_000.0
+ROOT = "a" * 32
+CHILD = "b" * 32
+OTHER = "c" * 32
+
+
+def stamp(seconds_ago: float) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(NOW - seconds_ago, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def record(task_id: str, *, ago: float = 60, request: str = "#42 synthetic work item",
+           developer: dict | None = None, **extra) -> dict:
+    rec = {
+        "task_id": task_id,
+        "created_at": stamp(ago),
+        "request": request,
+        "pm_session_id": "pm-0123abcd-0000-0000-0000-000000000000",
+        "pm_assignment": {"goal": "Synthetic goal for #42.", "route": "claude"},
+    }
+    if developer is not False:
+        rec["developer"] = developer or {
+            "state": "DEVELOPER_RESPONDED", "provider_profile": "claude",
+            "model": "claude-sonnet-5-5", "created_at": stamp(ago),
+            "execution": {"elapsed_ms": 120000}}
+    rec.update(extra)
+    return rec
+
+
+def summaries(*records, steps=None) -> dict:
+    steps = steps or {}
+    out = {}
+    for rec in records:
+        s = board.summarize(rec, steps.get(rec["task_id"], ""))
+        s["id"] = rec["task_id"]
+        out[rec["task_id"]] = s
+    return out
+
+
+def cards_for(sums, steps, live=None, **kw):
+    return board.build_cards(sums, live or {}, NOW,
+                             step_of=lambda tid: steps.get(tid, board.UNKNOWN), **kw)
+
+
+class ColumnTests(unittest.TestCase):
+    def test_each_known_step_has_its_column(self):
+        for step, column in board.STEP_COLUMN.items():
+            cards, _ = cards_for(summaries(record(ROOT)), {ROOT: step})
+            self.assertEqual(cards[0]["column"], column, step)
+            self.assertFalse(cards[0]["blocked"])
+
+    def test_unknown_or_attention_step_is_blocked_with_its_code(self):
+        for step in ("DEVELOPER_ATTENTION", "WAITING_OWNER", "SOME_FUTURE_STEP", board.UNKNOWN):
+            cards, counts = cards_for(summaries(record(ROOT, ago=3600)), {ROOT: step})
+            self.assertEqual(cards[0]["column"], board.BLOCKED)
+            self.assertEqual(cards[0]["step"], step)
+            self.assertEqual(counts[board.BLOCKED], 1)
+            self.assertAlmostEqual(cards[0]["waiting_seconds"], 3600, delta=1)
+        self.assertEqual(cards[0]["step_text"], board.STEP_TEXT[board.UNKNOWN])
+
+    def test_no_developer_is_queued(self):
+        rec = record(ROOT, developer=False)
+        self.assertEqual(board.TaskScan(step_reader=object())._step(rec, {}), "QUEUED")
+        cards, _ = cards_for(summaries(rec), {ROOT: "QUEUED"})
+        self.assertEqual(cards[0]["column"], "queued")
+
+    def test_missing_step_reader_is_unknown_never_guessed(self):
+        self.assertEqual(board.TaskScan(step_reader=None)._step(record(ROOT), {}), board.UNKNOWN)
+
+
+class GroupTests(unittest.TestCase):
+    def test_repair_task_folds_into_its_root_card(self):
+        root = record(ROOT, ago=7200, published_pr={"pr": 77, "head_sha": "d" * 40},
+                      review_repair_claims=[{"repair_task_id": CHILD, "attempt": 1,
+                                             "claimed_at": stamp(600), "state": "DISPATCHED"}])
+        child = record(CHILD, ago=500, request=f"REPAIR 1/5 of {ROOT}")
+        cards, _ = cards_for(summaries(root, child), {ROOT: "REPAIR_REVIEW"})
+        self.assertEqual(len(cards), 1)
+        card = cards[0]
+        self.assertEqual((card["id"], card["column"], card["repairs"], card["pr"], card["issue"]),
+                         (ROOT, "repairing", 1, 77, 42))
+        self.assertEqual(card["tasks"], 2)
+        self.assertTrue(any(e["text"].startswith("修復 ") for e in card["events"]))
+
+    def test_running_repair_moves_card_to_repairing(self):
+        root = record(ROOT, ago=7200)
+        child = record(CHILD, ago=100, request=f"REPAIR 2/5 of {ROOT}",
+                       developer={"state": "DEVELOPER_DISPATCHING", "provider_profile": "agy",
+                                  "model": "m1", "created_at": stamp(100)})
+        cards, _ = cards_for(summaries(root, child), {ROOT: "PUBLISH"})
+        self.assertEqual((cards[0]["column"], cards[0]["step"], cards[0]["repairs"]),
+                         ("repairing", "WAITING_REPAIR", 2))
+
+    def test_continuation_leads_the_card(self):
+        old = record(ROOT, ago=9000)
+        new = record(OTHER, ago=300, continues=ROOT, request="#43 continuation",
+                     developer={"state": "DEVELOPER_PENDING", "provider_profile": "opencode",
+                                "model": "m2", "created_at": stamp(300)})
+        cards, _ = cards_for(summaries(old, new), {OTHER: "DEVELOPER_RUNNING"})
+        self.assertEqual(len(cards), 1)
+        self.assertEqual((cards[0]["id"], cards[0]["route"], cards[0]["column"]),
+                         (ROOT, "opencode", "developing"))
+
+
+class DoneAndAgeTests(unittest.TestCase):
+    def test_merged_and_abandoned_are_done(self):
+        merged = record(ROOT, merge_attempt={"state": "MERGED", "merged_at": stamp(120)})
+        gone = record(OTHER, abandonment={"abandoned_at": stamp(60), "reason": "x"})
+        cards, counts = cards_for(summaries(merged, gone), {})
+        steps = {c["id"]: c["step"] for c in cards}
+        self.assertEqual(steps, {ROOT: "MERGED", OTHER: "ABANDONED"})
+        self.assertEqual(counts["done"], 2)
+
+    def test_old_work_is_hidden_unless_running(self):
+        old = record(ROOT, ago=3 * 86400)
+        cards, counts = cards_for(summaries(old), {ROOT: "PUBLISH"})
+        self.assertEqual((cards, counts["hidden_old"]), ([], 1))
+        cards, _ = cards_for(summaries(old), {ROOT: "PUBLISH"}, live={ROOT: "drive"})
+        self.assertEqual(cards[0]["running"], "drive")
+
+    def test_old_merge_is_hidden(self):
+        merged = record(ROOT, ago=5 * 86400,
+                        merge_attempt={"state": "MERGED", "merged_at": stamp(4 * 86400)})
+        cards, counts = cards_for(summaries(merged), {})
+        self.assertEqual((cards, counts["hidden_old"]), ([], 1))
+
+    def test_step_is_read_only_for_shown_cards(self):
+        calls = []
+        old = record(ROOT, ago=5 * 86400)
+        board.build_cards(summaries(old), {}, NOW, step_of=calls.append)
+        self.assertEqual(calls, [])
+
+
+class SummaryTests(unittest.TestCase):
+    def test_display_text_goes_through_the_monitor_screen(self):
+        with mock.patch.object(board.monitor, "_state_redact", return_value="[screened]") as screen:
+            s = board.summarize(record(ROOT), "")
+        self.assertEqual((s["title"], s["goal"]), ("[screened]", "[screened]"))
+        self.assertTrue(screen.called)
+
+    def test_unexpected_field_shapes_become_unknown_or_empty(self):
+        rec = record(ROOT, developer={"state": "not a code", "provider_profile": "Bad Route!",
+                                      "model": "x y", "created_at": "yesterday"},
+                     published_pr={"pr": "77"}, dispatch_audit=[{"at": stamp(5),
+                                                                  "worker_key": "../x",
+                                                                  "action": 3}])
+        s = board.summarize(rec, "")
+        self.assertEqual((s["route"], s["model"], s["pr"], s["dev_state"]), ("", "", None, "UNKNOWN"))
+        texts = " ".join(e[2] for e in s["events"])
+        self.assertIn("UNKNOWN", texts)
+        self.assertNotIn("../x", texts)
+
+    def test_no_artifact_or_prompt_is_kept(self):
+        rec = record(ROOT, developer={"state": "DEVELOPER_RESPONDED", "provider_profile": "claude",
+                                      "model": "m", "created_at": stamp(1),
+                                      "artifact": "diff --git SYNTHETIC-ARTIFACT"},
+                     response="SYNTHETIC-RESPONSE")
+        blob = json.dumps(board.summarize(rec, ""), ensure_ascii=False)
+        self.assertNotIn("SYNTHETIC-ARTIFACT", blob)
+        self.assertNotIn("SYNTHETIC-RESPONSE", blob)
+
+
+class ScanTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+
+    def write(self, task_id, data):
+        with open(os.path.join(self.dir, task_id + ".json"), "w", encoding="utf-8") as handle:
+            handle.write(data if isinstance(data, str) else json.dumps(data))
+        os.utime(os.path.join(self.dir, task_id + ".json"), (NOW - 10, NOW - 10))
+
+    def test_unreadable_record_is_a_blocked_card(self):
+        self.write(ROOT, "{not json")
+        scan = board.TaskScan(self.dir, step_reader=None)
+        cards, _ = board.build_cards(scan.scan(NOW), {}, NOW, step_of=scan.step)
+        self.assertEqual((cards[0]["column"], cards[0]["step"]), (board.BLOCKED, "RECORD_UNREADABLE"))
+
+    def test_unchanged_store_is_not_read_again(self):
+        self.write(ROOT, record(ROOT))
+        self.write(".hidden", "{}")
+        scan = board.TaskScan(self.dir, step_reader=None)
+        first = scan.scan(NOW)
+        self.assertEqual(set(first), {ROOT})
+        with mock.patch.object(scan, "_read", side_effect=AssertionError("read again")):
+            self.assertIs(scan.scan(NOW + 1), first)
+            scan.full_every = 0
+            self.assertEqual(set(scan.scan(NOW + 2)), {ROOT})   # stat only, same file key
+
+    def test_missing_store_is_reported(self):
+        scan = board.TaskScan(os.path.join(self.dir, "gone"), step_reader=None)
+        self.assertEqual(scan.scan(NOW), {})
+        self.assertTrue(scan.problem.startswith("TASK_STORE_UNREADABLE"))
+
+    def test_real_step_reader_on_a_running_developer(self):
+        reader = board._load_step_reader()
+        if reader is None:
+            self.skipTest("llmtool.idle_route_reminder is not importable here")
+        rec = record(ROOT, developer={"state": "DEVELOPER_PENDING", "provider_profile": "claude",
+                                      "model": "m", "created_at": stamp(5),
+                                      "timeout_seconds": 600})
+        self.write(ROOT, rec)
+        scan = board.TaskScan(self.dir, step_reader=reader)
+        scan.scan(NOW)
+        self.assertEqual(scan.step(ROOT), "DEVELOPER_RUNNING")
+
+
+class LiveTests(unittest.TestCase):
+    def test_live_tasks_from_monitor_process_facts(self):
+        procs = [mock.Mock(drive_task=ROOT, llmtool_run=(), job=()),
+                 mock.Mock(drive_task="", llmtool_run=("delegate", CHILD), job=()),
+                 mock.Mock(drive_task="", llmtool_run=(), job=("cli", OTHER[:8], "", ()))]
+        self.assertEqual(board.live_tasks(procs),
+                         {ROOT: "drive", CHILD: "developer", OTHER[:8]: "ec2"})
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        self.server, self.url = board.make_board_server(lambda: b'{"cards":[]}')
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_port
+        self.token = self.url.rstrip("/").rsplit("/", 1)[1]
+
+    def get(self, path, method="GET", host=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.putrequest(method, path, skip_host=True)
+        conn.putheader("Host", host or f"127.0.0.1:{self.port}")
+        conn.endheaders()
+        response = conn.getresponse()
+        body = response.read()
+        conn.close()
+        return response.status, response.getheader("Content-Type"), body
+
+    def test_page_and_files_need_the_token(self):
+        t = self.token
+        self.assertEqual(self.get(f"/{t}/")[0], 200)
+        self.assertEqual(self.get(f"/{t}/board.json")[2], b'{"cards":[]}')
+        self.assertIn("javascript", self.get(f"/{t}/board.js")[1])
+        self.assertIn("css", self.get(f"/{t}/board.css")[1])
+        for path in ("/", "/board.json", f"/{t}x/board.json", f"/{t}/../llmtool_board.py",
+                     f"/{t}/board.html/x", f"/{t}/llmtool_board.py"):
+            self.assertEqual(self.get(path)[0], 404, path)
+
+    def test_read_only_and_loopback_host(self):
+        self.assertEqual(self.get(f"/{self.token}/board.json", method="POST")[0], 405)
+        self.assertEqual(self.get(f"/{self.token}/board.json", host="example.test")[0], 403)
+
+    def test_only_loopback_binds(self):
+        with self.assertRaises(ValueError):
+            board.monitor.StateServer(("0.0.0.0", 0), board.BoardRequestHandler)
+
+
+if __name__ == "__main__":
+    unittest.main()

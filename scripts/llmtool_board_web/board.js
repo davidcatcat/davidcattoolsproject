@@ -1,0 +1,307 @@
+// llmtool task board: read-only. Polls board.json and moves cards only when the
+// real Task state changed. No drag, no buttons that act on Tasks.
+(function () {
+  "use strict";
+  var POLL_MS = 3000;
+  var board = document.getElementById("board");
+  var lane = document.getElementById("blocked-lane");
+  var cols = {};
+  var cards = {};      // id -> {el, data}
+  var first = true;
+  var lastOk = 0;
+  var openId = null;
+  var data = null;
+  var filters = { project: "", line: "", route: "" };
+
+  // ---- theme -------------------------------------------------------------
+  var root = document.documentElement;
+  var saved = null;
+  try { saved = localStorage.getItem("llmtool-board-theme"); } catch (e) { saved = null; }
+  var dark = saved ? saved === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+  root.classList.toggle("dark", dark);
+  document.getElementById("theme").addEventListener("click", function () {
+    dark = !dark;
+    root.classList.toggle("dark", dark);
+    try { localStorage.setItem("llmtool-board-theme", dark ? "dark" : "light"); } catch (e) { /* none */ }
+  });
+
+  // ---- helpers -----------------------------------------------------------
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+  function dur(sec) {
+    if (sec === null || sec === undefined) return "UNKNOWN";
+    sec = Math.max(0, Math.round(sec));
+    if (sec < 60) return sec + " 秒";
+    if (sec < 3600) return Math.floor(sec / 60) + " 分";
+    if (sec < 86400) return Math.floor(sec / 3600) + " 時 " + Math.floor(sec % 3600 / 60) + " 分";
+    return Math.floor(sec / 86400) + " 天 " + Math.floor(sec % 86400 / 3600) + " 時";
+  }
+  function clock(t) {
+    if (!t) return "UNKNOWN";
+    var d = new Date(t * 1000);
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    return p(d.getMonth() + 1) + "/" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+  function show(card) {
+    return (!filters.project || card.project === filters.project) &&
+      (!filters.line || card.line === filters.line) &&
+      (!filters.route || card.route === filters.route);
+  }
+
+  // ---- columns -----------------------------------------------------------
+  function buildColumns(columns) {
+    columns.forEach(function (c) {
+      var col = el("section", "col");
+      var head = el("div", "col-head");
+      head.appendChild(el("span", null, c.title));
+      var count = el("span", "count", "0");
+      head.appendChild(count);
+      var list = el("div", "col-cards");
+      col.appendChild(head);
+      col.appendChild(list);
+      board.appendChild(col);
+      cols[c.key] = { list: list, count: count };
+    });
+    cols.blocked = { list: document.getElementById("col-blocked"),
+      count: document.getElementById("count-blocked") };
+  }
+
+  // ---- one card ----------------------------------------------------------
+  function chip(text, cls) { return el("span", "chip" + (cls ? " " + cls : ""), text); }
+  function fill(node, c) {
+    node.textContent = "";
+    node.dataset.col = c.column;
+    var top = el("div", "top");
+    top.appendChild(el("span", "id", c.short));
+    if (c.issue) top.appendChild(el("span", null, "#" + c.issue));
+    if (c.pr) top.appendChild(el("span", null, "PR #" + c.pr));
+    node.appendChild(top);
+    node.appendChild(el("div", "title", c.title));
+    var step = c.step_text;
+    if (c.column === "blocked") step = "⛔ " + c.step_text + "（" + c.step + "）· 已等 " + dur(c.waiting_seconds);
+    node.appendChild(el("div", "step", step));
+    var chips = el("div", "chips");
+    chips.appendChild(chip(c.route, "route " + c.route));
+    chips.appendChild(chip(c.model));
+    if (c.repairs) chips.appendChild(chip("修復 " + c.repairs, "warn"));
+    if (c.verdict) chips.appendChild(chip("審查 " + c.verdict, c.verdict === "PASS" ? "ok" : "bad"));
+    chips.appendChild(chip("⏱ " + dur(c.work_seconds)));
+    node.appendChild(chips);
+    if (c.running) {
+      var dot = el("span", "live");
+      dot.title = "執行中：" + c.running;
+      node.appendChild(dot);
+    }
+    node.title = c.step + " · 最後活動 " + clock(c.last);
+  }
+  function signature(c) {
+    return [c.column, c.step, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
+      c.running, Math.floor((c.work_seconds || 0) / 60), Math.floor((c.waiting_seconds || 0) / 60)].join("|");
+  }
+  function feedback(prev, c) {
+    if (!prev) return first ? null : "enter";
+    if (prev.column === c.column && prev.verdict === c.verdict) return null;
+    if (c.column === "done") return c.step === "MERGED" ? "fx-merged" : "fx-pass";
+    if (c.column === "blocked") return "fx-blocked";
+    if (c.column === "repairing") return prev.verdict !== c.verdict && c.verdict && c.verdict !== "PASS"
+      ? "fx-fail" : "fx-repair";
+    if (prev.verdict !== c.verdict && c.verdict) return c.verdict === "PASS" ? "fx-pass" : "fx-fail";
+    if (c.column === "merging") return "fx-pass";
+    return null;
+  }
+  function play(node, cls) {
+    if (!cls) return;
+    node.classList.remove("enter", "fx-fail", "fx-repair", "fx-blocked", "fx-pass", "fx-merged");
+    void node.offsetWidth;   // restart the animation
+    node.classList.add(cls);
+    node.addEventListener("animationend", function done() {
+      node.classList.remove(cls);
+      node.removeEventListener("animationend", done);
+    });
+  }
+
+  // ---- render with FLIP moves (no full repaint, no flicker) -------------
+  function render(d) {
+    var rects = {};
+    Object.keys(cards).forEach(function (id) {
+      var n = cards[id].el;
+      if (n.isConnected && !n.classList.contains("hidden")) rects[id] = n.getBoundingClientRect();
+    });
+    var seen = {};
+    var perCol = {};
+    Object.keys(cols).forEach(function (k) { perCol[k] = []; });
+    d.cards.forEach(function (c) {
+      seen[c.id] = true;
+      var entry = cards[c.id];
+      var prev = entry ? entry.data : null;
+      if (!entry) {
+        var node = el("article", "card");
+        node.addEventListener("click", function () { openDetail(c.id); });
+        entry = cards[c.id] = { el: node, data: null, sig: "" };
+      }
+      var sig = signature(c);
+      if (sig !== entry.sig) { fill(entry.el, c); entry.sig = sig; }
+      entry.fx = feedback(prev, c);
+      entry.data = c;
+      entry.el.classList.toggle("hidden", !show(c));
+      (perCol[c.column] || perCol.blocked).push(entry.el);
+    });
+    // Remove cards that left the board.
+    Object.keys(cards).forEach(function (id) {
+      if (seen[id]) return;
+      var n = cards[id].el;
+      delete cards[id];
+      n.classList.add("leave");
+      setTimeout(function () { if (n.parentNode) n.parentNode.removeChild(n); }, 420);
+    });
+    // Place cards in order; appendChild moves an existing node without re-creating it.
+    Object.keys(perCol).forEach(function (k) {
+      var list = cols[k].list;
+      perCol[k].forEach(function (n, i) {
+        if (list.children[i] !== n) list.insertBefore(n, list.children[i] || null);
+      });
+      var visible = perCol[k].filter(function (n) { return !n.classList.contains("hidden"); }).length;
+      cols[k].count.textContent = visible;
+    });
+    lane.hidden = perCol.blocked.length === 0;
+    // FLIP: animate from the old position to the new one.
+    Object.keys(cards).forEach(function (id) {
+      var entry = cards[id];
+      var n = entry.el;
+      var before = rects[id];
+      if (before && !n.classList.contains("hidden")) {
+        var after = n.getBoundingClientRect();
+        var dx = before.left - after.left, dy = before.top - after.top;
+        if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+          n.style.transition = "none";
+          n.style.transform = "translate(" + dx + "px," + dy + "px)";
+          requestAnimationFrame(function () {
+            requestAnimationFrame(function () {
+              n.style.transition = "transform .6s cubic-bezier(.2,.8,.2,1)";
+              n.style.transform = "";
+            });
+          });
+        }
+      }
+      play(n, entry.fx);
+      entry.fx = null;
+    });
+    first = false;
+    if (openId && cards[openId]) fillDetail(cards[openId].data);
+  }
+
+  // ---- filters -----------------------------------------------------------
+  function options(select, values, current) {
+    var have = Array.prototype.map.call(select.options, function (o) { return o.value; }).join("|");
+    var want = [""].concat(values).join("|");
+    if (have === want) return;
+    while (select.options.length > 1) select.remove(1);
+    values.forEach(function (v) { var o = el("option", null, v); o.value = v; select.appendChild(o); });
+    select.value = values.indexOf(current) >= 0 ? current : "";
+  }
+  function uniq(list, key) {
+    var out = {};
+    list.forEach(function (c) { if (c[key]) out[c[key]] = true; });
+    return Object.keys(out).sort();
+  }
+  ["project", "line", "route"].forEach(function (key) {
+    document.getElementById("f-" + key).addEventListener("change", function (e) {
+      filters[key] = e.target.value;
+      if (data) render(data);
+    });
+  });
+
+  // ---- detail drawer -----------------------------------------------------
+  var drawer = document.getElementById("drawer");
+  var scrim = document.getElementById("scrim");
+  function openDetail(id) {
+    openId = id;
+    fillDetail(cards[id].data);
+    drawer.classList.add("open");
+    scrim.classList.add("open");
+    drawer.setAttribute("aria-hidden", "false");
+  }
+  function closeDetail() {
+    openId = null;
+    drawer.classList.remove("open");
+    scrim.classList.remove("open");
+    drawer.setAttribute("aria-hidden", "true");
+  }
+  document.getElementById("close").addEventListener("click", closeDetail);
+  scrim.addEventListener("click", closeDetail);
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeDetail(); });
+
+  function fillDetail(c) {
+    var box = document.getElementById("detail");
+    box.textContent = "";
+    box.className = "detail";
+    box.appendChild(el("h2", null, c.title));
+    var kv = el("div", "kv");
+    function row(k, v) { kv.appendChild(el("div", null, k)); kv.appendChild(el("div", null, v)); }
+    var col = (data.columns.filter(function (x) { return x.key === c.column; })[0] || { title: "阻塞" }).title;
+    row("欄位", col);
+    row("下一步", c.step_text + "（" + c.step + "）");
+    row("Task", c.id);
+    row("Issue", c.issue ? "#" + c.issue : "UNKNOWN");
+    row("PR", c.pr ? "#" + c.pr : "尚未發布");
+    row("Developer", c.route);
+    row("Model", c.model);
+    row("修復次數", String(c.repairs));
+    row("最新審查", c.verdict || "尚無");
+    row("工作時間", dur(c.work_seconds));
+    row("Developer 執行", c.dev_seconds ? dur(c.dev_seconds) : "UNKNOWN");
+    row("最後活動", clock(c.last) + "（" + dur(c.waiting_seconds) + " 前）");
+    row("執行中", c.running || "未觀察到");
+    row("專案", c.project);
+    row("開發線", c.line === "UNKNOWN" ? c.line : "PM " + c.line);
+    row("任務數", String(c.tasks) + "（含修復與接續）");
+    box.appendChild(kv);
+    if (c.goal) { box.appendChild(el("h3", null, "目標")); box.appendChild(el("div", "goal", c.goal)); }
+    box.appendChild(el("h3", null, "工作紀錄"));
+    var log = el("ul", "log");
+    c.events.slice().reverse().forEach(function (e) {
+      var li = el("li", "k-" + e.kind);
+      li.appendChild(el("time", null, clock(e.at)));
+      li.appendChild(document.createTextNode(e.text));
+      log.appendChild(li);
+    });
+    box.appendChild(log);
+  }
+
+  // ---- polling -----------------------------------------------------------
+  var pulse = document.getElementById("pulse");
+  var stamp = document.getElementById("stamp");
+  var problems = document.getElementById("problems");
+  var foot = document.getElementById("foot");
+  function poll() {
+    fetch("board.json", { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }).then(function (d) {
+      if (!Object.keys(cols).length) buildColumns(d.columns);
+      if (d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
+      data = d;
+      lastOk = Date.now();
+      options(document.getElementById("f-project"), uniq(d.cards, "project"), filters.project);
+      options(document.getElementById("f-line"), uniq(d.cards, "line"), filters.line);
+      options(document.getElementById("f-route"), uniq(d.cards, "route"), filters.route);
+      render(d);
+      var age = Math.max(0, Date.now() / 1000 - d.now);
+      stamp.textContent = "更新 " + clock(d.now) + (age > 30 ? "（資料已 " + dur(age) + " 未更新）" : "");
+      pulse.classList.toggle("stale", age > 30);
+      pulse.classList.remove("tick"); void pulse.offsetWidth; pulse.classList.add("tick");
+      problems.hidden = !d.problems.length;
+      problems.textContent = d.problems.join("；");
+      foot.textContent = "資料來源：llmtool TaskStore 真實紀錄＋本機程序表（唯讀）。顯示 " +
+        d.active_hours + " 小時內有活動的工作、" + d.done_hours + " 小時內結案的工作；" +
+        "較舊未結案 " + d.counts.hidden_old + " 件未顯示。";
+    }).catch(function () {
+      if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }
+    }).then(function () { setTimeout(poll, document.hidden ? POLL_MS * 4 : POLL_MS); });
+  }
+  poll();
+})();
