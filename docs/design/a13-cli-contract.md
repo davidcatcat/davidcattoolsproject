@@ -256,10 +256,11 @@ JSON shape, sorted by key, with no paths or digests:
 
 | Item | Contract (proposed) |
 |---|---|
-| Syntax | `llmtool consent grant [<key>]` |
-| Interactive | Only. Shows what would be granted and requires confirmation |
-| Plan, apply, digest | None. The write is bound to the selected project key and to what the user was shown; further binding is `UNKNOWN` (O5) |
-| Exit codes | 0 recorded; 1 refusal, including N7, N8, non-terminal, declined confirmation (`CONFIRMATION_DECLINED`, proposed) and the undecided O5 (code `UNKNOWN`); 2; 130 |
+| Syntax | `llmtool consent grant [<key>] --operation <class> [--operation <class> ...]` |
+| Operation classes | Named explicitly with a repeatable `--operation`, limited to the allowed classes (`branch_push`, `pull_request_write`, `issue_write`, `merge`). None given, or a class outside that set, is a usage error (exit 2). There is no default and no `all` |
+| Interactive | Only. Shows what would be granted and requires confirmation: the exact answer `yes <key>` |
+| Plan, apply, digest | None. The write is bound to the selected project key, to the named operation classes and to the selected project's registered trust-file digest (the one the registry binds, not the global `trust.json`). The record lapses when that digest changes |
+| Exit codes | 0 recorded; 1 refusal, including N7, N8, non-terminal (`INTERACTIVE_TERMINAL_REQUIRED`) and declined confirmation (`CONFIRMATION_DECLINED`); 2; 130 |
 | JSON | None |
 | Calls | Consent record writer: **not merged** |
 | Parser | Action of the new `consent` group; no existing name changes |
@@ -281,9 +282,9 @@ JSON shape, sorted by key, with no paths or digests:
 | Item | Contract (proposed) |
 |---|---|
 | Syntax | `llmtool consent revoke [<key>]` |
-| Interactive | Only. Shows the recorded consent and requires confirmation |
+| Interactive | Only. Shows the recorded consent and requires the same exact confirmation as `grant`: the answer `yes <key>` |
 | Plan, apply, digest | None. Acts on the selected project's record only |
-| Exit codes | 0 revoked; 1 refusal, including N7, N8, non-terminal or declined confirmation; 2; 130. The result when nothing is recorded is `UNKNOWN` |
+| Exit codes | 0 revoked, or nothing recorded (a plain no-consent message is printed and nothing is asked); 1 refusal, including N7, N8, non-terminal or declined confirmation; 2; 130 |
 | JSON | None |
 | Calls | Consent record writer: **not merged** |
 | Parser | Action of the new `consent` group; no existing name changes |
