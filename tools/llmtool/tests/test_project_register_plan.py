@@ -192,6 +192,9 @@ class RegisterPlanBase(unittest.TestCase):
 
     # -- registry fixtures -----------------------------------------------
 
+    def other_base(self):
+        return str(self.home / "other")
+
     def make_root(self):
         root = self.home / ".config" / "llmtool"
         root.mkdir(parents=True, exist_ok=True)
@@ -230,7 +233,17 @@ class RegisterPlanBase(unittest.TestCase):
             "tasks_root": base + "/workspace/tasks",
         }
 
-    def register_project(self, key, repository_id, slug, base):
+    def make_project_roots(self, base):
+        """Create real, private-enough roots under ``base`` for a fixture."""
+        for sub in ("canonical", "workspace", "workspace/tasks"):
+            path = Path(base) / sub
+            path.mkdir(parents=True, exist_ok=True)
+            path.chmod(0o755)
+
+    def register_project(self, key, repository_id, slug, base,
+                         make_roots=True):
+        if make_roots:
+            self.make_project_roots(base)
         digest = self.write_trust(
             key, self.registered(key, repository_id, slug, base))
         self.write_registry({key: {"trust_sha256": digest}})
@@ -354,7 +367,7 @@ class PlanOutputTests(RegisterPlanBase):
                             third[1].splitlines()[-1])
 
     def test_an_existing_registry_is_planned_as_an_update(self):
-        self.register_project("other", 99, "example/other", "/synthetic/other")
+        self.register_project("other", 99, "example/other", self.other_base())
         code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
         self.assertEqual(code, 0, err)
         self.assertIn("registry=update", out.splitlines())
@@ -495,8 +508,8 @@ class LegacySeparationTests(RegisterPlanBase):
         self.assertEqual(err, "llmtool: TRUST_REPOSITORY_INVALID\n")
 
     def test_the_migration_marker_skips_the_legacy_file(self):
-        self.register_project("other", 99, "example/other", "/synthetic/other")
-        registry_path = self.home / ".config" / "llmtool" / "registry.json"
+        self.register_project("other", 99, "example/other", self.other_base())
+        registry_path =self.home / ".config" / "llmtool" / "registry.json"
         document = json.loads(registry_path.read_bytes())
         document["legacy_migration"] = {"project_id": "other",
                                         "legacy_trust_sha256": "a" * 64}
@@ -513,14 +526,14 @@ class LegacySeparationTests(RegisterPlanBase):
 class RegistryTests(RegisterPlanBase):
     def test_a_registered_project_with_the_same_repository_id_is_refused(self):
         self.register_project("other", REPOSITORY_ID, "example/other",
-                              "/synthetic/other")
+                              self.other_base())
         code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
         self.assertEqual(code, 1)
         self.assertEqual(err, "llmtool: PROJECT_IDENTITY_COLLISION\n")
 
     def test_a_registered_project_with_the_same_slug_is_refused(self):
         self.register_project("other", 99, "Example/Synthetic",
-                              "/synthetic/other")
+                              self.other_base())
         code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
         self.assertEqual(code, 1)
         self.assertEqual(err, "llmtool: PROJECT_IDENTITY_COLLISION\n")
@@ -530,6 +543,81 @@ class RegistryTests(RegisterPlanBase):
         code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
         self.assertEqual(code, 1)
         self.assertEqual(err, "llmtool: PROJECT_IDENTITY_COLLISION\n")
+
+    def test_two_spellings_of_one_directory_are_refused_by_identity(self):
+        # The registered root is a different string, but the fake observer
+        # reports the same device and inode as the new canonical root (as a
+        # mount or bind alias would).
+        self.register_project("other", 99, "example/other", self.other_base())
+        alias = self.other_base() + "/canonical"
+        new_root = str(self.repo)
+
+        def aliased(path):
+            if path == alias:
+                path = new_root
+            info = os.stat(path)
+            return (info.st_dev, info.st_ino)
+
+        code, out, err = self.plan_with_config(
+            permission_probes=ALL_PASS, stat_identity=aliased)
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "llmtool: PROJECT_IDENTITY_COLLISION\n")
+
+    def test_a_registered_root_below_an_alias_of_the_new_root_is_refused(self):
+        # An ancestor of the registered roots has the identity of the new
+        # canonical root under a different string, so the registered roots
+        # lie inside the new root.
+        self.register_project("other", 99, "example/other", self.other_base())
+        alias_parent = self.other_base()
+        new_root = str(self.repo)
+
+        def aliased(path):
+            if path == alias_parent:
+                path = new_root
+            info = os.stat(path)
+            return (info.st_dev, info.st_ino)
+
+        code, out, err = self.plan_with_config(
+            permission_probes=ALL_PASS, stat_identity=aliased)
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "llmtool: PROJECT_IDENTITY_COLLISION\n")
+
+    def test_an_unobservable_root_identity_is_unverified(self):
+        self.register_project("other", 99, "example/other", self.other_base())
+
+        def failing(path):
+            raise TrustError("PROJECT_UNIQUENESS_UNVERIFIED")
+
+        code, out, err = self.plan_with_config(
+            permission_probes=ALL_PASS, stat_identity=failing)
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "llmtool: PROJECT_UNIQUENESS_UNVERIFIED\n")
+
+    def test_a_registered_root_that_is_missing_is_unverified(self):
+        self.register_project("other", 99, "example/other", self.other_base())
+        shutil.rmtree(self.other_base() + "/workspace/tasks")
+        code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "llmtool: PROJECT_UNIQUENESS_UNVERIFIED\n")
+
+    def test_a_registered_root_that_does_not_exist_is_unverified(self):
+        self.register_project("other", 99, "example/other",
+                              "/synthetic/other", make_roots=False)
+        code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "llmtool: PROJECT_UNIQUENESS_UNVERIFIED\n")
+
+    def test_a_registered_root_group_writable_is_unverified(self):
+        self.register_project("other", 99, "example/other", self.other_base())
+        Path(self.other_base() + "/canonical").chmod(0o775)
+        code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "llmtool: PROJECT_UNIQUENESS_UNVERIFIED\n")
+
+    def test_distinct_real_directories_pass_the_identity_check(self):
+        self.register_project("other", 99, "example/other", self.other_base())
+        code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
+        self.assertEqual(code, 0, err)
 
     def test_a_registered_project_with_a_changed_trust_file_is_unverified(self):
         digest = self.write_trust(
@@ -541,7 +629,7 @@ class RegistryTests(RegisterPlanBase):
         self.assertEqual(err, "llmtool: PROJECT_UNIQUENESS_UNVERIFIED\n")
 
     def test_the_key_of_a_registered_project_is_a_collision(self):
-        self.register_project("demo", 99, "example/other", "/synthetic/other")
+        self.register_project("demo", 99, "example/other", self.other_base())
         code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
         self.assertEqual(code, 1)
         self.assertEqual(err, "llmtool: PROJECT_KEY_COLLISION\n")
@@ -553,6 +641,56 @@ class RegistryTests(RegisterPlanBase):
         code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
         self.assertEqual(code, 1)
         self.assertEqual(err, "llmtool: PROJECT_KEY_COLLISION\n")
+
+    def test_a_differently_cased_orphan_directory_is_a_collision(self):
+        # The orphan "Demo" is not a valid key and has no registry entry; the
+        # real directory listing still folds it against the new key "demo".
+        self.write_registry({})
+        projects = self.make_root() / "projects"
+        projects.mkdir()
+        projects.chmod(0o700)
+        (projects / "Demo").mkdir()
+        (projects / "Demo").chmod(0o700)
+        before = _snapshot(self.home)
+        code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "llmtool: PROJECT_KEY_COLLISION\n")
+        self.assertEqual(_snapshot(self.home), before)
+
+    def test_a_differently_cased_stray_file_is_a_collision(self):
+        self.write_registry({})
+        projects = self.make_root() / "projects"
+        projects.mkdir()
+        projects.chmod(0o700)
+        (projects / "DEMO").write_bytes(b"x")
+        code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "llmtool: PROJECT_KEY_COLLISION\n")
+
+    def test_entry_names_from_the_listing_are_folded_against_the_key(self):
+        self.write_registry({})
+        seen = []
+
+        def listing(home):
+            seen.append(home)
+            return ("Demo",)
+
+        code, out, err = self.plan_with_config(
+            permission_probes=ALL_PASS, list_project_entries=listing)
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "llmtool: PROJECT_KEY_COLLISION\n")
+        self.assertEqual(seen, [str(self.home)])
+
+    def test_an_unrelated_entry_name_is_not_a_collision(self):
+        self.write_registry({})
+        projects = self.make_root() / "projects"
+        projects.mkdir()
+        projects.chmod(0o700)
+        (projects / "other").mkdir()
+        (projects / "other").chmod(0o700)
+        code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
+        self.assertEqual(code, 0, err)
 
     def test_projects_without_a_registry_are_refused(self):
         projects = self.make_root() / "projects"
