@@ -23,15 +23,26 @@ def _failed(reason, **extra):
     return dict({'state': 'FAILED', 'reason': reason}, **extra)
 
 
-def _account_environment(config_dir):
+def _account_environment(config_dir, recorded=None):
     """The CLI environment of the Reviewer account, or None when it is not known.
 
-    ``config_dir`` is the caller's explicit Reviewer account directory. Without
-    it the Reviewer role is resolved as review dispatch resolves it, and the
-    built-in or a non-Claude account is never used.
+    ``recorded`` is the account name the dispatch claim recorded. It wins over
+    ``config_dir`` and over the current Reviewer role: it is resolved through
+    the role configuration as a one-shot account override, and an unusable
+    recorded account gives None, never another account. Without a recorded
+    account, ``config_dir`` is the caller's explicit Reviewer account directory;
+    without that the Reviewer role is resolved as review dispatch resolves it.
+    The built-in or a non-Claude account is never used.
     """
     selected = config_dir
-    if selected is None:
+    if recorded is not None:
+        if type(recorded) is not str or not recorded:
+            return None
+        role = role_config.resolve_role('reviewer', cli={'account': recorded})
+        if role.get('provider') not in (None, 'claude') or role.get('source') == 'builtin':
+            return None
+        selected = role.get('config_dir')
+    elif selected is None:
         role = role_config.resolve_role('reviewer')
         if role.get('provider') not in (None, 'claude') or role.get('source') == 'builtin':
             return None
@@ -88,7 +99,7 @@ def stop_reviewer_session(claim, *, resolve_common_dir, config_dir=None):
         if registration.native_session_id != session_id:
             return _failed('REVIEWER_SESSION_UNVERIFIED')
         try:
-            environ = _account_environment(config_dir)
+            environ = _account_environment(config_dir, claim.get('account'))
         except Exception:
             environ = None
         if environ is None:

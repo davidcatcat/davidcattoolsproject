@@ -42,8 +42,11 @@ class _Base(unittest.TestCase):
         self.build()
 
     def build(self, state='DISPATCHED', name='store', bound=SESSION,
-              account_mode='DEFAULT_SECOND_ACCOUNT'):
-        """One claim in ``state`` whose Reviewer D6 binds the session ``bound``."""
+              account_mode='DEFAULT_SECOND_ACCOUNT', account=None):
+        """One claim in ``state`` whose Reviewer D6 binds the session ``bound``.
+
+        ``account`` is the account name the dispatch recorded on the claim.
+        """
         root = Path(self.root, name)
         root.mkdir(mode=0o700)
         store = rr._store(root, claim_state='CLAIMED', account_mode=account_mode)
@@ -51,6 +54,8 @@ class _Base(unittest.TestCase):
         if state != 'CLAIMED':
             claim = dict(record['review_dispatch_claim'][0], state=state,
                          native_session_id=SESSION)
+            if account is not None:
+                claim['account'] = account
             store.compare_and_update(
                 rr.TASK, expected={'record_sha256': record['record_sha256']},
                 review_dispatch_claim=[claim])
@@ -279,6 +284,93 @@ class AccountTests(_Base):
                 self.assertEqual(result['reviewer_session_stop'],
                                  {'state': 'FAILED',
                                   'reason': 'REVIEWER_ACCOUNT_UNAVAILABLE'})
+        self.assertEqual(self.calls, [])
+
+
+class RecordedAccountTests(_Base):
+    """The claim's recorded account selects the stop environment, never the current role."""
+
+    def setUp(self):
+        super().setUp()
+        self.other = os.path.join(self.root, 'current-role-account')
+        os.mkdir(self.other, 0o700)
+        self.resolved = []
+
+    def fake_resolve(self, role, cli=None):
+        self.resolved.append((role, cli))
+        if cli is None:
+            return {'source': 'roles', 'provider': 'claude', 'config_dir': self.other}
+        if cli['account'] == 'account-a':
+            return {'source': 'roles', 'provider': 'claude', 'config_dir': self.account}
+        if cli['account'] == 'account-default':
+            return {'source': 'roles', 'provider': 'claude',
+                    'config_dir': os.path.join(pwd.getpwuid(os.getuid()).pw_dir, '.claude')}
+        if cli['account'] == 'account-codex':
+            return {'source': 'roles', 'provider': 'codex', 'config_dir': self.account}
+        if cli['account'] == 'account-builtin':
+            return {'source': 'builtin', 'provider': 'claude', 'config_dir': self.account}
+        if cli['account'] == 'account-nodir':
+            return {'source': 'roles', 'provider': 'claude', 'config_dir': None}
+        raise LLMToolError('synthetic unconfigured account')
+
+    def record_with_resolver(self, **kwargs):
+        with patch.object(review_result, '_record_claude_claim_usage'), \
+                patch.object(review_session_stop.role_config, 'resolve_role',
+                             side_effect=self.fake_resolve):
+            return self.record([self.comment()], **kwargs)
+
+    def test_recorded_account_wins_over_the_current_role(self):
+        self.build(name='a', account='account-a')
+        result = self.record_with_resolver(config_dir=None)
+        self.assertEqual(result['reviewer_session_stop'], {'state': 'STOPPED'})
+        ((argv, env),) = self.calls
+        self.assertEqual(argv, [CLI, 'stop', SESSION])
+        self.assertEqual(env['CLAUDE_CONFIG_DIR'], self.account)
+        self.assertIn(('reviewer', {'account': 'account-a'}), self.resolved)
+        self.assertNotIn(('reviewer', None), self.resolved)
+
+    def test_recorded_account_wins_over_a_conflicting_caller_directory(self):
+        self.build(name='caller', account='account-a')
+        caller = os.path.join(self.root, 'caller-account')
+        os.mkdir(caller, 0o700)
+        result = self.record_with_resolver(config_dir=caller)
+        self.assertEqual(result['reviewer_session_stop'], {'state': 'STOPPED'})
+        self.assertEqual(self.calls[0][1]['CLAUDE_CONFIG_DIR'], self.account)
+
+    def test_recorded_default_account_is_selected_by_home_alone(self):
+        home = pwd.getpwuid(os.getuid()).pw_dir
+        self.build(name='default', account='account-default')
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': self.other}):
+            result = self.record_with_resolver(config_dir=None)
+        self.assertEqual(result['reviewer_session_stop'], {'state': 'STOPPED'})
+        env = self.calls[0][1]
+        self.assertEqual(env['HOME'], home)
+        self.assertNotIn('CLAUDE_CONFIG_DIR', env)
+
+    def test_unusable_recorded_account_stops_nothing_and_keeps_the_verdict(self):
+        for name in ('account-unknown', 'account-codex', 'account-builtin',
+                     'account-nodir'):
+            with self.subTest(account=name):
+                self.build(name=name, account=name)
+                # Neither the caller's directory nor the current role is a fallback.
+                result = self.record_with_resolver(config_dir=self.account)
+                self.assertEqual(result['state'], 'REVIEW_PASS')
+                self.assertTrue(result['created'])
+                self.assertEqual(result['reviewer_session_stop'],
+                                 {'state': 'FAILED',
+                                  'reason': 'REVIEWER_ACCOUNT_UNAVAILABLE'})
+                self.assertEqual(len(self.persisted.get(rr.TASK)['completion_events']), 1)
+        self.assertEqual(self.calls, [])
+
+    def test_malformed_recorded_account_stops_nothing(self):
+        for name, value in (('empty', ''), ('number', 7)):
+            with self.subTest(account=name):
+                self.build(name=name)
+                claim = dict(self.claim(), account=value)
+                self.assertEqual(review_session_stop.stop_reviewer_session(
+                    claim, config_dir=self.account,
+                    resolve_common_dir=lambda: self.common),
+                    {'state': 'FAILED', 'reason': 'REVIEWER_ACCOUNT_UNAVAILABLE'})
         self.assertEqual(self.calls, [])
 
 
