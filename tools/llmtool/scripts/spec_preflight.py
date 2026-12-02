@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import os
@@ -235,6 +236,114 @@ def _norm_path(path: Any) -> str:
     return path.replace("\\", "/").removeprefix("./")
 
 
+_LLMTOOL_PKG_PREFIX = "tools/llmtool/llmtool/"
+
+
+def _resolve_llmtool_module_candidates(parts: list[str]) -> str | None:
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        return None
+    candidate = Path("tools/llmtool", *parts).with_suffix(".py").as_posix()
+    if candidate.startswith(_LLMTOOL_PKG_PREFIX):
+        return candidate
+    return None
+
+
+def _collect_llmtool_imports(source: str, file_rel: str) -> set[str]:
+    """Return candidate tools/llmtool/llmtool/<name>.py paths directly imported by source."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+
+    candidates: set[str] = set()
+    file_dir = Path(file_rel).parent
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "llmtool" or alias.name.startswith("llmtool."):
+                    cand = _resolve_llmtool_module_candidates(alias.name.split("."))
+                    if cand is not None:
+                        candidates.add(cand)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0:
+                if node.module is None:
+                    continue
+                if node.module != "llmtool" and not node.module.startswith("llmtool."):
+                    continue
+                mod_parts = node.module.split(".")
+                cand = _resolve_llmtool_module_candidates(mod_parts)
+                if cand is not None:
+                    candidates.add(cand)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    sub_cand = _resolve_llmtool_module_candidates(
+                        mod_parts + alias.name.split(".")
+                    )
+                    if sub_cand is not None:
+                        candidates.add(sub_cand)
+            else:
+                up = node.level - 1
+                if up > len(file_dir.parts):
+                    continue
+                base_dir = file_dir if up == 0 else file_dir.parents[up - 1]
+                mod_parts = node.module.split(".") if node.module else []
+                if mod_parts and all(p not in ("", ".", "..") for p in mod_parts):
+                    rel_path = base_dir.joinpath(*mod_parts).with_suffix(".py").as_posix()
+                    if rel_path.startswith(_LLMTOOL_PKG_PREFIX):
+                        candidates.add(rel_path)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    alias_parts = alias.name.split(".")
+                    if any(p in ("", ".", "..") for p in alias_parts):
+                        continue
+                    rel_path = (
+                        base_dir.joinpath(*mod_parts, *alias_parts)
+                        .with_suffix(".py")
+                        .as_posix()
+                    )
+                    if rel_path.startswith(_LLMTOOL_PKG_PREFIX):
+                        candidates.add(rel_path)
+    return candidates
+
+
+def _check_read_import_closure(
+    writes: list[Any], reads: list[Any], repo_dir: Path
+) -> list[str]:
+    """Check that direct in-package llmtool imports of existing .py write files are in read."""
+    read_set = {_norm_path(r) for r in reads if isinstance(r, str)}
+    missing: set[str] = set()
+    try:
+        repo_resolved = repo_dir.resolve()
+    except OSError:
+        return []
+
+    for raw_write in writes:
+        if not isinstance(raw_write, str):
+            continue
+        norm = _norm_path(raw_write)
+        if not norm.endswith(".py") or not _is_safe_rel_path(norm):
+            continue
+        target = repo_dir / norm
+        try:
+            target.resolve().relative_to(repo_resolved)
+        except (OSError, ValueError):
+            continue
+        if not target.is_file():
+            continue
+        try:
+            source = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        for candidate in _collect_llmtool_imports(source, norm):
+            if candidate not in read_set and (repo_dir / candidate).is_file():
+                missing.add(candidate)
+
+    return [f"read_import_closure_missing:{path}" for path in sorted(missing)]
+
+
 def check_read_scope(spec: dict[str, Any], repo: str | Path) -> list[str]:
     """Check read scope covers acceptance paths and tests when --repo is given."""
     repo_dir = Path(repo)
@@ -304,6 +413,8 @@ def check_read_scope(spec: dict[str, Any], repo: str | Path) -> list[str]:
     )
     if missing_read_path:
         failures.append("read_path_missing")
+
+    failures.extend(_check_read_import_closure(writes, reads, repo_dir))
 
     return failures
 
