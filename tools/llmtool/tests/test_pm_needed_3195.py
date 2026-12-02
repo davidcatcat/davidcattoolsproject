@@ -53,7 +53,10 @@ def _item(task_id, code):
     return {'task_id': task_id, 'code': code}
 
 
-class _PmCase(notes_fixture._NotesCase):
+class _PmCase(notes_fixture._NotesCase, unittest.TestCase):
+    # ``unittest.TestCase`` is named directly: the Mac test selector
+    # (scripts/ci_mac_modules.py ``_module_id``) only sees a direct base, and this
+    # module imports ``llmtool.task_advance``, so it must be selectable.
     def _needs_pm(self, table):
         """Replace the decision: Task ID -> (step, codes); any other Task needs nothing."""
         self.pm_decision.side_effect = (
@@ -353,7 +356,7 @@ class ReminderTests(_PmCase):
             'code': 'DEVELOPER_ATTENTION'})
 
 
-class RealDecisionTests(fixture._Case):
+class RealDecisionTests(fixture._Case, unittest.TestCase):
     """The real decision, on synthetic records."""
 
     fake_pm_decision = False
