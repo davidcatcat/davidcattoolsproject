@@ -128,6 +128,9 @@ class ReviewModelFamilyPromptTests(unittest.TestCase):
             ('claude', 'gpt-6.1-sol', 'codex'),
             ('opencode', 'o4-mini', 'codex'),
             ('agy', 'gemini-2.5-pro', 'other'),
+            ('opencode', 'qwen3-coder', 'other'),
+            ('company-gw', 'claude-opus-5-5', 'claude'),
+            ('gw-agent', 'gpt-6.1-sol', 'codex'),
         )
         for reviewer_identity in ('claude-reviewer', 'codex-reviewer', 'agy-reviewer'):
             for profile, model, family in cases:
@@ -142,6 +145,14 @@ class ReviewModelFamilyPromptTests(unittest.TestCase):
             {'provider_profile': 'agy', 'model': 'example-model-b'},
             {'provider_profile': 'claude', 'model': 'example-model-b'},
             {'provider_profile': 'agy'},
+            {'provider_profile': 'opencode', 'model': 'example-model-b'},
+            {'provider_profile': 'company-gw', 'model': 'example-model-b'},
+            {'provider_profile': 'gw-agent', 'model': 'example-model-b'},
+            {'provider_profile': 'gw-agent', 'model': 'gw'},
+            {'provider_profile': 'opencode'},
+            {'provider_profile': 'company-gw'},
+            {'provider_profile': 'gw-agent'},
+            {'provider_profile': 'opencode', 'model': 'claude-gpt-mixed'},
             {'provider_profile': 'unknown-route', 'model': 'claude-opus-5-5'},
             'opencode',
             None,

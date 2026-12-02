@@ -2197,6 +2197,28 @@ def _review_write_paths_line(task):
     return 'Authorized write paths: ' + json.dumps(paths, ensure_ascii=True)
 
 
+def _review_prompt_author_family(developer):
+    """#3193: the authoring family the review prompt states, else 'UNKNOWN'.
+
+    Only a family the Task record establishes is stated. A recorded model whose
+    family cannot be determined (developer_routes.model_family) is UNKNOWN on
+    every route, including the multi-vendor opencode, company-gw and gw-agent
+    routes for which the separation classifier would read 'other'. A record
+    with no model on one of those routes is UNKNOWN too, as its route names no
+    single family. Nothing here is a guess.
+    """
+    from .developer_routes import MODEL_FAMILY_UNKNOWN, model_family
+    family = task_completion._reviewer_author_family(developer)
+    if type(family) is not str or not family or type(developer) is not dict:
+        return 'UNKNOWN'
+    model = developer.get('model')
+    if type(model) is str and model:
+        if model_family(model) == MODEL_FAMILY_UNKNOWN:
+            return 'UNKNOWN'
+        return family
+    return family if family in ('claude', 'codex') else 'UNKNOWN'
+
+
 def run_task_review_prompt(args, *, store=None):
     """Print a read-only Reviewer prompt only for one exact, mutually bound HEAD."""
     store = TaskStore() if store is None else store
@@ -2352,7 +2374,7 @@ def run_task_review_prompt(args, *, store=None):
     # from the dispatched reviewer route. A family that cannot be established is
     # UNKNOWN, never a guess.
     from . import review_dispatch
-    author_family = task_completion._reviewer_author_family(task.get('developer'))
+    author_family = _review_prompt_author_family(task.get('developer'))
     reviewer_family = review_dispatch._reviewer_family(reviewer_identity)
     lines = [
         f'Review PR #{args.pr} at exact HEAD {expected_head}.',
