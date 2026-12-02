@@ -1182,6 +1182,51 @@ def _stale_retry_head_claim(store, attempts, pr_number, head, version):
     return live[0]
 
 
+def _chain_head_unrepaired(store, task, head):
+    """#3232: True when no review repair ever changed ``head`` anywhere in the chain.
+
+    A PM_SPEC_CORRECTION at an unchanged head carries the lineage's committed
+    work (#3184), so its own review fails at a head that an earlier Task of
+    the chain already claimed. When that earlier claim's run ended without a
+    change, the head was never repaired, yet the chain-wide head check refused
+    REPAIR_HEAD_ALREADY_CLAIMED and no command could repair the correction.
+
+    True only when every chain Task (predecessors and successors) is read, at
+    least one review claim names ``head``, and each such claim is FAILED or is
+    DISPATCHED with a repair Task that ended without a change. Any other
+    state, a non-review claim shape or any read doubt gives False, which keeps
+    the refusal. Nothing here writes.
+    """
+    from . import lineage_counts
+    records = lineage_counts.chain_records(store, task)
+    if records is None:
+        return False
+    later = lineage_counts.successor_records(
+        store, task, {record.get('task_id') for record in records})
+    if later is None:
+        return False
+    found = False
+    for record in records + later:
+        claims = record.get('review_repair_claims', []) if type(record) is dict else None
+        if type(claims) is not list:
+            return False
+        for claim in claims:
+            if type(claim) is not dict:
+                return False
+            family = claim.get('family', f"pr-{claim.get('pr')}")
+            if type(family) is not str:
+                return False
+            if family.endswith(EC2_FAMILY_SUFFIX) or claim.get('head_sha') != head:
+                continue
+            found = True
+            state = claim.get('state')
+            if state == 'FAILED':
+                continue
+            if state != 'DISPATCHED' or not _repair_retry_admitted(store, claim):
+                return False
+    return found
+
+
 def _claim_bound_packet(task, claim, newer_body, *, executor_task, pr_number, github_get):
     """#2971: the packet of the verdict an undelegated claim is bound to, or refuse.
 
@@ -1586,7 +1631,9 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             replaced_failure = any(item.get('head_sha') == packet['failed_head'] and
                                    item.get('state') == 'FAILED' for item in attempts)
             if (type(heads) is dict and packet['failed_head'] in heads and
-                    not replaced_failure and counts['review_repairs'] < _policy()['repair_max']):
+                    not replaced_failure and counts['review_repairs'] < _policy()['repair_max'] and
+                    not (existing is None and
+                         _chain_head_unrepaired(store, task, packet['failed_head']))):
                 _refuse('REPAIR_HEAD_ALREADY_CLAIMED')
         rca_entry = None
         inherited = None
