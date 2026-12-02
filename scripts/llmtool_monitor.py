@@ -7899,8 +7899,9 @@ def _abandon_id(value) -> bool:
 def _abandon_fact(record) -> AbandonFact | None:
     """The fact one record contributes, or None when it explains nothing.
 
-    Kept: a ROOT that ended FAILED_FINAL, the children and replans of a lineage
-    that ended DROPPED or FAILED_FINAL (and a replan in any end state, because
+    Kept: a ROOT that ended FAILED_FINAL, the children and replans that ended
+    DROPPED, STOPPED or FAILED_FINAL (an uncovered STOPPED child can be the
+    cause of a FAILED_FINAL ROOT; review #2985 v4 F1) (and a replan in any end state, because
     it supersedes the Tasks it replaces), an abandoned Task, and a Task that
     continues another. Everything else (the usual OPEN and CLOSED work) keeps
     nothing."""
@@ -7929,7 +7930,7 @@ def _abandon_fact(record) -> AbandonFact | None:
                           if type(listed) is list else ())
         keep = _abandon_id(found_id) and (
             (found_kind == "root" and found_id == task and found_state == "FAILED_FINAL")
-            or (found_kind in ("child", "replan") and found_state in ("DROPPED", "FAILED_FINAL"))
+            or (found_kind in ("child", "replan") and found_state in _ABANDON_TERMINAL_STATES)
             or (found_kind == "replan" and found_state in _ABANDON_REPLAN_ENDS)
             # A replacement split child supersedes the Tasks it replaces, in any end state.
             or (found_kind == "child" and found_state in _ABANDON_REPLAN_ENDS

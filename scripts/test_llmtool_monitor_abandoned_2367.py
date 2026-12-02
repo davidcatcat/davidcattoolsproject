@@ -172,6 +172,51 @@ class AbandonedRowsCase(unittest.TestCase):
         self.assertNotIn(child_a[:8], line)
         self.assertNotIn("requirement a withdrawn", line)
 
+    def test_stopped_child_without_replaces_is_the_cause(self):
+        # review #2985 v4 F1: an uncovered STOPPED child rolls the ROOT up to
+        # FAILED_FINAL; the row names that child, its reason and its time.
+        root, child = tid(1), tid(2)
+        self.put(root, lineage=lineage("root", root, "FAILED_FINAL", "root level reason", T3))
+        self.put(child, lineage=lineage("child", root, "STOPPED", "test repairs exhausted", T2))
+        rows, problem = self.read()
+        self.assertEqual(problem, "")
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row.kind, row.task, row.other), ("final", root[:8], child[:8]))
+        self.assertEqual(row.reason, "test repairs exhausted")
+        self.assertEqual(row.at, mon._dispatch_time(T2))
+        line = self.text(rows)
+        self.assertIn(child[:8], line)
+        self.assertIn("test repairs exhausted", line)
+        self.assertIn("2026-12-01 12:30 UTC", line)
+        self.assertNotIn("root level reason", line)
+
+    def test_newer_stopped_child_wins_over_an_older_dropped_sibling(self):
+        root, dropped, stopped = tid(1), tid(2), tid(3)
+        self.put(root, lineage=lineage("root", root, "FAILED_FINAL", None, T3))
+        self.put(dropped, lineage=lineage("child", root, "DROPPED", "older drop", T1))
+        self.put(stopped, lineage=lineage("child", root, "STOPPED", "newer stop", T2))
+        rows, _ = self.read()
+        self.assertEqual([(row.other, row.reason, row.at) for row in rows],
+                         [(stopped[:8], "newer stop", mon._dispatch_time(T2))])
+        self.assertNotIn("older drop", self.text(rows))
+
+    def test_stopped_child_covered_by_a_closed_replacement_is_not_the_cause(self):
+        root, dropped, stopped, replacement = tid(1), tid(2), tid(3), tid(4)
+        self.put(root, lineage=lineage("root", root, "FAILED_FINAL", None, T3))
+        self.put(dropped, lineage=lineage("child", root, "DROPPED", "earlier drop", T1))
+        self.put(stopped, lineage=lineage("child", root, "STOPPED", "later stop", T2))
+        self.put(replacement, lineage=lineage("child", root, "CLOSED", None, T3, replaces=[stopped]))
+        rows, _ = self.read()
+        self.assertEqual([(row.other, row.reason) for row in rows], [(dropped[:8], "earlier drop")])
+        self.assertNotIn("later stop", self.text(rows))
+
+    def test_stopped_child_under_an_unfinished_root_shows_nothing(self):
+        root, child = tid(1), tid(2)
+        self.put(root, lineage=lineage("root", root, "OPEN"))
+        self.put(child, lineage=lineage("child", root, "STOPPED", "paused for now", T1))
+        self.assertEqual(self.read(), ([], ""))
+
     def test_closed_replacement_child_alone_shows_nothing(self):
         root, child, replacement = tid(1), tid(2), tid(3)
         self.put(root, lineage=lineage("root", root, "OPEN"))
