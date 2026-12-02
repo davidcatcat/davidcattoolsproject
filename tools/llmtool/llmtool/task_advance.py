@@ -1,5 +1,6 @@
 """Advance one durable Task by one step: publish, EC2 remote test, review, repair, completion, merge or closure."""
 
+import base64
 import hashlib
 import contextlib
 from datetime import datetime, timedelta, timezone
@@ -21,6 +22,7 @@ from . import github_identity, review_result, sensitive_paths, task_completion
 from . import lineage_counts, mac_full_due, mac_full_suite, repair_policy, review_transcript
 from . import remote_test, start_failure, task_submission_cli
 from . import guidance_refresh
+from . import main_incident_graph
 from . import test_profile
 from .test_profile import TestProfile
 from . import dispute_arbiter
@@ -1310,8 +1312,48 @@ def _shard_log_failing_modules(shard_job_ids, job_log_fetch=None):
     return []
 
 
+# #3251: a failing test module that imports a changed llmtool module overlaps
+# the PR. Its source is read at the PR head; both bounds keep the read small.
+_OVERLAP_SOURCE_MAX_BYTES = 1048576
+_OVERLAP_SOURCE_MAX_MODULES = 8
+_OVERLAP_HEAD_RE = re.compile(r'[0-9a-f]{40}')
+
+
+def _failing_test_dependencies(failing_modules, head, github_get):
+    """Return {test module: llmtool module names it imports} read at head.
+
+    A module whose source cannot be read, is too large or does not parse is left
+    out, so a failure never becomes an overlap by guess. Returns {} when the head
+    is unknown or nothing could be read.
+    """
+    if (type(head) is not str or not _OVERLAP_HEAD_RE.fullmatch(head) or
+            not callable(github_get) or type(failing_modules) not in (list, tuple)):
+        return {}
+    found = {}
+    for module in failing_modules[:_OVERLAP_SOURCE_MAX_MODULES]:
+        if type(module) is not str or not _TEST_MODULE_TOKEN_RE.fullmatch(module):
+            continue
+        path = f'tools/llmtool/tests/{module}.py'
+        try:
+            payload = github_get(f'contents/{path}?ref={head}')
+            if (type(payload) is not dict or payload.get('encoding') != 'base64' or
+                    type(payload.get('size')) is not int or
+                    not 0 < payload['size'] <= _OVERLAP_SOURCE_MAX_BYTES or
+                    type(payload.get('content')) is not str):
+                continue
+            raw = base64.b64decode(payload['content'], validate=False)
+            if len(raw) > _OVERLAP_SOURCE_MAX_BYTES:
+                continue
+            names = main_incident_graph.imports(path, raw.decode('utf-8'))
+        except Exception:
+            continue
+        if names is not None:
+            found[module] = sorted(name for name in names if name.startswith('llmtool.'))
+    return found
+
+
 def _ci_failure_overlap_status(run, record, number, github_get, *,
-                               shard_job_ids=(), job_log_fetch=None):
+                               shard_job_ids=(), job_log_fetch=None, head=None):
     """Return (overlap_status, failing_modules) using ci_failure_overlap.overlap."""
     failing_modules = _failing_test_modules(run)
     if not failing_modules and shard_job_ids:
@@ -1326,6 +1368,12 @@ def _ci_failure_overlap_status(run, record, number, github_get, *,
     if changed_paths is None:
         return ci_failure_overlap.UNKNOWN, failing_modules
     status = ci_failure_overlap.overlap(failing_modules, changed_paths, declared_modules)
+    if status == ci_failure_overlap.NO_OVERLAP:
+        # #3251: read test sources only when the existing rules found no overlap.
+        dependencies = _failing_test_dependencies(failing_modules, head, github_get)
+        if dependencies:
+            status = ci_failure_overlap.overlap(
+                failing_modules, changed_paths, declared_modules, dependencies)
     return status, failing_modules
 
 
@@ -1629,7 +1677,8 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
             shard_job_ids = _failed_linux_shard_job_ids(run, head, github_get)
         overlap_status, failing_modules = _ci_failure_overlap_status(
             run, record, number, github_get,
-            shard_job_ids=shard_job_ids or (), job_log_fetch=cached_job_log_fetch)
+            shard_job_ids=shard_job_ids or (), job_log_fetch=cached_job_log_fetch,
+            head=head)
         if overlap_status == ci_failure_overlap.NO_OVERLAP:
             return (
                 'WAITING_ENV',

@@ -7,8 +7,11 @@ so the caller can hold for a PM decision instead of guessing.
 """
 import re
 
+from . import main_incident_graph
+
 OVERLAP, NO_OVERLAP, UNKNOWN = 'OVERLAP', 'NO_OVERLAP', 'UNKNOWN'
 _MODULE = re.compile(r'test_[A-Za-z0-9_]{1,120}')
+_LLMTOOL_SOURCE_PREFIX = 'tools/llmtool/llmtool/'
 
 
 def _module_name(value):
@@ -27,13 +30,53 @@ def _valid_changed_path(path):
             not path.rstrip().endswith('/'))
 
 
-def overlap(failing_modules, changed_paths, declared_modules=()):
+def _changed_llmtool_modules(changed_paths):
+    """Dotted names (``llmtool.x``) of the changed llmtool package modules."""
+    found = set()
+    for path in changed_paths:
+        path = path.strip()
+        if path.startswith(_LLMTOOL_SOURCE_PREFIX) and path.endswith('.py'):
+            name = main_incident_graph.module_name(path)
+            # The bare package (``llmtool/__init__.py``) is not a dependency by itself.
+            if name is not None and name.startswith('llmtool.'):
+                found.add(name)
+    return found
+
+
+def _depends_on_changed(failing, changed_paths, dependencies):
+    """True when a failing module's dependency set holds a changed llmtool module.
+
+    ``dependencies`` maps a test module name to the dotted module names it may
+    import. Any other shape or entry is ignored, never a guess.
+    """
+    if type(dependencies) is not dict or not dependencies:
+        return False
+    changed = _changed_llmtool_modules(changed_paths)
+    if not changed:
+        return False
+    for key, names in dependencies.items():
+        if _module_name(key) not in failing:
+            continue
+        if type(names) not in (list, tuple, set, frozenset):
+            continue
+        if any(type(name) is str and name in changed for name in names):
+            return True
+    return False
+
+
+def overlap(failing_modules, changed_paths, declared_modules=(), dependencies=None):
     """Return OVERLAP, NO_OVERLAP or UNKNOWN for one red required check.
 
     OVERLAP when a failing module is declared by the Task, is itself a changed
     file, or tests a changed source file of the same stem (``x.py`` with
     ``test_x`` or ``test_x_<suffix>``). An empty or malformed failing list,
     declared module or changed path is UNKNOWN.
+
+    #3251: optional ``dependencies`` maps a failing test module to the dotted
+    module names its source imports. A failing module that imports a changed
+    llmtool module (``tools/llmtool/llmtool/x.py`` is ``llmtool.x``) is also
+    OVERLAP. Without it, or with an empty or malformed map, the result is the
+    same as before. It never turns an UNKNOWN into anything else.
     """
     if (type(failing_modules) not in (list, tuple) or not failing_modules or
             type(changed_paths) not in (list, tuple) or
@@ -61,5 +104,7 @@ def overlap(failing_modules, changed_paths, declared_modules=()):
     if exact & set(failing):
         return OVERLAP
     if any(mod.startswith(prefix) for mod in failing for prefix in prefixes):
+        return OVERLAP
+    if _depends_on_changed(set(failing), changed_paths, dependencies):
         return OVERLAP
     return NO_OVERLAP
