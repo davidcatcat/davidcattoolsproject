@@ -1,0 +1,400 @@
+# Review reader inventory (#2680 revision 3, P1 package 1)
+
+Status: documentation only. No code changed. Written for the Owner release
+relayed on #2680 (comment 7353753955).
+
+Source state read: the D6 worktree at the Task's `source_sha` (short form
+`e4cc3af4`, the head of `main` when the Task was dispatched). This file did
+not check that against Git: UNKNOWN beyond what the Task states.
+
+Everything below was found by reading the files and searching them with the
+file tools. No test, run or Git command was used. Claims about behaviour are
+read from the code, not observed at run time.
+
+## 1. What this file lists
+
+Every reader in `tools/llmtool/llmtool` of:
+
+- review dispatch claim items (the `review_dispatch_claim` field of a Task
+  record, a dict or a list of dicts);
+- Reviewer completion events (events whose `source` is `REVIEWER`);
+- stored verdict words (a claim's `review_result.verdict`, a claim's
+  `comment_result.verdict`, a comment's marker status and status line, and the
+  derived event outcomes `REVIEW_PASS`, `REVIEW_FAIL`, `REVIEW_BLOCKED`).
+
+For each reader the file records the item kinds it accepts, the verdict words
+it accepts, and what it does with an unrecognised kind or word. Readers that
+are not fail-closed are collected in section 7. Differences that #2680
+revision 2 recorded as intentional are marked in section 8.
+
+## 2. Search method (repeat it to check this file)
+
+Scope: the 34 modules of the Task read list, all under
+`tools/llmtool/llmtool`:
+`active_pm_inbox`, `arbiter_recovery`, `authorization_ledger`,
+`board_check_part2`, `board_check_part3`, `chat_tui_events`,
+`chat_tui_status`, `dispute_arbiter`, `github_events`, `lineage_counts`,
+`merge_train_eligibility`, `opencode_foreground_host`,
+`opencode_result_delivery`, `opencode_result_receipt`, `opencode_worker`,
+`repair_policy`, `review_dispatch`, `review_exchange`, `review_handoff`,
+`review_repair`, `review_result`, `review_transcript`, `start_failure`,
+`task_advance`, `task_brief`, `task_completion`, `task_completion_part1`,
+`task_review`, `task_review_part2`, `task_status`, `task_store`,
+`task_submission_cli`, `task_verification`.
+
+Searches (a text search with the Grep file tool; each pattern was searched
+over `tools/llmtool/llmtool/*.py` first, then every hit was classified only
+when its module is in the read list):
+
+| Pattern searched | Modules with hits (all in the read list unless noted) |
+| --- | --- |
+| `review_dispatch_claim` | `active_pm_inbox`, `arbiter_recovery`, `board_check_part2`, `chat_tui_events`, `chat_tui_status`, `dispute_arbiter`, `github_events`, `lineage_counts`, `review_dispatch`, `review_repair`, `review_result`, `task_advance`, `task_completion`, `task_completion_part1`, `task_status`, `task_store`, `task_submission_cli` |
+| `review_kind` | `active_pm_inbox`, `review_dispatch`, `review_result`, `task_advance`, `task_completion`, `task_store`, `task_submission_cli` |
+| `purpose` | `active_pm_inbox`, `arbiter_recovery`, `board_check_part3`, `chat_tui_events`, `chat_tui_status`, `dispute_arbiter`, `merge_train_eligibility`, `review_dispatch`, `review_repair`, `review_result`, `review_transcript`, `task_advance`, `task_status`, `task_store`, `task_submission_cli`; also `chat_tui` (outside the read list, see section 10) |
+| `ruling` (case-insensitive) | `arbiter_recovery`, `chat_tui_status`, `dispute_arbiter`, `review_dispatch`, `review_repair`, `review_transcript`, `task_advance`, `task_status`, `task_store`, `task_submission_cli`; also `external_write_consent_store` and `skill_gate` (outside the read list; both are about other rulings, see section 10) |
+| ruling-claim helper names: `_is_ruling_claim`, `_non_ruling_claims`, `_formal_claim`, `_higher_formal_claim`, `_is_ruling_comment`, `_dispute_ruling_claim`, `_find_posted_ruling` | `task_advance`, `task_submission_cli`, `chat_tui_status`, `active_pm_inbox`, `review_dispatch` |
+| `\bPASS\b` | `chat_tui_status`, `merge_train_eligibility`, `repair_policy`, `review_dispatch`, `review_handoff`, `review_result`, `review_transcript`, `task_advance`, `task_completion`, `task_completion_part1`, `task_status`, `task_store`, `task_submission_cli`, `task_verification` |
+| `\bFAIL\b` | `chat_tui_status`, `lineage_counts`, `repair_policy`, `review_dispatch`, `review_handoff`, `review_repair`, `review_result`, `review_transcript`, `task_advance`, `task_completion`, `task_completion_part1`, `task_store`, `task_submission_cli`, `task_verification` |
+| `\bFIX\b` | `review_dispatch`, `review_result`, `task_advance`, `task_completion`, `task_store`, `task_submission_cli` |
+| `\bBLOCKED\b` | `active_pm_inbox`, `authorization_ledger`, `board_check_part3`, `chat_tui_status`, `dispute_arbiter`, `opencode_foreground_host`, `opencode_result_delivery`, `opencode_result_receipt`, `opencode_worker`, `review_dispatch`, `review_exchange`, `review_handoff`, `review_repair`, `review_result`, `review_transcript`, `start_failure`, `task_advance`, `task_brief`, `task_completion`, `task_completion_part1`, `task_review`, `task_review_part2`, `task_status`, `task_store`, `task_submission_cli` |
+| quoted forms `'PASS'`, `'FAIL'`, `'FIX'`, `'BLOCKED'` over the whole directory (to find the modules outside the read list) | the 64-module list is not repeated here; modules outside the read list are named in section 10 |
+
+Steps to repeat:
+
+1. Search each pattern above over `tools/llmtool/llmtool`.
+2. Drop modules that are not in the read list (section 10 names them).
+3. For every remaining hit open the enclosing function. If it reads a claim
+   item, an event or a verdict word it is a row in section 4 or 5. If it only
+   writes the value, validates the stored shape, or uses the word in another
+   vocabulary it is listed in section 6 or 9 with the reason.
+4. Check the three kind and word sets in section 3 against the functions
+   `review_kind` (module `review_result`), `_validate` (module `task_store`)
+   and `_comment_verdict` (module `review_result`).
+
+## 3. Vocabulary the readers are measured against
+
+Item kinds of a claim item:
+
+- `formal`: `review_kind` is `formal`, or the key is absent and `version` is an
+  int (not bool) below 91, or `version` is not an int.
+- `security`: `review_kind` is `security`. Versions 91 to 9999.
+- `ruling`: any dict that has a `purpose` key, whatever its value. The only
+  stored value today is `dispute_ruling` (with `dispute` and `reviewer` keys).
+  A ruling claim has no `review_kind` key.
+- `unknown or missing kind`: `review_result.review_kind` returns `None` for a
+  non-dict item, a `review_kind` value other than `formal` and `security`, and
+  an unkinded item whose int `version` is 91 or above.
+
+Note: `review_result.review_kind` does not look at `purpose`. A ruling claim
+with version below 91 therefore reads as `formal` there. Readers that must
+exclude rulings test `purpose` themselves; section 4 says which do.
+
+Verdict words by place:
+
+| Place | Words |
+| --- | --- |
+| Stored formal claim `review_result.verdict` (validated in `task_store._validate`) | `PASS`, `FIX`, `FAIL`, `BLOCKED` |
+| Stored ruling claim `review_result.verdict` | `RULING` (with `outcome` `UPHELD` or `WITHDRAWN`), or `BLOCKED` with empty text |
+| Stored `comment_result.verdict` of a DISPATCHED claim | `FAIL`, `FIX` |
+| Comment marker line `status=` (module `task_completion`, `_VERDICT_MARKER`) | `PASS`, `FIX`, `FAIL` |
+| Comment status line `Verdict:` in `review_result._VERDICT_VERSION_HEAD` | `PASS`, `FIX`, `FAIL`, `BLOCKED` |
+| Comment status line `Verdict:` in `task_completion._VERDICT_STATUS` | `PASS`, `FIX`, `FAIL` |
+| Derived event outcome (`_review_outcomes` and `_comment_verdict`) | `REVIEW_PASS`, `REVIEW_FAIL`, `REVIEW_BLOCKED` |
+| Ruling comment `Ruling:` and `status=` | `UPHELD`, `WITHDRAWN` |
+
+A stored Reviewer completion event keeps no outcome. It keeps an `event_id`
+that hashes the Task, run, head, version, outcome and comment ID, and an
+optional `review_kind` (`formal` or `security`) and `review_text_sha256`.
+The outcome is recovered by reproducing the hash or by reading the comment.
+
+Other vocabularies that look similar and are not read as review claim items
+are listed in section 9.
+
+## 4. Readers
+
+Column key. Kinds: F formal, S security, R ruling, X unknown or missing kind.
+Handling words: refuses, skips, treats as formal, treats as a pass, UNKNOWN.
+Mark: fail-closed, NOT fail-closed (also listed in section 7), intentional
+(also listed in section 8).
+
+### 4.1 `review_result`
+
+| Function | Kinds accepted | Verdict words accepted | Unrecognised kind or word | Mark |
+| --- | --- | --- | --- | --- |
+| `review_kind` | Classifier. Returns F or S; X returns `None`; R is not looked at (a ruling claim below version 91 returns F) | none | Returns `None`; the caller decides | fail-closed, with the ruling note in section 3 |
+| `_comment_verdict` | None (a comment carries no kind; it binds by head, version, Task and run) | Marker `PASS`, `FIX`, `FAIL`; status line `PASS`, `FIX`, `FAIL`, `BLOCKED` | A comment with no matching status line is skipped. A bound comment that is not the exact formal `PASS` shape (any `FIX`, `FAIL`, `BLOCKED`, a malformed `PASS`, an edited comment, a marker/status mismatch) is classified `REVIEW_FAIL`. A bad comment ID or timestamp refuses (`REVIEW_RESULT_INVALID`) | fail-closed |
+| `record_review_result` | F only. Any other `kind` argument refuses (`REVIEW_KIND_UNSUPPORTED`). A claim with a `purpose` key refuses (`REVIEW_RESULT_CLAIM_INVALID`) | Through `_comment_verdict` and `_completed_claim_result` | Refuses | fail-closed |
+| `_claim_for` | The `kind` argument, compared with `review_kind(claim)`. `purpose` is not tested here (a ruling claim below version 91 matches `formal`); the callers refuse it | none | Zero or several matches refuse (`REVIEW_RESULT_CLAIM_MISSING`); a bad head refuses (`REVIEW_RESULT_CLAIM_INVALID`) | fail-closed |
+| `_completed_claim_result` | The claim passed in (from F only, by its callers) | Stored `PASS`, `FIX`, `FAIL`, `BLOCKED`. The stored word must agree with the classification of the stored text | Another word, a missing text, or a word that disagrees with the text refuses (`REVIEW_RESULT_INVALID`) | fail-closed |
+| `_settle_candidate`, `_settle_unknown_claim` | Skips a claim with a `purpose` key. No kind test of its own; reached only from F | Accepts only one bound formal `PASS` comment posted after the claim | Anything else leaves the claim UNKNOWN (skips) | fail-closed |
+| `_comment_result_text`, `_claude_fail_result`, `_hold_claude_fail` | DISPATCHED, non-ruling claims chosen by `_claim_for` (F). `task_store` refuses the field on S | `comment_result.verdict` `FAIL`, `FIX`; comment marker `FIX` with `Verdict: FAIL` | Returns `None` or drops the held text; a screen refusal raises (`REVIEW_RESULT_TEXT_REFUSED`) | intentional (diagnosis uses `FAIL`, `FIX`), fail-closed |
+| `diagnosis_review_body`, `diagnosis_findings` | F by `review_kind`; skips nothing by `purpose` but a ruling's word `RULING` never matches | `FAIL`, `FIX` (COMPLETED claim or `comment_result`) | Returns `None` | intentional, fail-closed |
+| `_record_claude_claim_usage` | Skips any claim with a `purpose` key; kind from the caller (F) | none | Skips | fail-closed |
+| `comment_text_recorded`, `verdict_event_id` | Reads REVIEWER events by `event_id` and `review_text_sha256` | none | Returns `False` | fail-closed |
+
+### 4.2 `review_dispatch`
+
+| Function | Kinds accepted | Verdict words accepted | Unrecognised kind or word | Mark |
+| --- | --- | --- | --- | --- |
+| `_parse_codex_review_inner`, `_parse_codex_review` | Reply of the Codex Reviewer (formal) | Reply `verdict`: `PASS`, `FIX`, `FAIL`, `BLOCKED` (`PASS` maps to marker `PASS`, any other word to marker `FIX` and `Verdict: FAIL`). Re-classified with `review_result._comment_verdict` | Another word refuses (`VERDICT_STATUS_INVALID`); a classifier mismatch refuses (`REVIEW_CLASSIFIER_REJECTED`) | fail-closed |
+| `_parse_agy_review` | Reply of the AGY Reviewer (formal) | Same four words and same mapping | Same refusals | fail-closed |
+| `_preflight` | Kind argument: F needs version 1 to 90, S needs 91 to 9999 | none | Any other kind refuses (`REVIEW_VERSION_RANGE_INVALID`) | fail-closed |
+| `dispatch_review` | F only. Another `kind` refuses (`REVIEW_KIND_UNSUPPORTED`). For a stored claim with the same PR, head and version: a ruling claim refuses (`REVIEW_DISPATCH_VERSION_USED`); another executor or kind refuses (`REVIEW_DISPATCH_CLAIM_MISMATCH`) | Reads the stored `review_result.review_text` of a COMPLETED claim and replays it; the word is passed to `_review_return` | Refuses on mismatch; a CLAIMED claim becomes UNKNOWN; other states are returned as stored | fail-closed |
+| `_refuse_version_used` | Ruling claims (any `purpose` key) hold the version for the whole PR; other claims count for the same executor and `review_kind(claim) == kind` | none | A claim of kind X is not counted (skips). The function always refuses | fail-closed |
+| `_replays_bound_verdict` | Any claim without a `purpose` key and any kind | Any word (only needs a stored `review_result` dict) | Treats it as a replay; it can only replay or refuse, never create a claim | NOT fail-closed (kind and word blind), replay only |
+| `_review_return` | The claim passed in | Passes the stored word through; `BLOCKED` with empty text and a screen refusal both give `BLOCKED` plus `REVIEW_TEXT_WITHHELD` | An unrecognised word is passed through; the store validated it when written | NOT fail-closed (pass-through) |
+| `_claim_reviewer_key` | Any claim | Reads the marker actor in the stored text | Returns `None` | fail-closed |
+| `_comment_verdict_version`, `_find_posted_verdict` | Comments of the posting login for one claim | Marker type `review_verdict` (any status text); status line `PASS`, `FIX`, `FAIL`, `BLOCKED` for the version | A comment that does not parse is ignored (skips); a differing body of the same version is a conflict | fail-closed |
+| `_match_posted`, `_receipt_identity` | `purpose` equal to `dispute_ruling` goes to the ruling path; every other claim goes to the verdict path | Ruling: `UPHELD`, `WITHDRAWN`. Verdict: as above | A claim with another `purpose` value is treated as formal | NOT fail-closed |
+| `_find_posted_ruling` | Ruling comments | `Ruling:` header `UPHELD`, `WITHDRAWN`; marker type `dispute_ruling` | Other comments are ignored; a malformed ruling is a conflict or duplicate | fail-closed |
+| `dispatch_arbiter` | Reads every claim of the PR for its int version; re-reads claims whose `purpose` equals `dispute_ruling` | Writes `RULING` or `BLOCKED` | A missing claim refuses (`DISPUTE_RULING_CLAIM_INVALID`) | fail-closed |
+
+### 4.3 `task_advance`
+
+| Function | Kinds accepted | Verdict words accepted | Unrecognised kind or word | Mark |
+| --- | --- | --- | --- | --- |
+| `_claims` | Any claim | none | A missing or malformed field gives an empty list | NOT fail-closed (store-validated) |
+| `_is_ruling_claim`, `_non_ruling_claims` | R is any dict with a `purpose` key, whatever its value; the rest pass through | none | A future `purpose` value counts as ruling | fail-closed |
+| `_head_review_claim` | Non-ruling claims; no kind test | none | Treats F, S and X as formal | NOT fail-closed |
+| `decide` | Non-ruling claims; no kind test; takes the highest version at the PR and head | Event outcomes `REVIEW_BLOCKED`, `REVIEW_FAIL`, `REVIEW_PASS`. Claim states CLAIMED and UNKNOWN stop | Another outcome gives `REVIEW_OUTCOME_UNKNOWN`. Kind X and S are treated as formal | NOT fail-closed for kind, fail-closed for words |
+| `_events_for_claim` | REVIEWER events at the head; versioned events only for the same version; a versionless event only for the sole version 1 claim | none | Skips | fail-closed |
+| `_review_outcomes` | F only (`review_kind(claim) == 'formal'`); S, X skipped | Through `_completed_claim_result` and `_comment_verdict`: `PASS` gives `REVIEW_PASS`, other bound words `REVIEW_FAIL`; no comment with an event gives `REVIEW_BLOCKED` | A failing COMPLETED claim is skipped | fail-closed |
+| `_completed_codex_claim`, `_completed_codex_pass_claim` | F only, COMPLETED | `PASS` plus marker actor `Codex` or `AGY` with status `PASS` | Skips | fail-closed |
+| `_verified_posted_verdict_id`, `_claim_version_comments`, `_verdict_text_version` | The claim passed in | Status line words through `review_result._VERDICT_VERSION_HEAD` | A missing or ambiguous version keeps the comment (doubt refuses) | fail-closed |
+| `_merge_pass_claim` | F only for candidates and for the newer-claim veto; ruling claims without a `review_kind` and below version 91 count as formal in the veto and so veto; S and X are skipped here (X and S are refused by `_merge_security_claim`) | Counts `PASS` with `REVIEW_PASS` only. Candidates in COMPLETED or DISPATCHED | Any other word gives `MERGE_REVIEW_NOT_PASS`; a newer claim or one without an int version gives `MERGE_NEWER_REVIEW_EXISTS` | fail-closed |
+| `_merge_once` (claim checks) | Every claim at the head, any kind | none | A claim for another PR at the same head refuses (`MERGE_CONFLICTING_PR`) | fail-closed |
+| `_merge_security_claim` | Ruling claims are skipped (not a verdict). X refuses. F is skipped. S: not COMPLETED gives not-pass | Claim words `PASS` passes; `FIX`, `FAIL`, `BLOCKED` not-pass. Event outcomes `REVIEW_PASS` passes; `REVIEW_FAIL`, `REVIEW_BLOCKED` not-pass | Any other word, a malformed field, a head mismatch, or a `secreview-` session with a non-security kind gives UNKNOWN (`MERGE_SECURITY_REVIEW_UNKNOWN`) | intentional, fail-closed |
+| `_security_comment_code` | Comments with a status line at version 91 or above (the security version space); lower versions are skipped; a well-formed unedited ruling comment is skipped | `FIX`, `FAIL`, `BLOCKED` not-pass; `PASS` passes | Another word, a bad head, a bad ID or timestamp gives UNKNOWN; an edited comment is not-pass | intentional, fail-closed |
+| `_is_ruling_comment` | Ruling comments only | `UPHELD`, `WITHDRAWN` | Anything not strictly well formed is not a ruling and is judged as a possible security verdict | fail-closed |
+| `_review_event_claim` | REVIEWER events with `review_kind(event) == 'formal'` (an event with no kind is formal); non-ruling formal claims | Reproduces `REVIEW_PASS`, `REVIEW_FAIL`, `REVIEW_BLOCKED` from the event ID | Zero or several matches, or a malformed claim at the head, give `None` (skips the acknowledgement) | fail-closed |
+| `_review_pass_bound`, `_review_blocked_replaced`, `_review_fail_repaired` | Non-ruling formal claims | Outcome picked by the caller | Any doubt is `False` or raises | fail-closed |
+| `_ack_reviewer_events` | REVIEWER events | Outcome `REVIEW_PASS`, `REVIEW_BLOCKED`, else treated as a fail | Any other outcome is handled as the `REVIEW_FAIL` branch, which still requires a published repair, so it only acknowledges on proof | fail-closed |
+| `_formal_claim_on` | Non-ruling formal claims in DISPATCHED or COMPLETED | none | Skips | fail-closed |
+| `_merged_review_target` | Every claim in DISPATCHED or COMPLETED, no kind test | Needs a REVIEWER event of the same version with outcome `REVIEW_PASS`; any newer claim vetoes | A claim of another kind has no matching event (events come from F claims), so it is skipped | NOT fail-closed (kind blind, safe by construction) |
+| `_review_refusal_rerun`, `_reviewer_process_live`, `_review_verdict_absent`, `_may_be_review_verdict` | The refused claim; every claim at the PR and head (ruling claims included) for liveness; every claim for the next version | Anything that looks like a verdict (`Verdict:`, `type=review_verdict`, the binding line) for the head and version counts as posted | Doubt refuses | fail-closed |
+| `_blocked_fallback_reviewer`, `_pr_number`, the `RUN_TASK_COMPLETE` and `REVIEWER_ATTENTION` steps of `advance` | Non-ruling claims, no kind test | none | Treats F, S and X as formal | NOT fail-closed |
+| `_pre_review_action` and the other callers of `_head_review_claim` | Same as `_head_review_claim` | none | Same | NOT fail-closed |
+
+### 4.4 `task_store`
+
+| Function | Kinds accepted | Verdict words accepted | Unrecognised kind or word | Mark |
+| --- | --- | --- | --- | --- |
+| `_validate` (the `review_dispatch_claim` block) | `review_kind` absent, `formal` or `security`. A ruling claim must carry `purpose`, `dispute` and `reviewer` together, `purpose` must equal `dispute_ruling`, and the `reviewer` must be known | Formal COMPLETED claim: `PASS`, `FIX`, `FAIL`, `BLOCKED`. Ruling COMPLETED claim: `RULING`, or `BLOCKED` with empty text | Refuses (`REVIEW_DISPATCH_CLAIM_INVALID`) | fail-closed |
+| `_valid_review_comment_result` | Formal, non-ruling, non-Codex, DISPATCHED claims; S refused | `FAIL`, `FIX` | Refuses | intentional, fail-closed |
+| `_review_comment_result_transition`, `_review_comment_result_changes` | Claims without `purpose` and not S | `FAIL`, `FIX` (through the REVIEWER event digest) | Refuses (`REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID`) | intentional, fail-closed |
+| `_validate_completion_events` | REVIEWER events may carry `review_kind` `formal` or `security` and `review_text_sha256` | none | Another `review_kind` refuses (`COMPLETION_EVENT_INVALID`) | fail-closed |
+| `record_completion_event` | `review_kind` `formal` only on write; replay compares kinds (a missing kind equals formal) | none | Another kind refuses (`COMPLETION_EVENT_INVALID`); a kind conflict refuses (`COMPLETION_EVENT_CONFLICT`) | fail-closed |
+| `create` | Refuses any record that holds an S claim | none | Refuses (`REVIEW_DISPATCH_CLAIM_INVALID`) | fail-closed |
+| `_update`, `compare_and_update` (the `review_dispatch_claim` transition block) | New claims must be CLAIMED and not S; a change may only move CLAIMED to UNKNOWN, DISPATCHED or COMPLETED, settle UNKNOWN to DISPATCHED, add usage, or set or drop `comment_result`; S on either side refuses; a ruling claim moves only by its own rules | none | Refuses (`REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID`) | fail-closed |
+| `_matching_arbiter_claims`, `_valid_arbitrate_ruling_binding`, `_arbiter_claim_transition_matches`, `_check_review_disputes_transition` | `purpose` equal to `dispute_ruling` | `RULING` (COMPLETED), `BLOCKED` (withheld) | Refuses or returns `False` | fail-closed |
+
+### 4.5 `task_submission_cli`
+
+| Function | Kinds accepted | Verdict words accepted | Unrecognised kind or word | Mark |
+| --- | --- | --- | --- | --- |
+| `_is_ruling_claim` (this module's own) | R: a `purpose` key, or a first text line that matches the ruling marker | none | Anything else is not a ruling | fail-closed (and differs from the `task_advance` helper, which tests `purpose` only) |
+| `_dispute_review_claims`, `_dispute_fail_verdict`, `_check_newer_formal_outcome` | Claims of the PR (and head); `_dispute_fail_verdict` and the dispute path skip rulings; no kind test | `FAIL`, `FIX` (a `BLOCKED` or `PASS` word is not a disputable FAIL). A newer claim of any version, or a non-int version, refuses | A claim of kind S or X is treated as formal | intentional (words), NOT fail-closed (kind) |
+| `_dispute_ruling_claim`, `_replay_arbiter_claim`, `dispute_arbitrate`, `dispute_rule` and its helpers | `purpose` equal to `dispute_ruling` | `RULING`; `BLOCKED` gives `DISPUTE_RULING_WITHHELD` | Refuses (`DISPUTE_RULING_CLAIM_INVALID` and related codes) | fail-closed |
+| `_formal_pass_at_repair_head` | Non-ruling claims with `review_kind(claim) == 'formal'`, this executor, an int version; any other claim at the head returns `False` | `PASS` (the one top-version claim, COMPLETED, bound to the head and Task) | Returns `False` | fail-closed |
+| `_formal_reviewed_heads` | Claims with no `purpose` and `review_kind` read as `claim.get('review_kind', 'formal') == 'formal'`; events likewise | none (state DISPATCHED or COMPLETED, or any REVIEWER event) | A missing kind is treated as formal even at version 91 or above; a kind that is not `formal` is skipped; a malformed record returns `None` | NOT fail-closed (differs from `review_kind`) |
+| `_claude_review_claim_matches` | Non-ruling claims; no kind test | none (it does not read the word) | Treats the claim as matching if it is bound; the PASS is decided elsewhere | NOT fail-closed (word and kind blind, gate only) |
+| `_post_caller_verdict` | COMPLETED claims chosen by PR, head, version and Reviewer Task; no kind or `purpose` test | The stored text is posted as it is | Another match is not possible by the unique version rule | NOT fail-closed |
+| the repair-count and diagnosis callers of `review_result.diagnosis_findings` | Through `diagnosis_findings` | `FAIL`, `FIX` | Returns `None`, and the caller refuses (`DELEGATE_HIGH_DEBUG_CAUSE_UNVERIFIED`) | intentional, fail-closed |
+| `run_task_review_result` and the truncated-FAIL repost command | Through `review_result._claim_for` (F) and `review_transcript.truncated_fail_repost` | Through `review_result` | Refuses | fail-closed |
+
+### 4.6 Comment, transcript and handoff readers
+
+| Function | Kinds accepted | Verdict words accepted | Unrecognised kind or word | Mark |
+| --- | --- | --- | --- | --- |
+| `task_completion.collect_github_evidence` | Comments of the Reviewer login; the structured Codex and AGY `PASS` is accepted only when exactly one COMPLETED claim has `review_kind(claim) == 'formal'`, the Reviewer Task, the head, version and binding, and verdict `PASS` | Marker `PASS`, `FIX`, `FAIL`; status line `PASS`, `FIX`, `FAIL` | Any word other than an exact, unedited standard `PASS` is a disposition that cannot accept; an unrecognised line is skipped; a kind S or X claim does not match, so completion refuses `FORMAL_REVIEW_MISSING` | fail-closed |
+| `task_completion_part1._newer_claim_pending`, `is_formal_claude_pass` | `_newer_claim_pending` counts every claim at the PR and head, any kind and rulings | `PASS` status line; open states CLAIMED, DISPATCHED, UNKNOWN | A newer open claim of any kind blocks an older `PASS`; a status line that does not parse returns `False` | fail-closed |
+| `review_transcript.unposted_verdict`, `truncated_fail_repost`, `select_verdict`, `claim_usage` | Skips any claim with a `purpose` key (`claim_usage` accepts only a Claude `dispute_ruling` claim) | Status line `PASS`, `FIX`, `FAIL`, `BLOCKED` through `_comment_verdict`; the repost accepts only `Verdict: FAIL` | Refuses with a fixed code (`REPOST_ONLY_FAIL`, `REVIEWER_VERDICT_NOT_EXACT` and others) or returns `None` | fail-closed |
+| `review_repair._failed_event` | REVIEWER events in PENDING; non-ruling claims; no kind test (the event kind is not read) | Outcome `REVIEW_FAIL` through `_comment_verdict` | A claim of kind S or X is treated as formal; a non-FAIL outcome refuses (`REVIEW_FAIL_EVENT_MISSING`) | NOT fail-closed (kind) |
+| `review_repair._no_code_finding` | Non-ruling claims, COMPLETED; no kind test | none | Treats S and X as formal | NOT fail-closed |
+| `review_repair._review_gate` | Through `review_result.diagnosis_findings` (F) and `review_result.blocking_findings` on the packet text | Writes the constant `FAIL` for each head it counts; reads no stored word | A text with no blocking finding refuses (`REPAIR_NO_BLOCKING_FINDING`); an UNKNOWN count is read as the limit | intentional (diagnosis words), fail-closed |
+| `review_repair.withdrawn_findings`, `_withdrawal_in_version` | Dispute entries in the state `RULED` (not claim items) | Ruling outcome `WITHDRAWN` for the same head and review version | A version that is not an int withdraws nothing | fail-closed |
+| `start_failure.inherited_rca` | Through `review_result.diagnosis_findings` | `FAIL`, `FIX` | Returns `None` | intentional, fail-closed |
+| `dispute_arbiter.collect_claude_ruling`, `parse_ruling`, `parse_codex_ruling`, `select_ruling` | `purpose` equal to `dispute_ruling` and reviewer `claude-reviewer` | Ruling `UPHELD`, `WITHDRAWN`; writes `RULING` or `BLOCKED` | Returns a fixed refusal code | fail-closed |
+| `arbiter_recovery.recover` | Claims whose `purpose` equals `dispute_ruling` and match the pointer; must be UNKNOWN with no native session | none | Refuses (`ARBITER_RECOVERY_CLAIM_INVALID`) | fail-closed |
+| `merge_train_eligibility._review_version`, `_codex_verdict_code` | None of its own; delegates to `task_advance._review_outcomes`, `_claims`, `_merge_pass_claim`, `_completed_codex_pass_claim`, `_verified_posted_verdict_id` | `PASS` only | An exception or a non-int result gives `TRAIN_MEMBER_REVIEW_NOT_PASS`; a Codex `PASS` without a verified posted comment refuses | fail-closed |
+| `repair_policy.review_fail_count` | The `heads` map built by its callers (from repair claims, not from stored verdicts) | `PASS`, `FAIL`, `FAIL_NO_BLOCKING` | Any other value makes the count UNKNOWN | fail-closed |
+
+### 4.7 Display and monitoring readers
+
+These read claims only to show or schedule. They never grant authority.
+
+| Function | Kinds accepted | Verdict words | Unrecognised kind or word | Mark |
+| --- | --- | --- | --- | --- |
+| `chat_tui_status._formal_claim`, `reviewer`, `background_items`, `_reviewer_evidence` | Drop any dict with a `purpose` key; no kind test; the last item is chosen | none read (the text `PASS` shown comes from the completion evidence field `formal_review_state`, not from a claim) | S and X are shown as a formal claim | NOT fail-closed (display) |
+| `chat_tui_status._repairing` | Non-ruling claims with an int `version` | none | Treats S and X as formal | NOT fail-closed (display) |
+| `chat_tui_status._pr_sources`, `detail_extra` | Every claim (reads only `pr`, or dumps the field) | none | Shows all | NOT fail-closed (display) |
+| `chat_tui_events._other_events` | A `purpose` key gives a `DISPUTE` row; every other claim gives a `REVIEW` row | none | Treats S and X as formal (shows only) | NOT fail-closed (display) |
+| `task_status._summary` | Drops dict items with a `purpose` key; a single ruling dict gives state `UNKNOWN`; no kind test | Event outcome `REVIEW_FAIL` copied; `PASS` only from the completion evidence `formal_review_state` equal to `ACCEPTED` | A non-dict last item gives UNKNOWN; S and X are treated as formal | NOT fail-closed (display) |
+| `board_check_part2._claims`, `_pr_number` | Every claim, rulings included, last claim's `pr` | none | Skips non-dicts | NOT fail-closed (monitor) |
+| `board_check_part3._classify_task` (the `RECORD_REVIEW_RESULT` branch) and its call of `task_advance._review_outcomes` | Drops claims with a `purpose` key; no kind test; the highest version | Claim state only | S and X are treated as formal | NOT fail-closed (monitor) |
+| `active_pm_inbox._review_claims`, `_review_digest`, `_terminal_bindings`, `_terminal_event_answered`, `_terminal_summary` | Every claim dict, rulings included; an UNKNOWN claim raises a terminal event unless a higher formal claim exists | Claim state only (UNKNOWN, DISPATCHED, COMPLETED) | A ruling claim in UNKNOWN also raises the event (fail-closed direction) | fail-closed |
+| `active_pm_inbox._higher_formal_claim` | No `purpose` key and `review_kind` read as `.get('review_kind', 'formal') == 'formal'` | none | A missing kind at version 91 or above counts as formal; a kind that is not `formal` is skipped | NOT fail-closed (differs from `review_kind`) |
+| `github_events.poll` | Every claim, rulings included, for `pr` and `head_sha` only | none (Owner comment markers are stored as text) | Treats every kind as a binding | NOT fail-closed (binding only) |
+| `lineage_counts._empty_successor` | The field must be absent, `None` or an empty list | none | Any content makes the Task not empty | fail-closed |
+
+## 5. Result: readers by what they do with the Task's words
+
+The same table in short form, for the review described in the Task: which
+readers decide on which word.
+
+- Decide a merge or acceptance and accept only `PASS`: `_merge_pass_claim`,
+  `_completed_codex_pass_claim`, `task_completion.collect_github_evidence`,
+  `_formal_pass_at_repair_head`, `_settle_candidate`, `is_formal_claude_pass`.
+- Decide that a verdict is a FAIL and read `FAIL` and `FIX` (and not
+  `BLOCKED`): the diagnosis readers and the dispute readers (section 8).
+- Decide that a security verdict is not a pass and read `FIX`, `FAIL`,
+  `BLOCKED`: the merge security readers (section 8).
+- Read `PASS`, `FIX`, `FAIL`, `BLOCKED` as a closed set and refuse any other
+  word: the Reviewer reply parsers, `task_store._validate`,
+  `_completed_claim_result`.
+- No reader in the read list was found that treats an unrecognised kind or
+  word as a pass. The handling words used in section 4 are refuses, skips,
+  treats as formal, and UNKNOWN. "Treats as formal" is the only handling that
+  is not fail-closed, and it applies to kind only (section 7). UNKNOWN as a
+  claim about modules outside the read list (section 10).
+
+## 6. Writers and validators that are not readers
+
+These hit one of the searches but do not read an existing item for a decision.
+They create or validate the stored shape.
+
+| File and function | Why it is not a reader |
+| --- | --- |
+| `review_dispatch.dispatch_review` (the new CLAIMED claim, the COMPLETED update, the UNKNOWN update) | Writes the claim and its `review_result` verdict word. Its reads are rows in section 4.2 |
+| `review_dispatch._dispatch_codex`, `_dispatch_agy`, `_write_refusal_receipt`, `read_refusal_receipt`, `mark_refusal_rerun` | Run a Reviewer or keep a refusal receipt; they carry the claim but make no kind or word decision |
+| `review_result.record_review_result` (the event it writes) | Writes `REVIEWER` events with `review_kind` `formal` |
+| `task_advance._record_completed_codex_result`, `_ensure_completed_codex_posted` | Write the event and post the stored text |
+| `task_completion_part1.review_dispatch_blocked` | Builds a no-launch receipt with `BLOCKED`; the receipt vocabulary is in section 9 |
+| `lineage_counts.lineage_counts` | The `'FAIL'` it stores per head is a constant it writes for every review repair claim; it reads repair claims, not verdicts |
+| `dispute_arbiter` constants `_RULING_OUTCOMES`, `_RULING_ACTORS` | Words for the ruling parser (section 4.6) |
+
+## 7. Readers that are not fail-closed
+
+Each of these treats an unrecognised kind or word in a way that is not a
+refusal. The right-hand column gives the current exposure as read from the
+code.
+
+| Reader | Behaviour | Exposure |
+| --- | --- | --- |
+| `task_advance._head_review_claim`, `decide`, `_pre_review_action`, `_pr_number`, `_blocked_fallback_reviewer`, the `RUN_TASK_COMPLETE` and `REVIEWER_ATTENTION` steps | Drops rulings by `purpose` only. Treats S and X as formal and picks the highest version | Latent. No writer creates an S claim today (`dispatch_review` and `record_review_result` refuse non-formal kinds; `task_store.create` and the claim transition check refuse S). An unkinded claim at version 91 or above would be picked as formal |
+| `task_advance._claims` | A missing or malformed field becomes an empty list, which `decide` reads as "no review yet" | `task_store._validate` rejects a malformed field on write; a hand-edited record is the only way in |
+| `task_advance._merged_review_target` | No kind test. A claim counts if a REVIEWER event with its version and `REVIEW_PASS` exists | Safe by construction: those events come from formal claims only |
+| `task_submission_cli._formal_reviewed_heads` and `active_pm_inbox._higher_formal_claim` | `.get('review_kind', 'formal')`: a missing kind is formal even at version 91 or above, and the classifier `review_result.review_kind` would return `None` there. An unrecognised kind value is skipped | Counting only (repair-limit evidence and terminal events). Differs from `review_kind` on one input class: an unkinded claim at version 91 or above |
+| `task_submission_cli._dispute_fail_verdict`, `_check_newer_formal_outcome`, `_dispute_review_claims` | Rulings excluded; S and X treated as formal | Latent, as above; the word set (`FAIL`, `FIX`) is intentional |
+| `task_submission_cli._claude_review_claim_matches`, `_post_caller_verdict` | No kind test; the first does not read the verdict word | Gate and replay helpers; acceptance is decided by the comment classifier |
+| `review_repair._failed_event`, `_no_code_finding` | Rulings excluded; S and X treated as formal; the event's `review_kind` is not read | Latent, as above. A `FAIL` outcome is still required |
+| `review_dispatch._match_posted`, `_receipt_identity` | `purpose` is compared with `dispute_ruling`; any other `purpose` value is treated as a formal verdict | A future `purpose` value would take the verdict path |
+| `review_dispatch._replays_bound_verdict` | Any kind and any word counts as a bound verdict | Replay only. It cannot create a claim, a Reviewer D6 or a session |
+| `review_dispatch._review_return` | Passes the stored verdict word through unchanged | The store accepts only the four words on write |
+| `task_status._summary`, `chat_tui_status` readers, `chat_tui_events._other_events`, `board_check_part2`, `board_check_part3._classify_task`, `github_events.poll` | Display, monitor and binding code; S and X are treated as formal, or every claim counts | No authority. A wrong label is possible, a wrong merge is not |
+
+## 8. Intentional differences (recorded in #2680 revision 2)
+
+The Task states these as the differences #2680 revision 2 recorded. This file
+did not re-read #2680; it marks them as the Task names them and found the code
+agrees.
+
+| Area | Words | Where in the code |
+| --- | --- | --- |
+| Diagnosis (High Debug cause check) | `FAIL`, `FIX` (not `BLOCKED`, not `PASS`) | `review_result.diagnosis_review_body`, `diagnosis_findings`, `_comment_result_text`; `task_store._valid_review_comment_result`; the callers in `start_failure.inherited_rca` and `task_submission_cli` |
+| Dispute (a finding of a recorded FAIL) | `FAIL`, `FIX` (not `BLOCKED`, not `PASS`) | `task_submission_cli._dispute_fail_verdict`, `_check_newer_formal_outcome` |
+| Merge security not-pass | `FIX`, `FAIL`, `BLOCKED` (a `PASS` continues; another word is UNKNOWN) | `task_advance._merge_security_claim`, `_security_comment_code` |
+
+Words that differ between readers and are not recorded as intentional (listed
+so a reviewer sees them, not as a finding):
+
+- `review_result._VERDICT_VERSION_HEAD` allows `BLOCKED` on the status line;
+  `task_completion._VERDICT_STATUS` and the marker regex do not.
+- `_comment_verdict` turns a bound `BLOCKED` status line into `REVIEW_FAIL`;
+  `REVIEW_BLOCKED` arises only when a Reviewer session ended and no verdict
+  comment exists.
+
+## 9. Verdict-token literal hits that are not readers
+
+### 9.1 Modules that never read a review verdict (listed together)
+
+Found by the search for the quoted or bare words `PASS`, `FAIL`, `FIX`,
+`BLOCKED` over the read list. None of these modules reads a review dispatch
+claim, a REVIEWER event or a stored review verdict; the word is a state or
+status of something else. No per-function row is kept.
+
+| Module | What the word is |
+| --- | --- |
+| `opencode_foreground_host`, `opencode_result_delivery`, `opencode_result_receipt`, `opencode_worker` | OpenCode Worker result receipt verdicts `SUCCESS`, `FAILED`, `BLOCKED`, `UNKNOWN` and a Worker result status `BLOCKED` |
+| `task_verification` | The `VerificationStatus` enumeration (`PASS`, `FAIL`, and others) of acceptance verification against the pinned contract |
+| `task_brief` | Task state tuples (`BLOCKED`, `FAILED`, `UNAVAILABLE`, and others) and a label text |
+| `task_review_part2` | A `status` value `BLOCKED` in a refusal result |
+| `start_failure` (its `BLOCKED` hits) | The Developer state `BLOCKED`. Its review use is the delegated row `inherited_rca` in section 4.6 |
+| `board_check_part3` (its `BLOCKED` hits) | The board classification `BLOCKED` and the Task state test `RUNNING` or `BLOCKED` |
+| `active_pm_inbox` (its `BLOCKED` hits) | The terminal Developer state tuple and an inbox entry kind `BLOCKED`. Its review use is in section 4.7 |
+| `chat_tui_status` (its token hits) | Stage labels `BLOCKED`, `UNAVAILABLE`, `FAILED` and display strings that contain `PASS`; the strings are written, never parsed |
+| `review_transcript` (its `BLOCKED` hit in the session state helper) | Session state `BLOCKED` of a Reviewer session (waiting on a tool approval), not a verdict. Its review use is in section 4.6 |
+| `task_completion` (the `_REVIEW_VERDICTS` set) | `PASS`, `FAIL`, `BLOCKED` of the review dispatch receipt (see 9.2) |
+| `merge_train_eligibility` (its `purpose` hit) | The English phrase "on purpose" in a comment; not a claim key. Its review reads are the delegated row in section 4.6 |
+| `lineage_counts` (its `review_dispatch_claim` hit) | A name in the tuple of fields that must be empty for an empty successor Task (section 4.7) |
+
+### 9.2 Other review vocabularies (not claim items)
+
+These are verdict words of the review exchange, review handoff and dispatch
+receipt records, and of the authorization ledger. They are separate records
+from `review_dispatch_claim`. They carry no `review_kind`. Each closes its set
+and refuses another word.
+
+| File and function | Words | Unrecognised word |
+| --- | --- | --- |
+| `task_completion_part1.validate_review_dispatch_receipt` | Receipt `verdict`, `security`, `functional`: `PASS`, `FAIL`, `BLOCKED` (`_REVIEW_VERDICTS`); `execution_status` values | Refuses (`REVIEW_RECEIPT_BINDING_MISMATCH`, `REVIEW_RECEIPT_INVALID`) |
+| `task_completion_part1.review_handoff_record`, `review_return_decision_allowed` | `PASS`, `FAIL`, `BLOCKED` | The record gives `WAIT_FOR_REVIEWER` for any word that is not `PASS` or `FAIL`; the decision check returns `False` for an unknown word |
+| `review_handoff` (the receipt class and its builder) | `PASS`, `FAIL`, `BLOCKED` for `verdict`; `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` for `security` and `functional` | Refuses (`REVIEW_HANDOFF_RECEIPT_INVALID`); an invalid verdict is downgraded to `BLOCKED` |
+| `review_exchange.validate_report` and `_decision_projection` | `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`EXCHANGE_VERDICT_INVALID`) |
+| `task_review` (the verdict parser) | `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`REVIEW_VERDICT_INVALID`) |
+| `authorization_ledger.finalize_notification`, `finish_notification_turn` | Column `review_status`: `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`NOT_ALLOWED`) |
+| `repair_policy.review_fail_count` | See section 4.6 (it reads a derived map) | UNKNOWN |
+
+### 9.3 Token hits in reader modules that are not review verdicts
+
+The large reader modules also use the four words for other records. These are
+not review verdicts and no row is kept for them; the search that finds them is
+the `\bPASS\b`, `\bFAIL\b` and `\bBLOCKED\b` search of section 2.
+
+| Module | Non-review use of the words |
+| --- | --- |
+| `task_advance` | Result of the PR re-check after creation (`PASS`, or `FAIL:<field>`); remote-test receipt `result` (`PASS`, `FAIL`, `TIMEOUT`, `SHA_MISMATCH`) and the derived remote status; the unittest log line `FAIL:` and `ERROR:` regexes; the carry-check map; the Developer and repair states `BLOCKED`, `UNAVAILABLE`, `OUTPUT_REJECTED`; the Mac check after a review `PASS` (it routes on the check, not on the verdict) |
+| `task_submission_cli` | Quota observation status `FAIL` and `PASS`; connection probe results; the ENV-2 registry `PASS` marker; Developer and execution state `BLOCKED` of Claude and AGY runs; the AGY reply that starts with `BLOCKED`; the review handoff receipt `verdict` of a dispatched review exchange (section 9.2); the prompt text that tells a Reviewer which words to write |
+| `task_store` | Worker observation statuses (`PASS`, `FAIL`, `UNKNOWN`); remote-test receipt `result`; High Debug final statuses; dispatch audit `decision` (`ALLOWED`, `BLOCKED`); Developer state `BLOCKED`; the dispute ruling blocks of section 4.4 |
+| `task_completion_part1` | The review dispatch receipt and handoff words of section 9.2 |
+| `task_completion` | `_REVIEW_VERDICTS` (section 9.2) and the comment regexes (section 4.6) |
+| `task_status` | The Task state map (`BLOCKED`) and the claim-state label `PASS` derived from accepted completion evidence (section 4.7) |
+| `review_repair` | EC2 remote-test receipt `FAIL`; High Debug status `BLOCKED`; the manual retry states `BLOCKED`, `UNAVAILABLE`, `OUTPUT_REJECTED` |
+| `review_dispatch` | The remote-test status `FAIL` and `NOT_EXECUTED` in a test-gate check; the claim word handling of section 4.2 |
+| `review_transcript` | The Reviewer session state `BLOCKED` (section 9.1) |
+| `merge_train_eligibility` | The EC2 remote-test receipt status `PASS` required for a train member |
+| `chat_tui_status` | Stage labels and display strings (section 9.1) |
+| `lineage_counts` | The constant `FAIL` written per head (section 6) |
+| `dispute_arbiter` | The stored `BLOCKED` of a withheld ruling (section 4.6) |
+
+## 10. Limits
+
+- Only this file changed. Code references name a file and a function and use
+  no line anchors (the check (docs) refuses them).
+- Modules outside the read list were not opened, so any hit there is
+  unclassified:
+  - `chat_tui` has one `purpose` hit.
+  - `external_write_consent_store` and `skill_gate` match `ruling` in text
+    that is about other rulings.
+  - Verdict-token hits exist in many other modules that the search listed by
+    name only (for example `doctor`, `worker_availability`, `high_debug`,
+    `remote_test_part1`, `remote_test_part2`, `github_check_gate`,
+    `task_completion_part2`, `task_lifecycle`, `board_check`). Their use was not
+    read. If the Owner wants them classified, the read list needs those files.
+- The `intentional` marks in section 8 come from the Task text. #2680 itself
+  was not read (no network).
+- Call-site limits (for example a caller that passes only formal kinds) are
+  named where they change a result. A caller not named was not traced.
+- No test was run, so no row is checked at run time. UNKNOWN: whether every
+  call path to a "latent" reader in section 7 is unreachable for a security
+  claim in practice; the reading shows no writer that creates one.
