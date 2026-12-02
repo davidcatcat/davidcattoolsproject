@@ -41,7 +41,13 @@ def _validate_owner_config_dir(owner_gh_config_dir, base_env, ai_config_dir=None
         raise OwnerIdentityError("OWNER_GH_CONFIG_MISSING")
 
     config_path = Path(raw_path)
-    if not config_path.is_absolute() or not config_path.is_dir():
+    if not config_path.is_absolute():
+        raise OwnerIdentityError("OWNER_GH_CONFIG_MISSING")
+    try:
+        is_dir = config_path.is_dir()
+    except OSError:
+        raise OwnerIdentityError("OWNER_GH_CONFIG_MISSING") from None
+    if not is_dir:
         raise OwnerIdentityError("OWNER_GH_CONFIG_MISSING")
 
     forbidden_ai_dirs = []

@@ -107,6 +107,54 @@ class GitHubOwnerEnvTests(unittest.TestCase):
                     owner_github_env(str(case_alias), base_env={"HOME": str(home_dir)})
                 self.assertEqual(caught_case.exception.code, "OWNER_GH_CONFIG_MISSING")
 
+    def test_permission_error_checking_owner_config_dir_reports_missing(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            owner_dir = Path(tmp_dir) / "gh-owner"
+            owner_dir.mkdir()
+
+            with patch(
+                "llmtool.github_owner_env.Path.is_dir",
+                side_effect=PermissionError("permission denied"),
+            ):
+                with self.assertRaises(OwnerIdentityError) as caught:
+                    owner_github_env(str(owner_dir), base_env={"HOME": tmp_dir})
+            self.assertEqual(caught.exception.code, "OWNER_GH_CONFIG_MISSING")
+
+    def test_symlink_alias_to_ai_config_dir_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            home_dir = Path(tmp_dir) / "home"
+            ai_dir = home_dir / ".config" / "gh-ai"
+            ai_dir.mkdir(parents=True)
+
+            alias_dir = Path(tmp_dir) / "gh-ai-alias"
+            alias_dir.symlink_to(ai_dir)
+
+            with self.assertRaises(OwnerIdentityError) as caught:
+                owner_github_env(str(alias_dir), base_env={"HOME": str(home_dir)})
+            self.assertEqual(caught.exception.code, "OWNER_GH_CONFIG_MISSING")
+
+    def test_symlink_alias_to_owner_config_dir_is_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            home_dir = Path(tmp_dir) / "home"
+            home_dir.mkdir()
+            owner_dir = Path(tmp_dir) / "gh-owner"
+            owner_dir.mkdir()
+
+            alias_dir = Path(tmp_dir) / "gh-owner-alias"
+            alias_dir.symlink_to(owner_dir)
+
+            result = owner_github_env(str(alias_dir), base_env={"HOME": str(home_dir)})
+            self.assertEqual(result["GH_CONFIG_DIR"], str(alias_dir))
+
+    def test_relative_home_reports_missing(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            owner_dir = Path(tmp_dir) / "gh-owner"
+            owner_dir.mkdir()
+
+            with self.assertRaises(OwnerIdentityError) as caught:
+                owner_github_env(str(owner_dir), base_env={"HOME": "relative/home"})
+            self.assertEqual(caught.exception.code, "OWNER_GH_CONFIG_MISSING")
+
     def test_invalid_home_or_ai_config_dir_or_base_env_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             owner_dir = Path(tmp_dir) / "gh-owner"
