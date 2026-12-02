@@ -13,6 +13,7 @@ import re
 import sys
 
 from llmtool import trust
+from llmtool.project_checks import ProjectChecksError, validate_project_checks
 
 _TOP_LEVEL_KEYS = frozenset({
     "schema_version",
@@ -27,6 +28,7 @@ _TOP_LEVEL_KEYS = frozenset({
     "github_identity",
     "permissions",
     "ci_trust",
+    "checks",
     "tools",
 })
 _REPOSITORY_IDENTITY_KEYS = frozenset({"host", "repository_id"})
@@ -138,6 +140,15 @@ def _build_legacy_view(value):
     }
 
 
+def _validate_checks(checks, ci_trust):
+    # The list validator owns the fixed refusal codes; surface the same code
+    # as a TrustError so every project trust refusal has one exception type.
+    try:
+        validate_project_checks(checks, ci_trust)
+    except ProjectChecksError as error:
+        trust._fail(error.code)
+
+
 def _resolve_uid_and_home(uid, home):
     if os.name != "posix" or sys.platform.startswith("win"):
         trust._fail("TRUST_UNSUPPORTED_PLATFORM")
@@ -174,6 +185,7 @@ def validate_project_trust(value, *, uid=None, home=None):
 
     legacy_view = _build_legacy_view(value)
     trust._validate_schema(legacy_view)
+    _validate_checks(value["checks"], value["ci_trust"])
 
     resolved_uid, resolved_home = _resolve_uid_and_home(uid, home)
     trust._validate_roots(legacy_view, resolved_uid, resolved_home)

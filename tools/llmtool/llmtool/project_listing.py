@@ -110,6 +110,7 @@ def _trust_document_error(document):
         schema._validate_github_identity(document["github_identity"])
         schema._validate_permissions(document["permissions"])
         trust._validate_schema(schema._build_legacy_view(document))
+        schema._validate_checks(document["checks"], document["ci_trust"])
     except trust.TrustError as error:
         return error.code
     return None
