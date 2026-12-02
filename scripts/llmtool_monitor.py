@@ -7858,7 +7858,9 @@ _ABANDON_REPLAN_ENDS = ("CLOSED", "DROPPED", "STOPPED", "FAILED_FINAL")
 # End states that can be the cause of a final abandonment. A STOPPED member
 # that no replan or replacement covers counts as a failure (review #2985 v3 F1).
 _ABANDON_TERMINAL_STATES = ("DROPPED", "STOPPED", "FAILED_FINAL")
-_abandon_cache: dict = {}   # root -> (checked, complete, {name: (file key, fact or None)}, problem)
+# root -> (checked, complete, {name: (file key, fact or None)}, problem,
+#          cursor: last name a pass in progress has dealt with, unread shortfall of that pass)
+_abandon_cache: dict = {}
 _abandon_lock = threading.Lock()
 
 
@@ -7996,20 +7998,30 @@ def abandon_rows(facts) -> list[AbandonRow]:
 
 
 def _abandon_facts(root: str, reuse: float = ABANDON_REUSE,
-                   budget: int = ABANDON_BUDGET) -> tuple[list, str]:
+                   budget: int = ABANDON_BUDGET,
+                   everything: bool = False) -> tuple[list, str]:
     """(facts, shortfall) of every Task file in root.
 
     A complete read is reused for `reuse` seconds. A file whose inode, mtime and
     size are unchanged is served from the cache; a link, a hard-linked or a
     special file is never read; at most `budget` bytes are read a call, and the
-    rest go to the next call (the shortfall says so). A missing folder is no
-    work and no shortfall; an unreadable one is a shortfall."""
+    rest go to the next call (the shortfall says so). At most ABANDON_NAMES
+    names (in name order) are looked at a call: a cursor kept in the cache lets
+    the next call carry on after them, so every file is reached in the end, and
+    the facts found so far stay in the result meanwhile. The read counts as
+    complete only when a pass has reached the last name with nothing deferred.
+    `everything` looks at every name in this one call, from the start (the
+    clear command needs a complete read). A missing folder is no work and no
+    shortfall; an unreadable one is a shortfall."""
     with _abandon_lock:
         held = _abandon_cache.get(root)
         now = time.monotonic()
         if held is not None and held[1] and now - held[0] < reuse:
             return [fact for _, fact in held[2].values() if fact is not None], held[3]
         old = held[2] if held is not None else {}
+        start, carried = "", ""   # where the pass in progress carries on, and its unread shortfall
+        if held is not None and not held[1] and not everything:
+            start, carried = held[4], held[5]
         names = []
         try:
             with os.scandir(root) as listing:
@@ -8022,11 +8034,17 @@ def _abandon_facts(root: str, reuse: float = ABANDON_REUSE,
         except OSError:
             _abandon_cache.pop(root, None)
             return [], ABANDON_UNREADABLE
-        problem, complete, left = "", True, budget
-        if len(names) > ABANDON_NAMES:
-            names, problem = sorted(names)[:ABANDON_NAMES], ABANDON_PARTIAL
-        fresh: dict = {}
-        for name in sorted(names):
+        ordered = sorted(names)
+        rest = [name for name in ordered if name > start]
+        window = rest if everything else rest[:ABANDON_NAMES]
+        looked = set(window)
+        left = budget
+        # Facts of names outside this call's window stay (a deleted file is gone
+        # from the listing, so it is dropped here).
+        fresh: dict = {name: old[name] for name in ordered if name not in looked and name in old}
+        unread: list = []        # window positions of files that could not be read
+        deferred = None          # window position of the first file left to the next call
+        for index, name in enumerate(window):
             path = os.path.join(root, name)
             previous = old.get(name)
             try:
@@ -8034,7 +8052,7 @@ def _abandon_facts(root: str, reuse: float = ABANDON_REUSE,
             except FileNotFoundError:
                 continue
             except OSError:
-                problem = problem or ABANDON_UNREAD
+                unread.append(index)
                 if previous is not None:
                     fresh[name] = previous
                 continue
@@ -8045,16 +8063,16 @@ def _abandon_facts(root: str, reuse: float = ABANDON_REUSE,
                 fresh[name] = previous
                 continue
             if info.st_size > REMOTE_TEST_READ:
-                problem = problem or ABANDON_UNREAD
+                unread.append(index)
                 continue
             opened = _remote_test_open(path, left) if left > 0 else (key, False)
             if opened is None or opened[1] is None:
-                problem = problem or ABANDON_UNREAD
+                unread.append(index)
                 if previous is not None:
                     fresh[name] = previous
                 continue
             if opened[1] is False:   # does not fit this call's budget: next call
-                complete, problem = False, problem or ABANDON_PARTIAL
+                deferred = index if deferred is None else deferred
                 if previous is not None:
                     fresh[name] = previous
                 continue
@@ -8062,11 +8080,24 @@ def _abandon_facts(root: str, reuse: float = ABANDON_REUSE,
             left -= len(raw)
             parsed = _remote_test_json(raw) if raw else None
             if type(parsed) is not dict:
-                problem = problem or ABANDON_UNREAD
+                unread.append(index)
             fresh[name] = (key, _abandon_fact(parsed))
+        # Where the next call carries on: just before the first deferred file,
+        # else after the last name looked at; a finished pass starts again.
+        if deferred is not None:
+            complete, cursor, seen = False, (window[deferred - 1] if deferred else start), deferred
+        elif len(window) < len(rest):
+            complete, cursor, seen = False, window[-1], len(window)
+        else:
+            complete, cursor, seen = True, "", len(window)
+        # An unread file is remembered for the pass; one past the cursor is met again.
+        kept = carried or (ABANDON_UNREAD if any(index < seen for index in unread) else "")
+        problem = carried or (ABANDON_UNREAD if unread else "") or ("" if complete else ABANDON_PARTIAL)
+        if complete:
+            kept = ""
         if len(_abandon_cache) >= 8 and root not in _abandon_cache:
             _abandon_cache.clear()   # one root in use; tests pass many
-        _abandon_cache[root] = (now, complete, fresh, problem)
+        _abandon_cache[root] = (now, complete, fresh, problem, cursor, kept)
         return [fact for _, fact in fresh.values() if fact is not None], problem
 
 
@@ -8240,7 +8271,8 @@ def run_clear_abandoned(ids, root: str | None = None, path: str | None = None,
     characters) is refused and clears nothing; the full key names one row.
     Prints counts and row ids only, never a reason."""
     out = print if out is None else out
-    facts, problem = _abandon_facts(LLMTOOL_TASKS if root is None else root, 0.0, 1 << 30)
+    facts, problem = _abandon_facts(LLMTOOL_TASKS if root is None else root, 0.0, 1 << 30,
+                                    everything=True)
     if problem:
         out(f"無法確認目前的放棄紀錄，沒有清除任何列：{problem}")
         return 1

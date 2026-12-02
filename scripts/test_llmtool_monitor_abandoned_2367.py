@@ -594,6 +594,92 @@ class AbandonedRowsCase(unittest.TestCase):
         rows, problem = self.read(budget=size)   # incomplete reads are not reused: it moves on
         self.assertEqual((len(rows), problem), (2, ""))
 
+    def put_many(self):
+        """Six Task files in name order: an abandoned Task, filler, its successor,
+        filler, a final ROOT and its dropped child. Returns (old, successor, root)."""
+        old, filler_a, successor, filler_b, root, child = (tid(number) for number in range(1, 7))
+        self.put(old, abandonment={"reason": "unrecoverable", "abandoned_at": T2, "pm_session_id": "pm-1"})
+        self.put(filler_a)
+        self.put(successor, continues=old, created_at=T3)
+        self.put(filler_b)
+        self.put(root, lineage=lineage("root", root, "FAILED_FINAL", None, T3))
+        self.put(child, lineage=lineage("child", root, "DROPPED", "requirement withdrawn", T2))
+        return old, successor, root
+
+    def test_more_files_than_the_name_limit_are_all_reached_over_several_calls(self):
+        old, successor, root = self.put_many()
+        with unittest.mock.patch.object(mon, "ABANDON_NAMES", 2):
+            # reuse is on: an incomplete read is never reused, so each call moves on
+            rows, problem = self.read(reuse=300.0)
+            self.assertEqual((rows, problem), ([], mon.ABANDON_PARTIAL))
+            rows, problem = self.read(reuse=300.0)
+            self.assertEqual([row.key for row in rows], [f"abandoned:{old}"])   # kept from now on
+            self.assertEqual(problem, mon.ABANDON_PARTIAL)
+            rows, problem = self.read(reuse=300.0)
+            self.assertEqual(sorted(row.key for row in rows), [f"abandoned:{old}", f"final:{root}"])
+            self.assertEqual(problem, "")
+            # the complete read is reused within the window
+            with unittest.mock.patch.object(mon.os, "scandir",
+                                            side_effect=AssertionError("a complete read was not reused")):
+                self.assertEqual(len(mon.abandoned_records(self.tasks, self.cleared, reuse=300.0)[0]), 2)
+
+    def test_rows_found_in_earlier_batches_stay_while_the_pass_goes_on(self):
+        old, successor, root = self.put_many()
+        with unittest.mock.patch.object(mon, "ABANDON_NAMES", 3):
+            self.read()                         # files 1-3: the abandoned Task and its successor
+            rows, problem = self.read()         # files 4-6 finish the pass
+            self.assertEqual((len(rows), problem), (2, ""))
+            rows, problem = self.read()         # a new pass starts: nothing disappears
+            self.assertEqual(len(rows), 2)
+            rows, problem = self.read()
+            self.assertEqual((len(rows), problem), (2, ""))
+
+    def test_a_deleted_file_is_dropped_and_a_late_file_appears(self):
+        old, successor, root = self.put_many()
+        with unittest.mock.patch.object(mon, "ABANDON_NAMES", 3):
+            self.read()
+            self.read()
+            os.remove(os.path.join(self.tasks, f"{successor}.json"))
+            self.put(tid(7), lineage=lineage("root", tid(7), "FAILED_FINAL", "no way forward", T2))
+            rows = []
+            for _ in range(2):   # a new pass over the five remaining files and the new one
+                rows, problem = self.read()
+            self.assertEqual(problem, "")
+            self.assertEqual(sorted(row.key for row in rows), [f"final:{root}", f"final:{tid(7)}"])
+
+    def test_clear_command_reads_every_file_whatever_the_name_limit(self):
+        old, successor, root = self.put_many()
+        said = []
+        with unittest.mock.patch.object(mon, "ABANDON_NAMES", 2):
+            self.assertEqual(mon.run_clear_abandoned(["all"], self.tasks, self.cleared, said.append), 0)
+            self.assertEqual(said, ["已清除 2 列（指定 2 列）"])
+            self.assertEqual(self.read(), ([], mon.ABANDON_PARTIAL))   # nothing left, pass goes on
+            self.assertEqual(self.read(), ([], mon.ABANDON_PARTIAL))
+            self.assertEqual(self.read(), ([], ""))
+
+    def test_clear_command_names_a_row_found_beyond_the_name_limit(self):
+        old, successor, root = self.put_many()
+        said = []
+        with unittest.mock.patch.object(mon, "ABANDON_NAMES", 2):
+            self.assertEqual(mon.run_clear_abandoned([f"final:{root[:8]}"], self.tasks, self.cleared,
+                                                     said.append), 0)
+            rows = []
+            for _ in range(3):
+                rows, problem = self.read()
+            self.assertEqual((problem, [row.key for row in rows]), ("", [f"abandoned:{old}"]))
+
+    def test_an_unreadable_file_keeps_the_shortfall_and_stops_the_clear(self):
+        with open(os.path.join(self.tasks, f"{tid(1)}.json"), "w") as handle:
+            handle.write("{broken")
+        self.put(tid(2))
+        self.put(tid(3))
+        said = []
+        with unittest.mock.patch.object(mon, "ABANDON_NAMES", 2):
+            self.assertEqual(self.read()[1], mon.ABANDON_UNREAD)
+            self.assertEqual(self.read()[1], mon.ABANDON_UNREAD)   # the broken file is in an earlier batch
+            self.assertEqual(mon.run_clear_abandoned(["all"], self.tasks, self.cleared, said.append), 1)
+        self.assertFalse(os.path.exists(self.cleared))
+
     # -- the screen ---------------------------------------------------------
     def test_office_top_and_monitor_lines_place_the_rows_after_stuck_alerts(self):
         root = tid(1)
