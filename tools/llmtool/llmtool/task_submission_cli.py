@@ -9794,60 +9794,17 @@ def _paths_overlap(status_paths, write_paths):
     return False
 
 
-# #2367 P0-B: the quota stop each progress-recording route writes (AGY and
-# Claude; task_store gates 'progress' to these two profiles), and the exact
-# progress shape developer_routes.base records for it.
-_QUOTA_STOP_ERROR_CODES = {'agy': 'AGY_QUOTA_EXHAUSTED',
-                           'claude': 'CLAUDE_QUOTA_EXHAUSTED'}
-_QUOTA_PROGRESS_FIELDS = frozenset(('state', 'head_sha', 'changed_files',
-                                    'unfinished_checks', 'session_id'))
+# #2367 P0-B: the quota stop codes and the no-change proof live in start_failure,
+# which task retry-start also uses (#3009 REPLAN deadlock).
+_QUOTA_STOP_ERROR_CODES = start_failure.QUOTA_STOP_CODES
 
 
 def _quota_progress_shows_no_change(developer):
     """True only when a quota-stopped run's progress proves it changed no file.
 
-    The route's complete shape is required: state, head_sha, changed_files,
-    unfinished_checks and session_id, all consistent with each other and with
-    the D6: the Developer is BLOCKED with the route's own quota code, the
-    progress state is QUOTA_EXHAUSTED, head_sha is the 40-hex D6 head the run
-    started from (its recorded source_sha, so the run committed nothing),
-    changed_files is an empty list, unfinished_checks is a list of strings,
-    and session_id is a well-formed ID that equals the execution's native
-    session ID when one is recorded. A missing, partial, contradictory,
-    unreadable or non-dict record is not proof: the run still counts.
+    See start_failure.quota_stop_no_change; a record that is not proof still counts.
     """
-    try:
-        progress = developer.get('progress')
-        if type(progress) is not dict or set(progress) != _QUOTA_PROGRESS_FIELDS:
-            return False
-        profile = developer.get('provider_profile')
-        if (developer.get('state') != 'BLOCKED' or type(profile) is not str or
-                _QUOTA_STOP_ERROR_CODES.get(profile) != developer.get('error_code') or
-                progress['state'] != 'QUOTA_EXHAUSTED'):
-            return False
-        source_sha, head_sha = developer.get('source_sha'), progress['head_sha']
-        if (type(source_sha) is not str or
-                re.fullmatch(r'[0-9a-f]{40}', source_sha) is None or
-                head_sha != source_sha):
-            return False
-        changed_files, checks = progress['changed_files'], progress['unfinished_checks']
-        if (type(changed_files) is not list or changed_files or
-                type(checks) is not list or
-                any(type(item) is not str for item in checks)):
-            return False
-        session_id = progress['session_id']
-        if (type(session_id) is not str or
-                re.fullmatch(r'[A-Za-z0-9_-]{8,128}', session_id) is None):
-            return False
-        execution = developer.get('execution')
-        # A quota stop is a blocked run: any other execution status (DONE,
-        # SUCCEEDED, RUNNING, a missing record) contradicts it and counts.
-        if type(execution) is not dict or execution.get('status') != 'BLOCKED':
-            return False
-        native = execution.get('native_session_id')
-        return native is None or native == session_id
-    except Exception:
-        return False
+    return start_failure.quota_stop_no_change(developer)
 
 
 def _is_quota_stopped_run(developer):
@@ -11372,7 +11329,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         return 1
     task = store.get(task_id)
     failed = task.get('developer')
-    verdict = start_failure.record_checks(task)
+    verdict = start_failure.retry_checks(task)
     if not verdict.start_failure:
         raise _not_start_failure(verdict)
     executor_task = failed.get('executor_task_id')

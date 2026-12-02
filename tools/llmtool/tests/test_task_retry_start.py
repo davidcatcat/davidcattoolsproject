@@ -468,6 +468,60 @@ class TaskRetryStartTests(unittest.TestCase):
         self.assertNotIn('continues', after)
         self.assertEqual(self.store.task_ids(), ids_before)
 
+    def quota_stopped(self, record, **extra):
+        """Turn a started Task's developer into a #2367 quota stop that changed nothing."""
+        failed = dict(record['developer'], error_code='CLAUDE_QUOTA_EXHAUSTED',
+                      changed_files=None, no_changes_diagnosis=None, blocked_reason=None,
+                      progress={'state': 'QUOTA_EXHAUSTED', 'head_sha': HEAD,
+                                'changed_files': [], 'unfinished_checks': ['UNKNOWN'],
+                                'session_id': 'quota-stop-session-1'},
+                      execution={
+                          'status': 'BLOCKED', 'native_session_id': None,
+                          'process_exit_code': 1, 'stdout_sha256': _sha256('quota stop output'),
+                          'elapsed_ms': 1200, 'cleanup_status': 'CONFIRMED',
+                          'usage_source': 'UNKNOWN', 'source_bytes': None,
+                          'source_file_count': None, 'source_manifest_sha256': None})
+        failed.update(extra)
+        self.store.force(record['task_id'], developer=failed)
+        return self.store.get(record['task_id'])
+
+    def test_quota_stop_with_no_change_progress_is_retried_on_a_replan(self):
+        # #3009: a quota-stopped REPLAN Task can be neither continued nor replaced.
+        lineage = {'role': 'replan', 'replaces': ['c' * 32], 'state': 'OPEN'}
+        record = self.quota_stopped(self.started_task(lineage=lineage))
+        self.assertEqual(record['developer']['source_sha'], HEAD)
+        status, _route = self.retry(record['task_id'])
+        self.assertEqual(status, 0)
+        after = self.store.get(record['task_id'])
+        self.assert_retried(after, record['developer'], record['completion'])
+        self.assertEqual(after['lineage'], lineage)
+
+    def test_quota_stop_that_changed_a_file_refuses_check_2(self):
+        record = self.quota_stopped(self.started_task())
+        failed = dict(record['developer'],
+                      progress=dict(record['developer']['progress'], changed_files=[WRITE]))
+        self.store.force(record['task_id'], developer=failed)
+        error = self.assert_refused(record['task_id'], 'START_RETRY_NOT_START_FAILURE')
+        self.assertIn('check 2', str(error))
+
+    def test_quota_stop_on_a_dirty_d6_refuses_check_6(self):
+        record = self.quota_stopped(self.started_task())
+        error = self.assert_refused(record['task_id'], 'START_RETRY_NOT_START_FAILURE',
+                                    probe=lambda source_sha, write_paths=None: False)
+        self.assertIn('check 6', str(error))
+
+    def test_developer_ended_terminal_event_does_not_block_a_retry(self):
+        # #3012: task inbox records this event on every BLOCKED Developer.
+        record = self.started_task()
+        event = {'event_id': 'e' * 32, 'source': 'DIRECT_D6_DEVELOPER',
+                 'session_id': 'developer-ended:' + 'f' * 32, 'state': 'PENDING'}
+        self.store.force(record['task_id'], completion_events=[event])
+        record = self.store.get(record['task_id'])
+        status, _route = self.retry(record['task_id'])
+        self.assertEqual(status, 0)
+        self.assert_retried(self.store.get(record['task_id']), record['developer'],
+                            record['completion'])
+
     # -- refusals with no write ------------------------------------------
 
     def test_dirty_d6_refuses_check_6(self):

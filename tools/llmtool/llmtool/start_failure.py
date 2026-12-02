@@ -47,6 +47,17 @@ NEVER_START_FAILURE_CODES = frozenset((
     'CLAUDE_DISPATCH_DENIED', 'OWNER_DISPATCH_DENIED',
 ))
 
+# #2367 P0-B: the quota stop each progress-recording route writes (AGY and
+# Claude; task_store gates 'progress' to these two profiles), and the exact
+# progress shape developer_routes.base records for it.
+QUOTA_STOP_CODES = {'agy': 'AGY_QUOTA_EXHAUSTED', 'claude': 'CLAUDE_QUOTA_EXHAUSTED'}
+QUOTA_PROGRESS_FIELDS = frozenset(('state', 'head_sha', 'changed_files',
+                                   'unfinished_checks', 'session_id'))
+# #3012 terminal events (active_pm_inbox._DEVELOPER_END_SOURCE and
+# _DEVELOPER_END_SESSION; a test keeps the two in step).
+DEVELOPER_END_SOURCE = 'DIRECT_D6_DEVELOPER'
+DEVELOPER_END_SESSION = 'developer-ended:'
+
 # Section 2 check 3: present and None, and absent.
 _EMPTY_RESULT_FIELDS = ('artifact', 'artifact_sha256', 'usage')
 _ABSENT_RESULT_FIELDS = ('progress', 'no_changes_diagnosis', 'blocked_reason')
@@ -137,21 +148,136 @@ def record_checks(record):
             type(evidence) is dict and 'result_head' in evidence and
             evidence['result_head'] is None):
         return _not(5)
-    for field in _NO_PROGRESS_RECORD_FIELDS:
-        value = record.get(field)
-        if value is not None and not (type(value) is list and not value):
-            return _not(5)
+    if not _nothing_later_started(record):
+        return _not(5)
     return _START_FAILURE
 
 
-def classify(record, d6_unchanged):
-    """Section 2 checks 1-6; returns a Verdict.
+def _developer_end_event(item):
+    """True for a #1019 terminal event that only notifies the PM of a Developer end."""
+    return (type(item) is dict and item.get('source') == DEVELOPER_END_SOURCE and
+            type(item.get('session_id')) is str and
+            item['session_id'].startswith(DEVELOPER_END_SESSION))
 
-    ``d6_unchanged(source_sha, write_paths=...)`` is the caller's live D6 probe
-    (task_submission_cli._d6_unchanged_probe). Only an exact True passes check
-    6; False, any other value or a raised exception does not.
+
+def _nothing_later_started(record):
+    """Check 5's second half: no later event, claim, merge, abandonment or PR.
+
+    #3012 records a Developer-ended terminal event the first time ``task inbox``
+    reads a BLOCKED Developer. It notifies the PM; it is not progress, so it
+    does not count. Any other event, and every tombstone, still does.
+    """
+    for field in _NO_PROGRESS_RECORD_FIELDS:
+        value = record.get(field)
+        if field == 'completion_events' and type(value) is list:
+            value = [item for item in value if not _developer_end_event(item)]
+        if value is not None and not (type(value) is list and not value):
+            return False
+    return True
+
+
+def quota_stop_no_change(developer):
+    """True only when a quota-stopped run's progress proves it changed no file (#2367).
+
+    The route's complete shape is required: state, head_sha, changed_files,
+    unfinished_checks and session_id, all consistent with each other and with
+    the D6: the Developer is BLOCKED with the route's own quota code, the
+    progress state is QUOTA_EXHAUSTED, head_sha is the 40-hex D6 head the run
+    started from (its recorded source_sha, so the run committed nothing),
+    changed_files is an empty list, unfinished_checks is a list of strings,
+    and session_id is a well-formed ID that equals the execution's native
+    session ID when one is recorded. A missing, partial, contradictory,
+    unreadable or non-dict record is not proof.
+    """
+    try:
+        progress = developer.get('progress')
+        if type(progress) is not dict or set(progress) != QUOTA_PROGRESS_FIELDS:
+            return False
+        profile = developer.get('provider_profile')
+        if (developer.get('state') != 'BLOCKED' or type(profile) is not str or
+                QUOTA_STOP_CODES.get(profile) != developer.get('error_code') or
+                progress['state'] != 'QUOTA_EXHAUSTED'):
+            return False
+        source_sha, head_sha = developer.get('source_sha'), progress['head_sha']
+        if (type(source_sha) is not str or
+                re.fullmatch(r'[0-9a-f]{40}', source_sha) is None or
+                head_sha != source_sha):
+            return False
+        changed_files, checks = progress['changed_files'], progress['unfinished_checks']
+        if (type(changed_files) is not list or changed_files or
+                type(checks) is not list or
+                any(type(item) is not str for item in checks)):
+            return False
+        session_id = progress['session_id']
+        if (type(session_id) is not str or
+                re.fullmatch(r'[A-Za-z0-9_-]{8,128}', session_id) is None):
+            return False
+        execution = developer.get('execution')
+        # A quota stop is a blocked run: any other execution status (DONE,
+        # SUCCEEDED, RUNNING, a missing record) contradicts it.
+        if type(execution) is not dict or execution.get('status') != 'BLOCKED':
+            return False
+        native = execution.get('native_session_id')
+        return native is None or native == session_id
+    except Exception:
+        return False
+
+
+def _quota_retry_checks(record):
+    """Checks 2-5 for a Claude quota stop whose stored progress proves no change.
+
+    Such a run started but did no work, the same proof #2367 uses to leave it
+    out of the repair count. Without this, a quota-stopped REPLAN or split
+    child could be neither continued nor replaced (design section 1).
+    """
+    developer = record['developer']
+    # Check 2: the route's quota code with complete no-change progress.
+    if (developer.get('error_code') != QUOTA_STOP_CODES['claude'] or
+            not quota_stop_no_change(developer)):
+        return _not(2)
+    # Check 3: no result and no diagnosis.
+    if not (all(field in developer and developer[field] is None
+                for field in _EMPTY_RESULT_FIELDS) and
+            all(developer.get(field) is None
+                for field in ('no_changes_diagnosis', 'blocked_reason')) and
+            developer.get('changed_files') in (None, [])):
+        return _not(3)
+    # Check 4: the blocked process was cleaned up.
+    if developer['execution'].get('cleanup_status') != 'CONFIRMED':
+        return _not(4)
+    # Check 5: as for a start failure.
+    completion = record.get('completion')
+    evidence = completion.get('evidence') if type(completion) is dict else None
+    if not (type(completion) is dict and completion.get('state') == 'WAITING_EXECUTOR' and
+            type(evidence) is dict and 'result_head' in evidence and
+            evidence['result_head'] is None and _nothing_later_started(record)):
+        return _not(5)
+    return _START_FAILURE
+
+
+def retry_checks(record):
+    """Checks 1-5 for ``task retry-start``: a start failure or a no-change quota stop.
+
+    A record that fails the start-failure check 2 is tried as a quota stop;
+    every other verdict is the start-failure verdict. record_checks does not
+    admit quota stops, so task advance and the repair count keep their own
+    reading of a start failure.
     """
     verdict = record_checks(record)
+    if verdict.start_failure or verdict.failed_check != 2:
+        return verdict
+    return _quota_retry_checks(record)
+
+
+def classify(record, d6_unchanged):
+    """Section 2 checks 1-6 for ``task retry-start``; returns a Verdict.
+
+    Checks 1-5 are retry_checks. ``d6_unchanged(source_sha, write_paths=...)``
+    is the caller's live D6 probe (task_submission_cli._d6_unchanged_probe).
+    Only an exact True passes check 6; False, any other value or a raised
+    exception does not.
+    """
+    verdict = retry_checks(record)
     if not verdict.start_failure:
         return verdict
     developer = record['developer']

@@ -67,6 +67,91 @@ class Probe:
         return self.result
 
 
+def quota_stop_record(**developer_overrides):
+    """A #2367 Claude quota stop whose stored progress proves it changed no file."""
+    overrides = {
+        'error_code': 'CLAUDE_QUOTA_EXHAUSTED', 'changed_files': None,
+        'no_changes_diagnosis': None, 'blocked_reason': None,
+        'progress': {'state': 'QUOTA_EXHAUSTED', 'head_sha': SOURCE, 'changed_files': [],
+                     'unfinished_checks': ['UNKNOWN'], 'session_id': 'quota-session-1'},
+        'execution': {'status': 'BLOCKED', 'native_session_id': None, 'process_exit_code': 1,
+                      'stdout_sha256': 'b' * 64, 'cleanup_status': 'CONFIRMED'},
+    }
+    overrides.update(developer_overrides)
+    return start_failure_record(**overrides)
+
+
+TERMINAL_EVENT = {'event_id': 'e' * 32, 'source': 'DIRECT_D6_DEVELOPER',
+                  'session_id': 'developer-ended:' + 'f' * 32, 'state': 'PENDING'}
+
+
+class RetryChecksTests(unittest.TestCase):
+    """#3009: retry-start admits a no-change quota stop; #3012 events are not progress."""
+
+    def test_constants_match_the_inbox_terminal_event(self):
+        from llmtool import active_pm_inbox
+        self.assertEqual(start_failure.DEVELOPER_END_SOURCE,
+                         active_pm_inbox._DEVELOPER_END_SOURCE)
+        self.assertEqual(start_failure.DEVELOPER_END_SESSION,
+                         active_pm_inbox._DEVELOPER_END_SESSION)
+
+    def test_quota_stop_passes_retry_checks_but_not_record_checks(self):
+        record = quota_stop_record()
+        probe = Probe()
+        self.assertEqual(start_failure.record_checks(record), start_failure.Verdict(False, 2))
+        self.assertEqual(start_failure.retry_checks(record), start_failure.Verdict(True, None))
+        self.assertEqual(start_failure.classify(record, probe), start_failure.Verdict(True, None))
+        self.assertEqual(probe.calls, [(SOURCE, ['src.py'])])
+
+    def test_quota_stop_refusals(self):
+        progress = quota_stop_record()['developer']['progress']
+        execution = quota_stop_record()['developer']['execution']
+        cases = {
+            'changed a file': ({'progress': dict(progress, changed_files=['src.py'])}, 2),
+            'moved head': ({'progress': dict(progress, head_sha='d' * 40)}, 2),
+            'no progress': ({'progress': None}, 2),
+            'partial progress': ({'progress': {'state': 'QUOTA_EXHAUSTED'}}, 2),
+            'agy code': ({'error_code': 'AGY_QUOTA_EXHAUSTED'}, 2),
+            'run finished': ({'execution': dict(execution, status='DONE')}, 2),
+            'artifact': ({'artifact': 'diff'}, 3),
+            'diagnosis': ({'no_changes_diagnosis': {'reason': 'none'}}, 3),
+            'cleanup unknown': ({'execution': dict(execution, cleanup_status='UNKNOWN')}, 4),
+        }
+        for name, (change, check) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(start_failure.classify(quota_stop_record(**change), Probe()),
+                                 start_failure.Verdict(False, check))
+        record = dict(quota_stop_record(), review_repair_claims=[{'state': 'DISPATCHED'}])
+        self.assertEqual(start_failure.classify(record, Probe()), start_failure.Verdict(False, 5))
+        record = quota_stop_record()
+        record['completion']['evidence']['result_head'] = 'd' * 40
+        self.assertEqual(start_failure.classify(record, Probe()), start_failure.Verdict(False, 5))
+        self.assertEqual(start_failure.classify(quota_stop_record(), Probe(result=False)),
+                         start_failure.Verdict(False, 6))
+
+    def test_terminal_developer_event_is_not_progress(self):
+        for builder in (start_failure_record, quota_stop_record):
+            with self.subTest(record=builder.__name__):
+                record = dict(builder(), completion_events=[TERMINAL_EVENT])
+                self.assertEqual(start_failure.classify(record, Probe()),
+                                 start_failure.Verdict(True, None))
+        self.assertEqual(start_failure.record_checks(
+            dict(start_failure_record(), completion_events=[TERMINAL_EVENT])),
+            start_failure.Verdict(True, None))
+
+    def test_other_events_and_tombstones_still_count(self):
+        others = [dict(TERMINAL_EVENT, source='REVIEWER'),
+                  dict(TERMINAL_EVENT, session_id='review-unknown:' + 'f' * 32),
+                  dict(TERMINAL_EVENT, session_id=None), 'not an event']
+        for event in others:
+            with self.subTest(event=event):
+                record = dict(start_failure_record(), completion_events=[TERMINAL_EVENT, event])
+                self.assertEqual(start_failure.record_checks(record),
+                                 start_failure.Verdict(False, 5))
+        record = dict(start_failure_record(), completion_event_tombstones=[TERMINAL_EVENT])
+        self.assertEqual(start_failure.record_checks(record), start_failure.Verdict(False, 5))
+
+
 class StartFailureClassifyTests(unittest.TestCase):
     def assertVerdict(self, verdict, check):
         if check is None:
