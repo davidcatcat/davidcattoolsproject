@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from llmtool import active_pm_inbox, idle_route_notes, idle_route_reminder
 from llmtool import review_dispatch, task_completion
+from llmtool.errors import LLMToolError
 from llmtool.task_store import TaskStore
 import test_idle_route_reminder as fixture
 from review_trust_fixture import start_module as _start_trust_fixture
@@ -493,8 +494,19 @@ class InboxViewTests(_PmCase):
         # validation; the derivation then validates each record too.
         readable = self._raw_task()
         invalid = self._write_raw({'task_id': uuid.uuid4().hex, 'synthetic': 'invalid'})
-        found = idle_route_reminder.observe_pm_needed(
-            self.store, unreadable_records=True, rescan=True)
+        original = self.store._read_at
+
+        def validating(directory, task_id, **options):
+            # The synthetic raw records are minimal, so full validation is
+            # modelled here: it refuses only the record built to be invalid.
+            record = original(directory, task_id, **options)
+            if options.get('validate', True) and task_id == invalid.stem:
+                raise LLMToolError('synthetic validation failure')
+            return record
+
+        with patch.object(self.store, '_read_at', side_effect=validating):
+            found = idle_route_reminder.observe_pm_needed(
+                self.store, unreadable_records=True, rescan=True)
         self.assertEqual(
             sorted((item['task_id'], item['code']) for item in found),
             sorted([(readable, 'DEVELOPER_ATTENTION'),
