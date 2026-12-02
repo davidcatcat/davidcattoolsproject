@@ -48,12 +48,29 @@ identified has no entry.
 Task records are parsed without full validation; the inbox passes
 ``unreadable_records`` from its own validated scan. Each TaskStore instance
 keeps a per-record summary in memory, reused only while the record file's
-metadata is unchanged, so a waiting inbox does not reparse unchanged records.
+metadata (and that of the repair Tasks it names) is unchanged, so a waiting
+inbox does not reparse unchanged records.
+
+#3195 PM-needed Tasks. ``pm_needed`` names, per Developer route, the Tasks that
+need a PM action. It is a read-only derivation from the stored Task records and
+the same decision function ``task advance`` uses (``task_advance.decide``,
+``task_advance.derive_repair_state``), fed with snapshots built from the record
+alone: no process list, provider, GitHub read or write, or Git command. The
+rule is inverted: a Task needs the PM unless its next step is in
+``AUTOMATIC_OR_RUNNING_STEPS``, the one list this module owns. Every other
+outcome is PM-needed: an unknown or future step code, a missing step, a claim
+in an unknown or unfinished state, an unreadable repair Task and a record that
+cannot be judged. A record that cannot be read at all does not hide the other
+Tasks: it is listed under ``UNATTRIBUTED``. Only a finished Task (abandoned, a closed or dropped lineage,
+or a recorded merge) and a Task without a Developer route are left out. A
+Developer run that holds its route is already shown by ``busy`` and
+``stale_runs``, so it is a running step here, not a PM-needed one.
 """
 
 import hashlib
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 from . import worker_availability, worker_dispatch
@@ -77,6 +94,33 @@ _FINISHED_STATES = frozenset((
 _GW_AGENT_FACTS = ('state', 'error_code', 'created_at')
 _MEMO = '_idle_route_memo'
 _SCAN_ATTEMPTS = 3
+
+# #3195: the next steps that need no PM action, because llmtool takes them by
+# itself or the work is already running. This is the only list; any step that
+# is not in it (including an unknown or future one, or no step at all) needs
+# the PM. DEVELOPER_RUNNING is a Developer run that holds its route (pending,
+# dispatching, or outcome-unknown with cleanup not confirmed); WAITING_REPAIR
+# is a live repair Task that has not reported. The other steps are the ones
+# ``task advance`` takes without a decision of the PM's. RECORD_REVIEW_RESULT,
+# NEEDS_ATTENTION and WAITING_OWNER are deliberately not in it.
+AUTOMATIC_OR_RUNNING_STEPS = frozenset((
+    'DEVELOPER_RUNNING', 'WAITING_REPAIR', 'PUBLISH', 'RUN_REMOTE_TEST',
+    'DISPATCH_REVIEW'))
+# Steps this module names for a record it cannot trust; none is in the list above.
+STEP_RECORD_UNREADABLE = 'RECORD_UNREADABLE'
+# The ``pm_needed`` key of a Task that needs the PM but has no readable Developer
+# route (an unreadable record). It is not a route and is never reminded.
+UNATTRIBUTED = 'unattributed'
+STEP_REVIEW_CLAIM_STATE_UNKNOWN = 'REVIEW_CLAIM_STATE_UNKNOWN'
+STEP_REVIEW_CLAIMS_AMBIGUOUS = 'REVIEW_CLAIMS_AMBIGUOUS'
+STEP_REVIEW_CLAIM_REFUSED = 'REVIEW_CLAIM_REFUSED'
+STEP_REPAIR_CLAIM_NOT_LIVE = 'REPAIR_CLAIM_NOT_LIVE'
+STEP_REPAIR_RECORD_UNAVAILABLE = 'REPAIR_TASK_RECORD_UNAVAILABLE'
+_FINISHED_LINEAGE_STATES = ('CLOSED', 'DROPPED')
+_REVIEW_CLAIM_STATES = ('CLAIMED', 'DISPATCHED', 'COMPLETED', 'UNKNOWN')
+_HEX32 = re.compile(r'[0-9a-f]{32}')
+_HEX40 = re.compile(r'[0-9a-f]{40}')
+_REPAIR_NOT_VERIFIED = 'REPAIR_STATE_NOT_VERIFIED'
 
 
 def _digest(value):
@@ -172,6 +216,199 @@ def _summarize(record):
     return route if live else None, facts, finished, age
 
 
+def step_needs_pm(step):
+    """True unless ``step`` is in AUTOMATIC_OR_RUNNING_STEPS.
+
+    An unknown or future code, None and a value that is not a string all need
+    the PM.
+    """
+    return type(step) is not str or step not in AUTOMATIC_OR_RUNNING_STEPS
+
+
+def _finished(record):
+    """True for a Task that needs nothing more: abandoned, closed, dropped or merged."""
+    from . import task_submission_cli
+
+    if record.get('abandonment') is not None:
+        return True
+    lineage = record.get('lineage')
+    if type(lineage) is dict and lineage.get('state') in _FINISHED_LINEAGE_STATES:
+        return True
+    attempt = record.get('merge_attempt')
+    if type(attempt) is dict and attempt.get('state') == 'MERGED':
+        return True
+    return task_submission_cli.recorded_github_merge(record) is not None
+
+
+def _is_finished(record):
+    """True only for a readable record that ``_finished`` accepts; any doubt is False."""
+    try:
+        return type(record) is dict and _finished(record)
+    except Exception:
+        return False
+
+
+def _snapshots(record):
+    """(D6, PR) snapshots built from the record alone, or (None, None) when unpublished.
+
+    The record's published PR and head stand in for what ``task advance`` reads
+    from the D6 and from GitHub. Nothing is read; a published PR of a wrong
+    shape raises, so the Task is judged PM-needed.
+    """
+    published = record.get('published_pr')
+    if published is None:
+        return None, None
+    number = published.get('pr') if type(published) is dict else None
+    head = published.get('head_sha') if type(published) is dict else None
+    if (type(number) is not int or isinstance(number, bool) or not 1 <= number <= 9999999 or
+            type(head) is not str or _HEX40.fullmatch(head) is None):
+        raise ValueError('published PR is not readable')
+    return ({'result_head': head, 'recorded_result_head': head, 'dirty': False,
+             'state': 'CLEAN'},
+            {'number': number, 'head': {'sha': head}, 'state': 'open', 'merged': False})
+
+
+def _related(record, read_child):
+    """The ``related`` argument of ``task_advance.decide``, from the record and its repair Tasks.
+
+    A repair Task that cannot be read is RECORD_UNAVAILABLE. A repair whose
+    outcome is UNKNOWN is never judged retryable here, as that needs the D6.
+    """
+    from . import task_advance
+
+    # A field that was never written reads as empty; one of another type is in doubt.
+    claims = [] if record.get('review_repair_claims') is None else record['review_repair_claims']
+    events = [] if record.get('completion_events') is None else record['completion_events']
+    if type(claims) is not list or type(events) is not list:
+        raise ValueError('claims or events are not readable')
+    repair_claims = []
+    for claim in claims:
+        if type(claim) is not dict:
+            raise ValueError('repair claim is not readable')
+        repair_state = 'RECORD_UNAVAILABLE'
+        try:
+            child = read_child(claim['repair_task_id'])
+            if type(child) is dict:
+                repair_state = task_advance.derive_repair_state(child)
+        except Exception:
+            repair_state = 'RECORD_UNAVAILABLE'
+        extra = ({'unknown_reason': _REPAIR_NOT_VERIFIED}
+                 if repair_state == 'UNKNOWN' and claim.get('state') == 'DISPATCHED' else {})
+        repair_claims.append(dict(claim, repair_state=repair_state, **extra))
+    return {'events': list(events), 'repair_claims': repair_claims}
+
+
+def _claim_step(record, related, d6, pr):
+    """The step named by a claim this module cannot trust at the published head, else None."""
+    from . import task_advance
+
+    raw = record.get('review_dispatch_claim')
+    if raw is not None and type(raw) not in (dict, list):
+        return STEP_RECORD_UNREADABLE
+    if any(type(claim) is not dict for claim in task_advance._claims(record)):
+        return STEP_RECORD_UNREADABLE
+    head = d6['result_head']
+    reviews = [claim for claim in task_advance._non_ruling_claims(record)
+               if claim.get('pr') == pr['number'] and claim.get('head_sha') == head]
+    if any(type(claim.get('state')) is not str or
+           claim['state'] not in _REVIEW_CLAIM_STATES for claim in reviews):
+        return STEP_REVIEW_CLAIM_STATE_UNKNOWN
+    if len(reviews) > 1:
+        return STEP_REVIEW_CLAIMS_AMBIGUOUS
+    # A claim still waiting on a Reviewer, or one that ended without a verdict
+    # (UNKNOWN, or with a stored refusal), is never an automatic step: ``decide``
+    # may name RUN_REMOTE_TEST for such a head, which would hide it.
+    if any(claim['state'] in ('CLAIMED', 'UNKNOWN') or
+           claim.get('failure_reason') is not None for claim in reviews):
+        return STEP_REVIEW_CLAIM_REFUSED
+    repairs = [claim for claim in related['repair_claims'] if claim.get('head_sha') == head]
+    if repairs:
+        if repairs[-1].get('state') != 'DISPATCHED':
+            return STEP_REPAIR_CLAIM_NOT_LIVE
+        if repairs[-1]['repair_state'] == 'RECORD_UNAVAILABLE':
+            return STEP_REPAIR_RECORD_UNAVAILABLE
+    return None
+
+
+def task_step(record, read_child):
+    """The next step of an unfinished Task, from its record alone.
+
+    ``read_child(task_id)`` returns the record of a repair Task or raises. Raises
+    on a shape it cannot judge; ``needs_pm`` turns that into a PM-needed Task.
+    """
+    from . import task_advance
+
+    developer = record.get('developer')
+    if type(developer) is not dict:
+        return STEP_RECORD_UNREADABLE
+    state = developer.get('state')
+    if state in _RUNNING_STATES:
+        return 'DEVELOPER_RUNNING'
+    if state == _OUTCOME_UNKNOWN:
+        execution = developer.get('execution')
+        if type(execution) is not dict or execution.get('cleanup_status') != 'CONFIRMED':
+            return 'DEVELOPER_RUNNING'
+    d6, pr = _snapshots(record)
+    related = _related(record, read_child)
+    if d6 is not None:
+        step = _claim_step(record, related, d6, pr)
+        if step is not None:
+            return step
+    return task_advance.decide(record, d6, pr, related)
+
+
+def needs_pm(record, read_child):
+    """True when the Task needs a PM action; any doubt counts as a need.
+
+    False only for a finished Task, or a Task whose next step is in
+    AUTOMATIC_OR_RUNNING_STEPS. A record that is not a dict, or that raises
+    while it is judged, needs the PM.
+    """
+    try:
+        if type(record) is not dict:
+            return True
+        if _finished(record):
+            return False
+        return step_needs_pm(task_step(record, read_child))
+    except Exception:
+        return True
+
+
+def _developer_route(record):
+    """The Developer route a Task is attributed to, or None (no Developer, unknown route)."""
+    try:
+        developer = record.get('developer')
+        if type(developer) is not dict:
+            return None
+        route = worker_dispatch.worker_key_for(
+            worker_dispatch.stored_worker_id(developer['provider_profile']))
+        return route if route in DEVELOPER_ROUTES else None
+    except Exception:
+        return None
+
+
+def _pm_need(store, directory, record):
+    """(route or None, whether the Task needs the PM, {repair Task ID: record key}).
+
+    The keys are taken before each repair Task is read, so the summary is reused
+    only while the repair Tasks it depends on are unchanged too.
+    """
+    keys = {}
+
+    def read_child(task_id):
+        if type(task_id) is not str or _HEX32.fullmatch(task_id) is None:
+            raise ValueError('repair Task ID is not readable')
+        keys[task_id] = record_key(store, task_id)
+        return store._read_at(directory, task_id, validate=False)
+
+    route = _developer_route(record)
+    return route, route is not None and needs_pm(record, read_child), keys
+
+
+def _children_unchanged(store, keys):
+    return all(record_key(store, task_id) == key for task_id, key in keys.items())
+
+
 def _route_runs(finished):
     """Route -> identity of its finished runs (None: no run); unreadable routes omitted."""
     runs = {}
@@ -185,26 +422,49 @@ def _route_runs(finished):
 def _scan_pass(store, memo):
     """One pass: (record keys taken before use, busy routes and their Task IDs,
     gw-agent facts by Task ID, finished-run identities by route, (route, age
-    limit) of each pending, dispatching or outcome-unknown run by Task ID)."""
-    keys, busy, gw_agent, finished, running = {}, {}, {}, {}, {}
+    limit) of each pending, dispatching or outcome-unknown run by Task ID,
+    Task IDs that need the PM by route, Task IDs the route view cannot read).
+
+    A record that cannot be read or summarized is listed in the last set and,
+    unless finished, among the Tasks that need the PM; it ends no pass."""
+    keys, busy, gw_agent, finished, running, needs = {}, {}, {}, {}, {}, {}
+    unreadable = set()
     directory = None
     try:
         for task_id in store.task_ids():
             key = keys[task_id] = record_key(store, task_id)
             cached = memo.get(task_id)
-            if key is not None and cached is not None and cached[0] == key:
-                summary = cached[1]
+            if (key is not None and cached is not None and cached[0] == key and
+                    _children_unchanged(store, cached[2][2])):
+                summary, need = cached[1], cached[2]
             else:
                 if directory is None:
                     directory = store._dirfd(create=False)
                     if directory is None:
                         raise OSError('Task store root is gone')
-                summary = _summarize(store._read_at(directory, task_id, validate=False))
+                memo.pop(task_id, None)
+                try:
+                    record = store._read_at(directory, task_id, validate=False)
+                except Exception:
+                    # An unreadable record is kept out of the route view, but it
+                    # never hides the other Tasks: it is shown as needing attention.
+                    unreadable.add(task_id)
+                    needs.setdefault(UNATTRIBUTED, set()).add(task_id)
+                    continue
+                need = _pm_need(store, directory, record)
+                try:
+                    summary = _summarize(record)
+                except Exception:
+                    # The route view cannot be trusted; the PM-needed view still
+                    # shows it (under its route, else unattributed) unless finished.
+                    unreadable.add(task_id)
+                    if not _is_finished(record):
+                        needs.setdefault(
+                            UNATTRIBUTED if need[0] is None else need[0], set()).add(task_id)
+                    continue
                 # Keep the summary only if the file did not change around the read.
                 if key is not None and record_key(store, task_id) == key:
-                    memo[task_id] = (key, summary)
-                else:
-                    memo.pop(task_id, None)
+                    memo[task_id] = (key, summary, need)
             route, facts, runs, age = summary
             if route is not None:
                 busy.setdefault(route, set()).add(task_id)
@@ -214,10 +474,12 @@ def _scan_pass(store, memo):
                 gw_agent[task_id] = facts
             for finished_route, identity in runs:
                 finished.setdefault(finished_route, set()).add(identity)
+            if need[1]:
+                needs.setdefault(need[0], set()).add(task_id)
     finally:
         if directory is not None:
             os.close(directory)
-    return keys, busy, gw_agent, finished, running
+    return keys, busy, gw_agent, finished, running, needs, unreadable
 
 
 def _unchanged(store, keys):
@@ -229,32 +491,43 @@ def _unchanged(store, keys):
 
 def _scan_records(store, memo):
     """(busy routes and their Task IDs, gw-agent facts by Task ID, finished-run
-    identities by route, pending, dispatching or outcome-unknown runs by Task ID)
-    over every Task of every PM session.
+    identities by route, pending, dispatching or outcome-unknown runs by Task ID,
+    Task IDs that need the PM by route) over every Task of every PM session.
 
     A pass counts only when no Task was added, removed or changed up to its
     final check, so a summary of a replaced record is never used. Raises when
     no pass is stable.
     """
     for _ in range(_SCAN_ATTEMPTS):
-        keys, busy, gw_agent, finished, running = _scan_pass(store, memo)
+        keys, busy, gw_agent, finished, running, needs, unreadable = _scan_pass(store, memo)
         if _unchanged(store, keys):
-            return busy, gw_agent, _route_runs(finished), running
+            return busy, gw_agent, _route_runs(finished), running, needs, unreadable
     raise OSError('Task records kept changing')
 
 
-def _runs(store, unreadable_records, rescan):
-    """The record scan, or None when any record cannot be read."""
+def _full_scan(store, rescan):
+    """The record scan with its unreadable Task IDs (the last element), or None.
+
+    A Task that cannot be read does not fail the scan: the other Tasks are still
+    judged. None only when the store itself cannot be scanned.
+    """
     try:
         state = store.__dict__.setdefault(_MEMO, {'records': {}})
-        if rescan or unreadable_records or 'scan' not in state:
+        if rescan or 'scan' not in state:
             state['scan'] = None
-            if not unreadable_records:
-                state['scan'] = _scan_records(store, state['records'])
+            state['scan'] = _scan_records(store, state['records'])
         return state['scan']
     except Exception:
         # Fail closed: _scan_records left state['scan'] as None.
         return None
+
+
+def _runs(store, unreadable_records, rescan):
+    """The record scan for the route view, or None when any record cannot be read."""
+    scan = _full_scan(store, rescan)
+    if scan is None or unreadable_records or scan[5]:
+        return None
+    return scan[:5]
 
 
 def _allowed_routes():
@@ -348,6 +621,23 @@ def observe_runs(store, *, unreadable_records=False, rescan=True):
     return _route_view(store, scan), runs
 
 
+def pm_needed(store, *, unreadable_records=False, rescan=False):
+    """{route: sorted Task IDs} of the Tasks that need a PM action, or None in doubt.
+
+    The map has an entry only for a route with such a Task. An unreadable Task
+    never hides the others: it is listed under ``UNATTRIBUTED``, a Task whose
+    route cannot be read too. None only when the store itself cannot be scanned
+    (a store that keeps changing): the caller must not read it as "no Task needs
+    the PM". ``unreadable_records`` (the caller's own validated scan found an
+    unreadable Task) does not stop the scan. ``rescan=False`` reuses this store
+    instance's last scan, like ``observe``. Writes nothing.
+    """
+    scan = _full_scan(store, rescan)
+    if scan is None:
+        return None
+    return {route: sorted(task_ids) for route, task_ids in sorted(scan[4].items())}
+
+
 def _live_assignments(store, now):
     """Route -> Task IDs of its live (ASSIGNED, unexpired) assignments."""
     # Imported here so this module does not join the inbox import cycle.
@@ -373,7 +663,7 @@ def _route_view(store, scan):
         return _view(unknown=DEVELOPER_ROUTES, error_code=POLICY_UNREADABLE)
     if scan is None:
         return _view(unknown=allowed, error_code=STORE_UNREADABLE)
-    busy, gw_agent, _finished, running = scan
+    busy, gw_agent, _finished, running, _needs = scan
     now = _now()
     stale_runs = _stale_runs(running, allowed, now)
     stale = [item['worker'] for item in stale_runs]

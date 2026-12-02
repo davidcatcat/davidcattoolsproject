@@ -645,12 +645,16 @@ class FailClosedTests(_Case):
                                 'error_code': STORE_CODE})
 
     def test_unreadable_task_of_another_session(self):
-        path = self.store.root / (self._record_pm(self.other_session) + '.json')
+        task_id = self._record_pm(self.other_session)
+        path = self.store.root / (task_id + '.json')
         os.chmod(path, 0o644)
         self.assert_store_doubt(self._view())
         inbox = self._read()
         self.assertEqual(inbox['status'], 'ATTENTION')
         self.assert_store_doubt(inbox['developer_routes'])
+        # #3195: the unreadable Task is shown as needing the PM, not hidden.
+        self.assertEqual(inbox['pm_needed'], [
+            {'worker': 'unattributed', 'task_ids': [task_id]}])
 
     def test_a_record_that_cannot_be_judged(self):
         for developer in ('not-an-object',
