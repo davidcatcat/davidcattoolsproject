@@ -21,7 +21,11 @@ Steps:
 3. With no live claim, ``gh pr update-branch N`` runs under the verified AI
    identity environment of ``ai_github_exec`` (the same way ``task_advance``
    runs ``gh`` for publish). The head is read with ``gh pr view`` before and
-   after the update.
+   after the update. All three ``gh`` calls name the trusted repository with
+   ``--repo`` (the slug from the trust config, as ``task_advance`` uses for
+   Actions logs), so the checkout the command is run from never selects the
+   repository. An unknown slug refuses with ``UPDATE_BRANCH_REPO_UNKNOWN``
+   before any ``gh`` call.
 
 One JSON line is printed. Codes:
 
@@ -31,6 +35,8 @@ One JSON line is printed. Codes:
   update yet); read the head again before reviewing.
 - ``UPDATE_BRANCH_REPAIR_IN_FLIGHT``, ``UPDATE_BRANCH_TASK_UNREADABLE``: refused
   before any ``gh`` call.
+- ``UPDATE_BRANCH_REPO_UNKNOWN``: the trusted repository slug is not usable;
+  refused before any ``gh`` call.
 - ``UPDATE_BRANCH_PR_INVALID``, ``UPDATE_BRANCH_HEAD_UNREADABLE``: refused
   before the update, because the PR number or its current head is not usable.
 - ``UPDATE_BRANCH_GH_FAILED``: ``gh pr update-branch`` failed; no new head is
@@ -63,7 +69,10 @@ HEAD_UNKNOWN_AFTER = 'UPDATE_BRANCH_HEAD_UNKNOWN_AFTER'
 OK = 'UPDATE_BRANCH_OK'
 HEAD_UNCHANGED = 'UPDATE_BRANCH_HEAD_UNCHANGED'
 
+REPO_UNKNOWN = 'UPDATE_BRANCH_REPO_UNKNOWN'
+
 _HEAD = re.compile(r'[0-9a-f]{40}')
+_SLUG = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 _GH_TIMEOUT_SECONDS = 60
 
 
@@ -134,11 +143,23 @@ def live_claims(store, pr):
                                            item['state']))
 
 
-def _read_head(gh_runner, pr):
+def _trusted_repo_slug():
+    """Return the trusted repository slug from the trust config, or None."""
+    try:
+        from . import task_completion
+        slug = task_completion._trusted_slug()
+    except Exception:
+        return None
+    if type(slug) is str and _SLUG.fullmatch(slug):
+        return slug
+    return None
+
+
+def _read_head(gh_runner, repo, pr):
     """Return the PR head SHA from ``gh pr view``, or None on any doubt."""
     try:
-        result = gh_runner(['pr', 'view', str(pr), '--json', 'headRefOid',
-                            '--jq', '.headRefOid'])
+        result = gh_runner(['pr', 'view', str(pr), '--repo', repo, '--json',
+                            'headRefOid', '--jq', '.headRefOid'])
     except Exception:
         return None
     if getattr(result, 'returncode', 1) != 0:
@@ -155,17 +176,17 @@ def _read_head(gh_runner, pr):
     return head if _HEAD.fullmatch(head) else None
 
 
-def _update_branch(gh_runner, pr):
+def _update_branch(gh_runner, repo, pr):
     """Run ``gh pr update-branch`` once; True only on a zero exit."""
     try:
-        result = gh_runner(['pr', 'update-branch', str(pr)])
+        result = gh_runner(['pr', 'update-branch', str(pr), '--repo', repo])
     except Exception:
         return False
     return getattr(result, 'returncode', 1) == 0
 
 
 def run_task_update_branch(args, *, store=None, gh_runner=None, stdout=None,
-                           environ=None, state_root=None):
+                           environ=None, state_root=None, repo_slug=None):
     """CLI entry for ``task update-branch``; returns the exit status."""
     pr = getattr(args, 'pr', None)
     try:
@@ -191,16 +212,20 @@ def run_task_update_branch(args, *, store=None, gh_runner=None, stdout=None,
     if in_flight:
         _print({'pr': pr, 'code': REPAIR_IN_FLIGHT, 'in_flight': in_flight}, stdout)
         return 1
+    repo = _trusted_repo_slug() if repo_slug is None else repo_slug
+    if type(repo) is not str or _SLUG.fullmatch(repo) is None:
+        _print({'pr': pr, 'code': REPO_UNKNOWN}, stdout)
+        return 1
     if gh_runner is None:
         gh_runner = _default_gh_runner
-    old_head = _read_head(gh_runner, pr)
+    old_head = _read_head(gh_runner, repo, pr)
     if old_head is None:
         _print({'pr': pr, 'code': HEAD_UNREADABLE}, stdout)
         return 1
-    if not _update_branch(gh_runner, pr):
+    if not _update_branch(gh_runner, repo, pr):
         _print({'pr': pr, 'old_head': old_head, 'new_head': None, 'code': GH_FAILED}, stdout)
         return 1
-    new_head = _read_head(gh_runner, pr)
+    new_head = _read_head(gh_runner, repo, pr)
     if new_head is None:
         _print({'pr': pr, 'old_head': old_head, 'new_head': None,
                 'code': HEAD_UNKNOWN_AFTER}, stdout)

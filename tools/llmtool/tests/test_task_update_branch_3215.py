@@ -28,6 +28,7 @@ from llmtool.errors import LLMToolError
 
 PR = 3215
 OTHER_PR = 3216
+REPO = 'example-owner/example-repo'
 PM_SESSION = 'pm-update-branch-fixture'
 OLD_HEAD = hashlib.sha1(b'update branch fixture old head').hexdigest()
 NEW_HEAD = hashlib.sha1(b'update branch fixture new head').hexdigest()
@@ -100,12 +101,12 @@ class FakeGh:
         return [call for call in self.calls if call[:2] == ['pr', 'update-branch']]
 
 
-def _run(store, gh, *, pr=PR, pm_session=PM_SESSION, environ=None):
+def _run(store, gh, *, pr=PR, pm_session=PM_SESSION, environ=None, repo_slug=REPO):
     out = io.StringIO()
     args = Namespace(pr=pr, pm_session=pm_session)
     status = task_update_branch.run_task_update_branch(
         args, store=store, gh_runner=gh, stdout=out,
-        environ={} if environ is None else environ)
+        environ={} if environ is None else environ, repo_slug=repo_slug)
     lines = out.getvalue().splitlines()
     return status, lines
 
@@ -165,7 +166,8 @@ class UpdateWithoutLiveClaimTests(unittest.TestCase):
         status, lines = _run(store, gh)
         self.assertEqual(status, 0)
         self.assertEqual(len(gh.update_calls()), 1)
-        self.assertEqual(gh.update_calls()[0], ['pr', 'update-branch', str(PR)])
+        self.assertEqual(gh.update_calls()[0],
+                         ['pr', 'update-branch', str(PR), '--repo', REPO])
         self.assertEqual(len(lines), 1)
         self.assertEqual(json.loads(lines[0]), {
             'pr': PR, 'old_head': OLD_HEAD, 'new_head': NEW_HEAD,
@@ -187,6 +189,43 @@ class UpdateWithoutLiveClaimTests(unittest.TestCase):
         result = json.loads(lines[0])
         self.assertEqual(result['code'], 'UPDATE_BRANCH_HEAD_UNCHANGED')
         self.assertEqual(result['old_head'], result['new_head'])
+
+
+class RepositoryBindingTests(unittest.TestCase):
+    def test_every_gh_call_names_the_trusted_repository(self):
+        gh = FakeGh()
+        status, _lines = _run(FakeStore({}), gh)
+        self.assertEqual(status, 0)
+        self.assertEqual(len(gh.calls), 3)
+        for call in gh.calls:
+            with self.subTest(call=call):
+                index = call.index('--repo')
+                self.assertEqual(call[index + 1], REPO)
+
+    def test_an_unknown_repository_refuses_without_gh(self):
+        for slug in ('', 'no-slash', 'a/b/c', 'bad slug/repo'):
+            with self.subTest(slug=slug):
+                gh = FakeGh()
+                status, lines = _run(FakeStore({}), gh, repo_slug=slug)
+                self.assertEqual(status, 1)
+                self.assertEqual(json.loads(lines[0]),
+                                 {'pr': PR, 'code': 'UPDATE_BRANCH_REPO_UNKNOWN'})
+                self.assertEqual(gh.calls, [])
+
+    def test_the_slug_comes_from_the_trust_config_when_not_injected(self):
+        gh = FakeGh()
+        with patch.object(task_update_branch, '_trusted_repo_slug', return_value=REPO):
+            status, _lines = _run(FakeStore({}), gh, repo_slug=None)
+        self.assertEqual(status, 0)
+        self.assertTrue(all(call[call.index('--repo') + 1] == REPO for call in gh.calls))
+
+    def test_an_unreadable_trust_config_refuses_without_gh(self):
+        gh = FakeGh()
+        with patch.object(task_update_branch, '_trusted_repo_slug', return_value=None):
+            status, lines = _run(FakeStore({}), gh, repo_slug=None)
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(lines[0])['code'], 'UPDATE_BRANCH_REPO_UNKNOWN')
+        self.assertEqual(gh.calls, [])
 
 
 class UnreadableTaskTests(unittest.TestCase):
