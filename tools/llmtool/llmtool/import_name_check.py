@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import ast
 
-from .main_incident_graph import (module_name, parse,
+from .main_incident_graph import (module_name, is_package, parse,
                                   defined_names, used_names)
 
 _TRY = tuple(kind for kind in (ast.Try, getattr(ast, 'TryStar', None)) if kind is not None)
@@ -91,24 +91,6 @@ def _has_module_level_star_import(tree):
     return False
 
 
-def _bound_names(node):
-    """Name targets bound by one assignment statement, or an empty tuple."""
-    if isinstance(node, ast.Assign):
-        targets = node.targets
-    elif isinstance(node, ast.AnnAssign):
-        targets = [node.target]
-    else:
-        return ()
-    out = []
-    for target in targets:
-        if isinstance(target, ast.Name):
-            out.append(target.id)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            out.extend(item.id for item in target.elts
-                       if isinstance(item, ast.Name))
-    return tuple(out)
-
-
 _COMP_NODES = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
 
@@ -123,11 +105,11 @@ def _has_module_level_getattr_hook(tree):
     """
     if tree is None:
         return True
+    if '__getattr__' in _scope_bindings(tree.body):
+        return True
     for node in _module_level_nodes(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
                              ast.ClassDef)):
-            if node.name == '__getattr__':
-                return True
             continue
         if isinstance(node, ast.Import):
             if any((alias.asname or alias.name.split('.')[0]) == '__getattr__'
@@ -139,8 +121,6 @@ def _has_module_level_getattr_hook(tree):
                    for alias in node.names if alias.name != '*'):
                 return True
             continue
-        if '__getattr__' in _bound_names(node):
-            return True
         for sub in ast.walk(node):
             if not isinstance(sub, ast.Call):
                 continue
@@ -256,72 +236,110 @@ def _scope_bindings(nodes):
     return out
 
 
-def _imported_local_names(tree):
-    """Return local names bound by ``import`` or ``from ... import`` in tree."""
-    names = set()
+def _relative_base(module, package, level):
+    """Return the package base for a relative import, '' for absolute, or None."""
+    if not level:
+        return ''
+    if module is None:
+        return None
+    parts = module.split('.') if package else module.split('.')[:-1]
+    keep = len(parts) - (level - 1)
+    if keep < 1:
+        return None
+    return '.'.join(parts[:keep])
+
+
+def _import_aliases(tree, path):
+    """Map imported local names in tree to the dotted module bases they bind."""
+    module, package = module_name(path), is_package(path)
+    aliases = {}
+
+    def bind(name, target):
+        aliases.setdefault(name, set()).add(target)
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                names.add(alias.asname or alias.name.split('.')[0])
+                top = alias.name.split('.')[0]
+                bind(alias.asname or top,
+                     alias.name if alias.asname else top)
         elif isinstance(node, ast.ImportFrom):
+            base = _relative_base(module, package, node.level)
+            target = '.'.join(part for part in (base or '', node.module or '')
+                              if part)
+            if base is None or not target:
+                continue
             for alias in node.names:
                 if alias.name != '*':
-                    names.add(alias.asname or alias.name)
-    return names
+                    bind(alias.asname or alias.name,
+                         target + '.' + alias.name)
+    return aliases
 
 
-def _walk_attr_shadowing(node, shadowed, imported, shadowed_attrs,
-                         unshadowed_attrs):
+def _attr_chain(node):
+    """Return ['a', 'b', 'c'] for a.b.c, or None when not rooted at a Name."""
+    attrs = []
+    while isinstance(node, ast.Attribute):
+        attrs.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return [node.id] + attrs[::-1]
+
+
+def _walk_attr_shadowing(node, shadowed, aliases, shadowed_reads,
+                         unshadowed_reads):
     """Classify attribute reads on imported aliases as shadowed or unshadowed."""
     if isinstance(node, ast.Attribute):
-        cur = node.value
-        while isinstance(cur, ast.Attribute):
-            cur = cur.value
-        if isinstance(cur, ast.Name) and cur.id in imported:
-            if cur.id in shadowed:
-                shadowed_attrs.add(node.attr)
-            else:
-                unshadowed_attrs.add(node.attr)
+        chain = _attr_chain(node)
+        if chain and chain[0] in aliases:
+            target_reads = (shadowed_reads if chain[0] in shadowed
+                            else unshadowed_reads)
+            for base in aliases[chain[0]]:
+                dotted = '.'.join([base] + chain[1:])
+                used_module, _, attr_name = dotted.rpartition('.')
+                if used_module:
+                    target_reads.add((used_module, attr_name))
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         for child in node.decorator_list:
-            _walk_attr_shadowing(child, shadowed, imported,
-                                 shadowed_attrs, unshadowed_attrs)
+            _walk_attr_shadowing(child, shadowed, aliases,
+                                 shadowed_reads, unshadowed_reads)
         if node.returns is not None:
-            _walk_attr_shadowing(node.returns, shadowed, imported,
-                                 shadowed_attrs, unshadowed_attrs)
+            _walk_attr_shadowing(node.returns, shadowed, aliases,
+                                 shadowed_reads, unshadowed_reads)
         for child in (*node.args.defaults, *node.args.kw_defaults):
             if child is not None:
-                _walk_attr_shadowing(child, shadowed, imported,
-                                     shadowed_attrs, unshadowed_attrs)
+                _walk_attr_shadowing(child, shadowed, aliases,
+                                     shadowed_reads, unshadowed_reads)
         inner = shadowed | _arg_names(node.args) | _scope_bindings(node.body)
         for stmt in node.body:
-            _walk_attr_shadowing(stmt, inner, imported,
-                                 shadowed_attrs, unshadowed_attrs)
+            _walk_attr_shadowing(stmt, inner, aliases,
+                                 shadowed_reads, unshadowed_reads)
         return
     if isinstance(node, ast.Lambda):
         for child in (*node.args.defaults, *node.args.kw_defaults):
             if child is not None:
-                _walk_attr_shadowing(child, shadowed, imported,
-                                     shadowed_attrs, unshadowed_attrs)
+                _walk_attr_shadowing(child, shadowed, aliases,
+                                     shadowed_reads, unshadowed_reads)
         inner = shadowed | _arg_names(node.args) | _scope_bindings([node.body])
-        _walk_attr_shadowing(node.body, inner, imported,
-                             shadowed_attrs, unshadowed_attrs)
+        _walk_attr_shadowing(node.body, inner, aliases,
+                             shadowed_reads, unshadowed_reads)
         return
     if isinstance(node, ast.ClassDef):
         for child in (*node.decorator_list, *node.bases):
-            _walk_attr_shadowing(child, shadowed, imported,
-                                 shadowed_attrs, unshadowed_attrs)
+            _walk_attr_shadowing(child, shadowed, aliases,
+                                 shadowed_reads, unshadowed_reads)
         for kw in node.keywords:
-            _walk_attr_shadowing(kw.value, shadowed, imported,
-                                 shadowed_attrs, unshadowed_attrs)
+            _walk_attr_shadowing(kw.value, shadowed, aliases,
+                                 shadowed_reads, unshadowed_reads)
         inner = shadowed | _scope_bindings(node.body)
         for stmt in node.body:
-            _walk_attr_shadowing(stmt, inner, imported,
-                                 shadowed_attrs, unshadowed_attrs)
+            _walk_attr_shadowing(stmt, inner, aliases,
+                                 shadowed_reads, unshadowed_reads)
         return
     if isinstance(node, _COMP_NODES):
-        _walk_attr_shadowing(node.generators[0].iter, shadowed, imported,
-                             shadowed_attrs, unshadowed_attrs)
+        _walk_attr_shadowing(node.generators[0].iter, shadowed, aliases,
+                             shadowed_reads, unshadowed_reads)
         comp_bindings = set()
         for gen in node.generators:
             _collect_target_names(gen.target, comp_bindings)
@@ -329,15 +347,15 @@ def _walk_attr_shadowing(node, shadowed, imported, shadowed_attrs,
         for child in ast.iter_child_nodes(node):
             if child is node.generators[0]:
                 for if_node in child.ifs:
-                    _walk_attr_shadowing(if_node, inner, imported,
-                                         shadowed_attrs, unshadowed_attrs)
+                    _walk_attr_shadowing(if_node, inner, aliases,
+                                         shadowed_reads, unshadowed_reads)
             else:
-                _walk_attr_shadowing(child, inner, imported,
-                                     shadowed_attrs, unshadowed_attrs)
+                _walk_attr_shadowing(child, inner, aliases,
+                                     shadowed_reads, unshadowed_reads)
         return
     for child in ast.iter_child_nodes(node):
-        _walk_attr_shadowing(child, shadowed, imported,
-                             shadowed_attrs, unshadowed_attrs)
+        _walk_attr_shadowing(child, shadowed, aliases,
+                             shadowed_reads, unshadowed_reads)
 
 
 def _from_imported_match(tree, module, name):
@@ -356,23 +374,23 @@ def _from_imported_match(tree, module, name):
     return False
 
 
-def _filter_shadowed_alias_reads(tree, used):
+def _filter_shadowed_alias_reads(tree, path, used):
     """Exclude attribute reads on imported aliases rebound in their scope."""
-    imported = _imported_local_names(tree)
-    if not imported:
+    aliases = _import_aliases(tree, path)
+    if not aliases:
         return used
     module_shadowed = _scope_bindings(tree.body)
-    shadowed_attrs, unshadowed_attrs = set(), set()
+    shadowed_reads, unshadowed_reads = set(), set()
     for stmt in tree.body:
-        _walk_attr_shadowing(stmt, module_shadowed, imported,
-                             shadowed_attrs, unshadowed_attrs)
-    if not shadowed_attrs:
+        _walk_attr_shadowing(stmt, module_shadowed, aliases,
+                             shadowed_reads, unshadowed_reads)
+    if not shadowed_reads:
         return used
     return {
         (module, name)
         for module, name in used
-        if not (name in shadowed_attrs
-                and name not in unshadowed_attrs
+        if not ((module, name) in shadowed_reads
+                and (module, name) not in unshadowed_reads
                 and not _from_imported_match(tree, module, name))
     }
 
@@ -426,7 +444,7 @@ def check_import_names(files):
             continue
         importer_tree = parse(files[path], path)
         if importer_tree is not None:
-            used = _filter_shadowed_alias_reads(importer_tree, used)
+            used = _filter_shadowed_alias_reads(importer_tree, path, used)
         for module, name in sorted(used):
             if name == '*' or suppressed.get(module):
                 continue

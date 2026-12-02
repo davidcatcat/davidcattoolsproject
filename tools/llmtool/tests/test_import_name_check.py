@@ -191,6 +191,26 @@ class ConservativeCasesTest(unittest.TestCase):
         }
         self.assertEqual(check_import_names(files)['findings'], [])
 
+    def test_named_expr_getattr_hook_suppresses(self):
+        files = {
+            'tools/llmtool/llmtool/target.py':
+                '(__getattr__ := lambda name: name)\n',
+            'tools/llmtool/llmtool/uses_walrus_hook.py': self._importer(),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [])
+
+    def test_named_expr_getattr_only_inside_function_is_not_a_hook(self):
+        files = {
+            'tools/llmtool/llmtool/target.py':
+                ('def wrapper():\n'
+                 '    return (__getattr__ := lambda name: name)\n'),
+            'tools/llmtool/llmtool/uses_non_hook_walrus.py': self._importer(),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [
+            ('tools/llmtool/llmtool/uses_non_hook_walrus.py',
+             'llmtool.target', 'gone'),
+        ])
+
 
 class ShadowedAliasTest(unittest.TestCase):
     def test_rebound_module_alias_attribute_read_is_not_reported(self):
@@ -234,6 +254,39 @@ class ShadowedAliasTest(unittest.TestCase):
         }
         self.assertEqual(check_import_names(files)['findings'], [
             ('tools/llmtool/llmtool/importer.py', 'llmtool.target', 'gone'),
+        ])
+
+    def test_unshadowed_read_on_other_alias_does_not_unfilter_shadowed_read(
+            self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'def kept():\n    return 1\n',
+            'tools/llmtool/llmtool/other.py': 'local_only = 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target as t\n'
+                'import llmtool.other as u\n\n'
+                'def f(t):\n'
+                '    return t.local_only\n\n'
+                'x = u.local_only\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [])
+
+    def test_unshadowed_read_on_other_alias_still_reports_its_own_missing(
+            self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'def kept():\n    return 1\n',
+            'tools/llmtool/llmtool/other.py': 'def other_kept():\n    return 2\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target as t\n'
+                'import llmtool.other as u\n\n'
+                'def f(t):\n'
+                '    return t.local_only\n\n'
+                'x = u.local_only\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [
+            ('tools/llmtool/llmtool/importer.py', 'llmtool.other',
+             'local_only'),
         ])
 
 
