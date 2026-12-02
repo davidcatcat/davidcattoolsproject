@@ -1412,13 +1412,10 @@ _AGY_VERDICT_KEYS = frozenset(('task_id', 'run_id', 'head', 'verdict', 'review')
 _AGY_EXTRACT_MAX_ATTEMPTS = 256
 
 
-def _extract_agy_verdict_object(response):
-    """#3240: return the one candidate verdict object inside ``response``.
+def _agy_verdict_candidates(response):
+    """#3240: return every candidate verdict object inside ``response``.
 
-    A candidate is a JSON object that holds every required binding key. Prose
-    and fenced blocks around it are ignored. No candidate refuses with
-    VERDICT_NOT_JSON; more than one refuses with VERDICT_AMBIGUOUS. The result
-    is only a candidate: the caller still checks fields, binding and review text.
+    A candidate is a JSON object that holds every required binding key.
     """
     decoder = json.JSONDecoder(object_pairs_hook=_unique_json_object)
     candidates = []
@@ -1436,6 +1433,17 @@ def _extract_agy_verdict_object(response):
         if type(value) is dict and _AGY_VERDICT_KEYS <= set(value):
             candidates.append(value)
         position = response.find('{', end)
+    return candidates
+
+
+def _extract_agy_verdict_object(response):
+    """#3240: return the one candidate verdict object inside ``response``.
+
+    Prose and fenced blocks around it are ignored. No candidate refuses with
+    VERDICT_NOT_JSON; more than one refuses with VERDICT_AMBIGUOUS. The result
+    is only a candidate: the caller still checks fields, binding and review text.
+    """
+    candidates = _agy_verdict_candidates(response)
     if not candidates:
         _refuse('REVIEW_NOT_POSTED', reason='VERDICT_NOT_JSON')
     if len(candidates) > 1:
@@ -1475,7 +1483,12 @@ def _parse_agy_review(raw, *, task, head, version=1):
         # holds exactly one candidate verdict object among extra prose or a
         # fenced block; every field and binding check below still applies.
         verdict = _extract_agy_verdict_object(response)
-    binding = task.get('task_binding')
+    else:
+        if type(verdict) is not dict and len(_agy_verdict_candidates(response)) > 1:
+            # A whole-reply JSON value (for example an array) that holds more
+            # than one candidate verdict object is ambiguous, not wrong fields.
+            _refuse('REVIEW_NOT_POSTED', reason='VERDICT_AMBIGUOUS')
+    binding =task.get('task_binding')
     if type(binding) is not dict:
         _refuse('REVIEW_PROMPT_BINDING_MISSING')
     task_id = task.get('task_id')

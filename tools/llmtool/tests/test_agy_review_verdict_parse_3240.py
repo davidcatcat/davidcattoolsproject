@@ -73,6 +73,14 @@ class AgyVerdictExtractionTests(unittest.TestCase):
                     + _verdict_json(verdict='FAIL'))
         self.assertEqual(self._reason(response), 'VERDICT_AMBIGUOUS')
 
+    def test_json_array_with_two_candidate_objects_is_ambiguous(self):
+        response = '[' + _verdict_json() + ', ' + _verdict_json(verdict='FAIL') + ']'
+        self.assertEqual(self._reason(response), 'VERDICT_AMBIGUOUS')
+
+    def test_json_array_with_one_candidate_object_keeps_wrong_fields_refusal(self):
+        self.assertEqual(self._reason('[' + _verdict_json() + ']'),
+                         'VERDICT_WRONG_FIELDS')
+
     def test_reasons_are_distinct_and_recorded_as_claim_reasons(self):
         reasons = {self._reason(''), self._reason('plain words'),
                    self._reason(_verdict_json() + ' ' + _verdict_json())}
