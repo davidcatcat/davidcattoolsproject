@@ -109,6 +109,9 @@ def _bound_names(node):
     return tuple(out)
 
 
+_COMP_NODES = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
 def _has_module_level_getattr_hook(tree):
     """True when the module has a module-level ``getattr`` hook.
 
@@ -126,6 +129,16 @@ def _has_module_level_getattr_hook(tree):
             if node.name == '__getattr__':
                 return True
             continue
+        if isinstance(node, ast.Import):
+            if any((alias.asname or alias.name.split('.')[0]) == '__getattr__'
+                   for alias in node.names):
+                return True
+            continue
+        if isinstance(node, ast.ImportFrom):
+            if any((alias.asname or alias.name) == '__getattr__'
+                   for alias in node.names if alias.name != '*'):
+                return True
+            continue
         if '__getattr__' in _bound_names(node):
             return True
         for sub in ast.walk(node):
@@ -137,6 +150,231 @@ def _has_module_level_getattr_hook(tree):
             if isinstance(func, ast.Attribute) and func.attr == 'getattr':
                 return True
     return False
+
+
+def _collect_target_names(target, out):
+    """Collect simple identifier names bound by an assignment/for/with target."""
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for item in target.elts:
+            _collect_target_names(item, out)
+    elif isinstance(target, ast.Starred):
+        _collect_target_names(target.value, out)
+
+
+def _collect_pattern_names(pattern, out):
+    """Collect identifier names bound by a structural match pattern."""
+    if pattern is None:
+        return
+    if isinstance(pattern, (ast.MatchAs, ast.MatchStar)):
+        if pattern.name:
+            out.add(pattern.name)
+        if isinstance(pattern, ast.MatchAs):
+            _collect_pattern_names(pattern.pattern, out)
+    elif isinstance(pattern, (ast.MatchSequence, ast.MatchOr)):
+        for sub in pattern.patterns:
+            _collect_pattern_names(sub, out)
+    elif isinstance(pattern, ast.MatchMapping):
+        for sub in pattern.patterns:
+            _collect_pattern_names(sub, out)
+        if pattern.rest:
+            out.add(pattern.rest)
+    elif isinstance(pattern, ast.MatchClass):
+        for sub in pattern.patterns:
+            _collect_pattern_names(sub, out)
+        for sub in pattern.kwd_patterns:
+            _collect_pattern_names(sub, out)
+
+
+def _arg_names(args):
+    """Return parameter names bound by a function or lambda signature."""
+    out = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    if args.vararg:
+        out.add(args.vararg.arg)
+    if args.kwarg:
+        out.add(args.kwarg.arg)
+    return out
+
+
+def _scope_bindings(nodes):
+    """Return non-import names bound directly in the current scope."""
+    out = set()
+
+    def scan(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            out.add(node.name)
+            for child in node.decorator_list:
+                scan(child)
+            if node.returns is not None:
+                scan(node.returns)
+            for child in (*node.args.defaults, *node.args.kw_defaults):
+                if child is not None:
+                    scan(child)
+            return
+        if isinstance(node, ast.ClassDef):
+            out.add(node.name)
+            for child in (*node.decorator_list, *node.bases):
+                scan(child)
+            for kw in node.keywords:
+                scan(kw.value)
+            return
+        if isinstance(node, ast.Lambda):
+            for child in (*node.args.defaults, *node.args.kw_defaults):
+                if child is not None:
+                    scan(child)
+            return
+        if isinstance(node, _COMP_NODES):
+            scan(node.generators[0].iter)
+            return
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                _collect_target_names(target, out)
+        elif isinstance(node, ast.AnnAssign):
+            _collect_target_names(node.target, out)
+        elif isinstance(node, ast.AugAssign):
+            _collect_target_names(node.target, out)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            _collect_target_names(node.target, out)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    _collect_target_names(item.optional_vars, out)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name:
+                out.add(node.name)
+        elif isinstance(node, ast.NamedExpr):
+            _collect_target_names(node.target, out)
+        elif _MATCH is not None and isinstance(node, _MATCH):
+            for case in node.cases:
+                _collect_pattern_names(case.pattern, out)
+        for child in ast.iter_child_nodes(node):
+            scan(child)
+
+    for item in nodes:
+        scan(item)
+    return out
+
+
+def _imported_local_names(tree):
+    """Return local names bound by ``import`` or ``from ... import`` in tree."""
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split('.')[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != '*':
+                    names.add(alias.asname or alias.name)
+    return names
+
+
+def _walk_attr_shadowing(node, shadowed, imported, shadowed_attrs,
+                         unshadowed_attrs):
+    """Classify attribute reads on imported aliases as shadowed or unshadowed."""
+    if isinstance(node, ast.Attribute):
+        cur = node.value
+        while isinstance(cur, ast.Attribute):
+            cur = cur.value
+        if isinstance(cur, ast.Name) and cur.id in imported:
+            if cur.id in shadowed:
+                shadowed_attrs.add(node.attr)
+            else:
+                unshadowed_attrs.add(node.attr)
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for child in node.decorator_list:
+            _walk_attr_shadowing(child, shadowed, imported,
+                                 shadowed_attrs, unshadowed_attrs)
+        if node.returns is not None:
+            _walk_attr_shadowing(node.returns, shadowed, imported,
+                                 shadowed_attrs, unshadowed_attrs)
+        for child in (*node.args.defaults, *node.args.kw_defaults):
+            if child is not None:
+                _walk_attr_shadowing(child, shadowed, imported,
+                                     shadowed_attrs, unshadowed_attrs)
+        inner = shadowed | _arg_names(node.args) | _scope_bindings(node.body)
+        for stmt in node.body:
+            _walk_attr_shadowing(stmt, inner, imported,
+                                 shadowed_attrs, unshadowed_attrs)
+        return
+    if isinstance(node, ast.Lambda):
+        for child in (*node.args.defaults, *node.args.kw_defaults):
+            if child is not None:
+                _walk_attr_shadowing(child, shadowed, imported,
+                                     shadowed_attrs, unshadowed_attrs)
+        inner = shadowed | _arg_names(node.args) | _scope_bindings([node.body])
+        _walk_attr_shadowing(node.body, inner, imported,
+                             shadowed_attrs, unshadowed_attrs)
+        return
+    if isinstance(node, ast.ClassDef):
+        for child in (*node.decorator_list, *node.bases):
+            _walk_attr_shadowing(child, shadowed, imported,
+                                 shadowed_attrs, unshadowed_attrs)
+        for kw in node.keywords:
+            _walk_attr_shadowing(kw.value, shadowed, imported,
+                                 shadowed_attrs, unshadowed_attrs)
+        inner = shadowed | _scope_bindings(node.body)
+        for stmt in node.body:
+            _walk_attr_shadowing(stmt, inner, imported,
+                                 shadowed_attrs, unshadowed_attrs)
+        return
+    if isinstance(node, _COMP_NODES):
+        _walk_attr_shadowing(node.generators[0].iter, shadowed, imported,
+                             shadowed_attrs, unshadowed_attrs)
+        comp_bindings = set()
+        for gen in node.generators:
+            _collect_target_names(gen.target, comp_bindings)
+        inner = shadowed | comp_bindings
+        for child in ast.iter_child_nodes(node):
+            if child is node.generators[0]:
+                for if_node in child.ifs:
+                    _walk_attr_shadowing(if_node, inner, imported,
+                                         shadowed_attrs, unshadowed_attrs)
+            else:
+                _walk_attr_shadowing(child, inner, imported,
+                                     shadowed_attrs, unshadowed_attrs)
+        return
+    for child in ast.iter_child_nodes(node):
+        _walk_attr_shadowing(child, shadowed, imported,
+                             shadowed_attrs, unshadowed_attrs)
+
+
+def _from_imported_match(tree, module, name):
+    """True when (module, name) is explicitly imported by an ImportFrom in tree."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        if not any(alias.name == name for alias in node.names):
+            continue
+        if node.level == 0:
+            if node.module == module:
+                return True
+        elif not node.module or module == node.module \
+                or module.endswith('.' + node.module):
+            return True
+    return False
+
+
+def _filter_shadowed_alias_reads(tree, used):
+    """Exclude attribute reads on imported aliases rebound in their scope."""
+    imported = _imported_local_names(tree)
+    if not imported:
+        return used
+    module_shadowed = _scope_bindings(tree.body)
+    shadowed_attrs, unshadowed_attrs = set(), set()
+    for stmt in tree.body:
+        _walk_attr_shadowing(stmt, module_shadowed, imported,
+                             shadowed_attrs, unshadowed_attrs)
+    if not shadowed_attrs:
+        return used
+    return {
+        (module, name)
+        for module, name in used
+        if not (name in shadowed_attrs
+                and name not in unshadowed_attrs
+                and not _from_imported_match(tree, module, name))
+    }
 
 
 def check_import_names(files):
@@ -171,12 +409,14 @@ def check_import_names(files):
         if tree is None:
             suppressed[module] = True  # Target does not parse.
             continue
-        if _has_module_level_star_import(tree) \
+        target_defined = defined_names(files[target_path]) or set()
+        if '__getattr__' in target_defined \
+                or _has_module_level_star_import(tree) \
                 or _has_module_level_getattr_hook(tree):
             suppressed[module] = True  # A name may be bound dynamically.
             continue
         suppressed[module] = False
-        defined[module] = defined_names(files[target_path]) or set()
+        defined[module] = target_defined
     findings = []
     for path in sorted(str_paths):
         if path in unparsable_set:
@@ -184,6 +424,9 @@ def check_import_names(files):
         used = used_names(path, files[path])
         if used is None:
             continue
+        importer_tree = parse(files[path], path)
+        if importer_tree is not None:
+            used = _filter_shadowed_alias_reads(importer_tree, used)
         for module, name in sorted(used):
             if name == '*' or suppressed.get(module):
                 continue

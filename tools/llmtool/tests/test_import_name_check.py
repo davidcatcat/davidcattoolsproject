@@ -171,6 +171,71 @@ class ConservativeCasesTest(unittest.TestCase):
         }
         self.assertEqual(check_import_names(files)['findings'], [])
 
+    def test_imported_module_level_getattr_hook_suppresses(self):
+        files = {
+            'tools/llmtool/llmtool/hook_provider.py':
+                'def __getattr__(name):\n    return name\n',
+            'tools/llmtool/llmtool/target.py':
+                'from llmtool.hook_provider import __getattr__\n',
+            'tools/llmtool/llmtool/uses_imported_hook.py': self._importer(),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [])
+
+    def test_aliased_imported_getattr_hook_suppresses(self):
+        files = {
+            'tools/llmtool/llmtool/hook_provider.py':
+                'def lookup(name):\n    return name\n',
+            'tools/llmtool/llmtool/target.py':
+                'from llmtool.hook_provider import lookup as __getattr__\n',
+            'tools/llmtool/llmtool/uses_aliased_hook.py': self._importer(),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [])
+
+
+class ShadowedAliasTest(unittest.TestCase):
+    def test_rebound_module_alias_attribute_read_is_not_reported(self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'def kept():\n    return 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target as t\n\n'
+                'class LocalObj:\n'
+                '    local_only = 1\n\n'
+                't = LocalObj()\n'
+                'x = t.local_only\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [])
+
+    def test_shadowed_parameter_does_not_suppress_unshadowed_read(self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'def kept():\n    return 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target as t\n\n'
+                'def f(t):\n'
+                '    return t.local_only\n\n'
+                'def g():\n'
+                '    return t.gone\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [
+            ('tools/llmtool/llmtool/importer.py', 'llmtool.target', 'gone'),
+        ])
+
+    def test_rebound_alias_still_reports_direct_from_import(self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'def kept():\n    return 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'from llmtool.target import gone\n'
+                'import llmtool.target as t\n\n'
+                't = object()\n'
+                'x = t.local_only\n'
+                'y = gone\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [
+            ('tools/llmtool/llmtool/importer.py', 'llmtool.target', 'gone'),
+        ])
+
 
 class UnparsableImporterTest(unittest.TestCase):
     def test_unparsable_importer_is_listed_not_reported(self):
