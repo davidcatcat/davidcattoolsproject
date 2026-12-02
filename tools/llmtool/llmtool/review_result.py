@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 
-from . import review_inline, task_completion
+from . import review_inline, review_session_stop, task_completion
 from .errors import LLMToolError
 
 
@@ -654,6 +654,10 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
                          common_dir=None, kind='formal', config_dir=None):
     """Classify the latest claim-bound verdict and persist one idempotent event.
 
+    #2962: once the event is recorded for a DISPATCHED (or just settled) claim,
+    the claim's claude-reviewer background session is stopped. The returned
+    ``reviewer_session_stop`` metadata never changes the verdict or the result.
+
     #1909 item 2: an UNKNOWN claim that would settle needs its Reviewer D6
     to bind the claim's native session (registry under ``common_dir``).
 
@@ -767,4 +771,13 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
                                 inline_io=inline_io, github_get=github_get)
         if counts is not None:
             output['inline_copies'] = counts
+    # #2962: last, after every recording step. A pending claim stops nothing;
+    # a rerun tries the stop again.
+    if claim.get('state') == 'DISPATCHED' or settle:
+        stopped = review_session_stop.stop_reviewer_session(
+            claim, config_dir=config_dir,
+            resolve_common_dir=lambda: (_default_common_dir() if common_dir is None
+                                        else common_dir))
+        if stopped is not None:
+            output['reviewer_session_stop'] = stopped
     return output
