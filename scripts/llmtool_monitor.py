@@ -38,6 +38,12 @@ Stuck alerts use only local Task id, request, developer executor task id/state,
 remote-test receipts/outcomes, live office rows, registry details, and already-read
 CI runs and branch PRs.
 
+The Owner is also shown when a requirement was finally abandoned (a ROOT in
+FAILED_FINAL) or an old Task was marked unrecoverable and continued by a
+successor, from existing Task fields only. Those rows stay until the PM clears
+them on the Owner's request with --clear-abandoned; the only thing the monitor
+ever writes is that clear marker, in its own state file.
+
 Also lists the other members of every observed agent process group, plus their
 descendants, including zombies (state Z). A lingering member after its leader
 exited is exactly what makes llmtool report CLEANUP_UNKNOWN. The Claude desktop
@@ -1012,6 +1018,7 @@ class Monitor:
         self.stuck_records = None
         self.waiting_records = None   # (WaitingRecord list, shortfall) of the last good read
         self.waiting_hours = WAITING_NOTIFY_HOURS
+        self.abandoned_records = None   # (AbandonRow list, shortfall) of the last good read
         self.version = monitor_version()   # the code this process loaded
         self.digest = script_digest()
         self.stale = False   # the file on disk changed since start: a restart is needed
@@ -1203,6 +1210,10 @@ class Monitor:
                 try:
                     self.waiting_records = waiting_records()
                     self.waiting_hours = waiting_notify_hours()
+                except Exception:  # optional local evidence; preserve the last good snapshot
+                    pass
+                try:
+                    self.abandoned_records = abandoned_records()
                 except Exception:  # optional local evidence; preserve the last good snapshot
                     pass
                 try:
@@ -7819,6 +7830,487 @@ def waiting_notify_hours(path: str | None = None) -> int:
     return value if type(value) is int and 0 <= value <= 1000 else WAITING_NOTIFY_HOURS
 
 
+# ------------------------------------------------- abandoned work (#2367)
+# Owner decision (#2367, comment 6989305752): the monitor shows the Owner when a
+# requirement was finally abandoned, and when an old Task was marked
+# unrecoverable and continued by a successor. Rows come only from existing
+# TaskStore fields (lineage and abandonment, `continues`); nothing is added to
+# the store. A final abandonment is inferred from the ROOT lineage state
+# FAILED_FINAL. Normally CLOSED work shows nothing. A row stays until the PM
+# clears it on the Owner's request (`--clear-abandoned`); the clear marker is
+# the monitor's own local state file, never a Task field.
+ABANDON_REUSE = 30.0            # seconds a complete folder read is reused
+ABANDON_BUDGET = 16 << 20       # bytes of new or changed Task files read per call
+ABANDON_NAMES = 20000           # Task files looked at per call
+ABANDON_PARTIAL = "task 檔案尚未全部讀過"
+ABANDON_UNREAD = "有 task 檔案無法讀取"
+ABANDON_UNREADABLE = "task 目錄無法讀取，放棄紀錄未確認"
+ABANDON_CLEARED_UNREADABLE = "清除紀錄檔無法讀取，已清除的列可能再次出現"
+ABANDON_NO_REASON = "未記錄原因"
+ABANDON_REASON_SHOWN = 80
+ABANDON_CLEARED_FILE = os.path.expanduser("~/.local/state/llmtool/monitor-abandoned-cleared.json")
+ABANDON_CLEARED_READ = 1 << 20
+ABANDON_CLEARED_MAX = 4096
+ABANDON_KEY = re.compile(r"^(?:final|abandoned):[0-9a-f]{32}$")
+ABANDON_ID = re.compile(r"^[0-9a-f]{32}$")
+ABANDON_ARG = re.compile(r"^[A-Za-z0-9:_-]{1,70}$")
+_ABANDON_REPLAN_ENDS = ("CLOSED", "DROPPED", "STOPPED", "FAILED_FINAL")
+# End states that can be the cause of a final abandonment. A STOPPED member
+# that no replan or replacement covers counts as a failure (review #2985 v3 F1).
+_ABANDON_TERMINAL_STATES = ("DROPPED", "STOPPED", "FAILED_FINAL")
+# root -> (checked, complete, {name: (file key, fact or None)}, problem,
+#          cursor: last name a pass in progress has dealt with, unread shortfall of that pass)
+_abandon_cache: dict = {}
+_abandon_lock = threading.Lock()
+
+
+@dataclass(frozen=True)
+class AbandonFact:
+    """The few bounded fields of one Task record that can explain an abandonment."""
+    task: str
+    created: float = 0.0
+    continues: str = ""          # the predecessor Task this one continues, or ""
+    kind: str = ""               # lineage kind kept for the rules below, or ""
+    lineage_id: str = ""
+    state: str = ""
+    replaces: tuple = ()
+    reason: str | None = None    # the lineage reason, screened only when shown
+    at: float = 0.0              # the lineage recorded_at
+    abandon_reason: str | None = None
+    abandon_at: float = 0.0
+
+
+@dataclass(frozen=True)
+class AbandonRow:
+    key: str       # "final:<root id>" or "abandoned:<task id>", full 32-hex ids
+    kind: str      # "final" or "abandoned"
+    task: str      # ROOT (final) or abandoned Task (abandoned), 8 characters
+    other: str     # terminal lineage member (final) or successor (abandoned), 8 characters
+    reason: str    # raw; screened when shown
+    at: float      # epoch seconds; 0 when unknown
+
+    @property
+    def short(self) -> str:
+        return f"{self.kind}:{self.task}"
+
+
+def _abandon_id(value) -> bool:
+    return type(value) is str and ABANDON_ID.fullmatch(value) is not None
+
+
+def _abandon_fact(record) -> AbandonFact | None:
+    """The fact one record contributes, or None when it explains nothing.
+
+    Kept: a ROOT that ended FAILED_FINAL, the children and replans that ended
+    DROPPED, STOPPED or FAILED_FINAL (an uncovered STOPPED child can be the
+    cause of a FAILED_FINAL ROOT; review #2985 v4 F1) (and a replan in any end state, because
+    it supersedes the Tasks it replaces), an abandoned Task, and a Task that
+    continues another. Everything else (the usual OPEN and CLOSED work) keeps
+    nothing."""
+    if type(record) is not dict:
+        return None
+    task = record.get("task_id")
+    if not _abandon_id(task):
+        return None
+    continues = record.get("continues")
+    continues = continues if _abandon_id(continues) and continues != task else ""
+    abandon_reason, abandon_at = None, 0.0
+    abandonment = record.get("abandonment")
+    if type(abandonment) is dict:
+        reason, when = abandonment.get("reason"), _dispatch_time(abandonment.get("abandoned_at"))
+        if type(reason) is str and reason.strip() and when > 0:
+            abandon_reason, abandon_at = reason, when
+    kind = lineage_id = state = ""
+    replaces: tuple = ()
+    reason, at = None, 0.0
+    lineage = record.get("lineage")
+    if type(lineage) is dict:
+        found_kind, found_id, found_state = (lineage.get("kind"), lineage.get("lineage_id"),
+                                             lineage.get("state"))
+        listed = lineage.get("replaces")
+        found_replaces = (tuple(item for item in listed if _abandon_id(item))
+                          if type(listed) is list else ())
+        keep = _abandon_id(found_id) and (
+            (found_kind == "root" and found_id == task and found_state == "FAILED_FINAL")
+            or (found_kind in ("child", "replan") and found_state in _ABANDON_TERMINAL_STATES)
+            or (found_kind == "replan" and found_state in _ABANDON_REPLAN_ENDS)
+            # A replacement split child supersedes the Tasks it replaces, in any end state.
+            or (found_kind == "child" and found_state in _ABANDON_REPLAN_ENDS
+                and bool(found_replaces)))
+        if keep:
+            kind, lineage_id, state = found_kind, found_id, found_state
+            replaces = found_replaces
+            text = lineage.get("reason")
+            reason = text if type(text) is str else None
+            at = _dispatch_time(lineage.get("recorded_at"))
+    if not continues and abandon_reason is None and not kind:
+        return None
+    return AbandonFact(task, _dispatch_time(record.get("created_at")), continues, kind, lineage_id,
+                       state, replaces, reason, at, abandon_reason, abandon_at)
+
+
+def abandon_rows(facts) -> list[AbandonRow]:
+    """Every abandonment the facts show, newest first (before any clear marker).
+
+    A ROOT in FAILED_FINAL gives one row. The cause is the terminal lineage
+    fact: among the lineage's members that ended DROPPED, STOPPED or FAILED_FINAL, those
+    a replan or a replacement split child of that lineage supersedes (lists in
+    its replaces, in any end state) are left out (an earlier dropped child is
+    not the cause once its replacement ended), and the latest of the rest wins,
+    with its own reason and time. Without such a member the ROOT's own reason
+    and time are used. An abandoned Task gives one row only when another Task
+    continues it (the earliest such successor is named)."""
+    found = [fact for fact in facts or [] if isinstance(fact, AbandonFact)]
+    members: dict = {}
+    for fact in found:
+        if fact.kind in ("child", "replan"):
+            members.setdefault(fact.lineage_id, []).append(fact)
+    rows = []
+    for root in found:
+        if root.kind != "root" or root.state != "FAILED_FINAL":
+            continue
+        group = members.get(root.task, [])
+        superseded = {item for member in group
+                      for item in member.replaces if item != member.task}
+        terminal = max((member for member in group
+                        if member.state in _ABANDON_TERMINAL_STATES
+                        and member.task not in superseded),
+                       key=lambda member: (member.at, member.task), default=None)
+        if terminal is None:
+            rows.append(AbandonRow(f"final:{root.task}", "final", root.task[:8], "",
+                                   root.reason or "", root.at))
+        else:
+            rows.append(AbandonRow(f"final:{root.task}", "final", root.task[:8], terminal.task[:8],
+                                   terminal.reason or root.reason or "", terminal.at or root.at))
+    successors: dict = {}
+    for fact in found:
+        if fact.continues:
+            held = successors.get(fact.continues)
+            if held is None or (fact.created, fact.task) < (held.created, held.task):
+                successors[fact.continues] = fact
+    for fact in found:
+        successor = successors.get(fact.task)
+        if fact.abandon_reason is not None and successor is not None:
+            rows.append(AbandonRow(f"abandoned:{fact.task}", "abandoned", fact.task[:8],
+                                   successor.task[:8], fact.abandon_reason, fact.abandon_at))
+    rows.sort(key=lambda row: (-row.at, row.key))
+    return rows
+
+
+def _abandon_facts(root: str, reuse: float = ABANDON_REUSE,
+                   budget: int = ABANDON_BUDGET,
+                   everything: bool = False) -> tuple[list, str]:
+    """(facts, shortfall) of every Task file in root.
+
+    A complete read is reused for `reuse` seconds. A file whose inode, mtime and
+    size are unchanged is served from the cache; a link, a hard-linked or a
+    special file is never read; at most `budget` bytes are read a call, and the
+    rest go to the next call (the shortfall says so). At most ABANDON_NAMES
+    names (in name order) are looked at a call: a cursor kept in the cache lets
+    the next call carry on after them, so every file is reached in the end, and
+    the facts found so far stay in the result meanwhile. The read counts as
+    complete only when a pass has reached the last name with nothing deferred.
+    `everything` looks at every name in this one call, from the start (the
+    clear command needs a complete read). A missing folder is no work and no
+    shortfall; an unreadable one is a shortfall."""
+    with _abandon_lock:
+        held = _abandon_cache.get(root)
+        now = time.monotonic()
+        if held is not None and held[1] and now - held[0] < reuse:
+            return [fact for _, fact in held[2].values() if fact is not None], held[3]
+        old = held[2] if held is not None else {}
+        start, carried = "", ""   # where the pass in progress carries on, and its unread shortfall
+        if held is not None and not held[1] and not everything:
+            start, carried = held[4], held[5]
+        names = []
+        try:
+            with os.scandir(root) as listing:
+                for entry in listing:
+                    if entry.name.endswith(".json"):
+                        names.append(entry.name)
+        except FileNotFoundError:
+            _abandon_cache.pop(root, None)
+            return [], ""
+        except OSError:
+            _abandon_cache.pop(root, None)
+            return [], ABANDON_UNREADABLE
+        ordered = sorted(names)
+        rest = [name for name in ordered if name > start]
+        window = rest if everything else rest[:ABANDON_NAMES]
+        looked = set(window)
+        left = budget
+        # Facts of names outside this call's window stay (a deleted file is gone
+        # from the listing, so it is dropped here).
+        fresh: dict = {name: old[name] for name in ordered if name not in looked and name in old}
+        unread: list = []        # window positions of files that could not be read
+        deferred = None          # window position of the first file left to the next call
+        for index, name in enumerate(window):
+            path = os.path.join(root, name)
+            previous = old.get(name)
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                unread.append(index)
+                if previous is not None:
+                    fresh[name] = previous
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                continue   # never read; not a Task file
+            key = (info.st_ino, info.st_mtime_ns, info.st_size)
+            if previous is not None and previous[0] == key:
+                fresh[name] = previous
+                continue
+            if info.st_size > REMOTE_TEST_READ:
+                unread.append(index)
+                continue
+            opened = _remote_test_open(path, left) if left > 0 else (key, False)
+            if opened is None or opened[1] is None:
+                unread.append(index)
+                if previous is not None:
+                    fresh[name] = previous
+                continue
+            if opened[1] is False:   # does not fit this call's budget: next call
+                deferred = index if deferred is None else deferred
+                if previous is not None:
+                    fresh[name] = previous
+                continue
+            key, raw = opened
+            left -= len(raw)
+            parsed = _remote_test_json(raw) if raw else None
+            if type(parsed) is not dict:
+                # Not cached: an unchanged file would otherwise be served from the
+                # cache later as a read one, and its shortfall would be lost (a
+                # clear then goes ahead on a list that is not complete).
+                unread.append(index)
+                continue
+            fresh[name] = (key, _abandon_fact(parsed))
+        # Where the next call carries on: just before the first deferred file,
+        # else after the last name looked at; a finished pass starts again.
+        if deferred is not None:
+            complete, cursor, seen = False, (window[deferred - 1] if deferred else start), deferred
+        elif len(window) < len(rest):
+            complete, cursor, seen = False, window[-1], len(window)
+        else:
+            complete, cursor, seen = True, "", len(window)
+        # An unread file is remembered for the pass; one past the cursor is met again.
+        kept = carried or (ABANDON_UNREAD if any(index < seen for index in unread) else "")
+        problem = carried or (ABANDON_UNREAD if unread else "") or ("" if complete else ABANDON_PARTIAL)
+        if complete:
+            kept = ""
+        if len(_abandon_cache) >= 8 and root not in _abandon_cache:
+            _abandon_cache.clear()   # one root in use; tests pass many
+        _abandon_cache[root] = (now, complete, fresh, problem, cursor, kept)
+        return [fact for _, fact in fresh.values() if fact is not None], problem
+
+
+def abandon_scan_reset() -> None:
+    """Forget every cached folder read (the next call reads afresh)."""
+    with _abandon_lock:
+        _abandon_cache.clear()
+
+
+def _read_cleared_file(path: str) -> dict:
+    """{row key: cleared-at text} from the clear marker file.
+
+    {} when the file is absent; ValueError when it is not what this monitor
+    wrote; OSError when it cannot be read. Never follows a link or blocks on a
+    FIFO."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("clear marker is not a regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(ABANDON_CLEARED_READ + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    data = _remote_test_json(raw) if len(raw) <= ABANDON_CLEARED_READ else None
+    cleared = data.get("cleared") if type(data) is dict else None
+    if (type(data) is not dict or set(data) != {"version", "cleared"} or data["version"] != 1
+            or type(cleared) is not dict or len(cleared) > ABANDON_CLEARED_MAX
+            or not all(type(key) is str and ABANDON_KEY.fullmatch(key)
+                       and type(value) is str and len(value) <= 40
+                       for key, value in cleared.items())):
+        raise ValueError("clear marker is malformed")
+    return dict(cleared)
+
+
+def _write_cleared_file(path: str, cleared: dict) -> None:
+    """Replace the clear marker file in one rename, so a reader sees all or none."""
+    fd, temp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".monitor-abandoned-cleared-",
+                                suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "cleared": cleared}, handle, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def read_abandon_cleared(path: str | None = None) -> tuple[frozenset, str]:
+    """(cleared row keys, shortfall); an unreadable marker clears nothing."""
+    try:
+        return frozenset(_read_cleared_file(ABANDON_CLEARED_FILE if path is None else path)), ""
+    except (OSError, ValueError):
+        return frozenset(), ABANDON_CLEARED_UNREADABLE
+
+
+def clear_abandoned(keys, path: str | None = None) -> int:
+    """Record keys as cleared and return how many were new.
+
+    Two clears can overlap (the PM clears on the Owner's request, possibly from
+    two sessions), so the whole read-merge-write of the marker runs under an
+    exclusive flock on a lock file beside it: a second clear waits for the
+    first and then merges into what the first wrote, so no clear is lost. The
+    file itself is replaced by rename. Raises OSError or ValueError, and then
+    writes nothing, when the marker cannot be read, is malformed or is full."""
+    import fcntl
+    path = ABANDON_CLEARED_FILE if path is None else path
+    wanted = sorted({key for key in keys if type(key) is str and ABANDON_KEY.fullmatch(key)})
+    if not wanted:
+        return 0
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    lock = os.open(path + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cleared = _read_cleared_file(path)
+        added = [key for key in wanted if key not in cleared]
+        if not added:
+            return 0
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for key in added:
+            cleared[key] = stamp
+        if len(cleared) > ABANDON_CLEARED_MAX:
+            raise ValueError("clear marker is full")
+        _write_cleared_file(path, cleared)
+        return len(added)
+    finally:
+        os.close(lock)   # releases the lock
+
+
+def abandoned_records(root: str | None = None, cleared_path: str | None = None,
+                      reuse: float = ABANDON_REUSE,
+                      budget: int = ABANDON_BUDGET) -> tuple[list[AbandonRow], str]:
+    """The abandonment rows still to show (not cleared), and any shortfall."""
+    facts, problem = _abandon_facts(LLMTOOL_TASKS if root is None else root, reuse, budget)
+    cleared, trouble = read_abandon_cleared(cleared_path)
+    return [row for row in abandon_rows(facts) if row.key not in cleared], problem or trouble
+
+
+def _reason_screened(text: str) -> bool:
+    """True when a reason must not be shown: TaskStore's own sensitive screen
+    (the one that screens an abandonment reason when it is written) or the
+    monitor's SECRETISH screen finds it, or the screen cannot be loaded."""
+    module = _store_waiting_module()
+    screen = getattr(module, "_emitted_sensitive", None) if module is not None else None
+    if not callable(screen):
+        return True
+    try:
+        return bool(screen(text)) or SECRETISH.search(text) is not None
+    except Exception:
+        return True
+
+
+def _abandon_reason_text(reason) -> str:
+    text = " ".join(reason.split()) if type(reason) is str else ""
+    if not text:
+        return ABANDON_NO_REASON
+    if not text.isprintable() or _reason_screened(text):
+        return WAITING_HIDDEN
+    return text if len(text) <= ABANDON_REASON_SHOWN else text[:ABANDON_REASON_SHOWN - 1] + "…"
+
+
+def _abandon_when(at) -> str:
+    if type(at) not in (int, float) or not math.isfinite(at) or at <= 0:
+        return "時間不明"
+    try:
+        return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except (OverflowError, OSError, ValueError):
+        return "時間不明"
+
+
+def abandon_lines(records, problem: str = "") -> list[tuple[str, str]]:
+    """[(line, style)]: one row per abandonment, none folded into a count; a
+    shortfall is shown even when no row was found."""
+    out = []
+    shown = [row for row in records or [] if isinstance(row, AbandonRow)]
+    shorts = [row.short for row in shown]
+    for row in shown:
+        # Two rows can share their first eight Task-ID characters; then the
+        # short id would name both, so the full key is shown for each.
+        clear_id = row.key if shorts.count(row.short) > 1 else row.short
+        reason, when = _abandon_reason_text(row.reason), _abandon_when(row.at)
+        if row.kind == "final":
+            child = f"，終止的子任務 {row.other}" if row.other else ""
+            text = f"需求已最終放棄：ROOT {row.task}{child}（{reason}，{when}）"
+        else:
+            text = f"舊 Task 已標示無法復原：task {row.task}，由 {row.other} 接手（{reason}，{when}）"
+        out.append((f"{text}；PM 依 Owner 要求清除：{clear_id}", "!"))
+    if problem:
+        out.append((f"放棄紀錄清單可能不完整：{problem}", ""))
+    return out
+
+
+def run_clear_abandoned(ids, root: str | None = None, path: str | None = None,
+                        out=None) -> int:
+    """`--clear-abandoned`: the PM clears rows on the Owner's request.
+
+    Each id is a row id as shown ("final:<8 hex>", "abandoned:<8 hex>"), a full
+    key, or "all". The rows are read afresh and in full; when that is not
+    possible, or an id names no row, nothing is cleared. A short id that names
+    more than one row still to show (two Task ids sharing their first eight
+    characters) is refused and clears nothing; the full key names one row.
+    Prints counts and row ids only, never a reason."""
+    out = print if out is None else out
+    facts, problem = _abandon_facts(LLMTOOL_TASKS if root is None else root, 0.0, 1 << 30,
+                                    everything=True)
+    if problem:
+        out(f"無法確認目前的放棄紀錄，沒有清除任何列：{problem}")
+        return 1
+    rows = abandon_rows(facts)
+    cleared, trouble = read_abandon_cleared(path)
+    pending = rows if trouble else [row for row in rows if row.key not in cleared]
+    wanted: list = []
+    for ident in ids:
+        if ident == "all":
+            wanted.extend(row.key for row in rows)
+            continue
+        exact = [row.key for row in rows if row.key == ident]
+        if exact:
+            wanted.extend(exact)
+            continue
+        matches = [row.key for row in pending if row.short == ident]
+        if not matches:
+            matches = [row.key for row in rows if row.short == ident]
+        if len(matches) > 1:
+            out(f"短代號對應多列，沒有清除任何列，請改用完整代號：{ident if ABANDON_ARG.fullmatch(ident) else '(無效)'}")
+            return 2
+        if not matches:
+            out(f"沒有這一列，沒有清除任何列：{ident if ABANDON_ARG.fullmatch(ident) else '(無效)'}")
+            return 2
+        wanted.extend(matches)
+    try:
+        added = clear_abandoned(wanted, path)
+    except (OSError, ValueError):
+        out("清除紀錄檔無法讀取或寫入，沒有清除任何列")
+        return 1
+    out(f"已清除 {added} 列（指定 {len(set(wanted))} 列）")
+    return 0
+
+
 def ec2_busy_window_seconds(path: str | None = None) -> int:
     """monitor_ec2_busy_window_seconds from tools/llmtool/policy.json, else 1800.
 
@@ -10470,8 +10962,20 @@ def waiting_task_lines(mon, now) -> list[tuple[str, str]]:
         return []
 
 
+def abandoned_task_lines(mon) -> list[tuple[str, str]]:
+    """The abandonment rows from the last good Task read; [] when there is none."""
+    try:
+        found = getattr(mon, "abandoned_records", None)
+        if type(found) not in (tuple, list) or len(found) != 2 or type(found[0]) is not list:
+            return []
+        return abandon_lines(found[0], found[1] if type(found[1]) is str else "")
+    except Exception:
+        return []
+
+
 def office_top(github, quota, now, stuck=None, progress=None, install=None,
-               waiting=None, incidents=None, incident_root=None) -> list[tuple[str, str]]:
+               waiting=None, incidents=None, incident_root=None,
+               abandoned=None) -> list[tuple[str, str]]:
     out = [owner_count_line(github)]
     if isinstance(install, list):
         out.extend(install)
@@ -10485,6 +10989,7 @@ def office_top(github, quota, now, stuck=None, progress=None, install=None,
         out.append(progress)
     out.extend((line, "!") for line in (quota or []))
     out.extend((line, "!") for line in (stuck or []))
+    out.extend(abandoned or [])
     out.extend(waiting or [])
     return out
 
@@ -10767,7 +11272,8 @@ def run_once(github: "GitHubSource | None" = None) -> int:
                                                 stuck=stuck_lines(mon, time.time()),
                                                 waiting=waiting_task_lines(mon, time.time()),
                                                 install=install_lines(github),
-                                                incidents=mon.incidents),
+                                                incidents=mon.incidents,
+                                                abandoned=abandoned_task_lines(mon)),
                                  routes=getattr(mon, "routes", None),
                                  notices=owner_notice_list(github),
                                  titles=getattr(github, "ask_titles", None))))
@@ -11014,7 +11520,8 @@ def _paint_screen(stdscr, mon, view, offset, expanded, colors, put, *, noise=Fal
                                            stuck=stuck_lines(mon, time.time()),
                                            waiting=waiting_task_lines(mon, time.time()),
                                            install=install_lines(mon.github),
-                                           incidents=mon.incidents),
+                                           incidents=mon.incidents,
+                                           abandoned=abandoned_task_lines(mon)),
                             routes=getattr(mon, "routes", None),
                             notices=owner_notice_list(mon.github),
                             titles=getattr(mon.github, "ask_titles", None))
@@ -11443,7 +11950,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="read GitHub only through `gh api` processes (never holds gh's token; more CPU)")
     parser.add_argument("--codex-quota", action="store_true",
                         help="print the Codex quota status as one JSON line, then exit")
+    parser.add_argument("--clear-abandoned", nargs="+", metavar="ID",
+                        help="PM, on the Owner's request: clear shown abandonment rows by row id "
+                             "(final:<8 hex>, abandoned:<8 hex>) or `all`; records the clear in "
+                             "the monitor's own state file, then exits")
     args = parser.parse_args(argv)
+    if args.clear_abandoned:
+        return run_clear_abandoned(args.clear_abandoned)
     if args.codex_quota:
         print(json.dumps(read_codex_quota(time.time()), ensure_ascii=False))
         return 0
