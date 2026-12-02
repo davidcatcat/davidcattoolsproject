@@ -300,7 +300,7 @@ class RecordedAccountTests(_Base):
         self.resolved.append((role, cli))
         if cli is None:
             return {'source': 'roles', 'provider': 'claude', 'config_dir': self.other}
-        if cli['account'] == 'account-a':
+        if cli['account'] == 'account-alpha':
             return {'source': 'roles', 'provider': 'claude', 'config_dir': self.account}
         if cli['account'] == 'account-default':
             return {'source': 'roles', 'provider': 'claude',
@@ -320,17 +320,17 @@ class RecordedAccountTests(_Base):
             return self.record([self.comment()], **kwargs)
 
     def test_recorded_account_wins_over_the_current_role(self):
-        self.build(name='a', account='account-a')
+        self.build(name='a', account='account-alpha')
         result = self.record_with_resolver(config_dir=None)
         self.assertEqual(result['reviewer_session_stop'], {'state': 'STOPPED'})
         ((argv, env),) = self.calls
         self.assertEqual(argv, [CLI, 'stop', SESSION])
         self.assertEqual(env['CLAUDE_CONFIG_DIR'], self.account)
-        self.assertIn(('reviewer', {'account': 'account-a'}), self.resolved)
+        self.assertIn(('reviewer', {'account': 'account-alpha'}), self.resolved)
         self.assertNotIn(('reviewer', None), self.resolved)
 
     def test_recorded_account_wins_over_a_conflicting_caller_directory(self):
-        self.build(name='caller', account='account-a')
+        self.build(name='caller', account='account-alpha')
         caller = os.path.join(self.root, 'caller-account')
         os.mkdir(caller, 0o700)
         result = self.record_with_resolver(config_dir=caller)
