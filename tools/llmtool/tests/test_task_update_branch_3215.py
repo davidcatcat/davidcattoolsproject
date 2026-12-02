@@ -438,18 +438,39 @@ class PrOwnerBindingTests(unittest.TestCase):
             TASK_A: _published_task(),
             TASK_B: _published_task(TASK_B, owner=OTHER_PM_SESSION)}))
 
-    def test_a_foreign_owner_is_refused_before_the_in_flight_listing(self):
-        store = FakeStore({
-            TASK_A: _published_task(
-                owner=OTHER_PM_SESSION,
-                review_repair_claims=[_claim(PR, 'CLAIMED', REPAIR_A)])})
-        gh = FakeGh()
-        status, lines = _run(store, gh)
-        self.assertEqual(status, 1)
-        self.assertEqual(json.loads(lines[0]),
-                         pm_caller.refusal(None, pm_caller.NOT_TASK_OWNER))
-        self.assertNotIn('in_flight', lines[0])
-        self.assertEqual(gh.calls, [])
+    def test_a_live_claim_is_listed_even_when_another_pm_owns_the_task(self):
+        for state in review_repair._LIVE_CLAIM_STATES:
+            with self.subTest(state=state):
+                store = FakeStore({
+                    TASK_A: _published_task(
+                        owner=OTHER_PM_SESSION,
+                        review_repair_claims=[_claim(PR, state, REPAIR_A)])})
+                gh = FakeGh()
+                status, lines = _run(store, gh)
+                self.assertEqual(status, 1)
+                self.assertEqual(len(lines), 1)
+                self.assertEqual(json.loads(lines[0]), {
+                    'pr': PR, 'code': 'UPDATE_BRANCH_REPAIR_IN_FLIGHT',
+                    'in_flight': [{'task_id': TASK_A, 'repair_task_id': REPAIR_A,
+                                   'state': state}]})
+                self.assertEqual(gh.calls, [])
+                self.assertEqual(store.writes(), [])
+
+    def test_a_foreign_owner_without_a_live_claim_is_refused_before_gh(self):
+        for state in ('COMPLETED', 'FAILED'):
+            with self.subTest(state=state):
+                store = FakeStore({
+                    TASK_A: _published_task(
+                        owner=OTHER_PM_SESSION,
+                        review_repair_claims=[_claim(PR, state, REPAIR_A)])})
+                gh = FakeGh()
+                status, lines = _run(store, gh)
+                self.assertEqual(status, 1)
+                self.assertEqual(json.loads(lines[0]),
+                                 pm_caller.refusal(None, pm_caller.NOT_TASK_OWNER))
+                self.assertNotIn('in_flight', lines[0])
+                self.assertEqual(gh.calls, [])
+                self.assertEqual(store.writes(), [])
 
     def test_tasks_of_another_pr_and_owner_do_not_bind_the_caller(self):
         store = FakeStore({

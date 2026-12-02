@@ -9,20 +9,23 @@ Steps:
 1. The caller's PM session is resolved through ``pm_caller`` (an explicit
    ``--pm-session`` or the runtime's own session) and a fenced session is
    refused.
-2. Every Task in the store is read (``TaskStore.task_ids`` and ``get``). The
-   caller must own the PR: every Task tied to the PR (its ``published_pr`` is
+2. Every Task in the store is read (``TaskStore.task_ids`` and ``get``). A Task
+   record that cannot be read, whose claims are not well formed, or whose live
+   claim has no repair Task ID, refuses with ``UPDATE_BRANCH_TASK_UNREADABLE``;
+   it is never skipped.
+3. A review repair claim whose ``pr`` equals the requested PR and whose state is
+   one of the live claim states of ``review_repair`` (CLAIMED, DISPATCHED,
+   UNKNOWN) refuses with ``UPDATE_BRANCH_REPAIR_IN_FLIGHT``; the result lists
+   each Task ID and repair Task ID. This comes before the ownership check, so
+   a live claim is reported whoever owns the Task. It grants no ``gh`` access.
+4. The caller must own the PR: every Task tied to the PR (its ``published_pr`` is
    the PR, or it holds a review repair claim for the PR in any state) must have
    a ``pm_session_id`` equal to the caller key, else the command refuses with
    ``PM_CALLER_NOT_TASK_OWNER`` in the ``pm_caller.refusal`` shape. A PR that
    no stored Task is tied to refuses with ``UPDATE_BRANCH_PR_OWNER_UNKNOWN``.
-   This is checked against the stored Task, never against the caller's claim.
-3. A review repair claim whose ``pr`` equals the requested PR and whose state is
-   one of the live claim states of ``review_repair`` (CLAIMED, DISPATCHED,
-   UNKNOWN) refuses with ``UPDATE_BRANCH_REPAIR_IN_FLIGHT``; the result lists
-   each Task ID and repair Task ID. A Task record that cannot be read, whose
-   claims are not well formed, or whose live claim has no repair Task ID,
-   refuses with ``UPDATE_BRANCH_TASK_UNREADABLE``; it is never skipped.
-4. With an owned PR and no live claim, ``gh pr update-branch N`` runs under the verified AI
+   This is checked against the stored Task, never against the caller's claim,
+   and before any ``gh`` call.
+5. With an owned PR and no live claim, ``gh pr update-branch N`` runs under the verified AI
    identity environment of ``ai_github_exec`` (the same way ``task_advance``
    runs ``gh`` for publish). The head is read with ``gh pr view`` before and
    after the update. All three ``gh`` calls name the trusted repository with
@@ -244,15 +247,15 @@ def run_task_update_branch(args, *, store=None, gh_runner=None, stdout=None,
     except _TaskUnreadable:
         _print({'pr': pr, 'code': TASK_UNREADABLE}, stdout)
         return 1
+    if in_flight:
+        _print({'pr': pr, 'code': REPAIR_IN_FLIGHT, 'in_flight': in_flight}, stdout)
+        return 1
     owner_code = owner_refusal_code(related, caller_key)
     if owner_code == pm_caller.NOT_TASK_OWNER:
         _print(pm_caller.refusal(None, owner_code), stdout)
         return 1
     if owner_code is not None:
         _print({'pr': pr, 'code': owner_code}, stdout)
-        return 1
-    if in_flight:
-        _print({'pr': pr, 'code': REPAIR_IN_FLIGHT, 'in_flight': in_flight}, stdout)
         return 1
     repo = _trusted_repo_slug() if repo_slug is None else repo_slug
     if type(repo) is not str or _SLUG.fullmatch(repo) is None:
