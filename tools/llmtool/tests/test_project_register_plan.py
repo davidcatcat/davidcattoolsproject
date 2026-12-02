@@ -577,8 +577,10 @@ class KeyAndConfigTests(RegisterPlanBase):
     def test_an_invalid_key_is_refused_before_anything_is_read(self):
         for key in ("Demo", "a_b", "-a", "a-", "a" * 65, "a.b"):
             with self.subTest(key=key):
+                # The key follows "--" so that a key starting with a hyphen
+                # reaches the plan code as a key, not as an unknown option.
                 code, out, err = self.plan(
-                    key, "--plan", "--config", str(self.config_path),
+                    "--plan", "--config", str(self.config_path), "--", key,
                     permission_probes=ALL_PASS)
                 self.assertEqual(code, 1)
                 self.assertEqual(err, "llmtool: PROJECT_KEY_INVALID\n")
