@@ -7856,6 +7856,26 @@ def _claude_failure_evidence(route, exc, result):
         return None
 
 
+def _carry_lineage_ids(store, task):
+    """#3184: IDs of this Task's continues predecessors and their review repair Tasks.
+
+    Empty when the chain is in doubt (lineage_counts.chain_records None), so the
+    carry check then counts every other Task as before.
+    """
+    from . import lineage_counts
+    records = lineage_counts.chain_records(store, task)
+    if not records:
+        return frozenset()
+    ids = set()
+    for record in records[1:]:
+        ids.add(record.get('task_id'))
+        claims = record.get('review_repair_claims')
+        for claim in claims if type(claims) is list else ():
+            if type(claim) is dict and type(claim.get('repair_task_id')) is str:
+                ids.add(claim['repair_task_id'])
+    return frozenset(ids)
+
+
 def _claude_committed_carry(task, store, registration, snapshot, developer, completion,
                             result, write_paths, test_policy):
     """#1148/#1279: return (developer, completion) that carry the D6's committed head.
@@ -7863,9 +7883,13 @@ def _claude_committed_carry(task, store, registration, snapshot, developer, comp
     Only a finished Claude run with no new edit qualifies: the registered D6 result
     head is the launch head, the committed work since the D6 base is inside
     write_paths and 64 KiB, and no other Task delivered a result on this D6.
+    #3184: a predecessor in this Task's continues chain, or a review repair Task
+    one of them claimed, is not another Task: a PM_SPEC_CORRECTION continuation
+    at an unchanged head carries the lineage's committed work.
     Anything else, or any error, returns None (CLAUDE_NO_CHANGES)."""
     try:
         base, head = registration.source_sha, snapshot.head
+        lineage = _carry_lineage_ids(store, task)
         if (result.status != 'DONE' or result.exit_code != 0 or not result.session_id or
                 result.cleanup_status != 'CONFIRMED' or type(result.stdout_sha256) is not str or
                 re.fullmatch(r'[0-9a-f]{40}', base) is None or base == head or
@@ -7882,7 +7906,7 @@ def _claude_committed_carry(task, store, registration, snapshot, developer, comp
                     (store.get(other).get('developer') or {}).get('executor_task_id') ==
                     registration.task_id and store.get(other)['developer']['state'] ==
                     'DEVELOPER_RESPONDED' for other in store.task_ids()
-                    if other != task['task_id'])):
+                    if other != task['task_id'] and other not in lineage)):
             return None
         usage = _normalize_agy_usage(result.usage)
         callback = _direct_result_callback(task, registration, base, result_head=head,

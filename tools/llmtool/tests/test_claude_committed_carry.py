@@ -25,7 +25,8 @@ def tearDownModule():
 
 class ClaudeCommittedCarryTests(unittest.TestCase):
     def run_case(self, *, committed=('src.py',), result_sha=HEAD, base=BASE, status='DONE',
-                 runner_error=None, ancestor=True, others=(), store_error=None, reply=None):
+                 runner_error=None, ancestor=True, others=(), store_error=None, reply=None,
+                 linked=None, lineage=None):
         cli, store, args, registration, _evals, _prompts, _requests, patches, runner = (
             wiring.ClaudeRouteWiringTests._setup(self, runner_error=runner_error))
         registration.source_sha, registration.result_sha = base, result_sha
@@ -50,6 +51,7 @@ class ClaudeCommittedCarryTests(unittest.TestCase):
 
         task_id = store.task['task_id']
         records = {'0' * 32: record for record in others}
+        records.update(linked or {})
         records_get = store.get
         store.task_ids = lambda: [task_id, *records]
         store.get = lambda requested: records.get(requested) or records_get(requested)
@@ -67,6 +69,9 @@ class ClaudeCommittedCarryTests(unittest.TestCase):
             patch.object(cli.task_completion, '_committed_changed_paths',
                          return_value=sorted(committed)),
         ]
+        if lineage is not None:
+            # #3184: the chain read itself is covered by CarryLineageIdsTests.
+            patches.append(patch.object(cli, '_carry_lineage_ids', return_value=lineage))
         direct_event = next(item for item in patches
                             if item.attribute == 'run_task_direct_result_event')
         with contextlib.ExitStack() as stack:
@@ -150,10 +155,64 @@ class ClaudeCommittedCarryTests(unittest.TestCase):
                                    'state': 'DEVELOPER_RESPONDED'}}
         self.assert_no_carry(self.run_case(others=(delivered,)))
 
+    def test_3184_spec_correction_continuation_carries_its_lineage_head(self):
+        delivered = {'developer': {'executor_task_id': 'executor-d6',
+                                   'state': 'DEVELOPER_RESPONDED'}}
+        root_id, repair_id = '7' * 32, '8' * 32
+        status_code, task, direct_event = self.run_case(
+            linked={root_id: delivered, repair_id: delivered},
+            lineage=frozenset({root_id, repair_id}))
+        developer = task['developer']
+        self.assertEqual((status_code, developer['state'], developer['source_sha']),
+                         (0, 'DEVELOPER_RESPONDED', BASE))
+        self.assertEqual(developer['direct_result_callback']['evidence']['carried_result']
+                         ['carried_head'], HEAD)
+        direct_event.assert_called_once()
+
+    def test_3184_a_result_outside_the_lineage_still_carries_nothing(self):
+        delivered = {'developer': {'executor_task_id': 'executor-d6',
+                                   'state': 'DEVELOPER_RESPONDED'}}
+        self.assert_no_carry(self.run_case(
+            linked={'7' * 32: delivered, '9' * 32: delivered}, lineage=frozenset({'7' * 32})))
+
     def test_a_refused_store_write_keeps_the_launch_source(self):
         self.assert_no_carry(self.run_case(
             store_error=worker_dispatch.WorkerDispatchDenied('WORKER_REASSIGN_PRECONDITION')))
 
+
+
+class CarryLineageIdsTests(unittest.TestCase):
+    """#3184: the Task's continues predecessors and their review repair Tasks."""
+
+    class _Store:
+        def __init__(self, records):
+            self.records = records
+
+        def get(self, task_id):
+            if task_id not in self.records:
+                raise LLMToolError('missing')
+            return self.records[task_id]
+
+    def test_predecessors_and_their_repair_tasks(self):
+        from llmtool import task_submission_cli as cli
+        root, repair, mid = 'a' * 32, 'b' * 32, 'e' * 32
+        records = {
+            root: {'task_id': root, 'review_repair_claims': [
+                {'repair_task_id': repair}, {'repair_task_id': None}, 'bad']},
+            mid: {'task_id': mid, 'continues': root, 'review_repair_claims': 'bad'},
+        }
+        task = {'task_id': 'f' * 32, 'continues': mid}
+        self.assertEqual(cli._carry_lineage_ids(self._Store(records), task),
+                         frozenset({root, repair, mid}))
+
+    def test_no_chain_or_a_chain_in_doubt_is_empty(self):
+        from llmtool import task_submission_cli as cli
+        store = self._Store({})
+        self.assertEqual(cli._carry_lineage_ids(store, {'task_id': 'f' * 32}), frozenset())
+        self.assertEqual(cli._carry_lineage_ids(store, {'task_id': 'f' * 32,
+                                                        'continues': 'a' * 32}), frozenset())
+        self.assertEqual(cli._carry_lineage_ids(store, {'task_id': 'f' * 32,
+                                                        'continues': 'not-hex'}), frozenset())
 
 
 if __name__ == '__main__':
