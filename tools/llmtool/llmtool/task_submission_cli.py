@@ -55,6 +55,7 @@ from . import skill_ledger
 from . import skill_manifest
 from . import source_freshness
 from . import start_failure
+from .task_update_branch import run_task_update_branch  # noqa: F401  (#3215 CLI handler)
 from . import trust
 from .developer_routes import (AgyRoute, ClaudeRoute, GwAgentRoute, RouteError, capture_snapshot,
                                UnsupportedBoundary, check_route_model, for_platform,
@@ -1047,6 +1048,17 @@ def add_task_submission_parsers(actions):
                              help=('caller PM session (native UUID or pm- ID); must own '
                                    'the Task; default: CLAUDE_CODE_SESSION_ID or '
                                    'CODEX_THREAD_ID'))
+    # #3215: no Task argument; the command scans the whole store for live
+    # review repair claims of the PR.
+    update_branch = actions.add_parser(
+        'update-branch', help=('Update a PR branch with gh pr update-branch unless a '
+                               'review repair of that PR is in flight (PM only)'))
+    update_branch.add_argument('--pr', required=True, type=int,
+                               help='pull request number')
+    update_branch.add_argument('--pm-session',
+                               help=('caller PM session (native UUID or pm- ID); '
+                                     'default: CLAUDE_CODE_SESSION_ID or '
+                                     'CODEX_THREAD_ID'))
     delegate = actions.add_parser('delegate', help='Dispatch an explicitly selected Developer for an existing task')
     delegate.add_argument('task_id', help='existing durable Task ID')
     delegate.add_argument('--provider', required=True,
