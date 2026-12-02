@@ -456,17 +456,51 @@ class StoreTests(fixture._Case):
         self.assertEqual(self._needed(), {})
 
     def test_an_unreadable_task_in_the_store_scan_is_shown_not_hidden(self):
-        self._ended('codex')
-        self._write_record({'task_id': uuid.uuid4().hex,
+        valid = self._ended('codex')
+        bad = uuid.uuid4().hex
+        self._write_record({'task_id': bad,
                             'developer': {'provider_profile': 'codex', 'state': 'NOT_A_STATE'}})
-        # The scan cannot be trusted, so it never answers "nothing needs the PM".
-        self.assertIsNone(self._needed())
+        # The unreadable Task never hides the valid one, and is itself shown.
+        self.assertEqual(self._needed(), {'codex-developer': sorted((valid, bad))})
         inbox = self._read()
         self.assertEqual(inbox['status'], 'ATTENTION')
         self.assertGreaterEqual(inbox['unreadable_task_count'], 1)
         self.assertEqual(inbox['developer_routes']['error_code'], fixture.STORE_CODE)
         self.assertEqual(inbox['developer_routes']['unknown'], fixture.ROUTES)
-        self.assertNotIn('pm_needed', inbox)
+        self.assertEqual(inbox['pm_needed'], [
+            {'worker': 'codex-developer', 'task_ids': sorted((valid, bad))}])
+
+    def test_an_unreadable_record_file_does_not_hide_a_valid_pm_needed_task(self):
+        valid = self._ended('codex')
+        gateway = self._ended('gw-agent', session=self.other_session,
+                              error_code='DEVELOPER_GW_AGENT_TIMEOUT')
+        bad = uuid.uuid4().hex
+        # A record file that is not owner-only cannot be read at all.
+        os.chmod(self._write_record({'task_id': bad}), 0o644)
+        self.assertEqual(self._needed(), {
+            idle_route_reminder.UNATTRIBUTED: [bad],
+            'codex-developer': [valid],
+            'gw-agent': [gateway]})
+        inbox = self._read()
+        self.assertEqual(inbox['status'], 'ATTENTION')
+        self.assertEqual(inbox['developer_routes']['error_code'], fixture.STORE_CODE)
+        self.assertEqual(inbox['pm_needed'], [
+            {'worker': 'codex-developer', 'task_ids': [valid]},
+            {'worker': 'gw-agent', 'task_ids': [gateway]},
+            {'worker': idle_route_reminder.UNATTRIBUTED, 'task_ids': [bad]}])
+
+    def test_an_unreadable_task_alone_is_pm_needed_and_is_never_reminded(self):
+        bad = uuid.uuid4().hex
+        os.chmod(self._write_record({'task_id': bad}), 0o644)
+        self.assertEqual(self._needed(), {idle_route_reminder.UNATTRIBUTED: [bad]})
+        inbox = self._read()
+        self.assertEqual(inbox['pm_needed'], [
+            {'worker': idle_route_reminder.UNATTRIBUTED, 'task_ids': [bad]}])
+        self.assertEqual(inbox.idle_reminders, ())
+
+    def test_a_store_that_cannot_be_scanned_is_doubt_not_empty(self):
+        with patch.object(self.store, 'task_ids', side_effect=OSError('synthetic')):
+            self.assertIsNone(self._needed())
 
     def test_a_task_that_cannot_be_judged_is_pm_needed_not_skipped(self):
         # It parses, but its claims are of a shape that cannot be judged.

@@ -60,7 +60,8 @@ rule is inverted: a Task needs the PM unless its next step is in
 ``AUTOMATIC_OR_RUNNING_STEPS``, the one list this module owns. Every other
 outcome is PM-needed: an unknown or future step code, a missing step, a claim
 in an unknown or unfinished state, an unreadable repair Task and a record that
-cannot be judged. Only a finished Task (abandoned, a closed or dropped lineage,
+cannot be judged. A record that cannot be read at all does not hide the other
+Tasks: it is listed under ``UNATTRIBUTED``. Only a finished Task (abandoned, a closed or dropped lineage,
 or a recorded merge) and a Task without a Developer route are left out. A
 Developer run that holds its route is already shown by ``busy`` and
 ``stale_runs``, so it is a running step here, not a PM-needed one.
@@ -107,6 +108,9 @@ AUTOMATIC_OR_RUNNING_STEPS = frozenset((
     'DISPATCH_REVIEW'))
 # Steps this module names for a record it cannot trust; none is in the list above.
 STEP_RECORD_UNREADABLE = 'RECORD_UNREADABLE'
+# The ``pm_needed`` key of a Task that needs the PM but has no readable Developer
+# route (an unreadable record). It is not a route and is never reminded.
+UNATTRIBUTED = 'unattributed'
 STEP_REVIEW_CLAIM_STATE_UNKNOWN = 'REVIEW_CLAIM_STATE_UNKNOWN'
 STEP_REVIEW_CLAIMS_AMBIGUOUS = 'REVIEW_CLAIMS_AMBIGUOUS'
 STEP_REVIEW_CLAIM_REFUSED = 'REVIEW_CLAIM_REFUSED'
@@ -234,6 +238,14 @@ def _finished(record):
     if type(attempt) is dict and attempt.get('state') == 'MERGED':
         return True
     return task_submission_cli.recorded_github_merge(record) is not None
+
+
+def _is_finished(record):
+    """True only for a readable record that ``_finished`` accepts; any doubt is False."""
+    try:
+        return type(record) is dict and _finished(record)
+    except Exception:
+        return False
 
 
 def _snapshots(record):
@@ -411,8 +423,12 @@ def _scan_pass(store, memo):
     """One pass: (record keys taken before use, busy routes and their Task IDs,
     gw-agent facts by Task ID, finished-run identities by route, (route, age
     limit) of each pending, dispatching or outcome-unknown run by Task ID,
-    Task IDs that need the PM by route)."""
+    Task IDs that need the PM by route, Task IDs the route view cannot read).
+
+    A record that cannot be read or summarized is listed in the last set and,
+    unless finished, among the Tasks that need the PM; it ends no pass."""
     keys, busy, gw_agent, finished, running, needs = {}, {}, {}, {}, {}, {}
+    unreadable = set()
     directory = None
     try:
         for task_id in store.task_ids():
@@ -426,14 +442,29 @@ def _scan_pass(store, memo):
                     directory = store._dirfd(create=False)
                     if directory is None:
                         raise OSError('Task store root is gone')
-                record = store._read_at(directory, task_id, validate=False)
-                summary = _summarize(record)
+                memo.pop(task_id, None)
+                try:
+                    record = store._read_at(directory, task_id, validate=False)
+                except Exception:
+                    # An unreadable record is kept out of the route view, but it
+                    # never hides the other Tasks: it is shown as needing attention.
+                    unreadable.add(task_id)
+                    needs.setdefault(UNATTRIBUTED, set()).add(task_id)
+                    continue
                 need = _pm_need(store, directory, record)
+                try:
+                    summary = _summarize(record)
+                except Exception:
+                    # The route view cannot be trusted; the PM-needed view still
+                    # shows it (under its route, else unattributed) unless finished.
+                    unreadable.add(task_id)
+                    if not _is_finished(record):
+                        needs.setdefault(
+                            UNATTRIBUTED if need[0] is None else need[0], set()).add(task_id)
+                    continue
                 # Keep the summary only if the file did not change around the read.
                 if key is not None and record_key(store, task_id) == key:
                     memo[task_id] = (key, summary, need)
-                else:
-                    memo.pop(task_id, None)
             route, facts, runs, age = summary
             if route is not None:
                 busy.setdefault(route, set()).add(task_id)
@@ -448,7 +479,7 @@ def _scan_pass(store, memo):
     finally:
         if directory is not None:
             os.close(directory)
-    return keys, busy, gw_agent, finished, running, needs
+    return keys, busy, gw_agent, finished, running, needs, unreadable
 
 
 def _unchanged(store, keys):
@@ -468,24 +499,35 @@ def _scan_records(store, memo):
     no pass is stable.
     """
     for _ in range(_SCAN_ATTEMPTS):
-        keys, busy, gw_agent, finished, running, needs = _scan_pass(store, memo)
+        keys, busy, gw_agent, finished, running, needs, unreadable = _scan_pass(store, memo)
         if _unchanged(store, keys):
-            return busy, gw_agent, _route_runs(finished), running, needs
+            return busy, gw_agent, _route_runs(finished), running, needs, unreadable
     raise OSError('Task records kept changing')
 
 
-def _runs(store, unreadable_records, rescan):
-    """The record scan, or None when any record cannot be read."""
+def _full_scan(store, rescan):
+    """The record scan with its unreadable Task IDs (the last element), or None.
+
+    A Task that cannot be read does not fail the scan: the other Tasks are still
+    judged. None only when the store itself cannot be scanned.
+    """
     try:
         state = store.__dict__.setdefault(_MEMO, {'records': {}})
-        if rescan or unreadable_records or 'scan' not in state:
+        if rescan or 'scan' not in state:
             state['scan'] = None
-            if not unreadable_records:
-                state['scan'] = _scan_records(store, state['records'])
+            state['scan'] = _scan_records(store, state['records'])
         return state['scan']
     except Exception:
         # Fail closed: _scan_records left state['scan'] as None.
         return None
+
+
+def _runs(store, unreadable_records, rescan):
+    """The record scan for the route view, or None when any record cannot be read."""
+    scan = _full_scan(store, rescan)
+    if scan is None or unreadable_records or scan[5]:
+        return None
+    return scan[:5]
 
 
 def _allowed_routes():
@@ -582,12 +624,15 @@ def observe_runs(store, *, unreadable_records=False, rescan=True):
 def pm_needed(store, *, unreadable_records=False, rescan=False):
     """{route: sorted Task IDs} of the Tasks that need a PM action, or None in doubt.
 
-    The map has an entry only for a route with such a Task. None when the record
-    scan cannot be trusted (an unreadable Task, a store that keeps changing):
-    the caller must not read it as "no Task needs the PM". ``rescan=False``
-    reuses this store instance's last scan, like ``observe``. Writes nothing.
+    The map has an entry only for a route with such a Task. An unreadable Task
+    never hides the others: it is listed under ``UNATTRIBUTED``, a Task whose
+    route cannot be read too. None only when the store itself cannot be scanned
+    (a store that keeps changing): the caller must not read it as "no Task needs
+    the PM". ``unreadable_records`` (the caller's own validated scan found an
+    unreadable Task) does not stop the scan. ``rescan=False`` reuses this store
+    instance's last scan, like ``observe``. Writes nothing.
     """
-    scan = _runs(store, unreadable_records, rescan)
+    scan = _full_scan(store, rescan)
     if scan is None:
         return None
     return {route: sorted(task_ids) for route, task_ids in sorted(scan[4].items())}

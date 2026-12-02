@@ -793,8 +793,9 @@ def _inbox(store, session_key, *, reconcile):
     routes_code = None if routes is None else routes.get('error_code')
     # A stale run is an open Developer record the PM must close.
     routes_attention = bool(routes is not None and routes.get('stale_runs'))
-    # #3195: the Tasks that need the PM. None (doubt) shows nothing here: the
-    # route view of the same unreadable scan already carries its error code.
+    # #3195: the Tasks that need the PM. An unreadable Task never hides the
+    # others: it is listed under the 'unattributed' worker. None (the store
+    # cannot be scanned) shows nothing here: the route view carries its error code.
     needs = (idle_route_reminder.pm_needed(
         store, unreadable_records=bool(unreadable or store_code)) if reconcile else None)
     if needs and routes is not None:
