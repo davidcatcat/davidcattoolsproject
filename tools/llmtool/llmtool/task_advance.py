@@ -4057,6 +4057,22 @@ def derive_repair_state(repair_record):
     return 'UNKNOWN'
 
 
+def derive_advance_repair_state(repair_record):
+    """Advance's reading of a repair Task: retry-start runs stop like a start failure.
+
+    #3258: `task retry-start` also admits a no-change quota stop and a status
+    failure that proves the run did no work (start_failure.retry_checks). Such
+    a repair is retryable by the same command as a start failure, so advance
+    stops at DEVELOPER_START_FAILED for it too. Every other caller keeps the
+    narrower derive_repair_state reading, which still admits only a start
+    failure (start_failure.record_checks).
+    """
+    if (type(repair_record) is dict and
+            start_failure.retry_checks(repair_record).start_failure):
+        return 'START_FAILED'
+    return derive_repair_state(repair_record)
+
+
 def unknown_repair_reason(repair_record, claim, d6, pr):
     """#2325: why a launched repair with an unknown outcome may not be retried.
 
@@ -6813,7 +6829,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         repair_record = None
         try:
             repair_record = store.get(claim['repair_task_id'])
-            repair_state = (derive_repair_state(repair_record)
+            repair_state = (derive_advance_repair_state(repair_record)
                             if type(repair_record) is dict else 'RECORD_UNAVAILABLE')
         except Exception:
             repair_state = 'RECORD_UNAVAILABLE'
