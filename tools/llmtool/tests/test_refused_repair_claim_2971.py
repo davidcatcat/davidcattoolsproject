@@ -1,8 +1,9 @@
 """#2971: a repair refused before launch must not strand its head.
 
-Three steps: a repair writes attempt N as CLAIMED, the delegate refuses before
-launch (High Debug reference missing), and a later repair of the same head on a
-newer verdict, now with valid High Debug references, must replay that claim.
+Three steps: a repair writes its attempt as CLAIMED, the delegate refuses before
+launch (High Debug reference missing: it counts the D6's runs, the claim gate
+counts claims), and a later repair of the same head on a newer verdict, now
+with a confirmed diagnosis and valid High Debug references, must replay that claim.
 It must not refuse REPAIR_HEAD_ALREADY_CLAIMED, and it must not count a second
 attempt for the same head.
 
@@ -47,9 +48,6 @@ class RefusedRepairClaim2971Tests(unittest.TestCase):
     tearDown = _replay.RepairReplayRca2722Tests.tearDown
     _recorder = staticmethod(_replay.RepairReplayRca2722Tests._recorder)
     _seed_debug_required_replay = _replay.RepairReplayRca2722Tests._seed_debug_required_replay
-    _seed_debug_required_new_repair = (
-        _replay.RepairReplayRca2722Tests._seed_debug_required_new_repair)
-    _run_through_delegate = _replay.RepairReplayRca2722Tests._run_through_delegate
 
     def _claims(self):
         return self.store.get(TASK)['review_repair_claims']
@@ -111,9 +109,27 @@ class RefusedRepairClaim2971Tests(unittest.TestCase):
         comment = _comment(version=NEW_VERSION, comment_id=NEW_COMMENT_ID)
         return dict(comment, body=comment['body'] + extra_finding)
 
+    def _seed_count_divergence(self):
+        """The D6 holds four runs, but the Task's chain holds no review repair claim.
+
+        The review gate counts claims (none, so a repair needs no root cause and
+        is claimed as attempt 1), while the delegate counts the runs on the D6
+        (four, so it requires a High Debug reference). That is the #2958 shape.
+        No diagnosis is recorded yet: the gate has none to attach to the packet.
+        """
+        priors = [
+            _replay._prior_run_record(f'{n:032x}', created_at=f'2026-10-27T0{n}:00:00Z')
+            for n in range(1, 4)
+        ]
+        root = _replay._root_record()
+        root['review_dispatch_claim'][0]['version'] = OLD_VERSION
+        root['review_dispatch_claim'][0]['review_result']['review_text'] = (
+            self._old_comment()['body'])
+        self.store = _replay._D6TempTaskStore(self.temp.name, [root, *priors])
+
     def _refuse_before_launch(self):
-        """Steps 1 and 2: claim attempt 4 CLAIMED, then the delegate refuses before launch."""
-        self._seed_debug_required_new_repair()
+        """Steps 1 and 2: claim attempt 1 CLAIMED, then the delegate refuses before launch."""
+        self._seed_count_divergence()
         dispatched = []
         with self.assertRaises(LLMToolError) as caught:
             self._run([self._old_comment()], dispatched=dispatched)
@@ -121,19 +137,23 @@ class RefusedRepairClaim2971Tests(unittest.TestCase):
         self.assertIs(getattr(caught.exception, 'prelaunch_refusal', None), True)
         self.assertEqual(dispatched, [])
         claims = self._claims()
-        self.assertEqual([claim['state'] for claim in claims],
-                         ['DISPATCHED', 'DISPATCHED', 'DISPATCHED', 'CLAIMED'])
+        self.assertEqual([claim['state'] for claim in claims], ['CLAIMED'])
         claim = claims[-1]
-        self.assertEqual(claim['attempt'], 4)
+        self.assertEqual(claim['attempt'], 1)
         self.assertEqual(claim['version'], OLD_VERSION)
         self.assertEqual(claim['comment_id'], OLD_COMMENT_ID)
-        # The claim carries the diagnosis digest, as the delegate's packet check needs.
-        self.assertIn('high_debug_report_sha256', claim)
+        # No diagnosis existed at the claim, so the claim binds none.
+        self.assertNotIn('high_debug_report_sha256', claim)
         self.assertIsNone(self.store.get(claim['repair_task_id'])['developer'])
         return claim
 
     def _newer_verdict(self, *, extra_finding=''):
-        """A later formal verdict of the same head, with its own review claim and event."""
+        """A later formal verdict of the same head, and the diagnosis recorded since.
+
+        The verdict has its own review claim and event. The confirmed diagnosis
+        (step 3, RCA_CONFIRMED) is recorded on the Task but is not a claim
+        binding: the delegate still needs the High Debug references.
+        """
         root = self.store.get(TASK)
         claims = root['review_dispatch_claim']
         newer = copy.deepcopy(claims[0])
@@ -144,10 +164,12 @@ class RefusedRepairClaim2971Tests(unittest.TestCase):
         event = dict(next(item for item in events if item.get('source') == 'REVIEWER'),
                      event_id=NEW_EVENT_ID, session_id='review-' + NEW_EVENT_ID,
                      received_at='2026-10-27T05:30:00Z')
+        entry, debug_event = _replay._high_debug_entry()
         self.store.compare_and_update(
             TASK, expected={'record_sha256': root['record_sha256']},
             review_dispatch_claim=claims + [newer],
-            completion_events=events + [event])
+            high_debug=[entry],
+            completion_events=events + [event, debug_event])
 
     def test_newer_verdict_with_valid_debug_replays_the_refused_claim(self):
         claim = self._refuse_before_launch()
@@ -159,7 +181,7 @@ class RefusedRepairClaim2971Tests(unittest.TestCase):
 
         self.assertTrue(result['replayed'])
         self.assertEqual(result['repair_task_id'], claim['repair_task_id'])
-        self.assertEqual(result['attempt'], 4)
+        self.assertEqual(result['attempt'], 1)
         self.assertEqual(len(dispatched), 1)
         self.assertEqual(dispatched[0].task_id, claim['repair_task_id'])
         self.assertEqual(dispatched[0].high_debug_task, TASK)
@@ -194,12 +216,12 @@ class RefusedRepairClaim2971Tests(unittest.TestCase):
         self.assertEqual(str(caught.exception), 'DELEGATE_HIGH_DEBUG_TASK_REQUIRED')
         self.assertEqual(dispatched, [])
         self.assertEqual(self._claims()[-1]['state'], 'CLAIMED')
-        self.assertEqual(len(self._claims()), 4)
+        self.assertEqual(len(self._claims()), 1)
 
         result, dispatched = self._run(comments, high_debug=True)
         self.assertTrue(result['replayed'])
         self.assertEqual(len(dispatched), 1)
-        self.assertEqual(len(self._claims()), 4)
+        self.assertEqual(len(self._claims()), 1)
 
     def test_newer_verdict_with_a_new_finding_is_not_replayed(self):
         # F3: a changed finding set must not run under the claim's diagnosis.
@@ -233,9 +255,7 @@ class RefusedRepairClaim2971Tests(unittest.TestCase):
     def test_dispatched_claim_on_the_head_still_refuses_a_newer_verdict(self):
         # Only a claim that never reached a Developer is replayed; a claim that
         # was dispatched keeps the duplicate-claim refusal and its count.
-        self._seed_debug_required_new_repair()
-        with self.assertRaises(LLMToolError):
-            self._run([self._old_comment()])
+        self._refuse_before_launch()
         root = self.store.get(TASK)
         claims = root['review_repair_claims']
         claims[-1]['state'] = 'DISPATCHED'
@@ -250,8 +270,7 @@ class RefusedRepairClaim2971Tests(unittest.TestCase):
                       dispatched=dispatched, high_debug=True)
         self.assertEqual(caught.exception.review_repair_code, 'REPAIR_HEAD_ALREADY_CLAIMED')
         self.assertEqual(dispatched, [])
-        self.assertEqual([claim['state'] for claim in self._claims()],
-                         ['DISPATCHED'] * 4)
+        self.assertEqual([claim['state'] for claim in self._claims()], ['DISPATCHED'])
 
     def test_claim_whose_repair_task_has_a_developer_is_not_replayed(self):
         claim = self._refuse_before_launch()
@@ -266,7 +285,7 @@ class RefusedRepairClaim2971Tests(unittest.TestCase):
                       dispatched=dispatched, high_debug=True)
         self.assertEqual(caught.exception.review_repair_code, 'REPAIR_HEAD_ALREADY_CLAIMED')
         self.assertEqual(dispatched, [])
-        self.assertEqual(len(self._claims()), 4)
+        self.assertEqual(len(self._claims()), 1)
 
     def test_helper_replays_only_one_never_delegated_claim(self):
         pr = _replay.PR
