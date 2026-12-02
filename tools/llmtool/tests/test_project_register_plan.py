@@ -651,8 +651,13 @@ class RegistryTests(RegisterPlanBase):
         projects.chmod(0o700)
         (projects / "Demo").mkdir()
         (projects / "Demo").chmod(0o700)
+        # The config fixture is part of the starting state; only the plan's
+        # own effects may change the tree after this snapshot.
+        self.write_config()
         before = _snapshot(self.home)
-        code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
+        code, out, err = self.plan("demo", "--plan", "--config",
+                                   str(self.config_path),
+                                   permission_probes=ALL_PASS)
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         self.assertEqual(err, "llmtool: PROJECT_KEY_COLLISION\n")
