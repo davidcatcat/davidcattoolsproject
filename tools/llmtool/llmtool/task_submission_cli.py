@@ -2197,6 +2197,32 @@ def _review_write_paths_line(task):
     return 'Authorized write paths: ' + json.dumps(paths, ensure_ascii=True)
 
 
+def _review_family_lines(task, reviewer_identity):
+    """Return the authoring and reviewer model family lines of a review prompt (#3193).
+
+    The authoring family is the one the reviewed Task's Developer record names
+    through its model (task_completion._reviewer_author_family); the reviewer
+    family is the one the dispatched formal Reviewer route authors in
+    (review_dispatch._reviewer_family). A family that cannot be established is
+    stated as UNKNOWN, never guessed. The values come from fixed vocabularies, so
+    no recorded text reaches the prompt.
+    """
+    from . import review_dispatch  # review_dispatch imports this module lazily.
+    developer = task.get('developer') if type(task) is dict else None
+    try:
+        authoring = task_completion._reviewer_author_family(developer)
+    except Exception:
+        authoring = None
+    if authoring not in ('claude', 'codex', 'other'):
+        authoring = 'UNKNOWN'
+    reviewer = (review_dispatch._reviewer_family(reviewer_identity)
+                if type(reviewer_identity) is str else None)
+    if reviewer not in ('claude', 'codex'):
+        reviewer = 'UNKNOWN'
+    return (f'Authoring model family of the reviewed Task: {authoring}',
+            f'Reviewer model family: {reviewer}')
+
+
 def run_task_review_prompt(args, *, store=None):
     """Print a read-only Reviewer prompt only for one exact, mutually bound HEAD."""
     store = TaskStore() if store is None else store
@@ -2351,6 +2377,7 @@ def run_task_review_prompt(args, *, store=None):
         f'Review PR #{args.pr} at exact HEAD {expected_head}.',
         f'Scope: git diff {base_sha}...{expected_head}',
         'Review this scope only. Read-only review; do not edit files, run mutating commands, commit, push, or publish.',
+        *_review_family_lines(task, reviewer_identity),
     ]
     if reviewer_actor == 'Codex':
         lines.extend((
