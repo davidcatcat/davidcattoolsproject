@@ -161,7 +161,8 @@ class MergeTreeSourcesTests(unittest.TestCase):
              PKG + 'b.py': 'B = 2\n', 'scripts/outside.py': 'OUTSIDE = 2\n'})
         result = read_merged_python_sources(str(self.root), main_sha, head_sha)
         self.assertIsInstance(result, MergeConflict)
-        self.assertEqual(result.paths, (PKG + 'a.py', PKG + 'b.py', 'scripts/outside.py'))
+        # Conflict paths are sorted as plain strings, so 'scripts/' precedes 'tools/'.
+        self.assertEqual(result.paths, ('scripts/outside.py', PKG + 'a.py', PKG + 'b.py'))
 
     def test_size_limits_are_refused(self):
         main_sha, head_sha = self._clean_pair()
