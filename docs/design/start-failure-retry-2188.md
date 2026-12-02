@@ -2,7 +2,7 @@
 
 **Status (2026-11-17):** Implemented. PR 1 (#2243, gate/store/predicate), PR 2 (#2253, retry-start command and repair-packet persistence) and PR 3 (#2272, advance DEVELOPER_START_FAILED step and empty-successor diagnostic) are merged. The rest of this note is the original design, kept as history.
 
-**Update (2026-12-02, #3009 REPLAN deadlock):** `task retry-start` also admits a Claude quota stop (`CLAUDE_QUOTA_EXHAUSTED`) whose stored #2367 progress proves it changed no file (`start_failure.retry_checks`); `record_checks` is unchanged for task advance and the repair count. Check 5 no longer counts the #3012 Developer-ended terminal event, which `task inbox` records on every BLOCKED Developer and which made every start failure unretryable once the inbox was read.
+**Update (2026-12-02, #3009 REPLAN deadlock; 2026-12-03, PR #3248 / `ca67d9a1`):** In `tools/llmtool/llmtool/start_failure.py`, `retry_checks` (called by `classify` for `task retry-start`) admits three run shapes: (1) a start failure (`record_checks` checks 1–5), (2) a Claude quota stop (`CLAUDE_QUOTA_EXHAUSTED`) whose stored #2367 progress proves it changed no file (`_quota_retry_checks` and `quota_stop_no_change`), and (3) a Claude status failure (`CLAUDE_STATUS_FAILED`, PR #3248 for #3232/#3242) whose stored record proves no work (`_status_failure_retry_checks`: `claude_failure_evidence` has `is_error is True` and `0 <= num_turns <= 1`, no result/usage/progress/diagnosis, `execution` is `BLOCKED` with `native_session_id` `None` and `cleanup_status == 'CONFIRMED'`, plus `_check_5`). `record_checks` is unchanged for `task advance` and the repair count. `_nothing_later_started` (check 5) no longer counts the #3012 Developer-ended terminal event (`DIRECT_D6_DEVELOPER` / `developer-ended:`), which `task inbox` records on every BLOCKED Developer and which made every start failure unretryable once the inbox was read.
 
 Status: design only (#1502 WP-F unblock). v2 repairs codex-reviewer v1 FAIL (F1 dispatch gate, F2 repair packet,
 F3 PR disposition). Source read: `90b03dde`. Read: `task_submission_cli.py`, `task_store.py`, `task_advance.py`,
@@ -60,8 +60,41 @@ A Task's stored `developer` D is a **start failure** only when every check passe
 `CLAUDE_WRITE_SCOPE_VIOLATION`, `CLAUDE_OUTPUT_TOO_LARGE`, `CLAUDE_OUTPUT_INVALID`, `CLAUDE_STATUS_FAILED`,
 `CLAUDE_QUOTA_EXHAUSTED` and `CLAUDE_D6_BINDING_CHANGED` (`:5993`, raised after a run too). An Owner denial
 (`CLAUDE_DISPATCH_DENIED`, `OWNER_DISPATCH_DENIED`) and a non-Claude route are never one either.
+`CLAUDE_QUOTA_EXHAUSTED` and `CLAUDE_STATUS_FAILED` remain in `NEVER_START_FAILURE_CODES` for `record_checks`
+(`tools/llmtool/llmtool/start_failure.py`), so `task advance` and the repair count still never treat them as a start
+failure.
 A refusal before the CAS (`LLMTOOL_SOURCE_STALE`, D6, gate, chain) leaves `developer: None`, so the Task can simply be
 delegated again. That case is not a start failure.
+
+**Admitted by `retry_checks` (`task retry-start` only):** `tools/llmtool/llmtool/start_failure.py` `classify` runs
+`retry_checks` for checks 1–5 and then the live D6 check 6 (`d6_unchanged`). `retry_checks` admits three run shapes
+(each requiring check 1 from `record_checks`: `D.provider_profile == 'claude'`,
+`D.backend_session_semantics == 'CLI_REPORTED_SESSION_ID'`, `D.state == 'BLOCKED'`):
+
+1. **Start failure (`record_checks`):** checks 1–5 above pass, with `_nothing_later_started` ignoring `#3012`
+   `DIRECT_D6_DEVELOPER` / `developer-ended:` terminal events in `completion_events` and also checking
+   `completion_event_tombstones`.
+2. **No-change quota stop (`_quota_retry_checks`, `quota_stop_no_change`):**
+   - Check 2: `D.error_code == 'CLAUDE_QUOTA_EXHAUSTED'`; `D.progress` is a dict with exact keys
+     `{'state', 'head_sha', 'changed_files', 'unfinished_checks', 'session_id'}` where `progress['state'] == 'QUOTA_EXHAUSTED'`,
+     `D.source_sha` is 40 lowercase hex chars and `progress['head_sha'] == D.source_sha`, `progress['changed_files'] == []`,
+     `progress['unfinished_checks']` is a list of strings, and `progress['session_id']` matches `[A-Za-z0-9_-]{8,128}`;
+     `D.execution` is a dict with `status == 'BLOCKED'` and `native_session_id` either `None` or equal to
+     `progress['session_id']`.
+   - Check 3: `artifact`, `artifact_sha256` and `usage` are present and `None`; `no_changes_diagnosis` and
+     `blocked_reason` are absent or `None`; `changed_files` is absent, `None`, or `[]`.
+   - Check 4: `D.execution.get('cleanup_status') == 'CONFIRMED'`.
+   - Check 5 (`_check_5`): `completion.state == 'WAITING_EXECUTOR'`, `completion.evidence.result_head is None`, and
+     `_nothing_later_started` returns `True`.
+3. **No-work status failure (`_status_failure_retry_checks`, PR #3248 / `ca67d9a1`):**
+   - Check 2: `D.error_code == 'CLAUDE_STATUS_FAILED'`, and `D.claude_failure_evidence` is a dict with `is_error is True`
+     and `num_turns` an `int` with `0 <= num_turns <= 1`.
+   - Check 3: `artifact`, `artifact_sha256` and `usage` are present and `None`; `progress`, `no_changes_diagnosis` and
+     `blocked_reason` are absent or `None`; `changed_files` is absent, `None`, or `[]`.
+   - Check 4: `D.execution` is a dict with `status == 'BLOCKED'`, `'native_session_id' in execution` with
+     `execution['native_session_id'] is None`, and `cleanup_status == 'CONFIRMED'`.
+   - Check 5 (`_check_5`): `completion.state == 'WAITING_EXECUTOR'`, `completion.evidence.result_head is None`, and
+     `_nothing_later_started` returns `True`.
 
 ## 3. Retry: entry, write and dispatch gate
 
