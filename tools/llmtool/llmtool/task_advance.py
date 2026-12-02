@@ -4674,6 +4674,26 @@ def _pr_snapshot(number, github_get):
     return value if type(value) is dict else None
 
 
+def _dirty_bound_pr(pr, number, d6):
+    """True when the bound open PR snapshot at the result head is 'dirty' (#3213).
+
+    Only a clean D6 is bound: a dirty D6 still has to publish first. The PR
+    must name this number, be open and unmerged at the D6 result head, and its
+    GitHub snapshot must say mergeable_state 'dirty'. A PR before publish (no
+    bound number or snapshot), a merged or closed PR, and every other
+    mergeable_state keep their existing step.
+    """
+    head = d6.get('result_head') if type(d6) is dict else None
+    pr_head = pr.get('head') if type(pr) is dict else None
+    return (type(number) is int and 1 <= number <= 9999999 and
+            type(pr) is dict and pr.get('number', number) == number and
+            type(pr_head) is dict and pr_head.get('sha') == head and
+            type(head) is str and _HEX40.fullmatch(head) is not None and
+            d6.get('dirty') is not True and d6.get('state') != 'DIRTY' and
+            pr.get('state') in (None, 'open') and pr.get('merged') is not True and
+            pr.get('mergeable_state') == 'dirty')
+
+
 _REMOTE_TEST_EVENT_SOURCES = ('EC2_REMOTE_TEST', 'GITHUB_REMOTE_TEST')
 # #1019: steps that say this call refused or failed, so it handled no outcome.
 _ADVANCE_REFUSAL_STEPS = frozenset((
@@ -6770,6 +6790,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             pr = None
     except Exception:
         pr = None
+    if _dirty_bound_pr(pr, number, d6):
+        # #3213: GitHub starts no Mac CI run on a PR conflicting with main, so a
+        # WAITING_CI wait would never end. Stop every step, plan or real, before
+        # any label, review, EC2 or merge action and let the PM reapply the branch.
+        return {'task_id': task_id, 'step': 'STOPPED', 'result': None,
+                'next': 'STOPPED', 'codes': ['MERGE_PR_CONFLICT']}
     related = {'events': record.get('completion_events', []),
                'repair_claims': record.get('review_repair_claims', [])}
     repair_claims = []
