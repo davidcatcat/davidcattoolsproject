@@ -90,7 +90,7 @@ _SCAN_ATTEMPTS = 3
 PM_NEEDED_STEPS = frozenset((
     'DEVELOPER_ATTENTION', 'DEVELOPER_START_FAILED', 'REPAIR_OUTCOME_UNKNOWN',
     'REVIEW_UNUSABLE_STOPPED', 'REVIEW_NOT_POSTED', 'REVIEWER_ATTENTION',
-    'NEEDS_ATTENTION'))
+    'REVIEW_NO_CODE_FINDING', 'NEEDS_ATTENTION'))
 REVIEW_REPAIR_PM_REQUIRED = 'REVIEW_REPAIR_PM_REQUIRED'
 REVIEW_RESULT_REFUSED = 'RECORD_REVIEW_RESULT_REFUSED'
 RECORD_UNAVAILABLE = 'TASK_RECORD_UNAVAILABLE'
@@ -547,11 +547,14 @@ def _decide_record(store, record):
     unknown repair outcome always stays one for the PM. A Developer run that is
     still pending or dispatching is live: nothing is due from the PM yet.
 
-    Two stops that task advance finds only while it acts are derived read-only
+    Stops that task advance finds only while it acts are derived read-only
     (#3195 F1, F2): a repair the dispatcher would refuse ``REVIEW_REPAIR_PM_REQUIRED``
     (``_repair_stops_for_pm``), returned as ``STOPPED`` with that code, and a
     stored review refusal that cannot be re-run (``_stored_refusal_stop``),
-    returned as ``RECORD_REVIEW_RESULT`` with its fixed code. A refusal of
+    returned as ``RECORD_REVIEW_RESULT`` with its fixed code (or, when several
+    claims sit on the head, as ``REVIEW_UNUSABLE_STOPPED`` with that code; a
+    valid receipt there means the bounded re-run is not ruled out and the Task
+    is not listed). A refusal of
     ``review_result.record_review_result`` that leaves nothing stored in the
     TaskStore is out of scope: it cannot be told from the records.
 
@@ -608,6 +611,16 @@ def _decide_record(store, record):
         if code is not None:
             return 'RECORD_REVIEW_RESULT', [code], True
         return step, [], True
+    if step == 'REVIEW_UNUSABLE_STOPPED':
+        # Several claims on the head: task advance still tries the one bounded
+        # re-run of the newest stored refusal (F2 of the v1 review). It is a PM
+        # stop only when a stored signal refuses that re-run; with a valid
+        # receipt the re-run is not ruled out without a GitHub read, so the
+        # Task is not listed (the same boundary as REVIEW_REDISPATCH).
+        code = _stored_refusal_stop(store, record, number, head, d6, pr)
+        if code is not None:
+            return step, [code], True
+        return 'REVIEW_REDISPATCH', [], True
     return step, [], False
 
 

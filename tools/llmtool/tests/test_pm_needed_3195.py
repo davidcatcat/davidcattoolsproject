@@ -631,6 +631,55 @@ class StoredReviewRefusalTests(_StoredCase):
         self.assertEqual(self._needed(), {CODEX: [
             {'task_id': task_id, 'code': 'REVIEW_UNUSABLE_STOPPED'}]})
 
+    def test_a_second_claim_the_receipt_lets_task_advance_re_run_is_not_listed(self):
+        older = self._claim(version=1)
+        newer = self._claim(version=2)
+        task_id = self._write(review_dispatch_claim=[older, newer],
+                              task_binding={'contract_digest': DIGEST})
+        self._receipt(task_id, newer)
+        self.assertEqual(self._needed(), {})
+
+    def test_a_second_claim_with_a_re_run_already_done_needs_the_pm(self):
+        older = self._claim(version=1)
+        newer = self._claim(version=2)
+        task_id = self._write(review_dispatch_claim=[older, newer],
+                              task_binding={'contract_digest': DIGEST})
+        self._receipt(task_id, newer, rerun={'version': 3})
+        self.assertEqual(self._needed(), {CODEX: [
+            {'task_id': task_id, 'code': 'REVIEW_UNUSABLE_STOPPED'}]})
+
+    def test_a_second_claim_bound_to_another_contract_needs_the_pm(self):
+        older = self._claim(version=1)
+        newer = self._claim(version=2)
+        task_id = self._write(review_dispatch_claim=[older, newer],
+                              task_binding={'contract_digest': 'a' * 64})
+        self._receipt(task_id, newer)
+        self.assertEqual(self._needed(), {CODEX: [
+            {'task_id': task_id, 'code': 'REVIEW_UNUSABLE_STOPPED'}]})
+
+    def test_a_completed_review_fail_without_a_code_finding_needs_the_pm(self):
+        task_id = self._write(
+            review_dispatch_claim=[{'pr': 7, 'head_sha': HEAD, 'version': 1,
+                                    'state': 'COMPLETED'}],
+            completion_events=[{'source': 'REVIEWER', 'source_sha': HEAD, 'version': 1,
+                                'outcome': 'REVIEW_FAIL', 'findings_count': 0}])
+        self.assertEqual(self._needed(), {CODEX: [
+            {'task_id': task_id, 'code': 'REVIEW_NO_CODE_FINDING'}]})
+
+    def test_the_idle_note_is_refused_for_a_review_fail_without_a_code_finding(self):
+        task_id = self._write(
+            review_dispatch_claim=[{'pr': 7, 'head_sha': HEAD, 'version': 1,
+                                    'state': 'COMPLETED'}],
+            completion_events=[{'source': 'REVIEWER', 'source_sha': HEAD, 'version': 1,
+                                'outcome': 'REVIEW_FAIL', 'findings_count': 0}])
+        with self.assertRaises(LLMToolError) as raised:
+            idle_route_notes.record(self.store, route=CODEX, kind='NO_ELIGIBLE_WORK',
+                                    reason='Synthetic reason.')
+        self.assertEqual(raised.exception.idle_note_code, 'IDLE_NOTE_PM_NEEDED')
+        self.assertEqual(raised.exception.idle_note_tasks,
+                         [{'task_id': task_id, 'code': 'REVIEW_NO_CODE_FINDING'}])
+        self.assertFalse((self.store.root / idle_route_notes.NOTES_NAME).exists())
+
     def test_no_github_read_is_made_and_nothing_is_written(self):
         self._refused(receipt=False)
         before = self._snapshot()
