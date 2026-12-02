@@ -699,6 +699,7 @@ def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, ve
             verdict['verdict'] not in ('PASS', 'FIX', 'FAIL', 'BLOCKED')):
         _refuse('REVIEW_NOT_POSTED', reason='VERDICT_STATUS_INVALID')
     if (type(verdict.get('review')) is not str or
+            not verdict['review'].strip() or
             len(verdict['review'].encode('utf-8', 'replace')) > 65536):
         _refuse('REVIEW_NOT_POSTED', reason='VERDICT_TEXT_INVALID')
     lines = [line for line in verdict['review'].splitlines() if line.strip()]
@@ -1508,7 +1509,8 @@ def _parse_agy_review(raw, *, task, head, version=1):
     if type(status) is not str or status not in ('PASS', 'FIX', 'FAIL', 'BLOCKED'):
         _refuse('REVIEW_NOT_POSTED', reason='VERDICT_STATUS_INVALID')
     review = verdict.get('review')
-    if type(review) is not str or len(review.encode('utf-8', 'replace')) > 65536:
+    if (type(review) is not str or not review.strip() or
+            len(review.encode('utf-8', 'replace')) > 65536):
         _refuse('REVIEW_NOT_POSTED', reason='VERDICT_TEXT_INVALID')
     lines = [line for line in review.splitlines() if line.strip()]
     displayed_status = 'PASS' if status == 'PASS' else 'FAIL'
