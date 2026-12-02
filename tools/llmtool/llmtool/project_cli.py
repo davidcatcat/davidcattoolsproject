@@ -1,9 +1,13 @@
-"""CLI handler for the offline, read-only ``project list`` command.
+"""CLI handlers for the read-only ``project list`` and ``project register``.
 
-The registry and each project's trust bytes come only from
+For ``list``, the registry and each project's trust bytes come only from
 ``project_files_read``; the rows come only from
 ``project_listing.list_projects``.  This module formats those rows and
 performs no parsing, schema check, write, prompt or network access.
+
+``project register`` supports only ``--plan``, which delegates to
+``project_register_plan``; ``--apply`` refuses
+``PROJECT_OPERATION_UNSUPPORTED``.
 """
 
 from __future__ import annotations
@@ -13,10 +17,14 @@ import os
 import sys
 
 from llmtool import project_files_read, project_listing
+from llmtool.project_github_user import ProjectGitHubUserError
 from llmtool.project_key import ProjectKeyError
+from llmtool.project_root_stat import ProjectRootStatError
 from llmtool.trust import TrustError
 
 PROJECT_REGISTRY_MISSING = "PROJECT_REGISTRY_MISSING"
+PROJECT_OPERATION_UNSUPPORTED = "PROJECT_OPERATION_UNSUPPORTED"
+PROJECT_INPUT_REQUIRED = "PROJECT_INPUT_REQUIRED"
 
 # A malformed or oversized trust file is refused by the reader before its
 # bytes are returned.  These synthetic byte strings let the listing report
@@ -34,6 +42,16 @@ def add_project_parser(subparsers):
         "list", help="List registered projects offline and read-only")
     listing.add_argument(
         "--json", action="store_true", help="output version-1 JSON")
+    register = actions.add_parser(
+        "register", help="Plan a project registration (read-only)")
+    register.add_argument("key", nargs="?", help="project key")
+    mode = register.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--plan", action="store_true", help="print the plan; write nothing")
+    mode.add_argument(
+        "--apply", action="store_true", help="not supported")
+    register.add_argument("--config", help="explicit trust values file")
+    register.add_argument("--plan-digest", help="not supported")
     return parser
 
 
@@ -106,5 +124,48 @@ def run_project_list(args):
     return 0
 
 
-__all__ = ["PROJECT_REGISTRY_MISSING", "add_project_parser",
-           "run_project_list"]
+def _refusal(error):
+    """Print one refusal line: the fixed code and, if any, the fixed probe."""
+    line = "llmtool: " + error.code
+    probe = getattr(error, "probe", None)
+    if probe:
+        line += " probe=" + probe
+    print(line, file=sys.stderr)
+    return 1
+
+
+def run_project_register(args, *, home=None, **seams):
+    """Run ``project register``; only the read-only ``--plan`` form exists.
+
+    ``home`` and ``seams`` are keyword arguments for tests; they are passed on
+    to ``project_register_plan.build_register_plan``.  The command never
+    prompts and writes nothing.
+    """
+    if args.apply:
+        return _refusal(TrustError(PROJECT_OPERATION_UNSUPPORTED))
+    if not args.plan:
+        # The interactive form is not built; it never prompts (contract 3.4).
+        return _refusal(TrustError(PROJECT_INPUT_REQUIRED))
+    if args.config is None or args.plan_digest is not None:
+        print("llmtool: invalid command or options; use --help",
+              file=sys.stderr)
+        return 2
+
+    # Imported here so that ``project list`` does not load the observers.
+    from . import project_register_plan
+
+    if home is None:
+        home = os.path.expanduser("~")
+    try:
+        plan = project_register_plan.build_register_plan(
+            args.key, args.config, home=home, **seams)
+    except (TrustError, ProjectKeyError, ProjectRootStatError,
+            ProjectGitHubUserError) as error:
+        return _refusal(error)
+    print(plan.text)
+    return 0
+
+
+__all__ = ["PROJECT_INPUT_REQUIRED", "PROJECT_OPERATION_UNSUPPORTED",
+           "PROJECT_REGISTRY_MISSING", "add_project_parser",
+           "run_project_list", "run_project_register"]
