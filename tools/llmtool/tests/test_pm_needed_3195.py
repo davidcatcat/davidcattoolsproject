@@ -207,14 +207,22 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(_derive((task_id, record)), [])
 
     def test_a_review_repair_after_an_earlier_one_needs_the_pm(self):
+        # The earlier repair's child Task is readable, so only the repair count
+        # is in question, not the chain.
+        child = uuid.uuid4().hex
         task_id, record = _failed_review(
-            review_repair_claims=[_repair_claim('FAILED')])
-        self.assertEqual(_derive((task_id, record)),
+            review_repair_claims=[_repair_claim('FAILED', repair_id=child)])
+        readable = {'task_id': child, 'state': 'PM_PENDING', 'developer': None}
+        self.assertEqual(_derive((task_id, record), extra={child: readable}),
                          [_entry(task_id, 'REVIEW_REPAIR_PM_REQUIRED')])
 
     def test_a_repair_step_of_a_head_with_no_review_claim_is_a_test_repair(self):
-        task_id, record = _task(review_repair_claims=[_repair_claim('FAILED')])
-        self.assertEqual(_derive((task_id, record), decide=_fake('REPAIR_REVIEW')), [])
+        child = uuid.uuid4().hex
+        task_id, record = _task(review_repair_claims=[
+            _repair_claim('FAILED', repair_id=child)])
+        readable = {'task_id': child, 'state': 'PM_PENDING', 'developer': None}
+        self.assertEqual(_derive((task_id, record), extra={child: readable},
+                                 decide=_fake('REPAIR_REVIEW')), [])
 
     def test_a_repair_retry_on_a_reviewed_head_needs_the_pm(self):
         child = uuid.uuid4().hex
