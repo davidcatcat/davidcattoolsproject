@@ -145,10 +145,13 @@ def _comment_verdict(comment, *, head, version, task):
         _refuse('REVIEW_RESULT_INVALID')
     if updated_at != created_at:
         outcome = 'REVIEW_FAIL'
+    # #3121: a structured "Finding: F<n> [<severity>]" written mid-line (after a
+    # lead-in sentence) is still a finding; counting it 0 made repair refuse.
     findings = sum(1 for line in lines[2:]
                    if line.lstrip().startswith(('-', '*')) or
                    re.match(r'(?i)^finding\b', line.strip()) or
-                   _PRIORITY_FINDING.match(line.strip()))
+                   _PRIORITY_FINDING.match(line.strip()) or
+                   _FINDING_ID.search(line))
     return (updated_at, comment_id, outcome, findings)
 
 

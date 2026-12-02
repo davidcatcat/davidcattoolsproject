@@ -894,7 +894,11 @@ def _blocking_finding_lines(text):
         stripped = line.strip()
         if not (re.match(r'(?i)^finding\b', stripped) or
                 review_result._PRIORITY_FINDING.match(stripped)):
-            continue
+            # #3121: a structured finding after a lead-in sentence on the same line.
+            inline = review_result._FINDING_ID.search(stripped)
+            if inline is None:
+                continue
+            stripped = stripped[inline.start():]
         if _NON_BLOCKING_FINDING.match(stripped):
             continue
         lines.append(stripped)
