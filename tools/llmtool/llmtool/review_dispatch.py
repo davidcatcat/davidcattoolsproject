@@ -64,7 +64,8 @@ _D6_CREATE_FAILURE_REASONS = frozenset((
     'REVIEWER_D6_CREATE_FAILED', 'REVIEWER_D6_CREATE_TIMEOUT'))
 REVIEW_FAILURE_REASONS = _D6_CREATE_FAILURE_REASONS | frozenset((
     'OUTPUT_UNREADABLE', 'OUTPUT_NOT_JSONL', 'THREAD_ID_INVALID', 'MESSAGE_NOT_TEXT',
-    'NO_FINAL_MESSAGE', 'NO_THREAD_ID', 'VERDICT_NOT_JSON', 'VERDICT_WRONG_FIELDS',
+    'NO_FINAL_MESSAGE', 'NO_THREAD_ID', 'VERDICT_NOT_JSON', 'VERDICT_AMBIGUOUS',
+    'VERDICT_WRONG_FIELDS',
     'VERDICT_BINDING_MISMATCH', 'VERDICT_STATUS_INVALID', 'VERDICT_TEXT_INVALID',
     'REVIEW_HEADER_MISMATCH', 'REVIEW_BINDING_LINE_MISSING',
     'REVIEW_CLASSIFIER_REJECTED',
@@ -1406,6 +1407,42 @@ def _agy_envelope_usage(raw):
     return usage, None
 
 
+_AGY_VERDICT_KEYS = frozenset(('task_id', 'run_id', 'head', 'verdict', 'review'))
+# Bound on the '{' positions tried in one reply, so a hostile reply stays cheap.
+_AGY_EXTRACT_MAX_ATTEMPTS = 256
+
+
+def _extract_agy_verdict_object(response):
+    """#3240: return the one candidate verdict object inside ``response``.
+
+    A candidate is a JSON object that holds every required binding key. Prose
+    and fenced blocks around it are ignored. No candidate refuses with
+    VERDICT_NOT_JSON; more than one refuses with VERDICT_AMBIGUOUS. The result
+    is only a candidate: the caller still checks fields, binding and review text.
+    """
+    decoder = json.JSONDecoder(object_pairs_hook=_unique_json_object)
+    candidates = []
+    attempts = 0
+    position = response.find('{')
+    while position != -1:
+        attempts += 1
+        if attempts > _AGY_EXTRACT_MAX_ATTEMPTS:
+            _refuse('REVIEW_NOT_POSTED', reason='VERDICT_NOT_JSON')
+        try:
+            value, end = decoder.raw_decode(response, position)
+        except (ValueError, TypeError, RecursionError):
+            position = response.find('{', position + 1)
+            continue
+        if type(value) is dict and _AGY_VERDICT_KEYS <= set(value):
+            candidates.append(value)
+        position = response.find('{', end)
+    if not candidates:
+        _refuse('REVIEW_NOT_POSTED', reason='VERDICT_NOT_JSON')
+    if len(candidates) > 1:
+        _refuse('REVIEW_NOT_POSTED', reason='VERDICT_AMBIGUOUS')
+    return candidates[0]
+
+
 def _parse_agy_review(raw, *, task, head, version=1):
     """Accept one exact, binding-complete AGY Reviewer reply.
 
@@ -1434,14 +1471,17 @@ def _parse_agy_review(raw, *, task, head, version=1):
     try:
         verdict = json.loads(response.strip(), object_pairs_hook=_unique_json_object)
     except (ValueError, TypeError, RecursionError):
-        _refuse('REVIEW_NOT_POSTED', reason='VERDICT_NOT_JSON')
+        # #3240: the reply is not one bare JSON value. Accept it only when it
+        # holds exactly one candidate verdict object among extra prose or a
+        # fenced block; every field and binding check below still applies.
+        verdict = _extract_agy_verdict_object(response)
     binding = task.get('task_binding')
     if type(binding) is not dict:
         _refuse('REVIEW_PROMPT_BINDING_MISSING')
     task_id = task.get('task_id')
     run_id = task.get('run_id')
     contract_digest = binding.get('contract_digest')
-    expected = {'task_id', 'run_id', 'head', 'verdict', 'review'}
+    expected = _AGY_VERDICT_KEYS
     if type(verdict) is not dict or set(verdict) - {'contract_digest'} != expected:
         _refuse('REVIEW_NOT_POSTED', reason='VERDICT_WRONG_FIELDS')
     mismatched = [key for key, value in
