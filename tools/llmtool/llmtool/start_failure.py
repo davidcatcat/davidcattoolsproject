@@ -38,14 +38,22 @@ START_FAILURE_CODES = frozenset((
 ))
 
 # Section 2 "Never a start failure": codes raised after a run (or possibly after
-# one), and the Owner denials. Listed for review and tests; the classifier
+# one), and the Owner denials. Listed for review and tests; record_checks
 # admits only START_FAILURE_CODES, so any other code is refused as well.
+# retry_checks (task retry-start only) also admits a quota stop and a status
+# failure when the stored record proves the run did no work.
 NEVER_START_FAILURE_CODES = frozenset((
     'CLAUDE_RESULT_UNKNOWN', 'CLAUDE_NO_CHANGES', 'CLAUDE_WRITE_SCOPE_VIOLATION',
     'CLAUDE_OUTPUT_TOO_LARGE', 'CLAUDE_OUTPUT_INVALID', 'CLAUDE_STATUS_FAILED',
     'CLAUDE_QUOTA_EXHAUSTED', 'CLAUDE_D6_BINDING_CHANGED',
     'CLAUDE_DISPATCH_DENIED', 'OWNER_DISPATCH_DENIED',
 ))
+
+# #3232: the one post-spawn code task retry-start also admits, only with the
+# CLI's own evidence of an empty run (_status_failure_retry_checks). A run
+# that answered at all has more turns than this.
+STATUS_FAILURE_CODE = 'CLAUDE_STATUS_FAILED'
+STATUS_FAILURE_MAX_TURNS = 1
 
 # #2367 P0-B: the quota stop each progress-recording route writes (AGY and
 # Claude; task_store gates 'progress' to these two profiles), and the exact
@@ -246,6 +254,44 @@ def _quota_retry_checks(record):
     if developer['execution'].get('cleanup_status') != 'CONFIRMED':
         return _not(4)
     # Check 5: as for a start failure.
+    return _check_5(record)
+
+
+def _status_failure_retry_checks(record):
+    """Checks 2-5 for a Claude status failure whose stored record proves no work.
+
+    #3232/#3242: a run the CLI ended at once with an error, for example a 401
+    expired login, is CLAUDE_STATUS_FAILED. It is never a start failure, and
+    no other command could run the repair again. It is admitted only when the
+    record shows the CLI reported an error after at most one turn, with no
+    usage, no native session, no progress and no result, and its process was
+    cleaned up. Check 6 (the live D6 is unchanged) still applies in classify.
+    """
+    developer = record['developer']
+    # Check 2: the status code with the CLI's own error evidence of an empty run.
+    evidence = developer.get('claude_failure_evidence')
+    turns = evidence.get('num_turns') if type(evidence) is dict else None
+    if (developer.get('error_code') != STATUS_FAILURE_CODE or
+            type(evidence) is not dict or evidence.get('is_error') is not True or
+            type(turns) is not int or not 0 <= turns <= STATUS_FAILURE_MAX_TURNS):
+        return _not(2)
+    # Check 3: no result, usage, progress or diagnosis.
+    if not (all(field in developer and developer[field] is None
+                for field in _EMPTY_RESULT_FIELDS) and
+            not any(developer.get(field) is not None for field in _ABSENT_RESULT_FIELDS) and
+            developer.get('changed_files') in (None, [])):
+        return _not(3)
+    # Check 4: the blocked process never opened a session and was cleaned up.
+    execution = developer.get('execution')
+    if not (type(execution) is dict and execution.get('status') == 'BLOCKED' and
+            'native_session_id' in execution and execution['native_session_id'] is None and
+            execution.get('cleanup_status') == 'CONFIRMED'):
+        return _not(4)
+    return _check_5(record)
+
+
+def _check_5(record):
+    """Check 5 for a retried run: waiting for the executor, no result, nothing later."""
     completion = record.get('completion')
     evidence = completion.get('evidence') if type(completion) is dict else None
     if not (type(completion) is dict and completion.get('state') == 'WAITING_EXECUTOR' and
@@ -256,16 +302,19 @@ def _quota_retry_checks(record):
 
 
 def retry_checks(record):
-    """Checks 1-5 for ``task retry-start``: a start failure or a no-change quota stop.
+    """Checks 1-5 for ``task retry-start``: a start failure or a run that did no work.
 
-    A record that fails the start-failure check 2 is tried as a quota stop;
-    every other verdict is the start-failure verdict. record_checks does not
-    admit quota stops, so task advance and the repair count keep their own
-    reading of a start failure.
+    A record that fails the start-failure check 2 is tried as a no-change
+    quota stop, then as a status failure that proves no work (#3232); every
+    other verdict is the start-failure verdict. record_checks admits neither,
+    so task advance and the repair count keep their own reading of a start
+    failure.
     """
     verdict = record_checks(record)
     if verdict.start_failure or verdict.failed_check != 2:
         return verdict
+    if record['developer'].get('error_code') == STATUS_FAILURE_CODE:
+        return _status_failure_retry_checks(record)
     return _quota_retry_checks(record)
 
 
