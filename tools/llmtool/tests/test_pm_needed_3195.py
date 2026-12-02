@@ -222,12 +222,19 @@ class RepairTests(unittest.TestCase):
 
     def test_an_unreadable_repair_child_of_a_live_claim_needs_the_pm(self):
         child = uuid.uuid4().hex
-        for name, extra in (('missing', {}), ('unreadable', {child: None})):
+        # An unreadable child record is itself a record that cannot be read, so
+        # it is reported on its own beside the parent that waits for it.
+        for name, extra, own in (
+                ('missing', {}, []),
+                ('unreadable', {child: None},
+                 [_entry(child, 'PM_NEEDED_RECORD_UNREADABLE', None)])):
             with self.subTest(name=name):
                 task_id, record = _failed_review(
                     review_repair_claims=[_repair_claim('DISPATCHED', HEAD, repair_id=child)])
-                self.assertEqual(_derive((task_id, record), extra=extra),
-                                 [_entry(task_id, 'REPAIR_TASK_RECORD_UNAVAILABLE')])
+                expected = sorted(
+                    [_entry(task_id, 'REPAIR_TASK_RECORD_UNAVAILABLE')] + own,
+                    key=lambda item: item['task_id'])
+                self.assertEqual(_derive((task_id, record), extra=extra), expected)
 
     def test_a_chain_in_doubt_counts_as_a_repair_already_used(self):
         task_id, record = _failed_review(continues='f' * 32)
