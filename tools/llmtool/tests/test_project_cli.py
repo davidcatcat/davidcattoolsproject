@@ -256,6 +256,10 @@ class ProjectListCLITests(unittest.TestCase):
             _registry({"alpha": _entry(alpha_raw)}),
             sort_keys=True).encode("utf-8"))
         self.write_trust("alpha", alpha_raw)
+        # Warm any platform-level housekeeping that an interpreter start may
+        # place in a fresh HOME (for example macOS user preferences), so the
+        # measured run below is judged on its own writes only.
+        self.run_cli("project", "list", "--help")
         before = _snapshot(self.home)
 
         result = self.run_cli("project", "list", "--json")

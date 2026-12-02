@@ -280,6 +280,25 @@ class ProjectFilesReadTest(unittest.TestCase):
             "TRUST_ANCESTOR_INVALID",
             lambda: pfr.projects_directory_has_entries(self.home))
 
+    def test_projects_directory_symlink_is_refused_without_o_nofollow(self):
+        # Guard the helper's own no-symlink check: a platform that opens the
+        # link target despite O_NOFOLLOW must still refuse it.
+        self.make_root()
+        real = self.home / "real-projects"
+        real.mkdir()
+        real.chmod(0o700)
+        (self.root / "projects").symlink_to(real, target_is_directory=True)
+        real_open = os.open
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+        def following_open(path, flags, *args, **kwargs):
+            return real_open(path, flags & ~nofollow, *args, **kwargs)
+
+        with mock.patch.object(pfr.os, "open", side_effect=following_open):
+            self.assertRefused(
+                "TRUST_ANCESTOR_INVALID",
+                lambda: pfr.projects_directory_has_entries(self.home))
+
     def test_projects_directory_must_be_owner_only(self):
         projects = self.make_projects()
         projects.chmod(0o755)

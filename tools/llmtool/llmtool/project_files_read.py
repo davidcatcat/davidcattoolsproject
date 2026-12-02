@@ -242,6 +242,17 @@ def projects_directory_has_entries(home):
         trust._check_directory(fd, uid, "TRUST_ANCESTOR_INVALID")
         _reject_worktree(fd)
         for index, part in enumerate(parts):
+            # O_NOFOLLOW is the primary guard, but check the entry itself so a
+            # platform that follows a directory symlink despite that flag still
+            # refuses it here instead of listing the link target.
+            try:
+                entry_info = os.stat(part, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return False
+            except OSError:
+                trust._fail("TRUST_ANCESTOR_INVALID")
+            if stat.S_ISLNK(entry_info.st_mode):
+                trust._fail("TRUST_ANCESTOR_INVALID")
             try:
                 child = os.open(part, _FLAGS_DIR, dir_fd=fd)
             except FileNotFoundError:

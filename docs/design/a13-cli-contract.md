@@ -407,7 +407,7 @@ not built past the stated limit until a reviewed decision answers it.
 
 | ID | Interface | Question | Until decided |
 |---|---|---|---|
-| Q1 | Registry module (4.1 to 4.3) | Which file and functions provide the registry reader, writer and planner, and what lock does a plan or list take without writing? | For `list`: reader `project_files_read.read_registry` and `read_project_trust`; rows `project_listing.list_projects`; no lock. Writer and planner: `UNKNOWN` |
+| Q1 | Registry module (4.1 to 4.3) | Which file and functions provide the registry reader, writer and planner, and what lock does a plan or list take without writing? | For `list`: reader `project_files_read.read_registry`, `read_project_trust` and `projects_directory_has_entries`; rows `project_listing.list_projects`; no lock. Writer and planner: `UNKNOWN` |
 | Q2 | Planner (3.5) | What are the config file format and the digest serialization, and which module owns the digest shared with `setup` (R5)? | No apply form |
 | Q3 | Consent record (4.4 to 4.7) | The O5 record, scope, expiry, storage, arguments, refusal code and revoke result when nothing is recorded | No consent permits an external write (N17) |
 | Q4 | Acceptance record (4.8) | Where is it stored, how is the authorized human established, and must the head be verified in the registered repository? | `accept` records nothing |
