@@ -34,7 +34,7 @@ from .merge_gate_decision import (
     RequiredCheckEvidence,
     TestOutcome,
     _is_exact_nonempty_str,
-    _is_full_commit_head,
+    is_full_commit_head,
 )
 
 __all__ = [
@@ -100,7 +100,7 @@ def build_required_check_evidence(project, head, configured_check, result):
             or configured_check.mode != LOCAL_EXECUTION_MODE):
         return _refusal(name, CHECK_STATE_UNKNOWN)
 
-    if not _is_full_commit_head(head):
+    if not is_full_commit_head(head):
         return _refusal(name, CHECK_STATE_UNKNOWN)
 
     tests = configured_check.tests
