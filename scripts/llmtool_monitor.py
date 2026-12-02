@@ -8080,7 +8080,11 @@ def _abandon_facts(root: str, reuse: float = ABANDON_REUSE,
             left -= len(raw)
             parsed = _remote_test_json(raw) if raw else None
             if type(parsed) is not dict:
+                # Not cached: an unchanged file would otherwise be served from the
+                # cache later as a read one, and its shortfall would be lost (a
+                # clear then goes ahead on a list that is not complete).
                 unread.append(index)
+                continue
             fresh[name] = (key, _abandon_fact(parsed))
         # Where the next call carries on: just before the first deferred file,
         # else after the last name looked at; a finished pass starts again.
