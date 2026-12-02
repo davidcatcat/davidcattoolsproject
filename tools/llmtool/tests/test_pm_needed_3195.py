@@ -46,6 +46,8 @@ STOPS = (
     ('opencode', ('STOPPED', ['REVIEW_REPAIR_PM_REQUIRED']), 'REVIEW_REPAIR_PM_REQUIRED'),
     ('codex', ('RECORD_REVIEW_RESULT', ['REVIEW_RESULT_SYNTHETIC']),
      'RECORD_REVIEW_RESULT_REFUSED'),
+    # A decision that cannot be made from the records stays one for the PM.
+    ('codex', ('DECISION_UNAVAILABLE', []), 'TASK_DECISION_UNAVAILABLE'),
 )
 
 
@@ -177,6 +179,53 @@ class DerivationTests(_PmCase):
         parent, repair_id = self._repair_pair('agy')
         self._needs_pm({parent: NO_ACTION, repair_id: ATTENTION})
         self.assertEqual(self._needed(), {})
+
+    def _close(self, task_id):
+        path = self.store.root / (task_id + '.json')
+        value = json.loads(path.read_text(encoding='utf-8'))
+        value['lineage'] = {'state': 'CLOSED'}
+        path.write_text(json.dumps(value), encoding='utf-8')
+
+    def _unreadable_repair(self, repair_id):
+        """A store read that fails for the repair Task only."""
+        original = self.store._read_at
+
+        def read_at(directory, other, **options):
+            if other == repair_id:
+                raise LLMToolError('synthetic unreadable record')
+            return original(directory, other, **options)
+
+        return patch.object(self.store, '_read_at', side_effect=read_at)
+
+    def test_a_repair_task_named_only_by_a_closed_task_is_judged_on_its_own(self):
+        parent, repair_id = self._repair_pair('agy')
+        self._close(parent)
+        self._needs_pm({repair_id: ATTENTION})
+        self.assertEqual(self._needed(), {'agy': [_item(repair_id, 'DEVELOPER_ATTENTION')]})
+
+    def test_an_unreadable_repair_task_of_a_closed_task_is_reported(self):
+        parent, repair_id = self._repair_pair('agy')
+        self._close(parent)
+        self._needs_pm({})
+        with self._unreadable_repair(repair_id):
+            needed = self._needed()
+        self.assertEqual(needed, {route: [_item(repair_id, 'TASK_RECORD_UNAVAILABLE')]
+                                  for route in ROUTES})
+
+    def test_an_unreadable_repair_task_of_a_task_with_no_outcome_is_reported(self):
+        parent, repair_id = self._repair_pair('agy')
+        self._needs_pm({parent: NO_ACTION})
+        with self._unreadable_repair(repair_id):
+            needed = self._needed()
+        self.assertEqual(needed, {route: [_item(repair_id, 'TASK_RECORD_UNAVAILABLE')]
+                                  for route in ROUTES})
+
+    def test_an_unreadable_repair_task_is_left_to_the_task_that_reports(self):
+        parent, repair_id = self._repair_pair('agy')
+        self._needs_pm({parent: ATTENTION})
+        with self._unreadable_repair(repair_id):
+            needed = self._needed()
+        self.assertEqual(needed, {CODEX: [_item(parent, 'DEVELOPER_ATTENTION')]})
 
     def test_a_dispatched_repair_adds_its_own_route(self):
         parent, repair_id = self._repair_pair('agy')
@@ -785,9 +834,32 @@ class StoredReviewRefusalTests(_StoredCase):
     def _refusal(self, task_id):
         return {CODEX: [{'task_id': task_id, 'code': REFUSED}]}
 
-    def test_a_refusal_the_receipt_lets_task_advance_re_run_is_not_listed(self):
+    def test_a_refusal_whose_re_run_only_a_github_read_could_allow_needs_the_pm(self):
+        # The receipt and the stored signals do not rule the re-run out, but task
+        # advance needs a GitHub read to show that no verdict was posted. That
+        # read is never made here, so the next step is undecidable from the records.
+        task_id = self._refused()
+        self.assertEqual(self._needed(), {CODEX: [
+            {'task_id': task_id, 'code': 'TASK_DECISION_UNAVAILABLE'}]})
+
+    def test_the_idle_note_is_refused_for_a_refusal_that_cannot_be_decided(self):
+        task_id = self._refused()
+        with self.assertRaises(LLMToolError) as raised:
+            idle_route_notes.record(self.store, route=CODEX, kind='NO_ELIGIBLE_WORK',
+                                    reason='Synthetic reason.')
+        self.assertEqual(raised.exception.idle_note_code, 'IDLE_NOTE_PM_NEEDED')
+        self.assertEqual(raised.exception.idle_note_tasks,
+                         [{'task_id': task_id, 'code': 'TASK_DECISION_UNAVAILABLE'}])
+        self.assertFalse((self.store.root / idle_route_notes.NOTES_NAME).exists())
+
+    def test_a_re_run_that_is_positively_allowed_is_left_to_task_advance(self):
+        # Only a re-run the check allows (its verdict read found none) is left to
+        # task advance. The reminder's own reader never reads, so the allowance is
+        # injected here; the Task is then not listed.
         self._refused()
-        self.assertEqual(self._needed(), {})
+        with patch.object(idle_route_reminder, '_stored_refusal_stop',
+                          return_value=(2, None)):
+            self.assertEqual(self._needed(), {})
 
     def test_a_refusal_without_a_receipt_needs_the_pm(self):
         self.assertEqual(self._needed(), {})
@@ -818,13 +890,23 @@ class StoredReviewRefusalTests(_StoredCase):
         self.assertEqual(self._needed(), {CODEX: [
             {'task_id': task_id, 'code': 'REVIEW_UNUSABLE_STOPPED'}]})
 
-    def test_a_second_claim_the_receipt_lets_task_advance_re_run_is_not_listed(self):
+    def test_a_second_claim_whose_re_run_only_a_github_read_could_allow_needs_the_pm(self):
         older = self._claim(version=1)
         newer = self._claim(version=2)
         task_id = self._write(review_dispatch_claim=[older, newer],
                               task_binding={'contract_digest': DIGEST})
         self._receipt(task_id, newer)
-        self.assertEqual(self._needed(), {})
+        self.assertEqual(self._needed(), {CODEX: [
+            {'task_id': task_id, 'code': 'REVIEW_UNUSABLE_STOPPED'}]})
+
+    def test_a_second_claim_with_a_positively_allowed_re_run_is_left_to_task_advance(self):
+        older = self._claim(version=1)
+        newer = self._claim(version=2)
+        self._write(review_dispatch_claim=[older, newer],
+                    task_binding={'contract_digest': DIGEST})
+        with patch.object(idle_route_reminder, '_stored_refusal_stop',
+                          return_value=(3, None)):
+            self.assertEqual(self._needed(), {})
 
     def test_a_second_claim_with_a_re_run_already_done_needs_the_pm(self):
         older = self._claim(version=1)

@@ -524,7 +524,7 @@ def _repair_stops_for_pm(store, record, step, number, head):
 
 
 def _stored_refusal_stop(store, record, number, head, d6, pr):
-    """The fixed code when a stored review refusal cannot be re-run, else None (F2).
+    """(re-run version, fixed code) of a stored review refusal, from records alone (F2).
 
     A review claim left UNKNOWN with a fixed failure reason is a refused
     review: nothing was posted. Task advance re-runs it once, and only when the
@@ -532,15 +532,22 @@ def _stored_refusal_stop(store, record, number, head, d6, pr):
     GitHub reader that never reads, so only the signals stored in the TaskStore
     and the refusal receipt are used: the receipt (missing or invalid), a re-run
     already done, a changed Task contract, or an attempt that may still be live.
-    What only GitHub can show (whether a verdict was posted after all) is not
-    read: such a refusal is not listed here.
+
+    Three answers, none of them collapsed into another:
+
+    - (None, code): a stored signal refuses the re-run; the PM must act;
+    - (version, None): the re-run is positively allowed (the check found the
+      verdict absent; with the reader above this does not happen);
+    - (None, None): the stored signals do not rule the re-run out, but whether a
+      verdict was posted after all can only be read from GitHub. The next step
+      cannot be decided from the records, so the caller must keep the Task
+      listed; it is never read as "no PM action".
     """
     from . import task_advance
 
     claim = task_advance._head_review_claim(record, number, head)
-    _version, code = task_advance._review_refusal_rerun(
+    return task_advance._review_refusal_rerun(
         record, claim, d6, pr, store, _no_github)
-    return code
 
 
 def _record_decision(store, record):
@@ -566,9 +573,13 @@ def _decide_record(store, record):
     (``_repair_stops_for_pm``), returned as ``STOPPED`` with that code, and a
     stored review refusal that cannot be re-run (``_stored_refusal_stop``),
     returned as ``RECORD_REVIEW_RESULT`` with its fixed code (or, when several
-    claims sit on the head, as ``REVIEW_UNUSABLE_STOPPED`` with that code; a
-    valid receipt there means the bounded re-run is not ruled out and the Task
-    is not listed). A refusal of
+    claims sit on the head, as ``REVIEW_UNUSABLE_STOPPED`` with that code). When
+    no stored signal refuses the re-run, the re-run is still not proven: task
+    advance needs a GitHub read to show that no verdict was posted, and this
+    makes none. Such a Task cannot be decided from the records, so it stays one
+    for the PM: a single claim is returned as ``DECISION_UNAVAILABLE`` and
+    several claims stay ``REVIEW_UNUSABLE_STOPPED`` (without a code). Only a
+    positively allowed re-run is left to task advance. A refusal of
     ``review_result.record_review_result`` that leaves nothing stored in the
     TaskStore is out of scope: it cannot be told from the records.
 
@@ -621,20 +632,25 @@ def _decide_record(store, record):
             return 'STOPPED', [REVIEW_REPAIR_PM_REQUIRED], True
         return step, [], True
     if step == 'REVIEW_REDISPATCH':
-        code = _stored_refusal_stop(store, record, number, head, d6, pr)
+        version, code = _stored_refusal_stop(store, record, number, head, d6, pr)
         if code is not None:
             return 'RECORD_REVIEW_RESULT', [code], True
-        return step, [], True
+        if version is not None:
+            return step, [], True
+        # No stored signal refuses the re-run, but only a GitHub read could
+        # allow it: the next step is undecidable from the records (F1 of v3).
+        return DECISION_UNAVAILABLE, [], True
     if step == 'REVIEW_UNUSABLE_STOPPED':
         # Several claims on the head: task advance still tries the one bounded
-        # re-run of the newest stored refusal (F2 of the v1 review). It is a PM
-        # stop only when a stored signal refuses that re-run; with a valid
-        # receipt the re-run is not ruled out without a GitHub read, so the
-        # Task is not listed (the same boundary as REVIEW_REDISPATCH).
-        code = _stored_refusal_stop(store, record, number, head, d6, pr)
+        # re-run of the newest stored refusal (F2 of the v1 review). The stop
+        # stays for the PM unless that re-run is positively allowed, which needs
+        # a GitHub read this derivation never makes (F1 of v3).
+        version, code = _stored_refusal_stop(store, record, number, head, d6, pr)
         if code is not None:
             return step, [code], True
-        return 'REVIEW_REDISPATCH', [], True
+        if version is not None:
+            return 'REVIEW_REDISPATCH', [], True
+        return step, [], True
     return step, [], False
 
 
@@ -642,10 +658,15 @@ _DEFAULT_DECISION = _record_decision
 
 
 def _needed_code(step, codes):
-    """The fixed code for a decision that needs the PM, else None."""
+    """The fixed code for a decision that needs the PM, else None.
+
+    ``DECISION_UNAVAILABLE`` is the step of a decision that cannot be made from
+    the records (``_decide_record``); it needs the PM like a decision that fails.
+    Any other step is left to task advance.
+    """
     if type(step) is not str or type(codes) is not list:
         raise ValueError('decision has no step')
-    if step in PM_NEEDED_STEPS:
+    if step in PM_NEEDED_STEPS or step == DECISION_UNAVAILABLE:
         return step
     if step == 'STOPPED' and REVIEW_REPAIR_PM_REQUIRED in codes:
         return REVIEW_REPAIR_PM_REQUIRED
@@ -668,20 +689,22 @@ def _repair_routes(store, record):
 
 
 def _outcome(store, record, decision):
-    """(``None`` when no PM action is due for this Task, else (routes or None, code),
-    volatile).
+    """(outcome, volatile, decided) for one Task.
 
-    ``routes`` is None when the Task's route cannot be read: it then counts for
-    every route. A decision that fails counts as needing the PM. ``volatile``
-    is True when the answer depends on more than this Task's record and those
-    of its repair Tasks (see ``_decide_record``), so it is never cached; it is
-    only ever True for the real decision.
+    ``outcome`` is ``None`` when no PM action is due for this Task, else
+    (routes or None, code). ``routes`` is None when the Task's route cannot be
+    read: it then counts for every route. A decision that fails counts as needing
+    the PM. ``volatile`` is True when the answer depends on more than this Task's
+    record and those of its repair Tasks (see ``_decide_record``), so it is never
+    cached; it is only ever True for the real decision. ``decided`` is False for
+    an abandoned or closed Task and one with no Developer run: no decision was
+    made for it, so it decides nothing for the repair Tasks it names.
     """
     if type(record) is not dict:
         raise ValueError('record is not an object')
     developer = record.get('developer')
     if developer is None or _finished(record):
-        return None, False
+        return None, False, False
     route = _developer_route(developer)
     volatile = False
     try:
@@ -694,8 +717,9 @@ def _outcome(store, record, decision):
         code = DECISION_UNAVAILABLE
         volatile = decision is _DEFAULT_DECISION
     if code is None:
-        return None, volatile
-    return (tuple(sorted({route} | _repair_routes(store, record))), code), volatile
+        return None, volatile, True
+    return ((tuple(sorted({route} | _repair_routes(store, record))), code),
+            volatile, True)
 
 
 def _key(store, task_id):
@@ -711,8 +735,8 @@ def _deps_current(store, deps):
 
 
 def _task_entry(store, directory, task_id, decision, memo):
-    """(repair Task IDs, ``_outcome``) of one Task; an unreadable record is
-    (no repairs, (None, RECORD_UNAVAILABLE)).
+    """(repair Task IDs, ``_outcome``, decided) of one Task; an unreadable record is
+    (no repairs, (None, RECORD_UNAVAILABLE), False).
 
     With ``memo`` (the real decision only), the answer is reused while the record
     file and those of its repair Tasks are unchanged.
@@ -721,23 +745,23 @@ def _task_entry(store, directory, task_id, decision, memo):
     cached = None if memo is None else memo.get(task_id)
     if (key is not None and cached is not None and cached[0] == key and
             _deps_current(store, cached[1])):
-        return cached[2], cached[3]
+        return cached[2], cached[3], cached[4]
     try:
         record = store._read_at(directory, task_id, validate=False)
         repairs = _repair_ids(record)
         deps = tuple((repair_id, _key(store, repair_id)) for repair_id in repairs)
-        outcome, volatile = _outcome(store, record, decision)
+        outcome, volatile, decided = _outcome(store, record, decision)
     except Exception:
         if memo is not None:
             memo.pop(task_id, None)
-        return (), (None, RECORD_UNAVAILABLE)
+        return (), (None, RECORD_UNAVAILABLE), False
     if memo is not None:
         if (not volatile and key is not None and all(dep[1] is not None for dep in deps) and
                 _key(store, task_id) == key):
-            memo[task_id] = (key, deps, repairs, outcome)
+            memo[task_id] = (key, deps, repairs, outcome, decided)
         else:
             memo.pop(task_id, None)
-    return repairs, outcome
+    return repairs, outcome, decided
 
 
 def pm_needed(store, *, decision=None, rescan=True):
@@ -748,19 +772,26 @@ def pm_needed(store, *, decision=None, rescan=True):
     a dispatched repair), once, when the decision for it is one of
     ``PM_NEEDED_STEPS``, a repair that needs the PM (``REVIEW_REPAIR_PM_REQUIRED``)
     or a refused review-result record (``REVIEW_RESULT_REFUSED``). A Task with a
-    live run or repair, an abandoned or closed Task, a Task with no Developer
-    run and the repair Task of another Task (that Task decides for it) are not
-    listed. A record that cannot be read, or whose decision fails, is listed
-    with ``RECORD_UNAVAILABLE`` or ``DECISION_UNAVAILABLE``, and one whose route
-    is unknown under every Developer route. Only routes with an entry appear.
+    live run or repair, an abandoned or closed Task and a Task with no Developer
+    run are not listed. The repair Task of another Task is left to that Task
+    only while that Task was decided (it is neither abandoned, closed nor
+    unreadable); a repair Task named only by a Task that decides nothing is
+    judged on its own. An unreadable repair Task is dropped only when the
+    deciding Task that names it reports an outcome itself. A record that cannot
+    be read, or whose decision fails or cannot be made from the records, is
+    listed with ``RECORD_UNAVAILABLE`` or ``DECISION_UNAVAILABLE``, and one
+    whose route is unknown under every Developer route. Only routes with an
+    entry appear.
 
     With the default decision, ``REVIEW_REPAIR_PM_REQUIRED`` is derived from the
     stored repair claims and the chain's review repair count, and
     ``REVIEW_RESULT_REFUSED`` from a review claim stored UNKNOWN with a failure
     reason whose refusal receipt does not allow the one re-run (``_decide_record``).
-    Not covered, because the records do not show it: a refusal of the review
-    result record that leaves nothing stored, and a verdict that only GitHub
-    shows was posted (no GitHub read is made).
+    A stored refusal whose re-run only a GitHub read could allow is not left to
+    task advance: it is listed with ``DECISION_UNAVAILABLE`` (a single claim) or
+    ``REVIEW_UNUSABLE_STOPPED`` (several claims). Not covered, because the
+    records do not show it: a refusal of the review result record that leaves
+    nothing stored.
 
     ``decision(store, record)`` returns (step, codes); it defaults to
     ``_record_decision``. ``rescan=False`` reuses the last answer of this store
@@ -774,15 +805,20 @@ def pm_needed(store, *, decision=None, rescan=True):
         return state['result']
     state.pop('result', None)
     task_ids = store.task_ids()
-    entries, repaired = [], set()
+    entries, covered, reported = [], set(), set()
     directory = store._dirfd(create=False) if task_ids else None
     if task_ids and directory is None:
         raise OSError('Task store root is gone')
     try:
         for task_id in task_ids:
-            repairs, outcome = _task_entry(store, directory, task_id, chosen,
-                                           state['records'] if memoize else None)
-            repaired.update(repairs)
+            repairs, outcome, decided = _task_entry(
+                store, directory, task_id, chosen, state['records'] if memoize else None)
+            # A repair Task is left to the Task that names it only when that Task
+            # was decided (an abandoned, closed or unreadable one decides nothing).
+            if decided:
+                covered.update(repairs)
+                if outcome is not None:
+                    reported.update(repairs)
             if outcome is not None:
                 entries.append((task_id, outcome))
     finally:
@@ -790,7 +826,11 @@ def pm_needed(store, *, decision=None, rescan=True):
             os.close(directory)
     needed = {}
     for task_id, (routes, code) in entries:
-        if task_id in repaired:
+        if task_id in reported:
+            continue
+        # An unreadable repair Task is dropped only when the deciding Task that
+        # names it reports its own outcome; otherwise nothing else shows it.
+        if task_id in covered and code != RECORD_UNAVAILABLE:
             continue
         for route in DEVELOPER_ROUTES if routes is None else routes:
             needed.setdefault(route, []).append({'task_id': task_id, 'code': code})
