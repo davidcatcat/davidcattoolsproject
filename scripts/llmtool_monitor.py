@@ -8201,16 +8201,19 @@ def abandon_lines(records, problem: str = "") -> list[tuple[str, str]]:
     """[(line, style)]: one row per abandonment, none folded into a count; a
     shortfall is shown even when no row was found."""
     out = []
-    for row in records or []:
-        if not isinstance(row, AbandonRow):
-            continue
+    shown = [row for row in records or [] if isinstance(row, AbandonRow)]
+    shorts = [row.short for row in shown]
+    for row in shown:
+        # Two rows can share their first eight Task-ID characters; then the
+        # short id would name both, so the full key is shown for each.
+        clear_id = row.key if shorts.count(row.short) > 1 else row.short
         reason, when = _abandon_reason_text(row.reason), _abandon_when(row.at)
         if row.kind == "final":
             child = f"，終止的子任務 {row.other}" if row.other else ""
             text = f"需求已最終放棄：ROOT {row.task}{child}（{reason}，{when}）"
         else:
             text = f"舊 Task 已標示無法復原：task {row.task}，由 {row.other} 接手（{reason}，{when}）"
-        out.append((f"{text}；PM 依 Owner 要求清除：{row.short}", "!"))
+        out.append((f"{text}；PM 依 Owner 要求清除：{clear_id}", "!"))
     if problem:
         out.append((f"放棄紀錄清單可能不完整：{problem}", ""))
     return out
@@ -8222,20 +8225,33 @@ def run_clear_abandoned(ids, root: str | None = None, path: str | None = None,
 
     Each id is a row id as shown ("final:<8 hex>", "abandoned:<8 hex>"), a full
     key, or "all". The rows are read afresh and in full; when that is not
-    possible, or an id names no row, nothing is cleared. Prints counts and row
-    ids only, never a reason."""
+    possible, or an id names no row, nothing is cleared. A short id that names
+    more than one row still to show (two Task ids sharing their first eight
+    characters) is refused and clears nothing; the full key names one row.
+    Prints counts and row ids only, never a reason."""
     out = print if out is None else out
     facts, problem = _abandon_facts(LLMTOOL_TASKS if root is None else root, 0.0, 1 << 30)
     if problem:
         out(f"無法確認目前的放棄紀錄，沒有清除任何列：{problem}")
         return 1
     rows = abandon_rows(facts)
+    cleared, trouble = read_abandon_cleared(path)
+    pending = rows if trouble else [row for row in rows if row.key not in cleared]
     wanted: list = []
     for ident in ids:
         if ident == "all":
             wanted.extend(row.key for row in rows)
             continue
-        matches = [row.key for row in rows if ident in (row.key, row.short)]
+        exact = [row.key for row in rows if row.key == ident]
+        if exact:
+            wanted.extend(exact)
+            continue
+        matches = [row.key for row in pending if row.short == ident]
+        if not matches:
+            matches = [row.key for row in rows if row.short == ident]
+        if len(matches) > 1:
+            out(f"短代號對應多列，沒有清除任何列，請改用完整代號：{ident if ABANDON_ARG.fullmatch(ident) else '(無效)'}")
+            return 2
         if not matches:
             out(f"沒有這一列，沒有清除任何列：{ident if ABANDON_ARG.fullmatch(ident) else '(無效)'}")
             return 2

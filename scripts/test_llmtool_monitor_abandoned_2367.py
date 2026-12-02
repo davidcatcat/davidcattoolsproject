@@ -342,6 +342,49 @@ class AbandonedRowsCase(unittest.TestCase):
         self.assertFalse(os.path.exists(self.cleared))
         self.assertEqual([row.key for row in self.read()[0]], [f"final:{root}"])
 
+    def test_a_short_id_shared_by_two_rows_clears_neither_and_the_full_key_clears_one(self):
+        # review #3220 v1 F1: two Task ids with the same first eight characters.
+        first, second = tid(1)[:-1] + "a", tid(1)[:-1] + "b"
+        self.assertEqual(first[:8], second[:8])
+        self.put(first, lineage=lineage("root", first, "FAILED_FINAL", "first reason", T2))
+        self.put(second, lineage=lineage("root", second, "FAILED_FINAL", "second reason", T3))
+        rows, problem = self.read()
+        self.assertEqual((problem, len(rows)), ("", 2))
+        shown = [line for line, _ in mon.abandon_lines(rows)]
+        self.assertEqual(len(shown), 2)
+        self.assertTrue(any(f"final:{first}" in line for line in shown))
+        self.assertTrue(any(f"final:{second}" in line for line in shown))
+        said = []
+        code = mon.run_clear_abandoned([f"final:{first[:8]}"], self.tasks, self.cleared, said.append)
+        self.assertEqual(code, 2)
+        self.assertFalse(os.path.exists(self.cleared))
+        self.assertEqual(len(self.read()[0]), 2)
+        self.assertEqual(len(said), 1)
+        self.assertNotIn("reason", said[0])
+        # The full key names exactly one row.
+        said.clear()
+        self.assertEqual(mon.run_clear_abandoned([f"final:{first}"], self.tasks, self.cleared,
+                                                 said.append), 0)
+        self.assertEqual([row.key for row in self.read()[0]], [f"final:{second}"])
+        # The remaining row shows its short id again, and that id names only it.
+        remaining = [line for line, _ in mon.abandon_lines(self.read()[0])]
+        self.assertEqual(len(remaining), 1)
+        self.assertIn(f"final:{second[:8]}", remaining[0])
+        self.assertEqual(mon.run_clear_abandoned([f"final:{second[:8]}"], self.tasks, self.cleared,
+                                                 said.append), 0)
+        self.assertEqual(self.read(), ([], ""))
+
+    def test_a_short_id_shared_by_two_rows_is_refused_in_a_mixed_request_without_any_clear(self):
+        first, second, other = tid(1)[:-1] + "a", tid(1)[:-1] + "b", tid(5)
+        for task in (first, second, other):
+            self.put(task, lineage=lineage("root", task, "FAILED_FINAL", "no way forward", T2))
+        said = []
+        code = mon.run_clear_abandoned([f"final:{other[:8]}", f"final:{first[:8]}"], self.tasks,
+                                       self.cleared, said.append)
+        self.assertEqual(code, 2)
+        self.assertFalse(os.path.exists(self.cleared))
+        self.assertEqual(len(self.read()[0]), 3)
+
     def test_clear_command_refuses_when_the_task_folder_cannot_be_confirmed(self):
         said = []
         with unittest.mock.patch.object(mon, "_abandon_facts", return_value=([], "partial")):
