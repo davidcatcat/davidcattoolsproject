@@ -26,8 +26,14 @@ Fail-closed rules:
   example a team, app or repository role) is unverifiable;
 * a rule whose owning ruleset bypass actors cannot be identified is
   unverifiable;
+* required reviews with administrator enforcement disabled and no explicit
+  Owner review bypass is unverifiable: this interface cannot establish that
+  the Owner is an exempt administrator or holds another review exemption;
 * the AI appearing in a bypass list is excessive;
 * an Owner blocked by a merge rule, including an update restriction, is
+  missing permission;
+* an enabled ``lock_branch`` makes the branch read-only for every login,
+  including one named in a pull-request review bypass, so the Owner is
   missing permission.
 
 Precedence: unverifiable, then AI excess, then Owner missing.
@@ -140,6 +146,12 @@ def check_branch_permissions(branch_protection, branch_rules,
     repository-role actors make bypass authority uninspectable.
 
     GitHub logins are compared case-insensitively.
+
+    A pull-request review bypass allowance exempts the Owner only from the
+    review requirement it belongs to. It does not establish authority to
+    bypass an enabled ``lock_branch``, and this interface cannot establish an
+    administrator or custom-role exemption from required reviews; those cases
+    refuse rather than pass.
     """
     if (not _is_login(owner_login) or not _is_login(ai_login)
             or owner_login.casefold() == ai_login.casefold()):
@@ -173,6 +185,13 @@ def check_branch_permissions(branch_protection, branch_rules,
 
     if bypass_uninspectable:
         return GITHUB_PERMISSIONS_UNVERIFIABLE
+
+    owner_review_bypass = owner_key in protection["review_bypass_users"]
+    if (protection["review_count"] > 0
+            and not owner_review_bypass
+            and not protection["enforce_admins"]):
+        return GITHUB_PERMISSIONS_UNVERIFIABLE
+
     if ai_key in bypass_users:
         return AI_PERMISSION_EXCESSIVE
 
@@ -182,13 +201,12 @@ def check_branch_permissions(branch_protection, branch_rules,
                 return GITHUB_PERMISSIONS_UNVERIFIABLE
             return OWNER_PERMISSION_MISSING
 
-    owner_bypass = owner_key in protection["review_bypass_users"]
-    if protection["lock_branch"] and not owner_bypass:
+    if protection["lock_branch"]:
         return OWNER_PERMISSION_MISSING
 
     if (protection["review_count"] > 0
             and protection["enforce_admins"]
-            and owner_key not in protection["review_bypass_users"]):
+            and not owner_review_bypass):
         return OWNER_PERMISSION_MISSING
 
     for rule, rule_bypass_users in resolved_rules:

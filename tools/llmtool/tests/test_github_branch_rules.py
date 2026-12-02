@@ -80,9 +80,23 @@ class BranchPermissionPassTests(unittest.TestCase):
         self.assertIsNone(check_branch_permissions(
             _protection(review_count=1, bypass_users=(OWNER,)), [], OWNER, AI))
 
-    def test_passes_when_admins_are_not_enforced(self):
+    def test_passes_with_owner_review_bypass_without_admin_enforcement(self):
         self.assertIsNone(check_branch_permissions(
-            _protection(enforce_admins=False, review_count=1), [], OWNER, AI))
+            _protection(enforce_admins=False, review_count=1,
+                        bypass_users=(OWNER,)),
+            [], OWNER, AI))
+
+    def test_owner_review_bypass_passes_unlocked_for_either_admin_mode(self):
+        for enforce_admins in (True, False):
+            with self.subTest(enforce_admins=enforce_admins):
+                self.assertIsNone(check_branch_permissions(
+                    _protection(
+                        enforce_admins=enforce_admins,
+                        review_count=1,
+                        bypass_users=(OWNER,),
+                        lock_branch=False,
+                    ),
+                    [], OWNER, AI))
 
     def test_passes_when_owner_is_in_push_restrictions(self):
         self.assertIsNone(check_branch_permissions(
@@ -228,6 +242,22 @@ class BranchPermissionOwnerMissingTests(unittest.TestCase):
             OWNER_PERMISSION_MISSING,
         )
 
+    def test_owner_blocked_by_lock_branch_even_with_review_bypass(self):
+        self.assertEqual(
+            check_branch_permissions(
+                _protection(
+                    enforce_admins=True,
+                    review_count=1,
+                    bypass_users=(OWNER,),
+                    lock_branch=True,
+                ),
+                [],
+                OWNER,
+                AI,
+            ),
+            OWNER_PERMISSION_MISSING,
+        )
+
 
 class BranchPermissionAiExcessTests(unittest.TestCase):
     def test_ai_in_classic_bypass_allowance_is_excessive(self):
@@ -319,6 +349,32 @@ class BranchPermissionAiExcessTests(unittest.TestCase):
 
 
 class BranchPermissionUnverifiableTests(unittest.TestCase):
+    def test_admins_not_enforced_without_owner_bypass_is_unverifiable(self):
+        self.assertEqual(
+            check_branch_permissions(
+                _protection(enforce_admins=False, review_count=1),
+                [],
+                OWNER,
+                AI,
+            ),
+            GITHUB_PERMISSIONS_UNVERIFIABLE,
+        )
+
+    def test_owner_review_uncertainty_takes_precedence_over_ai_excess(self):
+        self.assertEqual(
+            check_branch_permissions(
+                _protection(
+                    enforce_admins=False,
+                    review_count=1,
+                    bypass_users=(AI,),
+                ),
+                [],
+                OWNER,
+                AI,
+            ),
+            GITHUB_PERMISSIONS_UNVERIFIABLE,
+        )
+
     def test_missing_and_unknown_shapes_are_unverifiable(self):
         cases = (
             (None, []),
