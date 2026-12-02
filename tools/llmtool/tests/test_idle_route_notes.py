@@ -76,7 +76,7 @@ class _NotesCase(fixture._Case):
     def _due(self):
         return idle_route_notes.pending(self.store, rescan=True)[2]
 
-    def _finished_run(self, created_at=None):
+    def _finished_run(self, created_at=None, settled=True):
         # Another PM's Task: its ended run is no terminal event that would wake this PM.
         task_id = self._record_pm(self.other_session)
         developer = self._developer('codex')
@@ -84,7 +84,21 @@ class _NotesCase(fixture._Case):
             developer['created_at'] = created_at
         self._write_developer(task_id, developer)
         self._end(task_id, self._dispatch(task_id, developer))
+        if settled:
+            # #3195 child B: an ended, unsettled Task needs the PM, and a note is
+            # refused for its route. The PM closes it; its finished run still counts
+            # towards the run identity, so the original property is unchanged.
+            self.store.abandon(task_id, pm_session_id='pm-' + self.other_session,
+                               reason='Synthetic abandonment')
         return task_id
+
+    def _settled_record(self, developer):
+        """A raw record of a Task the PM has closed, so it is not PM-needed."""
+        path = self._raw_record(developer)
+        value = json.loads(path.read_text(encoding='utf-8'))
+        value['abandonment'] = {'reason': 'Synthetic abandonment'}
+        path.write_text(json.dumps(value), encoding='utf-8')
+        return path
 
     def _wait(self, *steps, timeout=12, store=None):
         """Run a wait on a fake clock, applying one step during each sleep."""
@@ -302,7 +316,8 @@ class ValidityTests(_NotesCase):
         return note['valid']
 
     def _identified_record(self):
-        return self._raw_record({
+        # Closed by the PM, so its route holds no PM-needed Task (#3195 child B).
+        return self._settled_record({
             'provider_profile': 'codex', 'state': 'DEVELOPER_UNAVAILABLE',
             'assignment_id': uuid.uuid4().hex, 'created_at': '2026-11-01T00:00:00Z'})
 

@@ -548,9 +548,27 @@ class StoreTests(fixture._Case):
             self.store, route='codex-developer', kind='NO_ELIGIBLE_WORK',
             reason='Synthetic reason for this idle route.')
 
+    def _earlier_note(self):
+        """A valid note stored before its route's Task needed the PM.
+
+        ``task idle-note`` now refuses a route that holds a PM-needed Task (#3195
+        child B), so the note is stored as it was when the Task was not PM-needed:
+        bound to the route's current finished runs, as ``record`` binds it.
+        """
+        _view, runs = idle_route_reminder.observe_runs(self.store)
+        stamp = idle_route_notes._now().strftime(idle_route_notes._UTC_SECONDS)
+        note = {'kind': 'NO_ELIGIBLE_WORK', 'reason': 'Synthetic reason for this idle route.',
+                'reference': None, 'run': runs['codex-developer'], 'noted_at': stamp}
+
+        def change(data):
+            data['notes']['codex-developer'] = note
+            return True
+
+        idle_route_notes._update(self.store, change)
+
     def test_a_route_with_a_pm_needed_task_is_reminded_despite_a_valid_note(self):
         self._ended('codex', session=self.other_session)
-        self._note()
+        self._earlier_note()
         first = self._read()
         self.assertTrue(idle_route_notes.pending(self.store)[1][0]['valid'])
         self.assertIn('codex-developer', first.idle_reminders)
@@ -570,7 +588,7 @@ class StoreTests(fixture._Case):
 
     def test_the_reminder_returns_after_the_limit(self):
         self._ended('codex', session=self.other_session)
-        self._note()
+        self._earlier_note()
         self._read()
         later = idle_route_notes._now() + timedelta(minutes=31)
         with patch.object(idle_route_notes, '_now', return_value=later):
@@ -578,7 +596,7 @@ class StoreTests(fixture._Case):
 
     def test_a_pm_needed_route_is_due_in_an_unchanged_store_until_reminded(self):
         self._ended('codex', session=self.other_session)
-        self._note()
+        self._earlier_note()
         routes = idle_route_reminder.observe(self.store)
         self.assertTrue(active_pm_inbox._pm_needed_due(self.store, routes))
         self._read()
@@ -596,7 +614,7 @@ class StoreTests(fixture._Case):
 
     def test_a_reminder_that_cannot_be_stored_reminds_nobody(self):
         self._ended('codex', session=self.other_session)
-        self._note()
+        self._earlier_note()
         original = idle_route_notes._update
         calls = []
 
