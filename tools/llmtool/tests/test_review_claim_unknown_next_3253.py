@@ -39,7 +39,9 @@ def _advance(testcase, claims):
 
     def github_get(path):
         reads.append(path)
-        return []
+        if path.startswith('issues/'):
+            return []
+        return ta.green_linux_ci(path, ta.PR)
 
     def record_dispatch(**kwargs):
         dispatched.append(kwargs)
