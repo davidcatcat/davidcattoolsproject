@@ -1290,9 +1290,34 @@ def _declared_test_modules(record):
     return result
 
 
-def _ci_failure_overlap_status(run, record, number, github_get):
+def _shard_log_failing_modules(shard_job_ids, job_log_fetch=None):
+    """Extract candidate failing test module names from failed shard job logs."""
+    if not shard_job_ids:
+        return []
+    fetch = _read_ci_job_log if job_log_fetch is None else job_log_fetch
+    found = []
+    seen = set()
+    for shard_job_id in shard_job_ids:
+        try:
+            log_text = _ci_job_log_text(fetch(shard_job_id))
+        except Exception:
+            return []
+        if log_text is None:
+            return []
+        for module in _ci_log_failing_modules(log_text):
+            if module not in seen:
+                seen.add(module)
+                found.append(module)
+    return found
+
+
+def _ci_failure_overlap_status(run, record, number, github_get, *,
+                               shard_job_ids=(), job_log_fetch=None):
     """Return (overlap_status, failing_modules) using ci_failure_overlap.overlap."""
     failing_modules = _failing_test_modules(run)
+    if not failing_modules and shard_job_ids:
+        failing_modules = _shard_log_failing_modules(
+            shard_job_ids, job_log_fetch=job_log_fetch)
     if not failing_modules:
         return ci_failure_overlap.UNKNOWN, []
     changed_paths = _pr_changed_paths(number, github_get)
@@ -1577,6 +1602,7 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         # The repair answered but the head did not move: nothing to publish.
         return 'REPAIR_RESULT_NOT_PUBLISHED', ['REPAIR_RESULT_NOT_PUBLISHED'], None
     retry_claim_id = None
+    shard_job_ids = None
     if action == 'REPAIR_RETRY':
         retry = next((item for item in reversed(related.get('repair_claims', []))
                       if type(item) is dict and item.get('head_sha') == head and
@@ -1585,8 +1611,12 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         if type(retry_claim_id) is not str:
             return 'CI_FAILED', [fail_code, 'REPAIR_CLAIM_UNAVAILABLE'], None
     else:
+        if (not _failing_test_modules(run) and conclusion == 'failure' and
+                run.get('name') == linux_check):
+            shard_job_ids = _failed_linux_shard_job_ids(run, head, github_get)
         overlap_status, failing_modules = _ci_failure_overlap_status(
-            run, record, number, github_get)
+            run, record, number, github_get,
+            shard_job_ids=shard_job_ids or (), job_log_fetch=job_log_fetch)
         if overlap_status == ci_failure_overlap.NO_OVERLAP:
             return (
                 'WAITING_ENV',
@@ -1616,8 +1646,9 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         if planned['step'] == 'REFUSED':
             return 'REFUSED', planned['codes'], None
         return 'CI_FAILED', [], None
-    shard_job_ids = (_failed_linux_shard_job_ids(run, head, github_get)
-                     if conclusion == 'failure' and run.get('name') == linux_check else [])
+    if shard_job_ids is None:
+        shard_job_ids = (_failed_linux_shard_job_ids(run, head, github_get)
+                         if conclusion == 'failure' and run.get('name') == linux_check else [])
     excerpt, failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable = (
         _ci_failure_details(run, d6.get('root'), job_log_fetch=job_log_fetch,
                             shard_job_ids=shard_job_ids))
