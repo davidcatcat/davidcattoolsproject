@@ -260,10 +260,26 @@ class UndecidableTests(unittest.TestCase):
                 self.assertEqual(_derive((task_id, record)),
                                  [_entry(task_id, 'REVIEW_CLAIMS_AMBIGUOUS')])
 
-    def test_one_live_claim_beside_a_finished_one_is_decided(self):
+    def test_more_than_one_finished_claim_on_one_head_needs_the_pm(self):
+        # No review event matches, so the decision alone would record a result
+        # and leave the Task out; two claims on one head are in doubt either way.
+        for states in (('COMPLETED', 'COMPLETED'), ('COMPLETED', 'DISPATCHED'),
+                       ('COMPLETED', 'UNKNOWN')):
+            with self.subTest(states=states):
+                task_id, record = _task(review_dispatch_claim=[
+                    _claim(states[0], 1), _claim(states[1], 2)])
+                self.assertEqual(_derive((task_id, record)),
+                                 [_entry(task_id, 'REVIEW_CLAIMS_AMBIGUOUS')])
+
+    def test_one_claim_per_head_is_decided_and_a_stored_refusal_is_not_counted(self):
+        reason = sorted(review_dispatch.REVIEW_FAILURE_REASONS)[0]
         task_id, record = _task(review_dispatch_claim=[
-            _claim('COMPLETED', 1), _claim('DISPATCHED', 2)])
+            _claim('COMPLETED', 1, head=OLD_HEAD), _claim('COMPLETED', 2)])
         self.assertEqual(_derive((task_id, record)), [])
+        task_id, record = _task(review_dispatch_claim=[
+            _claim('UNKNOWN', 1, failure_reason=reason), _claim('COMPLETED', 2)])
+        found = _derive((task_id, record))
+        self.assertNotIn('REVIEW_CLAIMS_AMBIGUOUS', [item['code'] for item in found])
 
     def test_an_unreadable_record_needs_the_pm_and_has_no_route(self):
         unreadable = uuid.uuid4().hex
@@ -445,14 +461,59 @@ class InboxViewTests(_PmCase):
         self._raw_task()
         self.assertNotIn('pm_needed', active_pm_inbox.peek_inbox(self.store, self.key))
 
-    def test_an_unreadable_scan_is_a_route_view_error_not_an_empty_list(self):
-        self._raw_task()
-        self._raw_record('not-an-object')
+    def test_an_unreadable_task_is_listed_beside_the_readable_ones(self):
+        readable = self._raw_task()
+        unreadable = self._raw_record('not-an-object').stem
         inbox = self._read()
-        self.assertNotIn('pm_needed', inbox)
+        # The route view stays closed, and the unreadable Task is not omitted.
         self.assertEqual(inbox['developer_routes']['error_code'], fixture.STORE_CODE)
         self.assertEqual(inbox['status'], 'ATTENTION')
-        self.assertIsNone(idle_route_reminder.observe_pm_needed(self.store, rescan=True))
+        self.assertEqual(inbox['pm_needed'], [
+            {'worker': CODEX, 'tasks': [
+                {'task_id': readable, 'code': 'DEVELOPER_ATTENTION'}]},
+            {'worker': None, 'tasks': [
+                {'task_id': unreadable, 'code': 'PM_NEEDED_RECORD_UNREADABLE'}]}])
+        self.assertEqual(
+            sorted(item['task_id'] for item in
+                   idle_route_reminder.observe_pm_needed(self.store, rescan=True)),
+            sorted([readable, unreadable]))
+
+    def test_a_record_with_a_bad_mode_is_listed_and_the_rest_still_judged(self):
+        readable = self._raw_task('agy')
+        path = self._write_raw({'task_id': uuid.uuid4().hex, 'developer': None})
+        os.chmod(path, 0o644)
+        found = idle_route_reminder.observe_pm_needed(self.store, rescan=True)
+        self.assertEqual(
+            sorted((item['task_id'], item['code']) for item in found),
+            sorted([(readable, 'DEVELOPER_ATTENTION'),
+                    (path.stem, 'PM_NEEDED_RECORD_UNREADABLE')]))
+
+    def test_a_record_the_inbox_scan_found_unreadable_is_not_judged_clean(self):
+        # The inbox's validated scan counts a record that parses but fails
+        # validation; the derivation then validates each record too.
+        readable = self._raw_task()
+        invalid = self._write_raw({'task_id': uuid.uuid4().hex, 'synthetic': 'invalid'})
+        found = idle_route_reminder.observe_pm_needed(
+            self.store, unreadable_records=True, rescan=True)
+        self.assertEqual(
+            sorted((item['task_id'], item['code']) for item in found),
+            sorted([(readable, 'DEVELOPER_ATTENTION'),
+                    (invalid.stem, 'PM_NEEDED_RECORD_UNREADABLE')]))
+
+    def test_a_store_whose_ids_cannot_be_read_is_unknown_not_empty(self):
+        self._raw_task()
+        with patch.object(self.store, 'task_ids', side_effect=OSError('synthetic')):
+            self.assertIsNone(
+                idle_route_reminder.observe_pm_needed(self.store, rescan=True))
+
+    def test_more_than_one_finished_claim_on_a_stored_task_is_listed(self):
+        task_id, record = _task(review_dispatch_claim=[
+            _claim('COMPLETED', 1), _claim('COMPLETED', 2)])
+        self._write_raw(record)
+        inbox = self._read()
+        self.assertEqual(inbox['pm_needed'], [
+            {'worker': CODEX, 'tasks': [
+                {'task_id': task_id, 'code': 'REVIEW_CLAIMS_AMBIGUOUS'}]}])
 
     def test_the_route_view_is_unchanged(self):
         self._raw_task()

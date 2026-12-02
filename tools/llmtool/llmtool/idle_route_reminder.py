@@ -70,13 +70,17 @@ pending or dispatching is running and is left to ``stale_runs``.
 Doubt is never "no PM action". These count as needing the PM: a review rerun
 whose eligibility needs a GitHub read (REVIEW_UNUSABLE_STOPPED with reason
 REVIEW_RERUN_UNDECIDABLE, or a fixed REVIEW_RERUN_* refusal reason), more than
-one live review claim on one PR head (REVIEW_CLAIMS_AMBIGUOUS), a record that
+one review claim on one PR head, finished or live, a stored refusal apart
+(REVIEW_CLAIMS_AMBIGUOUS), a record that
 cannot be read (PM_NEEDED_RECORD_UNREADABLE), a live repair claim whose repair
 Task cannot be read (REPAIR_TASK_RECORD_UNAVAILABLE), a repair chain in doubt
 (REVIEW_REPAIR_PM_REQUIRED) and any exception from the decision or a malformed
-record (PM_NEEDED_UNDECIDABLE). When the scan itself cannot read the Task
-records, ``observe_pm_needed`` returns None and the route view carries its
-``error_code``. Nothing here dispatches a Worker or grants authority.
+record (PM_NEEDED_UNDECIDABLE). When the route scan finds a record it
+cannot read, the route view carries its ``error_code`` and
+``observe_pm_needed`` still judges each record on its own
+(``_tolerant_pm_needed``): the unreadable one is an entry beside the others. It
+returns None only when the Task IDs or the store root cannot be read at all.
+Nothing here dispatches a Worker or grants authority.
 """
 
 import hashlib
@@ -349,13 +353,22 @@ def _related(view, record):
     return {'events': events, 'repair_claims': repairs}, unreadable
 
 
-def _live_claims_ambiguous(record, number, head):
-    """True when more than one live review claim holds one PR head."""
+def _claims_ambiguous(record, number, head):
+    """True when more than one review claim stands on one PR head.
+
+    A claim counts whatever its state (CLAIMED, DISPATCHED, COMPLETED or an
+    UNKNOWN that may still be running), so two finished claims are as much in
+    doubt as two live ones. Only a stored fixed-word refusal (UNKNOWN with a
+    failure_reason) ended with nothing posted and is left out, so the one
+    bounded rerun of a refused review is not counted against itself.
+    """
     from . import task_advance
     return sum(
         1 for claim in task_advance._non_ruling_claims(record)
         if type(claim) is dict and claim.get('pr') == number and
-        claim.get('head_sha') == head and claim.get('state') in ('CLAIMED', 'DISPATCHED')) > 1
+        claim.get('head_sha') == head and
+        not (claim.get('state') == 'UNKNOWN' and
+             task_advance._failure_reason(claim.get('failure_reason')) is not None)) > 1
 
 
 def _repair_stop(view, record, d6, pr):
@@ -409,7 +422,7 @@ def _record_stop(view, record, decide):
         return REPAIR_RECORD_UNAVAILABLE, None
     d6, pr = _snapshots(record)
     if (type(d6) is dict and type(pr) is dict and
-            _live_claims_ambiguous(record, pr['number'], d6['result_head'])):
+            _claims_ambiguous(record, pr['number'], d6['result_head'])):
         return REVIEW_CLAIMS_AMBIGUOUS, None
     step = decide(record, d6, pr, related)
     if step in ('REPAIR_REVIEW', 'REPAIR_RETRY'):
@@ -677,13 +690,55 @@ def observe_runs(store, *, unreadable_records=False, rescan=True):
 def observe_pm_needed(store, *, unreadable_records=False, rescan=False):
     """The Tasks that need the PM (``derive_pm_needed`` entries), or None.
 
-    None means the Task records cannot be read, so nothing is known: the route
-    view of the same scan carries its ``error_code``. By default the last record
+    None means the Task IDs or the store root cannot be read, so nothing is
+    known: the route view of the same scan carries its ``error_code``. An
+    unreadable record is an entry, not a None. By default the last record
     scan of this store instance is reused, for a caller that has just made one
     (``observe_runs``) or knows the store is unchanged. Writes nothing.
     """
     scan = _runs(store, unreadable_records, rescan)
-    return None if scan is None else list(scan[4])
+    if scan is None:
+        return _tolerant_pm_needed(store, unreadable_records)
+    return list(scan[4])
+
+
+def _tolerant_pm_needed(store, validate):
+    """The PM-needed entries when the route scan found a record it cannot read.
+
+    The route view stays closed on such a scan, but a Task that cannot be read
+    is itself a Task that needs the PM, and the readable Tasks are still judged.
+    Each record is read on its own: one that cannot be read is an entry
+    (PM_NEEDED_RECORD_UNREADABLE), never a reason to omit the rest; so is one
+    whose shape ``_summarize`` cannot judge. ``validate``
+    also reads each record with full validation, as the inbox's own scan does,
+    so a record that parses but fails validation is an entry too. Returns None
+    only when the Task IDs or the store root cannot be read at all.
+    """
+    directory = None
+    try:
+        task_ids = store.task_ids()
+        directory = store._dirfd(create=False)
+        if directory is None:
+            return None
+        records = {}
+        for task_id in task_ids:
+            try:
+                record = store._read_at(directory, task_id, validate=False)
+                if validate:
+                    store._read_at(directory, task_id)
+                # A record the route scan cannot summarize is as unreadable
+                # here as one that cannot be opened.
+                _summarize(record)
+                records[task_id] = record
+            except Exception:
+                records[task_id] = None
+    except Exception:
+        return None
+    finally:
+        if directory is not None:
+            os.close(directory)
+    view = _Records(records, getattr(store, 'root', None), ids=task_ids)
+    return _derive(view, task_ids, None)
 
 
 def _live_assignments(store, now):
