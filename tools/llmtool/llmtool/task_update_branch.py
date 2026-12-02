@@ -8,17 +8,21 @@ Steps:
 
 1. The caller's PM session is resolved through ``pm_caller`` (an explicit
    ``--pm-session`` or the runtime's own session) and a fenced session is
-   refused. There is no Task ID here, so the Task-owner part of
-   ``pm_caller.check_caller`` does not apply; the command is not tied to one
-   Task.
-2. Every Task in the store is read (``TaskStore.task_ids`` and ``get``). A
-   review repair claim whose ``pr`` equals the requested PR and whose state is
+   refused.
+2. Every Task in the store is read (``TaskStore.task_ids`` and ``get``). The
+   caller must own the PR: every Task tied to the PR (its ``published_pr`` is
+   the PR, or it holds a review repair claim for the PR in any state) must have
+   a ``pm_session_id`` equal to the caller key, else the command refuses with
+   ``PM_CALLER_NOT_TASK_OWNER`` in the ``pm_caller.refusal`` shape. A PR that
+   no stored Task is tied to refuses with ``UPDATE_BRANCH_PR_OWNER_UNKNOWN``.
+   This is checked against the stored Task, never against the caller's claim.
+3. A review repair claim whose ``pr`` equals the requested PR and whose state is
    one of the live claim states of ``review_repair`` (CLAIMED, DISPATCHED,
    UNKNOWN) refuses with ``UPDATE_BRANCH_REPAIR_IN_FLIGHT``; the result lists
-   each Task ID and repair Task ID. A Task record that cannot be read, or whose
-   claims are not well formed, refuses with ``UPDATE_BRANCH_TASK_UNREADABLE``;
-   it is never skipped.
-3. With no live claim, ``gh pr update-branch N`` runs under the verified AI
+   each Task ID and repair Task ID. A Task record that cannot be read, whose
+   claims are not well formed, or whose live claim has no repair Task ID,
+   refuses with ``UPDATE_BRANCH_TASK_UNREADABLE``; it is never skipped.
+4. With an owned PR and no live claim, ``gh pr update-branch N`` runs under the verified AI
    identity environment of ``ai_github_exec`` (the same way ``task_advance``
    runs ``gh`` for publish). The head is read with ``gh pr view`` before and
    after the update. All three ``gh`` calls name the trusted repository with
@@ -33,8 +37,8 @@ One JSON line is printed. Codes:
 - ``UPDATE_BRANCH_HEAD_UNCHANGED``: ``gh`` succeeded and the head read back is
   the old head (the branch was already current, or GitHub has not applied the
   update yet); read the head again before reviewing.
-- ``UPDATE_BRANCH_REPAIR_IN_FLIGHT``, ``UPDATE_BRANCH_TASK_UNREADABLE``: refused
-  before any ``gh`` call.
+- ``UPDATE_BRANCH_REPAIR_IN_FLIGHT``, ``UPDATE_BRANCH_TASK_UNREADABLE``,
+  ``UPDATE_BRANCH_PR_OWNER_UNKNOWN``: refused before any ``gh`` call.
 - ``UPDATE_BRANCH_REPO_UNKNOWN``: the trusted repository slug is not usable;
   refused before any ``gh`` call.
 - ``UPDATE_BRANCH_PR_INVALID``, ``UPDATE_BRANCH_HEAD_UNREADABLE``: refused
@@ -70,6 +74,7 @@ OK = 'UPDATE_BRANCH_OK'
 HEAD_UNCHANGED = 'UPDATE_BRANCH_HEAD_UNCHANGED'
 
 REPO_UNKNOWN = 'UPDATE_BRANCH_REPO_UNKNOWN'
+PR_OWNER_UNKNOWN = 'UPDATE_BRANCH_PR_OWNER_UNKNOWN'
 
 _HEAD = re.compile(r'[0-9a-f]{40}')
 _SLUG = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
@@ -99,11 +104,15 @@ def _print(result, stdout):
                             separators=(',', ':')) + '\n')
 
 
-def live_claims(store, pr):
-    """Return the live review repair claims of ``pr`` as sorted dicts.
+def scan_pr_tasks(store, pr):
+    """Scan every Task once; return ``(live, related)`` for ``pr``. Reads only.
 
-    Each item has ``task_id``, ``repair_task_id`` and ``state``. Reads only.
-    Raises ``_TaskUnreadable`` for any record or claim that cannot be read.
+    ``live`` is the sorted list of live review repair claims of ``pr``; each item
+    has ``task_id``, ``repair_task_id`` and ``state``. ``related`` maps the ID of
+    every Task tied to ``pr`` (its ``published_pr`` is ``pr``, or it holds any
+    review repair claim for ``pr``, in any state) to its ``pm_session_id``
+    (None when absent). Raises ``_TaskUnreadable`` for any record or claim that
+    cannot be read, and for a live claim without a repair Task ID.
     """
     from . import review_repair
     live_states = review_repair._LIVE_CLAIM_STATES
@@ -112,6 +121,7 @@ def live_claims(store, pr):
     except Exception:
         raise _TaskUnreadable() from None
     found = []
+    related = {}
     for task_id in task_ids:
         try:
             record = store.get(task_id)
@@ -119,6 +129,9 @@ def live_claims(store, pr):
             raise _TaskUnreadable() from None
         if type(record) is not dict:
             raise _TaskUnreadable()
+        published = record.get('published_pr')
+        if type(published) is dict and published.get('pr') == pr:
+            related[task_id] = record.get('pm_session_id')
         claims = record.get('review_repair_claims')
         if claims is None:
             continue
@@ -131,16 +144,38 @@ def live_claims(store, pr):
             state = claim.get('state')
             if type(claim_pr) is not int or type(state) is not str:
                 raise _TaskUnreadable()
-            if claim_pr != pr or state not in live_states:
+            if claim_pr != pr:
+                continue
+            related[task_id] = record.get('pm_session_id')
+            if state not in live_states:
                 continue
             repair_task_id = claim.get('repair_task_id')
-            found.append({
-                'task_id': task_id,
-                'repair_task_id': repair_task_id if type(repair_task_id) is str else None,
-                'state': state,
-            })
-    return sorted(found, key=lambda item: (item['task_id'], item['repair_task_id'] or '',
+            if type(repair_task_id) is not str or not repair_task_id:
+                raise _TaskUnreadable()
+            found.append({'task_id': task_id, 'repair_task_id': repair_task_id,
+                          'state': state})
+    live = sorted(found, key=lambda item: (item['task_id'], item['repair_task_id'],
                                            item['state']))
+    return live, related
+
+
+def live_claims(store, pr):
+    """Return the live review repair claims of ``pr`` as sorted dicts."""
+    return scan_pr_tasks(store, pr)[0]
+
+
+def owner_refusal_code(related, caller_key):
+    """Return None when the caller owns every Task tied to the PR, else a code.
+
+    A PR that no stored Task is tied to has no known owner and is refused; so is
+    any tied Task owned by another session or with no owner recorded.
+    """
+    if not related:
+        return PR_OWNER_UNKNOWN
+    for owner in related.values():
+        if type(owner) is not str or not owner or owner != caller_key:
+            return pm_caller.NOT_TASK_OWNER
+    return None
 
 
 def _trusted_repo_slug():
@@ -205,9 +240,16 @@ def run_task_update_branch(args, *, store=None, gh_runner=None, stdout=None,
         from .task_store import TaskStore
         store = TaskStore()
     try:
-        in_flight = live_claims(store, pr)
+        in_flight, related = scan_pr_tasks(store, pr)
     except _TaskUnreadable:
         _print({'pr': pr, 'code': TASK_UNREADABLE}, stdout)
+        return 1
+    owner_code = owner_refusal_code(related, caller_key)
+    if owner_code == pm_caller.NOT_TASK_OWNER:
+        _print(pm_caller.refusal(None, owner_code), stdout)
+        return 1
+    if owner_code is not None:
+        _print({'pr': pr, 'code': owner_code}, stdout)
         return 1
     if in_flight:
         _print({'pr': pr, 'code': REPAIR_IN_FLIGHT, 'in_flight': in_flight}, stdout)
