@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from llmtool import review_result, review_session_stop
+from llmtool import review_result, review_session_stop, task_store
 from llmtool.errors import LLMToolError
 import test_review_result as rr
 
@@ -45,17 +45,27 @@ class _Base(unittest.TestCase):
               account_mode='DEFAULT_SECOND_ACCOUNT', account=None):
         """One claim in ``state`` whose Reviewer D6 binds the session ``bound``.
 
-        ``account`` is the account name the dispatch recorded on the claim.
+        ``account`` is the account name the dispatch recorded on the claim. The
+        store keeps it unchanged across claim transitions, so it is on the claim
+        from the moment the record is created, as review dispatch writes it.
         """
         root = Path(self.root, name)
         root.mkdir(mode=0o700)
-        store = rr._store(root, claim_state='CLAIMED', account_mode=account_mode)
+        create = task_store.TaskStore.create
+
+        def create_with_account(instance, new_record):
+            if account is not None:
+                new_record = dict(new_record, review_dispatch_claim=[
+                    dict(item, account=account)
+                    for item in new_record['review_dispatch_claim']])
+            return create(instance, new_record)
+
+        with patch.object(task_store.TaskStore, 'create', create_with_account):
+            store = rr._store(root, claim_state='CLAIMED', account_mode=account_mode)
         record = store.get(rr.TASK)
         if state != 'CLAIMED':
             claim = dict(record['review_dispatch_claim'][0], state=state,
                          native_session_id=SESSION)
-            if account is not None:
-                claim['account'] = account
             store.compare_and_update(
                 rr.TASK, expected={'record_sha256': record['record_sha256']},
                 review_dispatch_claim=[claim])
