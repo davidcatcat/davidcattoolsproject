@@ -126,6 +126,36 @@ class AbandonedRowsCase(unittest.TestCase):
         self.assertNotIn("first approach was wrong", line)
         self.assertNotIn("2026-12-01 10:00 UTC", line)
 
+    def test_dropped_child_covered_by_a_closed_replacement_child_is_not_the_cause(self):
+        # review #2985 v3 F1: child B dropped first, child A dropped later, then a
+        # replacement split child that replaces A ended CLOSED. The ROOT is
+        # FAILED_FINAL because B stays uncovered, so the row shows B, not the
+        # later but covered A.
+        root, child_b, child_a, replacement = tid(1), tid(2), tid(3), tid(4)
+        self.put(root, lineage=lineage("root", root, "FAILED_FINAL", None, T3))
+        self.put(child_b, lineage=lineage("child", root, "DROPPED", "requirement b withdrawn", T1))
+        self.put(child_a, lineage=lineage("child", root, "DROPPED", "requirement a withdrawn", T2))
+        self.put(replacement, lineage=lineage("child", root, "CLOSED", None, T3, replaces=[child_a]))
+        rows, problem = self.read()
+        self.assertEqual(problem, "")
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row.task, row.other), (root[:8], child_b[:8]))
+        self.assertEqual(row.reason, "requirement b withdrawn")
+        self.assertEqual(row.at, mon._dispatch_time(T1))
+        line = self.text(rows)
+        self.assertIn(child_b[:8], line)
+        self.assertIn("requirement b withdrawn", line)
+        self.assertNotIn(child_a[:8], line)
+        self.assertNotIn("requirement a withdrawn", line)
+
+    def test_closed_replacement_child_alone_shows_nothing(self):
+        root, child, replacement = tid(1), tid(2), tid(3)
+        self.put(root, lineage=lineage("root", root, "OPEN"))
+        self.put(child, lineage=lineage("child", root, "DROPPED", "replaced", T1))
+        self.put(replacement, lineage=lineage("child", root, "CLOSED", None, T2, replaces=[child]))
+        self.assertEqual(self.read(), ([], ""))
+
     def test_replan_chain_shows_only_the_last_member(self):
         root, child, first, second = tid(1), tid(2), tid(3), tid(4)
         self.put(root, lineage=lineage("root", root, "FAILED_FINAL", None, T3))

@@ -7921,14 +7921,19 @@ def _abandon_fact(record) -> AbandonFact | None:
     if type(lineage) is dict:
         found_kind, found_id, found_state = (lineage.get("kind"), lineage.get("lineage_id"),
                                              lineage.get("state"))
+        listed = lineage.get("replaces")
+        found_replaces = (tuple(item for item in listed if _abandon_id(item))
+                          if type(listed) is list else ())
         keep = _abandon_id(found_id) and (
             (found_kind == "root" and found_id == task and found_state == "FAILED_FINAL")
             or (found_kind in ("child", "replan") and found_state in ("DROPPED", "FAILED_FINAL"))
-            or (found_kind == "replan" and found_state in _ABANDON_REPLAN_ENDS))
+            or (found_kind == "replan" and found_state in _ABANDON_REPLAN_ENDS)
+            # A replacement split child supersedes the Tasks it replaces, in any end state.
+            or (found_kind == "child" and found_state in _ABANDON_REPLAN_ENDS
+                and bool(found_replaces)))
         if keep:
             kind, lineage_id, state = found_kind, found_id, found_state
-            listed = lineage.get("replaces")
-            replaces = tuple(item for item in listed if _abandon_id(item)) if type(listed) is list else ()
+            replaces = found_replaces
             text = lineage.get("reason")
             reason = text if type(text) is str else None
             at = _dispatch_time(lineage.get("recorded_at"))
@@ -7943,8 +7948,9 @@ def abandon_rows(facts) -> list[AbandonRow]:
 
     A ROOT in FAILED_FINAL gives one row. The cause is the terminal lineage
     fact: among the lineage's members that ended DROPPED or FAILED_FINAL, those
-    a replan of that lineage supersedes are left out (an earlier dropped child
-    is not the cause once its replan ended), and the latest of the rest wins,
+    a replan or a replacement split child of that lineage supersedes (lists in
+    its replaces, in any end state) are left out (an earlier dropped child is
+    not the cause once its replacement ended), and the latest of the rest wins,
     with its own reason and time. Without such a member the ROOT's own reason
     and time are used. An abandoned Task gives one row only when another Task
     continues it (the earliest such successor is named)."""
@@ -7958,7 +7964,7 @@ def abandon_rows(facts) -> list[AbandonRow]:
         if root.kind != "root" or root.state != "FAILED_FINAL":
             continue
         group = members.get(root.task, [])
-        superseded = {item for member in group if member.kind == "replan"
+        superseded = {item for member in group
                       for item in member.replaces if item != member.task}
         terminal = max((member for member in group
                         if member.state in ("DROPPED", "FAILED_FINAL")
