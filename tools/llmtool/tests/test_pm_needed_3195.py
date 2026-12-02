@@ -404,9 +404,10 @@ class StoreTests(fixture._Case):
         os.chmod(temporary, 0o600)
         os.replace(temporary, path)
 
-    def _ended(self, profile, *, session=None):
+    def _ended(self, profile, *, session=None, error_code='CODEX_UNAVAILABLE'):
+        # A record-only claude Task is never dispatched, so it cannot end here.
         task_id, developer = self._pending_task(profile, session=session)
-        self._end(task_id, self._dispatch(task_id, developer))
+        self._end(task_id, self._dispatch(task_id, developer), error_code)
         return task_id
 
     def _needed(self):
@@ -425,14 +426,15 @@ class StoreTests(fixture._Case):
 
     def test_the_inbox_shows_per_route_the_tasks_that_need_the_pm(self):
         codex = self._ended('codex')
-        claude = self._ended('claude', session=self.other_session)
+        gateway = self._ended('gw-agent', session=self.other_session,
+                              error_code='DEVELOPER_GW_AGENT_TIMEOUT')
         also_codex = self._ended('codex')
-        running, developer = self._pending_task('agy')
+        running, developer = self._pending_task('codex')
         self._dispatch(running, developer)
         inbox = self._read()
         self.assertEqual(inbox['pm_needed'], [
-            {'worker': 'claude-developer', 'task_ids': [claude]},
-            {'worker': 'codex-developer', 'task_ids': sorted((codex, also_codex))}])
+            {'worker': 'codex-developer', 'task_ids': sorted((codex, also_codex))},
+            {'worker': 'gw-agent', 'task_ids': [gateway]}])
 
     def test_the_inbox_view_per_route_does_not_change_the_route_view_or_status(self):
         # Another PM's Task: this PM gets no terminal event for it.
