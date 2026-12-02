@@ -2197,6 +2197,49 @@ def _review_write_paths_line(task):
     return 'Authorized write paths: ' + json.dumps(paths, ensure_ascii=True)
 
 
+def _review_prompt_author_family(developer):
+    """#3193: the authoring family the review prompt states, else 'UNKNOWN'.
+
+    Only a family the Task record establishes is stated, on a recorded Developer
+    route (task_completion._REVIEW_AUTHOR_ROUTES). The order is:
+
+    1. When model_provenance records a provider-reported model (provider_model),
+       the family recorded with it (model_family) is stated, never one derived
+       from the requested model. A recorded family that is missing is read from
+       the provider-reported model; one that is not a known family is UNKNOWN.
+    2. Otherwise the family named by the recorded Task model, read by
+       developer_routes.model_family (the family rules the rest of llmtool
+       uses). An established family such as gemini or qwen is stated as that
+       family, not collapsed to 'other'; a model of no determinable family is
+       UNKNOWN on every route.
+    3. A record with no model states claude or codex for the claude or codex
+       route, whose route names one family; any other route is UNKNOWN.
+
+    Nothing here is a guess.
+    """
+    from . import developer_routes
+    if type(developer) is not dict:
+        return 'UNKNOWN'
+    profile = worker_dispatch.stored_worker_id(developer.get('provider_profile'))
+    if profile not in task_completion._REVIEW_AUTHOR_ROUTES:
+        return 'UNKNOWN'
+    unknown = developer_routes.MODEL_FAMILY_UNKNOWN
+    known = {named for _prefix, named in developer_routes._MODEL_FAMILY_PREFIXES}
+    provenance = developer.get('model_provenance')
+    provider_model = (provenance.get('provider_model')
+                      if type(provenance) is dict else None)
+    if type(provider_model) is str and provider_model:
+        recorded = provenance.get('model_family')
+        if recorded is None:
+            recorded = developer_routes.model_family(provider_model)
+        return recorded if type(recorded) is str and recorded in known else 'UNKNOWN'
+    model = developer.get('model')
+    if type(model) is str and model:
+        family = developer_routes.model_family(model)
+        return 'UNKNOWN' if family == unknown else family
+    return profile if profile in ('claude', 'codex') else 'UNKNOWN'
+
+
 def run_task_review_prompt(args, *, store=None):
     """Print a read-only Reviewer prompt only for one exact, mutually bound HEAD."""
     store = TaskStore() if store is None else store
@@ -2347,10 +2390,21 @@ def run_task_review_prompt(args, *, store=None):
         refuse('REVIEW_PROMPT_REVIEWER_IDENTITY_INVALID')
     verdict_line = task_completion._REVIEW_VERDICT_ACTIVITY_LINE.replace(
         'actor=Claude', 'actor=' + reviewer_actor)
+    # #3193: both model families are stated as data. The authoring family is read
+    # from the developer route and model the Task records; the reviewer family
+    # from the dispatched reviewer route. A family that cannot be established is
+    # UNKNOWN, never a guess.
+    from . import review_dispatch
+    author_family = _review_prompt_author_family(task.get('developer'))
+    reviewer_family = review_dispatch._reviewer_family(reviewer_identity)
     lines = [
         f'Review PR #{args.pr} at exact HEAD {expected_head}.',
         f'Scope: git diff {base_sha}...{expected_head}',
         'Review this scope only. Read-only review; do not edit files, run mutating commands, commit, push, or publish.',
+        'Authoring model family of the reviewed Task: ' +
+        (author_family if type(author_family) is str and author_family else 'UNKNOWN'),
+        'Reviewer model family of this session: ' +
+        (reviewer_family if type(reviewer_family) is str and reviewer_family else 'UNKNOWN'),
     ]
     if reviewer_actor == 'Codex':
         lines.extend((

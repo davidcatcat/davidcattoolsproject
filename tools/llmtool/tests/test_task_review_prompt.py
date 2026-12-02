@@ -343,6 +343,8 @@ class TaskReviewPromptTests(unittest.TestCase):
             f'Scope: git diff {BASE}...{HEAD}',
             'Review this scope only. Read-only review; do not edit files, run mutating '
             'commands, commit, push, or publish.',
+            'Authoring model family of the reviewed Task: codex',
+            'Reviewer model family of this session: claude',
             'Do not run tests here: this session is read-only and may run only read-only git inspection.',
             'Not running a test is never by itself a reason for FAIL, even when the Task contract names a test run.',
             'Do not post to GitHub; llmtool relays the verdict you return.',
