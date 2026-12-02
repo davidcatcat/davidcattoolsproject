@@ -61,6 +61,20 @@ class CiFailureOverlapTests(unittest.TestCase):
         self.assertEqual(
             ov.overlap(['test_task_store'], ['docs/x.md']), ov.NO_OVERLAP)
 
+    def test_suffixed_module_overlaps_changed_source_stem(self):
+        changed = ['pkg/task_advance.py']
+        self.assertEqual(
+            ov.overlap(['test_task_advance_plan'], changed), ov.OVERLAP)
+        self.assertEqual(
+            ov.overlap(['test_task_advance'], changed), ov.OVERLAP)
+        self.assertEqual(
+            ov.overlap(['test_review_result'], changed), ov.NO_OVERLAP)
+        self.assertEqual(
+            ov.overlap(['test_task_advance2'], changed), ov.NO_OVERLAP)
+        self.assertEqual(
+            ov.overlap(['test_task_advance_plan'], ['tests/test_task_advance.py']),
+            ov.NO_OVERLAP)
+
 
 if __name__ == '__main__':
     unittest.main()

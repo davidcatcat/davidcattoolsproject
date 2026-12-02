@@ -31,9 +31,9 @@ def overlap(failing_modules, changed_paths, declared_modules=()):
     """Return OVERLAP, NO_OVERLAP or UNKNOWN for one red required check.
 
     OVERLAP when a failing module is declared by the Task, is itself a changed
-    file, or tests a changed source file of the same stem (``x.py`` and
-    ``test_x``). An empty or malformed failing list, declared module or changed
-    path is UNKNOWN.
+    file, or tests a changed source file of the same stem (``x.py`` with
+    ``test_x`` or ``test_x_<suffix>``). An empty or malformed failing list,
+    declared module or changed path is UNKNOWN.
     """
     if (type(failing_modules) not in (list, tuple) or not failing_modules or
             type(changed_paths) not in (list, tuple) or
@@ -45,10 +45,21 @@ def overlap(failing_modules, changed_paths, declared_modules=()):
         return UNKNOWN
     if not all(_valid_changed_path(path) for path in changed_paths):
         return UNKNOWN
-    related = set(declared)
+    exact = set(declared)
+    prefixes = []
     for path in changed_paths:
         name = path.rsplit('/', 1)[-1]
         if name.endswith('.py'):
             stem = name[:-3]
-            related.add(stem if stem.startswith('test_') else 'test_' + stem)
-    return OVERLAP if related & set(failing) else NO_OVERLAP
+            if not stem:
+                continue
+            if stem.startswith('test_'):
+                exact.add(stem)
+            else:
+                exact.add('test_' + stem)
+                prefixes.append('test_' + stem + '_')
+    if exact & set(failing):
+        return OVERLAP
+    if any(mod.startswith(prefix) for mod in failing for prefix in prefixes):
+        return OVERLAP
+    return NO_OVERLAP
