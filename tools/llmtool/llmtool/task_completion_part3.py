@@ -6,6 +6,7 @@ task_completion so patching that module path keeps its effect.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -217,36 +218,44 @@ def _diff_paths(root, start_sha, end_sha):
                             if path)))
 
 
-def _private_merge_read(root, args, **git_options):
-    """Run one merge read in a private temporary bare repository.
+@contextmanager
+def _private_git_repository(root):
+    """Yield run(args, **git_options): Git reads in one private bare repository.
 
     A merge in the Developer repository would honour its merge.* config,
     custom merge drivers, info/attributes and .gitattributes: a driver could
     run a command here and hide a conflict path. The private repository has
     only core.bare=true config, an unborn HEAD (so no attribute tree), no
     index and no attributes. Repository objects are reachable only as
-    read-only alternates, and every object the merge writes stays private.
-    Every failure stops as GIT_INSPECTION_FAILED, including the timeout,
-    unavailable and oversized-output codes that _git classifies.
+    read-only alternates, and every object a command writes stays private
+    and is deleted when the context ends. Failures raise whatever _git
+    classifies; _private_merge_read maps them to GIT_INSPECTION_FAILED.
     """
+    objects = _git(root, ('rev-parse', '--path-format=absolute', '--git-path', 'objects'),
+                   limit=4096).decode('utf-8', 'strict').strip()
+    if not objects or not os.path.isabs(objects):
+        _stop('GIT_INSPECTION_FAILED')
+    with tempfile.TemporaryDirectory(prefix='llmtool-merge-read-') as temporary:
+        private = Path(temporary).resolve()
+        (private / 'objects').mkdir(mode=0o700)
+        (private / 'refs').mkdir(mode=0o700)
+        (private / 'HEAD').write_text('ref: refs/heads/llmtool-merge-read\n',
+                                      encoding='ascii')
+        (private / 'config').write_text(
+            '[core]\n\trepositoryformatversion = 0\n\tbare = true\n',
+            encoding='ascii')
+        yield lambda args, **git_options: _git(str(private), args, env_overrides={
+            'GIT_DIR': str(private),
+            'GIT_ALTERNATE_OBJECT_DIRECTORIES': objects,
+        }, **git_options)
+
+
+def _private_merge_read(root, args, **git_options):
+    """Run one merge read in a private repository; every failure is
+    GIT_INSPECTION_FAILED, including the codes that _git classifies."""
     try:
-        objects = _git(root, ('rev-parse', '--path-format=absolute', '--git-path', 'objects'),
-                       limit=4096).decode('utf-8', 'strict').strip()
-        if not objects or not os.path.isabs(objects):
-            _stop('GIT_INSPECTION_FAILED')
-        with tempfile.TemporaryDirectory(prefix='llmtool-merge-read-') as temporary:
-            private = Path(temporary).resolve()
-            (private / 'objects').mkdir(mode=0o700)
-            (private / 'refs').mkdir(mode=0o700)
-            (private / 'HEAD').write_text('ref: refs/heads/llmtool-merge-read\n',
-                                          encoding='ascii')
-            (private / 'config').write_text(
-                '[core]\n\trepositoryformatversion = 0\n\tbare = true\n',
-                encoding='ascii')
-            return _git(str(private), args, env_overrides={
-                'GIT_DIR': str(private),
-                'GIT_ALTERNATE_OBJECT_DIRECTORIES': objects,
-            }, **git_options)
+        with _private_git_repository(root) as run:
+            return run(args, **git_options)
     except Exception:
         _stop('GIT_INSPECTION_FAILED')
 
