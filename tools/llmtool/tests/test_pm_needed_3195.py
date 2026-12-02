@@ -47,7 +47,7 @@ STOPS = (
     ('codex', ('RECORD_REVIEW_RESULT', ['REVIEW_RESULT_SYNTHETIC']),
      'RECORD_REVIEW_RESULT_REFUSED'),
     # A decision that cannot be made from the records stays one for the PM.
-    ('codex', ('DECISION_UNAVAILABLE', []), 'TASK_DECISION_UNAVAILABLE'),
+    ('codex', (idle_route_reminder.DECISION_UNAVAILABLE, []), 'TASK_DECISION_UNAVAILABLE'),
 )
 
 
