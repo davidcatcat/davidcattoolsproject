@@ -2887,7 +2887,28 @@ def _drive_restart_history():
 
 
 def _drive_restart_argv():
-    """The same command and arguments this process was started with."""
+    """The same command and arguments this process was started with.
+
+    ``python -m llmtool`` puts the package ``__main__.py`` in ``sys.argv[0]``.
+    Re-running that file directly cannot work because it uses relative imports,
+    so use the original interpreter arguments, which keep the ``-m`` launch.
+    """
+    original = getattr(sys, 'orig_argv', None)
+    if type(original) is list and len(original) >= 2:
+        first = original[0]
+        if type(first) is str and (
+                first == sys.executable or os.path.basename(first).startswith('python')):
+            return [sys.executable, *original[1:]]
+        # A launcher script (for example a console entry point) is its own
+        # first argument; run it through this interpreter as it was run.
+        return [sys.executable, *original]
+    if sys.argv and os.path.basename(sys.argv[0]) == '__main__.py':
+        # Older interpreters have no orig_argv; recover the module from the
+        # package main module instead of running the file as a script.
+        spec = getattr(sys.modules.get('__main__'), '__spec__', None)
+        module = getattr(spec, 'name', None)
+        if type(module) is str and module.endswith('.__main__'):
+            return [sys.executable, '-m', module[:-len('.__main__')], *sys.argv[1:]]
     if not sys.argv:
         return []
     return [sys.executable, *sys.argv]
@@ -2911,14 +2932,21 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None,
     """
     from . import pm_caller
     store = TaskStore() if store is None else store
+    restart_enabled = bool(getattr(args, 'restart_on_source_change', False))
+    restart_history = _drive_restart_history() if restart_enabled else []
+
+    def emit(exit_code, result):
+        """Print one final drive result, including restarts already performed."""
+        if restart_enabled and type(result) is dict:
+            result = _drive_restart_report(result, restart_history)
+        _print(result)
+        return exit_code
+
     try:
         caller_key = pm_caller.check_caller(store, args.task_id,
                                             getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
-        _print(pm_caller.refusal(args.task_id, exc.code))
-        return 1
-    restart_enabled = bool(getattr(args, 'restart_on_source_change', False))
-    restart_history = _drive_restart_history() if restart_enabled else []
+        return emit(1, pm_caller.refusal(args.task_id, exc.code))
     read_tree = source_freshness.code_tree if code_tree_read is None else code_tree_read
     tree_reads = []
 
@@ -2935,22 +2963,19 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None,
     with contextlib.ExitStack() as held:
         refusal = _enter_driver_lock(held, store, args.task_id)
         if refusal is not None:
-            _print(refusal)
-            return 1
+            return emit(1, refusal)
         lease = getattr(store, 'advance_lease', None)
         if callable(lease):
             try:
                 held.enter_context(lease(args.task_id))
             except LLMToolError as exc:
-                _print(_advance_lease_refusal(args.task_id, exc))
-                return 1
+                return emit(1, _advance_lease_refusal(args.task_id, exc))
         exit_code, result = _run_task_drive_leased(
             args, store, caller_key, sleep, advance_call, adapters,
             code_tree_read=recording_tree_read)
     if not restart_enabled:
-        _print(result)
-        return exit_code
-    if type(result) is dict and 'steps' in result:
+        return emit(exit_code, result)
+    if type(result) is dict:
         result = _drive_restart_report(result, restart_history)
     if _drive_source_changed(result):
         old_tree = tree_reads[0] if tree_reads else None

@@ -5,8 +5,10 @@ import sys
 import unittest
 from unittest.mock import patch
 
+from llmtool import pm_caller
 from llmtool import task_submission_cli
 from llmtool.cli import parser_for_cli
+from llmtool.errors import LLMToolError
 
 
 TREE_A = 'a' * 64
@@ -29,6 +31,15 @@ class StubStore:
         yield
 
 
+class LockedStore(StubStore):
+    @contextlib.contextmanager
+    def driver_lock(self, task_id):
+        error = LLMToolError('synthetic driver lock held')
+        error.task_store_error_code = 'TASK_DRIVER_BUSY'
+        raise error
+        yield
+
+
 class TaskDriveSelfRestartTests(unittest.TestCase):
     def setUp(self):
         self.store = StubStore()
@@ -38,6 +49,10 @@ class TaskDriveSelfRestartTests(unittest.TestCase):
             '--pm-session', 'pm-test-session',
             '--restart-on-source-change',
         ]
+        self.orig_argv_patch = patch.object(
+            sys, 'orig_argv', [sys.executable, *self.argv], create=True)
+        self.orig_argv_patch.start()
+        self.addCleanup(self.orig_argv_patch.stop)
 
     def advance(self, results):
         calls = []
@@ -96,6 +111,87 @@ class TaskDriveSelfRestartTests(unittest.TestCase):
             json.loads(env[task_submission_cli._DRIVE_RESTART_ENV]),
             [{'old': TREE_A, 'new': TREE_B}])
         mock_print.assert_not_called()
+
+    @patch('llmtool.task_submission_cli._print')
+    @patch('llmtool.pm_caller.guarded', side_effect=lambda func, *a, **kw: func)
+    @patch('llmtool.pm_caller.check_caller', return_value='test-caller-key')
+    def test_module_invocation_restarts_in_module_mode(
+            self, _check_caller, _guarded, mock_print):
+        advance, _calls = self.advance([
+            {'task_id': 'task-1', 'step': 'RUN_REMOTE_TEST', 'codes': []},
+        ])
+        launch, launches = self.launcher()
+        module_argv = [sys.executable, '-m', 'llmtool', *self.argv[1:]]
+        with patch.object(
+                sys, 'argv', ['/repo/tools/llmtool/llmtool/__main__.py', *self.argv[1:]]):
+            with patch.object(sys, 'orig_argv', module_argv):
+                exit_code = task_submission_cli.run_task_drive(
+                    self.args(), store=self.store, advance_call=advance,
+                    sleep=lambda _: None,
+                    code_tree_read=self.reader([TREE_A, TREE_A, TREE_B]),
+                    process_launcher=launch)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(len(launches), 1)
+        self.assertEqual(launches[0][0], module_argv)
+        mock_print.assert_not_called()
+
+    @patch('llmtool.task_submission_cli._print')
+    @patch('llmtool.pm_caller.check_caller',
+           side_effect=pm_caller.PMCallerRefused('NOT_OWNER'))
+    def test_check_caller_refusal_reports_restart_history(
+            self, _check_caller, mock_print):
+        history = [{'old': TREE_A, 'new': TREE_B}]
+        launch, launches = self.launcher()
+        with patch.dict(os.environ, {
+                task_submission_cli._DRIVE_RESTART_ENV: json.dumps(history)}):
+            exit_code = task_submission_cli.run_task_drive(
+                self.args(), store=self.store, sleep=lambda _: None,
+                process_launcher=launch)
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(len(launches), 0)
+        result = self.printed(mock_print)
+        self.assertEqual(result['restart_count'], 1)
+        self.assertEqual(result['restarts'], history)
+
+    @patch('llmtool.task_submission_cli._print')
+    @patch('llmtool.pm_caller.check_caller', return_value='test-caller-key')
+    def test_driver_lock_refusal_reports_restart_history(
+            self, _check_caller, mock_print):
+        history = [{'old': TREE_A, 'new': TREE_B}]
+        launch, launches = self.launcher()
+        with patch.dict(os.environ, {
+                task_submission_cli._DRIVE_RESTART_ENV: json.dumps(history)}):
+            exit_code = task_submission_cli.run_task_drive(
+                self.args(), store=LockedStore(), sleep=lambda _: None,
+                process_launcher=launch)
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(len(launches), 0)
+        result = self.printed(mock_print)
+        self.assertEqual(result['codes'], ['TASK_DRIVER_BUSY'])
+        self.assertEqual(result['restart_count'], 1)
+        self.assertEqual(result['restarts'], history)
+
+    @patch('llmtool.task_submission_cli._print')
+    @patch('llmtool.pm_caller.guarded', side_effect=lambda func, *a, **kw: func)
+    @patch('llmtool.pm_caller.check_caller', return_value='test-caller-key')
+    def test_source_preflight_unknown_after_restart_reports_history(
+            self, _check_caller, _guarded, mock_print):
+        history = [{'old': TREE_A, 'new': TREE_B}]
+        advance, calls = self.advance([])
+        launch, launches = self.launcher()
+        with patch.dict(os.environ, {
+                task_submission_cli._DRIVE_RESTART_ENV: json.dumps(history)}):
+            exit_code = task_submission_cli.run_task_drive(
+                self.args(), store=self.store, advance_call=advance,
+                sleep=lambda _: None, code_tree_read=self.reader([None]),
+                process_launcher=launch)
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(len(calls), 0)
+        self.assertEqual(len(launches), 0)
+        result = self.printed(mock_print)
+        self.assertEqual(result['codes'], ['LLMTOOL_SOURCE_UNKNOWN'])
+        self.assertEqual(result['restart_count'], 1)
+        self.assertEqual(result['restarts'], history)
 
     @patch('llmtool.task_submission_cli._print')
     @patch('llmtool.pm_caller.guarded', side_effect=lambda func, *a, **kw: func)
