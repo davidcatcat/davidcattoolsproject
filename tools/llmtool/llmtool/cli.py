@@ -41,7 +41,8 @@ from .roles_cli import add_roles_parser, run_roles
 from .dispatch_check import add_dispatch_check_parser, run_dispatch_check
 from .board_check import add_board_check_parser, run_board_check
 from .trust_cli import add_trust_parser, run_trust
-from .project_cli import add_project_parser, run_project_list
+from .project_cli import (add_project_parser, run_project_list,
+                          run_project_register)
 from .owner_inbox_cli import add_owner_inbox_parser, run_owner_inbox
 from .consent_cli import add_consent_parser, run_consent
 from .idle_route_notes import add_idle_note_parser, run_idle_note
@@ -674,6 +675,8 @@ def main(argv=None):
             return run_trust(args)
         if args.command == 'project' and args.action == 'list':
             return run_project_list(args)
+        if args.command == 'project' and args.action == 'register':
+            return run_project_register(args)
         if args.command == 'owner-inbox':
             return run_owner_inbox(args)
         if args.command == 'consent':
