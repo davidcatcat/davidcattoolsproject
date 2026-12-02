@@ -84,6 +84,11 @@ class _NotesCase(fixture._Case):
             developer['created_at'] = created_at
         self._write_developer(task_id, developer)
         self._end(task_id, self._dispatch(task_id, developer))
+        # #3195: an ended run with an error code leaves a Task that needs the PM, and
+        # idle-note then refuses. The PM closes it, so the Task is finished and
+        # needs nothing; its ended run still counts as a finished run of the route.
+        self.store.abandon(task_id, pm_session_id='pm-' + self.other_session,
+                           reason='Synthetic abandonment')
         return task_id
 
     def _wait(self, *steps, timeout=12, store=None):
