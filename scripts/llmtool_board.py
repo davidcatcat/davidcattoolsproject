@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+"""llmtool automation task board: a read-only, live Kanban view of real Tasks.
+
+Owner-named independent work (2026-12-03). Every card is one work item: a ROOT
+Task together with its repair Tasks ("REPAIR n/m of <root>") and continuations.
+Its column comes from the same next-step reading ``task advance`` uses
+(``llmtool.idle_route_reminder.task_step``, #3195 child A), applied to the
+stored Task record alone. Nothing here decides, dispatches, writes a Task
+record, calls a provider or reads GitHub: it reads the TaskStore files and the
+process table the terminal monitor already reads, and serves the result on
+127.0.0.1 through the monitor's loopback ``StateServer``.
+
+Where a fact cannot be read, the card says UNKNOWN; no state is guessed.
+
+    python3 scripts/llmtool_board.py            # prints the local URL
+    python3 scripts/llmtool_board.py --once     # one JSON snapshot, then exit
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import llmtool_monitor as monitor  # noqa: E402  (the shared monitor data source)
+
+WEB_DIR = os.path.join(HERE, "llmtool_board_web")
+TASKS_DIR = monitor.LLMTOOL_TASKS
+SCHEMA_VERSION = 1
+
+# Columns in board order. "blocked" is drawn as its own lane.
+COLUMNS = (
+    ("queued", "待派工"),
+    ("developing", "開發中"),
+    ("testing", "測試中"),
+    ("reviewing", "審查中"),
+    ("repairing", "修復中"),
+    ("merging", "等待合併"),
+    ("done", "已完成"),
+)
+BLOCKED = "blocked"
+UNKNOWN = "UNKNOWN"
+
+# Next-step codes (task_advance.decide / idle_route_reminder.task_step) that are
+# normal progress. Every other code, including an unknown or future one, is a
+# blocked card that shows its code: nothing is guessed.
+STEP_COLUMN = {
+    "DEVELOPER_RUNNING": "developing",
+    "PUBLISH": "testing",
+    "RUN_REMOTE_TEST": "testing",
+    "DISPATCH_REVIEW": "reviewing",
+    "REVIEW_REDISPATCH": "reviewing",
+    "RECORD_REVIEW_RESULT": "reviewing",
+    "REPAIR_REVIEW": "repairing",
+    "WAITING_REPAIR": "repairing",
+    "REPAIR_RETRY": "repairing",
+    "RUN_TASK_COMPLETE": "merging",
+    "READY_FOR_INTEGRATION": "merging",
+}
+STEP_TEXT = {
+    "QUEUED": "已建立，尚未派工",
+    "DEVELOPER_RUNNING": "Developer 執行中",
+    "PUBLISH": "開發完成，待發布與 EC2 測試",
+    "RUN_REMOTE_TEST": "待 EC2 測試",
+    "DISPATCH_REVIEW": "待派審查",
+    "REVIEW_REDISPATCH": "重新派審查",
+    "RECORD_REVIEW_RESULT": "審查中或待記錄結果",
+    "REPAIR_REVIEW": "審查 FAIL，待修復",
+    "WAITING_REPAIR": "修復執行中",
+    "REPAIR_RETRY": "修復待重試",
+    "RUN_TASK_COMPLETE": "審查 PASS，待收尾",
+    "READY_FOR_INTEGRATION": "審查 PASS，待合併",
+    "DEVELOPER_ATTENTION": "Developer 未成功，等 PM 處理",
+    "NEEDS_ATTENTION": "EC2 結果需 PM 判斷",
+    "WAITING_OWNER": "等 Owner 決定",
+    "REVIEWER_ATTENTION": "Reviewer 回報阻塞",
+    "REVIEW_OUTCOME_UNKNOWN": "審查結果不明",
+    "REVIEW_UNUSABLE_STOPPED": "審查無法使用，已停止",
+    "REVIEW_NO_CODE_FINDING": "審查 FAIL 但無程式發現",
+    "DEVELOPER_START_FAILED": "修復啟動失敗",
+    "REPAIR_OUTCOME_UNKNOWN": "修復結果不明",
+    "PR_MERGED_NO_REVIEW": "PR 已合併但無審查",
+    "REVIEW_CLAIMS_AMBIGUOUS": "同一版本有多筆審查紀錄",
+    "REVIEW_CLAIM_STATE_UNKNOWN": "審查紀錄狀態不明",
+    "REVIEW_CLAIM_REFUSED": "審查未完成或被拒",
+    "REPAIR_CLAIM_NOT_LIVE": "修復紀錄未在進行",
+    "REPAIR_TASK_RECORD_UNAVAILABLE": "修復任務紀錄讀不到",
+    "RECORD_UNREADABLE": "紀錄無法判讀",
+    UNKNOWN: "狀態不明",
+}
+DONE_TEXT = {"MERGED": "已合併", "CLOSED": "已結案", "ABANDONED": "已放棄"}
+
+REPAIR_OF = re.compile(r"\bREPAIR\s+(\d+)/\d+\s+of\s+([0-9a-f]{32})\b")
+ISSUE_REF = re.compile(r"(?<![\w/#])#(\d{1,6})\b")
+HEX32 = re.compile(r"[0-9a-f]{32}")
+ROUTE = re.compile(r"[a-z][a-z0-9-]{0,40}")
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/#:+-]{0,80}")
+CODE = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
+SESSION = re.compile(r"pm-([0-9a-f]{8})")
+TITLE_MAX = 140
+GOAL_MAX = 600
+EVENTS_MAX = 60
+
+
+def _ts(value) -> float | None:
+    """UTC seconds of a stored ``...Z`` time (fractions allowed), else None."""
+    if type(value) is not str or not value.endswith("Z"):
+        return None
+    text = value[:-1]
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _code(value) -> str:
+    return value if type(value) is str and CODE.fullmatch(value) else UNKNOWN
+
+
+def _text(value, limit: int) -> str:
+    """Display text: screened by the monitor's SECRETISH rule, one line, bounded."""
+    if type(value) is not str:
+        return ""
+    text = " ".join(monitor._state_redact(value).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _list(record: dict, key: str) -> list:
+    value = record.get(key)
+    if isinstance(value, dict):
+        return [value]
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+# ---------------------------------------------------------------------------
+# One Task record -> a small summary (no artifact, prompt or diff is kept)
+# ---------------------------------------------------------------------------
+
+def _finished(record: dict) -> tuple[str, float | None] | None:
+    """(MERGED | CLOSED | ABANDONED, time) for a finished Task, else None."""
+    merge = record.get("merge_attempt")
+    published = record.get("published_pr")
+    if isinstance(merge, dict) and merge.get("state") == "MERGED":
+        return "MERGED", max(filter(None, (_ts(v) for k, v in merge.items() if k.endswith("_at"))),
+                             default=None)
+    if isinstance(published, dict):
+        for event in reversed(_list(record, "completion_events")):
+            if (event.get("source") == "GITHUB" and event.get("marker_type") == "merge"
+                    and event.get("marker_status") == "MERGED"
+                    and event.get("issue_number") == published.get("pr")):
+                return "MERGED", _ts(event.get("received_at"))
+    abandonment = record.get("abandonment")
+    if isinstance(abandonment, dict):
+        return "ABANDONED", _ts(abandonment.get("abandoned_at"))
+    lineage = record.get("lineage")
+    if isinstance(lineage, dict) and lineage.get("state") in ("CLOSED", "DROPPED"):
+        return "CLOSED", _ts(lineage.get("closed_at")) or _ts(lineage.get("recorded_at"))
+    return None
+
+
+def _events(record: dict, member: str) -> list[tuple[float, str, str]]:
+    """(time, kind, text) work log entries, built from codes and numbers only."""
+    out: list[tuple[float, str, str]] = []
+
+    def add(when, kind, text):
+        t = _ts(when)
+        if t is not None:
+            out.append((t, kind, f"{member}{text}"))
+
+    add(record.get("created_at"), "created", "任務建立")
+    for entry in _list(record, "dispatch_audit"):
+        worker = entry.get("worker_key") if type(entry.get("worker_key")) is str else UNKNOWN
+        add(entry.get("at"), "dispatch",
+            f"派工 {_code(entry.get('action'))} → {worker if ROUTE.fullmatch(worker) else UNKNOWN}"
+            f"（{_code(entry.get('decision'))}）")
+    developer = record.get("developer")
+    if isinstance(developer, dict):
+        add(developer.get("created_at"), "developer",
+            f"Developer 開始（{_code(developer.get('state'))}）")
+    for entry in _list(record, "start_failures"):
+        add(entry.get("at"), "fail", f"啟動失敗 {_code(entry.get('code'))}")
+    published = record.get("published_pr")
+    if isinstance(published, dict) and type(published.get("pr")) is int:
+        add(published.get("recorded_at"), "publish", f"發布 PR #{published['pr']}")
+    for entry in _list(record, "remote_test_outcomes"):
+        add(entry.get("at"), "test",
+            f"EC2 {_code(entry.get('result'))}（{_code(entry.get('code'))}）")
+    for entry in _list(record, "remote_test_receipts"):
+        add(entry.get("ended_at"), "test", f"EC2 結果 {_code(entry.get('result'))}")
+    for claim in _list(record, "review_dispatch_claim"):
+        add(claim.get("claimed_at"), "review",
+            f"派審查 v{claim.get('version') if type(claim.get('version')) is int else '?'}")
+        result = claim.get("review_result")
+        verdict = result.get("verdict") if isinstance(result, dict) else None
+        if verdict is not None or claim.get("state") not in ("CLAIMED", "DISPATCHED"):
+            add(claim.get("updated_at"), "verdict",
+                f"審查 {_code(verdict) if verdict else _code(claim.get('state'))}")
+    for claim in _list(record, "review_repair_claims"):
+        attempt = claim.get("attempt") if type(claim.get("attempt")) is int else "?"
+        add(claim.get("claimed_at"), "repair", f"派修復 第 {attempt} 次（{_code(claim.get('state'))}）")
+    for event in _list(record, "completion_events"):
+        source = _code(event.get("source"))
+        outcome = event.get("outcome")
+        add(event.get("received_at"), "event",
+            f"回報 {source}" + (f" {_code(outcome)}" if outcome else ""))
+    done = _finished(record)
+    if done and done[1] is not None:
+        out.append((done[1], "done", f"{member}{DONE_TEXT[done[0]]}"))
+    return out
+
+
+def _latest_verdict(record: dict) -> str:
+    claims = [c for c in _list(record, "review_dispatch_claim")
+              if isinstance(c.get("review_result"), dict)]
+    if not claims:
+        return ""
+    claim = max(claims, key=lambda c: (c.get("version") if type(c.get("version")) is int else 0,
+                                       c.get("updated_at") or ""))
+    verdict = claim["review_result"].get("verdict")
+    return verdict if type(verdict) is str and CODE.fullmatch(verdict) else ""
+
+
+def summarize(record: dict, step: str) -> dict:
+    """The card facts of one Task record. ``step`` is its next-step code."""
+    developer = record.get("developer") if isinstance(record.get("developer"), dict) else {}
+    request = record.get("request") if type(record.get("request")) is str else ""
+    assignment = record.get("pm_assignment") if isinstance(record.get("pm_assignment"), dict) else {}
+    goal = assignment.get("goal") if type(assignment.get("goal")) is str else ""
+    repair = REPAIR_OF.search(request)
+    issue = ISSUE_REF.search(request) or ISSUE_REF.search(goal)
+    published = record.get("published_pr") if isinstance(record.get("published_pr"), dict) else {}
+    profile = developer.get("provider_profile")
+    route = profile if type(profile) is str and ROUTE.fullmatch(profile) else ""
+    model = developer.get("model")
+    completion = record.get("completion") if isinstance(record.get("completion"), dict) else {}
+    evidence = completion.get("evidence") if isinstance(completion.get("evidence"), dict) else {}
+    common = evidence.get("common_dir")
+    project = (os.path.basename(os.path.dirname(common.rstrip("/")))
+               if type(common) is str and common.endswith(".git") else "")
+    session = SESSION.match(record.get("pm_session_id") or "") if type(
+        record.get("pm_session_id")) is str else None
+    execution = developer.get("execution") if isinstance(developer.get("execution"), dict) else {}
+    elapsed = execution.get("elapsed_ms")
+    events = _events(record, "")
+    times = [e[0] for e in events]
+    done = _finished(record)
+    return {
+        "id": record.get("task_id") if HEX32.fullmatch(str(record.get("task_id"))) else "",
+        "created": _ts(record.get("created_at")),
+        "last": max(times) if times else None,
+        "step": step,
+        "dev_state": _code(developer.get("state")) if developer else "",
+        "title": _text(request, TITLE_MAX),
+        "goal": _text(goal, GOAL_MAX),
+        "issue": int(issue.group(1)) if issue else None,
+        "pr": published.get("pr") if type(published.get("pr")) is int else None,
+        "route": route,
+        "model": model if type(model) is str and MODEL.fullmatch(model) else "",
+        "repair_of": repair.group(2) if repair else "",
+        "repair_no": int(repair.group(1)) if repair else 0,
+        "repair_ids": [c.get("repair_task_id") for c in _list(record, "review_repair_claims")
+                       if type(c.get("repair_task_id")) is str
+                       and HEX32.fullmatch(c["repair_task_id"])],
+        "continues": record.get("continues") if type(record.get("continues")) is str
+        and HEX32.fullmatch(record["continues"]) else "",
+        "project": project,
+        "line": session.group(1) if session else "",
+        "elapsed_ms": elapsed if type(elapsed) is int and elapsed >= 0 else 0,
+        "verdict": _latest_verdict(record),
+        "finished": done[0] if done else "",
+        "finished_at": done[1] if done else None,
+        "events": events,
+        "executor": completion.get("executor_task_id")
+        if type(completion.get("executor_task_id")) is str else "",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Store scan with a per-file memo (only changed records are read again)
+# ---------------------------------------------------------------------------
+
+def _load_step_reader():
+    """llmtool.idle_route_reminder from this checkout, or None (cards then show UNKNOWN)."""
+    module = monitor._checkout_llmtool_module("idle_route_reminder", "task_step")
+    return module
+
+
+class TaskScan:
+    """Summaries of the Task records modified within ``window`` seconds.
+
+    A record is read again only when its file changed or a repair Task it names
+    changed. Reads are bounded and read-only; nothing is written.
+    """
+
+    def __init__(self, directory: str = TASKS_DIR, window: float = 7 * 86400,
+                 step_reader=None):
+        self.directory = directory
+        self.window = window
+        self.step_reader = step_reader
+        self.memo: dict[str, tuple] = {}   # task id -> (file key, summary)
+        self.steps: dict[str, tuple] = {}  # task id -> (file key, child keys, step)
+        self.problem = ""
+        # TaskStore replaces a record atomically, so any write changes the
+        # directory's mtime; an unchanged directory needs no per-file stat.
+        self.stamp = None
+        self.stamp_at = 0.0
+        self.seen: dict[str, dict] = {}
+        self.full_every = 60.0
+
+    @staticmethod
+    def _key(st) -> tuple:
+        return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+    def _read(self, task_id: str):
+        with open(os.path.join(self.directory, task_id + ".json"), "rb") as handle:
+            return json.loads(handle.read(64 << 20))
+
+    def _step(self, record: dict, child_keys: dict) -> str:
+        reader = self.step_reader
+        if reader is None:
+            return UNKNOWN
+        if not isinstance(record.get("developer"), dict):
+            return "QUEUED"
+
+        def read_child(task_id):
+            if type(task_id) is not str or not HEX32.fullmatch(task_id):
+                raise ValueError("repair Task ID is not readable")
+            try:
+                child_keys[task_id] = self._key(
+                    os.stat(os.path.join(self.directory, task_id + ".json")))
+            except OSError:
+                child_keys[task_id] = None
+            return self._read(task_id)
+
+        try:
+            step = reader.task_step(record, read_child)
+        except Exception:
+            return UNKNOWN
+        return step if type(step) is str and CODE.fullmatch(step) else UNKNOWN
+
+    def _children_same(self, keys: dict) -> bool:
+        for task_id, key in keys.items():
+            try:
+                now = self._key(os.stat(os.path.join(self.directory, task_id + ".json")))
+            except OSError:
+                now = None
+            if now != key:
+                return False
+        return True
+
+    def changed(self, now: float) -> bool:
+        """Whether the store may have changed since the last scan."""
+        try:
+            st = os.stat(self.directory)
+        except OSError:
+            return True
+        return ((st.st_ino, st.st_mtime_ns) != self.stamp
+                or now - self.stamp_at >= self.full_every)
+
+    def scan(self, now: float) -> dict[str, dict]:
+        if not self.changed(now):
+            return self.seen
+        try:
+            dir_st = os.stat(self.directory)
+            names = os.listdir(self.directory)
+        except OSError as exc:
+            self.stamp = None
+            self.problem = f"TASK_STORE_UNREADABLE ({type(exc).__name__})"
+            return {}
+        self.problem = ""
+        seen: dict[str, dict] = {}
+        kept: dict[str, tuple] = {}
+        for name in names:
+            if name.startswith(".") or not name.endswith(".json"):
+                continue
+            task_id = name[:-5]
+            if not HEX32.fullmatch(task_id):
+                continue
+            try:
+                st = os.stat(os.path.join(self.directory, name))
+            except OSError:
+                continue
+            if now - st.st_mtime > self.window:
+                continue
+            key = self._key(st)
+            cached = self.memo.get(task_id)
+            if cached is not None and cached[0] == key:
+                kept[task_id] = cached
+                seen[task_id] = cached[1]
+                continue
+            try:
+                record = self._read(task_id)
+                if not isinstance(record, dict):
+                    raise ValueError("record is not an object")
+                summary = summarize(record, "")
+                summary["id"] = task_id
+            except Exception:
+                summary = {"id": task_id, "unreadable": True, "step": "RECORD_UNREADABLE",
+                           "last": st.st_mtime, "events": []}
+            kept[task_id] = (key, summary)
+            seen[task_id] = summary
+        self.memo = kept
+        self.steps = {k: v for k, v in self.steps.items() if k in kept}
+        self.stamp, self.stamp_at, self.seen = (dir_st.st_ino, dir_st.st_mtime_ns), now, seen
+        return seen
+
+    def step(self, task_id: str) -> str:
+        """The next-step code of one unfinished Task, read again only when it or
+        a repair Task it names changed."""
+        path = os.path.join(self.directory, task_id + ".json")
+        try:
+            key = self._key(os.stat(path))
+        except OSError:
+            return "RECORD_UNREADABLE"
+        cached = self.steps.get(task_id)
+        if cached is not None and cached[0] == key and self._children_same(cached[1]):
+            return cached[2]
+        child_keys: dict = {}
+        try:
+            record = self._read(task_id)
+            step = (self._step(record, child_keys) if isinstance(record, dict)
+                    else "RECORD_UNREADABLE")
+        except Exception:
+            step = "RECORD_UNREADABLE"
+        self.steps[task_id] = (key, child_keys, step)
+        return step
+
+
+# ---------------------------------------------------------------------------
+# Summaries -> cards
+# ---------------------------------------------------------------------------
+
+def _root_of(task_id: str, parent: dict[str, str]) -> str:
+    seen = set()
+    while task_id in parent and task_id not in seen:
+        seen.add(task_id)
+        task_id = parent[task_id]
+    return task_id
+
+
+def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
+                active_hours: float = 12.0, done_hours: float = 24.0,
+                step_of=None) -> tuple[list, dict]:
+    """(cards, counts). ``live`` maps Task ID (or 8-char prefix) to what runs it now;
+    ``step_of(task_id)`` gives the next-step code of an unfinished lead Task (by
+    default the summary's own ``step``). It is called only for cards shown."""
+    if step_of is None:
+        def step_of(task_id):
+            return summaries[task_id].get("step") or UNKNOWN
+    parent: dict[str, str] = {}
+    repair_ids: set[str] = set()
+    for task_id, s in summaries.items():
+        if s.get("unreadable"):
+            continue
+        for child in s.get("repair_ids", ()):
+            if child != task_id:
+                parent.setdefault(child, task_id)
+                repair_ids.add(child)
+        if s.get("repair_of") and s["repair_of"] != task_id:
+            parent.setdefault(task_id, s["repair_of"])
+            repair_ids.add(task_id)
+        if s.get("continues") and s["continues"] != task_id:
+            parent.setdefault(task_id, s["continues"])
+    groups: dict[str, list[str]] = {}
+    for task_id in summaries:
+        groups.setdefault(_root_of(task_id, parent), []).append(task_id)
+
+    def live_of(task_id):
+        return live.get(task_id) or live.get(task_id[:8]) or ""
+
+    cards, hidden_old = [], 0
+    for root, members in groups.items():
+        rows = [summaries[m] for m in members if m in summaries]
+        readable = [r for r in rows if not r.get("unreadable")]
+        repairs = [r for r in readable if r["id"] in repair_ids]
+        repair_set = {r["id"] for r in repairs}
+        leads = [r for r in readable if r["id"] not in repair_set] or readable or rows
+        lead = max(leads, key=lambda r: (r.get("created") or 0, r["id"]))
+        last = max((r.get("last") or 0 for r in rows), default=0) or None
+        running = [live_of(r["id"]) for r in rows if live_of(r["id"])]
+        if lead.get("unreadable"):
+            column, step = BLOCKED, "RECORD_UNREADABLE"
+        elif lead.get("finished"):
+            column, step = "done", lead["finished"]
+            if not running and now - (lead.get("finished_at") or last or 0) > done_hours * 3600:
+                hidden_old += 1
+                continue
+        else:
+            if not running and (last is None or now - last > active_hours * 3600):
+                hidden_old += 1
+                continue
+            step = step_of(lead["id"])
+            if step == "QUEUED":
+                column = "queued"
+            else:
+                column = STEP_COLUMN.get(step, BLOCKED)
+            # A repair Task that is running moves the work item to 修復中.
+            if any(live_of(r["id"]) or r.get("dev_state") in ("DEVELOPER_PENDING",
+                                                              "DEVELOPER_DISPATCHING")
+                   for r in repairs if not r.get("finished")) and column in (
+                    "testing", "repairing", BLOCKED):
+                column, step = "repairing", "WAITING_REPAIR"
+        root_row = summaries.get(root, lead)
+        start = min((r.get("created") or now for r in readable), default=None)
+        end = lead.get("finished_at") if column == "done" else None
+        events = sorted((e for r in rows for e in (
+            [(t, k, ("修復 " if r["id"] in repair_set else "") + x) for t, k, x in r.get("events", ())]
+        )), key=lambda e: e[0])[-EVENTS_MAX:]
+        title = root_row.get("title") or lead.get("title") or ""
+        if REPAIR_OF.search(title or ""):
+            title = lead.get("title") or title
+        cards.append({
+            "id": root,
+            "short": root[:8],
+            "column": column,
+            "step": step,
+            "step_text": STEP_TEXT.get(step, DONE_TEXT.get(step, STEP_TEXT[UNKNOWN])),
+            "blocked": column == BLOCKED,
+            "title": title or UNKNOWN,
+            "goal": root_row.get("goal") or lead.get("goal") or "",
+            "issue": lead.get("issue") or root_row.get("issue"),
+            "pr": lead.get("pr") or root_row.get("pr"),
+            "route": lead.get("route") or UNKNOWN,
+            "model": lead.get("model") or UNKNOWN,
+            "repairs": max(len(repairs), max((r.get("repair_no") or 0 for r in repairs), default=0)),
+            "verdict": lead.get("verdict") or "",
+            "project": lead.get("project") or root_row.get("project") or UNKNOWN,
+            "line": lead.get("line") or UNKNOWN,
+            "started": start,
+            "work_seconds": (max(0, (end or now) - start) if start else None),
+            "dev_seconds": sum(r.get("elapsed_ms") or 0 for r in readable) // 1000,
+            "last": last,
+            "waiting_seconds": (max(0, now - last) if last else None),
+            "running": running[0] if running else "",
+            "tasks": len(rows),
+            "events": [{"at": t, "kind": k, "text": x} for t, k, x in events],
+        })
+    order = {key: i for i, (key, _) in enumerate(COLUMNS)}
+    order[BLOCKED] = -1
+    cards.sort(key=lambda c: (order.get(c["column"], 99), -(c["last"] or 0)))
+    counts = {key: 0 for key, _ in COLUMNS}
+    counts[BLOCKED] = 0
+    for card in cards:
+        counts[card["column"]] = counts.get(card["column"], 0) + 1
+    counts["hidden_old"] = hidden_old
+    return cards, counts
+
+
+def live_tasks(processes) -> dict[str, str]:
+    """Task ID (or its 8-char prefix) -> the kind of live llmtool process running it."""
+    live: dict[str, str] = {}
+    for proc in processes:
+        if getattr(proc, "drive_task", ""):
+            live.setdefault(proc.drive_task, "drive")
+        run = getattr(proc, "llmtool_run", ())
+        if run and run[1]:
+            live[run[1]] = "developer"
+        job = getattr(proc, "job", ())
+        if job and len(job) > 1 and job[1]:
+            live[job[1]] = "ec2"
+    return live
+
+
+# ---------------------------------------------------------------------------
+# Board state (shared by the HTTP page and --once)
+# ---------------------------------------------------------------------------
+
+class Board:
+    def __init__(self, scan: TaskScan, interval: float = 3.0, active_hours: float = 12.0,
+                 done_hours: float = 24.0, process_source=None):
+        self.scan = scan
+        self.interval = interval
+        self.active_hours = active_hours
+        self.done_hours = done_hours
+        self.process_source = process_source or self._processes
+        self.table = None
+        self.inputs = None
+        self.built_at = 0.0
+        self.lock = threading.Lock()
+        self.payload = json.dumps({"schema_version": SCHEMA_VERSION, "loading": True,
+                                   "columns": [{"key": k, "title": t} for k, t in COLUMNS],
+                                   "cards": []}).encode()
+
+    def _processes(self):
+        if self.table is None:
+            self.table = monitor.ProcessTable()
+        return monitor.collect(table=self.table).processes
+
+    def refresh(self, now: float | None = None) -> bytes:
+        now = time.time() if now is None else now
+        problems = []
+        try:
+            live = live_tasks(self.process_source())
+        except Exception as exc:
+            live = {}
+            problems.append(f"PROCESS_TABLE_UNAVAILABLE ({type(exc).__name__})")
+        store_changed = self.scan.changed(now)
+        inputs = (tuple(sorted(live.items())), tuple(problems))
+        if (not store_changed and inputs == self.inputs and now - self.built_at < 30
+                and self.built_at):
+            return self.get_bytes()
+        summaries = self.scan.scan(now)
+        self.inputs, self.built_at = inputs, now
+        if self.scan.problem:
+            problems.append(self.scan.problem)
+        if self.scan.step_reader is None:
+            problems.append("STEP_READER_UNAVAILABLE: every column is UNKNOWN")
+        cards, counts = build_cards(summaries, live, now, active_hours=self.active_hours,
+                                    done_hours=self.done_hours, step_of=self.scan.step)
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "generated_at": datetime.fromtimestamp(now, timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"),
+            "now": now,
+            "interval": self.interval,
+            "active_hours": self.active_hours,
+            "done_hours": self.done_hours,
+            "columns": [{"key": k, "title": t} for k, t in COLUMNS],
+            "counts": counts,
+            "problems": problems,
+            "cards": cards,
+        }
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        with self.lock:
+            self.payload = data
+        return data
+
+    def get_bytes(self) -> bytes:
+        with self.lock:
+            return self.payload
+
+    def run_forever(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            started = time.monotonic()
+            try:
+                self.refresh()
+            except Exception:   # keep the last good board; the page shows its age
+                pass
+            stop.wait(max(0.5, self.interval - (time.monotonic() - started)))
+
+
+# ---------------------------------------------------------------------------
+# HTTP: the monitor's loopback StateServer, with the board's static files
+# ---------------------------------------------------------------------------
+
+STATIC = {
+    "board.js": "text/javascript; charset=utf-8",
+    "board.css": "text/css; charset=utf-8",
+}
+
+
+def _static(name: str) -> bytes:
+    with open(os.path.join(WEB_DIR, name), "rb") as handle:
+        return handle.read()
+
+
+class BoardRequestHandler(monitor.StateRequestHandler):
+    """Same host check, headers and token rule as the monitor's state server."""
+
+    def _handle_get_or_head(self, send_body: bool) -> None:
+        if not self._check_host(send_body=send_body):
+            return
+        parts = self.requestline.split(" ")
+        raw = parts[1] if len(parts) == 3 else ""
+        path = raw.split("?", 1)[0]
+        pieces = path.split("/")
+        # "/<token>/" or "/<token>/<file>"
+        if len(pieces) != 3 or pieces[0] != "" or not monitor.hmac.compare_digest(
+                pieces[1].encode("utf-8"), self.server.token.encode("utf-8")):
+            self._send_reply(404, b"Not Found\n", send_body=send_body)
+            return
+        name = pieces[2]
+        if name == "":
+            self._send_reply(200, _static("board.html"), "text/html; charset=utf-8",
+                             send_body=send_body)
+        elif name == "board.json":
+            self._send_reply(200, self.server.get_bytes(), "application/json",
+                             send_body=send_body)
+        elif name in STATIC:
+            self._send_reply(200, _static(name), STATIC[name], send_body=send_body)
+        else:
+            self._send_reply(404, b"Not Found\n", send_body=send_body)
+
+
+def make_board_server(get_bytes, port: int = 0):
+    token = monitor.secrets.token_urlsafe(16)
+    server = monitor.StateServer(("127.0.0.1", port), BoardRequestHandler,
+                                 get_bytes=get_bytes, token=token)
+    return server, f"http://127.0.0.1:{server.server_port}/{token}/"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--port", type=int, default=0, help="loopback port (default: any free)")
+    parser.add_argument("--interval", type=float, default=3.0,
+                        help="seconds between board rebuilds (2-60, default 3)")
+    parser.add_argument("--active-hours", type=float, default=12.0,
+                        help="show unfinished work active within this many hours (default 12)")
+    parser.add_argument("--done-hours", type=float, default=24.0,
+                        help="show finished work for this many hours (default 24)")
+    parser.add_argument("--once", action="store_true", help="print one JSON snapshot and exit")
+    parser.add_argument("--open", action="store_true", help="open the page in the browser")
+    args = parser.parse_args(argv)
+    if not 2 <= args.interval <= 60:
+        parser.error("--interval must be between 2 and 60 seconds")
+    window = max(args.active_hours, args.done_hours) * 3600 + 86400
+    board = Board(TaskScan(window=window, step_reader=_load_step_reader()),
+                  interval=args.interval, active_hours=args.active_hours,
+                  done_hours=args.done_hours)
+    if args.once:
+        sys.stdout.write(board.refresh().decode("utf-8") + "\n")
+        return 0
+    server, url = make_board_server(board.get_bytes, args.port)
+    stop = threading.Event()
+    threading.Thread(target=board.run_forever, args=(stop,), daemon=True).start()
+    print(f"llmtool 任務白板（唯讀，只開在本機）：{url}", flush=True)
+    if args.open:
+        import webbrowser
+        webbrowser.open(url)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        server.server_close()
+    print("白板已停止；沒有修改任何任務。")
+    return 0
+
+
+if __name__ == "__main__":
+    monitor.switch_to_checkout_venv(script=os.path.abspath(__file__))
+    raise SystemExit(main())
