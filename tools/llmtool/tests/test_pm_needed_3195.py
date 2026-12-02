@@ -497,10 +497,13 @@ class InboxViewTests(_PmCase):
         original = self.store._read_at
 
         def validating(directory, task_id, **options):
-            # The synthetic raw records are minimal, so full validation is
-            # modelled here: it refuses only the record built to be invalid.
-            record = original(directory, task_id, **options)
-            if options.get('validate', True) and task_id == invalid.stem:
+            # The synthetic raw records are minimal, so real full validation
+            # would refuse every one of them. It is modelled here instead:
+            # every read parses without validation, and only the record built
+            # to be invalid is refused when validation is asked for.
+            validate = options.get('validate', True)
+            record = original(directory, task_id, **{**options, 'validate': False})
+            if validate and task_id == invalid.stem:
                 raise LLMToolError('synthetic validation failure')
             return record
 
