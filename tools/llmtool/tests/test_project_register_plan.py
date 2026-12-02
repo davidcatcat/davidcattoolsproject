@@ -62,6 +62,20 @@ def _unexpected_legacy_verify(legacy):
     raise AssertionError("no legacy file exists in this test")
 
 
+def _fake_ref_format(branch, project):
+    """A fake of the Git ref-format reader that applies Git's main rules.
+
+    It starts no process.  The rules are those of ``git check-ref-format``
+    that the character pattern of the trust validator does not cover.
+    """
+    parts = branch.split("/")
+    return not (
+        ".." in branch or "@{" in branch or "//" in branch or
+        branch.endswith((".", "/")) or
+        any(part.startswith(".") or part.endswith(".lock") for part in parts)
+    )
+
+
 class RegisterPlanBase(unittest.TestCase):
     def setUp(self):
         self._temp = tempfile.mkdtemp(prefix="llmtool-register-plan-")
@@ -164,18 +178,29 @@ class RegisterPlanBase(unittest.TestCase):
             make_github_user_reader=make_github_user_reader,
         )
 
-    def legacy(self, id_slug):
-        """A fake loaded legacy trust configuration."""
+    def legacy(self, id_slug, digest="c" * 64):
+        """A fake loaded legacy trust configuration with real root directories.
+
+        The roots exist because the plan compares roots by device and inode
+        and refuses a root it cannot observe.
+        """
+        base = self.home / "legacy"
+        for sub in ("canonical", "workspace", "workspace/tasks"):
+            path = base / sub
+            path.mkdir(parents=True, exist_ok=True)
+            path.chmod(0o755)
         return types.SimpleNamespace(
-            canonical_root="/synthetic/legacy/canonical",
-            workspace_root="/synthetic/legacy/workspace",
-            tasks_root="/synthetic/legacy/workspace/tasks",
+            canonical_root=str(base / "canonical"),
+            workspace_root=str(base / "workspace"),
+            tasks_root=str(base / "workspace" / "tasks"),
             repository={"slug": id_slug, "allowed_origins": []},
             tools={"git": None, "gh_path": None, "lsof": None},
+            sha256=digest,
         )
 
     def plan(self, *argv, **seams):
         seams.setdefault("readers", self.readers())
+        seams.setdefault("check_ref_format", _fake_ref_format)
         seams.setdefault("load_legacy", _no_legacy_file)
         seams.setdefault("verify_legacy_repository", _unexpected_legacy_verify)
         args = cli.parser_for_cli().parse_args(["project", "register", *argv])
@@ -366,6 +391,96 @@ class PlanOutputTests(RegisterPlanBase):
         self.assertNotEqual(first[1].splitlines()[-1],
                             third[1].splitlines()[-1])
 
+    def digest_of(self, **seams):
+        code, out, err = self.plan_with_config(
+            permission_probes=ALL_PASS, **seams)
+        self.assertEqual(code, 0, err)
+        last = out.splitlines()[-1]
+        self.assertRegex(last, r"\Aplan_digest=[0-9a-f]{64}\Z")
+        return last
+
+    def test_the_digest_binds_the_observed_device_and_inode_pairs(self):
+        # A registered project makes the plan observe ancestor identities.
+        self.register_project("other", 99, "example/other", self.other_base())
+        first = self.digest_of()
+        self.assertEqual(self.digest_of(), first)
+
+        def shifted(path):
+            info = os.stat(path)
+            if path == "/":
+                return (info.st_dev, info.st_ino + 1)
+            return (info.st_dev, info.st_ino)
+
+        self.assertNotEqual(self.digest_of(stat_identity=shifted), first)
+
+    def test_the_digest_binds_the_observed_origin_urls(self):
+        ssh = "git@github.com:example/synthetic.git"
+        self.write_config(self.config(
+            repository={"slug": SLUG, "allowed_origins": [ORIGIN, ssh]}))
+
+        def digest(**kwargs):
+            code, out, err = self.plan(
+                "demo", "--plan", "--config", str(self.config_path),
+                readers=self.readers(**kwargs), permission_probes=ALL_PASS)
+            self.assertEqual(code, 0, err)
+            return out.splitlines()[-1]
+
+        one = digest()
+        both = digest(fetch=[ORIGIN, ssh], push=[ORIGIN, ssh])
+        self.assertNotEqual(one, both)
+        self.assertEqual(digest(), one)
+
+    def test_the_digest_binds_the_observed_repository_and_user(self):
+        first = self.digest_of()
+        self.assertEqual(self.digest_of(), first)
+
+        # Values the checks accept but that were observed differently.
+        readers = self.readers()
+        real = readers.make_repository_reader
+
+        def extra_field(project):
+            reader = real(project)
+
+            def repository_reader(slug):
+                value = reader(slug)
+                value["node"] = "synthetic-node"
+                return value
+            return repository_reader
+
+        readers.make_repository_reader = extra_field
+        self.assertNotEqual(self.digest_of(readers=readers), first)
+
+        # The user comparison ignores ASCII case in the login, so a login
+        # that differs only in case passes the check but is a different
+        # observed value.
+        cased = self.digest_of(readers=self.readers(
+            user={"login": USER["login"].upper(), "user_id": USER["user_id"]}))
+        self.assertNotEqual(cased, first)
+
+    def test_the_digest_binds_the_legacy_file_digest(self):
+        def digest(legacy_digest):
+            legacy = self.legacy("example/legacy", digest=legacy_digest)
+            return self.digest_of(
+                readers=self.readers(repository_ids={
+                    SLUG: REPOSITORY_ID, "example/legacy": 11}),
+                load_legacy=lambda home: legacy,
+                verify_legacy_repository=lambda cfg: True)
+
+        first = digest("a" * 64)
+        self.assertEqual(digest("a" * 64), first)
+        self.assertNotEqual(digest("b" * 64), first)
+        # No legacy file at all is a different observed state.
+        self.assertNotEqual(self.digest_of(), first)
+
+    def test_the_digest_binds_the_registered_projects(self):
+        self.register_project("other", 99, "example/other", self.other_base())
+        first = self.digest_of()
+        self.register_project("other", 99, "example/other", self.other_base())
+        self.assertEqual(self.digest_of(), first)
+        self.register_project("another", 98, "example/another",
+                              str(self.home / "another"))
+        self.assertNotEqual(self.digest_of(), first)
+
     def test_an_existing_registry_is_planned_as_an_update(self):
         self.register_project("other", 99, "example/other", self.other_base())
         code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
@@ -486,6 +601,70 @@ class LegacySeparationTests(RegisterPlanBase):
         code, out, err = self.run_with_legacy(
             legacy, {SLUG: REPOSITORY_ID, "example/legacy": 11})
         self.assertEqual(code, 0, err)
+
+    def run_aliased(self, legacy, alias_of, alias_path):
+        """Run with a stat observer that reports ``alias_path`` as ``alias_of``.
+
+        The strings differ, as for a mount or bind alias, so only the device
+        and inode comparison can see the overlap.
+        """
+        def aliased(path):
+            info = os.stat(alias_of if path == alias_path else path)
+            return (info.st_dev, info.st_ino)
+
+        self.write_config()
+        before = _snapshot(self.home)
+        result = self.plan(
+            "demo", "--plan", "--config", str(self.config_path),
+            permission_probes=ALL_PASS,
+            readers=self.readers(
+                repository_ids={SLUG: REPOSITORY_ID, "example/legacy": 11}),
+            load_legacy=lambda home: legacy,
+            verify_legacy_repository=lambda cfg: True,
+            stat_identity=aliased)
+        self.assertEqual(_snapshot(self.home), before)
+        return result
+
+    def test_a_legacy_root_that_aliases_the_new_root_is_refused(self):
+        legacy = self.legacy("example/legacy")
+        for name in ("canonical_root", "workspace_root", "tasks_root"):
+            with self.subTest(root=name):
+                code, out, err = self.run_aliased(
+                    legacy, str(self.repo), getattr(legacy, name))
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(
+                    err, "llmtool: PROJECT_LEGACY_MIGRATION_REQUIRED\n")
+
+    def test_a_legacy_root_below_an_alias_of_the_new_workspace_is_refused(self):
+        legacy = self.legacy("example/legacy")
+        code, out, err = self.run_aliased(
+            legacy, str(self.work), str(self.home / "legacy"))
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "llmtool: PROJECT_LEGACY_MIGRATION_REQUIRED\n")
+
+    def test_a_legacy_root_that_aliases_a_registered_root_is_refused(self):
+        self.register_project("other", 99, "example/other", self.other_base())
+        legacy = self.legacy("example/legacy")
+        code, out, err = self.run_aliased(
+            legacy, self.other_base() + "/workspace", legacy.canonical_root)
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "llmtool: PROJECT_LEGACY_MIGRATION_REQUIRED\n")
+
+    def test_a_legacy_root_that_cannot_be_observed_is_unverified(self):
+        legacy = self.legacy("example/legacy")
+        legacy.tasks_root = str(self.home / "legacy" / "absent")
+        code, out, err = self.run_with_legacy(
+            legacy, {SLUG: REPOSITORY_ID, "example/legacy": 11})
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "llmtool: PROJECT_UNIQUENESS_UNVERIFIED\n")
+
+    def test_a_legacy_file_without_a_digest_is_unverified(self):
+        legacy = self.legacy("example/legacy", digest="not-a-digest")
+        code, out, err = self.run_with_legacy(
+            legacy, {SLUG: REPOSITORY_ID, "example/legacy": 11})
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "llmtool: PROJECT_UNIQUENESS_UNVERIFIED\n")
 
     def test_a_legacy_file_that_fails_to_load_is_refused(self):
         def broken(home):
@@ -806,6 +985,78 @@ class KeyAndConfigTests(RegisterPlanBase):
         self.assertEqual(code, 1)
         self.assertEqual(err, "llmtool: TRUST_SCHEMA_INVALID\n")
         self.assertEqual(self.calls, [])
+
+
+class RefFormatTests(RegisterPlanBase):
+    """The target branch must pass Git's ref-format rule, not only a pattern."""
+
+    def run_branch(self, branch, reader=_fake_ref_format):
+        asked = []
+
+        def recording(name, project):
+            asked.append((name, project["tools"]["git"]))
+            return reader(name, project)
+
+        self.write_config(self.config(target_branch=branch))
+        before = _snapshot(self.home)
+        result = self.plan(
+            "demo", "--plan", "--config", str(self.config_path),
+            permission_probes=ALL_PASS, check_ref_format=recording)
+        self.assertEqual(_snapshot(self.home), before)
+        return result, asked
+
+    def test_a_branch_the_pattern_accepts_but_git_rejects_is_refused(self):
+        for branch in ("feature..x", "feature.lock", "a//b", "a/.b", "a.",
+                       "a@{b"):
+            with self.subTest(branch=branch):
+                self.calls.clear()
+                (code, out, err), asked = self.run_branch(branch)
+                if "@" in branch:
+                    # The character pattern itself refuses "@"; Git is not asked.
+                    self.assertEqual(asked, [])
+                else:
+                    self.assertEqual(asked, [(branch, None)])
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(err, "llmtool: TRUST_SCHEMA_INVALID\n")
+                # Refused before any Git, origin or GitHub observation.
+                self.assertEqual(self.calls, [])
+
+    def test_a_valid_branch_is_asked_once_and_passes(self):
+        (code, out, err), asked = self.run_branch("release/1.2")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(asked, [("release/1.2", None)])
+
+    def test_a_reader_that_fails_or_does_not_accept_refuses(self):
+        def raising(name, project):
+            raise RuntimeError("synthetic failure")
+
+        for label, reader in (("raises", raising),
+                              ("false", lambda name, project: False),
+                              ("none", lambda name, project: None),
+                              ("truthy", lambda name, project: "yes")):
+            with self.subTest(reader=label):
+                self.calls.clear()
+                (code, out, err), asked = self.run_branch(
+                    "main", reader=reader)
+                self.assertEqual(code, 1)
+                self.assertEqual(err, "llmtool: TRUST_SCHEMA_INVALID\n")
+                self.assertEqual(self.calls, [])
+
+    def test_the_default_reader_refuses_without_starting_a_process(self):
+        from llmtool import project_register_plan
+
+        for project in ({"tools": {"git": "relative/git"}},
+                        {"tools": {"git": 7}},
+                        {"tools": {}},
+                        {}):
+            with self.subTest(project=project):
+                self.assertIs(
+                    project_register_plan._git_check_ref_format(
+                        "main", project), False)
+        self.assertIs(
+            project_register_plan._git_check_ref_format(
+                7, {"tools": {"git": None}}), False)
 
 
 class IdentityRefusalTests(RegisterPlanBase):

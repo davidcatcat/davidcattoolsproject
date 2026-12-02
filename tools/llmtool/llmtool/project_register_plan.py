@@ -13,15 +13,19 @@ code (and, for a permission refusal, the fixed probe name) and no value.
 3. the registry and every registered project, read only through
    ``project_files_read``;
 4. the project trust schema validator on the proposed document, built by
-   ``project_registration_draft``; root identity (device and inode pairs) comes
-   from ``project_root_stat.observe_root_identity`` and the repository identity
+   ``project_registration_draft``, then the read-only Git ref-format check of
+   ``target_branch`` (the validator checks the pattern only); root identity
+   (device and inode pairs) comes from
+   ``project_root_stat.observe_root_identity`` and the repository identity
    from a fresh GitHub observation;
 5. uniqueness against every registered project (registered roots are
    validated first; roots are compared by string and by device and inode
    along each root's ancestors; an unverifiable registered root refuses),
    then the legacy separation
-   checks (``legacy_operation_separation`` and ``project_legacy_separation``)
-   with legacy inputs from ``trust.load_trust`` of the legacy file;
+   checks (``legacy_operation_separation`` and ``project_legacy_separation``,
+   then the device and inode comparison of each legacy root with every
+   proposed and registered root) with legacy inputs from ``trust.load_trust``
+   of the legacy file;
 6. the mutation preflight (``project_mutation_preflight``), which applies the
    exact fetch and push origin check of ``origin_url_check``;
 7. the GitHub permission probes joined by ``github_permission_summary``.  No
@@ -35,17 +39,23 @@ another module's attributes.
 
 Plan digest serialization (the contract leaves it open): SHA-256 over the
 compact, key-sorted JSON of the command name, the project key, the SHA-256 of
-the config bytes, the proposed trust document and the SHA-256 of the registry
-bytes (``null`` when absent).
+the config bytes, the proposed trust document, the SHA-256 of the registry
+bytes (``null`` when absent) and every observed value the checks used: the
+repository and root identity, each device and inode pair read, the Git and
+origin URL output, the fresh repository observation, the authenticated user,
+the registered trust digests, the legacy file digest and identity (or that
+the legacy file is absent or migrated) and the permission probe results.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import json
 import os
 import stat
+import subprocess
 
 from . import project_files_read, project_observers, trust
 from .github_permission_summary import (
@@ -102,6 +112,10 @@ DEFAULT_PERMISSION_PROBES = {}
 
 _GITHUB_HOST = "github.com"
 _COMMAND = "project register"
+_TRUST_SCHEMA_INVALID = "TRUST_SCHEMA_INVALID"
+_LEGACY_MIGRATION_REQUIRED = "PROJECT_LEGACY_MIGRATION_REQUIRED"
+_DEFAULT_GIT = "/usr/bin/git"
+_REF_FORMAT_TIMEOUT = 10
 
 
 class RegisterPlanError(TrustError):
@@ -189,6 +203,113 @@ def _provisional_identities():
         {"canonical_root": {"device": 0, "inode": 0},
          "git_dir": {"device": 0, "inode": 0}},
     )
+
+
+def _git_check_ref_format(branch, project):
+    """Default ref-format reader: read-only ``git check-ref-format --branch``.
+
+    Returns ``True`` only when Git exits 0 and prints the branch unchanged.
+    The query needs no repository and writes nothing.  Any failure, a missing
+    Git or an unexpected output is ``False``.  The Git program is the
+    project's ``tools["git"]`` (default ``/usr/bin/git``) and the child
+    environment is the isolated one of the observers.
+    """
+    try:
+        configured = project["tools"]["git"]
+    except Exception:
+        return False
+    executable = _DEFAULT_GIT if configured is None else configured
+    if (type(executable) is not str or not os.path.isabs(executable) or
+            type(branch) is not str):
+        return False
+    try:
+        result = subprocess.run(
+            [executable, "-c", "core.hooksPath=/dev/null",
+             "check-ref-format", "--branch", branch],
+            env=project_observers._git_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=_REF_FORMAT_TIMEOUT,
+            shell=False,
+            check=False,
+        )
+        return (result.returncode == 0 and
+                result.stdout.decode("utf-8") == branch + "\n")
+    except Exception:
+        return False
+
+
+def _check_ref_format(reader, document, observed):
+    """Refuse a ``target_branch`` that Git's ref-format rules do not accept.
+
+    ``validate_project_trust`` checks only the character pattern (the design
+    section 4.2 rule also requires ``git check-ref-format --branch``), so the
+    ref-format rule runs here through an injectable reader.
+    """
+    branch = document["target_branch"]
+    try:
+        accepted = reader(branch, document)
+    except Exception:
+        raise TrustError(_TRUST_SCHEMA_INVALID) from None
+    if accepted is not True:
+        raise TrustError(_TRUST_SCHEMA_INVALID)
+    observed["ref_format_accepted"] = branch
+
+
+def _plain(value):
+    """Return ``value`` as plain JSON data for the digest (no objects)."""
+    if isinstance(value, Mapping):
+        return {str(key): _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    if value is None or type(value) in (str, int, bool):
+        return value
+    return {"unserializable": type(value).__name__}
+
+
+def _recording_stat(stat_identity, record):
+    """Wrap ``stat_identity`` so each observed (device, inode) pair is kept."""
+    def observe(path):
+        pair = stat_identity(path)
+        record[path] = _plain(pair)
+        return pair
+    return observe
+
+
+def _recording_readers(readers, document, observed):
+    """Return preflight readers that keep every value they observed.
+
+    The wrappers pass results and exceptions through unchanged; they only
+    record, so the preflight applies its checks to exactly what was observed.
+    """
+    git = readers.make_git_reader(document)
+    origin_urls = readers.make_origin_urls_reader(document)
+    repository = readers.make_repository_reader(document)
+    github_user = readers.make_github_user_reader(document)
+    record = observed.setdefault("preflight", {"git": {}})
+
+    def git_reader(*args):
+        value = git(*args)
+        record["git"][" ".join(str(item) for item in args)] = _plain(value)
+        return value
+
+    def origin_urls_reader():
+        value = origin_urls()
+        record["origin_urls"] = _plain(value)
+        return value
+
+    def repository_reader(slug):
+        value = repository(slug)
+        record["repository"] = _plain(value)
+        return value
+
+    def github_user_reader():
+        value = github_user()
+        record["github_user"] = _plain(value)
+        return value
+
+    return git_reader, origin_urls_reader, repository_reader, github_user_reader
 
 
 def _config_outside_roots(config_path, document):
@@ -357,18 +478,61 @@ def _check_uniqueness(document, registered, stat_identity):
                     raise TrustError(PROJECT_IDENTITY_COLLISION)
 
 
+def _check_legacy_identity_separation(legacy_roots, document, registered,
+                                      stat_identity):
+    """Refuse a legacy root that shares a device and inode with another root.
+
+    Each legacy root is compared, along its ancestors, with every root of the
+    proposed project and of every registered project, because a mount or bind
+    path can name one directory under a different string.  A root that cannot
+    be observed refuses ``PROJECT_UNIQUENESS_UNVERIFIED``.
+    """
+    legacy_chains = [
+        _identity_chain(path, stat_identity)
+        for path in (legacy_roots.canonical_root, legacy_roots.workspace_root,
+                     legacy_roots.tasks_root)
+    ]
+    others = [document[name] for name in
+              ("canonical_root", "workspace_root", "tasks_root")]
+    for data in registered.values():
+        others.extend((data.roots.canonical_root, data.roots.workspace_root,
+                       data.roots.tasks_root))
+    for path in others:
+        chain = _identity_chain(path, stat_identity)
+        for legacy_chain in legacy_chains:
+            if _identity_related(legacy_chain, chain):
+                raise TrustError(_LEGACY_MIGRATION_REQUIRED)
+
+
+def _legacy_file_digest(legacy):
+    digest = getattr(legacy, "sha256", None)
+    if (type(digest) is not str or len(digest) != 64 or
+            any(char not in "0123456789abcdef" for char in digest)):
+        raise _unverified_uniqueness()
+    return digest
+
+
 def _legacy_checks(home, document, marker_set, registered, digests,
-                   readers, load_legacy, verify_legacy_repository):
-    """Run the legacy separation checks while a legacy file is unmigrated."""
+                   readers, load_legacy, verify_legacy_repository,
+                   stat_identity, observed):
+    """Run the legacy separation checks while a legacy file is unmigrated.
+
+    The checks compare roots by string and by device and inode.  What they
+    observed (the legacy file digest and the fresh legacy repository identity)
+    is kept in ``observed`` for the plan digest.
+    """
     if marker_set:
+        observed["legacy"] = "migrated"
         return
     try:
         legacy = load_legacy(home)
     except TrustError as error:
         if error.code == TRUST_MISSING:
+            observed["legacy"] = "absent"
             return  # No legacy file: nothing to separate from.
         raise
     verify_legacy_repository(legacy)
+    legacy_sha256 = _legacy_file_digest(legacy)
     legacy_slug = legacy.repository["slug"]
     legacy_project = {"canonical_root": legacy.canonical_root,
                       "tools": legacy.tools}
@@ -402,6 +566,17 @@ def _legacy_checks(home, document, marker_set, registered, digests,
                      document["tasks_root"]),
         migration_marker_set=False,
     )
+    # The string checks above do not see a mount or bind alias.
+    _check_legacy_identity_separation(
+        legacy_roots, document, registered, stat_identity)
+    observed["legacy"] = {
+        "file_sha256": legacy_sha256,
+        "repository_identity": {
+            "host": legacy_identity.host,
+            "repository_id": legacy_identity.repository_id,
+            "slug": legacy_identity.slug,
+        },
+    }
 
 
 def _probe_results(probes, project):
@@ -437,15 +612,17 @@ def _check_permissions(probes, project):
     verdict = summarize_github_permissions(results)
     if verdict != PASS:
         raise RegisterPlanError(verdict, _failing_probe(results, verdict))
+    return results
 
 
-def _digest(key, config_raw, document, registry_sha256):
+def _digest(key, config_raw, document, registry_sha256, observed):
     payload = {
         "command": _COMMAND,
         "project_key": key,
         "config_sha256": hashlib.sha256(config_raw).hexdigest(),
         "trust_file": document,
         "registry_sha256": registry_sha256,
+        "observed": observed,
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True,
                          separators=(",", ":")).encode("ascii")
@@ -469,7 +646,7 @@ def _render(key, document, registry_exists, digest):
 def build_register_plan(key, config_path, *, home, readers=None,
                         load_legacy=None, verify_legacy_repository=None,
                         permission_probes=None, list_project_entries=None,
-                        stat_identity=None):
+                        stat_identity=None, check_ref_format=None):
     """Return the registration plan, or raise the first fixed refusal.
 
     ``readers`` supplies ``make_git_reader``, ``make_origin_urls_reader``,
@@ -481,12 +658,25 @@ def build_register_plan(key, config_path, *, home, readers=None,
     code (default: none, so the plan fails closed).  ``list_project_entries(
     home)`` returns the entry names under the registry ``projects`` directory
     and ``stat_identity(path)`` returns a (device, inode) pair; both default
-    to read-only observers in this module.  Nothing is written.
+    to read-only observers in this module.  ``check_ref_format(branch,
+    project)`` returns ``True`` when Git accepts ``branch`` as a branch name
+    (default: read-only ``git check-ref-format --branch``).  Nothing is
+    written.
+
+    Every value the checks observe (repository identity, root identity, the
+    Git and origin URL output, the authenticated user, each device and inode
+    pair, the legacy file digest and identity, the registered trust digests
+    and the probe results) is bound into the plan digest.
     """
     list_project_entries = (_list_project_entries
                             if list_project_entries is None
                             else list_project_entries)
-    stat_identity = _stat_identity if stat_identity is None else stat_identity
+    observed = {"stat": {}}
+    stat_identity = _recording_stat(
+        _stat_identity if stat_identity is None else stat_identity,
+        observed["stat"])
+    check_ref_format = (_git_check_ref_format if check_ref_format is None
+                        else check_ref_format)
     readers = project_observers if readers is None else readers
     load_legacy = trust.load_trust if load_legacy is None else load_legacy
     verify_legacy_repository = (trust.verify_repository
@@ -529,36 +719,46 @@ def build_register_plan(key, config_path, *, home, readers=None,
     provisional = _draft(key, config, repository_identity, root_identity)
     validate_project_trust(provisional, home=home)
     _config_outside_roots(config_path, provisional)
+    # The validator checks the branch pattern only; Git's ref-format rule
+    # (design section 4.2) is applied here, before any observation.
+    _check_ref_format(check_ref_format, provisional, observed)
 
     root_identity = observe_root_identity(provisional["canonical_root"])
     repository_identity = _observed_repository_identity(
         readers.make_repository_reader(provisional),
         provisional["repository"]["slug"],
     )
+    observed["repository_identity"] = _plain(repository_identity)
+    observed["root_identity"] = _plain(root_identity)
     document = _draft(key, config, repository_identity, root_identity)
     validate_project_trust(document, home=home)
 
     # 5. Uniqueness, then legacy separation.
     registered, digests = _registered_projects(home, registry, files)
+    observed["registered_trust_sha256"] = _plain(digests)
     _check_uniqueness(document, registered, stat_identity)
     _legacy_checks(
         home, document, registry["legacy_migration"] is not None,
-        registered, digests, readers, load_legacy, verify_legacy_repository)
+        registered, digests, readers, load_legacy, verify_legacy_repository,
+        stat_identity, observed)
 
     # 6. Mutation preflight: repository checks, exact origin URLs, device and
-    # inode, fresh repository identity and the authenticated GitHub user.
+    # inode, fresh repository identity and the authenticated GitHub user.  The
+    # readers are wrapped only to keep what they observed for the digest.
+    (git_reader, origin_urls_reader, repository_reader,
+     github_user_reader) = _recording_readers(readers, document, observed)
     verify_project_mutation_preflight(
         document,
-        git_reader=readers.make_git_reader(document),
-        origin_urls_reader=readers.make_origin_urls_reader(document),
-        repository_reader=readers.make_repository_reader(document),
-        github_user_reader=readers.make_github_user_reader(document),
+        git_reader=git_reader,
+        origin_urls_reader=origin_urls_reader,
+        repository_reader=repository_reader,
+        github_user_reader=github_user_reader,
     )
 
     # 7. Permission probes; a probe that does not exist fails closed.
-    _check_permissions(probes, document)
+    observed["permission_probes"] = _plain(_check_permissions(probes, document))
 
-    digest = _digest(key, config_raw, document, registry_sha256)
+    digest = _digest(key, config_raw, document, registry_sha256, observed)
     return RegisterPlan(
         project_id=key,
         document=document,
