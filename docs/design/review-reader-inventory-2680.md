@@ -85,9 +85,11 @@ Item kinds of a claim item:
   non-dict item, a `review_kind` value other than `formal` and `security`, and
   an unkinded item whose int `version` is 91 or above.
 
-Note: `review_result.review_kind` does not look at `purpose`. A ruling claim
-with version below 91 therefore reads as `formal` there. Readers that must
-exclude rulings test `purpose` themselves; section 4 says which do.
+Note: `review_result.review_kind` does not look at `purpose`. A ruling claim,
+or a claim with any other `purpose` value, that has no `review_kind` key and a
+version below 91 therefore reads as `formal` there (it is not refused). This is
+not fail-closed and is listed in section 7. Readers that must exclude rulings
+test `purpose` themselves; section 4 says which do.
 
 Verdict words by place:
 
@@ -121,7 +123,7 @@ Mark: fail-closed, NOT fail-closed (also listed in section 7), intentional
 
 | Function | Kinds accepted | Verdict words accepted | Unrecognised kind or word | Mark |
 | --- | --- | --- | --- | --- |
-| `review_kind` | Classifier. Returns F or S; X returns `None`; R is not looked at (a ruling claim below version 91 returns F) | none | Returns `None`; the caller decides | fail-closed, with the ruling note in section 3 |
+| `review_kind` | Classifier. Returns F or S; X returns `None`. It never reads `purpose`: a ruling claim, or a claim with any unrecognised `purpose` value, that has no `review_kind` key and a version below 91 (or a version that is not an int) returns `formal` | none | A `review_kind` value other than `formal` or `security`, a non-dict item, or an unkinded item at version 91 or above returns `None`; the caller decides. An unrecognised `purpose` is not looked at and is treated as formal | NOT fail-closed for `purpose` (also listed in section 7); fail-closed for `review_kind` values |
 | `_comment_verdict` | None (a comment carries no kind; it binds by head, version, Task and run) | Marker `PASS`, `FIX`, `FAIL`; status line `PASS`, `FIX`, `FAIL`, `BLOCKED` | Skipped (returns `None`, no outcome): a body over 64 KiB or under two non-blank lines; no status line on the second line; a status line for another head or version; a Claude-marker comment when the Developer is Claude family; a Codex or AGY marker comment when the Developer family is unknown or the same family as the actor; a Codex or AGY marker comment with no binding line or a binding line that names another Task, run, contract digest or head; a Claude-marker comment whose binding line names another Task or run; and a structured Codex or AGY comment whose marker word and status word are both `PASS` but that lacks the exact `FORMAL SECURITY/FUNCTIONAL/QA ACCEPT` line or the exact header or status line shape. These skipped cases are never `REVIEW_FAIL`. Classified `REVIEW_FAIL`: every other bound comment that is not a strict formal `PASS` (any `FIX`, `FAIL` or `BLOCKED` status line, a marker and status word mismatch, a Claude `PASS` that fails `task_completion.is_formal_claude_pass`, a comment edited after posting). Classified `REVIEW_PASS`: only a strict formal `PASS`. A bad comment ID or timestamp refuses (`REVIEW_RESULT_INVALID`) | fail-closed (an unbound or malformed structured `PASS` is skipped, so it yields no outcome) |
 | `record_review_result` | F only. Any other `kind` argument refuses (`REVIEW_KIND_UNSUPPORTED`). A claim with a `purpose` key refuses (`REVIEW_RESULT_CLAIM_INVALID`) | Through `_comment_verdict` and `_completed_claim_result` | Refuses | fail-closed |
 | `_claim_for` | The `kind` argument, compared with `review_kind(claim)`. `purpose` is not tested here (a ruling claim below version 91 matches `formal`); the callers refuse it | none | Zero or several matches refuse (`REVIEW_RESULT_CLAIM_MISSING`); a bad head refuses (`REVIEW_RESULT_CLAIM_INVALID`) | fail-closed |
@@ -158,6 +160,7 @@ Mark: fail-closed, NOT fail-closed (also listed in section 7), intentional
 | `_head_review_claim` | Non-ruling claims; no kind test | none | Treats F, S and X as formal | NOT fail-closed |
 | `decide` | Non-ruling claims; no kind test; takes the highest version at the PR and head | Event outcomes `REVIEW_BLOCKED`, `REVIEW_FAIL`, `REVIEW_PASS`. Claim states CLAIMED and UNKNOWN stop | Another outcome gives `REVIEW_OUTCOME_UNKNOWN`. Kind X and S are treated as formal | NOT fail-closed for kind, fail-closed for words |
 | `_events_for_claim` | REVIEWER events at the head; versioned events only for the same version; a versionless event only for the sole version 1 claim | none | Skips | fail-closed |
+| `_record_completed_codex_result` | No kind or `purpose` test of its own. Its single caller (the `RECORD_REVIEW_RESULT` step of `advance`) passes a claim only after `_head_record_claim` (non-ruling) and `_completed_codex_claim` (F by `review_kind`, COMPLETED, stored text with marker actor `Codex` or `AGY`) accept it. S and X do not reach it through that caller; a ruling claim is dropped before it | Through `review_result._completed_claim_result`: stored `PASS`, `FIX`, `FAIL`, `BLOCKED`. It takes the classified outcome (`REVIEW_PASS` or `REVIEW_FAIL`, never `REVIEW_BLOCKED`) and writes a REVIEWER event with that outcome in its `event_id` and `review_kind` `formal` | Any exception from `_completed_claim_result` (another word, a text that `_comment_verdict` skips, a Task, run, contract digest or head mismatch, a `PASS` versus not-`PASS` disagreement) propagates; the caller records the refusal code and writes no event. A `FIX`, `FAIL` or `BLOCKED` stored word whose text classifies `REVIEW_FAIL` records a `REVIEW_FAIL` event (the words are interchangeable here) | fail-closed for words; kind guarded by the caller only |
 | `_review_outcomes` | F only (`review_kind(claim) == 'formal'`); S, X skipped | Through `_completed_claim_result` and `_comment_verdict`: `PASS` gives `REVIEW_PASS`, other bound words `REVIEW_FAIL`; no comment with an event gives `REVIEW_BLOCKED` | A failing COMPLETED claim is skipped | fail-closed |
 | `_completed_codex_claim`, `_completed_codex_pass_claim` | F only, COMPLETED | `PASS` plus marker actor `Codex` or `AGY` with status `PASS` | Skips | fail-closed |
 | `_verified_posted_verdict_id`, `_claim_version_comments`, `_verdict_text_version` | The claim passed in | Status line words through `review_result._VERDICT_VERSION_HEAD` | A missing or ambiguous version keeps the comment (doubt refuses) | fail-closed |
@@ -255,8 +258,10 @@ readers decide on which word.
 - No reader in the read list was found that treats an unrecognised kind or
   word as a pass. The handling words used in section 4 are refuses, skips,
   treats as formal, and UNKNOWN. "Treats as formal" is the only handling that
-  is not fail-closed, and it applies to kind only (section 7). UNKNOWN as a
-  claim about modules outside the read list (section 10).
+  is not fail-closed. It applies to an unrecognised kind and, in
+  `review_result.review_kind`, to an unrecognised or ruling `purpose` on an
+  unkinded claim below version 91 (section 7). UNKNOWN as a claim about
+  modules outside the read list (section 10).
 
 ## 6. Writers and validators that are not readers
 
@@ -268,7 +273,7 @@ They create or validate the stored shape.
 | `review_dispatch.dispatch_review` (the new CLAIMED claim, the COMPLETED update, the UNKNOWN update) | Writes the claim and its `review_result` verdict word. Its reads are rows in section 4.2 |
 | `review_dispatch._dispatch_codex`, `_dispatch_agy`, `_write_refusal_receipt`, `read_refusal_receipt`, `mark_refusal_rerun` | Run a Reviewer or keep a refusal receipt; they carry the claim but make no kind or word decision |
 | `review_result.record_review_result` (the event it writes) | Writes `REVIEWER` events with `review_kind` `formal` |
-| `task_advance._record_completed_codex_result`, `_ensure_completed_codex_posted` | Write the event and post the stored text |
+| `task_advance._ensure_completed_codex_posted` | Posts the stored text and returns the comment ID; it reads only the stored `review_text`, makes no kind or word decision. (`_record_completed_codex_result` is a reader: row in section 4.3) |
 | `task_completion_part1.review_dispatch_blocked` | Builds a no-launch receipt with `BLOCKED`; the receipt vocabulary is in section 9 |
 | `lineage_counts.lineage_counts` | The `'FAIL'` it stores per head is a constant it writes for every review repair claim; it reads repair claims, not verdicts |
 | `dispute_arbiter` constants `_RULING_OUTCOMES`, `_RULING_ACTORS` | Words for the ruling parser (section 4.6) |
@@ -282,6 +287,8 @@ code.
 | Reader | Behaviour | Exposure |
 | --- | --- | --- |
 | `task_advance._head_review_claim`, `decide`, `_pre_review_action`, `_pr_number`, `_blocked_fallback_reviewer`, the `RUN_TASK_COMPLETE` and `REVIEWER_ATTENTION` steps | Drops rulings by `purpose` only. Treats S and X as formal and picks the highest version | Latent. No writer creates an S claim today (`dispatch_review` and `record_review_result` refuse non-formal kinds; `task_store.create` and the claim transition check refuse S). An unkinded claim at version 91 or above would be picked as formal |
+| `review_result.review_kind` | Ignores `purpose`. A ruling claim or a claim with an unrecognised `purpose` value, with no `review_kind` key and a version below 91 (or a non-int version), is returned as `formal` | `task_store._validate` limits a stored `purpose` to `dispute_ruling`, so an unrecognised `purpose` value cannot be written today; a ruling claim carries no `review_kind`. Callers that use `review_kind` alone for F (`_merge_pass_claim`, `_review_outcomes`, `_completed_codex_claim`, `_completed_codex_pass_claim`, `_claim_for`) have no `purpose` test in that check; some are reached only after a caller drops rulings. A ruling claim counts as formal in the `_merge_pass_claim` newer-claim veto (section 4.3). UNKNOWN: whether a ruling claim can reach each of those callers |
+| `task_advance._record_completed_codex_result` | No kind or `purpose` test of its own; relies on its caller (`_head_record_claim`, `_completed_codex_claim`) | Words are fail-closed through `_completed_claim_result`. A kind or `purpose` guard exists only in the caller |
 | `task_advance._claims` | A missing or malformed field becomes an empty list, which `decide` reads as "no review yet" | `task_store._validate` rejects a malformed field on write; a hand-edited record is the only way in |
 | `task_advance._merged_review_target` | No kind test. A claim counts if a REVIEWER event with its version and `REVIEW_PASS` exists | Safe by construction: those events come from formal claims only |
 | `task_submission_cli._formal_reviewed_heads` and `active_pm_inbox._higher_formal_claim` | `.get('review_kind', 'formal')`: a missing kind is formal even at version 91 or above, and the classifier `review_result.review_kind` would return `None` there. An unrecognised kind value is skipped | Counting only (repair-limit evidence and terminal events). Differs from `review_kind` on one input class: an unkinded claim at version 91 or above |
