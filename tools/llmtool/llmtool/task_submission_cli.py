@@ -2347,10 +2347,21 @@ def run_task_review_prompt(args, *, store=None):
         refuse('REVIEW_PROMPT_REVIEWER_IDENTITY_INVALID')
     verdict_line = task_completion._REVIEW_VERDICT_ACTIVITY_LINE.replace(
         'actor=Claude', 'actor=' + reviewer_actor)
+    # #3193: both model families are stated as data. The authoring family is read
+    # from the developer route and model the Task records; the reviewer family
+    # from the dispatched reviewer route. A family that cannot be established is
+    # UNKNOWN, never a guess.
+    from . import review_dispatch
+    author_family = task_completion._reviewer_author_family(task.get('developer'))
+    reviewer_family = review_dispatch._reviewer_family(reviewer_identity)
     lines = [
         f'Review PR #{args.pr} at exact HEAD {expected_head}.',
         f'Scope: git diff {base_sha}...{expected_head}',
         'Review this scope only. Read-only review; do not edit files, run mutating commands, commit, push, or publish.',
+        'Authoring model family of the reviewed Task: ' +
+        (author_family if type(author_family) is str and author_family else 'UNKNOWN'),
+        'Reviewer model family of this session: ' +
+        (reviewer_family if type(reviewer_family) is str and reviewer_family else 'UNKNOWN'),
     ]
     if reviewer_actor == 'Codex':
         lines.extend((
