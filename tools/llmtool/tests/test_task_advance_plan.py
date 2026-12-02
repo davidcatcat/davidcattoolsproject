@@ -25,6 +25,26 @@ from llmtool.cli import parser_for_cli
 from llmtool.task_store import _json_bytes, external_action_refusal
 
 
+# #1019: a merge advance fast-forwards the installed checkout; the plan never
+# does. These plan/real parity tests must never touch a real checkout, so the
+# fast-forward is stubbed here; test_task_advance_autoff_1019 tests it against
+# real git repositories.
+_fast_forward_patch = None
+
+
+def setUpModule():
+    global _fast_forward_patch
+    _fast_forward_patch = patch('llmtool.task_advance._fast_forward_installed_checkout',
+                                return_value=None)
+    _fast_forward_patch.start()
+
+
+def tearDownModule():
+    global _fast_forward_patch
+    if _fast_forward_patch is not None:
+        _fast_forward_patch.stop()
+
+
 TASK = '1' * 32
 RUN = '2' * 32
 REPAIR_TASK = '3' * 32
@@ -311,6 +331,34 @@ class PlanMergeStepTests(PlanCase):
     def test_merge_of_a_lineage_member_does_not_close_it_in_the_plan(self):
         self.assert_same(ready_record(lineage=lineage('OPEN')), 'MERGED',
                          action='lineage_close', merge=True)
+
+    def test_installed_checkout_update_runs_after_the_lineage_closed(self):
+        # #1019: the merge closes a lineage member first, and the Task's I4 guard
+        # then refuses any external action. The fast-forward acts on the
+        # canonical checkout, not the Task, so its fetch must not be guarded.
+        closed = []
+        fetched = []
+
+        def check(_store, _task_id):
+            if closed:
+                error = RuntimeError('TASK_LINEAGE_ENDED')
+                error.task_store_error_code = 'TASK_LINEAGE_ENDED'
+                raise error
+
+        def fast_forward(result, _d6, git_runner):
+            closed.append(True)
+            git_runner('/repo/canonical', ['ls-remote', '--heads', 'origin', 'refs/heads/main'])
+            fetched.append(True)
+            return result
+
+        with patch.object(Store, 'check_external_action', autospec=True, side_effect=check), \
+                patch.object(task_advance, '_fast_forward_after_merge',
+                             side_effect=fast_forward):
+            result, calls, _store = self.run_one(
+                task_advance.advance, ready_record(lineage=lineage('OPEN')), merge=True)
+        self.assertEqual(result['step'], 'MERGED')
+        self.assertEqual(fetched, [True])
+        self.assertIn(('git', 'ls-remote', '--heads'), calls)
 
     def test_merge_adds_the_mac_label_first(self):
         _planned, _real, calls = self.assert_same(

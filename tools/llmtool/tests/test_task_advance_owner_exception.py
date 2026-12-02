@@ -17,6 +17,25 @@ from llmtool.task_advance import advance
 from llmtool.task_submission_cli import run_task_advance
 
 
+# #1019: a merge advance fast-forwards the installed checkout. These merge-path
+# tests must never touch a real checkout, so the fast-forward is stubbed here;
+# test_task_advance_autoff_1019 tests it against real git repositories.
+_fast_forward_patch = None
+
+
+def setUpModule():
+    global _fast_forward_patch
+    _fast_forward_patch = patch('llmtool.task_advance._fast_forward_installed_checkout',
+                                return_value=None)
+    _fast_forward_patch.start()
+
+
+def tearDownModule():
+    global _fast_forward_patch
+    if _fast_forward_patch is not None:
+        _fast_forward_patch.stop()
+
+
 class FakeStore:
     def __init__(self, record):
         self.record = dict(record)
