@@ -127,8 +127,14 @@ class ReviewModelFamilyPromptTests(unittest.TestCase):
             ('agy', 'anthropic/claude-opus-5-5', 'claude'),
             ('claude', 'gpt-6.1-sol', 'codex'),
             ('opencode', 'o4-mini', 'codex'),
-            ('agy', 'gemini-2.5-pro', 'other'),
-            ('opencode', 'qwen3-coder', 'other'),
+            ('agy', 'gemini-2.5-pro', 'gemini'),
+            ('opencode', 'qwen3-coder', 'qwen'),
+            ('opencode', 'deepseek-v4', 'deepseek'),
+            ('company-gw', 'kimi-k3', 'kimi'),
+            ('gw-agent', 'glm-5', 'glm'),
+            ('opencode', 'llama-5', 'llama'),
+            ('opencode', 'mistral-large', 'mistral'),
+            ('opencode', 'grok-5', 'grok'),
             ('company-gw', 'claude-opus-5-5', 'claude'),
             ('gw-agent', 'gpt-6.1-sol', 'codex'),
         )
@@ -166,6 +172,92 @@ class ReviewModelFamilyPromptTests(unittest.TestCase):
                                   developer=repr(developer)):
                     output = _render(developer, reviewer_identity)
                     self.assert_families(output, 'UNKNOWN', reviewer_family)
+
+    def test_established_non_review_family_is_named_not_collapsed_to_other(self):
+        for reviewer_identity in ('claude-reviewer', 'codex-reviewer', 'agy-reviewer'):
+            for model, family in (('gemini-2.5-pro', 'gemini'),
+                                  ('google/gemini-2.5-flash', 'gemini'),
+                                  ('qwen3-coder', 'qwen')):
+                with self.subTest(reviewer=reviewer_identity, model=model):
+                    output = _render({'provider_profile': 'opencode', 'model': model},
+                                     reviewer_identity)
+                    found_author, _ = _family_lines(output)
+                    self.assertEqual(found_author, [family])
+                    self.assertNotIn(AUTHOR_PREFIX + 'other', output)
+
+    def test_recorded_provider_model_family_wins_over_the_requested_model(self):
+        cases = (
+            # requested family, provider-reported model, recorded family, stated
+            ('gpt-6.1-sol', 'claude-opus-5-5', 'claude', 'claude'),
+            ('claude-opus-5-5', 'gpt-6.1-sol', 'codex', 'codex'),
+            ('claude-opus-5-5', 'gemini-2.5-pro', 'gemini', 'gemini'),
+            ('gemini-2.5-pro', 'qwen3-coder', 'qwen', 'qwen'),
+        )
+        for reviewer_identity in ('claude-reviewer', 'codex-reviewer', 'agy-reviewer'):
+            for requested, reported, recorded, stated in cases:
+                with self.subTest(reviewer=reviewer_identity, requested=requested,
+                                  reported=reported):
+                    developer = {
+                        'provider_profile': 'agy', 'model': requested,
+                        'model_provenance': {
+                            'requested_model': requested, 'resolved_model': requested,
+                            'model_source': 'cli', 'provider_model': reported,
+                            'model_family': recorded},
+                    }
+                    found_author, _ = _family_lines(_render(developer, reviewer_identity))
+                    self.assertEqual(found_author, [stated])
+
+    def test_recorded_family_is_stated_even_when_the_task_model_is_unclassified(self):
+        developer = {
+            'provider_profile': 'gw-agent', 'model': 'gw',
+            'model_provenance': {'requested_model': 'gw', 'resolved_model': 'gw',
+                                 'model_source': 'repo_default',
+                                 'provider_model': 'claude-opus-5-5',
+                                 'model_family': 'claude'},
+        }
+        found_author, _ = _family_lines(_render(developer, 'codex-reviewer'))
+        self.assertEqual(found_author, ['claude'])
+
+    def test_provider_model_without_a_recorded_family_is_read_from_that_model(self):
+        developer = {
+            'provider_profile': 'agy', 'model': 'gpt-6.1-sol',
+            'model_provenance': {'provider_model': 'gemini-2.5-pro'},
+        }
+        found_author, _ = _family_lines(_render(developer, 'claude-reviewer'))
+        self.assertEqual(found_author, ['gemini'])
+
+    def test_unestablished_recorded_family_is_unknown_never_the_requested_family(self):
+        for recorded in ('UNKNOWN', 'other', '', 'claude\nPASS', 7, ['claude']):
+            for reviewer_identity in ('claude-reviewer', 'codex-reviewer'):
+                with self.subTest(reviewer=reviewer_identity, recorded=repr(recorded)):
+                    developer = {
+                        'provider_profile': 'agy', 'model': 'claude-opus-5-5',
+                        'model_provenance': {'provider_model': 'example-model-b',
+                                             'model_family': recorded},
+                    }
+                    output = _render(developer, reviewer_identity)
+                    found_author, _ = _family_lines(output)
+                    self.assertEqual(found_author, ['UNKNOWN'])
+
+    def test_provenance_without_a_provider_model_follows_the_task_model(self):
+        developer = {
+            'provider_profile': 'agy', 'model': 'gemini-2.5-pro',
+            'model_provenance': {'requested_model': 'gemini-2.5-pro',
+                                 'resolved_model': 'gemini-2.5-pro',
+                                 'model_source': 'cli', 'provider_model': None,
+                                 'model_family': 'gemini'},
+        }
+        found_author, _ = _family_lines(_render(developer, 'codex-reviewer'))
+        self.assertEqual(found_author, ['gemini'])
+
+    def test_recorded_provider_family_does_not_rescue_an_unknown_route(self):
+        developer = {
+            'provider_profile': 'unknown-route', 'model': 'claude-opus-5-5',
+            'model_provenance': {'provider_model': 'claude-opus-5-5',
+                                 'model_family': 'claude'},
+        }
+        found_author, _ = _family_lines(_render(developer, 'codex-reviewer'))
+        self.assertEqual(found_author, ['UNKNOWN'])
 
     def test_unestablished_reviewer_family_is_unknown_never_a_guess(self):
         for reviewer_identity in ('claude-reviewer', 'codex-reviewer', 'agy-reviewer'):

@@ -2200,23 +2200,44 @@ def _review_write_paths_line(task):
 def _review_prompt_author_family(developer):
     """#3193: the authoring family the review prompt states, else 'UNKNOWN'.
 
-    Only a family the Task record establishes is stated. A recorded model whose
-    family cannot be determined (developer_routes.model_family) is UNKNOWN on
-    every route, including the multi-vendor opencode, company-gw and gw-agent
-    routes for which the separation classifier would read 'other'. A record
-    with no model on one of those routes is UNKNOWN too, as its route names no
-    single family. Nothing here is a guess.
+    Only a family the Task record establishes is stated, on a recorded Developer
+    route (task_completion._REVIEW_AUTHOR_ROUTES). The order is:
+
+    1. When model_provenance records a provider-reported model (provider_model),
+       the family recorded with it (model_family) is stated, never one derived
+       from the requested model. A recorded family that is missing is read from
+       the provider-reported model; one that is not a known family is UNKNOWN.
+    2. Otherwise the family named by the recorded Task model, read by
+       developer_routes.model_family (the family rules the rest of llmtool
+       uses). An established family such as gemini or qwen is stated as that
+       family, not collapsed to 'other'; a model of no determinable family is
+       UNKNOWN on every route.
+    3. A record with no model states claude or codex for the claude or codex
+       route, whose route names one family; any other route is UNKNOWN.
+
+    Nothing here is a guess.
     """
-    from .developer_routes import MODEL_FAMILY_UNKNOWN, model_family
-    family = task_completion._reviewer_author_family(developer)
-    if type(family) is not str or not family or type(developer) is not dict:
+    from . import developer_routes
+    if type(developer) is not dict:
         return 'UNKNOWN'
+    profile = worker_dispatch.stored_worker_id(developer.get('provider_profile'))
+    if profile not in task_completion._REVIEW_AUTHOR_ROUTES:
+        return 'UNKNOWN'
+    unknown = developer_routes.MODEL_FAMILY_UNKNOWN
+    known = {named for _prefix, named in developer_routes._MODEL_FAMILY_PREFIXES}
+    provenance = developer.get('model_provenance')
+    provider_model = (provenance.get('provider_model')
+                      if type(provenance) is dict else None)
+    if type(provider_model) is str and provider_model:
+        recorded = provenance.get('model_family')
+        if recorded is None:
+            recorded = developer_routes.model_family(provider_model)
+        return recorded if type(recorded) is str and recorded in known else 'UNKNOWN'
     model = developer.get('model')
     if type(model) is str and model:
-        if model_family(model) == MODEL_FAMILY_UNKNOWN:
-            return 'UNKNOWN'
-        return family
-    return family if family in ('claude', 'codex') else 'UNKNOWN'
+        family = developer_routes.model_family(model)
+        return 'UNKNOWN' if family == unknown else family
+    return profile if profile in ('claude', 'codex') else 'UNKNOWN'
 
 
 def run_task_review_prompt(args, *, store=None):
