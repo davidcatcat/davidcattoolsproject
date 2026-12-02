@@ -1,4 +1,5 @@
 """#3243: high-debug --failed-corrections counts across the continues chain."""
+import copy
 import hashlib
 import json
 import subprocess
@@ -79,7 +80,7 @@ class _ChainStore:
     def get(self, task_id):
         if task_id not in self.records:
             raise KeyError(task_id)
-        return dict(self.records[task_id])
+        return copy.deepcopy(self.records[task_id])
 
     @staticmethod
     def _completion_now():
