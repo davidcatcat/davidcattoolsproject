@@ -6790,10 +6790,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             pr = None
     except Exception:
         pr = None
-    if _dirty_bound_pr(pr, number, d6):
+    if not merge and _dirty_bound_pr(pr, number, d6):
         # #3213: GitHub starts no Mac CI run on a PR conflicting with main, so a
-        # WAITING_CI wait would never end. Stop every step, plan or real, before
-        # any label, review, EC2 or merge action and let the PM reapply the branch.
+        # WAITING_CI wait would never end. Stop every ordinary step, plan or real,
+        # before any label, review or EC2 action and let the PM reapply the branch.
+        # An explicit merge keeps its merge gate, which already reports
+        # MERGE_PR_CONFLICT as a MERGE_REFUSED step.
         return {'task_id': task_id, 'step': 'STOPPED', 'result': None,
                 'next': 'STOPPED', 'codes': ['MERGE_PR_CONFLICT']}
     related = {'events': record.get('completion_events', []),
