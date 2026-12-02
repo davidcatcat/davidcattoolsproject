@@ -1648,6 +1648,9 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
     if action == 'PUBLISH':
         # The repair answered but the head did not move: nothing to publish.
         return 'REPAIR_RESULT_NOT_PUBLISHED', ['REPAIR_RESULT_NOT_PUBLISHED'], None
+    if action == TEST_REPAIR_NO_CHANGE_STOP:
+        # #3268: a no-change answer to a test repair is not retried.
+        return action, [action], None
     retry_claim_id = None
     shard_job_ids = None
     fetch_log = _read_ci_job_log if job_log_fetch is None else job_log_fetch
@@ -4024,8 +4027,17 @@ def _run_remote_test(store, task_id, executor_task, head, ref, pr):
         return value if type(value) is dict else {}
 
 
+TEST_REPAIR_NO_CHANGE_STOP = 'TEST_REPAIR_NO_CHANGE_STOP'
+
+
 def _remote_fail_action(related, result_head):
-    """Return the repair action for an exact-head EC2 FAIL."""
+    """Return the repair action for an exact-head test failure.
+
+    #3268: a test repair (an '-ec2' or legacy EC2 claim) whose run ended
+    BLOCKED with no change is not retried automatically. A review-family
+    BLOCKED claim keeps the existing REPAIR_RETRY rule; the review repair path
+    is decided in decide().
+    """
     repairs = related.get('repair_claims', []) if type(related) is dict else []
     current_repair = next((item for item in reversed(repairs)
                            if type(item) is dict and item.get('head_sha') == result_head), None)
@@ -4033,7 +4045,14 @@ def _remote_fail_action(related, result_head):
         state = current_repair.get('repair_state')
         if state == 'START_FAILED':
             return 'DEVELOPER_START_FAILED'
-        if state in ('UNAVAILABLE', 'BLOCKED', 'OUTPUT_REJECTED'):
+        if state == 'BLOCKED':
+            # A review repair claim carries a verdict comment id; a test claim
+            # (new or legacy) carries none.
+            if (review_repair.ec2_claim_kind(current_repair) is None and
+                    current_repair.get('comment_id') is not None):
+                return 'REPAIR_RETRY'
+            return TEST_REPAIR_NO_CHANGE_STOP
+        if state in ('UNAVAILABLE', 'OUTPUT_REJECTED'):
             return 'REPAIR_RETRY'
         if state == 'RECOVERABLE_DIRECT':
             return 'REPAIR_REVIEW'
@@ -4358,7 +4377,7 @@ def _pr_docs_only(number, head, github_get):
 _EC2_DERIVED_STEPS = frozenset((
     'RUN_REMOTE_TEST', 'REPAIR_REVIEW', 'NEEDS_ATTENTION', 'WAITING_OWNER',
     'WAITING_REPAIR', 'REPAIR_RETRY', 'DEVELOPER_START_FAILED',
-    'REPAIR_OUTCOME_UNKNOWN'))
+    'REPAIR_OUTCOME_UNKNOWN', TEST_REPAIR_NO_CHANGE_STOP))
 
 
 def _remote_test_waiting_result(task_id, number, d6, remote_status):
@@ -7676,6 +7695,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         codes.append(step)
         result = _start_failed_repair(
             related, d6.get('result_head') if type(d6) is dict else None)
+    elif step == TEST_REPAIR_NO_CHANGE_STOP:
+        # #3268: stop for the PM. A no-change answer to a test repair is not
+        # retried automatically, so no new counted claim is made.
+        codes.append(step)
     elif step == 'WAITING_OWNER':
         remote_status, _, _ = _remote_test_status(record, d6)
         waiting_codes, result = _remote_test_waiting_result(
