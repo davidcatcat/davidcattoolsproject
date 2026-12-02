@@ -4999,10 +4999,31 @@ class CodexReviewFailureReasonTests(unittest.TestCase):
             rejected = self._reason(codex_jsonl(thread_started(),
                                                 agent_message(bound_verdict())))
         self.assertEqual(rejected, 'REVIEW_CLASSIFIER_REJECTED')
+        # #3240: the AGY Reviewer reply parser has its own refusal point. A reply
+        # that holds two candidate verdict objects is refused as ambiguous.
+        agy_cases = {'VERDICT_AMBIGUOUS':
+                     'First: ' + bound_verdict() + ' Second: ' + bound_verdict(verdict='PASS')}
+        agy_reached = set()
+        for expected, response in agy_cases.items():
+            with self.subTest(agy_reason=expected):
+                reason = self._agy_reason(response)
+                self.assertEqual(reason, expected)
+                agy_reached.add(reason)
         bridge_reasons = {'SESSION_NOT_STARTED', 'PROMPT_NOT_DELIVERED'}
-        self.assertEqual(set(cases) | {rejected} | review_dispatch._D6_CREATE_FAILURE_REASONS |
+        self.assertEqual(set(cases) | agy_reached | {rejected} |
+                         review_dispatch._D6_CREATE_FAILURE_REASONS |
                          {'REVIEW_PROMPT_REFUSED'} | bridge_reasons,
                          review_dispatch.REVIEW_FAILURE_REASONS)
+
+    def _agy_reason(self, response):
+        raw = json.dumps({'conversation_id': THREAD, 'status': 'SUCCESS',
+                          'response': response}).encode('utf-8')
+        task = {'task_id': TASK, 'run_id': RUN,
+                'task_binding': {'contract_digest': DIGEST}}
+        with self.assertRaises(LLMToolError) as caught:
+            review_dispatch._parse_agy_review(raw, task=task, head=HEAD, version=1)
+        self.assertEqual(caught.exception.review_dispatch_code, 'REVIEW_NOT_POSTED')
+        return caught.exception.review_failure_reason
 
     def _dispatch(self, runner):
         record = base_record(
