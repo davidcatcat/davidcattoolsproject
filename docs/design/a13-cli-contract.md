@@ -216,15 +216,15 @@ condition of 4.1 applies.
 
 ### 4.3 `project list`
 
-| Item | Contract (proposed) |
+| Item | Contract |
 |---|---|
 | Syntax | `llmtool project list [--json]` |
 | Interactive | No; never prompts. Takes no key |
 | Plan, apply, digest | Not applicable; read-only and offline |
-| Behaviour | Lists registered keys and the migration mark. With no registry and `projects/` absent or empty, the list is empty. With no registry and entries in `projects/`, it refuses `PROJECT_REGISTRY_MISSING` (N3). It does not verify trust files or repository identity |
-| Exit codes | 0 listed, including an empty list; 1 refusal (N3 to N6); 2; 130 |
-| Text output | One key per line; the migrated project is followed by `legacy-migrated` |
-| Calls | Registry reader: **not merged** |
+| Behaviour | Lists registered keys with each row's trust status and the migration mark. The trust status comes from the merged listing logic, which checks each key's registered digest and project trust file; a bad row is shown with its code while the other rows still list. With no registry and `projects/` absent or empty, the list is empty. With no registry and entries in `projects/`, it refuses `PROJECT_REGISTRY_MISSING` (N3). The `projects/` check is read-only and uses the project file readers' no-symlink, owner-only, no-follow rules. Repository identity is not verified |
+| Exit codes | 0 listed, including an empty list and non-OK rows; 1 for a registry-level refusal (the readers' fixed codes and `PROJECT_REGISTRY_INVALID`); 2; 130 |
+| Text output | One sorted line per key: the key, then its status; the migrated key is followed by `legacy-migrated` |
+| Calls | Registry and trust bytes: `project_files_read.py` `read_registry`, `read_project_trust` and `projects_directory_has_entries`; rows: `project_listing.py` `list_projects` |
 | Parser | Action of the new `project` group; no existing name changes |
 
 JSON shape, sorted by key, with no paths or digests:
@@ -232,9 +232,20 @@ JSON shape, sorted by key, with no paths or digests:
 ```json
 {
   "schema_version": 1,
-  "projects": [{"project_id": "<key>", "legacy_migrated": false}]
+  "projects": [
+    {
+      "project_id": "<key>",
+      "repository": "<owner/name or null>",
+      "target_branch": "<branch or null>",
+      "status": "<OK or refusal code>",
+      "legacy_migrated": false
+    }
+  ]
 }
 ```
+
+`repository` and `target_branch` are `null` when the row's status is not
+`OK`.
 
 ### 4.4 Consent: common contract
 
@@ -397,7 +408,7 @@ not built past the stated limit until a reviewed decision answers it.
 
 | ID | Interface | Question | Until decided |
 |---|---|---|---|
-| Q1 | Registry module (4.1 to 4.3) | Which file and functions provide the registry reader, writer and planner, and what lock does a plan or list take without writing? | File and function `UNKNOWN` |
+| Q1 | Registry module (4.1 to 4.3) | Which file and functions provide the registry reader, writer and planner, and what lock does a plan or list take without writing? | For `list`: reader `project_files_read.read_registry`, `read_project_trust` and `projects_directory_has_entries`; rows `project_listing.list_projects`; no lock. Writer and planner: `UNKNOWN` |
 | Q2 | Planner (3.5) | What are the config file format and the digest serialization, and which module owns the digest shared with `setup` (R5)? | No apply form |
 | Q3 | Consent record (4.4 to 4.7) | The O5 record, scope, expiry, storage, arguments, refusal code and revoke result when nothing is recorded | No consent permits an external write (N17) |
 | Q4 | Acceptance record (4.8) | Where is it stored, how is the authorized human established, and must the head be verified in the registered repository? | `accept` records nothing |

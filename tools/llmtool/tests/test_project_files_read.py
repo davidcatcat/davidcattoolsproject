@@ -251,6 +251,61 @@ class ProjectFilesReadTest(unittest.TestCase):
         self.assertTrue(registry.is_file())
         self.assertTrue(trust_file.is_file())
 
+    def make_projects(self):
+        projects = self.make_root() / "projects"
+        projects.mkdir()
+        projects.chmod(0o700)
+        return projects
+
+    def test_absent_projects_directory_is_not_an_error(self):
+        self.assertFalse(pfr.projects_directory_has_entries(self.home))
+
+    def test_empty_projects_directory_is_not_an_error(self):
+        self.make_projects()
+        self.assertFalse(pfr.projects_directory_has_entries(self.home))
+
+    def test_projects_directory_with_an_entry_is_non_empty(self):
+        projects = self.make_projects()
+        (projects / "demo").mkdir()
+        (projects / "demo").chmod(0o700)
+        self.assertTrue(pfr.projects_directory_has_entries(self.home))
+
+    def test_projects_directory_symlink_is_refused(self):
+        self.make_root()
+        real = self.home / "real-projects"
+        real.mkdir()
+        real.chmod(0o700)
+        (self.root / "projects").symlink_to(real, target_is_directory=True)
+        self.assertRefused(
+            "TRUST_ANCESTOR_INVALID",
+            lambda: pfr.projects_directory_has_entries(self.home))
+
+    def test_projects_directory_symlink_is_refused_without_o_nofollow(self):
+        # Guard the helper's own no-symlink check: a platform that opens the
+        # link target despite O_NOFOLLOW must still refuse it.
+        self.make_root()
+        real = self.home / "real-projects"
+        real.mkdir()
+        real.chmod(0o700)
+        (self.root / "projects").symlink_to(real, target_is_directory=True)
+        real_open = os.open
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+        def following_open(path, flags, *args, **kwargs):
+            return real_open(path, flags & ~nofollow, *args, **kwargs)
+
+        with mock.patch.object(pfr.os, "open", side_effect=following_open):
+            self.assertRefused(
+                "TRUST_ANCESTOR_INVALID",
+                lambda: pfr.projects_directory_has_entries(self.home))
+
+    def test_projects_directory_must_be_owner_only(self):
+        projects = self.make_projects()
+        projects.chmod(0o755)
+        self.assertRefused(
+            "TRUST_DIRECTORY_NOT_PRIVATE",
+            lambda: pfr.projects_directory_has_entries(self.home))
+
 
 if __name__ == "__main__":
     unittest.main()

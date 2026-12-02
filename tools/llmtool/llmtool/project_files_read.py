@@ -207,5 +207,80 @@ def read_project_trust(home, key):
     return ProjectTrustRead(raw, hashlib.sha256(raw).hexdigest())
 
 
+def projects_directory_has_entries(home):
+    """Return whether the registry ``projects`` directory exists non-empty.
+
+    An absent directory returns ``False``.  The directory is reached with
+    the reader walk: no symlink is followed, ``llmtool`` and ``projects``
+    must be owner-only ``0700`` directories, and a directory inside a
+    worktree is refused.  Unsafe or unreadable paths raise the readers'
+    fixed codes.  No entry name is returned and nothing is written.
+    """
+    home = _home_text(home)
+    # The trust path is projects/<key>/trust.json; go up two directories to
+    # reach the registry's ``projects`` directory itself.
+    path = registry_paths(home, _REGISTRY_PROBE_KEY)[3].parent.parent
+    if not trust._HAS_DIR_FD_SUPPORT or os.name != "posix":
+        trust._fail("TRUST_UNSUPPORTED_PLATFORM")
+    try:
+        uid = os.geteuid()
+    except AttributeError:
+        trust._fail("TRUST_UNSUPPORTED_PLATFORM")
+
+    parts = [part for part in path.parts if part not in ("", "/")]
+    if not parts:
+        trust._fail("TRUST_ANCESTOR_INVALID")
+    # The two trailing directories are llmtool and projects.
+    first_private = len(parts) - 2
+
+    try:
+        fd = os.open("/", _FLAGS_DIR)
+    except OSError:
+        trust._fail("TRUST_ANCESTOR_INVALID")
+    open_fds = [fd]
+    try:
+        trust._check_directory(fd, uid, "TRUST_ANCESTOR_INVALID")
+        _reject_worktree(fd)
+        for index, part in enumerate(parts):
+            # O_NOFOLLOW is the primary guard, but check the entry itself so a
+            # platform that follows a directory symlink despite that flag still
+            # refuses it here instead of listing the link target.
+            try:
+                entry_info = os.stat(part, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return False
+            except OSError:
+                trust._fail("TRUST_ANCESTOR_INVALID")
+            if stat.S_ISLNK(entry_info.st_mode):
+                trust._fail("TRUST_ANCESTOR_INVALID")
+            try:
+                child = os.open(part, _FLAGS_DIR, dir_fd=fd)
+            except FileNotFoundError:
+                return False
+            except OSError:
+                trust._fail("TRUST_ANCESTOR_INVALID")
+            open_fds.append(child)
+            os.close(fd)
+            open_fds.remove(fd)
+            fd = child
+            trust._check_directory(fd, uid, "TRUST_ANCESTOR_INVALID",
+                                   private=index >= first_private)
+            _reject_worktree(fd)
+        return bool(os.listdir(fd))
+    except trust.TrustError:
+        raise
+    except (TypeError, NotImplementedError):
+        trust._fail("TRUST_UNSUPPORTED_PLATFORM")
+    except OSError:
+        trust._fail("TRUST_ANCESTOR_INVALID")
+    finally:
+        for item in reversed(open_fds):
+            try:
+                os.close(item)
+            except OSError:
+                pass
+
+
 __all__ = ["MAX_FILE_BYTES", "ProjectTrustRead", "RegistryRead",
-           "read_project_trust", "read_registry"]
+           "projects_directory_has_entries", "read_project_trust",
+           "read_registry"]
