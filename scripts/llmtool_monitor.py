@@ -8870,7 +8870,7 @@ def worker_dispatch(raw: bytes | None) -> tuple[dict, str]:
     Like the gate, it needs the repository configuration before the file."""
     patterns = _dispatch_reference_patterns()
     if patterns is None:
-        return {}, "unreadable"
+        return {}, _dispatch_unavailable_problem()
     if raw is None:
         return {}, "missing"
     if raw == DISPATCH_REFUSED:
@@ -8902,7 +8902,126 @@ DISPATCH_PROBLEMS = {
     "invalid": "派工檔格式錯誤：llmtool 會拒絕所有派工",
     "rejected": "派工檔有不合規的地方：llmtool 會拒絕所有派工",
     "unreadable": "派工政策無法讀取（llmtool 模組或 repository 設定無法使用），無法判斷能否派工",
+    # An environment fault, not a policy refusal: the Python that runs the
+    # monitor has no PyYAML and no usable tools/llmtool/.venv was found.
+    "environment": "監視器所用的 Python 缺少 PyYAML（環境問題，不是派工檔或設定被拒），"
+                   "請用 tools/llmtool/.venv 的 python 啟動監視器，無法判斷能否派工",
 }
+
+
+def _pyyaml_missing(config) -> bool:
+    """True when the checkout's llmtool configuration cannot load PyYAML, asked
+    through the gate's own config.yaml_module when that module loaded."""
+    try:
+        if config is not None and callable(getattr(config, "yaml_module", None)):
+            config.yaml_module()
+        else:
+            import yaml   # noqa: F401
+    except Exception:
+        return True
+    return False
+
+
+def _dispatch_unavailable_problem() -> str:
+    """Why no reference patterns could be built: "environment" when PyYAML
+    cannot be loaded, else "unreadable" (a real configuration or module refusal)."""
+    config = _checkout_llmtool_module("config", "repository_config")
+    return "environment" if _pyyaml_missing(config) else "unreadable"
+
+
+# ------------------------------------------------- startup interpreter switch
+VENV_SWITCH_MARK = "LLMTOOL_MONITOR_VENV_SWITCHED"
+
+
+def checkout_venv_python(repo_root: str) -> str | None:
+    """The checkout's own tools/llmtool/.venv interpreter path, or None. Only a
+    path that stays inside repo_root (no symlinked .venv or bin directory that
+    leads out) and is an executable file qualifies. The interpreter file itself
+    may be a link, as every venv's is; its path, not its target, is what
+    selects the venv."""
+    root = os.path.realpath(repo_root)
+    venv = os.path.join(root, "tools", "llmtool", ".venv")
+    candidate = os.path.join(venv, "bin", "python")
+    try:
+        if os.path.realpath(venv) != venv or os.path.realpath(os.path.dirname(candidate)) \
+                != os.path.dirname(candidate):
+            return None
+        if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+            return None
+    except OSError:
+        return None
+    return candidate
+
+
+VENV_PROBE_TIMEOUT = 15.0
+# Run by the target with -I -c; argv[1] is a fresh nonce. The answer is a digest
+# of work only a Python with PyYAML does with that nonce (PyYAML parses a
+# document holding it), so a fixed output, as a script that ignores its
+# arguments would print, never matches.
+VENV_PROBE_CODE = (
+    "import hashlib, sys, yaml\n"
+    "doc = yaml.safe_load('k: ' + sys.argv[1] + '\\n')\n"
+    "sys.stdout.write(hashlib.sha256(('py%d:%s' % (sys.version_info[0], doc['k'])).encode()).hexdigest())\n"
+)
+
+
+def _venv_probe_answer(nonce: str) -> bytes:
+    """The output a Python 3 that loads PyYAML gives VENV_PROBE_CODE for nonce."""
+    return hashlib.sha256(f"py3:{nonce}".encode("ascii")).hexdigest().encode("ascii")
+
+
+def interpreter_loads_pyyaml(path: str, nonce: str | None = None) -> bool:
+    """True only when path really executes Python and loads PyYAML: it is run
+    once, isolated, with a fresh nonce, and must print the digest that only
+    VENV_PROBE_CODE, run by Python 3 with PyYAML, produces for that nonce. A
+    shell script or other executable that ignores its arguments, a broken link
+    or a venv without PyYAML does not qualify, so the monitor is never replaced
+    by something that cannot run it."""
+    nonce = nonce or ("n" + secrets.token_hex(16))
+    try:
+        done = subprocess.run(
+            [path, "-I", "-c", VENV_PROBE_CODE, nonce],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=VENV_PROBE_TIMEOUT, check=False)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    return done.returncode == 0 and done.stdout == _venv_probe_answer(nonce)
+
+
+def switch_to_checkout_venv(argv: list[str] | None = None, *, script: str | None = None,
+                            executable: str | None = None, environ=None, execv=None,
+                            pyyaml_missing=None, probe=None) -> bool:
+    """Replace this process with the checkout's venv interpreter, with the same
+    arguments, when this interpreter cannot load PyYAML. At most once: a mark in
+    the environment stops any second switch, and an interpreter already inside
+    the checkout venv never switches. The target must first prove it is a Python
+    that loads PyYAML (interpreter_loads_pyyaml). Returns False when it did not
+    switch (the screen then names the missing dependency); on success execv does
+    not return."""
+    environ = os.environ if environ is None else environ
+    execv = os.execv if execv is None else execv
+    script = os.path.abspath(script or __file__)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    executable = sys.executable if executable is None else executable
+    if environ.get(VENV_SWITCH_MARK):
+        return False
+    missing = pyyaml_missing if pyyaml_missing is not None else _pyyaml_missing
+    if not missing(None):
+        return False
+    repo_root = os.path.dirname(os.path.dirname(script))
+    target = checkout_venv_python(repo_root)
+    if target is None or os.path.abspath(executable) == target:
+        return False
+    probe = interpreter_loads_pyyaml if probe is None else probe
+    if not probe(target):
+        return False
+    environ[VENV_SWITCH_MARK] = "1"
+    try:
+        execv(target, [target, script, *argv])
+    except OSError:
+        environ.pop(VENV_SWITCH_MARK, None)
+        return False
+    return True
 
 
 def dispatch_reasons(raw: bytes | None) -> dict:
@@ -11359,4 +11478,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # A system python3 has no PyYAML, which the checkout's llmtool configuration
+    # needs; switch once to the checkout's own venv interpreter, same arguments.
+    switch_to_checkout_venv()
     raise SystemExit(main())
