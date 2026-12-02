@@ -293,6 +293,126 @@ class InboxViewTests(_PmCase):
         self.assertFalse(self._path().exists())
 
 
+class UnreadableTaskTests(_PmCase):
+    """F2: an unreadable Task keeps every route unknown and is still listed."""
+
+    UNREADABLE = 'TASK_RECORD_UNAVAILABLE'
+
+    def _unreadable(self):
+        """A Task of another PM whose record file is not owner-only, so it cannot be read."""
+        task_id = self._record_pm(self.other_session)
+        os.chmod(self.store.root / (task_id + '.json'), 0o644)
+        return task_id
+
+    def _every_route(self, task_id):
+        return [{'worker': route, 'count': 1, 'tasks': [_item(task_id, self.UNREADABLE)]}
+                for route in ROUTES]
+
+    def test_the_inbox_lists_it_under_every_route_and_leaves_no_route_idle(self):
+        task_id = self._unreadable()
+        inbox = self._read()
+        self.assertEqual(inbox['status'], 'ATTENTION')
+        routes = inbox['developer_routes']
+        self.assertEqual(routes['idle'], [])
+        self.assertEqual(routes['unknown'], ROUTES)
+        self.assertEqual(routes['error_code'], 'IDLE_ROUTES_STORE_UNREADABLE')
+        self.assertEqual(routes['pm_needed'], self._every_route(task_id))
+        self.assertNotIn('idle_route_notes', inbox)
+        self.assertFalse(self._path().exists())
+
+    def test_pending_lists_it_and_remembers_no_note_or_reminder(self):
+        task_id = self._unreadable()
+        for options in ({'unreadable_records': True, 'rescan': True}, {'rescan': True}):
+            with self.subTest(options=options):
+                view, notes, due = idle_route_notes.pending(self.store, **options)
+                self.assertEqual(view['pm_needed'], self._every_route(task_id))
+                self.assertEqual(view['unknown'], ROUTES)
+                self.assertEqual(view['idle'], [])
+                self.assertEqual((notes, due), ([], []))
+        self.assertFalse(self._path().exists())
+
+    def test_the_idle_note_is_refused_with_the_task_and_nothing_is_recorded(self):
+        task_id = self._unreadable()
+        for route in ROUTES:
+            with self.subTest(route=route):
+                with self.assertRaises(LLMToolError) as raised:
+                    self._note(route)
+                self.assertEqual(raised.exception.idle_note_code, 'IDLE_NOTE_PM_NEEDED')
+                self.assertEqual(raised.exception.idle_note_tasks,
+                                 [_item(task_id, self.UNREADABLE)])
+        self.assertFalse(self._path().exists())
+
+    def test_the_command_prints_the_fixed_code_and_the_unreadable_task(self):
+        task_id = self._unreadable()
+        out = StringIO()
+        code = idle_route_notes.run_idle_note(
+            Namespace(route=CODEX, kind='NO_ELIGIBLE_WORK', reason='Synthetic reason.',
+                      reference=None), store=self.store, stdout=out)
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.getvalue()), {
+            'code': 'IDLE_NOTE_PM_NEEDED', 'tasks': [_item(task_id, self.UNREADABLE)]})
+        self.assertFalse(self._path().exists())
+
+    def test_tasks_that_cannot_be_listed_name_no_task_and_keep_the_fixed_refusal(self):
+        self._unreadable()
+        with patch.object(self.store, 'task_ids',
+                          side_effect=LLMToolError('synthetic store failure')):
+            view, notes, due = idle_route_notes.pending(self.store, rescan=True)
+            self.assertNotIn('pm_needed', view)
+            self.assertEqual(view['unknown'], ROUTES)
+            self.assertEqual((notes, due), ([], []))
+            with self.assertRaises(LLMToolError) as raised:
+                self._note()
+        self.assertEqual(raised.exception.idle_note_code, 'IDLE_NOTE_RUN_UNREADABLE')
+        self.assertIsNone(raised.exception.idle_note_tasks)
+        self.assertFalse(self._path().exists())
+
+    def test_a_listing_that_fails_after_the_scan_names_no_task(self):
+        self._unreadable()
+        with patch.object(idle_route_reminder, 'pm_needed',
+                          side_effect=OSError('synthetic')):
+            inbox = self._read()
+            with self.assertRaises(LLMToolError) as raised:
+                self._note()
+        self.assertNotIn('pm_needed', inbox['developer_routes'])
+        self.assertEqual(inbox['developer_routes']['error_code'],
+                         'IDLE_ROUTES_STORE_UNREADABLE')
+        self.assertEqual(raised.exception.idle_note_code, 'IDLE_NOTE_RUN_UNREADABLE')
+        self.assertIsNone(raised.exception.idle_note_tasks)
+
+    def test_the_policy_in_doubt_still_lists_the_tasks(self):
+        task_id = self._finished_run()
+        self._needs_pm({task_id: ATTENTION})
+        self.policy = {route: 'WORKER_POLICY_INVALID' for route in ROUTES}
+        routes = idle_route_notes.pending(self.store, rescan=True)[0]
+        self.assertEqual(routes['error_code'], 'IDLE_ROUTES_POLICY_UNREADABLE')
+        self.assertEqual(routes['idle'], [])
+        self.assertEqual(routes['pm_needed'], [
+            {'worker': CODEX, 'count': 1, 'tasks': [_item(task_id, 'DEVELOPER_ATTENTION')]}])
+
+    def test_unreadable_notes_keep_the_tasks_listed(self):
+        task_id = self._finished_run()
+        self._needs_pm({task_id: ATTENTION})
+        self._path().write_bytes(b'{')
+        os.chmod(self._path(), 0o600)
+        routes = self._read()['developer_routes']
+        self.assertEqual(routes['error_code'], 'IDLE_ROUTE_NOTES_UNREADABLE')
+        self.assertEqual(routes['idle'], [])
+        self.assertEqual(routes['pm_needed'], [
+            {'worker': CODEX, 'count': 1, 'tasks': [_item(task_id, 'DEVELOPER_ATTENTION')]}])
+
+    def test_it_writes_nothing(self):
+        self._unreadable()
+        self._read()  # any cache the inbox read keeps is made before the snapshot
+        before = {path.name: path.read_bytes() for path in self.store.root.iterdir()}
+        self._read()
+        idle_route_notes.pending(self.store, unreadable_records=True, rescan=True)
+        with self.assertRaises(LLMToolError):
+            self._note()
+        self.assertEqual({path.name: path.read_bytes() for path in self.store.root.iterdir()},
+                         before)
+
+
 class ReminderTests(_PmCase):
     def test_a_stored_note_does_not_silence_a_route_with_such_a_task(self):
         task_id = self._finished_run()
@@ -354,6 +474,32 @@ class ReminderTests(_PmCase):
         self.assertEqual(result['wake_reason'], {
             'kind': 'PM_NEEDED', 'worker': CODEX, 'task_id': task_id,
             'code': 'DEVELOPER_ATTENTION'})
+
+
+class UnreadableWakeTests(_PmCase):
+    def test_wake_on_new_returns_for_a_task_record_that_becomes_unreadable(self):
+        made = []
+
+        def damage():
+            task_id = self._record_pm(self.other_session)
+            os.chmod(self.store.root / (task_id + '.json'), 0o644)
+            made.append(task_id)
+
+        now = [0.0]
+        steps = [damage]
+
+        def sleep(_seconds):
+            now[0] += 2.0
+            if steps:
+                steps.pop(0)()
+
+        result = active_pm_inbox.wait_inbox(
+            self.store, self.key, wait=True, timeout=12, poll=2.0,
+            clock=lambda: now[0], sleep=sleep, wake_on_new=True)
+        self.assertIs(result['timed_out'], False)
+        self.assertEqual(result['wake_reason'], {
+            'kind': 'PM_NEEDED', 'worker': 'agy', 'task_id': made[0],
+            'code': 'TASK_RECORD_UNAVAILABLE'})
 
 
 class RealDecisionTests(fixture._Case, unittest.TestCase):
@@ -471,12 +617,13 @@ class ReviewRepairStopTests(_StoredCase):
                      'head_sha': head, 'version': 1, 'attempt': 1, 'family': 'pr-7'},
                     **fields)
 
-    def _failed_review(self, claims, **fields):
-        """A Task whose reviewer failed the PR head, with these repair claims."""
+    def _failed_review(self, claims, version=1, **fields):
+        """A Task whose reviewer failed the PR head (review ``version``), with these
+        repair claims."""
         return self._write(
-            review_dispatch_claim=[{'pr': 7, 'head_sha': HEAD, 'version': 1,
+            review_dispatch_claim=[{'pr': 7, 'head_sha': HEAD, 'version': version,
                                     'state': 'COMPLETED'}],
-            completion_events=[{'source': 'REVIEWER', 'source_sha': HEAD, 'version': 1,
+            completion_events=[{'source': 'REVIEWER', 'source_sha': HEAD, 'version': version,
                                 'outcome': 'REVIEW_FAIL', 'findings_count': 2}],
             review_repair_claims=claims, **fields)
 
@@ -506,6 +653,46 @@ class ReviewRepairStopTests(_StoredCase):
     def test_the_replay_of_the_only_live_claim_is_left_to_task_advance(self):
         self._failed_review([self._claim('CLAIMED')])
         self.assertEqual(self._needed(), {})
+
+    def test_a_live_claim_of_an_older_verdict_version_needs_the_pm(self):
+        # The reviewer failed the head again (v2); the only repair claim is the v1
+        # one. repair_review finds no claim of the v2 packet, so it is no replay and
+        # the dispatcher refuses (the chain's count is already 1).
+        task_id = self._failed_review([self._claim('CLAIMED', version=1)], version=2)
+        self.assertEqual(self._needed(), {CODEX: [self._stop(task_id)]})
+
+    def test_a_live_claim_of_a_newer_version_than_the_failed_verdict_needs_the_pm(self):
+        task_id = self._failed_review([self._claim('UNKNOWN', version=3)], version=2)
+        self.assertEqual(self._needed(), {CODEX: [self._stop(task_id)]})
+
+    def test_the_replay_of_the_live_claim_of_the_failed_verdict_version_is_left_to_advance(self):
+        self._failed_review([self._claim('CLAIMED', version=2)], version=2)
+        self.assertEqual(self._needed(), {})
+
+    def test_the_failed_verdict_version_is_that_of_the_newest_review_claim(self):
+        # Two review claims on the head: the packet names the newer one (v2), so
+        # the v1 repair claim is no replay and the v2 one is.
+        older = {'pr': 7, 'head_sha': HEAD, 'version': 1, 'state': 'COMPLETED'}
+        newer = dict(older, version=2)
+        events = [{'source': 'REVIEWER', 'source_sha': HEAD, 'version': 2,
+                   'outcome': 'REVIEW_FAIL', 'findings_count': 2}]
+        stale = self._write(review_dispatch_claim=[older, newer], completion_events=events,
+                            review_repair_claims=[self._claim('CLAIMED', version=1)])
+        self.assertEqual(self._needed(), {CODEX: [self._stop(stale)]})
+        os.unlink(self.store.root / (stale + '.json'))
+        self._write(review_dispatch_claim=[older, newer], completion_events=events,
+                    review_repair_claims=[self._claim('CLAIMED', version=2)])
+        self.assertEqual(self._needed(), {})
+
+    def test_a_verdict_version_that_cannot_be_read_leaves_the_replay_unproven(self):
+        # review_repair._failed_event admits only versions 1..9999, so a claim of
+        # another version is never proven to be the one the dispatcher replays.
+        for label, version in (('zero', 0), ('too large', 10000)):
+            with self.subTest(label=label):
+                task_id = self._failed_review([self._claim('CLAIMED', version=version)],
+                                              version=version)
+                self.assertEqual(self._needed(), {CODEX: [self._stop(task_id)]})
+                os.unlink(self.store.root / (task_id + '.json'))
 
     def test_a_replay_with_another_claim_in_the_chain_needs_the_pm(self):
         task_id = self._failed_review([self._claim('FAILED', head=OTHER_HEAD),

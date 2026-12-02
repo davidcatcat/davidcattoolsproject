@@ -38,6 +38,14 @@ step codes, and records nothing; a note already stored for it is not valid, so
 the route is due for a reminder, still at most once per 30 minutes. Routes with
 no such Task are judged as before. If those Tasks cannot be listed, the view
 fails closed like an unreadable note file, with PM_NEEDED_UNREADABLE.
+
+The Tasks are also listed when the route view itself is in doubt (an unreadable
+Task, a store or policy that cannot be read, or unreadable notes): every route
+stays unknown and no note is written or judged, but the view keeps ``pm_needed``,
+an unreadable Task counting under every route. ``task idle-note`` then refuses
+IDLE_NOTE_PM_NEEDED with those Tasks, records nothing, and only when they cannot
+be listed does it keep its plain refusal (IDLE_NOTE_RUN_UNREADABLE or
+IDLE_NOTE_ROUTE_NOT_IDLE), naming no Task.
 """
 
 import json
@@ -202,9 +210,17 @@ def record(store, *, route, kind, reason, reference=None):
         raise IdleNoteRefused('IDLE_NOTE_REFERENCE_INVALID')
     # Read before the note is written: a run that ends later invalidates it.
     view, runs = idle_route_reminder.observe_runs(store)
-    if route not in runs:
-        raise IdleNoteRefused('IDLE_NOTE_RUN_UNREADABLE')
-    if route not in view['idle']:
+    if route not in runs or route not in view['idle']:
+        # #3195: when the routes could not be observed (an unreadable Task, a
+        # store or policy in doubt), the Tasks that need the PM are still named:
+        # an unreadable Task needs the PM under every route. Only when they
+        # cannot be listed does the plain refusal below stand.
+        if 'error_code' in view:
+            needed = _unobserved_needed(store).get(route, [])
+            if needed:
+                raise IdleNoteRefused(PM_NEEDED_REFUSAL, tasks=needed[:MAX_LISTED_TASKS])
+        if route not in runs:
+            raise IdleNoteRefused('IDLE_NOTE_RUN_UNREADABLE')
         raise IdleNoteRefused('IDLE_NOTE_ROUTE_NOT_IDLE')
     # #3195: a Task that needs the PM is work for this route's PM; no note may say
     # there is none. Nothing is written for a refused note.
@@ -238,6 +254,20 @@ def _with_pm_needed(view, needed):
         for route, items in sorted(needed.items())])
 
 
+def _unobserved_needed(store, rescan=True):
+    """The Tasks that need the PM when the route view is in doubt, else ``{}``.
+
+    The route view then carries an ``error_code`` and every route is unknown, but
+    the Tasks that need the PM (an unreadable one included) are still derived and
+    shown. When they cannot be listed, nothing is invented: ``{}``, and the view
+    keeps its own fixed code. Read-only; never raises.
+    """
+    try:
+        return idle_route_reminder.pm_needed(store, rescan=rescan)
+    except Exception:
+        return {}
+
+
 def _evaluate(view, runs, data, now, needed=None):
     """(newest note of each idle route, idle or stale routes due for a reminder).
 
@@ -263,11 +293,17 @@ def _evaluate(view, runs, data, now, needed=None):
 
 
 def _doubt(view, code):
-    """The view when the notes cannot be used: an idle route becomes unknown."""
+    """The view when the notes cannot be used: an idle route becomes unknown.
+
+    The Tasks that need the PM (#3195) stay listed: doubt about the notes hides
+    no Task.
+    """
     doubt = {'idle': [], 'excused': view['excused'],
              'unknown': sorted(view['unknown'] + view['idle']), 'error_code': code}
     if 'stale_runs' in view:
         doubt['stale_runs'] = view['stale_runs']
+    if 'pm_needed' in view:
+        doubt['pm_needed'] = view['pm_needed']
     return doubt
 
 
@@ -285,7 +321,9 @@ def _look(store, unreadable_records, rescan):
     view, runs = idle_route_reminder.observe_runs(
         store, unreadable_records=unreadable_records, rescan=rescan)
     if 'error_code' in view:
-        return view, [], [], False
+        # No route is idle, so no note or reminder is judged; the Tasks that need
+        # the PM (an unreadable Task among them) are still shown (#3195).
+        return _with_pm_needed(view, _unobserved_needed(store, rescan)), [], [], False
     try:
         needed = idle_route_reminder.pm_needed(store, rescan=rescan)
     except Exception:
@@ -295,7 +333,7 @@ def _look(store, unreadable_records, rescan):
         notes, due = _evaluate(view, runs, data, now, needed)
         ahead = bool(_ahead(data, now))
     except Exception:
-        return _doubt(view, NOTES_UNREADABLE), [], [], False
+        return _doubt(_with_pm_needed(view, needed), NOTES_UNREADABLE), [], [], False
     return _with_pm_needed(view, needed), notes, due, ahead
 
 
@@ -322,6 +360,8 @@ def remind(store, *, unreadable_records=False):
         if 'error_code' not in current:
             needed = idle_route_reminder.pm_needed(store)
             found, routes = _evaluate(current, runs, data, now, needed)
+        else:
+            needed = _unobserved_needed(store)
         result.append((_with_pm_needed(current, needed), found, routes))
         # A route with a future time is never due, so the two lists are disjoint.
         stamped = routes + _ahead(data, now)

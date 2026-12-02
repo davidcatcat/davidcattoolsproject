@@ -480,15 +480,21 @@ def _repair_stops_for_pm(store, record, step, number, head):
       count is never 0;
     - the step is a new repair and the count is not 0, unless the head already
       holds one live claim of this Task's own PR family (CLAIMED, DISPATCHED or
-      UNKNOWN) and it is the only review repair of the whole chain: the
-      dispatcher then replays that claim instead of spending another repair.
+      UNKNOWN) bound to the failed verdict's version, and it is the only review
+      repair of the whole chain: the dispatcher then replays that claim instead
+      of spending another repair. ``repair_review`` finds an existing claim of a
+      versioned packet only by PR, head and the packet's version, so a live claim
+      of an older version is no replay: the dispatcher refuses.
 
-    Assumed, because the review packet is not read: a live claim of this head
-    is the claim the dispatcher would replay. A replay of a direct-route claim
-    whose dispatch boundary is still PREPARED is not exempted here, so such a
-    Task is listed (the cautious side).
+    The failed verdict's version is that of the highest-version review claim of
+    the PR and head (``task_advance._head_review_claim``, the claim ``decide``
+    chose), which is the claim the review repair packet names. A version that
+    cannot be read, or is outside 1..9999, leaves the replay unproven, so the
+    Task is listed (the cautious side). A replay of a direct-route claim whose
+    dispatch boundary is still PREPARED is not exempted here either, so such a
+    Task is listed too.
     """
-    from . import lineage_counts
+    from . import lineage_counts, task_advance
 
     try:
         used = lineage_counts.chain_review_repairs(store, record)
@@ -500,10 +506,18 @@ def _repair_stops_for_pm(store, record, step, number, head):
         return False
     if step == 'REPAIR_RETRY' or used != 1:
         return True
+    try:
+        review = task_advance._head_review_claim(record, number, head)
+    except Exception:
+        return True
+    version = review.get('version') if type(review) is dict else None
+    if type(version) is not int or isinstance(version, bool) or not 1 <= version <= 9999:
+        return True
     claims = record.get('review_repair_claims')
     family = 'pr-%s' % (number,)
     live = [claim for claim in claims if type(claim) is dict and
             claim.get('pr') == number and claim.get('head_sha') == head and
+            type(claim.get('version')) is int and claim['version'] == version and
             _repair_claim_family(claim) == family and
             claim.get('state') in _LIVE_REPAIR_CLAIMS] if type(claims) is list else []
     return len(live) != 1
