@@ -99,11 +99,26 @@ class LineageDelegateIntegrationTests(unittest.TestCase):
                 create()
         return task_id
 
-    def delegate(self, task_id, executor, source, pr):
-        """Run the chain gate with a claim that writes the Developer assignment."""
+    @staticmethod
+    def packet_for(original, executor):
+        """A review repair packet of the original Task, as a real repair carries it."""
+        return {'task': original, 'pr': 101, 'executor_task': executor,
+                'failed_head': HEAD_A, 'version': 1, 'verdict_comment_id': 1,
+                'findings_count': 1,
+                'reviewer_text_excerpt_untrusted_data': 'Synthetic review finding.'}
+
+    def delegate(self, task_id, executor, source, pr, packet=None):
+        """Run the chain gate with a claim that writes the Developer assignment.
+
+        A real repair (review or EC2) is recorded by a repair claim or, as here,
+        a repair packet written with the first Developer claim; a bare
+        ``record-pm --continues`` Task is a PM_SPEC_CORRECTION original (#3277).
+        """
         args = SimpleNamespace(task_id=task_id, executor_task=executor, high_debug_ref=None,
                                high_debug_task=None, high_debug_family=None,
-                               repair_packet=None)
+                               repair_packet=packet)
+        packet_write = ({} if packet is None else
+                        {'repair_packet': task_submission_cli.start_failure.canonical(packet)})
         binding = (SimpleNamespace(task_id=executor, root=str(self.base / executor),
                                    source_sha=source, trusted_agent_id='codex-developer'),
                    SimpleNamespace(head=source))
@@ -130,7 +145,8 @@ class LineageDelegateIntegrationTests(unittest.TestCase):
                 'missing_gates': [], 'pm_dispatch': 'NOT_STARTED', 'pm_response': None,
                 'pm_recommendation': None, 'pm_usage': None, 'pm_error_code': None}
             with codex_dispatch_allowed():
-                self.store.update(task_id, developer=developer, completion=completion)
+                self.store.update(task_id, developer=developer, completion=completion,
+                                  **packet_write)
             return 'CLAIMED'
         return task_submission_cli._delegate_chain_gate(args, self.store, binding, claim)
 
@@ -180,7 +196,9 @@ class LineageDelegateIntegrationTests(unittest.TestCase):
         self.assertEqual(self.delegate(a, 'executor-a', SOURCE, 101), 'CLAIMED')
         self.finish(a, HEAD_A)
         b = self.record_pm(continues=a)
-        self.assertEqual(self.delegate(b, 'executor-b', HEAD_A, 102), 'CLAIMED')
+        # B is a real repair of A: it carries a repair packet, so it counts.
+        self.assertEqual(self.delegate(b, 'executor-b', HEAD_A, 102,
+                                       packet=self.packet_for(a, 'executor-a')), 'CLAIMED')
         self.finish(b, HEAD_B)
         c = self.record_pm(continues=b)
         self.assertEqual(self.store.get(c)['continues'], b)
@@ -191,7 +209,8 @@ class LineageDelegateIntegrationTests(unittest.TestCase):
         task_submission_cli._check_delegate_repair_cap(
             args, self.store, (SimpleNamespace(root=str(self.base)),
                                SimpleNamespace(head=HEAD_B)))
-        error = self.refused(lambda: self.delegate(c, 'executor-c', HEAD_B, 103))
+        error = self.refused(lambda: self.delegate(
+            c, 'executor-c', HEAD_B, 103, packet=self.packet_for(b, 'executor-b')))
         self.assertEqual(str(error), 'DELEGATE_REPAIR_LIMIT_REACHED')
         self.assert_unclaimed(c)
         self.assert_released(a)
@@ -218,15 +237,9 @@ class LineageDelegateIntegrationTests(unittest.TestCase):
                          'HIGH_DEBUG_DEBUG_PARENT_USED')
         self.assertEqual(self.store.get(b).get('high_debug', []), [])
 
-
-class OwnerPolicyChainTests(LineageDelegateIntegrationTests):
-    """#2367: under the repository policy (5 repairs) the chain is not full at 2 runs."""
-
-    POLICY_OVERRIDE = None
-    test_chain_count_link_and_debug = None
-
-    def test_third_run_of_the_chain_is_repair_two_not_the_limit(self):
-        self.assertEqual(repair_policy.load_policy()['repair_max'], 5)
+    def test_bare_continuations_are_pm_spec_corrections_and_do_not_fill_the_chain(self):
+        # #3277: a record-pm --continues Task without a repair claim or packet
+        # is a PSC original, on its own D6 and PR, so it never counts as a repair.
         a = self.record_pm()
         self.assertEqual(self.delegate(a, 'executor-a', SOURCE, 101), 'CLAIMED')
         self.finish(a, HEAD_A)
@@ -234,9 +247,32 @@ class OwnerPolicyChainTests(LineageDelegateIntegrationTests):
         self.assertEqual(self.delegate(b, 'executor-b', HEAD_A, 102), 'CLAIMED')
         self.finish(b, HEAD_B)
         c = self.record_pm(continues=b)
+        # With repair_max 1 a real repair of the chain would be refused here.
+        self.assertEqual(self.delegate(c, 'executor-c', HEAD_B, 103), 'CLAIMED')
+        self.assert_released(a)
+
+
+class OwnerPolicyChainTests(LineageDelegateIntegrationTests):
+    """#2367: under the repository policy (5 repairs) the chain is not full at 2 runs."""
+
+    POLICY_OVERRIDE = None
+    test_chain_count_link_and_debug = None
+    test_bare_continuations_are_pm_spec_corrections_and_do_not_fill_the_chain = None
+
+    def test_third_run_of_the_chain_is_repair_two_not_the_limit(self):
+        self.assertEqual(repair_policy.load_policy()['repair_max'], 5)
+        a = self.record_pm()
+        self.assertEqual(self.delegate(a, 'executor-a', SOURCE, 101), 'CLAIMED')
+        self.finish(a, HEAD_A)
+        b = self.record_pm(continues=a)
+        self.assertEqual(self.delegate(b, 'executor-b', HEAD_A, 102,
+                                       packet=self.packet_for(a, 'executor-a')), 'CLAIMED')
+        self.finish(b, HEAD_B)
+        c = self.record_pm(continues=b)
         # A new Task, D6 and PR keep the count. Two previous runs make C
         # repair two, still before the Debug requirement.
-        self.assertEqual(self.delegate(c, 'executor-c', HEAD_B, 103), 'CLAIMED')
+        self.assertEqual(self.delegate(c, 'executor-c', HEAD_B, 103,
+                                       packet=self.packet_for(b, 'executor-b')), 'CLAIMED')
         self.assert_released(a)
 
 

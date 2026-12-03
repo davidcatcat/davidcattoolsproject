@@ -483,6 +483,16 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
         with_packet = _make_run('p2', continues='r1', created_at='2026-12-01T02:00:00Z',
                                 response=_psc_response(), repair_packet={'task': 'root'})
         self._refuses(base + [with_packet], 'p2', policy)
+        # A repair packet is written with the first Developer claim, so a
+        # current Task launched with one is a repair even before it is stored.
+        store = _make_store(base + [current])
+        args = SimpleNamespace(task_id='p2', executor_task='ex1',
+                               repair_packet={'task': 'root'})
+        with mock.patch.object(task_submission_cli, '_check_repair_rca'):
+            with self.assertRaises(LLMToolError) as ctx:
+                task_submission_cli._check_chain_repair_count(
+                    args, store, None, policy, _chain_view(base + [current]))
+        self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
 
 if __name__ == '__main__':

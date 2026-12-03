@@ -11020,12 +11020,16 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
                 current_record = store.get(current_task_id)
             except Exception:
                 current_record = None
+        # A repair packet is written with the first Developer claim, so at this
+        # point it is only in the arguments: a Task launched with one is a
+        # repair, never a PSC original.
         current_is_psc = (
             _is_psc_original(
                 current_task_id, current_record,
                 _claimed_repair_task_ids(all_records), ec2_ids,
             )
-            if current_record is not None and all_records is not None else False
+            if (current_record is not None and all_records is not None and
+                getattr(args, 'repair_packet', None) is None) else False
         )
         if not current_is_psc:
             raise _prelaunch_error('DELEGATE_REPAIR_LIMIT_REACHED',
