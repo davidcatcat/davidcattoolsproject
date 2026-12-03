@@ -8,7 +8,8 @@ object; its callables are bound into the double with MagicMock so the
 Pinned behaviour:
 * known plus configured roles, listed sorted;
 * a configured legacy alias whose new id is already known is not listed
-  twice (the alias is still resolved, and the line carries the new id);
+  twice (the new id is resolved under its own id; the alias is not listed
+  as a separate role);
 * a configured-roles read error still lists the known roles;
 * a resolve error with a valid code shows that code; a missing or invalid
   ``role_config_code`` shows ROLE_CONFIG_INVALID;
@@ -34,12 +35,12 @@ def _code_error(code=None, has_attr=True):
     return exc
 
 
-def _patch_roles(monkey):
+def _patch_roles(monkey=()):
     """Replace roles_cli.role_config with an in-memory double.
 
-    monkey is a tuple of (name, value) pairs for double attributes;
-    resolve_role and configured_roles are Mocks so their keyword arguments
-    can be asserted.
+    monkey is a tuple of (name, value) pairs overriding double attributes;
+    configured_roles and resolve_role are Mocks so their call arguments can
+    be asserted.
     """
     double = MagicMock(name='role_config_double')
     double.KNOWN_ROLES = frozenset({'reviewer', 'writer'})
@@ -79,13 +80,13 @@ class RoleLinesTest(unittest.TestCase):
         self.assertEqual([line.split('\t')[0] for line in lines],
                          ['coder', 'reviewer', 'writer'])
         coder = lines[0].split('\t')
-        self.assertEqual(coder, ('coder', 'p-coder', 'acct-coder',
+        self.assertEqual(coder, ['coder', 'p-coder', 'acct-coder',
                                  'model-coder', 'effort-coder', 'config',
-                                 'explicit'))
-        # configured_roles is called with the home keyword, and resolve_role
-        # with the environ and home keywords.
+                                 'explicit'])
+        # configured_roles is called with the home value, and resolve_role
+        # with the environ and home keyword arguments.
         roles_cli.role_config.configured_roles.assert_called_once_with(
-            home='fake-home')
+            'fake-home')
         roles_cli.role_config.resolve_role.assert_any_call(
             'coder', environ={'HOME': 'x'}, home='fake-home')
         self.assertEqual(len(roles_cli.role_config.resolve_role.mock_calls), 3)
@@ -106,23 +107,26 @@ class RoleLinesTest(unittest.TestCase):
         }
         lines, failed = roles_cli.role_lines(environ=None, home=None)
         self.assertFalse(failed)
-        # The alias resolves (the alias line is produced) but the new id
-        # appears only once: no duplicate writer line.
+        # 'planner' is a legacy alias for the already-known id 'writer': it is
+        # not listed as a second role, and the new id appears exactly once,
+        # resolved under its own id (not under the alias).
         self.assertEqual(len(roles_cli.role_config.resolve_role.mock_calls), 2)
+        listed = [line.split('\t')[0] for line in lines]
+        self.assertNotIn('planner', listed)
+        self.assertEqual(listed.count('writer'), 1)
         writers = [line.split('\t') for line in lines
                    if line.split('\t')[0] == 'writer']
-        self.assertEqual(len(writers), 1)
         self.assertEqual(writers[0],
-                         ('writer', 'p-planner', 'acct-planner',
-                          'model-planner', 'effort-planner', 'config',
-                          'explicit'))
+                         ['writer', 'p-writer', 'acct-writer',
+                          'model-writer', 'effort-writer', 'config',
+                          'explicit'])
         # A configured name that is neither known nor a legacy alias is
         # still listed and resolved.
-        aliases, configured = ('LEGACY_ROLE_ALIASES', {}), (
-            'configured_roles',
-            MagicMock(name='configured_roles', return_value=['coder']))
-        roles_cli.role_config = _patch_roles(
-            (aliases[0], aliases[1]), (configured[0], configured[1]))
+        roles_cli.role_config = _patch_roles((
+            ('LEGACY_ROLE_ALIASES', {}),
+            ('configured_roles', MagicMock(name='configured_roles',
+                                           return_value=['coder'])),
+        ))
         roles_cli.role_config.resolve_role.side_effect = lambda name, **kw: {
             'provider': 'p-' + name}
         lines, failed = roles_cli.role_lines(environ=None, home=None)
@@ -189,6 +193,7 @@ class RoleLinesTest(unittest.TestCase):
 
     def test_empty_or_non_str_field_shows_dash(self):
         roles_cli.role_config = _patch_roles((
+            ('ROUTE_ROLES', {}),
             ('resolve_role', MagicMock(name='resolve_role', return_value={
                 'provider': None,          # falls back; see provider test
                 'account': '',             # empty string -> '-'
@@ -264,7 +269,7 @@ class RunRolesTest(unittest.TestCase):
             '\teffort-writer\tconfig\texplicit\n')
         # run_roles forwards the environ and home keywords to role_lines.
         roles_cli.role_config.configured_roles.assert_called_once_with(
-            home='fake-home')
+            'fake-home')
         roles_cli.role_config.resolve_role.assert_any_call(
             'reviewer', environ={'HOME': 'x'}, home='fake-home')
 
