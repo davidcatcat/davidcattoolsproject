@@ -402,10 +402,11 @@ def run_task_supersede_closure(args, *, store=None, gh_runner=None, stdout=None,
     for task_id in sorted(scan.records):
         record = scan.records[task_id]
         if record.get('pm_session_id') != caller_key:
-            if not _terminal(record) and scan.bound_pr(task_id)[0] is not None:
-                foreign_count += 1
-                if len(foreign) < MAX_FOREIGN_LISTED:
-                    foreign.append(task_id)
+            # Every Task of another session (or of none) is left alone and reported,
+            # whatever its state or bound PR.
+            foreign_count += 1
+            if len(foreign) < MAX_FOREIGN_LISTED:
+                foreign.append(task_id)
             continue
         visited += 1
         verdict, detail = _evaluate(task_id, record, scan, reader)

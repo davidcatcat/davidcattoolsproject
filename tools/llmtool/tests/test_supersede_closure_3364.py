@@ -298,6 +298,26 @@ class SelectionRuleTests(SupersedeBase):
         self.assertEqual(store.writes(), [])
         self.assertEqual(gh.calls, [])
 
+    def test_foreign_session_task_without_bound_pr_is_reported(self):
+        records = {TASK_A: task(TASK_A, pr=None, owner=OTHER_SESSION)}
+        gh = FakeGh(issues={ISSUE: 'CLOSED'})
+        store, report, gh = self.assertNotEnded(records, gh)
+        self.assertEqual(report['visited'], 0)
+        self.assertEqual(report['foreign'], {'count': 1, 'task_ids': [TASK_A]})
+        self.assertEqual(store.writes(), [])
+        self.assertEqual(gh.calls, [])
+
+    def test_terminal_foreign_session_task_is_reported(self):
+        records = {TASK_A: task(TASK_A, owner=OTHER_SESSION,
+                                abandonment={'reason': 'earlier', 'abandoned_at': STAMP,
+                                             'pm_session_id': OTHER_SESSION})}
+        gh = FakeGh(issues={ISSUE: 'CLOSED'})
+        store, report, gh = self.assertNotEnded(records, gh)
+        self.assertEqual(report['visited'], 0)
+        self.assertEqual(report['foreign'], {'count': 1, 'task_ids': [TASK_A]})
+        self.assertEqual(store.writes(), [])
+        self.assertEqual(gh.calls, [])
+
     def test_task_without_session_is_foreign(self):
         record = task(TASK_A)
         del record['pm_session_id']
