@@ -168,6 +168,99 @@ class WaitTests(unittest.TestCase):
                          (ROOT, ROOT, OTHER[:8]))
 
 
+class PmPackTests(unittest.TestCase):
+    """Owner 2026-12-04 「1+2」: the PM's board improvements."""
+
+    def test_lead_skips_a_newer_task_on_a_closed_pr(self):
+        old = record(ROOT, ago=9000, published_pr={"pr": 3352, "head_sha": "d" * 40})
+        new = record(OTHER, ago=300, continues=ROOT,
+                     published_pr={"pr": 3336, "head_sha": "e" * 40})
+        sums = summaries(old, new)
+        steps = {ROOT: "RUN_TASK_COMPLETE", OTHER: "PUBLISH"}
+        cards, _ = cards_for(sums, steps, closed_prs={3336})
+        self.assertEqual((cards[0]["short"], cards[0]["pr"]), (ROOT[:8], 3352))
+        cards, _ = cards_for(sums, steps)
+        self.assertEqual(cards[0]["short"], OTHER[:8])
+
+    def test_repair_stopped_by_quota_waits(self):
+        root = record(ROOT, ago=7200, published_pr={"pr": 77, "head_sha": "d" * 40})
+        child = record(CHILD, ago=100, request=f"REPAIR 1/5 of {ROOT}", developer={
+            "state": "BLOCKED", "provider_profile": "claude", "model": "m",
+            "created_at": stamp(100), "error_code": "CLAUDE_QUOTA_EXHAUSTED",
+            "reported": {"summary": "limit · resets 12:30am (Asia/Taipei)"}})
+        cards, _ = cards_for(summaries(root, child), {ROOT: "REPAIR_REVIEW"})
+        self.assertEqual((cards[0]["column"], cards[0]["wait"], cards[0]["quota"]),
+                         ("repairing", "修復等額度恢復（12:30am (Asia/Taipei)）", True))
+
+    def test_reviewer_version_and_debug_count(self):
+        rec = record(ROOT, published_pr={"pr": 77, "head_sha": "d" * 40},
+                     review_dispatch_claim=[{"version": 1, "account": "claude3", "state": "UNKNOWN"},
+                                            {"version": 4, "account_mode": "CODEX_CLI",
+                                             "state": "COMPLETED"}],
+                     high_debug=[{"status": "RCA_CONFIRMED"}])
+        cards, _ = cards_for(summaries(rec), {ROOT: "RECORD_REVIEW_RESULT"})
+        self.assertEqual((cards[0]["review_by"], cards[0]["review_version"], cards[0]["debugs"]),
+                         ("codex", 4, 1))
+
+    def _card(self, column, step="X", **extra):
+        card = {"id": "t" + column, "column": column, "step": step, "step_text": "s", "wait": "",
+                "running": "", "pr": 5, "last": NOW - 100}
+        card.update(extra)
+        return card
+
+    def test_external_lane_and_ready_to_merge(self):
+        cards = [self._card("merging", ci={"linux": "pass", "mac": "pass"}),
+                 self._card("merging", ci={"linux": "pass", "mac": "skipped"}, id="m2"),
+                 self._card("merging", ci={"docs": "pass", "linux": "skipped", "mac": "skipped"},
+                            id="m3"),
+                 self._card("testing", "RUN_REMOTE_TEST", running="drive"),
+                 self._card("developing", quota=True, wait="等額度恢復（1am）"),
+                 self._card("testing", "PUBLISH", id="t2")]
+        counts = {"merging": 3, "testing": 2, "developing": 1}
+        board.place_external(cards, counts, True)
+        got = [(c["column"], c.get("stage"), c.get("ready", False), c["wait"]) for c in cards]
+        self.assertEqual(got, [
+            ("merging", None, True, "審查 PASS、CI 全綠，可合併"),
+            (board.EXTERNAL, "merging", False, "等 CI：Mac"),
+            ("merging", None, True, "審查 PASS、CI 全綠，可合併"),
+            (board.EXTERNAL, "testing", False, "等 EC2 測試・drive 執行中"),
+            (board.EXTERNAL, "developing", False, "等額度恢復（1am）"),
+            ("testing", None, False, "")])
+        self.assertEqual((counts["merging"], counts["testing"], counts["developing"],
+                          counts[board.EXTERNAL]), (2, 1, 0, 3))
+
+    def test_unknown_ci_moves_nothing(self):
+        cards = [self._card("merging", ci=None)]
+        counts = {"merging": 1}
+        board.place_external(cards, counts, False)
+        self.assertEqual((cards[0]["column"], cards[0].get("ready")), ("merging", None))
+
+    def test_time_in_column(self):
+        card = self._card("reviewing", id="a")
+        since = board.column_since([card], {}, NOW)
+        self.assertEqual((card["column_seconds"], card["since_known"], card["stuck"]),
+                         (100, False, False))
+        card = self._card("reviewing", id="a")
+        since = board.column_since([card], since, NOW + 2000)
+        self.assertEqual((card["column_seconds"], card["stuck"]), (2100, True))
+        card = self._card("merging", id="a")
+        since = board.column_since([card], since, NOW + 2100)
+        self.assertEqual((card["column_seconds"], card["since_known"], card["stuck"]),
+                         (0, True, False))
+        done = self._card("done", id="b", last=NOW - 9000)
+        board.column_since([done], {}, NOW)
+        self.assertFalse(done["stuck"])
+
+    def test_text_lists_the_external_lane(self):
+        payload = {"counts": {board.EXTERNAL: 1}, "cards": [
+            {"short": "aaaa1111", "column": board.EXTERNAL, "step": "RUN_REMOTE_TEST",
+             "wait": "等 EC2 測試", "pr": 5}]}
+        text = board.render_text(payload)
+        self.assertIn("等外部 1", text)
+        self.assertIn("[等外部]", text)
+        self.assertIn("等 EC2 測試", text)
+
+
 class GroupTests(unittest.TestCase):
     def test_repair_task_folds_into_its_root_card(self):
         root = record(ROOT, ago=7200, published_pr={"pr": 77, "head_sha": "d" * 40},

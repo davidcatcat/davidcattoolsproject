@@ -6,6 +6,9 @@
   var board = document.getElementById("board");
   var lane = document.getElementById("blocked-lane");
   var laneEmpty = document.getElementById("blocked-empty");
+  var extLane = document.getElementById("external-lane");
+  var extEmpty = document.getElementById("external-empty");
+  var STAGE = {};      // column key -> title, for 等外部 cards
   var cols = {};
   var cards = {};      // id -> {el, data}
   var first = true;
@@ -91,6 +94,25 @@
     });
     cols.blocked = { list: document.getElementById("col-blocked"),
       count: document.getElementById("count-blocked") };
+    cols.external = { list: document.getElementById("col-external"),
+      count: document.getElementById("count-external") };
+    columns.forEach(function (c) { STAGE[c.key] = c.title; });
+    // 等外部 folds like 已完成; only this page changes.
+    var extFold = document.getElementById("external-fold");
+    var folded = false;
+    try { folded = localStorage.getItem("llmtool-board-external-folded") === "1"; } catch (e) { folded = false; }
+    function setExt(on) {
+      extLane.classList.toggle("folded", on);
+      extFold.textContent = on ? "▸" : "▾";
+      extFold.title = on ? "展開等外部" : "折疊等外部";
+      extFold.setAttribute("aria-expanded", on ? "false" : "true");
+    }
+    setExt(folded);
+    extFold.addEventListener("click", function () {
+      folded = !folded;
+      setExt(folded);
+      try { localStorage.setItem("llmtool-board-external-folded", folded ? "1" : "0"); } catch (e) { /* none */ }
+    });
   }
 
   // ---- one card ----------------------------------------------------------
@@ -131,21 +153,31 @@
       node.title = "GitHub 上開啟中、還沒有任務在做的 Issue";
       return;
     }
+    // PM 2026-12-04: the PR number is the main label; the Task ID is small.
     var top = el("div", "top");
+    if (c.pr) top.appendChild(el("span", "main", "PR #" + c.pr));
+    if (c.issue) top.appendChild(el("span", c.pr ? null : "main", "#" + c.issue));
     top.appendChild(el("span", "id", c.short));
-    if (c.issue) top.appendChild(el("span", null, "#" + c.issue));
-    if (c.pr) top.appendChild(el("span", null, "PR #" + c.pr));
     node.appendChild(top);
     node.appendChild(el("div", "title", c.title));
     var step = c.step_text;
     if (c.wait) step = "⏳ " + c.wait + " · 已等 " + dur(c.waiting_seconds);
     if (c.column === "blocked") step = "⛔ " + c.step_text + "（" + c.step + "）· 已等 " + dur(c.waiting_seconds);
-    node.appendChild(el("div", c.wait && c.column !== "blocked" ? "step wait" : "step", step));
+    node.appendChild(el("div", c.ready ? "step ready" : c.wait && c.column !== "blocked" ? "step wait" : "step", step));
     var chips = el("div", "chips");
+    if (c.stage && STAGE[c.stage]) chips.appendChild(chip("階段 " + STAGE[c.stage], "stage"));
+    if (typeof c.column_seconds === "number" && c.column !== "done") {
+      var here = chip("在此區 " + (c.since_known ? "" : "約 ") + dur(c.column_seconds), c.stuck ? "stuck" : "");
+      here.title = c.since_known ? "這張卡進到這一區的時間" : "白板啟動前就在這一區：從最後一次活動算起";
+      chips.appendChild(here);
+    }
     chips.appendChild(chip(c.route, "route " + c.route));
     chips.appendChild(chip(c.model));
     if (c.repairs) chips.appendChild(chip("修復 " + c.repairs, "warn"));
-    if (c.verdict) chips.appendChild(chip("審查 " + c.verdict, c.verdict === "PASS" ? "ok" : "bad"));
+    if (c.verdict) chips.appendChild(chip("審查 " + (c.review_version ? "v" + c.review_version + "·" +
+      (c.review_by || "UNKNOWN") + " " : "") + c.verdict, c.verdict === "PASS" ? "ok" : "bad"));
+    else if (c.review_version) chips.appendChild(chip("審查 v" + c.review_version + "·" + (c.review_by || "UNKNOWN")));
+    if (c.debugs) chips.appendChild(chip("Debug " + c.debugs, "warn"));
     if (c.ci) chips.appendChild(ciChips(c.ci));
     chips.appendChild(chip("⏱ " + dur(c.work_seconds)));
     node.appendChild(chips);
@@ -158,7 +190,8 @@
   }
   function signature(c) {
     return [c.column, c.step, c.wait, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
-      c.running, Math.floor((c.work_seconds || 0) / 60), Math.floor((c.waiting_seconds || 0) / 60),
+      c.running, c.ready, c.stage, c.stuck, c.since_known, c.review_by, c.review_version, c.debugs,
+      Math.floor((c.column_seconds || 0) / 60), Math.floor((c.work_seconds || 0) / 60), Math.floor((c.waiting_seconds || 0) / 60),
       JSON.stringify(c.ci || null)].join("|");
   }
   function feedback(prev, c) {
@@ -298,6 +331,11 @@
     lane.hidden = false;
     lane.classList.toggle("clear", clear);
     laneEmpty.hidden = !clear;
+    var extClear = Number(cols.external.count.textContent) === 0;
+    extEmpty.hidden = !extClear;
+    extEmpty.textContent = perCol.external.length
+      ? "目前的篩選條件下沒有在等外部的工作（全部共 " + perCol.external.length + " 張）"
+      : "目前沒有在等外部的工作";
     laneEmpty.textContent = perCol.blocked.length
       ? "✓ 目前的篩選條件下沒有阻塞（全部共 " + perCol.blocked.length + " 張）"
       : "✓ 目前沒有阻塞：沒有需要 PM 或 Owner 出手的工作";
@@ -415,9 +453,15 @@
       box.appendChild(link);
       return;
     }
-    var col = (data.columns.filter(function (x) { return x.key === c.column; })[0] || { title: "阻塞" }).title;
+    var col = c.column === "external" ? "等外部" : (data.columns.filter(function (x) {
+      return x.key === c.column; })[0] || { title: "阻塞" }).title;
     row("欄位", col);
     row("下一步", c.step_text + "（" + c.step + "）");
+    if (c.stage) row("階段", STAGE[c.stage] || c.stage);
+    if (typeof c.column_seconds === "number")
+      row("在此區", (c.since_known ? "" : "約 ") + dur(c.column_seconds) + (c.stuck ? "（超過 30 分鐘）" : ""));
+    row("審查者", c.review_version ? "v" + c.review_version + " · " + (c.review_by || "UNKNOWN") : "尚無");
+    row("Debug 次數", String(c.debugs || 0));
     row("Task", c.lead || c.id);
     if (c.lead && c.lead !== c.id) row("最早任務", c.id + "（接續或修復自此）");
     row("Issue", c.issue ? "#" + c.issue : "UNKNOWN");
