@@ -145,7 +145,7 @@ class SilenceBrokenPipeNoLeakTest(unittest.TestCase):
         self.assertEqual(opened[0].args, (os.devnull, os.O_WRONLY),
                          'the temporary sink is not opened on devnull')
         sink_fd = opened[0].args[0]
-        self.assertEqual(closed, [call(sink_fd)],
+        self.assertEqual(closed, [mock.call(sink_fd)],
                          'the temporary devnull sink was not closed')
 
     def test_no_file_descriptor_is_leaked_for_a_quiet_exit(self):
