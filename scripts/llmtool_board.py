@@ -14,6 +14,7 @@ Where a fact cannot be read, the card says UNKNOWN; no state is guessed.
 
     python3 scripts/llmtool_board.py            # prints the local URL
     python3 scripts/llmtool_board.py --once     # one JSON snapshot, then exit
+    python3 scripts/llmtool_board.py --text     # one short text table (for the PM terminal)
 """
 from __future__ import annotations
 
@@ -650,6 +651,63 @@ class Board:
 
 
 # ---------------------------------------------------------------------------
+# Text snapshot: the same board as a short table, for a terminal reader (PM)
+# ---------------------------------------------------------------------------
+
+def _span(seconds) -> str:
+    if not isinstance(seconds, (int, float)):
+        return UNKNOWN
+    minutes = int(seconds // 60)
+    if minutes < 60:
+        return f"{minutes}m"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 48:
+        return f"{hours}h{minutes:02d}m"
+    return f"{hours // 24}d{hours % 24:02d}h"
+
+
+def render_text(payload: dict, *, with_done: bool = False) -> str:
+    """One line per card, blocked first, then the columns in board order.
+
+    Finished cards are only counted unless ``with_done``. Every value comes
+    from the JSON payload; a missing one prints as UNKNOWN or "-".
+    """
+    titles = dict(COLUMNS)
+    titles[BLOCKED] = "阻塞"
+    counts = payload.get("counts") or {}
+    lines = [f"llmtool 任務白板（唯讀快照）{payload.get('generated_at', UNKNOWN)}"]
+    order = [BLOCKED] + [key for key, _ in COLUMNS]
+    lines.append(" · ".join(f"{titles[key]} {counts.get(key, 0)}" for key in order)
+                 + f" · 未顯示的舊工作 {counts.get('hidden_old', 0)}")
+    for problem in payload.get("problems") or []:
+        lines.append(f"問題：{problem}")
+    cards = payload.get("cards") or []
+    for key in order:
+        if key == "done" and not with_done:
+            continue
+        shown = [card for card in cards if card.get("column") == key]
+        if not shown:
+            continue
+        lines.append("")
+        lines.append(f"[{titles[key]}]")
+        for card in shown:
+            parts = [str(card.get("short") or UNKNOWN), str(card.get("step") or UNKNOWN)]
+            if key == BLOCKED:
+                parts.append(f"已等 {_span(card.get('waiting_seconds'))}")
+            if card.get("running"):
+                parts.append(f"執行中:{card['running']}")
+            parts.append(f"{card.get('route') or UNKNOWN}/{card.get('model') or UNKNOWN}")
+            parts.append(f"PR #{card['pr']}" if card.get("pr") else "PR -")
+            if card.get("repairs"):
+                parts.append(f"修復 {card['repairs']}")
+            parts.append(f"工時 {_span(card.get('work_seconds'))}")
+            title = str(card.get("title") or "")
+            parts.append(title if len(title) <= 60 else title[:59] + "…")
+            lines.append("  " + "  ".join(parts))
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
 # HTTP: the monitor's loopback StateServer, with the board's static files
 # ---------------------------------------------------------------------------
 
@@ -710,6 +768,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--done-hours", type=float, default=24.0,
                         help="show finished work for this many hours (default 24)")
     parser.add_argument("--once", action="store_true", help="print one JSON snapshot and exit")
+    parser.add_argument("--text", action="store_true",
+                        help="print one short text table and exit (finished work counted only)")
+    parser.add_argument("--all", action="store_true", help="with --text, also list finished work")
     parser.add_argument("--open", action="store_true", help="open the page in the browser")
     args = parser.parse_args(argv)
     if not 2 <= args.interval <= 60:
@@ -720,6 +781,9 @@ def main(argv: list[str] | None = None) -> int:
                   done_hours=args.done_hours)
     if args.once:
         sys.stdout.write(board.refresh().decode("utf-8") + "\n")
+        return 0
+    if args.text:
+        sys.stdout.write(render_text(json.loads(board.refresh()), with_done=args.all))
         return 0
     server, url = make_board_server(board.get_bytes, args.port)
     stop = threading.Event()
