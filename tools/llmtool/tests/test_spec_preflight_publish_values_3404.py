@@ -275,6 +275,116 @@ class PublishTimeValueTests(unittest.TestCase):
                 self.assertEqual(spec_preflight.check(spec), [])
                 self.assertEqual(self.run_main(spec), (0, OK))
 
+    def test_line_wrapped_and_coordinated_requests_fail(self):
+        cases = (
+            dict(
+                BASE_SPEC,
+                goal="Compute the\nAGENTS.md hash",
+            ),
+            dict(
+                BASE_SPEC,
+                goal="Compute the\r\nCLAUDE.md digest",
+                write=["CLAUDE.md"],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Update the\nguidance-drift.json sha256."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Refresh the\r\nAGENTS.md hash."],
+            ),
+            dict(
+                BASE_SPEC,
+                goal="Compute and verify the AGENTS.md hash",
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Compute and verify the AGENTS.md hash"],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Compute, verify, and record the CLAUDE.md digest."],
+                write=["CLAUDE.md"],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Update and check the guidance-drift.json sha256."],
+            ),
+            dict(
+                BASE_SPEC,
+                goal="Compute and then verify\nthe AGENTS.md hash.",
+            ),
+        )
+        for spec in cases:
+            with self.subTest(goal=spec["goal"], acceptance=spec["acceptance"]):
+                self.assertEqual(
+                    spec_preflight.check_publish_time_value_requested(spec),
+                    ["publish_time_value_requested"],
+                )
+                self.assertEqual(spec_preflight.check(spec), ["publish_time_value_requested"])
+                self.assertEqual(self.run_main(spec), (1, FAIL))
+
+    def test_line_wrapped_coordinated_and_boundary_negatives_pass(self):
+        cases = (
+            dict(
+                BASE_SPEC,
+                goal="Do not compute\nthe AGENTS.md hash.",
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Do not compute\r\nthe CLAUDE.md digest."],
+                write=["CLAUDE.md"],
+            ),
+            dict(
+                BASE_SPEC,
+                goal="Do not compute and verify the AGENTS.md hash.",
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Do not verify and compute the AGENTS.md hash."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Never check, verify, or update the CLAUDE.md digest."],
+                write=["CLAUDE.md"],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Verify and check the AGENTS.md hash."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Update the test fixture and verify the AGENTS.md hash."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Update AGENTS.md wording and verify the AGENTS.md hash."],
+            ),
+            dict(
+                BASE_SPEC,
+                goal="Compute the",
+                acceptance=["AGENTS.md hash"],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Compute the", "AGENTS.md hash"],
+            ),
+            dict(
+                BASE_SPEC,
+                goal="Compute the. AGENTS.md hash",
+            ),
+            dict(
+                BASE_SPEC,
+                goal="Compute the; AGENTS.md hash",
+            ),
+        )
+        for spec in cases:
+            with self.subTest(goal=spec["goal"], acceptance=spec["acceptance"]):
+                self.assertEqual(spec_preflight.check_publish_time_value_requested(spec), [])
+                self.assertEqual(spec_preflight.check(spec), [])
+                self.assertEqual(self.run_main(spec), (0, OK))
+
     def test_module_docstring_states_the_detection_rule(self):
         docstring = spec_preflight.__doc__ or ""
         self.assertIn("publish_time_value_requested", docstring)

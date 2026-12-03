@@ -321,8 +321,8 @@ _PUBLISH_VALUE_NEGATION = re.compile(
     r"|should\s+not|shouldn't|will\s+not|won't|cannot|can't|not\s+to|without)\s+"
     r"(?:(?:also|ever|manually|directly)\s+)?"
     r"(?:"
-    + _PUBLISH_VALUE_VERB_STEMS
-    + r"(?:\s*,\s*(?:(?:or|and|nor)\s+)?|\s+(?:or|and|nor)\s+)"
+    r"(?!not\b|the\b|a\b|an\b)[a-z]+(?:-[a-z]+)*"
+    r"(?:\s*,\s*(?:(?:or|and|nor)\s+)?|\s+(?:or|and|nor)\s+)"
     r")*$",
     re.IGNORECASE,
 )
@@ -368,8 +368,18 @@ _PUBLISH_VALUE_TARGET_HASH = re.compile(
     re.IGNORECASE,
 )
 
+_PUBLISH_VALUE_COORD_CONJ = r"(?:and\s+then|and|or|then)"
+_PUBLISH_VALUE_COORD_VERB = r"(?!not\b|the\b|a\b|an\b)[a-z]+(?:-[a-z]+)*"
+_PUBLISH_VALUE_COORD_CHAIN = (
+    r"(?:"
+    rf"(?:\s*,\s*(?:{_PUBLISH_VALUE_COORD_CONJ}\s+)?|\s+{_PUBLISH_VALUE_COORD_CONJ}\s+)"
+    r"(?:(?:also|manually|automatically|directly)\s+)?"
+    rf"{_PUBLISH_VALUE_COORD_VERB}"
+    r")*"
+)
+
 _PUBLISH_VALUE_ACTIVE_GAP = re.compile(
-    rf"^\s*{_PUBLISH_VALUE_MODIFIERS}$",
+    rf"^{_PUBLISH_VALUE_COORD_CHAIN}\s*{_PUBLISH_VALUE_MODIFIERS}$",
     re.IGNORECASE,
 )
 
@@ -382,7 +392,7 @@ _PUBLISH_VALUE_PASSIVE_AUX = re.compile(
     re.IGNORECASE,
 )
 
-_SENTENCE_SPLIT = re.compile(r"(?:\.(?=\s|$)|[;\n]+)")
+_SENTENCE_SPLIT = re.compile(r"(?:\.(?=\s|$)|;+)")
 
 
 def _is_target_hash_requested(sentence: str, match: re.Match[str]) -> bool:
