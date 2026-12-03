@@ -311,7 +311,9 @@ class RecordStepTests(unittest.TestCase):
                 self.assertTrue(self.needs(repair, {CHILD: child}))
 
     def test_more_than_one_claim_on_one_head_is_shown(self):
-        record = _record(review_dispatch_claim=[_claim(version=1), _claim(version=2)],
+        # #3419: claims with distinct versions have one current claim, as in decide;
+        # two claims sharing the deciding version stay ambiguous.
+        record = _record(review_dispatch_claim=[_claim(version=2), _claim(version=2)],
                          completion_events=[_event(version=2)])
         self.assertEqual(self.step(record), 'REVIEW_CLAIMS_AMBIGUOUS')
         self.assertTrue(self.needs(record))
