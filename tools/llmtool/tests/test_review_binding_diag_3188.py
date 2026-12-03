@@ -47,7 +47,16 @@ def _differing(*names):
 
 def _expected(*, present, prefix, well_formed, differs=()):
     return {'binding_line_present': present, 'prefix_lines': prefix,
-            'well_formed_lines': well_formed, 'differs': list(differs)}
+            'well_formed_lines': well_formed, 'differs': list(differs),
+            'reply_is_json_envelope': False, 'reply_envelope_prefix_lines': 0,
+            'reply_envelope_well_formed_lines': 0}
+
+
+def _envelope(expected):
+    """The same diagnosis when the full reply is the parsed JSON envelope."""
+    return dict(expected, reply_is_json_envelope=True,
+                reply_envelope_prefix_lines=expected['prefix_lines'],
+                reply_envelope_well_formed_lines=expected['well_formed_lines'])
 
 
 # (name, binding lines, expected diagnosis)
@@ -99,7 +108,9 @@ def _assert_content_free(test, diagnostic):
     for value in (*WRONG.values(), TASK, RUN, CONTRACT, HEAD, 'LLMTOOL'):
         test.assertNotIn(value, text)
     test.assertEqual(set(diagnostic), {
-        'binding_line_present', 'prefix_lines', 'well_formed_lines', 'differs'})
+        'binding_line_present', 'prefix_lines', 'well_formed_lines', 'differs',
+        'reply_is_json_envelope', 'reply_envelope_prefix_lines',
+        'reply_envelope_well_formed_lines'})
 
 
 class BindingDiagnosisTests(unittest.TestCase):
@@ -136,12 +147,29 @@ class BindingDiagnosisTests(unittest.TestCase):
             dict(good, binding_line_present=1),
             dict(good, prefix_lines=True),
             dict(good, well_formed_lines='1'),
+            dict(good, reply_is_json_envelope='yes'),
+            dict(good, reply_envelope_prefix_lines=True),
+            dict(good, reply_envelope_well_formed_lines='1'),
         ]
         for value in bad_values:
             with self.subTest(value=value):
                 self.assertIsNone(review_dispatch._clean_binding_diagnostic(value))
         cleaned = review_dispatch._clean_binding_diagnostic(dict(good, extra=NOTE))
         self.assertNotIn('extra', cleaned)
+
+    def test_clean_binding_diagnostic_keeps_the_envelope_facts(self):
+        good = dict(_expected(present=True, prefix=1, well_formed=1, differs=('head',)),
+                    reply_is_json_envelope=True, reply_envelope_prefix_lines=2,
+                    reply_envelope_well_formed_lines=1)
+        self.assertEqual(review_dispatch._clean_binding_diagnostic(good), good)
+
+    def test_a_3188_diagnosis_without_envelope_keys_is_still_cleaned(self):
+        old = {'binding_line_present': True, 'prefix_lines': 1,
+               'well_formed_lines': 1, 'differs': ['head', 'task']}
+        self.assertEqual(
+            review_dispatch._clean_binding_diagnostic(old),
+            {'binding_line_present': True, 'prefix_lines': 1,
+             'well_formed_lines': 1, 'differs': ['task', 'head']})
 
 
 class ParserDiagnosisTests(unittest.TestCase):
@@ -170,7 +198,7 @@ class ParserDiagnosisTests(unittest.TestCase):
             with self.subTest(case=name):
                 exc = self._codex_refusal(_review_text(lines))
                 self.assertEqual(exc.review_failure_reason, 'REVIEW_BINDING_LINE_MISSING')
-                self.assertEqual(exc.review_binding_diagnostic, expected)
+                self.assertEqual(exc.review_binding_diagnostic, _envelope(expected))
                 for value in (*WRONG.values(), NOTE):
                     self.assertNotIn(value, str(exc))
 
@@ -179,7 +207,7 @@ class ParserDiagnosisTests(unittest.TestCase):
             with self.subTest(case=name):
                 exc = self._agy_refusal(_review_text(lines, actor='AGY'))
                 self.assertEqual(exc.review_failure_reason, 'REVIEW_BINDING_LINE_MISSING')
-                self.assertEqual(exc.review_binding_diagnostic, expected)
+                self.assertEqual(exc.review_binding_diagnostic, _envelope(expected))
                 for value in (*WRONG.values(), NOTE):
                     self.assertNotIn(value, str(exc))
 
@@ -251,7 +279,7 @@ class ReceiptDiagnosisTests(unittest.TestCase):
     def test_receipt_holds_the_diagnosis_for_no_binding_line(self):
         _exc, receipt, text, _run, _digest = self._receipt_for([])
         self.assertEqual(receipt['binding_diagnostic'],
-                         _expected(present=False, prefix=0, well_formed=0))
+                         _envelope(_expected(present=False, prefix=0, well_formed=0)))
         self.assertIs(receipt['not_a_verdict'], True)
         self.assertNotIn(NOTE, text)
 
@@ -266,7 +294,8 @@ class ReceiptDiagnosisTests(unittest.TestCase):
                     self._lines(run_id, digest, name))
                 self.assertEqual(
                     receipt['binding_diagnostic'],
-                    _expected(present=True, prefix=1, well_formed=1, differs=(name,)))
+                    _envelope(_expected(present=True, prefix=1, well_formed=1,
+                                        differs=(name,))))
                 self.assertNotIn(WRONG[name], text)
                 self.assertNotIn(NOTE, text)
 
@@ -277,7 +306,8 @@ class ReceiptDiagnosisTests(unittest.TestCase):
             self._lines(run_id, digest, 'run', 'head'))
         self.assertEqual(
             receipt['binding_diagnostic'],
-            _expected(present=True, prefix=1, well_formed=1, differs=('run', 'head')))
+            _envelope(_expected(present=True, prefix=1, well_formed=1,
+                                differs=('run', 'head'))))
         for value in WRONG.values():
             self.assertNotIn(value, text)
         self.assertNotIn(NOTE, text)
@@ -325,7 +355,8 @@ class ReceiptDiagnosisTests(unittest.TestCase):
         text = Path(path).read_text(encoding='utf-8')
         self.assertEqual(
             json.loads(text)['binding_diagnostic'],
-            _expected(present=True, prefix=1, well_formed=1, differs=('contract',)))
+            _envelope(_expected(present=True, prefix=1, well_formed=1,
+                                differs=('contract',))))
         self.assertNotIn(WRONG['contract'], text)
         self.assertNotIn(NOTE, text)
 
@@ -394,6 +425,14 @@ class ReceiptCompatibilityTests(unittest.TestCase):
         self.assertFalse(review_dispatch.mark_refusal_rerun(
             store=self.store, task_id=TASK, claim=self.claim,
             contract_digest=CONTRACT, rerun_version=3))
+
+    def test_a_3188_receipt_without_envelope_keys_is_still_read(self):
+        old = {'binding_line_present': True, 'prefix_lines': 1,
+               'well_formed_lines': 1, 'differs': ['head']}
+        self._write(binding_diagnostic=old)
+        record = review_dispatch.read_refusal_receipt(
+            store=self.store, task_id=TASK, claim=self.claim)
+        self.assertEqual(record['binding_diagnostic'], old)
 
     def test_the_old_format_receipt_still_allows_the_automatic_re_run(self):
         self._write()
