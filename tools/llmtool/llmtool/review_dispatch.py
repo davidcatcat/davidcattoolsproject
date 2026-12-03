@@ -18,7 +18,7 @@ import tempfile
 import time
 
 from .errors import LLMToolError
-from . import developer_routes, github_identity, repair_policy, role_config, skill_manifest, task_completion, worker_dispatch
+from . import developer_routes, github_identity, repair_policy, role_config, skill_manifest, task_completion, worker_availability, worker_dispatch
 from .resource_locator import (AMBIGUOUS_RESOURCE_CODE, ResourceLocatorError,
                                locate_resource, script_candidate_dirs)
 
@@ -84,6 +84,7 @@ _PRE_START_DISPATCH_CODES = frozenset((
     'REVIEWER_RUNTIME_UNAVAILABLE', 'REVIEWER_PROMPT_TOO_LARGE',
     'REVIEWER_GITHUB_LOGIN_UNAVAILABLE', 'REVIEWER_GITHUB_LOGIN_MISMATCH',
     'REVIEWER_NOT_ALLOWED', 'OWNER_PAUSED', 'OWNER_ASSIGNMENT_REQUIRED',
+    'WORKER_QUOTA_UNAVAILABLE',
     'REVIEW_PROMPT_PR_HEAD_MISMATCH', 'REVIEW_PROMPT_PR_UNAVAILABLE',
     'REVIEW_PROMPT_D6_UNAVAILABLE', 'REVIEW_PROMPT_EXECUTOR_DIRTY',
     'REVIEW_PROMPT_EXECUTOR_HEAD_MISMATCH', 'REVIEW_PROMPT_BINDING_MISSING'))
@@ -323,12 +324,12 @@ def _formal_reviewer_order():
     return repair_policy.formal_reviewer_order()
 
 
-def _mapped_reviewer(task, family):
+def _mapped_reviewer(task, family, *, store=None):
     """#1019: the eligible Reviewer policy.json maps to this Developer route.
 
     None when the route has no mapping or its Reviewer is same-family or not
-    allowed; the caller then makes its normal implicit selection. agy-reviewer
-    is explicit-only, so a mapping never selects it.
+    allowed (or quota-blocked); the caller then makes its normal implicit
+    selection. agy-reviewer is explicit-only, so a mapping never selects it.
     """
     developer = task.get('developer')
     # A stored record may still carry a retired worker id (#1502 WP-E).
@@ -336,7 +337,8 @@ def _mapped_reviewer(task, family):
     reviewer_key = repair_policy.formal_reviewer_by_author_route().get(route)
     if (reviewer_key is None or reviewer_key == 'agy-reviewer' or
             _reviewer_family(reviewer_key) == family or
-            not _policy(task, reviewer_key).allowed):
+            not _policy(task, reviewer_key).allowed or
+            (store is not None and worker_availability.fresh_quota_fail(store, reviewer_key))):
         return None
     return reviewer_key
 
@@ -357,14 +359,14 @@ def _spread_reviewer(task, candidates):
     return eligible[number % len(eligible)] if eligible else None
 
 
-def _select_reviewer(task, requested=None):
+def _select_reviewer(task, requested=None, *, store=None):
     """Choose the implicit or explicit Reviewer and enforce family separation."""
     developer = task.get('developer') if type(task) is dict else None
     family = task_completion._reviewer_author_family(developer)
     if family is None:
         _refuse('REVIEWER_FAMILY_UNSUPPORTED')
     if requested is None:
-        mapped = _mapped_reviewer(task, family)
+        mapped = _mapped_reviewer(task, family, store=store)
         if mapped is not None:
             return mapped
         order = _formal_reviewer_order()
@@ -374,11 +376,24 @@ def _select_reviewer(task, requested=None):
             # it is never an implicit candidate even when the order lists it.
             # If none qualifies, the existing Reviewer refusal applies; no key
             # outside the order is chosen.
-            chosen = _spread_reviewer(task, (
-                key for key in order
-                if key != 'agy-reviewer' and _reviewer_family(key) != family and
-                _policy(task, key).allowed))
+            quota_blocked = False
+
+            def _eligible_in_order():
+                nonlocal quota_blocked
+                for key in order:
+                    if key == 'agy-reviewer' or _reviewer_family(key) == family:
+                        continue
+                    if not _policy(task, key).allowed:
+                        continue
+                    if store is not None and worker_availability.fresh_quota_fail(store, key):
+                        quota_blocked = True
+                        continue
+                    yield key
+
+            chosen = _spread_reviewer(task, _eligible_in_order())
             if chosen is None:
+                if quota_blocked:
+                    _refuse(worker_availability.REFUSAL_CODE)
                 _refuse('REVIEWER_NOT_ALLOWED')
             return chosen
     reviewer_key = requested
@@ -392,6 +407,8 @@ def _select_reviewer(task, requested=None):
     policy = _policy(task, reviewer_key)
     if not policy.allowed:
         _refuse('REVIEWER_NOT_ALLOWED')
+    if store is not None and worker_availability.fresh_quota_fail(store, reviewer_key):
+        _refuse(worker_availability.REFUSAL_CODE)
     return reviewer_key
 
 
@@ -438,7 +455,7 @@ def _preflight(store, task_id, executor_task, pr_number, version, *, task=None,
         _refuse('CLAUDE_TASK_ABANDONED')
     # Reviewer family/dispatch refusals precede binding, D6, and PR checks;
     # dispatch-policy details are intentionally normalized to REVIEWER_NOT_ALLOWED.
-    reviewer_key = _select_reviewer(task, reviewer)
+    reviewer_key = _select_reviewer(task, reviewer, store=store)
     binding = task.get('task_binding')
     try:
         task_completion.validate_task_binding(
@@ -1759,6 +1776,21 @@ def _dispatch_agy(*, reviewer_root, prompt, task, head, version=1,
     return parsed
 
 
+def _claude_launch_quota_refusal(stdout, stderr):
+    """True when a pre-session Claude Reviewer launch output names a quota/limit."""
+    from .developer_routes.claude import _QUOTA as _CLAUDE_QUOTA
+    for raw in (stdout, stderr):
+        if type(raw) is bytes:
+            text = raw[:_NONZERO_SCAN_BYTES].decode('utf-8', 'replace')
+        elif type(raw) is str:
+            text = raw[:_NONZERO_SCAN_BYTES]
+        else:
+            continue
+        if _CLAUDE_QUOTA.search(text) or _QUOTA_OR_USAGE_LIMIT_RE.search(text):
+            return True
+    return False
+
+
 def _dispatch(*, task_id, prompt, repo_root, env, model,
               authorization_task_id=None, owner_assignment_ref=None):
     # #1502 WP-E R1: the admitted model is passed explicitly; the bridge checks it again.
@@ -1785,7 +1817,10 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
     try:
         receipt = json.loads(result.stdout.decode('utf-8'))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        raise RuntimeError('REVIEWER_DISPATCH_UNKNOWN') from None
+        error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+        if _claude_launch_quota_refusal(result.stdout, result.stderr):
+            error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
+        raise error from None
     if (type(receipt) is dict and receipt.get('result') == 'REJECTED' and
             receipt.get('reason') in ('OWNER_ASSIGNMENT_REQUIRED', 'OWNER_PAUSED')):
         error = RuntimeError('REVIEWER_DISPATCH_REJECTED')
@@ -1793,14 +1828,26 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
         raise error
     if (type(receipt) is dict and receipt.get('result') == 'NOT_DELIVERED' and
             receipt.get('reason') in ('SESSION_NOT_STARTED', 'PROMPT_NOT_DELIVERED')):
+        session_id = receipt.get('actual_session_id')
+        has_session = type(session_id) is str and bool(session_id)
+        if not has_session and _claude_launch_quota_refusal(result.stdout, result.stderr):
+            error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+            error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
+            raise error
         error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
         error.review_failure_reason = receipt['reason']
-        session_id = receipt.get('actual_session_id')
-        if type(session_id) is str and session_id:
+        if has_session:
             error.native_session_id = session_id
         raise error
     if result.returncode or type(receipt) is not dict or receipt.get('result') != 'DELIVERED':
-        raise RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+        error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+        session_id = receipt.get('actual_session_id') if type(receipt) is dict else None
+        has_session = type(session_id) is str and bool(session_id)
+        if not has_session and (
+                (type(receipt) is dict and receipt.get('reason') == 'QUOTA_OR_USAGE_LIMIT') or
+                _claude_launch_quota_refusal(result.stdout, result.stderr)):
+            error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
+        raise error
     session_id = receipt.get('actual_session_id')
     if type(session_id) is not str or not session_id:
         raise RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
@@ -2756,6 +2803,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
     gate = _policy(task, reviewer_key)
     if not gate.allowed:
         _refuse('REVIEWER_NOT_ALLOWED')
+    if worker_availability.fresh_quota_fail(store, reviewer_key):
+        _refuse(worker_availability.REFUSAL_CODE)
     stored_claims = task.get('review_dispatch_claim')
     claims = ([stored_claims] if type(stored_claims) is dict else
               list(stored_claims) if type(stored_claims) is list else [])
@@ -2894,6 +2943,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
         gate = _policy(task, reviewer_key)
         if not gate.allowed:
             _refuse(gate.reason_code)
+        if worker_availability.fresh_quota_fail(store, reviewer_key):
+            _refuse(worker_availability.REFUSAL_CODE)
         github_login = _resolve_github_login()
         create(task_id=reviewer_task, base_sha=head, repo_root=repo_root,
                executor_task=executor_task, github_login=github_login,
@@ -2931,6 +2982,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
         gate = _policy(task, reviewer_key)
         if not gate.allowed:
             _refuse(gate.reason_code)
+        if worker_availability.fresh_quota_fail(store, reviewer_key):
+            _refuse(worker_availability.REFUSAL_CODE)
         env = os.environ.copy()
         if config_dir:
             env['CLAUDE_CONFIG_DIR'] = config_dir
@@ -3062,6 +3115,14 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             claim_updated = True
         except Exception:
             pass
+        if (reviewer_key == 'claude-reviewer' and
+                unknown.get('unknown_reason') == 'QUOTA_OR_USAGE_LIMIT'):
+            try:
+                worker_availability.observe_reviewer(
+                    store, reviewer_key, task_id=task_id,
+                    reviewer_task=reviewer_task, reason='QUOTA_OR_USAGE_LIMIT')
+            except Exception:
+                pass
         if claim_updated and reason in REVIEW_FAILURE_REASONS:
             raw_excerpt = getattr(exc, 'review_excerpt', None)
             reply_diagnostic = getattr(exc, 'review_reply_diagnostic', None)
