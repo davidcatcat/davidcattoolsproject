@@ -298,6 +298,34 @@ def _related(record, read_child):
     return {'events': list(events), 'repair_claims': repair_claims}
 
 
+_AMBIGUOUS = object()
+
+
+def _current_review_claim(record, reviews, number, head):
+    """#3419: the review claim ``decide`` judges at this head, else None or _AMBIGUOUS.
+
+    ``reviews`` are the non-ruling claims at the published PR and head. One claim
+    is the current one. With several, ``task_advance._head_review_claim`` (the
+    rule ``decide`` applies: highest version) picks it, and it must be the only
+    claim with that version. A claim without a readable integer version, or two
+    claims sharing the deciding version, are ambiguous: fail closed.
+    """
+    from . import task_advance
+
+    if not reviews:
+        return None
+    if len(reviews) == 1:
+        return reviews[0]
+    versions = [task_advance._claim_version(claim) for claim in reviews]
+    if any(version is None for version in versions):
+        return _AMBIGUOUS
+    chosen = task_advance._head_review_claim(record, number, head)
+    version = task_advance._claim_version(chosen)
+    if version is None or versions.count(version) != 1:
+        return _AMBIGUOUS
+    return chosen
+
+
 def _claim_step(record, related, d6, pr):
     """The step named by a claim this module cannot trust at the published head, else None."""
     from . import task_advance
@@ -313,13 +341,15 @@ def _claim_step(record, related, d6, pr):
     if any(type(claim.get('state')) is not str or
            claim['state'] not in _REVIEW_CLAIM_STATES for claim in reviews):
         return STEP_REVIEW_CLAIM_STATE_UNKNOWN
-    if len(reviews) > 1:
+    current = _current_review_claim(record, reviews, pr['number'], head)
+    if current is _AMBIGUOUS:
         return STEP_REVIEW_CLAIMS_AMBIGUOUS
-    # A claim still waiting on a Reviewer, or one that ended without a verdict
-    # (UNKNOWN, or with a stored refusal), is never an automatic step: ``decide``
-    # may name RUN_REMOTE_TEST for such a head, which would hide it.
-    if any(claim['state'] in ('CLAIMED', 'UNKNOWN') or
-           claim.get('failure_reason') is not None for claim in reviews):
+    # The claim ``decide`` judges (#3419) still waiting on a Reviewer, or one that
+    # ended without a verdict (UNKNOWN, or with a stored refusal), is never an
+    # automatic step: ``decide`` may name RUN_REMOTE_TEST for such a head, which
+    # would hide it. An older claim at the head does not decide this.
+    if current is not None and (current['state'] in ('CLAIMED', 'UNKNOWN') or
+                                current.get('failure_reason') is not None):
         return STEP_REVIEW_CLAIM_REFUSED
     repairs = [claim for claim in related['repair_claims'] if claim.get('head_sha') == head]
     if repairs:
