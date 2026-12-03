@@ -506,6 +506,13 @@ class MergeClosureCommandTests(MergeClosureBase):
         with self.assertRaises(SystemExit), patch('sys.stderr', new_callable=io.StringIO):
             parser.parse_args(['merge-closure', 'f' * 32])
 
+    def test_command_is_in_the_task_action_table_without_fresh_source(self):
+        from llmtool.cli import TASK_ACTIONS
+        self.assertEqual(TASK_ACTIONS['merge-closure'],
+                         ('run_task_merge_closure', False))
+        self.assertTrue(callable(getattr(cli, 'run_task_merge_closure')))
+        self.assertEqual(list(TASK_ACTIONS), sorted(TASK_ACTIONS))
+
     def test_merged_task_without_related_tasks_changes_nothing(self):
         plain = self.mk(merge_attempt=merged_attempt())
         code, out = self.run_command(plain['task_id'])
