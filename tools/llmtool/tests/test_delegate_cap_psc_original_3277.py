@@ -5,7 +5,7 @@ from unittest import mock
 
 from llmtool import repair_policy, task_submission_cli
 from llmtool.task_store import LLMToolError
-from tests.test_task_delegate_repair_cap import _Store, _chain_store
+from test_task_delegate_repair_cap import _Store, _chain_store
 
 
 def _make_run(task_id, *, executor_task='ex1', continues=None, created_at='2026-12-01T00:00:00Z',
