@@ -119,7 +119,10 @@ FIELDS = _FIELDS_V2_ROUTE_COMPLETION | frozenset((
     'published_pr', 'repair_cap_override', 'publish_operations',
     'review_exception', 'lineage', 'review_disputes', 'waiting', 'continues',
     'file_ops', 'file_ops_evidence', 'file_ops_reservation',
-    'start_failures', 'repair_packet', 'read_scope_advice', 'issue'))
+    'start_failures', 'repair_packet', 'read_scope_advice', 'issue', 'merged_into'))
+# #3308: optional marker on a Task whose work went into another Task's merged PR.
+_MERGED_INTO_FIELDS = frozenset(('task_id', 'pr'))
+MAX_MERGED_INTO_PR = 9999999
 # #2188 design section 3: the append-only archive of failed Claude starts.
 MAX_START_FAILURES = 2
 _START_FAILURE_ENTRY_FIELDS = frozenset((
@@ -2807,6 +2810,19 @@ def _validate_start_failures(record):
         retry_ids.add(item['retry_assignment_id'])
 
 
+def valid_merged_into(value, *, task_id=None):
+    """#3308: True for {'task_id': 32 hex, 'pr': 1..MAX_MERGED_INTO_PR}, never the Task itself.
+
+    The marker names the merged Task whose PR carried this Task's work. It is
+    not a merge event of this Task: derive_state reads it as COMPLETED, while
+    the merge-evidence readers (recorded_github_merge, a MERGED merge_attempt)
+    never see it.
+    """
+    return (type(value) is dict and set(value) == _MERGED_INTO_FIELDS and
+            _hex32(value['task_id']) and value['task_id'] != task_id and
+            type(value['pr']) is int and 1 <= value['pr'] <= MAX_MERGED_INTO_PR)
+
+
 def _validate_repair_packet_text(value):
     """#2188 design section 4: the stored text is canonical(P) of a valid packet P."""
     if (type(value) is not str or not value.isascii() or
@@ -2875,6 +2891,11 @@ def _validate(record, *, strict=True, repository_pattern=None):
         keys.discard('issue')
         if type(record['issue']) is not int or not 1 <= record['issue'] <= MAX_TASK_ISSUE:
             _fail('TASK_ISSUE_INVALID')
+    if 'merged_into' in keys:
+        # #3308: optional; a record without it stays valid and reads exactly as before.
+        keys.discard('merged_into')
+        if not valid_merged_into(record['merged_into'], task_id=record.get('task_id')):
+            _fail('TASK_MERGED_INTO_INVALID')
     if 'file_ops' in keys:
         keys.discard('file_ops')
         _validate_file_ops(record)
@@ -5591,6 +5612,33 @@ class TaskStore:
                 continue
         _fail('TASK_STORE_BUSY')
 
+    def mark_merged_into(self, task_id, *, merged_task_id, pr):
+        """#3308: record that this Task's work went into merged_task_id's merged PR.
+
+        Idempotent: the same marker again, or an abandoned Task, writes nothing
+        and returns the stored record. A different stored marker is refused
+        (TASK_MERGED_INTO_CONFLICT). The marker never carries merge evidence.
+        """
+        value = {'task_id': merged_task_id, 'pr': pr}
+        if not valid_merged_into(value, task_id=task_id):
+            _fail('TASK_MERGED_INTO_INVALID')
+        for _ in range(5):
+            current = self.get(task_id)
+            if current.get('abandonment') is not None:
+                return current
+            stored = current.get('merged_into')
+            if stored is not None:
+                if stored == value:
+                    return current
+                _fail('TASK_MERGED_INTO_CONFLICT')
+            try:
+                return self.compare_and_update(
+                    task_id, expected={'record_sha256': current['record_sha256']},
+                    merged_into=value)
+            except TaskStoreConflict:
+                continue
+        _fail('TASK_STORE_BUSY')
+
     def append_high_debug(self, task_id, entry):
         for _ in range(5):
             current = self.get(task_id)
@@ -7051,6 +7099,16 @@ class TaskStore:
                 # review, merge claim, abandonment or lineage end can use it.
                 _fail('TASK_LINEAGE_PENDING')
             _check_lineage_merge_claim(current, changes)
+            if 'merged_into' in changes:
+                # #3308: written alone, once, to a valid value, never to an abandoned
+                # Task; a second write of the same value is inert.
+                if (set(changes) != {'merged_into'} or
+                        not valid_merged_into(changes['merged_into'],
+                                              task_id=current.get('task_id')) or
+                        current.get('merged_into', changes['merged_into']) !=
+                        changes['merged_into'] or
+                        current.get('abandonment') is not None):
+                    _fail('TASK_MERGED_INTO_INVALID')
             if expected is not None and any(current.get(key) != value
                                             for key, value in expected.items()
                                             if key != 'd6_unchanged'):

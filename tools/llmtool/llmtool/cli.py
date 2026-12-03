@@ -71,6 +71,10 @@ TASK_ACTIONS = {
     'gw-agent-probe': ('run_task_gw_agent_probe', False),
     'high-debug': ('run_task_high_debug', True),
     'inbox': ('run_task_inbox', False),
+    # #3308: a local TaskStore marking for an already merged Task (like abandon and
+    # split); it never runs a Developer and never writes to GitHub, so it does not
+    # need a fresh source (keeps the test_cli freshness set unchanged).
+    'merge-closure': ('run_task_merge_closure', False),
     'record-pm': ('run_task_record_pm', False),
     'remote-test': ('run_task_remote_test_checked', True),
     'repair': ('run_task_repair', True),
