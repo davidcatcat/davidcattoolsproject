@@ -3900,6 +3900,18 @@ def _unknown_claim_next_dispatch(record, claim):
             type(claim.get('pr')) is not int or
             type(claim.get('head_sha')) is not str):
         return None
+    return _named_next_review_dispatch(record, claim)
+
+
+def _named_next_review_dispatch(record, claim):
+    """#3253, #3270: the next free review version on claim's head, or None on a live hold.
+
+    Shared by the UNKNOWN-claim naming and the unrecordable COMPLETED-claim stop.
+    The caller has already qualified claim (pr int, head_sha str). Returns None when
+    any other claim on the head may still have a running reviewer, or when a claim
+    is not a dict; {'range_stop': True, 'version': N} when N is above the formal
+    maximum; otherwise {'version': N}. Nothing is dispatched here.
+    """
     pr, head = claim['pr'], claim['head_sha']
     versions = []
     for item in _claims(record):
@@ -3917,6 +3929,96 @@ def _unknown_claim_next_dispatch(record, claim):
     if next_version > FORMAL_REVIEW_MAX_VERSION:
         return {'range_stop': True, 'version': next_version}
     return {'version': next_version}
+
+
+# #3270: a COMPLETED formal claim whose own stored result can never be recorded.
+COMPLETED_REVIEW_RESULT_UNRECORDABLE = 'COMPLETED_REVIEW_RESULT_UNRECORDABLE'
+# The step drive already returns on (its codes rule); see _stop_for_unrecordable.
+_UNRECORDABLE_STOP_STEP = 'REVIEW_UNUSABLE_STOPPED'
+
+
+def _completed_result_unrecordable(record, claim, executor_task):
+    """#3270: True when claim is a COMPLETED formal claim whose own stored result is refused.
+
+    Uses the same pure stored-result check recording uses (review_result's
+    _completed_claim_result: wrong task, run, contract or head, text that is not a
+    verdict for its head and version, or a PASS/FAIL that disagrees with the
+    text). It reads only the Task record and the claim, never GitHub. Anything
+    else returns False, so every other refusal keeps its existing handling: the
+    Task or claim lookup failing, a claim stamp that is not a string (the check
+    would then fail on the claim stamp, not the stored result), or any refusal
+    code other than REVIEW_RESULT_INVALID.
+    """
+    if (type(record) is not dict or type(claim) is not dict or
+            claim.get('state') != 'COMPLETED' or 'purpose' in claim or
+            type(claim.get('pr')) is not int or
+            type(claim.get('head_sha')) is not str):
+        return False
+    version = claim.get('version')
+    if type(version) is not int or isinstance(version, bool):
+        return False
+    binding = record.get('task_binding')
+    run_id = record.get('run_id')
+    if (record.get('schema_version') != 2 or type(run_id) is not str or
+            review_result._HEX32.fullmatch(run_id) is None or
+            type(record.get('pm_session_id')) is not str or
+            type(binding) is not dict or
+            type(binding.get('contract_digest')) is not str):
+        return False
+    stamp = claim.get('updated_at')
+    if type(stamp) is not str or not stamp:
+        return False
+    try:
+        matched, _ = review_result._claim_for(
+            record, executor_task=executor_task, pr_number=claim['pr'],
+            version=version)
+    except Exception:
+        return False
+    if matched is not claim and matched != claim:
+        return False
+    try:
+        review_result._completed_claim_result(record, claim, version=version)
+    except Exception as exc:
+        return getattr(exc, 'review_dispatch_code', None) == 'REVIEW_RESULT_INVALID'
+    return False
+
+
+def _verdict_post_not_refused_first(record, claim):
+    """#3270 plan only: False when a Codex/AGY claim's verdict post would refuse first.
+
+    The real advance posts a stored Codex/AGY verdict before it records it, and the
+    post refuses a text whose binding does not match the Task. That refusal keeps
+    its existing handling, so a plan must not name the unrecordable stop for it.
+    Any other claim is recorded without a post, so it is never held back here.
+    """
+    if not _completed_codex_claim(claim):
+        return True
+    try:
+        review_dispatch._verdict_binding_line(
+            record, record.get('task_id'), claim, claim['review_result']['review_text'])
+    except Exception:
+        return False
+    return True
+
+
+def _stop_for_unrecordable(record, claim):
+    """#3270: (codes, result, next_action) for an unrecordable COMPLETED claim.
+
+    The next action names the next-version review dispatch with the #3253 rule:
+    the next free version on the same head, the range stop above version 90, or
+    no naming while another attempt on the head may still be live. Nothing is
+    dispatched and no claim is written.
+    """
+    codes = [COMPLETED_REVIEW_RESULT_UNRECORDABLE]
+    named = _named_next_review_dispatch(record, claim)
+    if named is None:
+        return codes, None, _UNRECORDABLE_STOP_STEP
+    result = {'pr': claim.get('pr'), 'head_sha': claim.get('head_sha'),
+              'after_version': claim.get('version'), 'version': named['version']}
+    if named.get('range_stop'):
+        codes.append(REVIEW_VERSION_RANGE_EXHAUSTED)
+        return codes, result, REVIEW_VERSION_RANGE_EXHAUSTED
+    return codes, result, f"DISPATCH_REVIEW version={named['version']}"
 
 
 def _may_be_review_verdict(body, head, version):
@@ -6848,6 +6950,10 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                    'codes': list(codes) if type(codes) is list else []}
         if type(result.get('redispatch')) is dict:
             planned['redispatch'] = dict(result['redispatch'])
+        if (COMPLETED_REVIEW_RESULT_UNRECORDABLE in planned['codes'] and
+                type(result.get('next')) is str):
+            # #3270: the stop names its next step, as the real advance does.
+            planned['next'] = result['next']
         return planned
 
     if owner_acceptance is not None and not merge:
@@ -7161,6 +7267,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     rerun_contract = None
     rerun_refusal_code = None
     review_unknown_next = None
+    unrecordable_stop = False    # #3270: step, codes, result and next are already set
     if (step in ('REPAIR_REVIEW', 'REPAIR_RETRY', 'NEEDS_ATTENTION') and
             number is not None and
             _head_review_claim(record, number, d6['result_head']) is None):
@@ -7296,6 +7403,15 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             result = _security_merge_refusal(
                 security_code, number=number, head=d6['result_head'],
                 task_id=task_id)['result']
+    if plan and step == 'RECORD_REVIEW_RESULT' and number is not None:
+        # #3270: the stored result of a COMPLETED claim is read from the Task
+        # record alone, so a plan shows the stop the real advance would reach.
+        stop_claim = _head_review_claim(record, number, d6['result_head'])
+        if (_completed_result_unrecordable(record, stop_claim, executor_task) and
+                _verdict_post_not_refused_first(record, stop_claim)):
+            step, unrecordable_stop = _UNRECORDABLE_STOP_STEP, True
+            codes, result, review_unknown_next = _stop_for_unrecordable(
+                record, stop_claim)
     if plan and not ci_routed and step in _PLAN_ACTION_STEPS:
         # #1019: the decision is made; everything below here acts on it.
         if step == 'DISPATCH_REVIEW' and redispatch_reason is not None:
@@ -7341,6 +7457,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             codes.append(_refusal(exc, 'remote_test_code'))
     if ci_routed:
         pass   # _route_ci_failure already set the step, codes and result.
+    elif unrecordable_stop:
+        pass   # #3270: a plan already set the stop; nothing below acts on it.
     elif step == 'DISPATCH_REVIEW':
         rerun_recorded = True
         if rerun_version is not None:
@@ -7466,7 +7584,16 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     store=store, task=record, claim=claim, comment_id=comment_id)
             except Exception as exc:
                 ack_context['failed'] = True
-                codes.append(_refusal(exc, 'review_dispatch_code'))
+                refusal = _refusal(exc, 'review_dispatch_code')
+                if (refusal == 'REVIEW_RESULT_INVALID' and
+                        _completed_result_unrecordable(record, claim, executor_task)):
+                    # #3270: the verdict is posted; the claim's own stored result
+                    # can never be recorded. Stop and name the next version.
+                    step = _UNRECORDABLE_STOP_STEP
+                    codes, result, review_unknown_next = _stop_for_unrecordable(
+                        record, claim)
+                else:
+                    codes.append(refusal)
     elif step == 'RECORD_REVIEW_RESULT':
         claim = _head_review_claim(record, number, d6['result_head'])
         invoke = record_review_result_call or review_result.record_review_result
@@ -7517,7 +7644,16 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                           'version': claim.get('version')}
         except Exception as exc:
             ack_context['failed'] = True
-            codes.append(_refusal(exc, 'review_dispatch_code'))
+            refusal = _refusal(exc, 'review_dispatch_code')
+            if (refusal == 'REVIEW_RESULT_INVALID' and
+                    _completed_result_unrecordable(record, claim, executor_task)):
+                # #3270: the claim's own stored result can never be recorded, so
+                # repeating this step cannot succeed. Stop and name the next version.
+                step = _UNRECORDABLE_STOP_STEP
+                codes, result, review_unknown_next = _stop_for_unrecordable(
+                    record, claim)
+            else:
+                codes.append(refusal)
     elif step in ('REPAIR_REVIEW', 'REPAIR_RETRY'):
         # The repair dispatcher binds the provider cwd to the registered D6 root.
         # It also revalidates the registry and head before creating a repair claim.
