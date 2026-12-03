@@ -38,6 +38,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import llmtool_monitor as monitor  # noqa: E402  (the shared monitor data source)
+import llmtool_board_term as board_term  # noqa: E402  (Terminal page, #3416)
 
 WEB_DIR = os.path.join(HERE, "llmtool_board_web")
 TASKS_DIR = monitor.LLMTOOL_TASKS
@@ -1327,6 +1328,15 @@ def write_atomic(path: str, text: str) -> None:
 STATIC = {
     "board.js": "text/javascript; charset=utf-8",
     "board.css": "text/css; charset=utf-8",
+    "terminal.js": "text/javascript; charset=utf-8",
+    "terminal.css": "text/css; charset=utf-8",
+}
+# xterm.js, vendored unchanged (#3416; see vendor/README.txt).
+VENDOR = {
+    "xterm.js": "text/javascript; charset=utf-8",
+    "xterm.css": "text/css; charset=utf-8",
+    "addon-fit.js": "text/javascript; charset=utf-8",
+    "addon-unicode11.js": "text/javascript; charset=utf-8",
 }
 
 
@@ -1336,22 +1346,72 @@ def _static(name: str) -> bytes:
 
 
 class BoardRequestHandler(monitor.StateRequestHandler):
-    """Same host check, headers and token rule as the monitor's state server."""
+    """Same host check, headers and token rule as the monitor's state server.
+
+    The board itself is read-only. The Terminal page (#3416, Owner 2026-12-04)
+    is the one interactive part; its routes are in llmtool_board_term."""
+
+    def _route(self, send_body: bool = True):
+        """(name under the token, query) or None after answering 404."""
+        parts = self.requestline.split(" ")
+        raw = parts[1] if len(parts) == 3 else ""
+        path, _, query = raw.partition("?")
+        pieces = path.split("/")
+        # "/<token>/", "/<token>/<file>" or "/<token>/vendor/<file>"
+        ok = (len(pieces) in (3, 4) and pieces[0] == ""
+              and monitor.hmac.compare_digest(pieces[1].encode("utf-8"),
+                                              self.server.token.encode("utf-8")))
+        if ok and len(pieces) == 4 and (pieces[2] != "vendor" or pieces[3] not in VENDOR):
+            ok = False
+        if not ok:
+            self._send_reply(404, b"Not Found\n", send_body=send_body)
+            return None
+        from urllib.parse import parse_qsl
+        return "/".join(pieces[2:]), dict(parse_qsl(query, keep_blank_values=True))
+
+    def _send_terminal_page(self, send_body: bool) -> None:
+        body = _static("terminal.html")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", board_term.page_csp(self.server.server_port))
+        self.end_headers()
+        if send_body:
+            self.wfile.write(body)
+
+    def do_POST(self) -> None:
+        if not self._check_host(send_body=True):
+            return
+        route = self._route()
+        if route is None:
+            return
+        name = route[0]
+        if name in ("term-new", "term-rename", "term-close"):
+            board_term.post(self, name, self.server.term_state_dir)
+        else:
+            self._send_reply(405, b"Method Not Allowed\n", extra_headers={"Allow": "GET, HEAD"})
 
     def _handle_get_or_head(self, send_body: bool) -> None:
         if not self._check_host(send_body=send_body):
             return
-        parts = self.requestline.split(" ")
-        raw = parts[1] if len(parts) == 3 else ""
-        path = raw.split("?", 1)[0]
-        pieces = path.split("/")
-        # "/<token>/" or "/<token>/<file>"
-        if len(pieces) != 3 or pieces[0] != "" or not monitor.hmac.compare_digest(
-                pieces[1].encode("utf-8"), self.server.token.encode("utf-8")):
-            self._send_reply(404, b"Not Found\n", send_body=send_body)
+        route = self._route(send_body)
+        if route is None:
             return
-        name = pieces[2]
-        if name == "":
+        name, query = route
+        if name.startswith("vendor/"):
+            file = name.split("/", 1)[1]
+            self._send_reply(200, _static(os.path.join("vendor", file)), VENDOR[file],
+                             send_body=send_body)
+        elif name == "terminal":
+            self._send_terminal_page(send_body)
+        elif name == "term-list" and send_body:
+            board_term.list_sessions(self, self.server.term_state_dir)
+        elif name == "term-ws" and send_body:
+            board_term.websocket(self, query, self.server.term_state_dir)
+        elif name == "":
             self._send_reply(200, _static("board.html"), "text/html; charset=utf-8",
                              send_body=send_body)
         elif name == "board.json":
@@ -1398,10 +1458,12 @@ def board_token(path: str = TOKEN_FILE, renew: bool = False) -> str:
     return token
 
 
-def make_board_server(get_bytes, port: int = 0, token: str | None = None):
+def make_board_server(get_bytes, port: int = 0, token: str | None = None,
+                      term_state_dir: str | None = None):
     token = token or monitor.secrets.token_urlsafe(16)
     server = monitor.StateServer(("127.0.0.1", port), BoardRequestHandler,
                                  get_bytes=get_bytes, token=token)
+    server.term_state_dir = term_state_dir or board_term.term.STATE_DIR
     return server, f"http://127.0.0.1:{server.server_port}/{token}/"
 
 

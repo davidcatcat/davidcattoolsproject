@@ -1,0 +1,249 @@
+"""Tests for the GUI Terminal page (#3416): terminal host, WebSocket and routes.
+
+Run: python3 -B -m unittest discover -s scripts -p 'test_llmtool_term.py'
+"""
+from __future__ import annotations
+
+import base64
+import http.client
+import io
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import llmtool_board as board  # noqa: E402
+import llmtool_board_term as bt  # noqa: E402
+import llmtool_term as term  # noqa: E402
+
+SH = shutil.which("sh") or "/bin/sh"
+
+
+def short_tmp(test) -> str:
+    """A short private directory: Unix socket paths are limited to ~100 bytes."""
+    path = tempfile.mkdtemp(prefix="lt", dir="/tmp" if os.path.isdir("/tmp") else None)
+    test.addCleanup(shutil.rmtree, path, True)
+    return path
+
+
+def read_until(sock, needle: bytes, timeout: float = 10.0) -> bytes:
+    sock.settimeout(0.5)
+    out, end = b"", time.monotonic() + timeout
+    while needle not in out and time.monotonic() < end:
+        try:
+            chunk = sock.recv(65536)
+        except socket.timeout:
+            continue
+        if not chunk:
+            break
+        out += chunk
+    return out
+
+
+class WebSocketFrameTests(unittest.TestCase):
+    def ws(self, data: bytes):
+        out = io.BytesIO()
+        return bt.WebSocket(io.BufferedReader(io.BytesIO(data)), out), out
+
+    def test_accept_key_matches_rfc_example(self):
+        self.assertEqual(bt.accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzZxK+xOo1s=")
+
+    def test_masked_text_binary_and_large_frames(self):
+        big = os.urandom(70000)
+        data = (bt.encode_frame(bt.OP_TEXT, "中文".encode(), mask=b"abcd")
+                + bt.encode_frame(bt.OP_BINARY, big, mask=b"\x01\x02\x03\x04"))
+        ws, _ = self.ws(data)
+        self.assertEqual(ws.recv(), (bt.OP_TEXT, "中文".encode()))
+        self.assertEqual(ws.recv(), (bt.OP_BINARY, big))
+
+    def test_fragments_and_ping_inside(self):
+        first = bytearray(bt.encode_frame(bt.OP_BINARY, b"ab", mask=b"wxyz"))
+        first[0] &= 0x7F                     # not final
+        cont = bt.encode_frame(bt.OP_CONT, b"cd", mask=b"wxyz")
+        ping = bt.encode_frame(bt.OP_PING, b"p", mask=b"wxyz")
+        ws, out = self.ws(bytes(first) + ping + cont)
+        self.assertEqual(ws.recv(), (bt.OP_BINARY, b"abcd"))
+        self.assertEqual(out.getvalue(), bt.encode_frame(bt.OP_PONG, b"p"))
+
+    def test_unmasked_client_frame_is_refused(self):
+        ws, _ = self.ws(bt.encode_frame(bt.OP_TEXT, b"x"))
+        with self.assertRaises(ValueError):
+            ws.recv()
+
+    def test_close_is_answered(self):
+        ws, out = self.ws(bt.encode_frame(bt.OP_CLOSE, b"\x03\xe8", mask=b"abcd"))
+        self.assertEqual(ws.recv(), (bt.OP_CLOSE, b""))
+        self.assertTrue(out.getvalue().startswith(b"\x88\x02"))
+
+
+class HostTests(unittest.TestCase):
+    def setUp(self):
+        self.host = term.Host()
+        self.addCleanup(self.cleanup)
+
+    def cleanup(self):
+        for info in self.host.list():
+            try:
+                self.host.close(info["id"])
+            except KeyError:
+                pass
+
+    def new(self, title=None):
+        return self.host.new(title, 80, 24, argv=[SH], env={"PATH": "/usr/bin:/bin", "PS1": "$ "},
+                             cwd="/")
+
+    def attach(self, session):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        threading.Thread(target=term._attached, args=(session, b), daemon=True).start()
+        return a
+
+    def test_shell_runs_and_output_is_replayed_on_attach(self):
+        session = self.new("t")
+        page = self.attach(session)
+        page.sendall(term.frame(b"d", b"echo hi-$((40+2))\n"))
+        self.assertIn(b"hi-42", read_until(page, b"hi-42"))
+        page.close()
+        again = self.attach(session)
+        self.assertIn(b"hi-42", read_until(again, b"hi-42"))
+
+    def test_list_rename_close_and_exit(self):
+        a, b = self.new(), self.new("  two \n words ")
+        self.assertEqual([s["title"] for s in self.host.list()], [a.title, "two words"])
+        self.assertTrue(a.title.startswith("終端"))
+        self.host.rename(a.id, "x" * 99)
+        self.assertEqual(self.host.list()[0]["title"], "x" * term.TITLE_MAX)
+        page = self.attach(b)
+        page.sendall(term.frame(b"d", b"exit 3\n"))
+        self.assertIn(b"x\x00\x00\x00\x013", read_until(page, b"x\x00\x00\x00\x013"))
+        deadline = time.monotonic() + 5
+        while b.alive and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual((b.alive, b.exit_code), (False, 3))
+        self.host.close(a.id)
+        self.assertEqual([s["id"] for s in self.host.list()], [b.id])
+        with self.assertRaises(KeyError):
+            self.host.get(a.id)
+
+    def test_session_limit(self):
+        for _ in range(term.MAX_SESSIONS):
+            self.new()
+        with self.assertRaises(ValueError):
+            self.new()
+
+    def test_clean_env_passes_nothing_from_the_caller(self):
+        os.environ["LLMTOOL_TERM_LEAK_CHECK"] = "1"
+        self.addCleanup(os.environ.pop, "LLMTOOL_TERM_LEAK_CHECK", None)
+        env = term.clean_env()
+        self.assertNotIn("LLMTOOL_TERM_LEAK_CHECK", env)
+        self.assertEqual(env["TERM"], "xterm-256color")
+        self.assertTrue(set(env) <= {"HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "TERM",
+                                     "COLORTERM", "TERM_PROGRAM", "TMPDIR"})
+
+
+class ServerTests(unittest.TestCase):
+    """The real host process and the board server, end to end."""
+
+    def setUp(self):
+        self.state = short_tmp(self)
+        term.ensure_host(self.state)
+        self.addCleanup(self.stop_host)
+        self.server, self.url = board.make_board_server(lambda: b'{"cards":[]}',
+                                                        term_state_dir=self.state)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_port
+        self.token = self.server.token
+        self.origin = f"http://127.0.0.1:{self.port}"
+
+    def stop_host(self):
+        try:
+            for info in term.request({"op": "list"}, self.state)["sessions"]:
+                term.request({"op": "close", "id": info["id"]}, self.state)
+        except OSError:
+            pass
+        import subprocess
+        subprocess.run(["pkill", "-f", f"llmtool_term.py serve --state-dir {self.state}"],
+                       check=False)
+
+    def http(self, method, path, body=None, origin=True):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {"Content-Type": "application/json"}
+        if origin:
+            headers["Origin"] = origin if isinstance(origin, str) else self.origin
+        conn.request(method, path, json.dumps(body) if body is not None else None, headers)
+        response = conn.getresponse()
+        return response.status, response.getheader("Content-Security-Policy"), response.read()
+
+    def ws(self, session_id, origin=None):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        self.addCleanup(sock.close)
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall((f"GET /{self.token}/term-ws?id={session_id}&cols=80&rows=24 HTTP/1.1\r\n"
+                      f"Host: 127.0.0.1:{self.port}\r\nUpgrade: websocket\r\n"
+                      f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                      f"Sec-WebSocket-Version: 13\r\nOrigin: {origin or self.origin}\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = sock.recv(1)
+            if not chunk:
+                break
+            head += chunk
+        return sock, head.split(b"\r\n")[0], key, head
+
+    def test_page_vendor_and_token(self):
+        status, csp, body = self.http("GET", f"/{self.token}/terminal")
+        self.assertEqual(status, 200)
+        self.assertIn(b"vendor/xterm.js", body)
+        self.assertIn("script-src 'self';", csp)
+        self.assertIn(f"ws://127.0.0.1:{self.port}", csp)
+        self.assertEqual(self.http("GET", f"/{self.token}/vendor/xterm.js")[0], 200)
+        self.assertEqual(self.http("GET", f"/{self.token}/vendor/README.txt")[0], 404)
+        self.assertEqual(self.http("GET", f"/{self.token}/vendor/../board.py")[0], 404)
+        self.assertEqual(self.http("GET", "/wrong-token/terminal")[0], 404)
+        self.assertEqual(self.http("POST", "/wrong-token/term-new", {})[0], 404)
+        self.assertEqual(self.http("POST", f"/{self.token}/board.json", {})[0], 405)
+
+    def test_posts_need_the_page_origin(self):
+        path = f"/{self.token}/term-new"
+        self.assertEqual(self.http("POST", path, {}, origin=False)[0], 403)
+        self.assertEqual(self.http("POST", path, {}, origin="http://evil.example")[0], 403)
+        self.assertEqual(self.http("POST", path, {}, origin=f"http://127.0.0.1:{self.port + 1}")[0], 403)
+        status, _, body = self.http("POST", path, {"title": "a"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["session"]["title"], "a")
+
+    def test_websocket_round_trip_and_origin(self):
+        status, _, body = self.http("POST", f"/{self.token}/term-new", {"title": "w"})
+        session_id = json.loads(body)["session"]["id"]
+        _, line, _, _ = self.ws(session_id, origin="http://evil.example")
+        self.assertIn(b"403", line)
+        _, line, _, _ = self.ws("nope")
+        self.assertIn(b"404", line)
+        sock, line, key, head = self.ws(session_id)
+        self.assertEqual(line, b"HTTP/1.1 101 Switching Protocols")
+        self.assertIn(bt.accept_key(key).encode(), head)
+        sock.sendall(bt.encode_frame(bt.OP_TEXT, json.dumps({"type": "resize", "cols": 100,
+                                                              "rows": 30}).encode(), mask=b"abcd"))
+        sock.sendall(bt.encode_frame(bt.OP_BINARY, b"echo ws-$((6*7)); stty size\n", mask=b"wxyz"))
+        out = read_until(sock, b"30 100")
+        self.assertIn(b"ws-42", out)
+        self.assertIn(b"30 100", out)
+        status, _, body = self.http("GET", f"/{self.token}/term-list")
+        self.assertEqual([s["title"] for s in json.loads(body)["sessions"]], ["w"])
+        self.assertEqual(self.http("POST", f"/{self.token}/term-close", {"id": session_id})[0], 200)
+
+
+if __name__ == "__main__":
+    unittest.main()
