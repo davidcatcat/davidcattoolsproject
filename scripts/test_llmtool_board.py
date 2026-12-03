@@ -92,6 +92,82 @@ class ColumnTests(unittest.TestCase):
         self.assertEqual(board.TaskScan(step_reader=None)._step(record(ROOT), {}), board.UNKNOWN)
 
 
+class WaitTests(unittest.TestCase):
+    """Owner 2026-12-03: 阻塞 only for work a person must act on."""
+    HEAD = "e" * 40
+
+    def _published(self, *claims, **extra):
+        return record(ROOT, ago=3600, published_pr={"pr": 88, "head_sha": self.HEAD},
+                      review_dispatch_claim=list(claims), **extra)
+
+    def _claim(self, state, version, **extra):
+        claim = {"head_sha": self.HEAD, "pr": 88, "state": state, "version": version,
+                 "updated_at": stamp(100)}
+        claim.update(extra)
+        return claim
+
+    def test_record_cannot_tell_review_waits_in_reviewing_with_reason(self):
+        for state, text in (("CLAIMED", "審查進行中"), ("COMPLETED", "審查已完成，等 drive 記錄結果"),
+                            ("UNKNOWN", "審查結果待確認，等 drive 處理")):
+            for step in ("REVIEW_OUTCOME_UNKNOWN", "REVIEW_CLAIMS_AMBIGUOUS",
+                         "REVIEW_CLAIM_REFUSED"):
+                rec = self._published(self._claim("UNKNOWN", 1), self._claim(state, 2))
+                cards, counts = cards_for(summaries(rec), {ROOT: step})
+                card = cards[0]
+                self.assertEqual((card["column"], card["step"], card["wait"], card["step_text"]),
+                                 ("reviewing", step, text, text), (state, step))
+                self.assertFalse(card["blocked"])
+                self.assertEqual(counts[board.BLOCKED], 0)
+
+    def test_review_verdict_places_the_waiting_card(self):
+        for verdict, column, text in (("PASS", "merging", "審查 PASS，等 drive 收尾合併"),
+                                      ("FIX", "repairing", "審查未通過，等 drive 下一步"),
+                                      ("FAIL", "repairing", "審查未通過，等 drive 下一步")):
+            rec = self._published(self._claim("COMPLETED", 1, review_result={"verdict": verdict}))
+            cards, _ = cards_for(summaries(rec), {ROOT: "REVIEW_CLAIMS_AMBIGUOUS"})
+            self.assertEqual((cards[0]["column"], cards[0]["wait"]), (column, text), verdict)
+
+    def test_a_claim_on_an_older_head_is_not_evidence(self):
+        rec = self._published(dict(self._claim("CLAIMED", 1), head_sha="f" * 40))
+        cards, _ = cards_for(summaries(rec), {ROOT: "REVIEW_OUTCOME_UNKNOWN"})
+        self.assertEqual((cards[0]["column"], cards[0]["wait"]), ("reviewing", "狀態待確認"))
+
+    def test_a_refused_review_stays_blocked(self):
+        rec = self._published(self._claim("COMPLETED", 1, failure_reason="REFUSED"))
+        cards, _ = cards_for(summaries(rec), {ROOT: "REVIEW_CLAIM_REFUSED"})
+        self.assertEqual((cards[0]["column"], cards[0]["wait"]), (board.BLOCKED, ""))
+
+    def test_live_drive_is_named(self):
+        rec = self._published(self._claim("CLAIMED", 1))
+        cards, _ = cards_for(summaries(rec), {ROOT: "REVIEW_OUTCOME_UNKNOWN"}, live={ROOT: "drive"})
+        self.assertEqual(cards[0]["wait"], "審查進行中・drive 執行中")
+
+    def test_repair_claim_codes_wait_in_repairing(self):
+        cards, _ = cards_for(summaries(self._published()), {ROOT: "REPAIR_CLAIM_NOT_LIVE"})
+        self.assertEqual((cards[0]["column"], cards[0]["wait"]), ("repairing", "修復紀錄待接續"))
+
+    def test_quota_stop_waits_with_its_reset_time(self):
+        dev = {"state": "BLOCKED", "provider_profile": "claude", "model": "m",
+               "created_at": stamp(60), "error_code": "CLAUDE_QUOTA_EXHAUSTED",
+               "reported": {"summary": "You've hit your 5-hour limit · resets 12:30am (Asia/Taipei)"}}
+        cards, _ = cards_for(summaries(record(ROOT, developer=dev)), {ROOT: "DEVELOPER_ATTENTION"})
+        self.assertEqual((cards[0]["column"], cards[0]["wait"]),
+                         ("developing", "等額度恢復（12:30am (Asia/Taipei)）"))
+
+    def test_other_developer_attention_stays_blocked(self):
+        dev = {"state": "BLOCKED", "provider_profile": "agy", "model": "m",
+               "created_at": stamp(60), "error_code": "AGY_GIT_STATE_CHANGED_SNAPSHOT"}
+        cards, _ = cards_for(summaries(record(ROOT, developer=dev)), {ROOT: "DEVELOPER_ATTENTION"})
+        self.assertEqual(cards[0]["column"], board.BLOCKED)
+
+    def test_card_label_is_the_lead_task(self):
+        old = record(ROOT, ago=9000)
+        new = record(OTHER, ago=300, continues=ROOT)
+        cards, _ = cards_for(summaries(old, new), {OTHER: "PUBLISH"})
+        self.assertEqual((cards[0]["id"], cards[0]["root"], cards[0]["short"]),
+                         (ROOT, ROOT, OTHER[:8]))
+
+
 class GroupTests(unittest.TestCase):
     def test_repair_task_folds_into_its_root_card(self):
         root = record(ROOT, ago=7200, published_pr={"pr": 77, "head_sha": "d" * 40},

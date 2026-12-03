@@ -103,6 +103,19 @@ STEP_TEXT = {
     "RECORD_UNREADABLE": "紀錄無法判讀",
     UNKNOWN: "狀態不明",
 }
+# Codes ``task_step`` gives when the record alone cannot tell, although drive
+# may well be moving the work (Owner 2026-12-03: 阻塞 shows only work that a
+# person must act on). Such a card stays in its stage and shows why it waits,
+# from store fields only; ``wait_reason`` returns None (阻塞) for a refusal.
+WAIT_STEPS = {
+    "REVIEW_OUTCOME_UNKNOWN": "reviewing",
+    "REVIEW_CLAIMS_AMBIGUOUS": "reviewing",
+    "REVIEW_CLAIM_REFUSED": "reviewing",
+    "REPAIR_CLAIM_NOT_LIVE": "repairing",
+    "REPAIR_OUTCOME_UNKNOWN": "repairing",
+}
+QUOTA_CODE = re.compile(r"QUOTA|RATE_LIMIT|USAGE_LIMIT")
+RESET_AT = re.compile(r"resets?\s+([0-9][^·\n]{0,40})", re.I)
 DONE_TEXT = {"MERGED": "已合併", "CLOSED": "已結案", "ABANDONED": "已放棄",
              "SPLIT": "已拆分，由子任務接手"}
 
@@ -256,6 +269,55 @@ def _latest_verdict(record: dict) -> str:
     return verdict if type(verdict) is str and CODE.fullmatch(verdict) else ""
 
 
+def _review_now(record: dict, head) -> str:
+    """State of the newest review claim on the published head: RUNNING, PASS,
+    FIX (any other verdict), DONE (no verdict), REFUSED, UNKNOWN, or "" when none."""
+    claims = [c for c in _list(record, "review_dispatch_claim")
+              if head and c.get("head_sha") == head]
+    if not claims:
+        return ""
+    claim = max(claims, key=lambda c: (c.get("version") if type(c.get("version")) is int else 0,
+                                       c.get("updated_at") or ""))
+    if claim.get("failure_reason") is not None:
+        return "REFUSED"
+    state = claim.get("state")
+    if state in ("CLAIMED", "DISPATCHED"):
+        return "RUNNING"
+    if state == "COMPLETED":
+        result = claim.get("review_result")
+        verdict = result.get("verdict") if isinstance(result, dict) else None
+        if verdict == "PASS":
+            return "PASS"
+        return "FIX" if type(verdict) is str and verdict else "DONE"
+    return "UNKNOWN"
+
+
+def wait_reason(step: str, lead: dict, running: str):
+    """(column, text) for a card that waits on an automatic step, else None."""
+    if step == "DEVELOPER_ATTENTION" and QUOTA_CODE.search(lead.get("dev_error") or ""):
+        text = "等額度恢復" + (f"（{lead['reset']}）" if lead.get("reset") else "")
+        return ("repairing" if lead.get("repair_of") else "developing"), text
+    column = WAIT_STEPS.get(step)
+    if column is None:
+        return None
+    review = lead.get("review_now") or ""
+    if review == "REFUSED":
+        return None
+    if column == "reviewing":
+        if review == "PASS":
+            column, text = "merging", "審查 PASS，等 drive 收尾合併"
+        elif review == "FIX":
+            column, text = "repairing", "審查未通過，等 drive 下一步"
+        else:
+            text = {"RUNNING": "審查進行中", "DONE": "審查已完成，等 drive 記錄結果",
+                    "UNKNOWN": "審查結果待確認，等 drive 處理"}.get(review, "狀態待確認")
+    else:
+        text = "修復紀錄待接續" if step == "REPAIR_CLAIM_NOT_LIVE" else "修復結果待確認"
+    if running:
+        text += f"・{running} 執行中"
+    return column, text
+
+
 def summarize(record: dict, step: str) -> dict:
     """The card facts of one Task record. ``step`` is its next-step code."""
     developer = record.get("developer") if isinstance(record.get("developer"), dict) else {}
@@ -283,6 +345,9 @@ def summarize(record: dict, step: str) -> dict:
     events = _events(record, "")
     times = [e[0] for e in events]
     done = _finished(record)
+    reported = developer.get("reported") if isinstance(developer.get("reported"), dict) else {}
+    reset = RESET_AT.search(reported.get("summary") or "") if type(
+        reported.get("summary")) is str else None
     return {
         "id": record.get("task_id") if HEX32.fullmatch(str(record.get("task_id"))) else "",
         "created": _ts(record.get("created_at")),
@@ -311,6 +376,9 @@ def summarize(record: dict, step: str) -> dict:
         "finished": done[0] if done else "",
         "finished_at": done[1] if done else None,
         "events": events,
+        "dev_error": _code(developer.get("error_code")) if developer.get("error_code") else "",
+        "reset": _text(reset.group(1).strip(), 40) if reset else "",
+        "review_now": _review_now(record, published.get("head_sha")),
         "executor": completion.get("executor_task_id")
         if type(completion.get("executor_task_id")) is str else "",
     }
@@ -525,6 +593,7 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
             lead = root_lineage
         last = max((r.get("last") or 0 for r in rows), default=0) or None
         running = [live_of(r["id"]) for r in rows if live_of(r["id"])]
+        wait = ""
         if lead.get("unreadable"):
             column, step = BLOCKED, "RECORD_UNREADABLE"
         elif lead.get("finished"):
@@ -554,12 +623,17 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
                 column = "queued"
             else:
                 column = STEP_COLUMN.get(step, BLOCKED)
+            wait = ""
+            if column == BLOCKED:
+                found = wait_reason(step, lead, live_of(lead["id"]))
+                if found:
+                    column, wait = found
             # A repair Task that is running moves the work item to 修復中.
             if any(live_of(r["id"]) or r.get("dev_state") in ("DEVELOPER_PENDING",
                                                               "DEVELOPER_DISPATCHING")
                    for r in repairs if not r.get("finished")) and column in (
                     "testing", "repairing", BLOCKED):
-                column, step = "repairing", "WAITING_REPAIR"
+                column, step, wait = "repairing", "WAITING_REPAIR", ""
         root_row = summaries.get(root, lead)
         start = min((r.get("created") or now for r in readable), default=None)
         end = lead.get("finished_at") if column == "done" else None
@@ -571,10 +645,13 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
             title = lead.get("title") or title
         cards.append({
             "id": root,
-            "short": root[:8],
+            "short": lead["id"][:8] if lead.get("id") else root[:8],
+            "root": root,
+            "lead": lead.get("id") or root,
             "column": column,
             "step": step,
-            "step_text": STEP_TEXT.get(step, DONE_TEXT.get(step, STEP_TEXT[UNKNOWN])),
+            "step_text": wait or STEP_TEXT.get(step, DONE_TEXT.get(step, STEP_TEXT[UNKNOWN])),
+            "wait": wait,
             "blocked": column == BLOCKED,
             "title": title or UNKNOWN,
             "goal": root_row.get("goal") or lead.get("goal") or "",
