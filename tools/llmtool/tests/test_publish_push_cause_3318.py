@@ -196,6 +196,47 @@ class PublishPushCauseTests(unittest.TestCase):
         self.assertEqual(seen, [('push', subprocess.PIPE), ('fetch', subprocess.DEVNULL),
                                 ('status', subprocess.DEVNULL)])
 
+    def test_identity_refusal_in_the_real_runner_is_authentication(self):
+        # The real _publish_run_git path: verified_ai_env raises, the runner returns
+        # status 2, and the refusal reports AUTHENTICATION without the exception text.
+        def refused():
+            raise task_advance.AiIdentityError(f'AI_IDENTITY_X {LEAK}')
+
+        def runner(root, args):
+            if args[:1] == ['push']:
+                runner.pushes.append(list(args))
+                return task_advance._publish_run_git(root, args)
+            return self.git_runner(root, args)
+        runner.pushes = []
+
+        with mock.patch.object(task_advance, 'verified_ai_env', refused), \
+                mock.patch('sys.stderr'):
+            refusal, result = self.refusal(runner)
+        self.assertEqual(result['push_cause'], 'AUTHENTICATION')
+        self.assertEqual(refusal.details, {'push_cause': 'AUTHENTICATION'})
+        self.assertNotIn(LEAK, repr(result))
+        self.assertNotIn(LEAK, repr(vars(refusal)))
+
+    def test_identity_refusal_result_carries_only_the_fixed_marker(self):
+        def refused():
+            raise task_advance.AiIdentityError(f'AI_IDENTITY_X {LEAK}')
+
+        with mock.patch.object(task_advance, 'verified_ai_env', refused), \
+                mock.patch('sys.stderr'):
+            push = task_advance._publish_run_git(self.root, ['push', 'origin', 'HEAD:x'])
+            fetch = task_advance._publish_run_git(self.root, ['fetch', 'origin'])
+        self.assertEqual(push.returncode, 2)
+        self.assertEqual(push.stderr, task_advance._PUSH_IDENTITY_MARKER)
+        self.assertNotIn(LEAK.encode(), push.stderr)
+        self.assertEqual(task_advance._publish_push_cause(push), 'AUTHENTICATION')
+        self.assertEqual((fetch.returncode, fetch.stderr), (2, b''))
+
+    def test_no_hint_directs_a_manual_git_command(self):
+        for cause, hint in task_advance._PUSH_CAUSE_HINTS.items():
+            with self.subTest(cause=cause):
+                self.assertNotIn('git push', hint)
+                self.assertNotIn('by hand', hint)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -55,6 +55,7 @@ _HEX40 = re.compile(r'[0-9a-f]{40}')
 
 
 _REMOTE_GIT_COMMANDS = frozenset(('push', 'fetch', 'pull', 'ls-remote', 'clone'))
+_PUSH_IDENTITY_MARKER = b'llmtool: GITHUB_AI_IDENTITY_REFUSED'
 
 
 def _publish_run_git(root, args):
@@ -64,7 +65,10 @@ def _publish_run_git(root, args):
             env = verified_ai_env()
         except AiIdentityError as exc:
             print(f'llmtool: GITHUB_AI_IDENTITY_REFUSED {exc.code}', file=sys.stderr)
-            return subprocess.CompletedProcess(cmd, 2, stdout=b'', stderr=b'')
+            # #3318: a push refused for identity carries a fixed marker (never the
+            # exception text) so _publish_push_cause reports AUTHENTICATION.
+            marker = _PUSH_IDENTITY_MARKER if args[0] == 'push' else b''
+            return subprocess.CompletedProcess(cmd, 2, stdout=b'', stderr=marker)
         # #3318: only a push keeps its stderr, and only so _publish_push_cause can
         # match fixed patterns. The text stays in this result object: it is never
         # stored, printed or reported.
@@ -126,8 +130,9 @@ _PUSH_CAUSE_HINTS = {
         'the git runner raised before git gave an exit status. Check that git runs '
         'in the D6, then run llmtool task advance again.'),
     'OTHER': (
-        'the push failed for a reason not in the fixed list. Run git push by hand '
-        'from the D6 to read the reason, then run llmtool task advance again.'),
+        'the push failed for a reason not in the fixed list. Run llmtool task '
+        'advance again; if it fails the same way, report the Task to the PM for '
+        'diagnosis.'),
 }
 
 # Checked in this order; the first group with a match wins. Lower-case substrings
@@ -139,7 +144,8 @@ _PUSH_STDERR_PATTERNS = (
                         'could not read password', 'terminal prompts disabled',
                         'permission denied', 'invalid credentials', 'bad credentials',
                         'write access to repository not granted',
-                        'returned error: 401', 'returned error: 403')),
+                        'returned error: 401', 'returned error: 403',
+                        'github_ai_identity_refused')),
     ('REMOTE_REJECTED', ('[remote rejected]', 'hook declined', 'pre-receive',
                          'update hook', 'protected branch', 'gh006', 'gh013')),
     ('NETWORK_OR_TIMEOUT', ('could not resolve host', 'timed out', 'connection refused',
