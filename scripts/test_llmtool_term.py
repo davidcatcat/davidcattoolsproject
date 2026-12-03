@@ -101,21 +101,41 @@ class HostTests(unittest.TestCase):
         return self.host.new(title, 80, 24, argv=[SH], env={"PATH": "/usr/bin:/bin", "PS1": "$ "},
                              cwd="/")
 
-    def attach(self, session):
+    def attach(self, session, host=None):
         a, b = socket.socketpair()
         self.addCleanup(a.close)
         self.addCleanup(b.close)
-        threading.Thread(target=term._attached, args=(session, b), daemon=True).start()
-        return a
+        thread = threading.Thread(target=term._attached, args=(session, b, host), daemon=True)
+        thread.start()
+        return a, thread
 
-    def test_shell_runs_and_output_is_replayed_on_attach(self):
+    def test_early_output_reaches_the_page_and_the_session_ends_with_it(self):
         session = self.new("t")
-        page = self.attach(session)
+        session.write(b"echo early-$((1+1))\n")
+        deadline = time.monotonic() + 5
+        while b"early-2" not in session.buffer and time.monotonic() < deadline:
+            time.sleep(0.05)
+        page, thread = self.attach(session, self.host)
+        self.assertIn(b"early-2", read_until(page, b"early-2"))
+        self.assertEqual(session.buffer, bytearray())      # nothing kept after the first attach
         page.sendall(term.frame(b"d", b"echo hi-$((40+2))\n"))
         self.assertIn(b"hi-42", read_until(page, b"hi-42"))
-        page.close()
-        again = self.attach(session)
-        self.assertIn(b"hi-42", read_until(again, b"hi-42"))
+        page.close()                                        # Owner option C: page gone, terminal ends
+        thread.join(10)
+        self.assertEqual(self.host.list(), [])
+        deadline = time.monotonic() + 8
+        while session.alive and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(session.alive)
+
+    def test_unattached_sessions_are_reaped_and_idle_host_may_exit(self):
+        session = self.new()
+        self.assertFalse(self.host.reap())
+        self.assertFalse(self.host.reap(now=session.created + term.ATTACH_GRACE + 1))
+        self.assertEqual(self.host.list(), [])
+        self.assertFalse(self.host.reap())                  # empty, but not idle long enough
+        self.host.empty_since -= term.IDLE_EXIT + 1
+        self.assertTrue(self.host.reap())
 
     def test_list_rename_close_and_exit(self):
         a, b = self.new(), self.new("  two \n words ")
@@ -123,7 +143,7 @@ class HostTests(unittest.TestCase):
         self.assertTrue(a.title.startswith("終端"))
         self.host.rename(a.id, "x" * 99)
         self.assertEqual(self.host.list()[0]["title"], "x" * term.TITLE_MAX)
-        page = self.attach(b)
+        page, _ = self.attach(b)
         page.sendall(term.frame(b"d", b"exit 3\n"))
         self.assertIn(b"x\x00\x00\x00\x013", read_until(page, b"x\x00\x00\x00\x013"))
         deadline = time.monotonic() + 5
@@ -242,7 +262,14 @@ class ServerTests(unittest.TestCase):
         self.assertIn(b"30 100", out)
         status, _, body = self.http("GET", f"/{self.token}/term-list")
         self.assertEqual([s["title"] for s in json.loads(body)["sessions"]], ["w"])
-        self.assertEqual(self.http("POST", f"/{self.token}/term-close", {"id": session_id})[0], 200)
+        sock.close()                                        # the page goes: the terminal ends
+        deadline, sessions = time.monotonic() + 10, None
+        while time.monotonic() < deadline:
+            sessions = json.loads(self.http("GET", f"/{self.token}/term-list")[2])["sessions"]
+            if not sessions:
+                break
+            time.sleep(0.2)
+        self.assertEqual(sessions, [])
 
 
 if __name__ == "__main__":

@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """GUI terminal host (#3416): the shell sessions behind the GUI Terminal page.
 
-Owner request 2026-12-04: several interactive terminals in the browser, whose
-work keeps running when the page reloads, closes or loses its connection.
+Owner request 2026-12-04: several interactive terminals in the browser.
+Owner 2026-12-04 (option C): a terminal lives only as long as its page, like a
+macOS Terminal window; closing or reloading the page ends it, so nothing keeps
+using the machine unseen.
 
 This small process owns the sessions. Each session is a pseudo-terminal running
-the user's login shell with a minimal environment. The host keeps the last
-output of each session, so a page that attaches again redraws what it missed.
-It lives apart from the board server: restarting the board keeps every
-session; stopping this host ends them.
+the user's login shell with a minimal environment. A session ends when its page
+connection ends, or when no page attaches within ATTACH_GRACE seconds of its
+creation. The host itself exits after IDLE_EXIT seconds without sessions; the
+board starts it again on demand.
 
 The board server (scripts/llmtool_board.py) is its only client. It talks over a
 Unix socket in a directory only this user can open:
@@ -42,7 +44,9 @@ import time
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool", "gui-term")
 SOCKET_NAME = "host.sock"
 LOCK_NAME = "host.lock"
-SCROLLBACK_BYTES = 2 << 20          # kept per session for a page that attaches again
+EARLY_BYTES = 64 << 10              # output before the page attaches (the first prompt)
+ATTACH_GRACE = 30.0                  # a session no page attached to by then is ended
+IDLE_EXIT = 60.0                     # the host exits after this long without sessions
 MAX_SESSIONS = 16
 TITLE_MAX = 40
 FRAME_MAX = 1 << 20
@@ -134,6 +138,7 @@ class Session:
         self.lock = threading.Lock()
         self.buffer = bytearray()
         self.clients: set = set()
+        self.attached = False
         self.alive = True
         self.exit_code = None
         shell = login_shell()
@@ -185,9 +190,9 @@ class Session:
             if not data:
                 break
             with self.lock:
-                self.buffer += data
-                if len(self.buffer) > SCROLLBACK_BYTES:
-                    del self.buffer[: len(self.buffer) - SCROLLBACK_BYTES]
+                if not self.attached:
+                    self.buffer += data
+                    del self.buffer[:-EARLY_BYTES]
                 clients = list(self.clients)
             for client in clients:
                 client.send(frame(b"d", data))
@@ -207,17 +212,21 @@ class Session:
             pass
 
     def attach(self, client) -> None:
-        """Send what the session showed so far, then every new byte."""
+        """Send the output from before the first attach (the prompt), then every new byte."""
         with self.lock:
             client.send(frame(b"d", bytes(self.buffer)))
+            self.buffer = bytearray()
+            self.attached = True
             if self.alive:
                 self.clients.add(client)
             else:
                 client.send(frame(b"x", str(self.exit_code).encode()))
 
-    def detach(self, client) -> None:
+    def detach(self, client) -> bool:
+        """True when no page is attached any more."""
         with self.lock:
             self.clients.discard(client)
+            return not self.clients
 
     def close(self) -> None:
         if self.alive:
@@ -267,6 +276,7 @@ class Host:
         self.sessions: dict[str, Session] = {}
         self.order: list[str] = []
         self.counter = 0
+        self.empty_since = time.monotonic()
 
     def list(self) -> list:
         with self.lock:
@@ -301,6 +311,22 @@ class Host:
         with self.lock:
             self.sessions.pop(session.id, None)
             self.order = [i for i in self.order if i != session.id]
+            if not self.sessions:
+                self.empty_since = time.monotonic()
+
+    def reap(self, now: float | None = None) -> bool:
+        """End sessions no page attached to in time; True when the host may exit."""
+        now = time.time() if now is None else now
+        with self.lock:
+            late = [s.id for s in self.sessions.values()
+                    if not s.attached and now - s.created > ATTACH_GRACE]
+        for session_id in late:
+            try:
+                self.close(session_id)
+            except KeyError:
+                pass
+        with self.lock:
+            return not self.sessions and time.monotonic() - self.empty_since > IDLE_EXIT
 
 
 def _int(value, default: int) -> int:
@@ -330,7 +356,7 @@ def handle(host: Host, sock: socket.socket) -> None:
             session = host.get(request.get("id"))
             session.resize(_int(request.get("cols"), 80), _int(request.get("rows"), 24))
             sock.sendall(json.dumps({"ok": True}).encode() + b"\n")
-            _attached(session, sock)
+            _attached(session, sock, host)
             return
         else:
             raise ValueError("BAD_REQUEST")
@@ -344,7 +370,8 @@ def handle(host: Host, sock: socket.socket) -> None:
         pass
 
 
-def _attached(session: Session, sock: socket.socket) -> None:
+def _attached(session: Session, sock: socket.socket, host: Host | None = None) -> None:
+    """Copy frames until the page goes; then the session ends with it (Owner option C)."""
     sock.settimeout(None)
     client = Client(sock)
     session.attach(client)
@@ -363,7 +390,11 @@ def _attached(session: Session, sock: socket.socket) -> None:
     except (EOFError, OSError, ValueError):
         pass
     finally:
-        session.detach(client)
+        if session.detach(client) and host is not None:
+            try:
+                host.close(session.id)
+            except KeyError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -414,7 +445,19 @@ def serve(state_dir: str = STATE_DIR) -> int:
     finally:
         os.umask(old)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    def reaper():
+        while not server.host.reap():
+            time.sleep(5.0)
+        server.shutdown()
+
+    threading.Thread(target=reaper, daemon=True).start()
     server.serve_forever(poll_interval=1.0)
+    server.server_close()
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
     return 0
 
 

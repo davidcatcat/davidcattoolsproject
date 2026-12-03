@@ -1,14 +1,14 @@
 // GUI Terminal page (#3416): tabs of interactive terminals on this Mac.
-// Each tab is a session of the terminal host (scripts/llmtool_term.py). The
-// session keeps running when this page reloads, closes or loses its
-// connection; the page re-attaches and the host replays the recent output.
+// Each tab is a session of the terminal host (scripts/llmtool_term.py). Owner
+// 2026-12-04 (option C): a tab lives only as long as this page, like a macOS
+// Terminal window; closing or reloading the page ends its terminals.
 (function () {
   "use strict";
   var tabsEl = document.getElementById("tabs");
   var panesEl = document.getElementById("panes");
   var emptyEl = document.getElementById("empty");
   var statusEl = document.getElementById("term-status");
-  var tabs = {};          // id -> {info, tab, pane, term, fit, ws, retry, closing, note}
+  var tabs = {};          // id -> {info, tab, pane, term, fit, ws, closing, note}
   var order = [];
   var active = null;
   var encoder = new TextEncoder();
@@ -32,7 +32,7 @@
 
   // ---- one tab -------------------------------------------------------------
   function makeTab(info) {
-    var t = { info: info, retry: 0, closing: false };
+    var t = { info: info, closing: false };
     t.tab = el("div", "tab");
     t.tab.setAttribute("role", "tab");
     t.tab.appendChild(el("span", "state"));
@@ -79,8 +79,7 @@
     t.term.onTitleChange(function (title) { t.tab.title = title + "（雙擊改名）"; });
     tabs[info.id] = t;
     order.push(info.id);
-    if (info.alive === false) ended(t, info.exit_code);
-    else connect(t);
+    connect(t);
     return t;
   }
 
@@ -102,12 +101,7 @@
     var ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     t.ws = ws;
-    ws.onopen = function () {
-      t.retry = 0;
-      t.term.reset();          // the host replays the recent output from the start
-      t.tab.classList.remove("off");
-      note(t, "");
-    };
+    ws.onopen = function () { note(t, ""); };
     ws.onmessage = function (ev) {
       if (typeof ev.data === "string") {
         var msg = null;
@@ -121,17 +115,14 @@
       if (t.ws !== ws) return;
       t.ws = null;
       if (t.closing || t.tab.classList.contains("ended")) return;
-      // The session keeps running on the Mac; try again with a growing pause.
-      t.tab.classList.add("off");
-      var wait = Math.min(10, 1 + t.retry++);
-      note(t, "連線中斷，" + wait + " 秒後重新接回（程式仍在 Mac 上執行）");
-      setTimeout(function () { if (tabs[t.info.id] === t && !t.ws) connect(t); }, wait * 1000);
+      // The terminal ends with its connection (option C); no reconnect.
+      t.tab.classList.add("ended");
+      note(t, "連線已中斷，這個終端已結束；按分頁上的 × 移除");
     };
   }
 
   function ended(t, code) {
     t.tab.classList.add("ended");
-    t.tab.classList.remove("off");
     note(t, "這個終端的 shell 已結束" + (code !== undefined && code !== null ? "（代碼 " + code + "）" : "") +
       "；按分頁上的 × 移除");
   }
@@ -145,7 +136,6 @@
       tabs[k].tab.classList.toggle("on", k === id);
       tabs[k].tab.setAttribute("aria-selected", k === id ? "true" : "false");
     });
-    try { localStorage.setItem("llmtool-term-active", id); } catch (e) { /* none */ }
     requestAnimationFrame(function () {
       try { t.fit.fit(); } catch (e) { /* none */ }
       t.term.focus();
@@ -175,6 +165,7 @@
       emptyEl.hidden = true;
       makeTab(a.session);
       show(a.session.id);
+      setStatus(order.length + " 個終端");
     }).catch(function () { setStatus("連不到白板服務"); });
   }
 
@@ -191,33 +182,17 @@
     var t = tabs[id];
     if (!t.tab.classList.contains("ended") &&
         !window.confirm("關閉「" + t.info.title + "」？裡面正在執行的程式會被結束。")) return;
-    call("term-close", { id: id }).then(function () { removeTab(id); });
+    removeTab(id);           // closing the connection ends the terminal on the Mac
+    setStatus(order.length + " 個終端");
   }
 
-  // ---- sync with the host (tabs opened in another window, ended shells) ------
-  function sync(first) {
-    return fetch("term-list", { cache: "no-store" }).then(function (r) { return r.json(); })
-      .then(function (a) {
-        if (!a.ok) { setStatus("終端服務無法使用"); return; }
-        var seen = {};
-        a.sessions.forEach(function (info) {
-          seen[info.id] = true;
-          var t = tabs[info.id];
-          if (!t) { makeTab(info); return; }
-          if (t.info.title !== info.title) { t.info.title = info.title; t.name.textContent = info.title; }
-          if (info.alive === false && !t.tab.classList.contains("ended")) ended(t, info.exit_code);
-        });
-        order.slice().forEach(function (id) { if (!seen[id]) removeTab(id); });
-        emptyEl.hidden = order.length > 0;
-        setStatus(order.length + " 個終端");
-        if (first) {
-          var want = null;
-          try { want = localStorage.getItem("llmtool-term-active"); } catch (e) { want = null; }
-          if (want && tabs[want]) show(want);
-          else if (order.length) show(order[0]);
-        }
-      }).catch(function () { setStatus("連不到白板服務"); });
+  function live() {
+    return order.filter(function (k) { return !tabs[k].tab.classList.contains("ended"); }).length;
   }
+  // Closing or reloading the page ends every terminal: ask first.
+  window.addEventListener("beforeunload", function (e) {
+    if (live()) { e.preventDefault(); e.returnValue = ""; }
+  });
 
   document.getElementById("new-tab").addEventListener("click", newTab);
   window.addEventListener("resize", function () {
@@ -228,5 +203,6 @@
       if (active && tabs[active]) { try { tabs[active].fit.fit(); } catch (e) { /* none */ } }
     }).observe(panesEl);
   }
-  sync(true).then(function () { setInterval(function () { sync(false); }, 5000); });
+  emptyEl.hidden = false;
+  setStatus("0 個終端");
 })();
