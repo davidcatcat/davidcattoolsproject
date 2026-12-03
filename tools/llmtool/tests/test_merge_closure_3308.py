@@ -59,6 +59,9 @@ class MergeClosureBase(unittest.TestCase):
         self.store = FailingStore(Path(self.root).resolve() / 'tasks')
 
     def mk(self, **extra):
+        if 'review_repair_claims' in extra:
+            # The store accepts review_repair_claims on a schema 2 record only.
+            extra = dict(extra, schema_version=2, developer=None, pm_assignment=None)
         return record(self.root, state='PM_PENDING', **extra)
 
     def state(self, task_id):
