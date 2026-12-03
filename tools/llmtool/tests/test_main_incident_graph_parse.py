@@ -11,23 +11,27 @@ documented behaviour:
 * the input is not changed;
 * the ``path`` argument does not change the result.
 
-The recursion case is bounded: the deep source is only ~30 KB, the
-recursion limit is lowered to 200 for the single ``parse`` call so the
-parser aborts after a few hundred levels, and the original limit is always
-restored, so the test finishes quickly.
+The recursion case is bounded and side-effect free: the deep source's
+nesting is twice the interpreter's *current* recursion limit (read with
+``sys.getrecursionlimit()``; the limit is never changed), so the parser
+aborts after at most that many levels and the test finishes quickly.
 """
 
 from __future__ import annotations
 
 import ast
+import importlib.util
 import os
 import sys
 
-_PKG_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if _PKG_PARENT not in sys.path:
-    sys.path.insert(0, _PKG_PARENT)
-
-from llmtool import main_incident_graph as m  # noqa: E402
+# Load the module under test directly from its file so the test is
+# independent of how (or whether) the harness has put the package on
+# sys.path; no sys.path or sys.modules entry is added or changed.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SOURCE = os.path.join(_HERE, os.pardir, 'llmtool', 'main_incident_graph.py')
+_spec = importlib.util.spec_from_file_location('main_incident_graph_under_test', _SOURCE)
+m = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(m)
 
 PATH = 'tools/llmtool/llmtool/main_incident_graph.py'
 VALID = 'import ast\n\nX = 1\n'
@@ -55,17 +59,13 @@ def test_source_with_nul_character_returns_none():
 
 
 def test_nesting_deep_enough_to_exceed_recursion_returns_none():
-    # 5000 nested ``if`` statements: far beyond the lowered limit, yet the
-    # source stays small, so the parser aborts early and the test finishes
-    # quickly.
-    deep = 'if x:\n' * 5000
-    original = sys.getrecursionlimit()
-    sys.setrecursionlimit(200)
-    try:
-        tree = m.parse(deep, PATH)
-    finally:
-        sys.setrecursionlimit(original)
-    assert tree is None
+    # Nesting is twice the interpreter's current recursion limit (read
+    # only, never changed): the parser aborts after at most that many
+    # levels with RecursionError (or the 3.12+ SourceTooDeep ValueError,
+    # which parse also catches), so the case is bounded and finishes
+    # quickly on any platform.
+    deep = 'if x:\n' * (2 * sys.getrecursionlimit())
+    assert m.parse(deep, PATH) is None
 
 
 def test_input_is_not_changed():
