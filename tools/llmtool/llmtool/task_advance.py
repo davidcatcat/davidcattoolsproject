@@ -7190,7 +7190,8 @@ def _repair_chain_refusal(record, store, executor_task, d6, *, main_commit_call=
         if not moved:
             return None
         main_sha = task_completion.read_authenticated_main_sha()
-        (main_commit_call or task_completion.ensure_main_commit)(root, main_sha)
+        if not (main_commit_call or task_completion.ensure_main_commit)(root, main_sha):
+            return 'MAIN_PIN_COMMIT_MISSING'
         # A graft file could rewrite the parents the chain check trusts.
         task_completion._reject_legacy_grafts(root)
         # The completion check refuses any CLAIMED claim, which this step may be
