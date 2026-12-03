@@ -1737,7 +1737,8 @@ def _merge_closure_related(store, record, pr):
     published its own different PR), the repair Tasks claimed by the Task and by
     those predecessors (and the repair Tasks they claim in turn), and the ROOT
     of the Task's lineage once that lineage is CLOSED. Nothing else is related.
-    The merged Task itself is never in the list. Any doubtful read sets doubt.
+    The merged Task itself is never in the list. A doubtful predecessor or
+    repair read sets doubt; the ROOT read is best effort (see below).
     """
     merged_id = record.get('task_id')
     seen, doubt = {merged_id}, False
@@ -1782,11 +1783,12 @@ def _merge_closure_related(store, record, pr):
     line = record.get('lineage')
     if (type(line) is dict and type(line.get('lineage_id')) is str and
             line['lineage_id'] not in seen):
-        found, bad = _merge_closure_read(store, line['lineage_id'])
+        # The ROOT is best effort: the lineage close and its roll-up already read
+        # and report it (LINEAGE_CLOSE_FAILED), so an unreadable or mismatched
+        # record here is skipped, never a second failure code.
+        found, _bad = _merge_closure_read(store, line['lineage_id'])
         root_line = found.get('lineage') if found is not None else None
-        if bad:
-            doubt = True
-        elif (type(root_line) is dict and root_line.get('kind') == 'root' and
+        if (type(root_line) is dict and root_line.get('kind') == 'root' and
                 root_line.get('state') == 'CLOSED'):
             roots.append(found)
     return [*predecessors, *repairs, *roots], doubt
