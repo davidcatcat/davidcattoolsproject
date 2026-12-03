@@ -68,6 +68,7 @@ class PolicyLoaderSizeTests(unittest.TestCase):
         self.assertEqual(rp.load_policy(), dict(
             GOOD, parent_debug_max=3, timeout_continuation_max=1,
             route_failure_pause_after=3,
+            mac_ci_label_no_run_wait_seconds=1800,
             formal_reviewer_order=['codex-reviewer', 'claude-reviewer'],
             formal_reviewer_by_author_route={'gw-agent': 'claude-reviewer'},
             spec_preflight_large_file_lines=2000,
