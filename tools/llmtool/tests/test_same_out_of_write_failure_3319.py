@@ -249,8 +249,13 @@ class SameOutOfWriteFailureStopTests(unittest.TestCase):
     def test_hosted_ci_failing_module_in_write_opens_counted_repair(self):
         record = _base_record(
             claims=[_prior_claim()],
-            write_paths=[FAILING_PATH],
-            pass_modules=('test_beta', 'test_task_store'))
+            write_paths=[FAILING_PATH])
+        # The PASS receipt must cover exactly the modules the remote-test gate
+        # requires; resolve them the same way instead of guessing the set.
+        required = task_advance._declared_test_modules(record)
+        self.assertIsNotNone(required)
+        record['remote_test_receipts'] = [
+            _pass_receipt(record, modules=required or ('test_task_store',))]
         result, repair, _store = self._advance(
             record, _github(_files('test_beta'), _ci_failure('test_beta')))
 
