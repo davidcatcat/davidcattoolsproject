@@ -10656,10 +10656,15 @@ def _claimed_repair_task_ids(records):
 def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids):
     """True only when ``record`` is an established PM_SPEC_CORRECTION original.
 
+    #3277: judged from fields a real ``record-pm --continues`` Task carries.
+    The record-pm response schema has no decision field, so a PSC original is
+    a record shaped exactly like that command's output: a ``continues``
+    continuation whose ``response`` is one strict JSON object with exactly the
+    keys schema_version (1), summary and developer_assignment, that no review
+    or EC2 repair claim names and that carries no ``repair_packet``.
+
     Fails closed (False, counted as a repair) on any missing, malformed, or
-    contradictory evidence: a PSC original must be a ``continues`` continuation,
-    must not be named by any review/EC2 repair claim or carry ``repair_packet``,
-    and must carry a JSON ``response`` with ``decision == 'PM_SPEC_CORRECTION'``.
+    contradictory evidence.
     """
     if claimed_repair_ids is None or type(record) is not dict:
         return False
@@ -10674,10 +10679,12 @@ def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids):
     if type(response) is not str:
         return False
     try:
-        parsed = json.loads(response)
+        parsed = _strict_json_object(response)
     except Exception:
         return False
-    return type(parsed) is dict and parsed.get('decision') == 'PM_SPEC_CORRECTION'
+    return (set(parsed) == {'schema_version', 'summary', 'developer_assignment'} and
+            type(parsed['schema_version']) is int and parsed['schema_version'] == 1 and
+            type(parsed['summary']) is str)
 
 
 def _count_psc_originals(records_by_id, task_ids, ec2_ids, all_records):

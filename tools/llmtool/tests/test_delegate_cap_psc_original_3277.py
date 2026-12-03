@@ -8,8 +8,22 @@ from llmtool.task_store import LLMToolError
 from test_task_delegate_repair_cap import _Store, _chain_store
 
 
+def _psc_response(summary='Spec corrected by the PM.'):
+    """A response exactly like the one ``record-pm`` stores: the three schema keys only."""
+    return json.dumps({
+        'schema_version': 1,
+        'summary': summary,
+        'developer_assignment': {
+            'route': 'claude',
+            'risk': 'LOW',
+            'goal': 'Fix the corrected spec.',
+            'acceptance': ['The corrected item holds.'],
+        },
+    })
+
+
 def _make_run(task_id, *, executor_task='ex1', continues=None, created_at='2026-12-01T00:00:00Z',
-              response=None, review_repair_claims=None, repair_packet=None):
+              response=None, review_repair_claims=None, repair_packet=None, developer_state=None):
     record = {
         'task_id': task_id,
         'developer': {
@@ -24,6 +38,8 @@ def _make_run(task_id, *, executor_task='ex1', continues=None, created_at='2026-
         },
         'completion': {'executor_task_id': executor_task},
     }
+    if developer_state is not None:
+        record['developer']['state'] = developer_state
     if continues is not None:
         record['continues'] = continues
     if response is not None:
@@ -33,6 +49,11 @@ def _make_run(task_id, *, executor_task='ex1', continues=None, created_at='2026-
     if repair_packet is not None:
         record['repair_packet'] = repair_packet
     return record
+
+
+def _psc_run(task_id, continues, created_at):
+    return _make_run(task_id, continues=continues, created_at=created_at,
+                     response=_psc_response())
 
 
 def _chain_view(records):
@@ -50,6 +71,26 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
     def _args(self, task_id, executor_task='ex1'):
         return SimpleNamespace(task_id=task_id, executor_task=executor_task)
 
+    def _admits(self, records, task_id, policy):
+        store = _make_store(records)
+        with mock.patch.object(task_submission_cli, '_check_repair_rca'):
+            task_submission_cli._check_chain_repair_count(
+                self._args(task_id), store, None, policy, _chain_view(records),
+            )
+            task_submission_cli._check_delegate_repair_cap(self._args(task_id), store)
+
+    def _refuses(self, records, task_id, policy):
+        store = _make_store(records)
+        with mock.patch.object(task_submission_cli, '_check_repair_rca'):
+            with self.assertRaises(LLMToolError) as ctx:
+                task_submission_cli._check_chain_repair_count(
+                    self._args(task_id), store, None, policy, _chain_view(records),
+                )
+            self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
+            with self.assertRaises(LLMToolError) as cap_ctx:
+                task_submission_cli._check_delegate_repair_cap(self._args(task_id), store)
+            self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(cap_ctx.exception))
+
     def test_root_psc_and_four_repairs_admits_fifth_refuses_sixth(self):
         claims = [
             {'repair_task_id': 'r1', 'pr': 3250, 'comment_id': 1},
@@ -59,12 +100,7 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
         ]
         records = [
             _make_run('root', created_at='2026-12-01T00:00:00Z', review_repair_claims=claims),
-            _make_run(
-                'psc1',
-                continues='root',
-                created_at='2026-12-01T01:00:00Z',
-                response=json.dumps({'decision': 'PM_SPEC_CORRECTION'}),
-            ),
+            _psc_run('psc1', 'root', '2026-12-01T01:00:00Z'),
             _make_run('r1', created_at='2026-12-01T02:00:00Z'),
             _make_run('r2', created_at='2026-12-01T03:00:00Z'),
             _make_run('r3', created_at='2026-12-01T04:00:00Z'),
@@ -96,18 +132,8 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
     def test_two_psc_originals_chain(self):
         records = [
             _make_run('root', created_at='2026-12-01T00:00:00Z'),
-            _make_run(
-                'psc1',
-                continues='root',
-                created_at='2026-12-01T01:00:00Z',
-                response=json.dumps({'decision': 'PM_SPEC_CORRECTION'}),
-            ),
-            _make_run(
-                'psc2',
-                continues='psc1',
-                created_at='2026-12-01T02:00:00Z',
-                response=json.dumps({'decision': 'PM_SPEC_CORRECTION'}),
-            ),
+            _psc_run('psc1', 'root', '2026-12-01T01:00:00Z'),
+            _psc_run('psc2', 'psc1', '2026-12-01T02:00:00Z'),
             _make_run('r1', continues='psc2', created_at='2026-12-01T03:00:00Z'),
             _make_run('r2', continues='r1', created_at='2026-12-01T04:00:00Z'),
             _make_run('r3', continues='r2', created_at='2026-12-01T05:00:00Z'),
@@ -142,7 +168,7 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
     def test_ambiguous_or_contradictory_member_fails_closed(self):
         policy = {'repair_max': 1, 'test_fail_max': 5}
 
-        # Plain-text response (not structured JSON decision) counts as a repair.
+        # Plain-text response (not the structured record-pm JSON) counts as a repair.
         plain = [
             _make_run('root', created_at='2026-12-01T00:00:00Z'),
             _make_run('c1', continues='root', created_at='2026-12-01T01:00:00Z', response='PM_SPEC_CORRECTION'),
@@ -153,19 +179,14 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             )
         self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
-        # Contradictory: PSC response AND named in review_repair_claims -> counts as repair.
+        # Contradictory: PSC-shaped response AND named in review_repair_claims -> counts as repair.
         claimed = [
             _make_run(
                 'root',
                 created_at='2026-12-01T00:00:00Z',
                 review_repair_claims=[{'repair_task_id': 'c1', 'pr': 1, 'comment_id': 1}],
             ),
-            _make_run(
-                'c1',
-                continues='root',
-                created_at='2026-12-01T01:00:00Z',
-                response=json.dumps({'decision': 'PM_SPEC_CORRECTION'}),
-            ),
+            _psc_run('c1', 'root', '2026-12-01T01:00:00Z'),
         ]
         with self.assertRaises(LLMToolError) as ctx:
             task_submission_cli._check_chain_repair_count(
@@ -173,14 +194,14 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             )
         self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
-        # Contradictory: PSC response AND carries repair_packet -> counts as repair.
+        # Contradictory: PSC-shaped response AND carries repair_packet -> counts as repair.
         packet = [
             _make_run('root', created_at='2026-12-01T00:00:00Z'),
             _make_run(
                 'c1',
                 continues='root',
                 created_at='2026-12-01T01:00:00Z',
-                response=json.dumps({'decision': 'PM_SPEC_CORRECTION'}),
+                response=_psc_response(),
                 repair_packet={'task': 'root'},
             ),
         ]
@@ -193,12 +214,7 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
         # Malformed review_repair_claims -> fails closed (psc_originals = 0).
         malformed = [
             _make_run('root', created_at='2026-12-01T00:00:00Z', review_repair_claims='bad'),
-            _make_run(
-                'c1',
-                continues='root',
-                created_at='2026-12-01T01:00:00Z',
-                response=json.dumps({'decision': 'PM_SPEC_CORRECTION'}),
-            ),
+            _psc_run('c1', 'root', '2026-12-01T01:00:00Z'),
         ]
         with self.assertRaises(LLMToolError) as ctx:
             task_submission_cli._check_chain_repair_count(
@@ -206,16 +222,57 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             )
         self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
+    def test_doubtful_records_count_as_repairs(self):
+        policy = {'repair_max': 1, 'test_fail_max': 5}
+        extra_key = json.loads(_psc_response())
+        extra_key['decision'] = 'PM_SPEC_CORRECTION'
+        missing_key = json.loads(_psc_response())
+        del missing_key['summary']
+        bad_version = json.loads(_psc_response())
+        bad_version['schema_version'] = 2
+        bad_summary = json.loads(_psc_response())
+        bad_summary['summary'] = 7
+        doubtful = {
+            'decision-only response': json.dumps({'decision': 'PM_SPEC_CORRECTION'}),
+            'extra key': json.dumps(extra_key),
+            'missing key': json.dumps(missing_key),
+            'schema version': json.dumps(bad_version),
+            'summary type': json.dumps(bad_summary),
+            'duplicate key': ('{"schema_version": 1, "schema_version": 1, "summary": "s", '
+                              '"developer_assignment": null}'),
+            'not json': '{',
+            'json list': '[]',
+        }
+        for label, response in doubtful.items():
+            with self.subTest(label):
+                records = [
+                    _make_run('root', created_at='2026-12-01T00:00:00Z'),
+                    _make_run('c1', continues='root', created_at='2026-12-01T01:00:00Z',
+                              response=response),
+                ]
+                self._refuses(records, 'c2', policy)
+
+        # No continues link: a PSC-shaped record without it is not a continuation.
+        no_link = [
+            _make_run('root', created_at='2026-12-01T00:00:00Z'),
+            _make_run('c1', created_at='2026-12-01T01:00:00Z', response=_psc_response()),
+        ]
+        self._refuses(no_link, 'c2', policy)
+
+        # An unreadable (non-dict) continues link is doubt, not a continuation.
+        bad_link = [
+            _make_run('root', created_at='2026-12-01T00:00:00Z'),
+            _make_run('c1', continues='root', created_at='2026-12-01T01:00:00Z',
+                      response=_psc_response()),
+        ]
+        bad_link[1]['continues'] = 5
+        self._refuses(bad_link, 'c2', policy)
+
     def test_ec2_repair_counting_unchanged(self):
         ec2_claim = {'repair_task_id': 'ec2_1', 'family': 'pr-3250-ec2', 'comment_id': None}
         records = [
             _make_run('root', created_at='2026-12-01T00:00:00Z', review_repair_claims=[ec2_claim]),
-            _make_run(
-                'psc1',
-                continues='root',
-                created_at='2026-12-01T01:00:00Z',
-                response=json.dumps({'decision': 'PM_SPEC_CORRECTION'}),
-            ),
+            _psc_run('psc1', 'root', '2026-12-01T01:00:00Z'),
             _make_run('ec2_1', created_at='2026-12-01T02:00:00Z'),
         ]
         policy = {'repair_max': 5, 'test_fail_max': 1}
@@ -238,15 +295,21 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             )
         self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
+    def test_ec2_named_run_with_psc_shape_is_not_a_psc_original(self):
+        # A run a legacy EC2 claim names counts on the review bucket and is an
+        # EC2 repair, never a PSC original, even with the record-pm shape.
+        legacy_claim = {'repair_task_id': 'c1', 'family': 'pr-3250', 'comment_id': None}
+        records = [
+            _make_run('root', created_at='2026-12-01T00:00:00Z',
+                      review_repair_claims=[legacy_claim]),
+            _psc_run('c1', 'root', '2026-12-01T01:00:00Z'),
+        ]
+        self._refuses(records, 'next', {'repair_max': 1, 'test_fail_max': 5})
+
     def test_rca_threshold_unchanged_with_psc(self):
         records = [
             _make_run('root', created_at='2026-12-01T00:00:00Z'),
-            _make_run(
-                'psc1',
-                continues='root',
-                created_at='2026-12-01T01:00:00Z',
-                response=json.dumps({'decision': 'PM_SPEC_CORRECTION'}),
-            ),
+            _psc_run('psc1', 'root', '2026-12-01T01:00:00Z'),
             _make_run('r1', continues='psc1', created_at='2026-12-01T02:00:00Z'),
             _make_run('r2', continues='r1', created_at='2026-12-01T03:00:00Z'),
         ]
@@ -270,6 +333,71 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
         store.get = tracking_get
         task_submission_cli._check_delegate_repair_cap(self._args('current-task'), store)
         self.assertEqual(gets, [])
+
+    def _chain_3319(self, extra_review_repairs=0):
+        """The #3319 shape: an UNAVAILABLE root, one continuation, 2 EC2 repairs,
+        4 PSC originals, then a CLAIMED review repair (``cur``)."""
+        claims = [
+            {'repair_task_id': 'ec2_1', 'family': 'pr-3378-ec2', 'comment_id': None},
+            {'repair_task_id': 'ec2_2', 'family': 'pr-3378-ec2', 'comment_id': None},
+            {'repair_task_id': 'cur', 'pr': 3378, 'comment_id': 77, 'state': 'CLAIMED'},
+        ]
+        for number in range(1, extra_review_repairs + 1):
+            claims.append({'repair_task_id': f'rv{number}', 'pr': 3378,
+                           'comment_id': 100 + number, 'state': 'COMPLETED'})
+        records = [
+            _make_run('root', created_at='2026-12-01T00:00:00Z',
+                      developer_state='DEVELOPER_UNAVAILABLE',
+                      review_repair_claims=claims),
+            _make_run('cont1', continues='root', created_at='2026-12-01T01:00:00Z'),
+            _make_run('ec2_1', created_at='2026-12-01T02:00:00Z'),
+            _make_run('ec2_2', created_at='2026-12-01T03:00:00Z'),
+            _psc_run('psc1', 'cont1', '2026-12-01T04:00:00Z'),
+            _psc_run('psc2', 'psc1', '2026-12-01T05:00:00Z'),
+            _psc_run('psc3', 'psc2', '2026-12-01T06:00:00Z'),
+            _psc_run('psc4', 'psc3', '2026-12-01T07:00:00Z'),
+        ]
+        for number in range(1, extra_review_repairs + 1):
+            records.append(_make_run(f'rv{number}',
+                                     created_at=f'2026-12-02T0{number}:00:00Z'))
+        return records
+
+    def test_3319_chain_admits_claimed_review_repair(self):
+        policy = {'repair_max': 5, 'test_fail_max': 5}
+        records = self._chain_3319()
+        # The repair itself is a claimed review repair, not a PSC original.
+        self.assertNotIn('cur', {r['task_id'] for r in records})
+        self._admits(records, 'cur', policy)
+
+    def test_3319_chain_with_five_real_review_repairs_is_refused(self):
+        policy = {'repair_max': 5, 'test_fail_max': 5}
+        records = self._chain_3319(extra_review_repairs=5)
+        self._refuses(records, 'cur', policy)
+
+    def test_3319_chain_with_four_real_review_repairs_is_admitted(self):
+        policy = {'repair_max': 5, 'test_fail_max': 5}
+        records = self._chain_3319(extra_review_repairs=4)
+        self._admits(records, 'cur', policy)
+
+    def test_current_psc_original_is_judged_by_the_same_rule(self):
+        policy = {'repair_max': 1, 'test_fail_max': 5}
+        base = [
+            _make_run('root', created_at='2026-12-01T00:00:00Z',
+                      review_repair_claims=[{'repair_task_id': 'r1', 'pr': 1, 'comment_id': 1}]),
+            _make_run('r1', created_at='2026-12-01T01:00:00Z'),
+        ]
+        # The cap is reached for an ordinary Task ...
+        self._refuses(base, 'next', policy)
+        # ... but not for a current Task that is a real PSC original ...
+        current = _psc_run('p2', 'r1', '2026-12-01T02:00:00Z')
+        self._admits(base + [current], 'p2', policy)
+        # ... and a current Task of doubtful shape is still refused.
+        doubtful = _make_run('p2', continues='r1', created_at='2026-12-01T02:00:00Z',
+                             response=json.dumps({'decision': 'PM_SPEC_CORRECTION'}))
+        self._refuses(base + [doubtful], 'p2', policy)
+        with_packet = _make_run('p2', continues='r1', created_at='2026-12-01T02:00:00Z',
+                                response=_psc_response(), repair_packet={'task': 'root'})
+        self._refuses(base + [with_packet], 'p2', policy)
 
 
 if __name__ == '__main__':
