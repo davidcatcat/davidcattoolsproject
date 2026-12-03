@@ -23,7 +23,7 @@ body.term-page { display: flex; flex-direction: column; overflow: hidden; }
 .pane-head { display: none; }
 .new-tab.layout { font-size: 13px; font-weight: 600; padding: 4px 10px; }
 /* 並排: every terminal at once, in a grid (#3416, Owner 2026-12-04). */
-.panes.grid { display: grid; gap: 4px; padding: 4px; }
+.panes.grid { display: grid; gap: 4px; padding: 4px; overflow-y: auto; }
 .panes.grid .pane { position: relative; inset: auto; display: flex; flex-direction: column; min-width: 0;
   min-height: 0; border: 1px solid #3a3a3a; border-radius: 5px; overflow: hidden; }
 .panes.grid .pane.on { border-color: var(--blue); }

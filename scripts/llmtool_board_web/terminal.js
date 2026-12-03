@@ -158,6 +158,7 @@
       tabs[k].tab.setAttribute("aria-selected", k === id ? "true" : "false");
     });
     try { localStorage.setItem("llmtool-term-active", id); } catch (e) { /* none */ }
+    if (grid) t.pane.scrollIntoView({ block: "nearest" });
     requestAnimationFrame(function () {
       if (grid) fitAll();
       else { try { t.fit.fit(); } catch (e) { /* none */ } }
@@ -253,13 +254,23 @@
     var n = order.length;
     panesEl.classList.toggle("grid", grid);
     if (grid && n) {
-      var cols = Math.ceil(Math.sqrt(n));
+      // Two columns (Owner: 直立兩排). Up to four fill the screen; more rows
+      // keep half the screen height each and the page scrolls up and down.
+      var cols = n === 1 ? 1 : 2;
       var rows = Math.ceil(n / cols);
       panesEl.style.gridTemplateColumns = "repeat(" + cols + ", minmax(0, 1fr))";
-      panesEl.style.gridTemplateRows = "repeat(" + rows + ", minmax(0, 1fr))";
+      if (rows <= 2) {
+        panesEl.style.gridTemplateRows = "repeat(" + rows + ", minmax(0, 1fr))";
+        panesEl.style.gridAutoRows = "";
+      } else {
+        var half = Math.max(120, Math.floor((panesEl.clientHeight - 12) / 2));
+        panesEl.style.gridTemplateRows = "";
+        panesEl.style.gridAutoRows = half + "px";
+      }
     } else {
       panesEl.style.gridTemplateColumns = "";
       panesEl.style.gridTemplateRows = "";
+      panesEl.style.gridAutoRows = "";
     }
     order.forEach(function (k) { tabs[k].pane.hidden = !grid && k !== active; });
     layoutBtn.textContent = grid ? "分頁" : "並排";
@@ -275,7 +286,7 @@
   layoutBtn.addEventListener("click", function () { setGrid(!grid); });
 
   document.getElementById("new-tab").addEventListener("click", newTab);
-  window.addEventListener("resize", refit);
+  window.addEventListener("resize", relayout);
   if (window.ResizeObserver) new ResizeObserver(refit).observe(panesEl);
   relayout();
   sync(true).then(function () { setInterval(function () { sync(false); }, 5000); });
