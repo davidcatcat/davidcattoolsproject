@@ -231,6 +231,63 @@ class LiveTests(unittest.TestCase):
                          {ROOT: "drive", CHILD: "developer", OTHER[:8]: "ec2"})
 
 
+class TextTests(unittest.TestCase):
+    PAYLOAD = {
+        "generated_at": "2026-12-03T01:00:00Z",
+        "counts": {"queued": 0, "developing": 1, "testing": 0, "reviewing": 0,
+                   "repairing": 0, "merging": 0, "done": 1, "blocked": 1, "hidden_old": 7},
+        "problems": ["PROCESS_TABLE_UNAVAILABLE (OSError)"],
+        "cards": [
+            {"short": "aaaa1111", "column": "developing", "step": "DEVELOPER_RUNNING",
+             "running": "drive", "route": "agy", "model": "m1", "pr": None, "repairs": 0,
+             "work_seconds": 125, "title": "x" * 80},
+            {"short": "bbbb2222", "column": "blocked", "step": "REVIEW_OUTCOME_UNKNOWN",
+             "running": "", "route": "claude", "model": None, "pr": 3279, "repairs": 2,
+             "work_seconds": 7300, "waiting_seconds": None, "title": "#3210 blocked one"},
+            {"short": "cccc3333", "column": "done", "step": "MERGED", "running": "",
+             "route": "opencode", "model": "m2", "pr": 3266, "repairs": 0,
+             "work_seconds": 60, "title": "done one"},
+        ],
+    }
+
+    def test_blocked_first_done_counted_only(self):
+        text = board.render_text(self.PAYLOAD)
+        lines = text.splitlines()
+        self.assertIn("阻塞 1", lines[1])
+        self.assertIn("未顯示的舊工作 7", lines[1])
+        self.assertIn("問題：PROCESS_TABLE_UNAVAILABLE (OSError)", text)
+        self.assertLess(text.index("[阻塞]"), text.index("[開發中]"))
+        self.assertNotIn("cccc3333", text)
+        self.assertNotIn("[已完成]", text)
+
+    def test_unknown_values_are_not_guessed(self):
+        text = board.render_text(self.PAYLOAD)
+        blocked = next(line for line in text.splitlines() if "bbbb2222" in line)
+        self.assertIn("已等 UNKNOWN", blocked)
+        self.assertIn("claude/UNKNOWN", blocked)
+        self.assertIn("PR #3279", blocked)
+        self.assertIn("修復 2", blocked)
+        self.assertIn("工時 2h01m", blocked)
+
+    def test_running_card_and_long_title(self):
+        line = next(line for line in board.render_text(self.PAYLOAD).splitlines()
+                    if "aaaa1111" in line)
+        self.assertIn("執行中:drive", line)
+        self.assertIn("PR -", line)
+        self.assertIn("工時 2m", line)
+        self.assertTrue(line.endswith("x" * 59 + "…"))
+
+    def test_with_done_lists_finished_work(self):
+        text = board.render_text(self.PAYLOAD, with_done=True)
+        self.assertIn("[已完成]", text)
+        self.assertIn("cccc3333", text)
+
+    def test_empty_payload(self):
+        text = board.render_text({})
+        self.assertIn("UNKNOWN", text.splitlines()[0])
+        self.assertIn("未顯示的舊工作 0", text)
+
+
 class ServerTests(unittest.TestCase):
     def setUp(self):
         self.server, self.url = board.make_board_server(lambda: b'{"cards":[]}')
