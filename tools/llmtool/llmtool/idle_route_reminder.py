@@ -62,7 +62,8 @@ outcome is PM-needed: an unknown or future step code, a missing step, a claim
 in an unknown or unfinished state, an unreadable repair Task and a record that
 cannot be judged. A record that cannot be read at all does not hide the other
 Tasks: it is listed under ``UNATTRIBUTED``. Only a finished Task (abandoned, a closed or dropped lineage,
-or a recorded merge) and a Task without a Developer route are left out. A
+a recorded merge, or a valid merged_into marker by ``task_store.valid_merged_into``,
+#3424) and a Task without a Developer route are left out. A
 Developer run that holds its route is already shown by ``busy`` and
 ``stale_runs``, so it is a running step here, not a PM-needed one.
 """
@@ -75,7 +76,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import worker_availability, worker_dispatch
 from .task_index import record_key
-from .task_store import _developer_timeout_max_seconds
+from .task_store import _developer_timeout_max_seconds, valid_merged_into
 
 DEVELOPER_ROUTES = tuple(sorted(
     worker for worker in worker_dispatch.WORKERS if not worker.endswith('-reviewer')))
@@ -226,10 +227,16 @@ def step_needs_pm(step):
 
 
 def _finished(record):
-    """True for a Task that needs nothing more: abandoned, closed, dropped or merged."""
+    """True for a Task that needs nothing more: abandoned, closed, dropped, merged
+    or carrying a valid merged_into marker (#3424)."""
     from . import task_submission_cli
 
     if record.get('abandonment') is not None:
+        return True
+    # #3424: the Task store reads a valid merged_into marker (#3308) as COMPLETED,
+    # so the reminder does too. The store's own rule decides validity; a marker
+    # with wrong keys, the Task's own ID or a PR out of range is not finished.
+    if valid_merged_into(record.get('merged_into'), task_id=record.get('task_id')):
         return True
     lineage = record.get('lineage')
     if type(lineage) is dict and lineage.get('state') in _FINISHED_LINEAGE_STATES:
