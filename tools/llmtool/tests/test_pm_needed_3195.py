@@ -548,9 +548,20 @@ class StoreTests(fixture._Case):
             self.store, route='codex-developer', kind='NO_ELIGIBLE_WORK',
             reason='Synthetic reason for this idle route.')
 
+    def _stale_note(self):
+        """A valid note stored beside a PM-needed Task, as the store held it before #3195 B.
+
+        ``task idle-note`` now refuses such a route, and a PM-needed Task cannot be
+        made while keeping the route's run identity, so only the new refusal's
+        reading of the PM-needed Tasks is replaced here. These tests are about the
+        inbox reminder, which still reads the real Task records.
+        """
+        with patch.object(idle_route_reminder, 'pm_needed', return_value={}):
+            return self._note()
+
     def test_a_route_with_a_pm_needed_task_is_reminded_despite_a_valid_note(self):
         self._ended('codex', session=self.other_session)
-        self._note()
+        self._stale_note()
         first = self._read()
         self.assertTrue(idle_route_notes.pending(self.store)[1][0]['valid'])
         self.assertIn('codex-developer', first.idle_reminders)
@@ -570,7 +581,7 @@ class StoreTests(fixture._Case):
 
     def test_the_reminder_returns_after_the_limit(self):
         self._ended('codex', session=self.other_session)
-        self._note()
+        self._stale_note()
         self._read()
         later = idle_route_notes._now() + timedelta(minutes=31)
         with patch.object(idle_route_notes, '_now', return_value=later):
@@ -578,7 +589,7 @@ class StoreTests(fixture._Case):
 
     def test_a_pm_needed_route_is_due_in_an_unchanged_store_until_reminded(self):
         self._ended('codex', session=self.other_session)
-        self._note()
+        self._stale_note()
         routes = idle_route_reminder.observe(self.store)
         self.assertTrue(active_pm_inbox._pm_needed_due(self.store, routes))
         self._read()
@@ -596,7 +607,7 @@ class StoreTests(fixture._Case):
 
     def test_a_reminder_that_cannot_be_stored_reminds_nobody(self):
         self._ended('codex', session=self.other_session)
-        self._note()
+        self._stale_note()
         original = idle_route_notes._update
         calls = []
 

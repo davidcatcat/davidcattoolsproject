@@ -84,6 +84,11 @@ class _NotesCase(fixture._Case):
             developer['created_at'] = created_at
         self._write_developer(task_id, developer)
         self._end(task_id, self._dispatch(task_id, developer))
+        # #3195: an ended run whose Task is open needs the PM, and a PM-needed Task
+        # keeps its route from being noted. The abandoned Task is finished, so it
+        # needs nothing; its run still counts in the route's finished-run identity.
+        self.store.abandon(task_id, pm_session_id='pm-' + self.other_session,
+                           reason='Synthetic abandonment')
         return task_id
 
     def _wait(self, *steps, timeout=12, store=None):
@@ -302,9 +307,17 @@ class ValidityTests(_NotesCase):
         return note['valid']
 
     def _identified_record(self):
-        return self._raw_record({
+        path = self._raw_record({
             'provider_profile': 'codex', 'state': 'DEVELOPER_UNAVAILABLE',
             'assignment_id': uuid.uuid4().hex, 'created_at': '2026-11-01T00:00:00Z'})
+        # #3195: an open ended run needs the PM and would keep the route from being
+        # noted. An abandoned Task is finished; its run still counts in the identity.
+        value = json.loads(path.read_text(encoding='utf-8'))
+        value['abandonment'] = {'reason': 'Synthetic abandonment',
+                                'abandoned_at': '2026-11-01T00:00:00Z',
+                                'pm_session_id': self.key}
+        path.write_text(json.dumps(value), encoding='utf-8')
+        return path
 
     def _audit(self, path, decision):
         value = json.loads(path.read_text(encoding='utf-8'))
