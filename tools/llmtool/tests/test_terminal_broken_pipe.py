@@ -141,13 +141,14 @@ class SilenceBrokenPipeNoLeakTest(unittest.TestCase):
     """The temporary devnull sink is closed; no descriptor is left open."""
 
     def test_no_file_descriptor_is_leaked_for_a_real_descriptor(self):
-        read_fd, write_fd = os.pipe()
         before = open_fds()
+        read_fd, write_fd = os.pipe()
         write_stream = os.fdopen(write_fd, 'wb')
         try:
             silence_broken_pipe(write_stream)
-            self.assertEqual(open_fds(), before,
-                             'silence_broken_pipe leaked a file descriptor')
+            self.assertEqual(
+                open_fds(), before | {read_fd, write_fd},
+                'silence_broken_pipe leaked a file descriptor')
         finally:
             write_stream.close()
             os.close(read_fd)
