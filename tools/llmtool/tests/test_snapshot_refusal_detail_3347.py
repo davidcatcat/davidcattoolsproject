@@ -113,6 +113,71 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
         self.assertNotIn('/private/tmp', rendered)
         self.assertNotIn('fatal:', rendered)
 
+    def test_malformed_refs_output_records_for_each_ref_parser_detail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            def git(root, args, *, limit=None, step=None, **kwargs):
+                command = args[0]
+                if command == 'branch':
+                    return b'main'
+                if command == 'rev-parse':
+                    if '--git-dir' in args or '--git-common-dir' in args:
+                        return b'/private/tmp/git-dir'
+                    return b'a' * 40
+                if command == 'for-each-ref':
+                    return b'malformed-ref-record'
+                raise AssertionError('unexpected Git read')
+
+            with mock.patch('llmtool.developer_routes.base.task_completion._git',
+                            side_effect=git):
+                with self.assertRaises(RouteError) as caught:
+                    capture_snapshot(temp)
+
+        refusal = caught.exception
+        self.assertEqual(refusal.code, 'ROUTE_GIT_INSPECTION_FAILED')
+        self.assertEqual(refusal.facts, {
+            'snapshot_step': 'REFS',
+            'git_subcommand': 'for-each-ref',
+            'inner_code': 'EXCEPTION',
+        })
+        rendered = ' '.join((refusal.code, repr(refusal.facts), str(refusal)))
+        self.assertNotIn('malformed-ref-record', rendered)
+        self.assertNotIn('/private/tmp', rendered)
+
+    def test_invalid_porcelain_record_records_status_parser_detail(self):
+        cases = (
+            ((b'??x\0',), False),
+            ((b'', b'R  new.txt\0'), True),
+        )
+        for raws, runner_ran in cases:
+            with self.subTest(raws=raws):
+                calls = []
+                snapshots = iter((self.before, self.after))
+
+                def runner(*args):
+                    calls.append(args)
+                    return 0, b'ok', b''
+
+                with mock.patch(
+                        'llmtool.developer_routes.base.task_completion.collect_git_snapshot',
+                        return_value=self.git):
+                    with mock.patch(
+                            'llmtool.developer_routes.base.task_completion._git',
+                            side_effect=raws):
+                        with self.assertRaises(RouteError) as caught:
+                            run_route(self.route, request('.'), gate=lambda: True,
+                                      runner=runner,
+                                      boundary=SnapshotBoundary(),
+                                      snapshot=lambda root: next(snapshots))
+                self.assertEqual(caught.exception.code,
+                                 'FAKE_GIT_STATE_CHANGED_SNAPSHOT')
+                self.assertEqual(caught.exception.facts, {
+                    'git_state_label': 'SNAPSHOT',
+                    'snapshot_step': 'PORCELAIN_STATUS',
+                    'git_subcommand': 'status',
+                    'inner_code': 'ROUTE_GIT_STATUS_INVALID',
+                })
+                self.assertEqual(bool(calls), runner_ran)
+
     def test_post_runner_porcelain_status_failure_records_its_step(self):
         failure = snapshot_failure(
             'GIT_INSPECTION_TIMEOUT', step='PORCELAIN_STATUS',

@@ -909,7 +909,8 @@ def capture_snapshot(root):
         raise RouteError(
             'ROUTE_GIT_INSPECTION_FAILED',
             facts=_snapshot_read_facts(
-                exc, fallback_step=SNAPSHOT_STEP_REFS)) from None
+                exc, fallback_step=SNAPSHOT_STEP_REFS,
+                fallback_subcommand='for-each-ref')) from None
     # Read after refs: a list older than refs could miss a new worktree's branch.
     branch_line = b'branch refs/heads/'
     worktree_branches = frozenset(
@@ -1132,13 +1133,19 @@ def _git_status_paths(root):
         if not record:
             continue
         if len(record) < 4 or record[2:3] != b' ':
-            raise RouteError('ROUTE_GIT_STATUS_INVALID')
+            raise RouteError(
+                'ROUTE_GIT_STATUS_INVALID',
+                facts={'snapshot_step': SNAPSHOT_STEP_PORCELAIN_STATUS,
+                       'git_subcommand': 'status'})
         paths.append(os.fsdecode(record[3:]))
         # Porcelain -z emits the original path in a second NUL record for a
         # rename/copy. Both ends are potentially outside the authorized set.
         if record[:2] in (b'R ', b'C ', b' R', b' C'):
             if index >= len(records) or not records[index]:
-                raise RouteError('ROUTE_GIT_STATUS_INVALID')
+                raise RouteError(
+                    'ROUTE_GIT_STATUS_INVALID',
+                    facts={'snapshot_step': SNAPSHOT_STEP_PORCELAIN_STATUS,
+                           'git_subcommand': 'status'})
             paths.append(os.fsdecode(records[index]))
             index += 1
     return tuple(paths)
