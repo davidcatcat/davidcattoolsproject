@@ -67,6 +67,7 @@ from llmtool.task_completion import read_d6_registration  # noqa: E402
 from llmtool import worker_dispatch  # noqa: E402
 from llmtool import active_pm_inbox, developer_assignment_inbox  # noqa: E402
 from llmtool import role_config  # noqa: E402
+from llmtool.review_dispatch import _claude_launch_quota_refusal  # noqa: E402
 from llmtool.task_store import TaskStore  # noqa: E402
 
 ASSIGNMENT_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
@@ -189,7 +190,7 @@ def _worker_key(role):
     raise DispatchError("WORKER_UNKNOWN")
 
 
-def _run(argv, *, cwd=None, timeout=CLI_TIMEOUT, env=None):
+def _run(argv, *, cwd=None, timeout=CLI_TIMEOUT, env=None, include_stderr=False):
     try:
         proc = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
                               timeout=timeout, check=False, env=env)
@@ -197,7 +198,10 @@ def _run(argv, *, cwd=None, timeout=CLI_TIMEOUT, env=None):
         raise DispatchError("CLAUDE_CLI_UNAVAILABLE", type(exc).__name__)
     if len(proc.stdout) > OUTPUT_LIMIT:
         raise DispatchError("CLAUDE_CLI_OUTPUT_TOO_LARGE")
-    return proc.returncode, proc.stdout.decode("utf-8", "replace")
+    out = proc.stdout.decode("utf-8", "replace")
+    if include_stderr:
+        return proc.returncode, out, proc.stderr
+    return proc.returncode, out
 
 
 def list_agents(claude, *, include_done=False, env=None):
@@ -505,9 +509,11 @@ def dispatch(*, claude, target, role, task_id, prompt, repo_root, timeout, poll_
         launch_env["ANTHROPIC_MODEL"] = launch_model
     elif not launch_env.get("ANTHROPIC_MODEL") and role_settings.get("model"):
         launch_env["ANTHROPIC_MODEL"] = role_settings["model"]
-    code, output = _run(argv, cwd=cwd, env=launch_env)
+    code, output, stderr = _run(argv, cwd=cwd, env=launch_env, include_stderr=True)
     if code != 0:
-        receipt["reason"] = "LAUNCH_FAILED"
+        receipt["reason"] = ("QUOTA_OR_USAGE_LIMIT"
+                             if _claude_launch_quota_refusal(output, stderr)
+                             else "LAUNCH_FAILED")
         return receipt
     no_prompt = NO_PROMPT_MARKER in output
     deadline = time.monotonic() + timeout
