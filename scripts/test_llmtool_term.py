@@ -278,10 +278,18 @@ class ServerTests(unittest.TestCase):
         sock, line, key, head = self.ws(session_id)
         self.assertEqual(line, b"HTTP/1.1 101 Switching Protocols")
         self.assertIn(bt.accept_key(key).encode(), head)
-        sock.sendall(bt.encode_frame(bt.OP_TEXT, json.dumps({"type": "resize", "cols": 100,
-                                                              "rows": 30}).encode(), mask=b"abcd"))
-        sock.sendall(bt.encode_frame(bt.OP_BINARY, b"echo ws-$((6*7)); stty size\n", mask=b"wxyz"))
-        out = read_until(sock, b"30 100")
+        # A resize sent while the login shell is still starting showed 24 80 once
+        # on the hosted Mac runner (main FULL run 47192928798), so the size is
+        # asked again after the shell has settled. A resize that never reaches
+        # the PTY still fails here.
+        out = b""
+        for _ in range(5):
+            sock.sendall(bt.encode_frame(bt.OP_TEXT, json.dumps({"type": "resize", "cols": 100,
+                                                                  "rows": 30}).encode(), mask=b"abcd"))
+            sock.sendall(bt.encode_frame(bt.OP_BINARY, b"echo ws-$((6*7)); stty size\n", mask=b"wxyz"))
+            out += read_until(sock, b"30 100", timeout=4.0)
+            if b"30 100" in out:
+                break
         self.assertIn(b"ws-42", out)
         self.assertIn(b"30 100", out)
         status, _, body = self.http("GET", f"/{self.token}/term-list")
