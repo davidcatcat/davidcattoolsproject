@@ -162,10 +162,19 @@ def _json(handler, status: int, value) -> None:
                         "application/json")
 
 
-def list_sessions(handler, state_dir: str = term.STATE_DIR) -> None:
+def _ask(payload: dict, state_dir: str) -> dict:
+    """One host request; once more if the idle host exited just as we asked."""
     try:
         term.ensure_host(state_dir)
-        answer = term.request({"op": "list"}, state_dir)
+        return term.request(payload, state_dir)
+    except (OSError, ValueError):
+        term.ensure_host(state_dir)
+        return term.request(payload, state_dir)
+
+
+def list_sessions(handler, state_dir: str = term.STATE_DIR) -> None:
+    try:
+        answer = _ask({"op": "list"}, state_dir)
     except (OSError, ValueError):
         _json(handler, 503, {"ok": False, "error": "TERMINAL_HOST_UNAVAILABLE"})
         return
@@ -197,8 +206,7 @@ def post(handler, name: str, state_dir: str = term.STATE_DIR) -> None:
         if key in body:
             payload[key] = body[key]
     try:
-        term.ensure_host(state_dir)
-        answer = term.request(payload, state_dir)
+        answer = _ask(payload, state_dir)
     except (OSError, ValueError):
         _json(handler, 503, {"ok": False, "error": "TERMINAL_HOST_UNAVAILABLE"})
         return
