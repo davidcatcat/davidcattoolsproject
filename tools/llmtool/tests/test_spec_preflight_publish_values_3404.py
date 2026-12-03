@@ -123,6 +123,36 @@ class PublishTimeValueTests(unittest.TestCase):
         self.assertEqual(spec_preflight.check_publish_time_value_requested(spec), [])
         self.assertEqual(self.run_main(spec), (0, OK))
 
+    def test_mixed_action_unrelated_sha256_with_guidance_target_passes(self):
+        specs = (
+            dict(
+                BASE_SPEC,
+                goal="Update AGENTS.md wording and compute the sha256 digest of the test fixture.",
+                acceptance=["AGENTS.md wording and the test fixture sha256 digest are updated."],
+            ),
+            dict(
+                BASE_SPEC,
+                goal="Update CLAUDE.md with a note about the sha256 digest of the test fixture.",
+                write=["CLAUDE.md"],
+            ),
+            dict(
+                BASE_SPEC,
+                goal="Update AGENTS.md wording, and do not compute the AGENTS.md sha256 digest.",
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Verify the AGENTS.md hash and update the test fixture."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["The AGENTS.md hash in guidance-drift.json is not updated."],
+            ),
+        )
+        for spec in specs:
+            with self.subTest(goal=spec["goal"], acceptance=spec["acceptance"]):
+                self.assertEqual(spec_preflight.check_publish_time_value_requested(spec), [])
+                self.assertEqual(self.run_main(spec), (0, OK))
+
     def test_corrected_task_3bb19c08_wording_passes(self):
         specs = (
             dict(

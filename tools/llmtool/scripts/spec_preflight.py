@@ -318,23 +318,67 @@ _PUBLISH_VALUE_NEGATION = re.compile(
     re.IGNORECASE,
 )
 
-_PUBLISH_VALUE_HASH = re.compile(
-    r"\b(?:hash(?:es)?|digest(?:s)?|sha-?256)\b",
+_PUBLISH_VALUE_GUIDANCE_DOC = r"(?:AGENTS\.md|CLAUDE\.md)"
+_PUBLISH_VALUE_DRIFT_FILE = r"(?:tools/llmtool/)?guidance-drift\.json"
+_PUBLISH_VALUE_TARGET = (
+    r"(?<![a-zA-Z0-9_.-])"
+    rf"(?:{_PUBLISH_VALUE_DRIFT_FILE}|{_PUBLISH_VALUE_GUIDANCE_DOC})"
+    r"(?![a-zA-Z0-9_.-])"
+)
+_PUBLISH_VALUE_DRIFT_TARGET = (
+    r"(?<![a-zA-Z0-9_.-])"
+    rf"{_PUBLISH_VALUE_DRIFT_FILE}"
+    r"(?![a-zA-Z0-9_.-])"
+)
+_PUBLISH_VALUE_HASH_WORD = r"\b(?:hash(?:es)?|digest(?:s)?|sha-?256)\b"
+_PUBLISH_VALUE_HASH_PHRASE = (
+    rf"{_PUBLISH_VALUE_HASH_WORD}(?:\s+{_PUBLISH_VALUE_HASH_WORD})?"
+)
+_PUBLISH_VALUE_MODIFIERS = (
+    r"(?:(?:the|a|an|any|all|each|every|new|updated|recomputed|refreshed"
+    r"|current|expected|latest|resulting|file|content|contents)\s+)*"
+)
+
+_PUBLISH_VALUE_TARGET_HASH = re.compile(
+    r"(?:"
+    rf"{_PUBLISH_VALUE_TARGET}(?:\s+(?:and|or)\s+{_PUBLISH_VALUE_TARGET})?"
+    rf"(?:'s)?\s+{_PUBLISH_VALUE_MODIFIERS}{_PUBLISH_VALUE_HASH_PHRASE}"
+    r"|"
+    rf"{_PUBLISH_VALUE_HASH_PHRASE}\s+(?:of|for|in|from|to)\s+"
+    rf"(?:the\s+)?{_PUBLISH_VALUE_TARGET}"
+    r"|"
+    rf"{_PUBLISH_VALUE_DRIFT_TARGET}\s+with\s+{_PUBLISH_VALUE_MODIFIERS}"
+    rf"{_PUBLISH_VALUE_HASH_PHRASE}"
+    r")",
     re.IGNORECASE,
 )
 
-_PUBLISH_VALUE_TARGET = re.compile(
-    r"(?<![a-zA-Z0-9_.-])"
-    r"(?:(?:tools/llmtool/)?guidance-drift\.json|AGENTS\.md|CLAUDE\.md)"
-    r"(?![a-zA-Z0-9_.-])",
+_PUBLISH_VALUE_ACTIVE_GAP = re.compile(
+    rf"^\s*{_PUBLISH_VALUE_MODIFIERS}$",
+    re.IGNORECASE,
+)
+
+_PUBLISH_VALUE_PASSIVE_AUX = re.compile(
+    r"^\s*"
+    rf"(?:(?:in|for|of)\s+(?:the\s+)?{_PUBLISH_VALUE_TARGET}\s+)?"
+    r"(?:(?:must|should|will|can|may|needs\s+to|has\s+to)\s+)?"
+    r"(?:is|are|was|were|be|being|been|gets)\s+"
+    r"(?:(?:also|then|automatically|newly)\s+)*$",
+    re.IGNORECASE,
 )
 
 _SENTENCE_SPLIT = re.compile(r"(?:\.(?=\s|$)|[;\n]+)")
 
 
-def _has_positive_publish_verb(sentence: str) -> bool:
-    for match in _PUBLISH_VALUE_VERB.finditer(sentence):
-        if not _PUBLISH_VALUE_NEGATION.search(sentence[: match.start()]):
+def _is_target_hash_requested(sentence: str, match: re.Match[str]) -> bool:
+    for verb in _PUBLISH_VALUE_VERB.finditer(sentence[: match.start()]):
+        if (
+            _PUBLISH_VALUE_ACTIVE_GAP.match(sentence[verb.end() : match.start()])
+            and not _PUBLISH_VALUE_NEGATION.search(sentence[: verb.start()])
+        ):
+            return True
+    for verb in _PUBLISH_VALUE_VERB.finditer(sentence, match.end()):
+        if _PUBLISH_VALUE_PASSIVE_AUX.match(sentence[match.end() : verb.start()]):
             return True
     return False
 
@@ -353,12 +397,9 @@ def check_publish_time_value_requested(spec: dict[str, Any]) -> list[str]:
         if not isinstance(value, str):
             continue
         for sentence in _SENTENCE_SPLIT.split(value):
-            if (
-                _PUBLISH_VALUE_TARGET.search(sentence)
-                and _PUBLISH_VALUE_HASH.search(sentence)
-                and _has_positive_publish_verb(sentence)
-            ):
-                return [PUBLISH_TIME_VALUE_LABEL]
+            for match in _PUBLISH_VALUE_TARGET_HASH.finditer(sentence):
+                if _is_target_hash_requested(sentence, match):
+                    return [PUBLISH_TIME_VALUE_LABEL]
     return []
 
 
