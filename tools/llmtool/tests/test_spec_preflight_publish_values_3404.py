@@ -175,6 +175,14 @@ class PublishTimeValueTests(unittest.TestCase):
                 BASE_SPEC,
                 acceptance=["Do not compute or update the guidance-drift.json hash."],
             ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Do not compute the AGENTS.md hash."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Do not manually compute the AGENTS.md hash."],
+            ),
         )
         for spec in specs:
             with self.subTest(acceptance=spec["acceptance"], limits=spec.get("limits")):

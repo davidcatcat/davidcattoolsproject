@@ -313,8 +313,12 @@ _PUBLISH_VALUE_VERB = re.compile(
 
 _PUBLISH_VALUE_NEGATION = re.compile(
     r"(?:do\s+not|don't|does\s+not|doesn't|never|must\s+not|mustn't"
-    r"|should\s+not|shouldn't|cannot|can't|not\s+to|without)\s+"
-    r"(?:" + _PUBLISH_VALUE_VERB_STEMS + r"(?:\s*,\s*(?:(?:or|and|nor)\s+)?|\s+(?:or|and|nor)\s+))*$",
+    r"|should\s+not|shouldn't|will\s+not|won't|cannot|can't|not\s+to|without)\s+"
+    r"(?:(?:also|ever|manually|directly)\s+)?"
+    r"(?:"
+    + _PUBLISH_VALUE_VERB_STEMS
+    + r"(?:\s*,\s*(?:(?:or|and|nor)\s+)?|\s+(?:or|and|nor)\s+)"
+    r")*$",
     re.IGNORECASE,
 )
 
