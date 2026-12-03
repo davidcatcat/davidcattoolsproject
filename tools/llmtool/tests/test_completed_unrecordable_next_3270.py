@@ -94,13 +94,26 @@ class _Base(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name) / 'tasks'
-        self.root.mkdir()
+        self.runs = 0
+
+    def fresh_root(self):
+        """A new store root per run: the verdict-post receipt sits beside it.
+
+        The receipt is keyed by Task and reviewer and holds a digest of the
+        posted text, so a run that posts a different text must not see the
+        receipt of an earlier run or sub-test.
+        """
+        self.runs += 1
+        base = Path(self.temp.name) / f'run-{self.runs}'
+        base.mkdir()
+        root = base / 'tasks'
+        root.mkdir()
+        return root
 
     def run_one(self, entry, record, *, record_call=None, comments=()):
         """Run plan_advance or advance on a copy of record; return (result, ctx)."""
         calls, posted, dispatched = [], [], []
-        store = _Store(copy.deepcopy(record), calls, self.root)
+        store = _Store(copy.deepcopy(record), calls, self.fresh_root())
         base_get = plan_tests.github()
 
         def github_get(path):
