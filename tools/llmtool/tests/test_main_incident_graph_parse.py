@@ -11,10 +11,10 @@ documented behaviour:
 * the input is not changed;
 * the ``path`` argument does not change the result.
 
-The recursion case is bounded and side-effect free: the deep source's
-nesting is twice the interpreter's *current* recursion limit (read with
-``sys.getrecursionlimit()``; the limit is never changed), so the parser
-aborts after at most that many levels and the test finishes quickly.
+The recursion case is bounded and finishes quickly: the deep source is
+1000 nested ``if`` statements (a few KB), and the recursion limit is
+lowered to 250 just for the single ``parse`` call (restored in a
+``finally`` block), so the parser aborts after a few hundred levels.
 """
 
 from __future__ import annotations
@@ -59,13 +59,19 @@ def test_source_with_nul_character_returns_none():
 
 
 def test_nesting_deep_enough_to_exceed_recursion_returns_none():
-    # Nesting is twice the interpreter's current recursion limit (read
-    # only, never changed): the parser aborts after at most that many
-    # levels with RecursionError (or the 3.12+ SourceTooDeep ValueError,
-    # which parse also catches), so the case is bounded and finishes
-    # quickly on any platform.
-    deep = 'if x:\n' * (2 * sys.getrecursionlimit())
-    assert m.parse(deep, PATH) is None
+    # Bounded and quick: the deep source is small (1000 nested ``if``
+    # statements, a few KB), and the recursion limit is lowered to 250
+    # just for the single ``parse`` call and restored in ``finally``.
+    # The parser aborts after a few hundred levels with RecursionError
+    # (or the 3.12+ SourceTooDeep ValueError, which parse also catches),
+    # so the case is deterministic on any platform.
+    deep = 'if x:\n' * 1000
+    original = sys.getrecursionlimit()
+    sys.setrecursionlimit(250)
+    try:
+        assert m.parse(deep, PATH) is None
+    finally:
+        sys.setrecursionlimit(original)
 
 
 def test_input_is_not_changed():
