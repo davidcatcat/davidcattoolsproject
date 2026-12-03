@@ -8183,7 +8183,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     elif step in ('WAITING_REPAIR', 'NEEDS_CWD', 'RUNTIME_NOT_ON_PATH',
                   'REVIEW_NO_CODE_FINDING'):
         codes.append(step)
-    if step == SAME_OUT_OF_WRITE_FAILURE_STOP:
+    if SAME_OUT_OF_WRITE_FAILURE_STOP in codes:
         next_action = _SAME_OUT_OF_WRITE_NEXT_STEP
     elif step == 'REVIEW_NOT_POSTED':
         stop_claim = (_head_record_claim(record, number, d6.get('result_head'))

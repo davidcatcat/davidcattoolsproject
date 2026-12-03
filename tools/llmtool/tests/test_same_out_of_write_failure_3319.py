@@ -19,14 +19,14 @@ LINUX_CHECK = 'check (Linux 3.14)'
 FAILING_PATH = 'tools/llmtool/tests/test_beta.py'
 
 
-def _pass_receipt(record):
+def _pass_receipt(record, modules=('test_task_store',)):
     receipt = {
         'task_id': record['task_id'],
         'run_id': record['run_id'],
         'executor_task': 'executor-1',
         'source_sha': HEAD,
         'result': 'PASS',
-        'modules': ['test_task_store'],
+        'modules': list(modules),
         'ran_total': 1,
         'elapsed_s': 0.01,
         'final': ['OK'],
@@ -54,7 +54,8 @@ def _fail_receipt(record, *, failures, excerpt):
     return receipt
 
 
-def _base_record(*, claims=None, write_paths=None, receipt=None):
+def _base_record(*, claims=None, write_paths=None, receipt=None,
+                 pass_modules=('test_task_store',)):
     record = {
         'task_id': TASK_ID,
         'run_id': '2' * 32,
@@ -73,7 +74,8 @@ def _base_record(*, claims=None, write_paths=None, receipt=None):
         'completion_events': [],
         'remote_test_outcomes': [],
     }
-    record['remote_test_receipts'] = [receipt or _pass_receipt(record)]
+    record['remote_test_receipts'] = [
+        receipt or _pass_receipt(record, modules=pass_modules)]
     return record
 
 
@@ -247,7 +249,8 @@ class SameOutOfWriteFailureStopTests(unittest.TestCase):
     def test_hosted_ci_failing_module_in_write_opens_counted_repair(self):
         record = _base_record(
             claims=[_prior_claim()],
-            write_paths=[FAILING_PATH])
+            write_paths=[FAILING_PATH],
+            pass_modules=('test_beta', 'test_task_store'))
         result, repair, _store = self._advance(
             record, _github(_files('test_beta'), _ci_failure('test_beta')))
 
