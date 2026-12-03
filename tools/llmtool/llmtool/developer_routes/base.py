@@ -262,6 +262,8 @@ class RouteResult:
     # #2503: the screened, bounded tail of the CLI's stderr (developer_stderr), never
     # the raw stream.
     stderr_excerpt: str | None = None
+    # #3000: metadata-only observation of out-of-scope Read/Glob/Grep calls.
+    outside_reads: Mapping[str, Any] | None = None
 
 
 class DeveloperRoute(ABC):
@@ -342,6 +344,10 @@ class DeveloperRoute(ABC):
         """
         return False
 
+    def outside_reads(self, parsed: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        """Optional hook, default none: metadata of out-of-scope read tool calls."""
+        return None
+
     def validate_request(self, request: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(request, Mapping):
             raise RouteError(f'{self.name.upper()}_REQUEST_INVALID')
@@ -366,6 +372,12 @@ class DeveloperRoute(ABC):
                     '\\' in path or any(part in ('', '.', '..') for part in path.split('/'))
                     for path in paths)):
             raise RouteError(f'{self.name.upper()}_REQUEST_INVALID')
+        read_paths = value.get('read_paths', ())
+        if (type(read_paths) not in (tuple, list) or
+                any(type(path) is not str or not path or path.startswith('/') or
+                    '\\' in path or any(part in ('', '.', '..') for part in path.split('/'))
+                    for path in read_paths)):
+            raise RouteError(f'{self.name.upper()}_REQUEST_INVALID')
         branch, head = value['expected_branch'], value['expected_head']
         if (type(branch) is not str or not branch or type(head) is not str or
                 re.fullmatch(r'[0-9a-f]{40}', head) is None):
@@ -379,7 +391,7 @@ class DeveloperRoute(ABC):
             raise RouteError(f'{self.name.upper()}_REQUEST_INVALID',
                              facts={'timeout_refusal': exc.code}) from None
         value.update(root=str(root), model=model, effort=effort, timeout=timeout,
-                     write_paths=tuple(paths))
+                     read_paths=tuple(read_paths), write_paths=tuple(paths))
         validate_workflow_grants(value)
         return value
 
@@ -1017,6 +1029,23 @@ def _result_evidence(route, parsed):
     return None
 
 
+def _result_outside_reads(route, parsed):
+    """Metadata-only out-of-scope read observations from the route, else None."""
+    hook = getattr(route, 'outside_reads', None)
+    if not callable(hook):
+        return None
+    try:
+        observed = hook(parsed)
+    except Exception:
+        return None
+    if (isinstance(observed, Mapping) and set(observed) == {'count', 'targets'} and
+            type(observed['count']) is int and observed['count'] >= 0 and
+            type(observed['targets']) is tuple and
+            all(type(item) is str for item in observed['targets'])):
+        return {'count': observed['count'], 'targets': observed['targets']}
+    return None
+
+
 def _quota_evidence(route, parsed):
     """{condition: QUOTA_EXHAUSTED} only when a parsed provider field reports it."""
     hook = getattr(route, 'provider_quota_reported', None)
@@ -1363,7 +1392,8 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
                                code, stdout_hash, elapsed,
                                getattr(execute, 'last_cleanup_status', 'UNKNOWN'), dict(proof),
                                _result_evidence(route, parsed),
-                               stderr_excerpt=developer_stderr.safe_excerpt(stderr))
+                               stderr_excerpt=developer_stderr.safe_excerpt(stderr),
+                               outside_reads=_result_outside_reads(route, parsed))
         except Exception:
             raise RouteError(_route_code(route, 'OUTPUT_INVALID')) from None
     except RouteError as exc:

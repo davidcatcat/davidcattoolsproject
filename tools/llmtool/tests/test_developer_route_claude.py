@@ -9,7 +9,12 @@ from unittest import mock
 import uuid
 
 from llmtool.developer_routes import ClaudeRoute, RouteError, load_route_config
-from llmtool.developer_routes.claude import MAX_PROMPT_BYTES
+from llmtool.developer_routes.claude import (
+    MAX_OUTSIDE_READ_TARGETS,
+    MAX_OUTSIDE_READ_TARGET_CHARS,
+    MAX_PROMPT_BYTES,
+    OUTSIDE_REPO_PLACEHOLDER,
+)
 from llmtool.developer_routes.base import capture_snapshot, run_route
 
 
@@ -49,11 +54,14 @@ class ClaudeRouteTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def request(self, prompt='bounded prompt'):
-        return {'root': str(self.root), 'prompt': prompt, 'model': 'claude-opus-5-5',
-                'effort': 'high', 'expected_branch': self.branch,
-                'expected_head': self.head, 'write_paths': ['source.py'],
-                'executable': '/usr/bin/claude'}
+    def request(self, prompt='bounded prompt', *, read_paths=None):
+        req = {'root': str(self.root), 'prompt': prompt, 'model': 'claude-opus-5-5',
+               'effort': 'high', 'expected_branch': self.branch,
+               'expected_head': self.head, 'write_paths': ['source.py'],
+               'executable': '/usr/bin/claude'}
+        if read_paths is not None:
+            req['read_paths'] = read_paths
+        return req
 
     def envelope(self, **updates):
         value = {'type': 'result', 'subtype': 'success', 'is_error': False,
@@ -65,8 +73,14 @@ class ClaudeRouteTests(unittest.TestCase):
         value.update(updates)
         return json.dumps(value).encode()
 
+    def stream(self, *events, result_updates=None):
+        lines = [json.dumps(event) for event in events]
+        if result_updates is not False:
+            lines.append(self.envelope(**(result_updates or {})).decode())
+        return ('\n'.join(lines) + '\n').encode()
+
     def run_case(self, *, gate=True, verified=True, stdout=None, stderr=b'', code=0,
-                 outside=False):
+                 outside=False, read_paths=None):
         (self.root / 'source.py').write_text('original\n')
         calls = []
         raw = self.envelope() if stdout is None else stdout
@@ -79,8 +93,9 @@ class ClaudeRouteTests(unittest.TestCase):
             return code, raw, stderr
 
         try:
-            result = run_route(self.route, self.request(), gate=lambda: gate,
-                               runner=runner, boundary=Boundary(verified),
+            result = run_route(self.route, self.request(read_paths=read_paths),
+                               gate=lambda: gate, runner=runner,
+                               boundary=Boundary(verified),
                                snapshot=capture_snapshot)
             return result, calls
         finally:
@@ -98,11 +113,12 @@ class ClaudeRouteTests(unittest.TestCase):
         self.assertEqual(calls[0][0], ['/verified-boundary'] + self.route.build_argv(
             '/usr/bin/claude', self.request()))
         request = self.request(prompt='--please interpret as prompt')
-        expected = ['/usr/bin/claude', '-p', '--output-format', 'json', '--model',
-                    'claude-opus-5-5', '--effort', 'high', '--no-session-persistence',
-                    '--restricted', '--tools', 'Read,Edit,Write,Glob,Grep',
-                    '--permission-mode', 'acceptEdits', '--permission-prompts', 'none',
-                    '--strict-mcp-config', '--', request['prompt']]
+        expected = ['/usr/bin/claude', '-p', '--output-format', 'stream-json', '--verbose',
+                    '--model', 'claude-opus-5-5', '--effort', 'high',
+                    '--no-session-persistence', '--restricted', '--tools',
+                    'Read,Edit,Write,Glob,Grep', '--permission-mode', 'acceptEdits',
+                    '--permission-prompts', 'none', '--strict-mcp-config', '--',
+                    request['prompt']]
         self.assertEqual(self.route.build_argv(request['executable'], request), expected)
         for forbidden in ('--bg', '--resume', '--continue', '--fallback-model', '--bare',
                           '--dangerously-skip-permissions', '--add-dir'):
@@ -397,6 +413,110 @@ class ClaudeRouteTests(unittest.TestCase):
         path = self.root / 'without.json'
         path.write_text(json.dumps(without))
         self.assertNotIn('claude', load_route_config(path)['routes'])
+
+    def test_outside_reads_zero_when_in_scope_or_absent_3000(self):
+        stdout = self.stream(
+            {'type': 'system', 'subtype': 'init'},
+            {'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'name': 'Read',
+                 'input': {'file_path': str(self.root / 'source.py')}},
+                {'type': 'tool_use', 'name': 'Read',
+                 'input': {'file_path': 'docs/spec.md'}},
+                {'type': 'tool_use', 'name': 'Glob',
+                 'input': {'pattern': '*.py', 'path': 'pkg'}},
+                {'type': 'tool_use', 'name': 'Grep',
+                 'input': {'pattern': 'def ', 'path': str(self.root / 'pkg' / 'sub')}},
+                {'type': 'tool_use', 'name': 'Edit',
+                 'input': {'file_path': 'source.py'}},
+            ]}},
+            {'type': 'user', 'message': {'content': [
+                {'type': 'tool_result', 'content': 'SENSITIVE_TOOL_OUTPUT_MARKER'},
+            ]}},
+        )
+        result, _calls = self.run_case(stdout=stdout, read_paths=['docs/spec.md', 'pkg'])
+        self.assertEqual(result.status, 'DONE')
+        self.assertEqual(result.outside_reads, {'count': 0, 'targets': ()})
+        self.assertNotIn('SENSITIVE_TOOL_OUTPUT_MARKER', repr(result.outside_reads))
+
+    def test_outside_reads_observes_deduplicates_and_bounds_3000(self):
+        stdout = self.stream(
+            {'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'name': 'Read',
+                 'input': {'file_path': str(self.root / 'other.py')}},
+                {'type': 'tool_use', 'name': 'Read',
+                 'input': {'file_path': './other.py'}},
+                {'type': 'tool_use', 'name': 'Glob',
+                 'input': {'pattern': '**/*.py'}},
+                {'type': 'tool_use', 'name': 'Grep',
+                 'input': {'pattern': 'secret', 'path': str(self.root)}},
+                {'type': 'tool_use', 'name': 'Grep',
+                 'input': {'pattern': 'x', 'path': 'pkg_extra/mod.py'}},
+            ]}},
+            {'type': 'user', 'message': {'content': [
+                {'type': 'tool_result', 'content': 'FILE_CONTENT_MARKER'},
+            ]}},
+        )
+        result, _calls = self.run_case(stdout=stdout, read_paths=['pkg'])
+        self.assertEqual(result.outside_reads, {
+            'count': 5,
+            'targets': ('other.py', '.', 'pkg_extra/mod.py'),
+        })
+        self.assertNotIn('FILE_CONTENT_MARKER', repr(result.outside_reads))
+
+        # Bounds on target count and target length.
+        long_path = 'a' * (MAX_OUTSIDE_READ_TARGET_CHARS + 50) + '.py'
+        many_calls = [
+            {'type': 'tool_use', 'name': 'Read', 'input': {'file_path': long_path}},
+        ] + [
+            {'type': 'tool_use', 'name': 'Read', 'input': {'file_path': f'dir/f{i}.py'}}
+            for i in range(MAX_OUTSIDE_READ_TARGETS + 10)
+        ]
+        bounded_stdout = self.stream({'type': 'assistant', 'message': {'content': many_calls}})
+        bounded_result, _calls = self.run_case(stdout=bounded_stdout, read_paths=['pkg'])
+        self.assertEqual(bounded_result.outside_reads['count'], MAX_OUTSIDE_READ_TARGETS + 11)
+        self.assertEqual(len(bounded_result.outside_reads['targets']), MAX_OUTSIDE_READ_TARGETS)
+        self.assertEqual(len(bounded_result.outside_reads['targets'][0]),
+                         MAX_OUTSIDE_READ_TARGET_CHARS)
+
+    def test_outside_reads_escaping_paths_use_fixed_placeholder_3000(self):
+        outside_abs = str(self.temp_root / 'outside_secret.txt')
+        stdout = self.stream(
+            {'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'name': 'Read', 'input': {'file_path': outside_abs}},
+                {'type': 'tool_use', 'name': 'Grep',
+                 'input': {'pattern': 'x', 'path': '../outside_rel.txt'}},
+                {'type': 'tool_use', 'name': 'Glob',
+                 'input': {'pattern': '*', 'path': 'sub/../../escaped'}},
+            ]}},
+        )
+        result, _calls = self.run_case(stdout=stdout, read_paths=['source.py'])
+        self.assertEqual(result.outside_reads, {
+            'count': 3,
+            'targets': (OUTSIDE_REPO_PLACEHOLDER,),
+        })
+        serialized = repr(result.outside_reads)
+        self.assertNotIn('outside_secret', serialized)
+        self.assertNotIn('outside_rel', serialized)
+        self.assertNotIn('escaped', serialized)
+
+    def test_stream_without_result_is_output_invalid_3000(self):
+        no_result = self.stream(
+            {'type': 'system', 'subtype': 'init'},
+            {'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'name': 'Read', 'input': {'file_path': 'other.py'}},
+            ]}},
+            result_updates=False,
+        )
+        with self.assertRaises(RouteError) as caught:
+            self.run_case(stdout=no_result, read_paths=['source.py'])
+        self.assertEqual(caught.exception.code, 'CLAUDE_OUTPUT_INVALID')
+
+    def test_invalid_read_paths_refused_3000(self):
+        for bad in ('source.py', ['/abs'], ['../up'], ['a\\b'], [123]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(RouteError) as caught:
+                    self.route.validate_request(self.request(read_paths=bad))
+                self.assertEqual(caught.exception.code, 'CLAUDE_REQUEST_INVALID')
 
 
 if __name__ == '__main__':
