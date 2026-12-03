@@ -30,11 +30,15 @@ from .errors import LLMToolError
 #   inside base.py:799.
 # - CLAUDE_ENV_INVALID: ClaudeRoute.build_env (claude.py:90), called at
 #   base.py:916, before execute (base.py:928).
+# - CLAUDE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT: run_route via _git_state_refusal
+#   (developer_routes/base.py), raised before the spawn on the pre-spawn snapshot
+#   and Git status reads right after the D6 binding check.
 # None of them is raised after base.py:928, so a record with one of them never
 # had a provider process. Any code that could follow a spawn is never here.
 START_FAILURE_CODES = frozenset((
     'CLAUDE_PROFILE_INVALID', 'CLAUDE_ENV_INVALID',
     'CLAUDE_REQUEST_INVALID', 'CLAUDE_CONFIG_INVALID',
+    'CLAUDE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT',
 ))
 
 # Section 2 "Never a start failure": codes raised after a run (or possibly after
@@ -46,6 +50,7 @@ NEVER_START_FAILURE_CODES = frozenset((
     'CLAUDE_RESULT_UNKNOWN', 'CLAUDE_NO_CHANGES', 'CLAUDE_WRITE_SCOPE_VIOLATION',
     'CLAUDE_OUTPUT_TOO_LARGE', 'CLAUDE_OUTPUT_INVALID', 'CLAUDE_STATUS_FAILED',
     'CLAUDE_QUOTA_EXHAUSTED', 'CLAUDE_D6_BINDING_CHANGED',
+    'CLAUDE_GIT_STATE_CHANGED_SNAPSHOT',
     'CLAUDE_DISPATCH_DENIED', 'OWNER_DISPATCH_DENIED',
 ))
 
