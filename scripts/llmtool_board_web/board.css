@@ -71,6 +71,12 @@ button { cursor: pointer; }
 .chip.warn { background: rgba(224,138,30,.2); color: var(--orange); }
 .chip.ok { background: rgba(31,157,85,.18); color: var(--green); }
 .chip.bad { background: rgba(214,69,69,.16); color: var(--red); }
+.ci { display: inline-flex; gap: 3px; }
+.chip.ci-pass { background: rgba(31,157,85,.18); color: var(--green); }
+.chip.ci-fail { background: rgba(214,69,69,.16); color: var(--red); font-weight: 600; }
+.chip.ci-running { background: rgba(47,111,222,.16); color: var(--blue); animation: ci-run 2s ease-in-out infinite; }
+.chip.ci-waiting, .chip.ci-skipped, .chip.ci-UNKNOWN { color: var(--muted); }
+@keyframes ci-run { 0%,100% { opacity: .6; } 50% { opacity: 1; } }
 .live { position: absolute; top: 9px; right: 9px; width: 8px; height: 8px; border-radius: 50%;
   background: var(--blue); animation: breathe 2.4s ease-in-out infinite; }
 @keyframes breathe { 0%,100% { opacity: .25; transform: scale(.8); } 50% { opacity: 1; transform: scale(1.15); } }

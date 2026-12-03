@@ -6,15 +6,20 @@ Task together with its repair Tasks ("REPAIR n/m of <root>") and continuations.
 Its column comes from the same next-step reading ``task advance`` uses
 (``llmtool.idle_route_reminder.task_step``, #3195 child A), applied to the
 stored Task record alone. Nothing here decides, dispatches, writes a Task
-record, calls a provider or reads GitHub: it reads the TaskStore files and the
-process table the terminal monitor already reads, and serves the result on
-127.0.0.1 through the monitor's loopback ``StateServer``.
+record or calls a provider: it reads the TaskStore files, the process table
+and (for CI chips only) open PRs' checks, as the terminal monitor already does,
+and serves the result on 127.0.0.1 through the monitor's loopback
+``StateServer``. Columns never depend on GitHub.
 
 Where a fact cannot be read, the card says UNKNOWN; no state is guessed.
 
     python3 scripts/llmtool_board.py            # prints the local URL
     python3 scripts/llmtool_board.py --once     # one JSON snapshot, then exit
     python3 scripts/llmtool_board.py --text     # one short text table (for the PM terminal)
+
+CI chips: once a minute the board asks GitHub (through ``gh``, the monitor's
+own read, one GraphQL call) for every open PR's exact-head checks;
+``--no-github`` turns that off.
 """
 from __future__ import annotations
 
@@ -97,7 +102,8 @@ STEP_TEXT = {
     "RECORD_UNREADABLE": "紀錄無法判讀",
     UNKNOWN: "狀態不明",
 }
-DONE_TEXT = {"MERGED": "已合併", "CLOSED": "已結案", "ABANDONED": "已放棄"}
+DONE_TEXT = {"MERGED": "已合併", "CLOSED": "已結案", "ABANDONED": "已放棄",
+             "SPLIT": "已拆分，由子任務接手"}
 
 REPAIR_OF = re.compile(r"\bREPAIR\s+(\d+)/\d+\s+of\s+([0-9a-f]{32})\b")
 ISSUE_REF = re.compile(r"(?<![\w/#])#(\d{1,6})\b")
@@ -148,7 +154,10 @@ def _list(record: dict, key: str) -> list:
 # ---------------------------------------------------------------------------
 
 def _finished(record: dict) -> tuple[str, float | None] | None:
-    """(MERGED | CLOSED | ABANDONED, time) for a finished Task, else None."""
+    """(MERGED | CLOSED | ABANDONED | SPLIT, time) for a finished Task, else None.
+
+    SPLIT: a ROOT whose lineage is PARKED after a D3 split; its own work
+    stopped and its split children (their own cards) carry the work on."""
     merge = record.get("merge_attempt")
     published = record.get("published_pr")
     if isinstance(merge, dict) and merge.get("state") == "MERGED":
@@ -166,7 +175,19 @@ def _finished(record: dict) -> tuple[str, float | None] | None:
     lineage = record.get("lineage")
     if isinstance(lineage, dict) and lineage.get("state") in ("CLOSED", "DROPPED"):
         return "CLOSED", _ts(lineage.get("closed_at")) or _ts(lineage.get("recorded_at"))
+    if (isinstance(lineage, dict) and lineage.get("state") == "PARKED"
+            and lineage.get("kind") == "root" and _split_children(record)):
+        return "SPLIT", _ts(lineage.get("recorded_at"))
     return None
+
+
+def _split_children(record: dict) -> list[str]:
+    """Short IDs of a ROOT's split children, from its lineage record."""
+    lineage = record.get("lineage") if isinstance(record.get("lineage"), dict) else {}
+    splits = lineage.get("splits") if type(lineage.get("splits")) is list else []
+    return [child[:8] for split in splits if isinstance(split, dict)
+            for child in (split.get("children") if type(split.get("children")) is list else [])
+            if type(child) is str and HEX32.fullmatch(child)]
 
 
 def _events(record: dict, member: str) -> list[tuple[float, str, str]]:
@@ -216,7 +237,10 @@ def _events(record: dict, member: str) -> list[tuple[float, str, str]]:
             f"回報 {source}" + (f" {_code(outcome)}" if outcome else ""))
     done = _finished(record)
     if done and done[1] is not None:
-        out.append((done[1], "done", f"{member}{DONE_TEXT[done[0]]}"))
+        text = DONE_TEXT[done[0]]
+        if done[0] == "SPLIT":
+            text += "：" + "、".join(_split_children(record))
+        out.append((done[1], "done", f"{member}{text}"))
     return out
 
 
@@ -492,6 +516,12 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
         repair_set = {r["id"] for r in repairs}
         leads = [r for r in readable if r["id"] not in repair_set] or readable or rows
         lead = max(leads, key=lambda r: (r.get("created") or 0, r["id"]))
+        # The lineage record sits on the ROOT: once it ends the work (split
+        # or closed), the whole item follows it, whatever its newest Task.
+        root_lineage = summaries.get(root) if root in members else None
+        if (root_lineage and not root_lineage.get("unreadable")
+                and root_lineage.get("finished") in ("SPLIT", "CLOSED")):
+            lead = root_lineage
         last = max((r.get("last") or 0 for r in rows), default=0) or None
         running = [live_of(r["id"]) for r in rows if live_of(r["id"])]
         if lead.get("unreadable"):
@@ -586,13 +616,101 @@ def live_tasks(processes) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# CI chips: open PRs' exact-head checks, the monitor's own GitHub read
+# ---------------------------------------------------------------------------
+
+CI_REFRESH = 60.0   # seconds between GitHub reads (one GraphQL call for every open PR)
+CI_KEYS = ("linux", "mac", "docs")
+
+
+def ci_badges(checks) -> dict:
+    """{PR number: {check: state}} from monitor.pr_head_checks().
+
+    A check shows when the PR's changed paths require it or a run of it exists
+    on the head. State: pass, fail, running, waiting (required, no run yet),
+    skipped (a skipped check the PR does not need gets no chip); a PR whose
+    check list could not be read is {"all": UNKNOWN}."""
+    out: dict = {}
+    for key, head in (checks or {}).items():
+        number = key[0] if type(key) is tuple and key else None
+        if type(number) is not int:
+            continue
+        runs = getattr(head, "runs", None)
+        if runs is None:
+            out[number] = {"all": UNKNOWN}
+            continue
+        required = getattr(head, "required", None)
+        wanted = set(runs) | set(required or ())
+        badge = {}
+        for check in CI_KEYS:
+            if check not in wanted:
+                continue
+            if (required is not None and check not in required and check in runs
+                    and runs[check] == ("completed", "skipped")):
+                continue   # a check this PR does not need, skipped: no chip
+            if check not in runs:
+                badge[check] = "waiting"
+                continue
+            status, conclusion = runs[check]
+            if status != "completed":
+                badge[check] = "running"
+            elif conclusion == "success":
+                badge[check] = "pass"
+            elif conclusion in ("skipped", "neutral"):
+                badge[check] = "skipped"
+            else:
+                badge[check] = "fail"
+        out[number] = badge
+    return out
+
+
+class CiSource:
+    """Reads open PRs' checks on its own thread, so the board never waits on
+    GitHub. ``badges`` is None until the first read and after a failed one."""
+
+    def __init__(self, read=None, interval: float = CI_REFRESH):
+        self.read = read or self._read
+        self.interval = interval
+        self.github = None
+        self.badges: dict | None = None
+        self.problem = ""
+
+    def _read(self):
+        if self.github is None:
+            self.github = monitor.GitHubSource(monitor.DEFAULT_GITHUB_REPO)
+        owner, name = monitor.DEFAULT_GITHUB_REPO.split("/", 1)
+        return monitor.pr_head_checks(
+            self.github._graphql(monitor.PR_CHECKS_QUERY, owner=owner, name=name))
+
+    def refresh(self) -> None:
+        try:
+            self.badges, self.problem = ci_badges(self.read()), ""
+        except Exception as exc:
+            self.badges = None
+            self.problem = f"GITHUB_CI_UNAVAILABLE ({type(exc).__name__})：CI 標記暫不顯示"
+
+    def run_forever(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            self.refresh()
+            stop.wait(self.interval)
+
+
+def attach_ci(cards: list, badges: dict | None) -> None:
+    """Give every unfinished card with an open PR its CI chip data."""
+    for card in cards:
+        if badges is not None and card.get("column") != "done" and card.get("pr") in badges:
+            card["ci"] = badges[card["pr"]]
+
+
+# ---------------------------------------------------------------------------
 # Board state (shared by the HTTP page and --once)
 # ---------------------------------------------------------------------------
 
 class Board:
     def __init__(self, scan: TaskScan, interval: float = 3.0, active_hours: float = 12.0,
-                 done_hours: float = 24.0, process_source=None):
+                 done_hours: float = 24.0, process_source=None, ci: CiSource | None = None):
         self.scan = scan
+        self.ci = ci
         self.interval = interval
         self.active_hours = active_hours
         self.done_hours = done_hours
@@ -618,8 +736,12 @@ class Board:
         except Exception as exc:
             live = {}
             problems.append(f"PROCESS_TABLE_UNAVAILABLE ({type(exc).__name__})")
+        badges = self.ci.badges if self.ci is not None else None
+        if self.ci is not None and self.ci.problem:
+            problems.append(self.ci.problem)
         store_changed = self.scan.changed(now)
-        inputs = (tuple(sorted(live.items())), tuple(problems))
+        inputs = (tuple(sorted(live.items())), tuple(problems),
+                  json.dumps(badges, sort_keys=True))
         if (not store_changed and inputs == self.inputs and now - self.built_at < 30
                 and self.built_at):
             return self.get_bytes()
@@ -631,6 +753,7 @@ class Board:
             problems.append("STEP_READER_UNAVAILABLE: every column is UNKNOWN")
         cards, counts = build_cards(summaries, live, now, active_hours=self.active_hours,
                                     done_hours=self.done_hours, step_of=self.scan.step)
+        attach_ci(cards, badges)
         payload = {
             "schema_version": SCHEMA_VERSION,
             "generated_at": datetime.fromtimestamp(now, timezone.utc).strftime(
@@ -679,6 +802,11 @@ def _span(seconds) -> str:
     return f"{hours // 24}d{hours % 24:02d}h"
 
 
+CI_LABEL = {"linux": "Linux", "mac": "Mac", "docs": "Docs", "all": ""}
+CI_MARK = {"pass": "✓", "fail": "✗", "running": "⏳", "waiting": "…", "skipped": "–",
+           UNKNOWN: "?"}
+
+
 def render_text(payload: dict, *, with_done: bool = False) -> str:
     """One line per card, blocked first, then the columns in board order.
 
@@ -711,6 +839,9 @@ def render_text(payload: dict, *, with_done: bool = False) -> str:
                 parts.append(f"執行中:{card['running']}")
             parts.append(f"{card.get('route') or UNKNOWN}/{card.get('model') or UNKNOWN}")
             parts.append(f"PR #{card['pr']}" if card.get("pr") else "PR -")
+            if card.get("ci"):
+                parts.append("CI " + " ".join(f"{CI_LABEL.get(k, k)}{CI_MARK.get(v, '?')}"
+                                              for k, v in card["ci"].items()))
             if card.get("repairs"):
                 parts.append(f"修復 {card['repairs']}")
             parts.append(f"工時 {_span(card.get('work_seconds'))}")
@@ -784,14 +915,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--text", action="store_true",
                         help="print one short text table and exit (finished work counted only)")
     parser.add_argument("--all", action="store_true", help="with --text, also list finished work")
+    parser.add_argument("--no-github", action="store_true",
+                        help="do not read GitHub: no CI chips")
     parser.add_argument("--open", action="store_true", help="open the page in the browser")
     args = parser.parse_args(argv)
     if not 2 <= args.interval <= 60:
         parser.error("--interval must be between 2 and 60 seconds")
     window = max(args.active_hours, args.done_hours) * 3600 + 86400
+    ci = None if args.no_github else CiSource()
     board = Board(TaskScan(window=window, step_reader=_load_step_reader()),
                   interval=args.interval, active_hours=args.active_hours,
-                  done_hours=args.done_hours)
+                  done_hours=args.done_hours, ci=ci)
+    if ci is not None and (args.once or args.text):
+        ci.refresh()
     if args.once:
         sys.stdout.write(board.refresh().decode("utf-8") + "\n")
         return 0
@@ -801,6 +937,8 @@ def main(argv: list[str] | None = None) -> int:
     server, url = make_board_server(board.get_bytes, args.port)
     stop = threading.Event()
     threading.Thread(target=board.run_forever, args=(stop,), daemon=True).start()
+    if ci is not None:
+        threading.Thread(target=ci.run_forever, args=(stop,), daemon=True).start()
     print(f"llmtool 任務白板（唯讀，只開在本機）：{url}", flush=True)
     if args.open:
         import webbrowser

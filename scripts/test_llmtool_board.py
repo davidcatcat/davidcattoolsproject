@@ -135,6 +135,21 @@ class DoneAndAgeTests(unittest.TestCase):
         self.assertEqual(steps, {ROOT: "MERGED", OTHER: "ABANDONED"})
         self.assertEqual(counts["done"], 2)
 
+    def test_parked_split_root_is_done_and_names_its_children(self):
+        lineage = {"kind": "root", "state": "PARKED", "recorded_at": stamp(60),
+                   "splits": [{"children": [CHILD]}, {"children": [OTHER]}]}
+        cards, _ = cards_for(summaries(record(ROOT, lineage=lineage)), {ROOT: "REPAIR_REVIEW"})
+        self.assertEqual((cards[0]["column"], cards[0]["step"]), ("done", "SPLIT"))
+        self.assertIn(f"{CHILD[:8]}、{OTHER[:8]}", cards[0]["events"][-1]["text"])
+        psc = record(OTHER, ago=30, continues=ROOT, request="#42 PM_SPEC_CORRECTION")
+        cards, _ = cards_for(summaries(record(ROOT, lineage=lineage), psc),
+                             {ROOT: "REPAIR_REVIEW", OTHER: "REPAIR_REVIEW"})
+        self.assertEqual((len(cards), cards[0]["column"], cards[0]["step"]), (1, "done", "SPLIT"))
+        for state, splits in (("OPEN", [{"children": [CHILD]}]), ("PARKED", [])):
+            lineage.update(state=state, splits=splits)
+            cards, _ = cards_for(summaries(record(ROOT, lineage=lineage)), {ROOT: "REPAIR_REVIEW"})
+            self.assertEqual(cards[0]["column"], "repairing", state)
+
     def test_old_work_is_hidden_unless_running(self):
         old = record(ROOT, ago=3 * 86400)
         cards, counts = cards_for(summaries(old), {ROOT: "PUBLISH"})
@@ -313,6 +328,69 @@ class TextTests(unittest.TestCase):
         text = board.render_text({})
         self.assertIn("UNKNOWN", text.splitlines()[0])
         self.assertIn("未顯示的舊工作 0", text)
+
+
+class CiTests(unittest.TestCase):
+    SHA = "a" * 40
+
+    def head(self, required, runs):
+        return board.monitor.HeadChecks(None if required is None else frozenset(required), runs)
+
+    def test_states_from_exact_head_checks(self):
+        checks = {
+            (10, self.SHA): self.head({"linux", "mac"}, {
+                "linux": ("completed", "success"), "docs": ("completed", "skipped")}),
+            (11, self.SHA): self.head({"linux", "docs"}, {
+                "linux": ("in_progress", ""), "docs": ("completed", "failure")}),
+            (12, self.SHA): self.head(None, None),
+            (13, self.SHA): self.head(None, {"mac": ("completed", "skipped")}),
+        }
+        self.assertEqual(board.ci_badges(checks), {
+            10: {"linux": "pass", "mac": "waiting"},
+            11: {"linux": "running", "docs": "fail"},
+            12: {"all": board.UNKNOWN},
+            13: {"mac": "skipped"},
+        })
+
+    def test_only_unfinished_cards_with_an_open_pr_get_chips(self):
+        cards = [{"pr": 10, "column": "reviewing"}, {"pr": 10, "column": "done"},
+                 {"pr": 99, "column": "testing"}, {"pr": None, "column": "developing"}]
+        board.attach_ci(cards, {10: {"linux": "pass"}})
+        self.assertEqual([c.get("ci") for c in cards], [{"linux": "pass"}, None, None, None])
+        board.attach_ci(cards, None)
+        self.assertEqual(cards[2].get("ci"), None)
+
+    def test_read_failure_is_a_problem_not_a_guess(self):
+        ci = board.CiSource(read=mock.Mock(side_effect=RuntimeError("gh")))
+        ci.badges = {10: {"linux": "pass"}}
+        ci.refresh()
+        self.assertIsNone(ci.badges)
+        self.assertIn("GITHUB_CI_UNAVAILABLE", ci.problem)
+
+    def test_board_payload_carries_ci_and_rebuilds_when_it_changes(self):
+        ci = board.CiSource(read=lambda: {(77, self.SHA): self.head(
+            {"linux"}, {"linux": ("in_progress", "")})})
+        ci.refresh()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        directory = tmp.name
+        path = os.path.join(directory, ROOT + ".json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(record(ROOT, published_pr={"pr": 77, "head_sha": "d" * 40}), handle)
+        os.utime(path, (NOW - 10, NOW - 10))
+        scan = board.TaskScan(directory, step_reader=mock.Mock(task_step=lambda rec, read_child: "DISPATCH_REVIEW"))
+        b = board.Board(scan, process_source=lambda: [], ci=ci)
+        card = json.loads(b.refresh(NOW))["cards"][0]
+        self.assertEqual(card["ci"], {"linux": "running"})
+        ci.read = lambda: {(77, self.SHA): self.head({"linux"}, {"linux": ("completed", "failure")})}
+        ci.refresh()
+        card = json.loads(b.refresh(NOW + 1))["cards"][0]
+        self.assertEqual(card["ci"], {"linux": "fail"})
+
+    def test_text_shows_ci_marks(self):
+        payload = {"cards": [{"short": "aaaa1111", "column": "reviewing", "step": "DISPATCH_REVIEW",
+                              "pr": 77, "ci": {"linux": "pass", "mac": "running"}}]}
+        self.assertIn("CI Linux✓ Mac⏳", board.render_text(payload))
 
 
 class ServerTests(unittest.TestCase):
