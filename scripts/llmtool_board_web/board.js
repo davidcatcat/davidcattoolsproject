@@ -137,8 +137,9 @@
     node.appendChild(top);
     node.appendChild(el("div", "title", c.title));
     var step = c.step_text;
+    if (c.wait) step = "⏳ " + c.wait + " · 已等 " + dur(c.waiting_seconds);
     if (c.column === "blocked") step = "⛔ " + c.step_text + "（" + c.step + "）· 已等 " + dur(c.waiting_seconds);
-    node.appendChild(el("div", "step", step));
+    node.appendChild(el("div", c.wait && c.column !== "blocked" ? "step wait" : "step", step));
     var chips = el("div", "chips");
     chips.appendChild(chip(c.route, "route " + c.route));
     chips.appendChild(chip(c.model));
@@ -155,7 +156,7 @@
     node.title = c.step + " · 最後活動 " + clock(c.last);
   }
   function signature(c) {
-    return [c.column, c.step, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
+    return [c.column, c.step, c.wait, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
       c.running, Math.floor((c.work_seconds || 0) / 60), Math.floor((c.waiting_seconds || 0) / 60),
       JSON.stringify(c.ci || null)].join("|");
   }
@@ -409,7 +410,8 @@
     var col = (data.columns.filter(function (x) { return x.key === c.column; })[0] || { title: "阻塞" }).title;
     row("欄位", col);
     row("下一步", c.step_text + "（" + c.step + "）");
-    row("Task", c.id);
+    row("Task", c.lead || c.id);
+    if (c.lead && c.lead !== c.id) row("最早任務", c.id + "（接續或修復自此）");
     row("Issue", c.issue ? "#" + c.issue : "UNKNOWN");
     row("PR", c.pr ? "#" + c.pr : "尚未發布");
     row("Developer", c.route);

@@ -72,6 +72,7 @@ button { cursor: pointer; }
   -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .card .step { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
 .card[data-col=blocked] .step { color: var(--red); font-weight: 600; }
+.card .step.wait { color: var(--orange); font-weight: 600; }
 .chips { display: flex; flex-wrap: wrap; gap: 3px; }
 .chip { background: var(--chip); border-radius: 4px; padding: 0 5px; font-size: 11px; white-space: nowrap;
   max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
