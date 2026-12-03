@@ -36,8 +36,6 @@ _CHECKS_UNAVAILABLE = 'MERGE_CHECKS_UNAVAILABLE'
 
 LIVE_TRAIN_STATES = frozenset(('BUILT', 'MERGE_CLAIMED', 'UNKNOWN'))
 READY_STATE = 'PM_EVIDENCE_READY'
-LINUX_CHECK = 'check (Linux 3.14)'
-MACOS_CHECK = 'check (macOS 3.13)'
 # #2281 limit 15b: the default when policy.json has no
 # merge_train_files_per_pr_max. A PR is refused when its file count reaches
 # the maximum (>=), so with 100 a 100-file PR is refused and 99 is accepted.
