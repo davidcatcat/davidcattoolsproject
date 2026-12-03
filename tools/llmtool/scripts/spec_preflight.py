@@ -311,6 +311,11 @@ _PUBLISH_VALUE_VERB = re.compile(
     re.IGNORECASE,
 )
 
+_PUBLISH_VALUE_PAST_PARTICIPLE = re.compile(
+    r"\b(?:(?:re)?computed|(?:re)?calculated|updated|refreshed|(?:re)?written|regenerated)\b",
+    re.IGNORECASE,
+)
+
 _PUBLISH_VALUE_NEGATION = re.compile(
     r"(?:do\s+not|don't|does\s+not|doesn't|never|must\s+not|mustn't"
     r"|should\s+not|shouldn't|will\s+not|won't|cannot|can't|not\s+to|without)\s+"
@@ -366,7 +371,7 @@ _PUBLISH_VALUE_PASSIVE_AUX = re.compile(
     r"^\s*"
     rf"(?:(?:in|for|of)\s+(?:the\s+)?{_PUBLISH_VALUE_TARGET}\s+)?"
     r"(?:(?:must|should|will|can|may|needs\s+to|has\s+to)\s+)?"
-    r"(?:is|are|was|were|be|being|been|gets)\s+"
+    r"(?:(?:is|are|was|were|be|being|been|gets)\s+)?"
     r"(?:(?:also|then|automatically|newly)\s+)*$",
     re.IGNORECASE,
 )
@@ -381,7 +386,7 @@ def _is_target_hash_requested(sentence: str, match: re.Match[str]) -> bool:
             and not _PUBLISH_VALUE_NEGATION.search(sentence[: verb.start()])
         ):
             return True
-    for verb in _PUBLISH_VALUE_VERB.finditer(sentence, match.end()):
+    for verb in _PUBLISH_VALUE_PAST_PARTICIPLE.finditer(sentence, match.end()):
         if _PUBLISH_VALUE_PASSIVE_AUX.match(sentence[match.end() : verb.start()]):
             return True
     return False

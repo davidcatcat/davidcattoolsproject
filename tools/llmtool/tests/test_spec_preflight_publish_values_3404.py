@@ -70,6 +70,27 @@ class PublishTimeValueTests(unittest.TestCase):
                 BASE_SPEC,
                 acceptance=["The AGENTS.md hash in guidance-drift.json is updated."],
             ),
+            dict(
+                BASE_SPEC,
+                acceptance=["AGENTS.md hash updated in guidance-drift.json"],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["AGENTS.md hash in guidance-drift.json updated."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["CLAUDE.md digest refreshed."],
+                write=["CLAUDE.md"],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["guidance-drift.json sha256 recomputed."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["The digest of AGENTS.md written to guidance-drift.json."],
+            ),
         )
         for spec in cases:
             with self.subTest(goal=spec["goal"], acceptance=spec["acceptance"]):
@@ -146,6 +167,18 @@ class PublishTimeValueTests(unittest.TestCase):
             dict(
                 BASE_SPEC,
                 acceptance=["The AGENTS.md hash in guidance-drift.json is not updated."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["AGENTS.md hash in guidance-drift.json not updated."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Verify the AGENTS.md hash update."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Check that the AGENTS.md hash refresh is skipped."],
             ),
         )
         for spec in specs:
