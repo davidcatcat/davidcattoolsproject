@@ -98,7 +98,7 @@ class RecordTests(unittest.TestCase):
             {'merged_task_id': MERGED, 'pr': PR},                 # wrong key
             _marker(task_id=TASK),                                # the Task's own ID
             _marker(task_id='not-hex'),                           # bad ID
-            _marker(task_id=MERGED.upper()),                      # not lowercase hex
+            _marker(task_id='A' * 32),                            # not lowercase hex
             _marker(task_id=MERGED[:-1]),                         # too short
             _marker(task_id=None),
             _marker(pr=0),                                        # out of range
