@@ -154,6 +154,7 @@ def page_csp(port: int) -> str:
     # still come only from this server.
     return ("default-src 'none'; frame-ancestors 'none'; form-action 'none'; "
             "script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "frame-src 'self'; "
             f"connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}")
 
 

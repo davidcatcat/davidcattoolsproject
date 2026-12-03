@@ -2,6 +2,7 @@
 // real Task state changed. No drag, no buttons that act on Tasks.
 (function () {
   "use strict";
+  if (window.self !== window.top) document.documentElement.classList.add("embedded");
   var POLL_MS = 3000;
   var board = document.getElementById("board");
   var lane = document.getElementById("blocked-lane");
