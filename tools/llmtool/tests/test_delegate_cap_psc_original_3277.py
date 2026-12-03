@@ -390,38 +390,79 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
         self._admits(self._chain_3319(extra_review_repairs=3), 'cur', policy)
         self._refuses(self._chain_3319(extra_review_repairs=4), 'cur', policy)
 
-    def test_continuation_onto_its_own_d6_is_not_a_psc_original(self):
-        # A record-pm --continues Task that runs on another D6 than the Task it
-        # continues is the next work item, not a spec correction: it counts.
+    def test_cross_d6_continuation_is_a_psc_original_in_both_caps(self):
+        # A record-pm --continues link may cross D6s: a continuation in the real
+        # record shape that continues a Task on another D6, named by no repair
+        # claim and with no repair packet, is a PSC original on any D6.
         policy = {'repair_max': 1, 'test_fail_max': 5}
-        records = [
-            _make_run('root', executor_task='ex0', created_at='2026-12-01T00:00:00Z'),
-            _make_run('c1', executor_task='ex1', continues='root',
-                      created_at='2026-12-01T01:00:00Z', response=_psc_response()),
-        ]
+        root = _make_run('root', executor_task='ex0', created_at='2026-12-01T00:00:00Z')
+        cross = _make_run('c1', executor_task='ex1', continues='root',
+                          created_at='2026-12-01T01:00:00Z', response=_psc_response())
+
+        # Chain-wide cap: ROOT + PSC = 2 runs, below 1 + 1 PSC + repair_max.
+        chain = [root, cross]
         with mock.patch.object(task_submission_cli, '_check_repair_rca'):
+            task_submission_cli._check_chain_repair_count(
+                self._args('c2'), _make_store(chain), None, policy, _chain_view(chain),
+            )
+            # One real repair more reaches the cap: the PSC does not count.
+            chain_full = chain + [_make_run('r1', executor_task='ex0', continues='root',
+                                            created_at='2026-12-01T02:00:00Z')]
             with self.assertRaises(LLMToolError) as ctx:
                 task_submission_cli._check_chain_repair_count(
-                    self._args('c2'), _make_store(records), None, policy,
-                    _chain_view(records),
+                    self._args('c2'), _make_store(chain_full), None, policy,
+                    _chain_view(chain_full),
                 )
         self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
-        # The current Task is judged by the D6 it is delegated to.
+        # Per-D6 cap on ex1: the cross-D6 PSC and one real run are 2 runs; the
+        # PSC original does not count, so one more repair is still admitted.
+        on_ex1 = [root, cross, _make_run('r1', executor_task='ex1',
+                                         created_at='2026-12-01T02:00:00Z')]
+        store = _make_store(on_ex1)
+        with mock.patch.object(task_submission_cli, '_check_repair_rca'), \
+                self._policy_patch(policy):
+            task_submission_cli._check_delegate_repair_cap(self._args('next'), store)
+            # With a second real run the cap is reached again.
+            on_ex1_full = on_ex1 + [_make_run('r2', executor_task='ex1',
+                                              created_at='2026-12-01T03:00:00Z')]
+            with self.assertRaises(LLMToolError) as cap_ctx:
+                task_submission_cli._check_delegate_repair_cap(
+                    self._args('next'), _make_store(on_ex1_full))
+        self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(cap_ctx.exception))
+
+        # The same cross-D6 shape with a repair claim or a repair packet is a repair.
+        claimed = [
+            _make_run('root', executor_task='ex0', created_at='2026-12-01T00:00:00Z',
+                      review_repair_claims=[{'repair_task_id': 'c1', 'pr': 1, 'comment_id': 1}]),
+            cross,
+        ]
+        packeted = _make_run('c1', executor_task='ex1', continues='root',
+                             created_at='2026-12-01T01:00:00Z', response=_psc_response(),
+                             repair_packet={'task': 'root'})
+        for label, records in (('repair claim', claimed), ('repair packet', [root, packeted])):
+            with self.subTest(label), \
+                    mock.patch.object(task_submission_cli, '_check_repair_rca'):
+                with self.assertRaises(LLMToolError) as ctx:
+                    task_submission_cli._check_chain_repair_count(
+                        self._args('next'), _make_store(records), None, policy,
+                        _chain_view(records),
+                    )
+                self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
+
+    def test_current_cross_d6_continuation_is_judged_by_the_same_rule(self):
+        policy = {'repair_max': 1, 'test_fail_max': 5}
+        other_d6 = _make_run('other', executor_task='ex0', created_at='2026-12-01T00:00:00Z')
         base = [
             _make_run('root', created_at='2026-12-01T00:00:00Z',
                       review_repair_claims=[{'repair_task_id': 'r1', 'pr': 1, 'comment_id': 1}]),
             _make_run('r1', created_at='2026-12-01T01:00:00Z'),
         ]
-        current = _psc_run('c2', 'r1', '2026-12-01T02:00:00Z')
-        self._admits(base + [current], 'c2', policy)
-        with mock.patch.object(task_submission_cli, '_check_repair_rca'):
-            with self.assertRaises(LLMToolError) as ctx:
-                task_submission_cli._check_chain_repair_count(
-                    self._args('c2', executor_task='ex9'), _make_store(base + [current]),
-                    None, policy, _chain_view(base + [current]),
-                )
-        self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
+        # The cap is reached for an ordinary Task on either view.
+        self._refuses(base + [other_d6], 'next', policy)
+        # A current Task that continues a Task on another D6 is a PSC original.
+        current = _psc_run('c2', 'other', '2026-12-01T02:00:00Z')
+        self._admits(base + [other_d6, current], 'c2', policy)
 
     def test_current_psc_original_is_judged_by_the_same_rule(self):
         policy = {'repair_max': 1, 'test_fail_max': 5}
