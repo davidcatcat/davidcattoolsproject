@@ -142,6 +142,16 @@ class DoneAndAgeTests(unittest.TestCase):
         cards, _ = cards_for(summaries(old), {ROOT: "PUBLISH"}, live={ROOT: "drive"})
         self.assertEqual(cards[0]["running"], "drive")
 
+    def test_abandoning_part_of_old_work_does_not_show_it(self):
+        root = record(ROOT, ago=5 * 86400)
+        child = record(CHILD, ago=5 * 86400, request=f"REPAIR 1/5 of {ROOT}",
+                       abandonment={"abandoned_at": stamp(30), "reason": "clean-up"})
+        cards, counts = cards_for(summaries(root, child), {ROOT: "DEVELOPER_ATTENTION"})
+        self.assertEqual((cards, counts["hidden_old"]), ([], 1))
+        root["abandonment"] = {"abandoned_at": stamp(10), "reason": "clean-up"}
+        cards, _ = cards_for(summaries(root, child), {})
+        self.assertEqual((cards[0]["column"], cards[0]["step"]), ("done", "ABANDONED"))
+
     def test_old_merge_is_hidden(self):
         merged = record(ROOT, ago=5 * 86400,
                         merge_attempt={"state": "MERGED", "merged_at": stamp(4 * 86400)})

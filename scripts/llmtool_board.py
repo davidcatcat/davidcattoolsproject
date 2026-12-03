@@ -262,6 +262,8 @@ def summarize(record: dict, step: str) -> dict:
         "id": record.get("task_id") if HEX32.fullmatch(str(record.get("task_id"))) else "",
         "created": _ts(record.get("created_at")),
         "last": max(times) if times else None,
+        # Work activity only: finishing a Task (merge, close, abandon) is not.
+        "active_last": max((e[0] for e in events if e[1] != "done"), default=None),
         "step": step,
         "dev_state": _code(developer.get("state")) if developer else "",
         "title": _text(request, TITLE_MAX),
@@ -500,7 +502,12 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
                 hidden_old += 1
                 continue
         else:
-            if not running and (last is None or now - last > active_hours * 3600):
+            # Unfinished work is shown when it had real work recently. Another
+            # Task of the item being closed or abandoned does not count, so a
+            # clean-up of old work does not flash its card into 阻塞 first.
+            active = max((r.get("active_last", r.get("last")) or 0 for r in rows),
+                         default=0) or None
+            if not running and (active is None or now - active > active_hours * 3600):
                 hidden_old += 1
                 continue
             step = step_of(lead["id"])
