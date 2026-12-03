@@ -519,6 +519,13 @@ def _registered_test(path):
 
 
 def _docs_only(paths):
-    return (bool(paths) and all(type(path) is str and path.endswith('.md')
-            and not path.startswith(('tools/llmtool/llmtool/', 'scripts/'))
-            for path in paths))
+    """Return the Linux CI docs-only answer for the same path list (#3420).
+
+    Test evidence and the CI classifier must not diverge: Markdown directly
+    under tools/llmtool/ is documentation, while Markdown under a
+    tools/llmtool/<subdir>/ keeps code jobs (AGENTS.md). Reuse the CI
+    classifier; its answer is the one rule for both callers.
+    """
+    if type(paths) is tuple:
+        paths = list(paths)
+    return _m._docs_only_ci(paths)
