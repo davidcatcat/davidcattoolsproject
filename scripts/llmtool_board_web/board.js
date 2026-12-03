@@ -273,20 +273,21 @@
     var keys = values.map(function (v) { return v[0]; });
     select.value = keys.indexOf(current) >= 0 ? current : "";
   }
-  // One entry per Issue on the board: "#N（cards）title", newest Issue first.
-  // The title comes from the Issue card, else from a Task title without its "#N" prefix.
-  function issueOptions(list) {
+  // One entry per Issue being worked on: it has a Task card that is not done
+  // (blocked included). Newest Issue first, labelled "#N（cards）title".
+  // The chosen Issue stays listed after its work ends, so the choice holds.
+  function issueOptions(list, current) {
     var by = {};
     list.forEach(function (c) {
-      if (typeof c.issue !== "number") return;
+      if (typeof c.issue !== "number" || c.kind === "issue" || c.column === "done") return;
       var e = by[c.issue] || (by[c.issue] = { n: 0, title: "" });
-      if (c.kind !== "issue") e.n += 1;
-      var t = (c.title || "").replace(/^#\d+\s*[:：]?\s*/, "");
-      if (c.kind === "issue" || !e.title) e.title = t;
+      e.n += 1;
+      if (!e.title) e.title = (c.title || "").replace(/^#\d+\s*[:：]?\s*/, "");
     });
+    if (current && !by[current]) by[current] = { n: 0, title: "（已無進行中的卡）" };
     return Object.keys(by).map(Number).sort(function (a, b) { return b - a; }).map(function (n) {
       var e = by[n], t = e.title.length > 34 ? e.title.slice(0, 34) + "…" : e.title;
-      return [String(n), "#" + n + (e.n ? "（" + e.n + " 張）" : "（未建任務）") + " " + t];
+      return [String(n), "#" + n + (e.n ? "（" + e.n + " 張）" : "") + " " + t];
     });
   }
   function uniq(list, key) {
@@ -387,7 +388,7 @@
       data = d;
       lastOk = Date.now();
       options(document.getElementById("f-project"), uniq(d.cards, "project"), filters.project);
-      options(document.getElementById("f-issue"), issueOptions(d.cards), filters.issue);
+      options(document.getElementById("f-issue"), issueOptions(d.cards, filters.issue), filters.issue);
       options(document.getElementById("f-route"), uniq(d.cards, "route"), filters.route);
       render(d);
       var age = Math.max(0, Date.now() / 1000 - d.now);
