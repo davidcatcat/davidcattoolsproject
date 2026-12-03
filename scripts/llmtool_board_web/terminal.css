@@ -1,0 +1,25 @@
+/* GUI Terminal page (#3416). Shares board.css for the bar and colours. */
+html, body.term-page { height: 100%; }
+body.term-page { display: flex; flex-direction: column; overflow: hidden; }
+.tabs { display: flex; gap: 4px; overflow-x: auto; flex: 1 1 auto; min-width: 0; }
+.tab { display: flex; align-items: center; gap: 6px; padding: 4px 6px 4px 10px; border-radius: 6px;
+  background: var(--col); color: var(--muted); cursor: pointer; white-space: nowrap; user-select: none;
+  border: 1px solid transparent; }
+.tab.on { background: #1e1e1e; color: #e8e8e8; border-color: #444; }
+.tab .name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.tab .state { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+.tab.off .state { background: var(--orange); }
+.tab.ended .state { background: var(--grey); }
+.tab.ended .name { text-decoration: line-through; }
+.tab .x { border: none; background: none; color: inherit; font-size: 14px; padding: 0 3px; border-radius: 4px; cursor: pointer; }
+.tab .x:hover { background: rgba(214,69,69,.25); color: var(--red); }
+.new-tab { border: none; background: var(--chip); color: var(--text); font-size: 16px; border-radius: 6px;
+  padding: 2px 10px; cursor: pointer; }
+.new-tab:hover { background: var(--blue); color: #fff; }
+.panes { flex: 1 1 auto; position: relative; background: #1e1e1e; min-height: 0; }
+.pane { position: absolute; inset: 0; padding: 6px 4px 4px 8px; }
+.pane[hidden] { display: block !important; visibility: hidden; }
+.pane .note { position: absolute; right: 14px; top: 8px; z-index: 5; font-size: 12px; padding: 3px 8px;
+  border-radius: 6px; background: rgba(224,138,30,.9); color: #fff; }
+.term-empty { position: absolute; top: 45%; left: 0; right: 0; text-align: center; color: #bbb; }
+.term-empty .hint { font-size: 12px; color: #888; }

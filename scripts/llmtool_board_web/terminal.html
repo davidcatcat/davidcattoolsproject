@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llmtool 終端機</title>
+<link rel="stylesheet" href="vendor/xterm.css">
+<link rel="stylesheet" href="board.css">
+<link rel="stylesheet" href="terminal.css">
+</head>
+<body class="term-page">
+<header class="bar">
+  <div class="brand"><span class="logo"></span><h1>llmtool</h1></div>
+  <nav class="pages"><a href="./">任務白板</a><a href="terminal" class="on" aria-current="page">終端機</a></nav>
+  <div class="tabs" id="tabs" role="tablist"></div>
+  <button id="new-tab" type="button" class="new-tab" title="開新終端（在這台 Mac 上執行）">＋</button>
+  <div class="status"><span id="term-status">載入中…</span></div>
+</header>
+<main id="panes" class="panes"></main>
+<div id="empty" class="term-empty" hidden>
+  <p>還沒有終端。按右上的 ＋ 開一個。</p>
+  <p class="hint">終端在這台 Mac 上以你的帳號執行；關掉或重新整理網頁不會中斷裡面的程式，回來會接回原本的畫面。</p>
+</div>
+<script src="vendor/xterm.js"></script>
+<script src="vendor/addon-fit.js"></script>
+<script src="vendor/addon-unicode11.js"></script>
+<script src="terminal.js"></script>
+</body>
+</html>
