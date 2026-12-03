@@ -109,9 +109,9 @@ class D6InventoryTests(unittest.TestCase):
 
         for idx in range(commits):
             (root / "tools" / "llmtool" / "app.py").write_text(
-                f"x = {idx + 2}\n", encoding="utf-8")
+                f"{d6_id}: x = {idx + 2}\n", encoding="utf-8")
             ts = str(commit_epoch + idx * 60)
-            _git(root, "commit", "-am", f"commit {idx + 1}",
+            _git(root, "commit", "-am", f"{d6_id} commit {idx + 1}",
                  env={"GIT_AUTHOR_DATE": f"{ts} +0000",
                       "GIT_COMMITTER_DATE": f"{ts} +0000"})
 
