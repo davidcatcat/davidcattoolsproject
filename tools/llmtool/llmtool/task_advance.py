@@ -7965,14 +7965,16 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 step = 'REFUSED'
                 codes.append(MERGE_CI_PROFILE_INVALID)
             elif 'CI_WORKFLOW_JOBS_INVALID' in missing:
-                # The resolved profile goes down only when the caller gave one,
-                # so the legacy call keeps its exact arguments.
+                # The resolved profile and the caller's clock go down only when
+                # the caller gave them, so the legacy call keeps its exact
+                # arguments (and reads the real clock when none was passed).
                 label_profile = {} if profile is _UNSET else {'profile': ci}
+                label_clock = {} if now is None else {'now': now}
                 try:
                     label_result = label_mac_ci_for_skipped_check(
                         task_id=task_id, store=store, pr_number=number,
                         github_get=get, merge_gh_runner=label_gh_runner, cwd=cwd,
-                        now=now, **label_profile)
+                        **label_clock, **label_profile)
                     if type(label_result) is dict:
                         if label_result.get('step') == 'WAITING_CI':
                             step = 'WAITING_CI'
