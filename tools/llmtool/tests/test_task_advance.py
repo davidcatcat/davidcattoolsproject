@@ -6171,7 +6171,7 @@ class IntegrationDeltaRealGitTests(unittest.TestCase):
             return task_advance._publish_run_git(root, args)
         self.assertTrue(self.verified(*self.integrate(), runner))
         self.assertTrue(calls)
-        self.assertFalse(any(args[0] == 'fetch' for args in calls))
+        self.assertFalse(any(task_advance._git_subcommand(args) == 'fetch' for args in calls))
 
     def test_extra_commit_after_reviewed_head_refuses(self):
         self.git('merge', '--no-edit', 'main')
@@ -6199,8 +6199,10 @@ class IntegrationDeltaRealGitTests(unittest.TestCase):
             calls.append(list(args))
             return task_advance._publish_run_git(root, args)
         self.assertFalse(self.verified('f' * 40, merge, runner))
-        self.assertEqual([args for args in calls if args[0] == 'fetch'],
-                         [['fetch', 'origin', 'main', 'refs/pull/27/head']])
+        self.assertEqual(
+            [args for args in calls if task_advance._git_subcommand(args) == 'fetch'],
+            [['-c', 'gc.auto=0', '-c', 'maintenance.auto=0',
+              'fetch', 'origin', 'main', 'refs/pull/27/head']])
 
     def test_exact_reviewed_head_and_failures(self):
         def broken(_root, _args):
