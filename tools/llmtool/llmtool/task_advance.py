@@ -1377,6 +1377,168 @@ def _ci_failure_overlap_status(run, record, number, github_get, *,
     return status, failing_modules
 
 
+# #3319: a counted test repair that did not change the same failing test
+# modules, none of which the Task may write, cannot be repaired again. The next
+# identical failure stops advance for a PM spec correction or a split child.
+SAME_OUT_OF_WRITE_FAILURE_STOP = 'SAME_OUT_OF_WRITE_FAILURE_STOP'
+_SAME_OUT_OF_WRITE_NEXT_STEP = (
+    'a PM_SPEC_CORRECTION or a split child that adds the failing test modules '
+    'to developer.write_paths')
+_FAILING_MODULES_LINE = re.compile(r'(?m)^failing_modules=(.*)$')
+_FAILING_MODULE_STEM = re.compile(r'test_[A-Za-z0-9_]{1,120}')
+
+
+def _failing_module_stem(value):
+    """'test_x', 'test_x.py' or 'a/b/test_x.py' -> 'test_x'; anything else None."""
+    if type(value) is not str:
+        return None
+    name = value.strip().rsplit('/', 1)[-1]
+    if name.endswith('.py'):
+        name = name[:-3]
+    return name if _FAILING_MODULE_STEM.fullmatch(name) else None
+
+
+def _failing_module_stems(values):
+    """A tuple of distinct module stems, or None when any entry is malformed."""
+    if type(values) not in (list, tuple, set, frozenset):
+        return None
+    stems = []
+    for value in values:
+        stem = _failing_module_stem(value)
+        if stem is None:
+            return None
+        if stem not in stems:
+            stems.append(stem)
+    return tuple(stems)
+
+
+def _packet_module_stems(packet):
+    """Failing module stems recorded in a repair packet, or None when unreadable."""
+    if type(packet) is str:
+        try:
+            packet = json.loads(packet)
+        except (TypeError, ValueError):
+            return None
+    if type(packet) is not dict:
+        return None
+    direct = packet.get('failing_modules')
+    if type(direct) in (list, tuple, set, frozenset):
+        return _failing_module_stems(direct)
+    text = packet.get('reviewer_text_excerpt_untrusted_data')
+    if type(text) is not str:
+        return None
+    match = _FAILING_MODULES_LINE.search(text)
+    if match is None:
+        return None
+    listed = [part.strip() for part in match.group(1).split(',') if part.strip()]
+    if not listed or listed == ['unavailable']:
+        return None
+    return _failing_module_stems(listed)
+
+
+def _claim_module_stems(store, claim):
+    """Failing module stems of the failure a repair claim answered, or None."""
+    for key in ('failing_modules', 'ci_failure', 'remote_test_details',
+                'packet', 'repair_packet'):
+        if key not in claim:
+            continue
+        value = claim[key]
+        stems = (_failing_module_stems(value) if key == 'failing_modules'
+                 else _packet_module_stems(value))
+        if stems is not None:
+            return stems
+    repair_task_id = claim.get('repair_task_id')
+    if type(repair_task_id) is not str:
+        return None
+    try:
+        repair_task = store.get(repair_task_id)
+    except Exception:
+        return None
+    if (type(repair_task) is not dict or
+            repair_task.get('task_id') != repair_task_id):
+        return None
+    developer = repair_task.get('developer')
+    packets = [repair_task.get('repair_packet')]
+    if type(developer) is dict:
+        packets.append(developer.get('repair_packet'))
+    for packet in packets:
+        stems = _packet_module_stems(packet)
+        if stems is not None:
+            return stems
+    return None
+
+
+def _module_paths(stem):
+    return (f'tools/llmtool/tests/{stem}.py', f'scripts/{stem}.py')
+
+
+def _modules_outside_write(stems, write_paths):
+    """True when no failing module is a Task write path, None when unprovable."""
+    if type(write_paths) is not list or not write_paths:
+        return None
+    if any(type(path) is not str or not path for path in write_paths):
+        return None
+    written = set(write_paths)
+    return all(not any(path in written for path in _module_paths(stem))
+               for stem in stems)
+
+
+def _prior_test_repair_finished(store, claim):
+    """True when claim is a dispatched test repair whose run produced a result."""
+    if claim.get('state') != 'DISPATCHED':
+        return False
+    state = claim.get('repair_state')
+    if state is None and store is not None:
+        repair_task_id = claim.get('repair_task_id')
+        if type(repair_task_id) is str:
+            try:
+                repair_task = store.get(repair_task_id)
+            except Exception:
+                repair_task = None
+            if (type(repair_task) is dict and
+                    repair_task.get('task_id') == repair_task_id):
+                state = derive_advance_repair_state(repair_task)
+    return state == 'RESPONDED'
+
+
+def _same_out_of_write_failure_stop(record, related, number, failing_modules, store):
+    """#3319: the stop details for a repeated out-of-write failure, or None.
+
+    The latest counted test repair must have finished, the current failure must
+    list the same test modules, and none of those modules may be in the Task's
+    write list. Any doubt returns None, so the existing routing is kept.
+    """
+    claims = related.get('repair_claims') if type(related) is dict else None
+    if type(claims) is not list:
+        return None
+    prior = next((claim for claim in reversed(claims)
+                  if type(claim) is dict and
+                  review_repair.ec2_claim_kind(claim) is not None and
+                  claim.get('pr') == number), None)
+    if prior is None or not _prior_test_repair_finished(store, prior):
+        return None
+    current = _failing_module_stems(failing_modules)
+    if not current:
+        return None
+    previous = _claim_module_stems(store, prior)
+    if previous is None or set(previous) != set(current):
+        return None
+    developer = record.get('developer') if type(record) is dict else None
+    write_paths = developer.get('write_paths') if type(developer) is dict else None
+    if _modules_outside_write(current, write_paths) is not True:
+        return None
+    modules = sorted(set(current))
+    return {
+        'failing_modules': modules,
+        'next_step': _SAME_OUT_OF_WRITE_NEXT_STEP,
+        'message': (
+            f'{SAME_OUT_OF_WRITE_FAILURE_STOP}: the same failing test modules '
+            f"({', '.join(modules)}) are outside developer.write_paths after a "
+            f'counted test repair. No further counted repair was opened. '
+            f'Next step: {_SAME_OUT_OF_WRITE_NEXT_STEP}.'),
+    }
+
+
 _UNITTEST_TEST_NAME_RE = re.compile(
     r'(?:^|\n)\s*(?:FAIL|ERROR):\s+([^\s(]+)(?:\s+\(([^()\s]+)\))?')
 _PYTEST_TEST_NAME_RE = re.compile(
@@ -1698,6 +1860,11 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                     ),
                 },
             )
+        stop = _same_out_of_write_failure_stop(
+            record, related, number, failing_modules, store)
+        if stop is not None:
+            stop.update({'check': run['name'], 'check_run_id': run['id'], 'head': head})
+            return 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE_STOP], stop
         if _test_family_used_up(record, number, head, store):
             return 'STOPPED', ['TEST_FAIL_LIMIT_REACHED'], None
     if type(d6.get('root')) is not str:
@@ -7012,6 +7179,12 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 type(result.get('next')) is str):
             # #3270: the stop names its next step, as the real advance does.
             planned['next'] = result['next']
+        if SAME_OUT_OF_WRITE_FAILURE_STOP in planned['codes']:
+            # #3319: the plan shows the stop details and next step the real run does.
+            if type(result.get('result')) is dict:
+                planned['result'] = dict(result['result'])
+            if type(result.get('next')) is str:
+                planned['next'] = result['next']
         return planned
 
     if owner_acceptance is not None and not merge:
@@ -7729,6 +7902,18 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     if repair_claim is None:
                         step, codes = 'REFUSED', ['REPAIR_CLAIM_UNAVAILABLE']
                 remote_status, _, failure_receipt = _remote_test_status(record, d6)
+                remote_details = extra_read = None
+                if step == 'REPAIR_REVIEW' and remote_status == 'FAIL':
+                    remote_details, extra_read = _remote_test_failure_details(
+                        failure_receipt, executor_task, d6.get('root'))
+                    stop = _same_out_of_write_failure_stop(
+                        record, related, number,
+                        remote_details.get('failing_modules'), store)
+                    if stop is not None:
+                        stop.update({'check': remote_details.get('check_name'),
+                                     'head': d6['result_head']})
+                        step, codes, result = (
+                            'STOPPED', [SAME_OUT_OF_WRITE_FAILURE_STOP], stop)
                 if (step == 'REPAIR_REVIEW' and remote_status == 'FAIL' and
                         _test_family_used_up(record, number, d6['result_head'], store)):
                     # #1502 WP-D D11: the shared EC2/CI count is used up.
@@ -7750,8 +7935,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             auto=True)
                         if remote_status == 'FAIL':
                             repair_args['remote_test_receipt'] = failure_receipt
-                            remote_details, extra_read = _remote_test_failure_details(
-                                failure_receipt, executor_task, d6.get('root'))
+                            if remote_details is None:
+                                remote_details, extra_read = _remote_test_failure_details(
+                                    failure_receipt, executor_task, d6.get('root'))
                             repair_args['remote_test_details'] = remote_details
                             if extra_read:
                                 repair_args['extra_read_paths'] = extra_read
@@ -7997,7 +8183,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     elif step in ('WAITING_REPAIR', 'NEEDS_CWD', 'RUNTIME_NOT_ON_PATH',
                   'REVIEW_NO_CODE_FINDING'):
         codes.append(step)
-    if step == 'REVIEW_NOT_POSTED':
+    if step == SAME_OUT_OF_WRITE_FAILURE_STOP:
+        next_action = _SAME_OUT_OF_WRITE_NEXT_STEP
+    elif step == 'REVIEW_NOT_POSTED':
         stop_claim = (_head_record_claim(record, number, d6.get('result_head'))
                       if type(d6) is dict else None)
         # #3256: a COMPLETED Codex claim has no reviewer to resume; llmtool posts it.
