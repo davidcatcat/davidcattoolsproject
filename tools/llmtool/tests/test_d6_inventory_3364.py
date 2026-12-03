@@ -397,7 +397,10 @@ class D6InventoryTests(unittest.TestCase):
             "0" * 31 + "5": {
                 "task_id": "0" * 31 + "5",
                 "state": "PM_PENDING",
-                "completion": {"reviewer_task_id": "d6-comp-reviewer"},
+                "completion": {
+                    "state": "WAITING_REVIEW",
+                    "reviewer_task_id": "d6-comp-reviewer",
+                },
             },
         })
 
