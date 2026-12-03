@@ -1795,9 +1795,35 @@ def _task_write_paths(record):
     return paths
 
 
-def _module_in_write(stem, write_paths):
-    """True when a write path names the module or holds it. Any doubt says True."""
-    candidates = [f'{directory}/{stem}.py' for directory in _TEST_MODULE_SEARCH_DIRS]
+def _module_candidate_paths(module):
+    """The repository paths one failing module may live at.
+
+    A module given with a directory part is one known path. A bare module name
+    may live in any of the test directories, so each is a candidate.
+    """
+    if type(module) is str and '/' in module:
+        path = module.strip()
+        while path.startswith('./'):
+            path = path[2:]
+        if path.startswith('tests/'):
+            path = f'tools/llmtool/{path}'
+        return [path]
+    stem = ci_failure_overlap._module_name(module)
+    if stem is None:
+        return []
+    return [f'{directory}/{stem}.py' for directory in _TEST_MODULE_SEARCH_DIRS]
+
+
+def _module_in_write(module, write_paths):
+    """True when a write path names the module or holds it. Any doubt says True.
+
+    A write file counts only when its full repository path is the module's path
+    (or one of its candidate paths); the same base name in another directory is
+    a different file.
+    """
+    candidates = _module_candidate_paths(module)
+    if not candidates:
+        return True
     for raw in write_paths:
         path = raw.strip()
         while path.startswith('./'):
@@ -1809,7 +1835,7 @@ def _module_in_write(stem, write_paths):
             directory = path.rstrip('/')
             if any(item.startswith(directory + '/') for item in candidates):
                 return True
-        elif base[:-3] == stem:
+        elif path in candidates:
             return True
     return False
 
@@ -1820,7 +1846,7 @@ def _outside_write_stems(record, modules):
     write_paths = _task_write_paths(record)
     if stems is None or write_paths is None:
         return None
-    if any(_module_in_write(stem, write_paths) for stem in stems):
+    if any(_module_in_write(module, write_paths) for module in modules):
         return None
     return stems
 
@@ -1853,10 +1879,12 @@ def _same_out_of_write_failure(record, related, number, head, current_modules,
     """Return the stop result for a repeated out-of-write failure set, else None.
 
     current_modules are the failing modules of this failure. previous_modules is
-    called with the head of the last counted test repair and returns that
-    failure's modules, or None when they cannot be established. Any doubt, a
-    module inside the write list, or a different set returns None, so the
-    existing routing runs unchanged.
+    called with the head of the last counted test repair and returns the failing
+    module lists the failures on that head had, one per path (EC2 or hosted
+    receipt, hosted CI check) that recorded a failure; a list that cannot be
+    established is None. The stop fires when any of them is the current set.
+    Any doubt, a module inside the write list, or a different set returns None,
+    so the existing routing runs unchanged.
     """
     current = _outside_write_stems(record, current_modules)
     if current is None:
@@ -1865,10 +1893,12 @@ def _same_out_of_write_failure(record, related, number, head, current_modules,
     if previous_head is None:
         return None
     try:
-        previous = _failing_module_stems(previous_modules(previous_head))
+        matched = any(_failing_module_stems(candidate) == current
+                      for candidate in previous_modules(previous_head)
+                      if candidate is not None)
     except Exception:
         return None
-    if previous != current:
+    if not matched:
         return None
     names = ', '.join(current)
     return {
@@ -1895,9 +1925,11 @@ def _ci_check_failing_modules(run, head, linux_check, github_get, job_log_fetch)
     return modules
 
 
-def _previous_ci_failing_modules(run, previous_head, linux_check, github_get, job_log_fetch):
-    """Failing modules of the same check at the head the last repair answered, or None."""
-    previous_run = _newest_check_run(previous_head, run.get('name'), github_get)
+def _previous_ci_failing_modules(name, previous_head, linux_check, github_get, job_log_fetch):
+    """Failing modules of the named check at the head the last repair answered, or None."""
+    if type(name) is not str or not callable(github_get):
+        return None
+    previous_run = _newest_check_run(previous_head, name, github_get)
     if (type(previous_run) is not dict or
             previous_run.get('conclusion') not in ('failure', 'timed_out')):
         return None
@@ -1919,20 +1951,59 @@ def _receipt_failing_modules(receipt, d6_root):
     return resolved
 
 
-def _same_out_of_write_remote_failure(record, related, number, d6, receipt):
-    """#3319 for an EC2 or hosted remote-test FAIL receipt on the current head."""
+def _previous_receipt_failing_modules(record, d6, previous_head):
+    """Failing modules of the FAIL receipt on previous_head, or None."""
+    status, _, previous_receipt = _remote_test_status(
+        record, dict(d6, result_head=previous_head))
+    if status != 'FAIL':
+        return None
+    return _receipt_failing_modules(previous_receipt, d6.get('root'))
+
+
+def _previous_failure_module_lists(record, d6, previous_head, *, check_names, linux_check,
+                                   github_get, job_log_fetch):
+    """Yield the failing module lists the last counted repair may have answered.
+
+    The earlier failure may be an EC2 or hosted remote-test receipt or a failed
+    hosted-CI check, whichever path the current failure arrives on, so both are
+    read: the receipt first, then each named check. A source that cannot be read
+    yields None, never a guess.
+    """
+    try:
+        yield _previous_receipt_failing_modules(record, d6, previous_head)
+    except Exception:
+        yield None
+    for name in check_names:
+        try:
+            yield _previous_ci_failing_modules(
+                name, previous_head, linux_check, github_get, job_log_fetch)
+        except Exception:
+            yield None
+
+
+def _same_out_of_write_remote_failure(record, related, number, d6, receipt, *,
+                                      profile=None, github_get=None, job_log_fetch=None):
+    """#3319 for an EC2 or hosted remote-test FAIL receipt on the current head.
+
+    profile is the resolved CI profile (None when unavailable); with github_get
+    it lets the earlier failure be found on the hosted-CI checks as well.
+    """
     d6_root = d6.get('root') if type(d6) is dict else None
     head = d6.get('result_head') if type(d6) is dict else None
     current = _receipt_failing_modules(receipt, d6_root)
     if current is None:
         return None
+    if profile is None:
+        check_names, linux_check = (), None
+    else:
+        linux_check = profile.linux_code_check
+        check_names = (linux_check, profile.macos_check)
+    fetch = _read_ci_job_log if job_log_fetch is None else job_log_fetch
 
     def previous(previous_head):
-        status, _, previous_receipt = _remote_test_status(
-            record, dict(d6, result_head=previous_head))
-        if status != 'FAIL':
-            return None
-        return _receipt_failing_modules(previous_receipt, d6_root)
+        return _previous_failure_module_lists(
+            record, d6, previous_head, check_names=check_names, linux_check=linux_check,
+            github_get=github_get, job_log_fetch=fetch)
 
     return _same_out_of_write_failure(record, related, number, head, current, previous)
 
@@ -2043,10 +2114,16 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         if _test_family_used_up(record, number, head, store):
             return 'STOPPED', ['TEST_FAIL_LIMIT_REACHED'], None
         # #3319: the same failing set outside write as after the last counted repair.
+        # The earlier failure may be on this check, the other CI check, or an EC2 or
+        # hosted remote-test receipt, so all three are read.
         same_failure = _same_out_of_write_failure(
             record, related, number, head, failing_modules,
-            lambda previous_head: _previous_ci_failing_modules(
-                run, previous_head, linux_check, github_get, cached_job_log_fetch))
+            lambda previous_head: _previous_failure_module_lists(
+                record, d6, previous_head,
+                check_names=tuple(dict.fromkeys(
+                    (run.get('name'), linux_check, mac_check))),
+                linux_check=linux_check, github_get=github_get,
+                job_log_fetch=cached_job_log_fetch))
         if same_failure is not None:
             return 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE], same_failure
     if type(d6.get('root')) is not str:
@@ -8455,7 +8532,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     # #3319: the same failing set outside write as after the last
                     # counted repair; no further counted repair is opened.
                     same_failure = _same_out_of_write_remote_failure(
-                        record, related, number, d6, failure_receipt)
+                        record, related, number, d6, failure_receipt,
+                        profile=ci, github_get=get, job_log_fetch=ci_job_log_fetch)
                     if same_failure is not None:
                         step, codes = 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE]
                         result = same_failure

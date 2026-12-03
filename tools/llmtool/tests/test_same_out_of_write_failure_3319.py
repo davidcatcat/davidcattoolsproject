@@ -33,6 +33,9 @@ OTHER_PATH = f'tools/llmtool/tests/{OTHER_MODULE}.py'
 # The Task writes this source file only; the failing test modules are not in it.
 WRITE_OUTSIDE = ['tools/llmtool/llmtool/repair_policy.py']
 WRITE_INSIDE = ['tools/llmtool/llmtool/repair_policy.py', SAME_PATH]
+# Shares only the base name with the failing module, in another directory.
+SAME_BASE_NAME_PATH = f'tools/llmtool/llmtool/{SAME_MODULE}.py'
+WRITE_SAME_BASE_NAME = ['tools/llmtool/llmtool/repair_policy.py', SAME_BASE_NAME_PATH]
 
 # A changed source file whose stem matches test_task_store, so the failure overlaps.
 PR_FILES = [{'filename': 'tools/llmtool/llmtool/task_store.py', 'status': 'modified'}]
@@ -83,10 +86,13 @@ def _receipt(record, head, result, modules, *, failure_module=None, hosted=False
     return _sealed(receipt)
 
 
-def _record(*, write_paths=WRITE_OUTSIDE, claims=(), remote_failures=None, hosted=False):
+def _record(*, write_paths=WRITE_OUTSIDE, claims=(), remote_failures=None, hosted=False,
+            previous_receipt_module=None):
     """A Task record. remote_failures maps head -> failing module for FAIL receipts.
 
     Without remote_failures the head has a PASS receipt, so the CI path is reached.
+    previous_receipt_module adds a FAIL receipt on the earlier head, so an earlier
+    EC2 failure precedes a hosted-CI failure on the current head.
     """
     record = {
         'task_id': TASK_ID,
@@ -106,6 +112,10 @@ def _record(*, write_paths=WRITE_OUTSIDE, claims=(), remote_failures=None, hoste
         record['developer']['write_paths'] = list(write_paths)
     if remote_failures is None:
         record['remote_test_receipts'] = [_receipt(record, HEAD, 'PASS', [SAME_MODULE])]
+        if previous_receipt_module is not None:
+            record['remote_test_receipts'].insert(0, _receipt(
+                record, PREV_HEAD, 'FAIL', [SAME_MODULE],
+                failure_module=previous_receipt_module, hosted=hosted))
     else:
         record['remote_test_receipts'] = [
             _receipt(record, head, 'FAIL', [SAME_MODULE], failure_module=module, hosted=hosted)
@@ -282,9 +292,46 @@ class SameOutOfWriteCiTests(_AdvanceCase):
         self.assertEqual(result['result']['failing_modules'], [OTHER_MODULE])
         repair.assert_not_called()
 
+    def test_same_base_name_in_another_directory_counts_as_outside_write(self):
+        record = _record(write_paths=WRITE_SAME_BASE_NAME, claims=[_claim()])
+        result, repair, dispatch = self._real(record, self._runs())
+        self.assert_same_failure_stop(result, repair, dispatch)
+
+    def test_counted_ec2_repair_then_same_set_on_hosted_ci_stops(self):
+        for hosted in (False, True):
+            with self.subTest(hosted=hosted):
+                record = _record(claims=[_claim()], hosted=hosted,
+                                 previous_receipt_module=SAME_MODULE)
+                result, repair, dispatch = self._real(
+                    record, self._runs(previous_module=None))
+                self.assert_same_failure_stop(result, repair, dispatch)
+
+    def test_counted_ec2_repair_then_changed_set_on_hosted_ci_opens_repair(self):
+        record = _record(claims=[_claim()], previous_receipt_module=OTHER_MODULE)
+        result, repair, _dispatch = self._real(record, self._runs(previous_module=None))
+        self.assertEqual(result['step'], 'CI_FAILED')
+        self.assertEqual(result['codes'], [])
+        repair.assert_called_once()
+
+    def test_counted_ec2_repair_then_module_in_write_on_hosted_ci_opens_repair(self):
+        record = _record(write_paths=WRITE_INSIDE, claims=[_claim()],
+                         previous_receipt_module=SAME_MODULE)
+        result, repair, _dispatch = self._real(record, self._runs(previous_module=None))
+        self.assertEqual(result['step'], 'CI_FAILED')
+        repair.assert_called_once()
+
     def test_plan_matches_real_run_on_the_stop(self):
         record = _record(claims=[_claim()])
         github_get = self._runs()
+        real, repair, dispatch = self._real(record, github_get)
+        self.assert_same_failure_stop(real, repair, dispatch)
+        planned = self._plan(record, github_get)
+        self.assertTrue(planned['plan'])
+        self.assert_plan_matches(planned, real)
+
+    def test_plan_matches_real_run_on_the_stop_after_an_ec2_repair(self):
+        record = _record(claims=[_claim()], previous_receipt_module=SAME_MODULE)
+        github_get = self._runs(previous_module=None)
         real, repair, dispatch = self._real(record, github_get)
         self.assert_same_failure_stop(real, repair, dispatch)
         planned = self._plan(record, github_get)
@@ -363,12 +410,56 @@ class SameOutOfWriteRemoteTests(_AdvanceCase):
             self.assertEqual(result['step'], 'REPAIR_REVIEW')
             repair.assert_called_once()
 
+    def test_same_base_name_in_another_directory_counts_as_outside_write(self):
+        for hosted in self._each_variant():
+            record = self._record(hosted=hosted, write_paths=WRITE_SAME_BASE_NAME)
+            result, repair, dispatch = self._real(record, _github())
+            self.assert_same_failure_stop(result, repair, dispatch)
+
+    def _after_ci_repair(self, hosted, previous_module):
+        """A counted hosted-CI repair on PREV_HEAD, then this head fails on EC2."""
+        record = self._record(hosted=hosted, previous_module=None)
+        github_get = _github({PREV_HEAD: _check_run(PREV_HEAD, 76, previous_module)})
+        return record, github_get
+
+    def test_counted_ci_repair_then_same_set_on_ec2_stops(self):
+        for hosted in self._each_variant():
+            record, github_get = self._after_ci_repair(hosted, SAME_MODULE)
+            result, repair, dispatch = self._real(record, github_get)
+            self.assert_same_failure_stop(result, repair, dispatch)
+
+    def test_counted_ci_repair_then_changed_set_on_ec2_opens_repair(self):
+        for hosted in self._each_variant():
+            record, github_get = self._after_ci_repair(hosted, OTHER_MODULE)
+            result, repair, _dispatch = self._real(record, github_get)
+            self.assertEqual(result['step'], 'REPAIR_REVIEW')
+            self.assertEqual(result['codes'], [])
+            repair.assert_called_once()
+
+    def test_counted_ci_repair_then_module_in_write_on_ec2_opens_repair(self):
+        for hosted in self._each_variant():
+            record, _github_get = self._after_ci_repair(hosted, SAME_MODULE)
+            record['developer']['write_paths'] = list(WRITE_INSIDE)
+            github_get = _github({PREV_HEAD: _check_run(PREV_HEAD, 76, SAME_MODULE)})
+            result, repair, _dispatch = self._real(record, github_get)
+            self.assertEqual(result['step'], 'REPAIR_REVIEW')
+            repair.assert_called_once()
+
     def test_plan_matches_real_run_on_the_stop(self):
         for hosted in self._each_variant():
             record = self._record(hosted=hosted)
             real, repair, dispatch = self._real(record, _github())
             self.assert_same_failure_stop(real, repair, dispatch)
             planned = self._plan(record, _github())
+            self.assertTrue(planned['plan'])
+            self.assert_plan_matches(planned, real)
+
+    def test_plan_matches_real_run_on_the_stop_after_a_ci_repair(self):
+        for hosted in self._each_variant():
+            record, github_get = self._after_ci_repair(hosted, SAME_MODULE)
+            real, repair, dispatch = self._real(record, github_get)
+            self.assert_same_failure_stop(real, repair, dispatch)
+            planned = self._plan(record, github_get)
             self.assertTrue(planned['plan'])
             self.assert_plan_matches(planned, real)
 
@@ -393,6 +484,16 @@ class ModuleInWriteTests(unittest.TestCase):
         self.assertFalse(in_write(SAME_MODULE, [OTHER_PATH]))
         self.assertFalse(in_write(SAME_MODULE, ['tools/llmtool/llmtool/task_store.py']))
         self.assertFalse(in_write(SAME_MODULE, ['tools/llmtool/llmtool/']))
+
+    def test_same_base_name_in_another_directory_is_outside_write(self):
+        in_write = task_advance._module_in_write
+        self.assertFalse(in_write(SAME_MODULE, [SAME_BASE_NAME_PATH]))
+        self.assertFalse(in_write(SAME_PATH, [SAME_BASE_NAME_PATH]))
+        self.assertFalse(in_write(SAME_PATH, ['scripts/' + SAME_MODULE + '.py']))
+        self.assertTrue(in_write(SAME_PATH, [SAME_PATH]))
+        self.assertTrue(in_write(SAME_PATH, ['tools/llmtool/tests/']))
+        # A bare module name may live in any test directory, so doubt says in write.
+        self.assertTrue(in_write(SAME_MODULE, ['scripts/' + SAME_MODULE + '.py']))
 
 
 if __name__ == '__main__':
