@@ -32,7 +32,7 @@ def _install_worker_policy(testcase):
         worker_dispatch,
         'repository_config',
         return_value={
-            'slug': 'example/repo',
+            'slug': 'davidcatcat/davidcattoolsproject',
             'dispatch_issue': 289,
             'dispatch_evidence_pr': 283,
         },
