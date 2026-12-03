@@ -281,6 +281,15 @@ class ClaudeReviewerBridgeAndBlockTests(unittest.TestCase):
 
         real_run = review_dispatch.subprocess.run
 
+        def load_auth_task(tid):
+            record = dict(store.get(tid))
+            if record.get('completion') is None:
+                record['completion'] = {
+                    'executor_task_id': EXECUTOR,
+                    'evidence': {'common_dir': '/repo/.git'},
+                }
+            return record
+
         def invoke_bridge(args, **kwargs):
             if len(args) < 3 or args[1] != '-B' or Path(args[2]).name != 'claude_bg_dispatch.py':
                 return real_run(args, **kwargs)
@@ -289,6 +298,7 @@ class ClaudeReviewerBridgeAndBlockTests(unittest.TestCase):
             # inside the bridge, subprocess.run executes the real stubbed `claude` binary.
             with patch.object(bridge.role_config, 'resolve_role', return_value=self._claude_role()), \
                     patch.object(bridge, '_registration', return_value=reg), \
+                    patch.object(bridge, 'TaskStore', return_value=SimpleNamespace(get=load_auth_task)), \
                     patch.object(bridge.worker_dispatch, 'evaluate',
                                  return_value=SimpleNamespace(allowed=True, reason_code='')), \
                     redirect_stdout(out), redirect_stderr(err):
