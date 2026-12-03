@@ -11,8 +11,10 @@ cap (never raises it above ``MAX_CAP``). A Task is selected only when ALL hold:
    ``published_pr``; for a repair, PSC or review Task it is the PR of the Task it
    repairs (a ``review_repair_claims`` entry naming it) or continues (its
    ``continues`` link), never found by branch name;
-3. its successor PR merged (another Task of the same Issue published a different
-   PR that is MERGED) or its Issue is CLOSED;
+3. its successor PR merged (a Task whose ``lineage.replaces`` names this Task, a
+   Task of its continuation chain or its claim owner published a different PR that
+   is MERGED) or its Issue is CLOSED. The Issue is the Task's own, else that of the
+   Task the bound PR came from (the claim owner for a repair Task);
 4. no other Task continues it;
 5. its lineage is ended (CLOSED, DROPPED, STOPPED, FAILED_FINAL) or absent;
 6. no open Task names it in ``lineage.replaces``;
@@ -36,12 +38,12 @@ import json
 import re
 import sys
 
-from . import pm_caller, task_status
+from . import lineage_counts, pm_caller, task_status
 from .task_update_branch import _SLUG, _default_gh_runner, _trusted_repo_slug
 
 DEFAULT_CAP = 20
 MAX_CAP = 20
-MAX_CHAIN = 8
+MAX_CHAIN = lineage_counts.MAX_CHAIN   # the continuation-chain bound check_continues enforces
 MAX_SUCCESSOR_READS = 8
 MAX_FOREIGN_LISTED = 20
 
@@ -112,7 +114,8 @@ class _Scan:
         self.claim_prs = {}      # repair Task ID -> set of PRs its claims name
         self.continued = set()   # IDs that another Task continues
         self.replaced_by_open = set()  # IDs an open Task names in replaces
-        self.by_issue = {}       # Issue number -> set of PRs its Tasks published
+        self.claim_owners = {}   # repair Task ID -> set of Tasks whose claims name it
+        self.replacer_prs = {}   # replaced Task ID -> PRs published by Tasks replacing it
         for task_id in list(store.task_ids()):
             try:
                 record = store.get(task_id)
@@ -144,40 +147,60 @@ class _Scan:
                         self.doubt = True
                         continue
                     self.claim_prs.setdefault(claim['repair_task_id'], set()).add(claim['pr'])
+                    self.claim_owners.setdefault(claim['repair_task_id'], set()).add(task_id)
         line = record.get('lineage')
         if line is not None:
             replaces = line.get('replaces') if type(line) is dict else None
             if type(replaces) is not list:
                 self.doubt = True
-            elif _open(record):
-                self.replaced_by_open.update(item for item in replaces if _hex32(item))
-        issue, pr = record.get('issue'), _own_pr(record)
-        if _issue_number(issue) and pr is not None:
-            self.by_issue.setdefault(issue, set()).add(pr)
+            else:
+                pr = _own_pr(record)
+                for item in replaces:
+                    if not _hex32(item):
+                        continue
+                    if _open(record):
+                        self.replaced_by_open.add(item)
+                    if pr is not None:
+                        self.replacer_prs.setdefault(item, set()).add(pr)
 
     def bound_pr(self, task_id):
-        """(pr, source record, code): the PR the Task is bound to, by claim or link."""
+        """(pr, origin record, code, ids): the PR the Task is bound to, by claim or link.
+
+        origin is the record the PR came from: the Task itself or a Task it continues
+        when that Task published the PR, else the one Task whose claim names the
+        repair Task (the claim owner, which carries the Issue). ids holds every Task
+        of the walk plus that claim owner: the Tasks a successor may replace.
+        """
         seen, current = set(), task_id
         for _ in range(MAX_CHAIN):
             if current in seen:
-                return None, None, CHAIN_UNREADABLE
+                return None, None, CHAIN_UNREADABLE, set()
             seen.add(current)
             record = self.records.get(current)
             if record is None:
-                return None, None, CHAIN_UNREADABLE
-            prs = set(self.claim_prs.get(current, ()))
+                return None, None, CHAIN_UNREADABLE, set()
+            claimed = set(self.claim_prs.get(current, ()))
             own = _own_pr(record)
+            prs = set(claimed)
             if own is not None:
                 prs.add(own)
             if len(prs) > 1:
-                return None, None, PR_AMBIGUOUS
+                return None, None, PR_AMBIGUOUS, set()
             if prs:
-                return next(iter(prs)), record, None
+                if own is not None:
+                    return next(iter(prs)), record, None, seen
+                owners = self.claim_owners.get(current, set())
+                if len(owners) != 1:
+                    return None, None, PR_AMBIGUOUS, set()
+                owner = self.records.get(next(iter(owners)))
+                if owner is None:
+                    return None, None, CHAIN_UNREADABLE, set()
+                return next(iter(prs)), owner, None, seen | {owner['task_id']}
             previous = record.get('continues')
             if previous is None:
-                return None, None, None
+                return None, None, None, set()
             current = previous
-        return None, None, CHAIN_UNREADABLE
+        return None, None, CHAIN_UNREADABLE, set()
 
 
 class _Reader:
@@ -257,7 +280,7 @@ def _evaluate(task_id, record, scan, reader):
         return 'UNCHANGED', None
     if scan.doubt:
         return 'REFUSED', STORE_DOUBT
-    pr, source, code = scan.bound_pr(task_id)
+    pr, origin, code, replaced = scan.bound_pr(task_id)
     if code is not None:
         return 'REFUSED', code
     if pr is None:
@@ -267,15 +290,19 @@ def _evaluate(task_id, record, scan, reader):
         return 'REFUSED', GH_UNREADABLE
     if state != 'CLOSED':
         return 'UNCHANGED', None
-    issue = record.get('issue') if _issue_number(record.get('issue')) else source.get('issue')
-    if not _issue_number(issue):
-        return 'UNCHANGED', None
-    issue_state = reader.issue_state(issue)
-    if issue_state is None:
-        return 'REFUSED', GH_UNREADABLE
-    if issue_state == 'CLOSED':
-        return 'SELECT', pr
-    candidates = sorted(scan.by_issue.get(issue, ()) - {pr}, reverse=True)
+    issue = record.get('issue') if _issue_number(record.get('issue')) else origin.get('issue')
+    if _issue_number(issue):
+        issue_state = reader.issue_state(issue)
+        if issue_state is None:
+            return 'REFUSED', GH_UNREADABLE
+        if issue_state == 'CLOSED':
+            return 'SELECT', pr
+    # A successor is proof only through the replaces link: a Task replacing this Task
+    # (or a Task of its continuation chain or claim owner) published the PR.
+    found = set()
+    for replaced_id in replaced:
+        found |= scan.replacer_prs.get(replaced_id, set())
+    candidates = sorted(found - {pr}, reverse=True)
     for successor in candidates[:MAX_SUCCESSOR_READS]:
         successor_state = reader.pr_state(successor)
         if successor_state is None:

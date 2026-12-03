@@ -57,6 +57,11 @@ def lineage(state, *, kind='child', replaces=(), lineage_id=TASK_F):
             'base_sha': None, 'recorded_at': STAMP}
 
 
+def replacer(task_id, pr, replaced):
+    """A Task of the same Issue whose ended lineage replaces ``replaced``."""
+    return task(task_id, pr=pr, lineage=lineage('CLOSED', kind='replan', replaces=[replaced]))
+
+
 def repair_claim(repair_task_id, pr=CLOSED_PR):
     return {'executor_task': 'repair-d6-one', 'pr': pr, 'head_sha': HEAD, 'version': 1,
             'attempt': 1, 'state': 'DISPATCHED', 'comment_id': None,
@@ -229,11 +234,31 @@ class SelectionRuleTests(SupersedeBase):
         self.assertEnded({TASK_A: task(TASK_A)}, [TASK_A], FakeGh(issues={ISSUE: 'CLOSED'}))
 
     def test_baseline_successor_pr_merged_is_ended(self):
-        records = {TASK_A: task(TASK_A), TASK_B: task(TASK_B, pr=SUCCESSOR_PR)}
+        records = {TASK_A: task(TASK_A), TASK_B: replacer(TASK_B, SUCCESSOR_PR, TASK_A)}
         self.assertEnded(records, [TASK_A])
 
+    def test_successor_without_a_replaces_link_is_never_proof(self):
+        # An earlier merged PR of the same open Issue does not replace a later closed PR.
+        records = {TASK_A: task(TASK_A, pr=104), TASK_B: task(TASK_B, pr=SUCCESSOR_PR)}
+        gh = FakeGh(prs={104: ('CLOSED', None)})
+        _store, report, _gh = self.assertNotEnded(records, gh)
+        self.assertEqual(report['unchanged'], 2)
+        self.assertEqual(report['refusals'], {})
+
+    def test_replacer_naming_another_task_is_never_proof(self):
+        records = {TASK_A: task(TASK_A), TASK_B: task(TASK_B, pr=None),
+                   TASK_C: replacer(TASK_C, SUCCESSOR_PR, TASK_B)}
+        self.assertNotEnded(records)
+
+    def test_replacer_of_a_continued_task_is_proof_for_the_continuer(self):
+        records = {TASK_A: task(TASK_A, abandonment={
+                       'reason': 'earlier', 'abandoned_at': STAMP, 'pm_session_id': SESSION}),
+                   TASK_B: task(TASK_B, pr=None, issue=None, continues=TASK_A),
+                   TASK_C: replacer(TASK_C, SUCCESSOR_PR, TASK_A)}
+        self.assertEnded(records, [TASK_B])
+
     def test_closed_pr_whose_successor_is_still_open_is_never_ended(self):
-        records = {TASK_A: task(TASK_A), TASK_B: task(TASK_B, pr=OPEN_PR)}
+        records = {TASK_A: task(TASK_A), TASK_B: replacer(TASK_B, OPEN_PR, TASK_A)}
         _store, report, _gh = self.assertNotEnded(records)
         self.assertEqual(report['unchanged'], 2)
         self.assertEqual(report['refusals'], {})
@@ -241,9 +266,14 @@ class SelectionRuleTests(SupersedeBase):
     def test_closed_pr_with_no_successor_and_open_issue_is_never_ended(self):
         self.assertNotEnded({TASK_A: task(TASK_A)})
 
-    def test_task_without_issue_has_no_proof_and_is_never_ended(self):
+    def test_task_without_issue_and_without_a_replacer_is_never_ended(self):
         records = {TASK_A: task(TASK_A, issue=None), TASK_B: task(TASK_B, pr=SUCCESSOR_PR)}
         self.assertNotEnded(records)
+
+    def test_task_without_issue_is_ended_through_its_replacer(self):
+        records = {TASK_A: task(TASK_A, issue=None),
+                   TASK_B: replacer(TASK_B, SUCCESSOR_PR, TASK_A)}
+        self.assertEnded(records, [TASK_A])
 
     def test_foreign_session_task_is_left_alone_and_reported(self):
         records = {TASK_A: task(TASK_A, owner=OTHER_SESSION)}
@@ -330,12 +360,50 @@ class BoundPrResolutionTests(SupersedeBase):
         owner = task(TASK_A, pr=CLOSED_PR, review_repair_claims=[repair_claim(TASK_B)])
         repair = task(TASK_B, pr=None, issue=None)
         gh = FakeGh(issues={ISSUE: 'CLOSED'})
-        # The owner is not continued and has no other blocker; the repair Task takes
-        # the claim's PR and the owner's Issue is not inherited through a claim, so
-        # only the owner (which carries the Issue) is selected.
-        store, _report, gh = self.assertEnded({TASK_A: owner, TASK_B: repair}, [TASK_A], gh)
+        # The repair Task has no Issue; it takes the claim's PR and the claim owner's
+        # Issue, which is closed, so both Tasks are selected.
+        store, _report, gh = self.assertEnded(
+            {TASK_A: owner, TASK_B: repair}, [TASK_A, TASK_B], gh)
         self.assertIn(['pr', 'view', str(CLOSED_PR), '--repo', REPO, '--json',
                        'state,mergedAt'], gh.calls)
+
+    def test_repair_task_with_an_open_owner_issue_is_never_ended(self):
+        owner = task(TASK_A, pr=OPEN_PR, review_repair_claims=[repair_claim(TASK_B)])
+        repair = task(TASK_B, pr=None, issue=None)
+        self.assertNotEnded({TASK_A: owner, TASK_B: repair})
+
+    def test_repair_task_is_ended_through_a_replacer_of_its_claim_owner(self):
+        owner = task(TASK_A, pr=OPEN_PR, review_repair_claims=[repair_claim(TASK_B)])
+        repair = task(TASK_B, pr=None, issue=None)
+        records = {TASK_A: owner, TASK_B: repair,
+                   TASK_C: replacer(TASK_C, SUCCESSOR_PR, TASK_A)}
+        self.assertEnded(records, [TASK_B])
+
+    def test_repair_task_claimed_by_two_owners_is_a_counted_refusal(self):
+        records = {TASK_A: task(TASK_A, pr=OPEN_PR, review_repair_claims=[repair_claim(TASK_C)]),
+                   TASK_B: task(TASK_B, pr=OPEN_PR, review_repair_claims=[repair_claim(TASK_C)]),
+                   TASK_C: task(TASK_C, pr=None, issue=None)}
+        _store, report, _gh = self.assertNotEnded(records, FakeGh(issues={ISSUE: 'CLOSED'}))
+        self.assertEqual(report['refusals'], {supersede_closure.PR_AMBIGUOUS: 1})
+
+    def chain(self, length):
+        """Task 1 published the closed PR; each later Task continues the one before."""
+        ids = [format(index, '032x') for index in range(1, length + 1)]
+        records = {ids[0]: task(ids[0])}
+        for index in range(1, length):
+            records[ids[index]] = task(ids[index], pr=None, issue=None,
+                                       continues=ids[index - 1])
+        return ids, records
+
+    def test_chain_of_the_continuation_bound_is_ended_at_its_last_task(self):
+        ids, records = self.chain(supersede_closure.MAX_CHAIN)
+        self.assertEqual(supersede_closure.MAX_CHAIN, 16)
+        self.assertEnded(records, [ids[-1]], FakeGh(issues={ISSUE: 'CLOSED'}))
+
+    def test_chain_over_the_continuation_bound_is_a_counted_refusal(self):
+        ids, records = self.chain(supersede_closure.MAX_CHAIN + 1)
+        _store, report, _gh = self.assertNotEnded(records, FakeGh(issues={ISSUE: 'CLOSED'}))
+        self.assertEqual(report['refusals'], {supersede_closure.CHAIN_UNREADABLE: 1})
 
     def test_repair_task_with_its_own_issue_is_ended_through_the_claim(self):
         owner = task(TASK_A, pr=OPEN_PR, review_repair_claims=[repair_claim(TASK_B)])
@@ -400,7 +468,7 @@ class ReadDoubtTests(SupersedeBase):
 
     def test_successor_read_failure_skips_the_task_and_is_counted(self):
         gh = FakeGh(failing={('pr', SUCCESSOR_PR)})
-        records = {TASK_A: task(TASK_A), TASK_B: task(TASK_B, pr=SUCCESSOR_PR)}
+        records = {TASK_A: task(TASK_A), TASK_B: replacer(TASK_B, SUCCESSOR_PR, TASK_A)}
         _store, report, _gh = self.assertNotEnded(records, gh)
         # Task A cannot read its successor; Task B cannot read its own bound PR.
         self.assertEqual(report['refusals'], {supersede_closure.GH_UNREADABLE: 2})
