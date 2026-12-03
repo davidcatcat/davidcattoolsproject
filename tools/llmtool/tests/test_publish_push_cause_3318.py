@@ -1,0 +1,242 @@
+"""#3318: a refused publish push keeps PUBLISH_PUSH_FAILED and adds a fixed cause word.
+
+The fake git runner returns each kind of failure for the push only; every other
+git command runs for real in the fixture repository. The stderr samples are plain
+git messages: none holds a credential-shaped string, and none may reach the result.
+"""
+
+import subprocess
+import unittest
+from unittest import mock
+
+from llmtool import task_advance, task_submission_cli
+import test_task_advance
+
+CAUSES = ('NON_FAST_FORWARD', 'REMOTE_REJECTED', 'AUTHENTICATION',
+          'NETWORK_OR_TIMEOUT', 'RUNNER_EXCEPTION', 'OTHER')
+
+# Distinct marker text: if any of it appears in a result, stderr leaked.
+LEAK = 'LEAKMARK-stderr-body'
+
+
+def _stderr(first_line):
+    return f'{first_line}\n{LEAK}\n'.encode('utf-8')
+
+
+class PublishPushCauseTests(unittest.TestCase):
+    # Reuse only the publish fixture (real git repo, bare remote, fake gh).
+    _FIXTURE = test_task_advance.TaskAdvancePublishTests
+    TASK_ID = _FIXTURE.TASK_ID
+    EXECUTOR_TASK = _FIXTURE.EXECUTOR_TASK
+    BRANCH = _FIXTURE.BRANCH
+    WRITE_PATHS = _FIXTURE.WRITE_PATHS
+    setUp = _FIXTURE.setUp
+    git = staticmethod(_FIXTURE.git)
+    git_runner = staticmethod(_FIXTURE.git_runner)
+    gh = _FIXTURE.gh
+    change_file = _FIXTURE.change_file
+    publish = _FIXTURE.publish
+    record_result = _FIXTURE.record_result
+
+    def push_runner(self, *, returncode=1, stderr=b'', raises=None):
+        pushes = []
+
+        def runner(root, args):
+            if args[:1] == ['push']:
+                pushes.append(list(args))
+                if raises is not None:
+                    raise raises
+                return subprocess.CompletedProcess(['git', *args], returncode,
+                                                   stdout=b'', stderr=stderr)
+            return self.git_runner(root, args)
+        runner.pushes = pushes
+        return runner
+
+    def refusal(self, runner):
+        self.change_file()
+        with self.assertRaises(task_advance._PublishRefusal) as caught:
+            self.publish(git_runner=runner)
+        self.assertEqual(len(runner.pushes), 1)
+        refusal = caught.exception
+        self.assertEqual(refusal.code, 'PUBLISH_PUSH_FAILED')
+        return refusal, task_advance._publish_refusal_result(None, self.TASK_ID, refusal)
+
+    def assert_cause(self, runner, cause):
+        refusal, result = self.refusal(runner)
+        self.assertEqual(result['codes'], ['PUBLISH_PUSH_FAILED'])
+        self.assertEqual(result['push_cause'], cause)
+        self.assertEqual(refusal.details, {'push_cause': cause})
+        self.assertIn(cause, result['message'])
+        self.assertNotIn(LEAK, repr(result))
+        self.assertNotIn(LEAK, result['message'])
+        return result
+
+    def test_each_failure_kind_maps_to_its_category(self):
+        cases = (
+            ('NON_FAST_FORWARD', ' ! [rejected]        HEAD -> feat (non-fast-forward)'),
+            ('NON_FAST_FORWARD', ' ! [rejected]        HEAD -> feat (fetch first)'),
+            ('REMOTE_REJECTED', ' ! [remote rejected] HEAD -> feat (pre-receive hook declined)'),
+            ('REMOTE_REJECTED', ' ! [remote rejected] HEAD -> feat (protected branch hook declined)'),
+            ('AUTHENTICATION', 'fatal: Authentication failed for the remote'),
+            ('AUTHENTICATION', 'fatal: unable to access: The requested URL returned error: 403'),
+            ('AUTHENTICATION', 'git@host: Permission denied (publickey).'),
+            ('NETWORK_OR_TIMEOUT', 'fatal: unable to access: Could not resolve host: example.invalid'),
+            ('NETWORK_OR_TIMEOUT', 'fatal: unable to access: Connection timed out'),
+            ('NETWORK_OR_TIMEOUT', 'fatal: the remote end hung up unexpectedly'),
+            ('OTHER', 'error: something git does not usually say'),
+        )
+        for cause, line in cases:
+            with self.subTest(cause=cause, line=line):
+                self.setUp()
+                self.assert_cause(self.push_runner(returncode=1, stderr=_stderr(line)), cause)
+
+    def test_no_stderr_or_unreadable_stderr_is_other(self):
+        for label, stderr in (('empty', b''), ('none', None), ('bad type', 7),
+                              ('undecodable', b'\xff\xfe\xfd')):
+            with self.subTest(label):
+                self.setUp()
+                self.assert_cause(self.push_runner(returncode=128, stderr=stderr), 'OTHER')
+
+    def test_str_stderr_is_read_like_bytes(self):
+        self.assert_cause(
+            self.push_runner(stderr=f'! [rejected] (non-fast-forward)\n{LEAK}\n'),
+            'NON_FAST_FORWARD')
+
+    def test_runner_exception_is_runner_exception(self):
+        for exc in (OSError(f'git unavailable {LEAK}'), RuntimeError(LEAK), ValueError(LEAK)):
+            with self.subTest(exc=type(exc).__name__):
+                self.setUp()
+                self.assert_cause(self.push_runner(raises=exc), 'RUNNER_EXCEPTION')
+
+    def test_runner_timeout_is_network_or_timeout(self):
+        self.assert_cause(
+            self.push_runner(raises=subprocess.TimeoutExpired(['git', 'push'], 30)),
+            'NETWORK_OR_TIMEOUT')
+
+    def test_non_fast_forward_message_names_the_existing_recovery(self):
+        result = self.assert_cause(
+            self.push_runner(stderr=_stderr('! [rejected] (non-fast-forward)')),
+            'NON_FAST_FORWARD')
+        self.assertIn('#3284', result['message'])
+        self.assertIn('task update-branch', result['message'])
+
+    def test_every_category_has_one_fixed_hint_and_passes_the_screen(self):
+        self.assertEqual(set(task_advance._PUSH_CAUSE_HINTS), set(CAUSES))
+        for cause in CAUSES:
+            with self.subTest(cause=cause):
+                refusal = task_advance._publish_push_refusal('PUBLISH_PUSH_FAILED', cause)
+                self.assertEqual(refusal.details, {'push_cause': cause})
+                self.assertEqual(
+                    refusal.message,
+                    f'PUBLISH_PUSH_FAILED: cause {cause}. Next step: '
+                    f'{task_advance._PUSH_CAUSE_HINTS[cause]}')
+                for text in (cause, refusal.message):
+                    self.assertEqual(task_submission_cli._screen_text(text, 4096), text)
+        hints = list(task_advance._PUSH_CAUSE_HINTS.values())
+        self.assertEqual(len(set(hints)), len(hints))
+
+    def test_cause_function_returns_only_listed_words(self):
+        samples = (
+            task_advance._publish_push_cause(subprocess.CompletedProcess([], 1, b'', _stderr('x'))),
+            task_advance._publish_push_cause(exc=RuntimeError(LEAK)),
+            task_advance._publish_push_cause(exc=subprocess.TimeoutExpired('git', 1)),
+            task_advance._publish_push_cause(subprocess.CompletedProcess(
+                [], 1, b'', _stderr('! [rejected] (non-fast-forward)'))),
+        )
+        for value in samples:
+            self.assertIn(value, CAUSES)
+            self.assertNotIn(LEAK, value)
+
+    def test_stderr_never_reaches_the_refusal_object(self):
+        refusal, result = self.refusal(self.push_runner(
+            stderr=_stderr('fatal: Authentication failed')))
+        for text in (repr(vars(refusal)), repr(result), str(refusal)):
+            self.assertNotIn(LEAK, text)
+            self.assertNotIn('Authentication failed', text)
+
+    def test_other_callers_keep_their_code_and_carry_no_cause(self):
+        def failing(_root, _args):
+            return subprocess.CompletedProcess(['git'], 1, b'', _stderr('! [rejected] (non-fast-forward)'))
+
+        def raising(_root, _args):
+            raise OSError(LEAK)
+
+        for runner in (failing, raising):
+            with self.subTest(runner=runner.__name__):
+                with self.assertRaises(task_advance._PublishRefusal) as caught:
+                    task_advance._publish_command(runner, self.root, ['status'])
+                self.assertEqual(caught.exception.code, 'PUBLISH_COMMAND_FAILED')
+                self.assertIsNone(caught.exception.details)
+                self.assertIsNone(caught.exception.message)
+                with self.assertRaises(task_advance._PublishRefusal) as caught:
+                    task_advance._publish_command(runner, self.root, ['status'], code='PUBLISH_X')
+                self.assertEqual(caught.exception.code, 'PUBLISH_X')
+                self.assertIsNone(caught.exception.details)
+
+    def test_successful_push_still_publishes(self):
+        self.change_file()
+        # The fixture's real git runner pushes to the bare remote: no refusal.
+        outcome = self.publish(git_runner=self.git_runner)
+        self.assertEqual(outcome['head'], self.pushed_head())
+
+    pushed_head = _FIXTURE.pushed_head
+
+    def test_real_runner_keeps_push_stderr_only_for_push(self):
+        seen = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append((cmd[1], kwargs.get('stderr')))
+            return subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=None)
+
+        with mock.patch.object(task_advance.subprocess, 'run', fake_run), \
+                mock.patch.object(task_advance, 'verified_ai_env', lambda: {}):
+            task_advance._publish_run_git(self.root, ['push', 'origin', 'HEAD:refs/heads/x'])
+            task_advance._publish_run_git(self.root, ['fetch', 'origin', 'main'])
+            task_advance._publish_run_git(self.root, ['status'])
+        self.assertEqual(seen, [('push', subprocess.PIPE), ('fetch', subprocess.DEVNULL),
+                                ('status', subprocess.DEVNULL)])
+
+    def test_identity_refusal_in_the_real_runner_is_authentication(self):
+        # The real _publish_run_git path: verified_ai_env raises, the runner returns
+        # status 2, and the refusal reports AUTHENTICATION without the exception text.
+        def refused():
+            raise task_advance.AiIdentityError(f'AI_IDENTITY_X {LEAK}')
+
+        def runner(root, args):
+            if args[:1] == ['push']:
+                runner.pushes.append(list(args))
+                return task_advance._publish_run_git(root, args)
+            return self.git_runner(root, args)
+        runner.pushes = []
+
+        with mock.patch.object(task_advance, 'verified_ai_env', refused), \
+                mock.patch('sys.stderr'):
+            refusal, result = self.refusal(runner)
+        self.assertEqual(result['push_cause'], 'AUTHENTICATION')
+        self.assertEqual(refusal.details, {'push_cause': 'AUTHENTICATION'})
+        self.assertNotIn(LEAK, repr(result))
+        self.assertNotIn(LEAK, repr(vars(refusal)))
+
+    def test_identity_refusal_result_carries_only_the_fixed_marker(self):
+        def refused():
+            raise task_advance.AiIdentityError(f'AI_IDENTITY_X {LEAK}')
+
+        with mock.patch.object(task_advance, 'verified_ai_env', refused), \
+                mock.patch('sys.stderr'):
+            push = task_advance._publish_run_git(self.root, ['push', 'origin', 'HEAD:x'])
+            fetch = task_advance._publish_run_git(self.root, ['fetch', 'origin'])
+        self.assertEqual(push.returncode, 2)
+        self.assertEqual(push.stderr, task_advance._PUSH_IDENTITY_MARKER)
+        self.assertNotIn(LEAK.encode(), push.stderr)
+        self.assertEqual(task_advance._publish_push_cause(push), 'AUTHENTICATION')
+        self.assertEqual((fetch.returncode, fetch.stderr), (2, b''))
+
+    def test_no_hint_directs_a_manual_git_command(self):
+        for cause, hint in task_advance._PUSH_CAUSE_HINTS.items():
+            with self.subTest(cause=cause):
+                self.assertNotIn('git push', hint)
+                self.assertNotIn('by hand', hint)
+
+
+if __name__ == '__main__':
+    unittest.main()
