@@ -9,7 +9,9 @@ of the module is covered elsewhere. What is pinned here:
 * a stream without a ``fileno`` attribute, and a stream whose ``fileno``
   raises ``OSError`` or ``ValueError``, returns quietly with no exception;
 * no file descriptor is leaked: the temporary ``os.devnull`` sink opened by
-  the function is closed, so the set of open descriptors is unchanged.
+  the function is closed before the call returns, and the quiet exit path
+  opens and closes nothing (checked through spies on ``os.open`` and
+  ``os.close``);
 
 Only temporary pipes (``os.pipe``) and temporary files
 (``tempfile.NamedTemporaryFile``) are used; every descriptor and file is
@@ -20,6 +22,7 @@ import os
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 from llmtool.terminal import silence_broken_pipe
 
@@ -32,29 +35,6 @@ def is_devnull_descriptor(fd):
     devnull_mode = os.stat(os.devnull).st_mode
     return (os.major(mode), os.minor(mode)) == \
         (os.major(devnull_mode), os.minor(devnull_mode))
-
-
-def open_fds():
-    """Return the set of file descriptors open in this process.
-
-    Prefers ``/proc/self/fd``; falls back to probing candidate descriptors
-    with ``os.fstat`` on platforms without procfs. ``os.fstat`` is used
-    (not ``os.fdopen``) because it raises no matter which access mode a
-    descriptor was opened with and leaves no new object behind.
-    """
-    try:
-        return {int(name) for name in os.listdir('/proc/self/fd')}
-    except OSError:
-        return {fd for fd in range(3, 1024) if _fd_is_open(fd)}
-
-
-def _fd_is_open(fd):
-    """Return True when this process has descriptor ``fd`` open."""
-    try:
-        os.fstat(fd)
-        return True
-    except OSError:
-        return False
 
 
 class SilenceBrokenPipeRedirectTest(unittest.TestCase):
@@ -138,31 +118,48 @@ class SilenceBrokenPipeQuietExitTest(unittest.TestCase):
 
 
 class SilenceBrokenPipeNoLeakTest(unittest.TestCase):
-    """The temporary devnull sink is closed; no descriptor is left open."""
+    """The temporary devnull sink is closed; nothing is left open.
+
+    The call is wrapped in spies on ``os.open`` and ``os.close`` (the real
+    functions are recorded and forwarded to) so the check observes exactly
+    the descriptors the function opened and closed, rather than the whole
+    process's fd set, which can hold unrelated descriptors owned by the
+    surrounding test environment.
+    """
 
     def test_no_file_descriptor_is_leaked_for_a_real_descriptor(self):
-        before = open_fds()
         read_fd, write_fd = os.pipe()
         write_stream = os.fdopen(write_fd, 'wb')
         try:
-            silence_broken_pipe(write_stream)
-            self.assertEqual(
-                open_fds(), before | {read_fd, write_fd},
-                'silence_broken_pipe leaked a file descriptor')
+            with mock.patch('os.open', wraps=os.open) as spy_open, \
+                    mock.patch('os.close', wraps=os.close) as spy_close:
+                silence_broken_pipe(write_stream)
+            opened = list(spy_open.call_args_list)
+            closed = list(spy_close.call_args_list)
         finally:
             write_stream.close()
             os.close(read_fd)
-        self.assertEqual(open_fds(), before,
-                         'a file descriptor is still open after cleanup')
+        self.assertEqual(len(opened), 1,
+                         'silence_broken_pipe opened an unexpected '
+                         'descriptor')
+        self.assertEqual(opened[0].args, (os.devnull, os.O_WRONLY),
+                         'the temporary sink is not opened on devnull')
+        sink_fd = opened[0].args[0]
+        self.assertEqual(closed, [call(sink_fd)],
+                         'the temporary devnull sink was not closed')
 
     def test_no_file_descriptor_is_leaked_for_a_quiet_exit(self):
         class NoFilenoStream:
             pass
 
-        before = open_fds()
-        silence_broken_pipe(NoFilenoStream())
-        self.assertEqual(open_fds(), before,
-                         'the quiet exit path leaked a file descriptor')
+        with mock.patch('os.open', wraps=os.open) as spy_open, \
+                mock.patch('os.close', wraps=os.close) as spy_close:
+            silence_broken_pipe(NoFilenoStream())
+        self.assertEqual(list(spy_open.call_args_list), [],
+                         'the quiet exit path opened a descriptor')
+        self.assertEqual(list(spy_close.call_args_list), [],
+                         'the quiet exit path closed an unrelated '
+                         'descriptor')
 
 
 if __name__ == '__main__':
