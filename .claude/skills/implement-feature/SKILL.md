@@ -42,6 +42,7 @@ Deliver a working change, not just code generation.
 - Preserve unrelated work.
 - Provider or agent integration must not treat technical capability as permission to execute actions.
 - Do not add execution before the affected workflow has a diagnosable failure path. New mutations should emit enough structured diagnostics/audit evidence to identify what ran, what failed, and why without exposing secrets.
+- Reuse first and extend the owning module; use the canonical classifier and never re-derive kind, version, purpose or verdict-token rules in a caller.
 
 ## Cloud and Mac verification
 

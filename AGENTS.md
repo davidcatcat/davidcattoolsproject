@@ -138,6 +138,7 @@ Owner chat, relayed by the independent line. It is an exception, not an llmtool 
 - AI never uses `sudo`, `su` or root, including on EC2. Accounts, passwords, credentials and keys need an explicit Owner authorization first (same record). Spend, data export and scope decisions stay with the Owner as before.
 - Residual (Owner S2): a same-user AI can still merge directly. Nothing here is a security boundary; never claim the process prevents this.
 - Apply [Owner outcome reporting v1.1](docs/governance/llmtool_owner_outcome_reporting_v1_1_20261019.md) for milestone outcomes and G1–G4 checkpoints.
+- Review-claim or verdict-token reading uses [tools/llmtool/llmtool/review_classify.py](tools/llmtool/llmtool/review_classify.py), never a local re-derivation ([#2680](https://github.com/davidcatcat/davidcattoolsproject/issues/2680), ChatGPT relay `c7376301798`).
 
 ### Skill routing
 
