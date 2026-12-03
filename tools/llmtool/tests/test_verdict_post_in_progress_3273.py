@@ -5,6 +5,7 @@ credential-shaped string; GitHub, the login and the comment poster are faked.
 """
 
 import contextlib
+import math
 import os
 import tempfile
 import time
@@ -71,8 +72,10 @@ def comment(comment_id, text):
     return result
 
 
-def stamp(seconds):
-    return datetime.fromtimestamp(seconds, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+def stamp(seconds, *, round_up=False):
+    """A whole-second UTC stamp; the fraction is dropped, or rounded up."""
+    whole = math.ceil(seconds) if round_up else math.floor(seconds)
+    return datetime.fromtimestamp(whole, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 class _Base(unittest.TestCase):
@@ -181,6 +184,29 @@ class _Base(unittest.TestCase):
         self.assertEqual((output, keep_text), ({'state': 'CALLER_POSTING'}, True))
         return started
 
+    def reserve_fractional_post(self):
+        """A fresh synthetic receipt whose start time has a half second."""
+        started = math.floor(time.time()) - 10 + 0.5
+        output, keep_text = review_dispatch._reserve_caller_post(
+            store=self.store(), task_id=TASK, claim=self.claim, text=codex_text(),
+            clock=lambda: started)
+        self.assertEqual((output, keep_text), ({'state': 'CALLER_POSTING'}, True))
+        self.assertEqual(self.receipt()['started_at'], started)
+        return started
+
+    def assert_fractional_wait(self, wait, started):
+        """The takeover time is the next whole second, never earlier than real."""
+        self.assertNotEqual(started, math.floor(started))
+        takeover = stamp(started + STALE, round_up=True)
+        self.assertEqual(wait['receipt_started_at'], stamp(started))
+        self.assertEqual(wait['earliest_takeover_at'], takeover)
+        shown = datetime.strptime(takeover, '%Y-%m-%dT%H:%M:%SZ').replace(
+            tzinfo=timezone.utc).timestamp()
+        self.assertGreaterEqual(shown, started + STALE)
+        self.assertLess(shown - (started + STALE), 1)
+        # Exactly the next whole second: x.5 + 300 shows as x + 301.
+        self.assertEqual(shown, math.floor(started) + STALE + 1)
+
     def receipt(self):
         return review_dispatch._read_receipt(self.post_dir(), self.post_name())
 
@@ -212,9 +238,9 @@ class WaitResultTests(_Base):
         self.assertEqual(wait, {
             'state': 'IN_PROGRESS',
             'receipt_started_at': stamp(started),
-            'earliest_takeover_at': stamp(started + STALE),
+            'earliest_takeover_at': stamp(started + STALE, round_up=True),
         })
-        self.assertIn(stamp(started + STALE), result['next'])
+        self.assertIn(stamp(started + STALE, round_up=True), result['next'])
         self.assertNotEqual(result['next'], task_advance.VERDICT_NOT_POSTED_NEXT)
         # The result still names the claim, and nothing was posted or recorded.
         self.assertEqual(result['result']['pr'], PR)
@@ -226,6 +252,28 @@ class WaitResultTests(_Base):
         self.assertEqual(self.receipt()['owner'], 'caller')
         self.assertEqual(self.receipt()['state'], 'POSTING')
         self.assertEqual(self.receipt()['started_at'], started)
+
+    def test_fractional_start_never_shows_a_takeover_time_that_is_too_early(self):
+        started = self.reserve_fractional_post()
+
+        result = self.advance()
+
+        self.assertEqual(result['step'], 'WAITING_VERDICT_POST')
+        wait = result['result']['verdict_post']
+        self.assert_fractional_wait(wait, started)
+        self.assertIn(wait['earliest_takeover_at'], result['next'])
+        self.assertEqual(self.posts, [])
+
+    def test_whole_second_start_shows_the_exact_takeover_time(self):
+        started = float(math.floor(time.time()) - 10)
+        review_dispatch._reserve_caller_post(
+            store=self.store(), task_id=TASK, claim=self.claim, text=codex_text(),
+            clock=lambda: started)
+
+        wait = self.advance()['result']['verdict_post']
+
+        self.assertEqual(wait['earliest_takeover_at'], stamp(started + STALE))
+        self.assertEqual(wait['receipt_started_at'], stamp(started))
 
     def test_stale_window_is_unchanged(self):
         self.assertEqual(review_dispatch._VERDICT_POST_STALE_SECONDS, 300)
@@ -385,6 +433,18 @@ class OtherCausesUnchangedTests(_Base):
 
 
 class PlanTests(_Base):
+    def test_plan_and_advance_round_a_fractional_takeover_time_up(self):
+        started = self.reserve_fractional_post()
+
+        planned = self.plan()
+        real = self.advance()
+
+        self.assert_fractional_wait(planned['result']['verdict_post'], started)
+        self.assert_fractional_wait(real['result']['verdict_post'], started)
+        self.assertEqual(planned['result']['verdict_post'],
+                         real['result']['verdict_post'])
+        self.assertEqual(planned['next'], real['next'])
+
     def test_plan_shows_the_same_wait_for_a_fresh_caller_receipt(self):
         started = self.reserve_caller_post(age=10)
 
@@ -397,7 +457,7 @@ class PlanTests(_Base):
         self.assertEqual(planned['result']['verdict_post'], {
             'state': 'IN_PROGRESS',
             'receipt_started_at': stamp(started),
-            'earliest_takeover_at': stamp(started + STALE),
+            'earliest_takeover_at': stamp(started + STALE, round_up=True),
         })
         self.assertEqual(planned['result']['verdict_post'],
                          real['result']['verdict_post'])

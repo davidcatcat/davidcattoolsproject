@@ -2214,13 +2214,19 @@ def _ensure_completed_codex_posted_reread(**kwargs):
     return _post_completed_codex_reread(**kwargs)[0]
 
 
-def _utc_stamp(seconds):
-    """A UTC time stamp for epoch seconds, or None when they are not a time."""
+def _utc_stamp(seconds, *, round_up=False):
+    """A UTC time stamp for epoch seconds, or None when they are not a time.
+
+    The stamp has whole-second precision. By default the fraction is dropped;
+    with round_up it is rounded up, so a time that means "not before" is never
+    shown earlier than it is (#3273).
+    """
     if (type(seconds) not in (int, float) or isinstance(seconds, bool) or
             not math.isfinite(seconds)):
         return None
     try:
-        return datetime.fromtimestamp(seconds, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        whole = math.ceil(seconds) if round_up else math.floor(seconds)
+        return datetime.fromtimestamp(whole, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     except (OverflowError, OSError, ValueError):
         return None
 
@@ -2238,7 +2244,7 @@ def _verdict_post_wait(output):
     started = output.get('started_at')
     started_stamp = _utc_stamp(started)
     takeover_stamp = (None if started_stamp is None else _utc_stamp(
-        started + review_dispatch._VERDICT_POST_STALE_SECONDS))
+        started + review_dispatch._VERDICT_POST_STALE_SECONDS, round_up=True))
     if started_stamp is not None and takeover_stamp is not None:
         wait['receipt_started_at'] = started_stamp
         wait['earliest_takeover_at'] = takeover_stamp
