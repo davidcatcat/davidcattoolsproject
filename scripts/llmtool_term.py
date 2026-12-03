@@ -51,7 +51,6 @@ MAX_SESSIONS = 16
 TITLE_MAX = 40
 FRAME_MAX = 1 << 20
 REQUEST_MAX = 4096
-SEND_TIMEOUT = 5.0                   # a page that stops reading is dropped, the shell keeps running
 
 
 # ---------------------------------------------------------------------------
@@ -249,7 +248,7 @@ class Session:
 
 
 class Client:
-    """One attached page. A page that stops reading is dropped."""
+    """One attached page; a send error (the page went away) marks it dead."""
 
     def __init__(self, sock: socket.socket):
         self.sock = sock
@@ -375,13 +374,12 @@ def _attached(session: Session, sock: socket.socket, host: Host | None = None) -
     sock.settimeout(None)
     client = Client(sock)
     session.attach(client)
-    sock.settimeout(SEND_TIMEOUT)
+    # Blocking both ways: a page that stops reading (a sleeping browser tab)
+    # only pauses the shell's output, like a real terminal; it is never cut
+    # off, since under option C a lost connection ends the terminal.
     try:
         while not client.dead:
-            try:
-                kind, payload = read_frame(sock)
-            except socket.timeout:
-                continue
+            kind, payload = read_frame(sock)
             if kind == b"d":
                 session.write(payload)
             elif kind == b"r":

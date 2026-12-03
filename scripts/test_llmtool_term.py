@@ -128,6 +128,16 @@ class HostTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(session.alive)
 
+    def test_a_page_that_stops_reading_is_not_cut_off(self):
+        session = self.new()
+        page, thread = self.attach(session, self.host)
+        page.sendall(term.frame(b"d", b"i=0; while [ $i -lt 4000 ]; do echo line-$i-xxxxxxxxxxxxxxxx; "
+                                     b"i=$((i+1)); done; echo done-$((5*5))\n"))
+        time.sleep(8)                     # the page reads nothing for longer than any old timeout
+        self.assertTrue(thread.is_alive())
+        self.assertEqual([s["id"] for s in self.host.list()], [session.id])
+        self.assertIn(b"done-25", read_until(page, b"done-25", timeout=20))
+
     def test_unattached_sessions_are_reaped_and_idle_host_may_exit(self):
         session = self.new()
         self.assertFalse(self.host.reap())
