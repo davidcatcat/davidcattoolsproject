@@ -54,7 +54,16 @@ COLUMNS = (
     ("done", "已完成"),
 )
 BLOCKED = "blocked"
+# Owner 2026-12-04: work that waits only on something outside the team (CI,
+# the EC2 slot, an AI quota) gets its own lane, so one glance shows that
+# nobody needs to act. ``stage`` keeps the column it would have had.
+EXTERNAL = "external"
 UNKNOWN = "UNKNOWN"
+# A card in one column longer than this is marked (PM 2026-12-04).
+STUCK_SECONDS = 30 * 60
+# A Task created this long ago and never dispatched is left over, not queued
+# work (PM check 2026-12-04: an 11-17 Task still showed in 待派工).
+STALE_QUEUED_SECONDS = 24 * 3600
 
 # Next-step codes (task_advance.decide / idle_route_reminder.task_step) that are
 # normal progress. Every other code, including an unknown or future one, is a
@@ -101,6 +110,7 @@ STEP_TEXT = {
     "REPAIR_CLAIM_NOT_LIVE": "修復紀錄未在進行",
     "REPAIR_TASK_RECORD_UNAVAILABLE": "修復任務紀錄讀不到",
     "RECORD_UNREADABLE": "紀錄無法判讀",
+    "CI_FAILED": "審查 PASS，但 CI 失敗",
     UNKNOWN: "狀態不明",
 }
 # Codes ``task_step`` gives when the record alone cannot tell, although drive
@@ -269,6 +279,24 @@ def _latest_verdict(record: dict) -> str:
     return verdict if type(verdict) is str and CODE.fullmatch(verdict) else ""
 
 
+def _review_by(record: dict) -> tuple[str, int]:
+    """(who reviewed, version) of the newest review claim, or ("", 0)."""
+    claims = _list(record, "review_dispatch_claim")
+    if not claims:
+        return "", 0
+    claim = max(claims, key=lambda c: (c.get("version") if type(c.get("version")) is int else 0,
+                                       c.get("updated_at") or ""))
+    account = claim.get("account")
+    if type(account) is str and ROUTE.fullmatch(account):
+        who = account
+    elif claim.get("account_mode") == "CODEX_CLI":
+        who = "codex"
+    else:
+        who = UNKNOWN
+    version = claim.get("version")
+    return who, version if type(version) is int and version > 0 else 0
+
+
 def _review_now(record: dict, head) -> str:
     """State of the newest review claim on the published head: RUNNING, PASS,
     FIX (any other verdict), DONE (no verdict), REFUSED, UNKNOWN, or "" when none."""
@@ -281,6 +309,8 @@ def _review_now(record: dict, head) -> str:
     if claim.get("failure_reason") is not None:
         return "REFUSED"
     state = claim.get("state")
+    if state == "UNKNOWN" and not claim.get("native_session_id"):
+        return "NO_SESSION"
     if state in ("CLAIMED", "DISPATCHED"):
         return "RUNNING"
     if state == "COMPLETED":
@@ -310,6 +340,7 @@ def wait_reason(step: str, lead: dict, running: str):
             column, text = "repairing", "審查未通過，等 drive 下一步"
         else:
             text = {"RUNNING": "審查進行中", "DONE": "審查已完成，等 drive 記錄結果",
+                    "NO_SESSION": "審查員沒有啟動（無 session，常見原因是審查員額度用完）",
                     "UNKNOWN": "審查結果待確認，等 drive 處理"}.get(review, "狀態待確認")
     else:
         text = "修復紀錄待接續" if step == "REPAIR_CLAIM_NOT_LIVE" else "修復結果待確認"
@@ -379,6 +410,9 @@ def summarize(record: dict, step: str) -> dict:
         "dev_error": _code(developer.get("error_code")) if developer.get("error_code") else "",
         "reset": _text(reset.group(1).strip(), 40) if reset else "",
         "review_now": _review_now(record, published.get("head_sha")),
+        "review_by": _review_by(record)[0],
+        "review_version": _review_by(record)[1],
+        "debugs": len(_list(record, "high_debug")),
         "executor": completion.get("executor_task_id")
         if type(completion.get("executor_task_id")) is str else "",
     }
@@ -549,7 +583,7 @@ def _root_of(task_id: str, parent: dict[str, str]) -> str:
 
 def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
                 active_hours: float = 12.0, done_hours: float = 24.0,
-                step_of=None) -> tuple[list, dict]:
+                step_of=None, closed_prs=None) -> tuple[list, dict]:
     """(cards, counts). ``live`` maps Task ID (or 8-char prefix) to what runs it now;
     ``step_of(task_id)`` gives the next-step code of an unfinished lead Task (by
     default the summary's own ``step``). It is called only for cards shown."""
@@ -577,13 +611,17 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
     def live_of(task_id):
         return live.get(task_id) or live.get(task_id[:8]) or ""
 
-    cards, hidden_old, ended = [], 0, 0
+    cards, hidden_old, ended, stale_queued = [], 0, 0, 0
     for root, members in groups.items():
         rows = [summaries[m] for m in members if m in summaries]
         readable = [r for r in rows if not r.get("unreadable")]
         repairs = [r for r in readable if r["id"] in repair_ids]
         repair_set = {r["id"] for r in repairs}
         leads = [r for r in readable if r["id"] not in repair_set] or readable or rows
+        # Advisor 2026-12-03: the lead is the Task on the open PR. A newer Task
+        # whose PR GitHub shows closed does not lead while another one can.
+        if closed_prs:
+            leads = [r for r in leads if r.get("pr") not in closed_prs] or leads
         lead = max(leads, key=lambda r: (r.get("created") or 0, r["id"]))
         # The lineage record sits on the ROOT: once it ends the work (split
         # or closed), the whole item follows it, whatever its newest Task.
@@ -620,6 +658,10 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
                 # The Developer process is running before its record is written.
                 column, step = "developing", "DEVELOPER_RUNNING"
             elif step == "QUEUED":
+                if (not running and lead.get("created")
+                        and now - lead["created"] > STALE_QUEUED_SECONDS):
+                    stale_queued += 1
+                    continue
                 column = "queued"
             else:
                 column = STEP_COLUMN.get(step, BLOCKED)
@@ -634,6 +676,12 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
                    for r in repairs if not r.get("finished")) and column in (
                     "testing", "repairing", BLOCKED):
                 column, step, wait = "repairing", "WAITING_REPAIR", ""
+            # A repair Task stopped by its AI quota waits for the reset.
+            pending = [r for r in repairs if not r.get("finished")]
+            newest = max(pending, key=lambda r: (r.get("created") or 0, r["id"])) if pending else None
+            if newest and QUOTA_CODE.search(newest.get("dev_error") or ""):
+                column, wait = "repairing", "修復等額度恢復" + (
+                    f"（{newest['reset']}）" if newest.get("reset") else "")
         root_row = summaries.get(root, lead)
         start = min((r.get("created") or now for r in readable), default=None)
         end = lead.get("finished_at") if column == "done" else None
@@ -659,6 +707,10 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
             "pr": lead.get("pr") or root_row.get("pr"),
             "route": lead.get("route") or UNKNOWN,
             "model": lead.get("model") or UNKNOWN,
+            "quota": wait.startswith(("等額度恢復", "修復等額度恢復")),
+            "review_by": lead.get("review_by") or "",
+            "review_version": lead.get("review_version") or 0,
+            "debugs": sum(r.get("debugs") or 0 for r in readable),
             "repairs": max(len(repairs), max((r.get("repair_no") or 0 for r in repairs), default=0)),
             "verdict": lead.get("verdict") or "",
             "project": lead.get("project") or root_row.get("project") or UNKNOWN,
@@ -673,14 +725,25 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
             "events": [{"at": t, "kind": k, "text": x} for t, k, x in events],
         })
     order = {key: i for i, (key, _) in enumerate(COLUMNS)}
-    order[BLOCKED] = -1
+    order[BLOCKED] = -2
+    order[EXTERNAL] = -1
     cards.sort(key=lambda c: (order.get(c["column"], 99), -(c["last"] or 0)))
     counts = {key: 0 for key, _ in COLUMNS}
     counts[BLOCKED] = 0
+    counts[EXTERNAL] = 0
     for card in cards:
         counts[card["column"]] = counts.get(card["column"], 0) + 1
     counts["hidden_old"] = hidden_old
     counts["ended"] = ended
+    counts["stale_queued"] = stale_queued
+    # A queued Task whose Issue another unfinished card already carries is
+    # most likely a duplicate; it stays, but says so.
+    working = {card["issue"] for card in cards
+               if card["issue"] and card["column"] not in ("queued", "done")}
+    for card in cards:
+        if card["column"] == "queued" and card["issue"] in working:
+            card["duplicate"] = True
+            card["step_text"] = "未派工；同一 Issue 已有其他任務在進行（可能重複）"
     return cards, counts
 
 
@@ -852,8 +915,101 @@ def attach_ci(cards: list, badges: dict | None) -> None:
             card["ci"] = badges[card["pr"]]
 
 
+def _ci_ready(ci) -> bool:
+    """Every reported check passed or does not apply, and the Mac job passed
+    unless the PR runs no code job (documentation only)."""
+    if not ci or any(v not in ("pass", "skipped") for v in ci.values()):
+        return False
+    return ci.get("mac") == "pass" or ci.get("linux") != "pass"
+
+
+CI_WAIT_NAME = {"linux": "Linux", "mac": "Mac", "docs": "Docs", "all": "CI"}
+
+
+def place_external(cards: list, counts: dict, badges_known: bool) -> None:
+    """Move cards that wait only on CI, the EC2 slot or an AI quota to EXTERNAL.
+
+    A 等待合併 card whose CI is all green stays and is marked ``ready``. Unknown
+    CI data moves nothing."""
+    for card in cards:
+        column = card.get("column")
+        reason = ""
+        if card.get("quota"):
+            reason = card.get("wait") or "等額度恢復"
+        elif column == "testing" and card.get("step") == "RUN_REMOTE_TEST":
+            reason = "等 EC2 測試"
+        elif column == "merging" and badges_known and card.get("pr"):
+            ci = card.get("ci")
+            failed = [CI_WAIT_NAME.get(k, k) for k, v in (ci or {}).items() if v == "fail"]
+            if failed:
+                # PASS but a check failed: someone must rerun or fix it.
+                counts[column] = counts.get(column, 0) - 1
+                counts[BLOCKED] = counts.get(BLOCKED, 0) + 1
+                card["column"], card["blocked"], card["step"] = BLOCKED, True, "CI_FAILED"
+                card["step_text"] = "審查 PASS，但 CI 失敗：" + "、".join(failed)
+                card["wait"] = ""
+                continue
+            if _ci_ready(ci):
+                card["ready"] = True
+                card["step_text"] = card["wait"] = "審查 PASS、CI 全綠，可合併"
+            else:
+                names = [CI_WAIT_NAME.get(k, k) for k, v in (ci or {}).items() if v != "pass"]
+                reason = "等 CI" + ("：" + "、".join(names) if names else "")
+        if reason:
+            counts[column] = counts.get(column, 0) - 1
+            counts[EXTERNAL] = counts.get(EXTERNAL, 0) + 1
+            card["stage"] = column
+            card["column"] = EXTERNAL
+            card["wait"] = card["step_text"] = reason + (
+                f"・{card['running']} 執行中" if card.get("running") and "執行中" not in reason else "")
+
+
+# A merged Task titled "#N step 2", "#N child B", "#N P1-3" or "#N ... REPLAN"
+# did one part of a multi-part Issue (PM 2026-12-04).
+PARTIAL_TITLE = re.compile(r"\b(step\s*\d+|child\s+[A-Za-z0-9]+|P\d+-\d+|REPLAN)\b", re.I)
+# Umbrella or tracking Issues that stay open on purpose: a JSON array of Issue
+# numbers the PM keeps. Missing file: nothing is excluded.
+UMBRELLA_FILE = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool",
+                             "board-umbrella-issues.json")
+
+
+def merged_issues(summaries: dict) -> dict:
+    """{Issue: "" when merged work carries the whole Issue, else the newest
+    partial label such as "step 2"} for Tasks merged to main (scan window)."""
+    out: dict = {}
+    newest: dict = {}
+    for s in summaries.values():
+        if s.get("unreadable") or s.get("finished") != "MERGED" or not s.get("issue"):
+            continue
+        issue = s["issue"]
+        part = PARTIAL_TITLE.search((s.get("title") or "")[:80])
+        if part:
+            at = s.get("finished_at") or 0
+            if issue not in newest or at >= newest[issue]:
+                newest[issue] = at
+                out[issue] = part.group(1)
+        else:
+            out.setdefault(issue, "")
+    return out
+
+
+def read_umbrellas(path: str = UMBRELLA_FILE) -> tuple[set, str]:
+    """(Issue numbers, problem). Absent file: (set(), "")."""
+    try:
+        with open(path, "rb") as handle:
+            value = json.loads(handle.read(1 << 16))
+    except FileNotFoundError:
+        return set(), ""
+    except (OSError, ValueError):
+        return set(), "UMBRELLA_LIST_UNREADABLE"
+    if type(value) is not list or not all(type(n) is int and not isinstance(n, bool) for n in value):
+        return set(), "UMBRELLA_LIST_UNREADABLE"
+    return set(value), ""
+
+
 def apply_github(cards: list, counts: dict, closed_prs: set | None, issues: list | None,
-                 issue_total: int, now: float) -> list:
+                 issue_total: int, now: float, merged: dict | None = None,
+                 umbrellas: set | None = None) -> list:
     """Owner 2026-12-03: an unfinished card whose PR GitHub shows closed (not
     merged) leaves the board and is only counted; open Issues that no
     unfinished card works on fill 待建任務. Unknown GitHub data changes nothing."""
@@ -880,6 +1036,11 @@ def apply_github(cards: list, counts: dict, closed_prs: set | None, issues: list
         issue_cards.append({
             "id": f"issue-{number}", "short": f"#{number}", "kind": "issue",
             "column": "issues", "step": "ISSUE_OPEN", "step_text": "Issue 開啟中，尚無任務",
+            # Owner 2026-12-04: work already merged for an Issue still open is
+            # marked, so the PM checks whether to close it.
+            "merged_open": bool(merged and number in merged
+                                and number not in (umbrellas or ())),
+            "merged_part": (merged or {}).get(number) or "",
             "blocked": False, "title": issue.get("title") or "", "goal": "", "issue": number,
             "pr": None, "route": "", "model": "", "repairs": 0, "verdict": "",
             "project": PROJECT_NAME, "line": "", "started": created,
@@ -890,6 +1051,29 @@ def apply_github(cards: list, counts: dict, closed_prs: set | None, issues: list
     counts["issues"] = len(issue_cards)
     counts["issues_unlisted"] = max(0, issue_total - len(issues))
     return issue_cards + out
+
+
+def column_since(cards: list, since: dict, now: float) -> dict:
+    """Give each card ``column_seconds``: time in its current column.
+
+    Kept in memory: a card first seen counts from its last recorded activity
+    (``since_known`` False), a column change counts from now."""
+    out = {}
+    for card in cards:
+        key = card["id"]
+        old = since.get(key)
+        if old and old[0] == card["column"]:
+            start, known = old[1], old[2]
+        elif old:
+            start, known = now, True
+        else:
+            start, known = (card.get("last") or now), False
+        out[key] = (card["column"], start, known)
+        card["column_seconds"] = max(0, now - start)
+        card["since_known"] = known
+        card["stuck"] = (card["column"] not in ("done", "issues")
+                         and card["column_seconds"] >= STUCK_SECONDS)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -908,6 +1092,7 @@ class Board:
         self.table = None
         self.inputs = None
         self.built_at = 0.0
+        self.since: dict[str, tuple] = {}
         self.lock = threading.Lock()
         self.payload = json.dumps({"schema_version": SCHEMA_VERSION, "loading": True,
                                    "columns": [{"key": k, "title": t} for k, t in COLUMNS],
@@ -944,9 +1129,16 @@ class Board:
         if self.scan.step_reader is None:
             problems.append("STEP_READER_UNAVAILABLE: every column is UNKNOWN")
         cards, counts = build_cards(summaries, live, now, active_hours=self.active_hours,
-                                    done_hours=self.done_hours, step_of=self.scan.step)
+                                    done_hours=self.done_hours, step_of=self.scan.step,
+                                    closed_prs=closed_prs)
         attach_ci(cards, badges)
-        cards = apply_github(cards, counts, closed_prs, issues, issue_total, now)
+        umbrellas, umbrella_problem = read_umbrellas()
+        if umbrella_problem:
+            problems.append(umbrella_problem)
+        cards = apply_github(cards, counts, closed_prs, issues, issue_total, now,
+                             merged=merged_issues(summaries), umbrellas=umbrellas)
+        place_external(cards, counts, badges is not None)
+        self.since = column_since(cards, self.since, now)
         payload = {
             "schema_version": SCHEMA_VERSION,
             "generated_at": datetime.fromtimestamp(now, timezone.utc).strftime(
@@ -1008,9 +1200,10 @@ def render_text(payload: dict, *, with_done: bool = False) -> str:
     """
     titles = dict(COLUMNS)
     titles[BLOCKED] = "阻塞"
+    titles[EXTERNAL] = "等外部"
     counts = payload.get("counts") or {}
     lines = [f"llmtool 任務白板（唯讀快照）{payload.get('generated_at', UNKNOWN)}"]
-    order = [BLOCKED] + [key for key, _ in COLUMNS]
+    order = [BLOCKED, EXTERNAL] + [key for key, _ in COLUMNS]
     lines.append(" · ".join(f"{titles[key]} {counts.get(key, 0)}" for key in order)
                  + f" · 結案或放棄（不顯示）{counts.get('ended', 0)}"
                  + f" · PR 已關閉、待結案（不顯示）{counts.get('pr_closed', 0)}"
@@ -1035,6 +1228,8 @@ def render_text(payload: dict, *, with_done: bool = False) -> str:
             parts = [str(card.get("short") or UNKNOWN), str(card.get("step") or UNKNOWN)]
             if key == BLOCKED:
                 parts.append(f"已等 {_span(card.get('waiting_seconds'))}")
+            if card.get("wait"):
+                parts.append(str(card["wait"]))
             if card.get("running"):
                 parts.append(f"執行中:{card['running']}")
             parts.append(f"{card.get('route') or UNKNOWN}/{card.get('model') or UNKNOWN}")

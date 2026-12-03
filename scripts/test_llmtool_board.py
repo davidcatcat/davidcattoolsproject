@@ -111,7 +111,8 @@ class WaitTests(unittest.TestCase):
                             ("UNKNOWN", "審查結果待確認，等 drive 處理")):
             for step in ("REVIEW_OUTCOME_UNKNOWN", "REVIEW_CLAIMS_AMBIGUOUS",
                          "REVIEW_CLAIM_REFUSED"):
-                rec = self._published(self._claim("UNKNOWN", 1), self._claim(state, 2))
+                rec = self._published(self._claim("UNKNOWN", 1),
+                                      self._claim(state, 2, native_session_id="s1"))
                 cards, counts = cards_for(summaries(rec), {ROOT: step})
                 card = cards[0]
                 self.assertEqual((card["column"], card["step"], card["wait"], card["step_text"]),
@@ -166,6 +167,131 @@ class WaitTests(unittest.TestCase):
         cards, _ = cards_for(summaries(old, new), {OTHER: "PUBLISH"})
         self.assertEqual((cards[0]["id"], cards[0]["root"], cards[0]["short"]),
                          (ROOT, ROOT, OTHER[:8]))
+
+
+class PmPackTests(unittest.TestCase):
+    """Owner 2026-12-04 「1+2」: the PM's board improvements."""
+
+    def test_lead_skips_a_newer_task_on_a_closed_pr(self):
+        old = record(ROOT, ago=9000, published_pr={"pr": 3352, "head_sha": "d" * 40})
+        new = record(OTHER, ago=300, continues=ROOT,
+                     published_pr={"pr": 3336, "head_sha": "e" * 40})
+        sums = summaries(old, new)
+        steps = {ROOT: "RUN_TASK_COMPLETE", OTHER: "PUBLISH"}
+        cards, _ = cards_for(sums, steps, closed_prs={3336})
+        self.assertEqual((cards[0]["short"], cards[0]["pr"]), (ROOT[:8], 3352))
+        cards, _ = cards_for(sums, steps)
+        self.assertEqual(cards[0]["short"], OTHER[:8])
+
+    def test_repair_stopped_by_quota_waits(self):
+        root = record(ROOT, ago=7200, published_pr={"pr": 77, "head_sha": "d" * 40})
+        child = record(CHILD, ago=100, request=f"REPAIR 1/5 of {ROOT}", developer={
+            "state": "BLOCKED", "provider_profile": "claude", "model": "m",
+            "created_at": stamp(100), "error_code": "CLAUDE_QUOTA_EXHAUSTED",
+            "reported": {"summary": "limit · resets 12:30am (Asia/Taipei)"}})
+        cards, _ = cards_for(summaries(root, child), {ROOT: "REPAIR_REVIEW"})
+        self.assertEqual((cards[0]["column"], cards[0]["wait"], cards[0]["quota"]),
+                         ("repairing", "修復等額度恢復（12:30am (Asia/Taipei)）", True))
+
+    def test_reviewer_version_and_debug_count(self):
+        rec = record(ROOT, published_pr={"pr": 77, "head_sha": "d" * 40},
+                     review_dispatch_claim=[{"version": 1, "account": "claude3", "state": "UNKNOWN"},
+                                            {"version": 4, "account_mode": "CODEX_CLI",
+                                             "state": "COMPLETED"}],
+                     high_debug=[{"status": "RCA_CONFIRMED"}])
+        cards, _ = cards_for(summaries(rec), {ROOT: "RECORD_REVIEW_RESULT"})
+        self.assertEqual((cards[0]["review_by"], cards[0]["review_version"], cards[0]["debugs"]),
+                         ("codex", 4, 1))
+
+    def _card(self, column, step="X", **extra):
+        card = {"id": "t" + column, "column": column, "step": step, "step_text": "s", "wait": "",
+                "running": "", "pr": 5, "last": NOW - 100}
+        card.update(extra)
+        return card
+
+    def test_external_lane_and_ready_to_merge(self):
+        cards = [self._card("merging", ci={"linux": "pass", "mac": "pass"}),
+                 self._card("merging", ci={"linux": "pass", "mac": "skipped"}, id="m2"),
+                 self._card("merging", ci={"docs": "pass", "linux": "skipped", "mac": "skipped"},
+                            id="m3"),
+                 self._card("testing", "RUN_REMOTE_TEST", running="drive"),
+                 self._card("developing", quota=True, wait="等額度恢復（1am）"),
+                 self._card("testing", "PUBLISH", id="t2")]
+        counts = {"merging": 3, "testing": 2, "developing": 1}
+        board.place_external(cards, counts, True)
+        got = [(c["column"], c.get("stage"), c.get("ready", False), c["wait"]) for c in cards]
+        self.assertEqual(got, [
+            ("merging", None, True, "審查 PASS、CI 全綠，可合併"),
+            (board.EXTERNAL, "merging", False, "等 CI：Mac"),
+            ("merging", None, True, "審查 PASS、CI 全綠，可合併"),
+            (board.EXTERNAL, "testing", False, "等 EC2 測試・drive 執行中"),
+            (board.EXTERNAL, "developing", False, "等額度恢復（1am）"),
+            ("testing", None, False, "")])
+        self.assertEqual((counts["merging"], counts["testing"], counts["developing"],
+                          counts[board.EXTERNAL]), (2, 1, 0, 3))
+
+    def test_unknown_ci_moves_nothing(self):
+        cards = [self._card("merging", ci=None)]
+        counts = {"merging": 1}
+        board.place_external(cards, counts, False)
+        self.assertEqual((cards[0]["column"], cards[0].get("ready")), ("merging", None))
+
+    def test_time_in_column(self):
+        card = self._card("reviewing", id="a")
+        since = board.column_since([card], {}, NOW)
+        self.assertEqual((card["column_seconds"], card["since_known"], card["stuck"]),
+                         (100, False, False))
+        card = self._card("reviewing", id="a")
+        since = board.column_since([card], since, NOW + 2000)
+        self.assertEqual((card["column_seconds"], card["stuck"]), (2100, True))
+        card = self._card("merging", id="a")
+        since = board.column_since([card], since, NOW + 2100)
+        self.assertEqual((card["column_seconds"], card["since_known"], card["stuck"]),
+                         (0, True, False))
+        done = self._card("done", id="b", last=NOW - 9000)
+        board.column_since([done], {}, NOW)
+        self.assertFalse(done["stuck"])
+
+    def test_stale_undispatched_task_is_hidden_and_counted(self):
+        old = record(ROOT, ago=3 * 86400, developer=False,
+                     dispatch_audit=[{"at": stamp(60), "action": "X", "decision": "Y"}])
+        cards, counts = cards_for(summaries(old), {ROOT: "QUEUED"})
+        self.assertEqual((cards, counts["stale_queued"]), ([], 1))
+        cards, _ = cards_for(summaries(old), {ROOT: "QUEUED"}, live={ROOT: "drive"})
+        self.assertEqual(cards[0]["column"], "queued")
+
+    def test_queued_duplicate_of_a_working_issue_says_so(self):
+        working = record(ROOT, ago=600)
+        extra = record(OTHER, ago=300, developer=False)
+        cards, _ = cards_for(summaries(working, extra), {ROOT: "PUBLISH", OTHER: "QUEUED"})
+        queued = next(c for c in cards if c["column"] == "queued")
+        self.assertTrue(queued["duplicate"])
+        self.assertIn("可能重複", queued["step_text"])
+
+    def test_review_claim_without_session_names_it(self):
+        rec = record(ROOT, ago=3600, published_pr={"pr": 88, "head_sha": "e" * 40},
+                     review_dispatch_claim=[{"head_sha": "e" * 40, "state": "UNKNOWN", "version": 1,
+                                             "account": "claude3"}])
+        cards, _ = cards_for(summaries(rec), {ROOT: "REVIEW_CLAIM_REFUSED"})
+        self.assertEqual(cards[0]["column"], "reviewing")
+        self.assertIn("無 session", cards[0]["wait"])
+
+    def test_pass_with_a_failed_check_is_blocked(self):
+        cards = [self._card("merging", ci={"linux": "pass", "mac": "fail", "docs": "pass"})]
+        counts = {"merging": 1}
+        board.place_external(cards, counts, True)
+        self.assertEqual((cards[0]["column"], cards[0]["step"], cards[0]["step_text"]),
+                         (board.BLOCKED, "CI_FAILED", "審查 PASS，但 CI 失敗：Mac"))
+        self.assertEqual((counts["merging"], counts[board.BLOCKED]), (0, 1))
+
+    def test_text_lists_the_external_lane(self):
+        payload = {"counts": {board.EXTERNAL: 1}, "cards": [
+            {"short": "aaaa1111", "column": board.EXTERNAL, "step": "RUN_REMOTE_TEST",
+             "wait": "等 EC2 測試", "pr": 5}]}
+        text = board.render_text(payload)
+        self.assertIn("等外部 1", text)
+        self.assertIn("[等外部]", text)
+        self.assertIn("等 EC2 測試", text)
 
 
 class GroupTests(unittest.TestCase):
@@ -502,6 +628,44 @@ class GitHubExtraTests(unittest.TestCase):
                           counts["issues_unlisted"]), (0, 1, 1, 3))
         self.assertEqual((out[0]["column"], out[0]["kind"], out[0]["short"]),
                          ("issues", "issue", "#43"))
+
+    def test_open_issue_with_merged_work_is_marked(self):
+        counts = {"reviewing": 1, "testing": 1, "done": 1}
+        _, issues, total = board.github_extra(self.PAYLOAD)
+        merged = board.merged_issues({"a": {"finished": "MERGED", "issue": 43, "title": "#43 fix"},
+                                      "b": {"finished": "CLOSED", "issue": 44},
+                                      "c": {"unreadable": True}})
+        self.assertEqual(merged, {43: ""})
+        out = board.apply_github(self.cards(), counts, {70}, issues, total, NOW, merged=merged)
+        self.assertEqual((out[0]["merged_open"], out[0]["merged_part"]), (True, ""))
+        out = board.apply_github(self.cards(), dict(counts), {70}, issues, total, NOW)
+        self.assertFalse(out[0]["merged_open"])
+        out = board.apply_github(self.cards(), dict(counts), {70}, issues, total, NOW,
+                                 merged=merged, umbrellas={43})
+        self.assertFalse(out[0]["merged_open"])
+
+    def test_partial_merge_names_the_newest_part(self):
+        merged = board.merged_issues({
+            "a": {"finished": "MERGED", "issue": 7, "title": "#7 step 1: x", "finished_at": 1},
+            "b": {"finished": "MERGED", "issue": 7, "title": "#7 step 2: y", "finished_at": 2},
+            "c": {"finished": "MERGED", "issue": 8, "title": "#8 child B replacement 2"},
+            "d": {"finished": "MERGED", "issue": 9, "title": "#9 D3 REPLAN of child A"},
+            "e": {"finished": "MERGED", "issue": 10, "title": "#10 P1-3: regression guard"},
+            "f": {"finished": "MERGED", "issue": 11, "title": "#11: tests pin stepper"}})
+        self.assertEqual(merged, {7: "step 2", 8: "child B", 9: "REPLAN", 10: "P1-3", 11: ""})
+
+    def test_umbrella_list_file(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "u.json")
+        self.assertEqual(board.read_umbrellas(path), (set(), ""))
+        for text, want in (("[1019, 683]", ({1019, 683}, "")),
+                           ("{}", (set(), "UMBRELLA_LIST_UNREADABLE")),
+                           ("[true]", (set(), "UMBRELLA_LIST_UNREADABLE")),
+                           ("not json", (set(), "UMBRELLA_LIST_UNREADABLE"))):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            self.assertEqual(board.read_umbrellas(path), want, text)
 
     def test_unknown_github_changes_nothing(self):
         counts = {"reviewing": 1, "testing": 1, "done": 1}
