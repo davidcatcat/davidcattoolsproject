@@ -1,11 +1,13 @@
 """#3000 step 2: keep Claude Developer outside-read observations on the Task."""
 
 import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
-from llmtool import task_submission_cli
+from llmtool import task_submission_cli, worker_dispatch
 from llmtool.task_store import (
     MAX_OUTSIDE_READ_COUNT,
     MAX_OUTSIDE_READ_TARGET_CHARS,
@@ -62,13 +64,62 @@ def _pending_developer():
     }
 
 
+# A synthetic repository identity and policy let the real dispatch gate run
+# without depending on the Owner's trust.json or checked-out assignments.
+_TEST_REPOSITORY = {
+    'slug': 'example/project',
+    'dispatch_issue': 1,
+    'dispatch_evidence_pr': 2,
+}
+
+
+def _write_allowed_policy(path):
+    """Write a synthetic Owner policy that allows every Developer worker.
+
+    The store's real dispatch gate still runs; this fixture only supplies the
+    repository identity and Owner policy file the gate reads, so the test does
+    not depend on the checked-out repository's task assignments.
+    """
+    evidence = f"https://github.com/{_TEST_REPOSITORY['slug']}/pull/" \
+               f"{_TEST_REPOSITORY['dispatch_evidence_pr']}"
+    workers = {}
+    for worker in worker_dispatch.WORKERS:
+        if worker == 'gw-agent':
+            workers[worker] = {
+                'dispatch': 'PAUSED', 'decided_by': 'PM',
+                'decided_at': '2026-12-03',
+                'reason': 'Synthetic test policy.',
+                'evidence': worker_dispatch._GW_AGENT_PAUSED_REF,
+            }
+        else:
+            workers[worker] = {
+                'dispatch': 'ALLOWED', 'decided_by': 'Owner',
+                'decided_at': '2026-12-03',
+                'reason': 'Synthetic test policy.',
+                'evidence': evidence,
+            }
+    path.write_text(json.dumps({'schema_version': 1, 'workers': workers}),
+                    encoding='utf-8')
+    return path
+
+
 class OutsideReadsStoreTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name) / 'store'
         self.root.mkdir(mode=0o700)
+        self.policy_path = _write_allowed_policy(
+            Path(self.temp.name) / 'worker-dispatch.json')
+        self.repository = mock.patch.object(
+            worker_dispatch, 'repository_config', return_value=_TEST_REPOSITORY)
+        self.repository.start()
+        self.policy = mock.patch.object(
+            worker_dispatch, '_POLICY_PATH', self.policy_path)
+        self.policy.start()
 
     def tearDown(self):
+        self.policy.stop()
+        self.repository.stop()
         self.temp.cleanup()
 
     def test_valid_outside_reads_enforces_route_bounds(self):
