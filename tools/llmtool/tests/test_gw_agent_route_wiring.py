@@ -1,6 +1,7 @@
 import contextlib
 import copy
 import dataclasses
+import errno
 import hashlib
 import inspect
 import io
@@ -10,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from argparse import Namespace
 from contextlib import redirect_stdout
@@ -1516,10 +1518,29 @@ _REVIEWER_SESSION = '1111222233334444-5555666677778888'
 class GwAgentRealStoreTests(unittest.TestCase):
     """Real TaskStore, D6 record, gateway process and result event; fake model only."""
 
+    @staticmethod
+    def _cleanup_temp(temp):
+        # #3342: retry boundedly when a late child write left a directory not
+        # empty (Errno 66 on macOS). Any other error, or ENOTEMPTY after the
+        # bound, is raised.
+        for delay in (0.05, 0.1, 0.2, 0.5):
+            try:
+                temp.cleanup()
+                return
+            except OSError as error:
+                if error.errno != errno.ENOTEMPTY:
+                    raise
+                time.sleep(delay)
+        temp.cleanup()
+
+    def _close_server(self):
+        self.server.close()
+        self.server.thread.join(timeout=5)
+
     def setUp(self):
         review_trust_fixture.install_for_case(self)
         temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
+        self.addCleanup(self._cleanup_temp, temp)
         self.base = Path(temp.name).resolve()
         scratch = self.base / 'tmp'
         scratch.mkdir(mode=0o700)
@@ -1535,7 +1556,7 @@ class GwAgentRealStoreTests(unittest.TestCase):
             sys.path.remove(str(gateway_tests))
         self.reply, self.tool_call = reply, tool_call
         self.server = FakeServer()
-        self.addCleanup(self.server.close)
+        self.addCleanup(self._close_server)
         config = self.base / '.config' / 'llmtool' / 'config.yaml'
         config.parent.mkdir(parents=True)
         config.write_text(
@@ -1558,6 +1579,9 @@ class GwAgentRealStoreTests(unittest.TestCase):
         self._git('init', '-b', 'task-branch')
         self._git('config', 'user.name', 'Test')
         self._git('config', 'user.email', 'test@example.invalid')
+        # #3342: no automatic gc or maintenance may still write under .git at cleanup.
+        self._git('config', 'gc.auto', '0')
+        self._git('config', 'maintenance.auto', 'false')
         (self.root / 'tools' / 'llmtool' / '.gitignore').write_text(
             '/.d6-bootstrap-report.json\n', encoding='utf-8')
         (self.root / 'README.md').write_text('fixture\n', encoding='utf-8')
