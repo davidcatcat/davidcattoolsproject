@@ -162,7 +162,8 @@ class StartFailureClassifyTests(unittest.TestCase):
     def test_codes_are_the_four_pre_spawn_codes(self):
         self.assertEqual(start_failure.START_FAILURE_CODES, frozenset((
             'CLAUDE_PROFILE_INVALID', 'CLAUDE_ENV_INVALID',
-            'CLAUDE_REQUEST_INVALID', 'CLAUDE_CONFIG_INVALID')))
+            'CLAUDE_REQUEST_INVALID', 'CLAUDE_CONFIG_INVALID',
+            'CLAUDE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT')))
         self.assertFalse(start_failure.START_FAILURE_CODES &
                          start_failure.NEVER_START_FAILURE_CODES)
 
