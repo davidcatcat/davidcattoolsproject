@@ -3142,13 +3142,179 @@ def _merge_success(record, number, head, review_version, gh_runner, root, warnin
     return {'step': 'MERGED', 'codes': warning_codes, 'result': result}
 
 
+# #3280: when mac-ci is present but its labeled event never produced a Mac CI
+# workflow run at this exact head, advance stops after a bounded wait instead of
+# polling WAITING_CI forever. The next action removes the label so the next
+# advance labels the head again.
+MAC_CI_LABEL_NO_RUN = 'MAC_CI_LABEL_NO_RUN'
+MAC_CI_LABEL_NO_RUN_NEXT = 'remove the mac-ci label so advance labels again'
+_PR_EVENTS_PER_PAGE = 100
+_PR_EVENTS_MAX_PAGES = 30
+_MAC_RUNS_PER_PAGE = 100
+_MAC_RUNS_MAX_PAGES = 10
+
+
+def _pr_issue_events(number, github_get):
+    """Return every PR issue event, or None when the list cannot be read whole."""
+    events = []
+    for page in range(1, _PR_EVENTS_MAX_PAGES + 1):
+        path = f'issues/{number}/events?per_page={_PR_EVENTS_PER_PAGE}'
+        if page > 1:
+            path += f'&page={page}'
+        try:
+            batch = github_get(path)
+        except Exception:
+            return None
+        if type(batch) is not list or len(batch) > _PR_EVENTS_PER_PAGE:
+            return None
+        events.extend(batch)
+        if len(batch) < _PR_EVENTS_PER_PAGE:
+            return events
+    return None
+
+
+def _latest_mac_ci_labeled_at(number, github_get):
+    """Return the latest mac-ci labeled event time, or None when not provable."""
+    events = _pr_issue_events(number, github_get)
+    if events is None:
+        return None
+    latest = None
+    for event in events:
+        if type(event) is not dict:
+            return None
+        if event.get('event') != 'labeled':
+            continue
+        label = event.get('label')
+        name = label.get('name') if type(label) is dict else label
+        if name != 'mac-ci':
+            continue
+        created = _utc_time(event.get('created_at'))
+        if created is None:
+            return None
+        if latest is None or created > latest:
+            latest = created
+    return latest
+
+
+def _mac_runs_page(payload):
+    """Return (runs, total_count) from one complete runs page, or None."""
+    if type(payload) is not dict:
+        return None
+    batch = payload.get('workflow_runs')
+    if type(batch) is not list or len(batch) > _MAC_RUNS_PER_PAGE:
+        return None
+    reported = payload.get('total_count')
+    if reported is not None:
+        if type(reported) is not int or isinstance(reported, bool) or reported < 0:
+            return None
+    return batch, reported
+
+
+def _mac_ci_runs_at_head(head, github_get, workflow_file):
+    """Return every Mac workflow run at head, or None when the list is not whole."""
+    base = (f'actions/workflows/{workflow_file}/runs?head_sha={head}'
+            f'&per_page={_MAC_RUNS_PER_PAGE}')
+    runs = []
+    total = None
+    for page in range(1, _MAC_RUNS_MAX_PAGES + 1):
+        path = base if page == 1 else f'{base}&page={page}'
+        try:
+            payload = github_get(path)
+        except Exception:
+            return None
+        parsed = _mac_runs_page(payload)
+        if parsed is None:
+            return None
+        batch, reported = parsed
+        if reported is not None:
+            if total is None:
+                total = reported
+            elif reported != total:
+                return None
+        runs.extend(batch)
+        if total is not None:
+            if len(runs) == total:
+                break
+            if len(runs) > total or len(batch) < _MAC_RUNS_PER_PAGE:
+                return None
+        elif len(batch) < _MAC_RUNS_PER_PAGE:
+            break
+    else:
+        return None
+    return runs
+
+
+def _mac_ci_run_after(runs, head, since):
+    """True when a Mac workflow run at head was created at or after since."""
+    for run in runs:
+        if type(run) is not dict:
+            return None
+        run_head = run.get('head_sha')
+        if run_head is not None and run_head != head:
+            continue
+        created = _utc_time(run.get('created_at'))
+        if created is None:
+            return None
+        if created >= since:
+            return True
+    return False
+
+
+def _mac_label_no_run_stop(number, head, github_get, profile=_UNSET, now=None):
+    """Return the #3280 stop, or None when behaviour must stay WAITING_CI.
+
+    Requires the mac-ci label (the caller checked it), a readable latest mac-ci
+    labeled event, no Mac CI workflow run at the exact head created at or after
+    that event, and the bounded policy wait passed. Any doubt returns None.
+    """
+    try:
+        resolved = _resolve_ci_profile(profile)
+    except mac_full_due.ProfileError:
+        return None
+    labeled_at = _latest_mac_ci_labeled_at(number, github_get)
+    if labeled_at is None:
+        return None
+    runs = _mac_ci_runs_at_head(head, github_get, resolved.macos_workflow_file)
+    if runs is None:
+        return None
+    has_run = _mac_ci_run_after(runs, head, labeled_at)
+    if has_run is None or has_run:
+        return None
+    try:
+        wait_seconds = repair_policy.mac_label_no_run_wait_seconds()
+    except Exception:
+        return None
+    try:
+        current = datetime.now(timezone.utc) if now is None else now
+        waited = current - labeled_at
+    except (TypeError, ValueError):
+        return None
+    if waited < timedelta(seconds=wait_seconds):
+        return None
+    return {
+        'step': 'STOPPED',
+        'codes': [MAC_CI_LABEL_NO_RUN],
+        'result': {
+            'pr': number,
+            'head': head,
+            'label': 'mac-ci',
+            'labeled_at': labeled_at.strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'wait_seconds': wait_seconds,
+        },
+        'next': MAC_CI_LABEL_NO_RUN_NEXT,
+    }
+
+
 def label_mac_ci_for_skipped_check(*, task_id, store=None, pr_number=None,
                                    github_get=None, merge_gh_runner=None, cwd=None,
-                                   profile=_UNSET):
+                                   profile=_UNSET, plan=False, now=None):
     """Label an exact-head skipped macOS check without entering the merge path.
 
     Return None when the available evidence is not specifically a skipped
-    macOS check. A successful or already-present label returns WAITING_CI.
+    macOS check. A successful or already-present label returns WAITING_CI. When
+    the label is already present and #3280's bounded wait has passed without a
+    Mac CI run after that label event, return the named STOPPED result instead.
+    plan never adds the label and only reports that same stop.
     """
     store = TaskStore() if store is None else store
     try:
@@ -3196,6 +3362,8 @@ def label_mac_ci_for_skipped_check(*, task_id, store=None, pr_number=None,
     if has_mac_ci is None:
         return None
     if not has_mac_ci:
+        if plan:
+            return None
         runner = _publish_run_gh if merge_gh_runner is None else merge_gh_runner
         try:
             # #1781 (I4): `task drive` calls this outside advance; re-check here too.
@@ -3209,6 +3377,10 @@ def label_mac_ci_for_skipped_check(*, task_id, store=None, pr_number=None,
             labeled = None
         if labeled is None or getattr(labeled, 'returncode', 1) != 0:
             return _merge_refusal('MERGE_MAC_CI_LABEL_FAILED')
+        return {'step': 'WAITING_CI', 'codes': [], 'result': {'pr': number, 'head': head}}
+    stop = _mac_label_no_run_stop(number, head, get, profile, now=now)
+    if stop is not None:
+        return stop
     return {'step': 'WAITING_CI', 'codes': [], 'result': {'pr': number, 'head': head}}
 
 
@@ -6966,9 +7138,10 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                    'codes': list(codes) if type(codes) is list else []}
         if type(result.get('redispatch')) is dict:
             planned['redispatch'] = dict(result['redispatch'])
-        if (COMPLETED_REVIEW_RESULT_UNRECORDABLE in planned['codes'] and
+        if ((COMPLETED_REVIEW_RESULT_UNRECORDABLE in planned['codes'] or
+             MAC_CI_LABEL_NO_RUN in planned['codes']) and
                 type(result.get('next')) is str):
-            # #3270: the stop names its next step, as the real advance does.
+            # #3270, #3280: the stop names its next step, as real advance does.
             planned['next'] = result['next']
         return planned
 
@@ -7008,7 +7181,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                   record_result_call=None, merge_gh_runner, label_gh_runner=None,
                   owner_acceptance=None, owner_exception=None, executor_task=None,
                   sleep_fn=None, sleep=None, ci_job_log_fetch=None, job_log_fetch=None,
-                  profile=_UNSET, ack_context=None, plan=False, installed_git_runner=None):
+                  profile=_UNSET, ack_context=None, plan=False, installed_git_runner=None,
+                  now=None):
     """One advance step; the caller holds the advance lease and passes guarded runners.
 
     installed_git_runner is the unguarded git runner for the installed-checkout
@@ -7283,6 +7457,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     rerun_contract = None
     rerun_refusal_code = None
     review_unknown_next = None
+    mac_label_next = None        # #3280: the stop's next action, when it fires
     unrecordable_stop = False    # #3270: step, codes, result and next are already set
     if (step in ('REPAIR_REVIEW', 'REPAIR_RETRY', 'NEEDS_ATTENTION') and
             number is not None and
@@ -7428,6 +7603,29 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             step, unrecordable_stop = _UNRECORDABLE_STOP_STEP, True
             codes, result, review_unknown_next = _stop_for_unrecordable(
                 record, stop_claim)
+    plan_mac_label = (plan and step == 'RUN_TASK_COMPLETE' and
+                      _has_pr_label(pr, 'mac-ci') is True)
+    if plan_mac_label and number is not None:
+        # #3280: the plan shows the same Mac-label stop the real completion path
+        # reaches, using only the same read-only label evidence.
+        try:
+            label_profile = {} if profile is _UNSET else {'profile': ci}
+            planned_label = label_mac_ci_for_skipped_check(
+                task_id=task_id, store=store, pr_number=number,
+                github_get=get, merge_gh_runner=label_gh_runner, cwd=cwd,
+                plan=True, now=now, **label_profile)
+        except Exception:
+            planned_label = None
+        if (type(planned_label) is dict and
+                planned_label.get('step') == 'STOPPED'):
+            step = 'STOPPED'
+            label_codes = planned_label.get('codes')
+            codes = (list(label_codes) if type(label_codes) is list else
+                     [MAC_CI_LABEL_NO_RUN])
+            result = planned_label.get('result')
+            mac_label_next = (planned_label.get('next')
+                              if type(planned_label.get('next')) is str
+                              else MAC_CI_LABEL_NO_RUN_NEXT)
     if plan and not ci_routed and step in _PLAN_ACTION_STEPS:
         # #1019: the decision is made; everything below here acts on it.
         if step == 'DISPATCH_REVIEW' and redispatch_reason is not None:
@@ -7774,11 +7972,23 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     label_result = label_mac_ci_for_skipped_check(
                         task_id=task_id, store=store, pr_number=number,
                         github_get=get, merge_gh_runner=label_gh_runner, cwd=cwd,
-                        **label_profile)
+                        now=now, **label_profile)
                     if type(label_result) is dict:
                         if label_result.get('step') == 'WAITING_CI':
                             step = 'WAITING_CI'
                             codes.append('MAC_CI_LABEL_READY')
+                        elif label_result.get('step') == 'STOPPED':
+                            # #3280: the bounded wait passed with no run after
+                            # the label; stop for the PM instead of polling.
+                            step = 'STOPPED'
+                            label_codes = label_result.get('codes')
+                            codes = (list(label_codes) if type(label_codes) is list
+                                     else [MAC_CI_LABEL_NO_RUN])
+                            result = label_result.get('result')
+                            mac_label_next = (
+                                label_result.get('next')
+                                if type(label_result.get('next')) is str
+                                else MAC_CI_LABEL_NO_RUN_NEXT)
                         elif label_result.get('step') == 'MERGE_REFUSED':
                             ack_context['failed'] = True
                             step = 'WAITING_CI'
@@ -7961,6 +8171,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # #3256: a COMPLETED Codex claim has no reviewer to resume; llmtool posts it.
         next_action = (VERDICT_NOT_POSTED_NEXT if _completed_codex_claim(stop_claim)
                        else 'resume the reviewer to post its verdict')
+    elif mac_label_next is not None:
+        next_action = mac_label_next
     else:
         next_action = review_unknown_next if review_unknown_next is not None else step
     advance_result = {'task_id': task_id, 'step': step, 'result': result,

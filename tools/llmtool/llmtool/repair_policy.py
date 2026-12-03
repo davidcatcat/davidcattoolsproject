@@ -99,6 +99,9 @@ OPTIONAL_POLICY_LIMITS = {'timeout_continuation_max': (0, 3)}
 #           number of consecutive route failures after which a Developer route
 #           pauses; the Owner decision is 3, set in policy.json; caller default
 #           ROUTE_FAILURE_PAUSE_AFTER below)
+#   #3280:  mac_label_no_run_wait_seconds (the bounded wait after the latest
+#           mac-ci labeled event with no Mac CI run at the exact head; caller
+#           default MAC_LABEL_NO_RUN_WAIT_SECONDS below)
 OPTIONAL_POSITIVE_POLICY_KEYS = ('spec_preflight_large_file_lines', 'merge_train_members_max',
                                  'merge_train_files_per_pr_max', 'revert_scope_prs_max',
                                  'd6_writer_lease_hours', 'developer_assignment_wait_seconds',
@@ -109,6 +112,7 @@ OPTIONAL_POSITIVE_POLICY_KEYS = ('spec_preflight_large_file_lines', 'merge_train
                                  'start_retries_max', 'committed_result_carries_max',
                                  'ai_debug_excerpt_max_chars', 'gw_agent_max_turns',
                                  'route_failure_pause_after',
+                                 'mac_label_no_run_wait_seconds',
                                  'local_test_timeout_seconds',
                                  # #2281 rows 9, 19 and 20: remote test timeouts,
                                  # reviewer/CI excerpt bounds and the EC2 busy
@@ -175,6 +179,12 @@ GW_AGENT_MAX_TURNS = 64
 # this many consecutive route failures. The key above is optional; a policy
 # that omits it keeps this value, and tools/llmtool/policy.json records 3.
 ROUTE_FAILURE_PAUSE_AFTER = 3
+# #3280: when mac-ci is already on the PR, a labeller run that sees no Mac CI
+# workflow run at the exact head created at or after the latest mac-ci labeled
+# event waits this long before advance stops and asks the PM to remove the
+# label. The key above is optional; a policy that omits it keeps this value,
+# and tools/llmtool/policy.json records 1800 (30 minutes).
+MAC_LABEL_NO_RUN_WAIT_SECONDS = 1800
 # #2281 row 10 (basis #1703): the per-module timeout of the task complete
 # local test run, in seconds. The key above is optional; a policy that omits
 # it keeps the caller default, the hard-coded limit at its point of use
@@ -424,6 +434,17 @@ def route_failure_pause_after(path=None):
     """
     policy = load_policy(path)
     return policy.get('route_failure_pause_after', ROUTE_FAILURE_PAUSE_AFTER)
+
+
+def mac_label_no_run_wait_seconds(path=None):
+    """#3280: the bounded wait for a Mac CI run after the mac-ci label.
+
+    The key is optional; a policy that omits it keeps the caller default,
+    MAC_LABEL_NO_RUN_WAIT_SECONDS.
+    """
+    policy = load_policy(path)
+    return policy.get('mac_label_no_run_wait_seconds',
+                      MAC_LABEL_NO_RUN_WAIT_SECONDS)
 
 
 def local_test_timeout_seconds(path=None, default=LOCAL_TEST_TIMEOUT_SECONDS):
