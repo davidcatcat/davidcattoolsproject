@@ -10581,22 +10581,25 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
         _count_psc_originals(records_by_id, review_runs, ec2_ids, all_records)
         if records_by_id is not None and all_records is not None else 0
     )
-    current_record = None
-    if current_task_id is not None and store is not None and all_records is not None:
-        try:
-            current_record = store.get(current_task_id)
-        except Exception:
-            current_record = None
-    current_is_psc = (
-        _is_psc_original(
-            current_task_id, current_record,
-            _claimed_repair_task_ids(all_records), ec2_ids,
+    if count >= 1 + psc_originals + policy['repair_max']:
+        current_record = None
+        if records_by_id is not None and current_task_id in records_by_id:
+            current_record = records_by_id[current_task_id]
+        elif current_task_id is not None and store is not None and all_records is not None:
+            try:
+                current_record = store.get(current_task_id)
+            except Exception:
+                current_record = None
+        current_is_psc = (
+            _is_psc_original(
+                current_task_id, current_record,
+                _claimed_repair_task_ids(all_records), ec2_ids,
+            )
+            if current_record is not None and all_records is not None else False
         )
-        if current_record is not None else False
-    )
-    if not current_is_psc and count >= 1 + psc_originals + policy['repair_max']:
-        raise _prelaunch_error('DELEGATE_REPAIR_LIMIT_REACHED',
-                               'DELEGATE_REPAIR_LIMIT_REACHED')
+        if not current_is_psc:
+            raise _prelaunch_error('DELEGATE_REPAIR_LIMIT_REACHED',
+                                   'DELEGATE_REPAIR_LIMIT_REACHED')
     if count <= REVIEW_REPAIRS_WITHOUT_DEBUG:
         packet = getattr(args, 'repair_packet', None)
         if type(packet) is dict and 'high_debug_report_sha256' in packet:

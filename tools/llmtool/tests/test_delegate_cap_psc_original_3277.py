@@ -258,6 +258,19 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             )
             self.assertEqual(rca_mock.call_count, 1)
 
+    def test_below_limit_does_not_read_current_task(self):
+        store = _make_store([])
+        gets = []
+        orig_get = store.get
+
+        def tracking_get(task_id):
+            gets.append(task_id)
+            return orig_get(task_id)
+
+        store.get = tracking_get
+        task_submission_cli._check_delegate_repair_cap(self._args('current-task'), store)
+        self.assertEqual(gets, [])
+
 
 if __name__ == '__main__':
     unittest.main()
