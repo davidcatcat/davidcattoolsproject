@@ -723,7 +723,7 @@ def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, ve
         _refuse('REVIEW_NOT_POSTED', reason='REVIEW_BINDING_LINE_MISSING',
                 binding_diagnostic=_binding_diagnostic(
                     verdict['review'], task_id=task_id, run_id=run_id,
-                    contract_digest=contract_digest, head=head))
+                    contract_digest=contract_digest, head=head, reply=final))
     # Use the persisted-result classifier as the authority for the body shape.
     # This keeps direct Codex results and later comment classification in parity.
     from . import review_result
@@ -926,15 +926,75 @@ def _reply_diagnostic_for_raw(raw):
 # #3188: the only words a binding diagnosis may hold, in a fixed order.
 _BINDING_PREFIX = 'LLMTOOL-REVIEW-BINDING v1 '
 _BINDING_DIAGNOSTIC_FIELDS = ('task', 'run', 'contract', 'head')
+# #3227: the envelope facts are booleans and counts, and the walk over a parsed
+# JSON value is bounded so a deep or huge reply can never raise or run long.
+_BINDING_REPLY_MAX_DEPTH = 32
+_BINDING_REPLY_MAX_NODES = 4096
+_BINDING_ENVELOPE_KEYS = (
+    'reply_is_json_envelope', 'reply_envelope_prefix_lines',
+    'reply_envelope_well_formed_lines')
 
 
-def _binding_diagnostic(review, *, task_id, run_id, contract_digest, head):
+def _reply_envelope_facts(reply):
+    """#3227: fixed facts about a full reply that is one JSON object or array.
+
+    Only whether the reply is one JSON object or array and, if so, how many
+    lines inside its strings start with the binding prefix and how many of
+    those are well formed under the review_result rule. It keeps no reply text,
+    JSON key name or binding value. Anything doubtful, non-JSON, too large or
+    too deep gives the not-an-envelope facts and never raises.
+    """
+    facts = {
+        'reply_is_json_envelope': False,
+        'reply_envelope_prefix_lines': 0,
+        'reply_envelope_well_formed_lines': 0,
+    }
+    if type(reply) is not str or not reply.strip():
+        return facts
+    try:
+        if len(reply.encode('utf-8')) > _CODEX_REVIEW_MAX_OUTPUT:
+            return facts
+        parsed = json.loads(reply, object_pairs_hook=_unique_json_object)
+    except (UnicodeError, ValueError, TypeError, RecursionError, MemoryError):
+        return facts
+    if type(parsed) not in (dict, list):
+        return facts
+    from . import review_result
+    prefix_lines = 0
+    well_formed = 0
+    nodes = 0
+    stack = [(parsed, 0)]
+    while stack:
+        value, depth = stack.pop()
+        nodes += 1
+        if nodes > _BINDING_REPLY_MAX_NODES or depth > _BINDING_REPLY_MAX_DEPTH:
+            return facts
+        if type(value) is str:
+            for line in value.splitlines():
+                if not line.startswith(_BINDING_PREFIX):
+                    continue
+                prefix_lines += 1
+                if review_result._CODEX_BINDING.fullmatch(line) is not None:
+                    well_formed += 1
+        elif type(value) is dict:
+            stack.extend((item, depth + 1) for item in value.values())
+        elif type(value) is list:
+            stack.extend((item, depth + 1) for item in value)
+    facts['reply_is_json_envelope'] = True
+    facts['reply_envelope_prefix_lines'] = prefix_lines
+    facts['reply_envelope_well_formed_lines'] = well_formed
+    return facts
+
+
+def _binding_diagnostic(review, *, task_id, run_id, contract_digest, head,
+                        reply=None):
     """#3188: content-free diagnosis of a missing review binding line.
 
     It uses the binding rule of review_result (``_CODEX_BINDING``). It keeps
     only whether a line starts with the binding prefix, line counts, and which
     of task, run, contract and head differ in the closest well-formed line.
-    It never keeps reply text or any binding value.
+    #3227 adds whether the full reply is one JSON object or array and what its
+    strings hold. It never keeps reply text or any binding value.
     """
     from . import review_result
     prefix_lines = 0
@@ -956,12 +1016,16 @@ def _binding_diagnostic(review, *, task_id, run_id, contract_digest, head):
             (task_id, run_id, contract_digest, head)) if value != expected]
         if differs is None or len(current) < len(differs):
             differs = current
-    return {
+    diagnostic = {
         'binding_line_present': prefix_lines > 0,
         'prefix_lines': prefix_lines,
         'well_formed_lines': well_formed,
         'differs': differs if differs is not None else [],
     }
+    # The callers pass the full reply; when they do not, the review text itself
+    # is the only reply available and is inspected the same way.
+    diagnostic.update(_reply_envelope_facts(review if reply is None else reply))
+    return diagnostic
 
 
 def _clean_binding_diagnostic(value):
@@ -978,12 +1042,27 @@ def _clean_binding_diagnostic(value):
             any(type(item) is not str or item not in _BINDING_DIAGNOSTIC_FIELDS
                 for item in differs)):
         return None
-    return {
+    cleaned = {
         'binding_line_present': present,
         'prefix_lines': prefix_lines,
         'well_formed_lines': well_formed,
         'differs': [name for name in _BINDING_DIAGNOSTIC_FIELDS if name in differs],
     }
+    # A receipt written before #3227 lacks all three envelope keys; it is still
+    # read and cleaned as the #3188 shape. A partial or ill-typed envelope set
+    # is doubtful, so the whole diagnosis is dropped.
+    if all(key not in value for key in _BINDING_ENVELOPE_KEYS):
+        return cleaned
+    envelope = value.get('reply_is_json_envelope')
+    envelope_prefix = value.get('reply_envelope_prefix_lines')
+    envelope_well_formed = value.get('reply_envelope_well_formed_lines')
+    if (type(envelope) is not bool or type(envelope_prefix) is not int or
+            type(envelope_well_formed) is not int):
+        return None
+    cleaned['reply_is_json_envelope'] = envelope
+    cleaned['reply_envelope_prefix_lines'] = envelope_prefix
+    cleaned['reply_envelope_well_formed_lines'] = envelope_well_formed
+    return cleaned
 
 
 def _codex_final_message(raw):
@@ -1584,7 +1663,7 @@ def _parse_agy_review(raw, *, task, head, version=1):
         _refuse('REVIEW_NOT_POSTED', reason='REVIEW_BINDING_LINE_MISSING',
                 binding_diagnostic=_binding_diagnostic(
                     review, task_id=task_id, run_id=run_id,
-                    contract_digest=contract_digest, head=head))
+                    contract_digest=contract_digest, head=head, reply=response))
     from . import review_result
     classified = review_result._comment_verdict(
         {'id': 0, 'body': review,
