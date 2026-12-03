@@ -10635,6 +10635,8 @@ def _check_repair_packet_rca(packet, store, executor_task, repair_task_id):
 
 def _claimed_repair_task_ids(records):
     """Return claimed repair Task IDs across ``records``, or None if malformed."""
+    if type(records) not in (list, tuple):
+        return None
     claimed = set()
     for record in records:
         if type(record) is not dict:
@@ -10690,9 +10692,40 @@ def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids):
             type(parsed['summary']) is str)
 
 
-def _count_psc_originals(records_by_id, task_ids, ec2_ids, all_records):
+def _store_claim_records(store):
+    """Every stored record, as claim evidence for the per-D6 cap, or None in doubt.
+
+    A review or EC2 repair claim is stored on the Task that was reviewed, which
+    may sit on another D6 than the repair it names. The per-D6 cap reads only
+    its own D6's records, so it reads claim evidence from the whole store.
+    """
+    from . import lineage_counts
+    try:
+        records = lineage_counts.store_records(store)
+    except Exception:
+        return None
+    return None if records is None else list(records.values())
+
+
+def _resolve_claim_records(claim_records, all_records):
+    """The records that name repair Tasks: ``claim_records`` (a callable or a
+    list) when given, else ``all_records``. None when the evidence is in doubt."""
+    if claim_records is None:
+        return all_records
+    if callable(claim_records):
+        try:
+            return claim_records()
+        except Exception:
+            return None
+    return claim_records
+
+
+def _count_psc_originals(records_by_id, task_ids, ec2_ids, all_records, claim_records=None):
     """Count established PSC originals among ``task_ids``; fail closed to 0."""
-    claimed_repair_ids = _claimed_repair_task_ids(all_records)
+    if not task_ids:
+        return 0
+    claimed_repair_ids = _claimed_repair_task_ids(
+        _resolve_claim_records(claim_records, all_records))
     if claimed_repair_ids is None:
         return 0
     return sum(
@@ -10768,7 +10801,8 @@ def _check_delegate_repair_cap(args, store, d6_binding=None):
     _check_repair_limits(args, store, d6_binding, policy, current_task_id, counted,
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=stamps,
                          reviewed_heads=_formal_reviewed_heads(d6_records),
-                         records_by_id=records_by_id, all_records=d6_records)
+                         records_by_id=records_by_id, all_records=d6_records,
+                         claim_records=lambda: _store_claim_records(store))
 
 
 def _formal_reviewed_heads(records):
@@ -10981,7 +11015,8 @@ def _formal_pass_at_repair_head(args, store, d6_binding, current_task_id):
 
 def _check_repair_limits(args, store, d6_binding, policy, current_task_id, counted,
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=None,
-                         reviewed_heads=None, records_by_id=None, all_records=None):
+                         reviewed_heads=None, records_by_id=None, all_records=None,
+                         claim_records=None):
     """Apply the review and EC2 limits to counted runs, then the root cause.
 
     #2775: the root cause is required only when at least
@@ -11008,7 +11043,8 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
     count = len(review_runs)
     ec2_ids = new_ec2_ids | legacy_ec2_ids
     psc_originals = (
-        _count_psc_originals(records_by_id, review_runs, ec2_ids, all_records)
+        _count_psc_originals(records_by_id, review_runs, ec2_ids, all_records,
+                             claim_records)
         if records_by_id is not None and all_records is not None else 0
     )
     if count >= 1 + psc_originals + policy['repair_max']:
@@ -11026,7 +11062,8 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
         current_is_psc = (
             _is_psc_original(
                 current_task_id, current_record,
-                _claimed_repair_task_ids(all_records), ec2_ids,
+                _claimed_repair_task_ids(_resolve_claim_records(claim_records, all_records)),
+                ec2_ids,
             )
             if (current_record is not None and all_records is not None and
                 getattr(args, 'repair_packet', None) is None) else False

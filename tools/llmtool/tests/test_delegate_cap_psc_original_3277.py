@@ -450,6 +450,48 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
                     )
                 self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
+    def test_claim_stored_on_another_d6_makes_the_run_a_repair_in_both_caps(self):
+        # A repair claim is stored on the reviewed Task, which may sit on another
+        # D6 than the repair it names. A PSC-shaped continuation that such a claim
+        # names is a repair, so the per-D6 cap must see that claim too.
+        policy = {'repair_max': 1, 'test_fail_max': 1}
+        for label, claim in (
+                ('review claim', {'repair_task_id': 'c1', 'pr': 1, 'comment_id': 1}),
+                ('ec2 claim', {'repair_task_id': 'c1', 'family': 'pr-1-ec2',
+                               'comment_id': None})):
+            root = _make_run('root', executor_task='ex0', created_at='2026-12-01T00:00:00Z',
+                             review_repair_claims=[claim])
+            cross = _psc_run('c1', 'root', '2026-12-01T01:00:00Z')
+            cross['completion'] = {'executor_task_id': 'ex1'}
+            r1 = _make_run('r1', executor_task='ex1', created_at='2026-12-01T02:00:00Z')
+            records = [root, cross, r1]
+            with self.subTest(label):
+                # Per-D6 cap on ex1: c1 (named by the claim) and r1 are two
+                # repair runs, which reaches 1 + repair_max.
+                self._refuses_per_d6(records, 'next', policy)
+                # Chain-wide cap: ROOT, c1 and r1 are three runs, one the ROOT.
+                with mock.patch.object(task_submission_cli, '_check_repair_rca'):
+                    with self.assertRaises(LLMToolError) as ctx:
+                        task_submission_cli._check_chain_repair_count(
+                            self._args('next'), _make_store(records), None, policy,
+                            _chain_view(records))
+                self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
+                # Without the claim c1 is a PSC original and one more is admitted.
+                unclaimed = [_make_run('root', executor_task='ex0',
+                                       created_at='2026-12-01T00:00:00Z'), cross, r1]
+                with mock.patch.object(task_submission_cli, '_check_repair_rca'), \
+                        self._policy_patch(policy):
+                    task_submission_cli._check_delegate_repair_cap(
+                        self._args('next'), _make_store(unclaimed))
+
+    def _refuses_per_d6(self, records, task_id, policy):
+        store = _make_store(records)
+        with mock.patch.object(task_submission_cli, '_check_repair_rca'), \
+                self._policy_patch(policy):
+            with self.assertRaises(LLMToolError) as ctx:
+                task_submission_cli._check_delegate_repair_cap(self._args(task_id), store)
+        self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
+
     def test_current_cross_d6_continuation_is_judged_by_the_same_rule(self):
         policy = {'repair_max': 1, 'test_fail_max': 5}
         other_d6 = _make_run('other', executor_task='ex0', created_at='2026-12-01T00:00:00Z')
