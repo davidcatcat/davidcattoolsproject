@@ -6348,6 +6348,54 @@ def _stored_merge_replay(record, number, head, pr):
 
 
 def _lineage_after_merge(result, store, task_id, record, *, merged_now=False):
+    """The post-merge path: the lineage close, then the #3308 merge closure.
+
+    Both run only after the merge is recorded, never change the merge result,
+    and report a failure as one fixed code in result['codes'].
+    """
+    result = _lineage_close_after_merge(result, store, task_id, record, merged_now=merged_now)
+    return _merge_closure_after_merge(result, store, task_id, record, merged_now=merged_now)
+
+
+def _merge_closure_after_merge(result, store, task_id, record, *, merged_now=False):
+    """#3308: mark the Tasks whose work went into the merged PR; the merge result never changes.
+
+    The related Tasks are the merged Task's claimed review repair Tasks, its
+    continues predecessors and the ROOT its lineage close ended
+    (task_submission_cli.mark_merge_closure). Each gets a merged_into marker, so
+    derive_state reads it COMPLETED. It is idempotent, so a replay (a stored
+    MERGED attempt or merge event) finishes what an earlier call left undone.
+    A Task with no related Task makes no store call. Any failure is reported as
+    MERGE_CLOSURE_FAILED (result['codes'] and result['merge_closure']).
+    """
+    if type(result) is not dict or type(record) is not dict:
+        return result
+    try:
+        if not task_submission_cli.merge_closure_due(record):
+            return result
+        pr = None
+        if merged_now:
+            merged = result.get('result')
+            pr = merged.get('pr') if type(merged) is dict else None
+            if type(pr) is not int or not 1 <= pr <= 9999999:
+                pr = None
+        if pr is None:
+            pr = task_submission_cli.merged_pr_proof(record)
+        if pr is None:
+            return result
+        outcome = task_submission_cli.mark_merge_closure(store, task_id, record, pr)
+    except Exception:
+        outcome = {'code': 'MERGE_CLOSURE_FAILED', 'cause': 'UNKNOWN'}
+    if outcome.get('code') == 'MERGE_CLOSURE_FAILED':
+        result['merge_closure'] = {'code': 'MERGE_CLOSURE_FAILED',
+                                   'cause': outcome.get('cause', 'UNKNOWN')}
+        codes = result.setdefault('codes', [])
+        if 'MERGE_CLOSURE_FAILED' not in codes:
+            codes.append('MERGE_CLOSURE_FAILED')
+    return result
+
+
+def _lineage_close_after_merge(result, store, task_id, record, *, merged_now=False):
     """#1502 WP-D D10f2: close a merged lineage Task once; the merge result never changes.
 
     Runs only after the merge_attempt is MERGED: a merge this call made

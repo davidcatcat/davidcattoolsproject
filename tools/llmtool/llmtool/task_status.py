@@ -3,7 +3,7 @@
 import json
 import re
 
-from .task_store import PM_NATIVE_SESSION_ID, STATES, TaskStore
+from .task_store import PM_NATIVE_SESSION_ID, STATES, TaskStore, valid_merged_into
 from .task_index import TaskStatusIndex
 
 
@@ -58,6 +58,11 @@ def derive_state(record):
     # MERGED state is completion evidence on its own.
     merge_attempt = record.get('merge_attempt')
     if type(merge_attempt) is dict and merge_attempt.get('state') == 'MERGED':
+        return 'COMPLETED'
+    # #3308: a Task whose work went into another Task's merged PR carries a
+    # merged_into marker, written by the post-merge closure. It is not a merge
+    # event of this Task, and an abandonment (above) still comes first.
+    if valid_merged_into(record.get('merged_into'), task_id=record.get('task_id')):
         return 'COMPLETED'
     developer = record.get('developer')
     if type(developer) is dict:

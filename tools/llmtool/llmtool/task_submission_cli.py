@@ -1648,6 +1648,228 @@ def lineage_close_cause(exc):
     return 'UNKNOWN'
 
 
+# #3308: after llmtool merged a Task's PR, the Tasks whose work went into it are
+# marked (TaskStore field merged_into) so derive_state reads them COMPLETED.
+MERGE_CLOSURE_FAILED = 'MERGE_CLOSURE_FAILED'
+MERGE_CLOSURE_MAX_TASKS = 64
+
+
+def merged_pr_proof(record):
+    """The PR number the Task's own record proves merged, else None.
+
+    A MERGED merge_attempt, else the merge recorded for the Task's published PR
+    (recorded_github_merge), else the newest GITHUB merge event that names a PR
+    number. The merged_into marker is never proof.
+    """
+    if type(record) is not dict:
+        return None
+    attempt = record.get('merge_attempt')
+    if (type(attempt) is dict and attempt.get('state') == 'MERGED' and
+            type(attempt.get('pr')) is int and 1 <= attempt['pr'] <= 9999999):
+        return attempt['pr']
+    recorded = recorded_github_merge(record)
+    if recorded is not None:
+        return recorded[0]
+    events = record.get('completion_events')
+    for event in reversed(events if type(events) is list else []):
+        if (type(event) is dict and event.get('source') == 'GITHUB' and
+                event.get('marker_type') == 'merge' and event.get('marker_status') == 'MERGED' and
+                type(event.get('issue_number')) is int and
+                1 <= event['issue_number'] <= 9999999):
+            return event['issue_number']
+    return None
+
+
+def merge_closure_due(record):
+    """True when the merged Task can have related Tasks: it continues another Task,
+    claims review repair Tasks, or is a non-ROOT member of a lineage."""
+    if type(record) is not dict:
+        return False
+    claims = record.get('review_repair_claims')
+    line = record.get('lineage')
+    return ('continues' in record or (type(claims) is list and bool(claims)) or
+            (type(line) is dict and type(line.get('lineage_id')) is str and
+             line['lineage_id'] != record.get('task_id')))
+
+
+def _merge_closure_read(store, task_id):
+    """(record, doubt): no such Task is (None, False); an unreadable one is (None, True)."""
+    from .task_store import _TaskNotFound
+    try:
+        record = store.get(task_id)
+    except _TaskNotFound:
+        return None, False
+    except Exception:
+        return None, True
+    if type(record) is not dict:
+        return None, False
+    if record.get('task_id') != task_id:
+        return None, True
+    return record, False
+
+
+def _merge_closure_claimed(owner):
+    """The repair Task IDs the Task's review_repair_claims name, in any claim state."""
+    claims = owner.get('review_repair_claims')
+    if type(claims) is not list:
+        return []
+    return [claim['repair_task_id'] for claim in claims
+            if type(claim) is dict and type(claim.get('repair_task_id')) is str and
+            re.fullmatch(r'[0-9a-f]{32}', claim['repair_task_id'])]
+
+
+def _merge_closure_foreign(record, pr):
+    """True for a Task that published, or started merging, a PR other than the merged one.
+
+    Its own PR may still be open: its work is not covered by this merge.
+    """
+    published = record.get('published_pr')
+    if type(published) is dict and published.get('pr') != pr:
+        return True
+    attempt = record.get('merge_attempt')
+    return type(attempt) is dict and attempt.get('pr') != pr
+
+
+def _merge_closure_related(store, record, pr):
+    """([records], doubt): the Tasks whose work went into the merged Task's PR.
+
+    They are the Task's continues predecessors (the chain stops at one that
+    published its own different PR), the repair Tasks claimed by the Task and by
+    those predecessors (and the repair Tasks they claim in turn), and the ROOT
+    of the Task's lineage once that lineage is CLOSED. Nothing else is related.
+    The merged Task itself is never in the list. Any doubtful read sets doubt.
+    """
+    merged_id = record.get('task_id')
+    seen, doubt = {merged_id}, False
+    predecessors, repairs, roots = [], [], []
+    current = record
+    while 'continues' in current:
+        previous = current['continues']
+        if (type(previous) is not str or previous in seen or
+                len(seen) > MERGE_CLOSURE_MAX_TASKS):
+            doubt = True
+            break
+        found, bad = _merge_closure_read(store, previous)
+        if bad:
+            doubt = True
+            break
+        if found is None or _merge_closure_foreign(found, pr):
+            break
+        seen.add(previous)
+        predecessors.append(found)
+        current = found
+    queue = []
+    for owner in (record, *predecessors):
+        queue.extend(_merge_closure_claimed(owner))
+    index = 0
+    while index < len(queue):
+        repair_id = queue[index]
+        index += 1
+        if repair_id in seen:
+            continue
+        if len(seen) > MERGE_CLOSURE_MAX_TASKS:
+            doubt = True
+            break
+        seen.add(repair_id)
+        found, bad = _merge_closure_read(store, repair_id)
+        if bad:
+            doubt = True
+            continue
+        if found is None or _merge_closure_foreign(found, pr):
+            continue
+        repairs.append(found)
+        queue.extend(_merge_closure_claimed(found))
+    line = record.get('lineage')
+    if (type(line) is dict and type(line.get('lineage_id')) is str and
+            line['lineage_id'] not in seen):
+        found, bad = _merge_closure_read(store, line['lineage_id'])
+        root_line = found.get('lineage') if found is not None else None
+        if bad:
+            doubt = True
+        elif (type(root_line) is dict and root_line.get('kind') == 'root' and
+                root_line.get('state') == 'CLOSED'):
+            roots.append(found)
+    return [*predecessors, *repairs, *roots], doubt
+
+
+def _merge_closure_markable(record):
+    """True when a related Task still needs the marker.
+
+    Not an abandoned Task (derive_state keeps that distinct), not one that
+    already carries the marker, not one derive_state already reads COMPLETED
+    (its own merge, or a returned result), and not a lineage member that is
+    still running or ended by a drop, stop or final failure.
+    """
+    from . import task_status
+    line = record.get('lineage')
+    return (record.get('abandonment') is None and 'merged_into' not in record and
+            task_status.derive_state(record) != 'COMPLETED' and
+            (line is None or (type(line) is dict and line.get('state') == 'CLOSED')))
+
+
+def mark_merge_closure(store, task_id, record, pr):
+    """Mark the Tasks related to the merged Task task_id; idempotent, GitHub is never written.
+
+    Returns {'task_id', 'pr', 'marked': [IDs], 'unchanged': [IDs]}, plus 'code'
+    MERGE_CLOSURE_FAILED and a fixed 'cause' when any related read or write
+    failed. One failure never stops the others, so a rerun finishes the rest.
+    """
+    related, failure = _merge_closure_related(store, record, pr)
+    cause = 'MERGE_CLOSURE_READ_FAILED' if failure else None
+    marked, unchanged = [], []
+    for item in related:
+        item_id = item['task_id']
+        if not _merge_closure_markable(item):
+            unchanged.append(item_id)
+            continue
+        try:
+            saved = store.mark_merged_into(item_id, merged_task_id=task_id, pr=pr)
+        except Exception as exc:
+            cause = cause or lineage_close_cause(exc)
+            continue
+        if type(saved) is dict and saved.get('merged_into') == {'task_id': task_id, 'pr': pr}:
+            marked.append(item_id)
+        else:
+            unchanged.append(item_id)
+    outcome = {'task_id': task_id, 'pr': pr, 'marked': marked, 'unchanged': unchanged}
+    if cause is not None:
+        outcome.update(code=MERGE_CLOSURE_FAILED, cause=cause)
+    return outcome
+
+
+def run_task_merge_closure(args, *, store=None, stdout=None):
+    """PM command: apply the post-merge marking to an already merged Task.
+
+    Proceeds only when the Task's own record proves the merge (a MERGED
+    merge_attempt or its GitHub merge event). Refuses with a fixed code
+    otherwise: MERGE_CLOSURE_TASK_NOT_FOUND, MERGE_CLOSURE_PM_SESSION_DENIED,
+    MERGE_CLOSURE_TASK_ABANDONED, MERGE_CLOSURE_NOT_MERGED, or
+    MERGE_CLOSURE_FAILED when a related Task could not be marked (the others
+    still are). It writes Task records only, never GitHub.
+    """
+    def call(store):
+        from .task_store import _TaskNotFound
+        pm_session = active_pm_inbox.pm_session_key(args.pm_session)
+        try:
+            record = store.get(args.task_id)
+        except _TaskNotFound:
+            _lineage_refuse('MERGE_CLOSURE_TASK_NOT_FOUND')
+        if record.get('pm_session_id') != pm_session:
+            _lineage_refuse('MERGE_CLOSURE_PM_SESSION_DENIED')
+        if record.get('abandonment') is not None:
+            _lineage_refuse('MERGE_CLOSURE_TASK_ABANDONED')
+        pr = merged_pr_proof(record)
+        if pr is None:
+            _lineage_refuse('MERGE_CLOSURE_NOT_MERGED')
+        if not merge_closure_due(record):
+            return {'task_id': args.task_id, 'pr': pr, 'marked': [], 'unchanged': []}
+        outcome = mark_merge_closure(store, args.task_id, record, pr)
+        if outcome.get('code') == MERGE_CLOSURE_FAILED:
+            _lineage_refuse(MERGE_CLOSURE_FAILED)
+        return outcome
+    return _lineage_cli(store, stdout, call)
+
+
 def _lineage_cli(store, stdout, call):
     """Run one lineage action; a refusal prints only its code and exits 1."""
     store = TaskStore() if store is None else store
