@@ -23,7 +23,7 @@ class StubSkill:
 
 
 class SkillContextTest(unittest.TestCase):
-    BASE = 'base context line\n'
+    BASE = 'base context line'
 
     def test_none_skill_returns_base_unchanged(self):
         context = skill_context(self.BASE)
@@ -38,7 +38,7 @@ class SkillContextTest(unittest.TestCase):
         context = skill_context(self.BASE, skill)
         self.assertEqual(
             context,
-            self.BASE + '\nSelected skill: example-skill (version 1)\n'
+            self.BASE + '\n\nSelected skill: example-skill (version 1)\n'
             + 'Example skill instructions line.\n')
 
     def test_skill_header_exactly_once_when_instruction_mentions_header(self):
@@ -51,7 +51,7 @@ class SkillContextTest(unittest.TestCase):
         context = skill_context(self.BASE, skill)
         self.assertEqual(
             context,
-            self.BASE + '\nSelected skill: example-skill (version 2)\n'
+            self.BASE + '\n\nSelected skill: example-skill (version 2)\n'
             + 'Always print Selected skill: first.\n')
         self.assertEqual(context.count('Selected skill:'), 2)
 
