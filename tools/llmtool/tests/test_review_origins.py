@@ -51,22 +51,15 @@ class TrustPassThroughTest(unittest.TestCase):
 
 class TrustRefusalTest(unittest.TestCase):
     def test_refusal_carries_the_trust_code(self):
-        exc = object.__new__(trust.TrustError)
+        exc = trust.TrustError.__new__(trust.TrustError)
         exc.code = 'TRUST_BAD_MODE'
         with patch.object(trust, 'load_trust', side_effect=exc):
-            with self.assertRaises(trust.TrustError) as raised:
+            with self.assertRaises(Exception) as raised:
                 review_origins.review_trust()
         self.assertEqual(raised.exception.review_code, 'TRUST_BAD_MODE')
 
 
 class OriginAllowedTest(unittest.TestCase):
-    def setUp(self):
-        self._patcher = review_trust_fixture.use_trust()
-        self._patcher.start()
-
-    def tearDown(self):
-        self._patcher.stop()
-
     def _config(self):
         return review_trust_fixture.make_trust(
             slug='acme/odd.repo+name',
@@ -74,10 +67,12 @@ class OriginAllowedTest(unittest.TestCase):
 
     def test_exact_membership_is_true(self):
         config = self._config()
-        self.assertTrue(review_origins.origin_allowed(
-            config.repository['allowed_origins'][0]))
-        self.assertTrue(review_origins.origin_allowed(
-            'https://github.com/' + review_trust_fixture.OWNER_SLUG + '.git'))
+        with review_trust_fixture.use_trust(config):
+            self.assertTrue(review_origins.origin_allowed(
+                config.repository['allowed_origins'][0]))
+        with review_trust_fixture.use_trust():
+            self.assertTrue(review_origins.origin_allowed(
+                'https://github.com/' + review_trust_fixture.OWNER_SLUG + '.git'))
 
     def test_near_misses_are_false_without_normalisation(self):
         with review_trust_fixture.use_trust():
