@@ -24,6 +24,7 @@ body { background: var(--bg); color: var(--text); font: 13px/1.4 -apple-system, 
 select, button { background: var(--chip); color: var(--text); border: 1px solid var(--line);
   border-radius: 6px; padding: 3px 6px; font: inherit; }
 button { cursor: pointer; }
+#f-issue { max-width: 300px; }
 .status { color: var(--muted); display: flex; align-items: center; gap: 6px; }
 .beat { width: 8px; height: 8px; border-radius: 50%; background: var(--green); opacity: .35; }
 .beat.tick { animation: beat .6s ease-out; }

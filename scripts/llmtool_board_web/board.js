@@ -11,7 +11,7 @@
   var lastOk = 0;
   var openId = null;
   var data = null;
-  var filters = { project: "", line: "", route: "" };
+  var filters = { project: "", issue: "", route: "" };
 
   // ---- theme -------------------------------------------------------------
   var root = document.documentElement;
@@ -48,7 +48,7 @@
   }
   function show(card) {
     return (!filters.project || card.project === filters.project) &&
-      (!filters.line || card.line === filters.line) &&
+      (!filters.issue || String(card.issue) === filters.issue) &&
       (!filters.route || card.route === filters.route);
   }
 
@@ -261,20 +261,40 @@
   }
 
   // ---- filters -----------------------------------------------------------
+  // values: strings, or [value, label] pairs
   function options(select, values, current) {
-    var have = Array.prototype.map.call(select.options, function (o) { return o.value; }).join("|");
-    var want = [""].concat(values).join("|");
+    values = values.map(function (v) { return typeof v === "string" ? [v, v] : v; });
+    var have = Array.prototype.map.call(select.options, function (o) { return o.value + "=" + o.textContent; }).join("|");
+    var want = [["", select.options[0].textContent]].concat(values)
+      .map(function (v) { return v[0] + "=" + v[1]; }).join("|");
     if (have === want) return;
     while (select.options.length > 1) select.remove(1);
-    values.forEach(function (v) { var o = el("option", null, v); o.value = v; select.appendChild(o); });
-    select.value = values.indexOf(current) >= 0 ? current : "";
+    values.forEach(function (v) { var o = el("option", null, v[1]); o.value = v[0]; select.appendChild(o); });
+    var keys = values.map(function (v) { return v[0]; });
+    select.value = keys.indexOf(current) >= 0 ? current : "";
+  }
+  // One entry per Issue on the board: "#N（cards）title", newest Issue first.
+  // The title comes from the Issue card, else from a Task title without its "#N" prefix.
+  function issueOptions(list) {
+    var by = {};
+    list.forEach(function (c) {
+      if (typeof c.issue !== "number") return;
+      var e = by[c.issue] || (by[c.issue] = { n: 0, title: "" });
+      if (c.kind !== "issue") e.n += 1;
+      var t = (c.title || "").replace(/^#\d+\s*[:：]?\s*/, "");
+      if (c.kind === "issue" || !e.title) e.title = t;
+    });
+    return Object.keys(by).map(Number).sort(function (a, b) { return b - a; }).map(function (n) {
+      var e = by[n], t = e.title.length > 34 ? e.title.slice(0, 34) + "…" : e.title;
+      return [String(n), "#" + n + (e.n ? "（" + e.n + " 張）" : "（未建任務）") + " " + t];
+    });
   }
   function uniq(list, key) {
     var out = {};
     list.forEach(function (c) { if (c[key]) out[c[key]] = true; });
     return Object.keys(out).sort();
   }
-  ["project", "line", "route"].forEach(function (key) {
+  ["project", "issue", "route"].forEach(function (key) {
     document.getElementById("f-" + key).addEventListener("change", function (e) {
       filters[key] = e.target.value;
       if (data) render(data);
@@ -337,7 +357,7 @@
     row("最後活動", clock(c.last) + "（" + dur(c.waiting_seconds) + " 前）");
     row("執行中", c.running || "未觀察到");
     row("專案", c.project);
-    row("開發線", c.line === "UNKNOWN" ? c.line : "PM " + c.line);
+    row("派工 PM", c.line === "UNKNOWN" ? c.line : "session " + c.line);
     row("任務數", String(c.tasks) + "（含修復與接續）");
     box.appendChild(kv);
     if (c.goal) { box.appendChild(el("h3", null, "目標")); box.appendChild(el("div", "goal", c.goal)); }
@@ -367,7 +387,7 @@
       data = d;
       lastOk = Date.now();
       options(document.getElementById("f-project"), uniq(d.cards, "project"), filters.project);
-      options(document.getElementById("f-line"), uniq(d.cards, "line"), filters.line);
+      options(document.getElementById("f-issue"), issueOptions(d.cards), filters.issue);
       options(document.getElementById("f-route"), uniq(d.cards, "route"), filters.route);
       render(d);
       var age = Math.max(0, Date.now() / 1000 - d.now);
