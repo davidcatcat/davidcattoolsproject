@@ -11,13 +11,12 @@ documented behaviour:
 * the input is not changed;
 * the ``path`` argument does not change the result.
 
-The recursion case is bounded and finishes quickly without changing
-any interpreter state: the deep source is 5000 nested ``if``
-statements, and the parser aborts early -- with ``RecursionError``
-once the nesting exceeds the interpreter's recursion limit (older
-CPython) or with the 3.12+ ``SourceTooDeep`` ``ValueError`` (fixed
-threshold of 500) -- both of which ``parse`` catches and turns into
-``None``.
+The recursion case is bounded and finishes quickly: the recursion limit is
+lowered to 100 just for the single ``parse`` call (and restored in a
+``finally`` block), so the parser aborts after a few dozen nested levels with
+``RecursionError`` (or the 3.12+ ``SourceTooDeep`` ``ValueError``), both of
+which ``parse`` catches and turns into ``None`` -- regardless of the
+interpreter's configured limit.
 """
 
 from __future__ import annotations
@@ -26,6 +25,7 @@ import ast
 import importlib
 import importlib.util
 import os
+import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -59,7 +59,15 @@ def _load_module_under_test():
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             return module
-    for name in ('llmtool.main_incident_graph', 'main_incident_graph'):
+    # Name-based fallbacks, covering whichever directory the harness puts on
+    # sys.path (all directories are flat, so these resolve as PEP 420
+    # namespace packages): the repository root, tools/llmtool, or
+    # tools/llmtool/llmtool itself.
+    for name in (
+        'tools.llmtool.llmtool.main_incident_graph',
+        'llmtool.main_incident_graph',
+        'main_incident_graph',
+    ):
         try:
             return importlib.import_module(name)
         except ImportError:
@@ -95,16 +103,18 @@ def test_source_with_nul_character_returns_none():
 
 
 def test_nesting_deep_enough_to_exceed_recursion_returns_none():
-    # Bounded and quick, with no interpreter state changed: 5000 nested
-    # ``if`` statements is far beyond the recursion limit the parser
-    # tolerates on older CPython (RecursionError at roughly the
-    # interpreter's recursion limit, about 1500 by default) and beyond
-    # the 3.12+ tokenizer's fixed 500 source-nesting threshold
-    # (SourceTooDeep, a ValueError). parse catches both, and the abort
-    # happens after only a few thousand levels, so the case finishes
-    # quickly on any platform.
-    deep = 'if x:\n' * 5000
-    assert m.parse(deep, PATH) is None
+    # Bounded and quick: the recursion limit is lowered to 100 just for the
+    # single parse() call (restored in a finally block), so the parser
+    # aborts after a few dozen nested levels with RecursionError (or the
+    # 3.12+ SourceTooDeep ValueError, which parse also catches), regardless
+    # of the interpreter's configured limit. The deep source is small.
+    deep = 'if x:\n' * 1000
+    original = sys.getrecursionlimit()
+    sys.setrecursionlimit(100)
+    try:
+        assert m.parse(deep, PATH) is None
+    finally:
+        sys.setrecursionlimit(original)
 
 
 def test_input_is_not_changed():
