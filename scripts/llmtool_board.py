@@ -504,7 +504,10 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
                 hidden_old += 1
                 continue
             step = step_of(lead["id"])
-            if step == "QUEUED":
+            if step == "QUEUED" and live_of(lead["id"]) == "developer":
+                # The Developer process is running before its record is written.
+                column, step = "developing", "DEVELOPER_RUNNING"
+            elif step == "QUEUED":
                 column = "queued"
             else:
                 column = STEP_COLUMN.get(step, BLOCKED)

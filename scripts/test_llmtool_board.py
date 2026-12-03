@@ -80,6 +80,14 @@ class ColumnTests(unittest.TestCase):
         cards, _ = cards_for(summaries(rec), {ROOT: "QUEUED"})
         self.assertEqual(cards[0]["column"], "queued")
 
+    def test_queued_with_a_live_developer_process_is_developing(self):
+        sums = summaries(record(ROOT, developer=False))
+        cards, _ = cards_for(sums, {ROOT: "QUEUED"}, live={ROOT: "developer"})
+        self.assertEqual((cards[0]["column"], cards[0]["step"]),
+                         ("developing", "DEVELOPER_RUNNING"))
+        cards, _ = cards_for(sums, {ROOT: "QUEUED"}, live={ROOT: "drive"})
+        self.assertEqual((cards[0]["column"], cards[0]["step"]), ("queued", "QUEUED"))
+
     def test_missing_step_reader_is_unknown_never_guessed(self):
         self.assertEqual(board.TaskScan(step_reader=None)._step(record(ROOT), {}), board.UNKNOWN)
 
