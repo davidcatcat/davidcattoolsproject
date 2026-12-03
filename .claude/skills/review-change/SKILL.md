@@ -28,7 +28,7 @@ satisfy a milestone gate that explicitly requires one of the specialist workflow
 5. Check security and privilege boundaries where relevant.
 6. Check failure handling and observability. For executable workflows, verify stable error classification, unique/correlatable run identity, useful normal-mode errors, structured trace/audit events, bounded retention, and a documented path from a user-visible failure to root-cause evidence.
 7. Check tests for behavioral coverage rather than implementation coupling.
-8. Look for accidental scope expansion, dead code, duplicated logic, and stale docs.
+8. Look for accidental scope expansion, dead code, duplicated logic, and stale docs; verify the diff uses the canonical function the spec names.
 9. Run or verify the canonical checks when possible.
 10. Report findings ordered by severity, with concrete file/line references when available.
 
