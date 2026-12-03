@@ -1716,6 +1716,21 @@ def _ci_failure_details(run, d6_root, job_log_fetch=None, log_fetch=None, shard_
     return excerpt, failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable
 
 
+def _remote_receipt_module_candidates(receipt, excerpt_str):
+    """Candidate failing test module names/paths named by one FAIL receipt."""
+    module_candidates = []
+    if type(receipt.get('failures')) is list:
+        module_candidates.extend(item for item in receipt['failures'] if type(item) is str)
+    if type(receipt.get('module_results')) is list:
+        for entry in receipt['module_results']:
+            if (type(entry) is dict and type(entry.get('module')) is str and
+                    entry.get('final') not in ('OK', None) and
+                    not str(entry.get('final')).startswith('OK (')):
+                module_candidates.append(entry['module'])
+    module_candidates.extend(_failing_test_modules({'output': {'summary': excerpt_str}}))
+    return module_candidates
+
+
 def _remote_test_failure_details(receipt, executor_task, d6_root):
     """Build remote_test_details and extra_read_paths for an EC2/hosted FAIL receipt."""
     if type(receipt) is not dict:
@@ -1737,16 +1752,7 @@ def _remote_test_failure_details(receipt, executor_task, d6_root):
     excerpt = receipt.get('failure_excerpt')
     excerpt_str = excerpt if type(excerpt) is str else ''
     failing_tests = _failing_test_names(excerpt_str)
-    module_candidates = []
-    if type(receipt.get('failures')) is list:
-        module_candidates.extend(item for item in receipt['failures'] if type(item) is str)
-    if type(receipt.get('module_results')) is list:
-        for entry in receipt['module_results']:
-            if (type(entry) is dict and type(entry.get('module')) is str and
-                    entry.get('final') not in ('OK', None) and
-                    not str(entry.get('final')).startswith('OK (')):
-                module_candidates.append(entry['module'])
-    module_candidates.extend(_failing_test_modules({'output': {'summary': excerpt_str}}))
+    module_candidates = _remote_receipt_module_candidates(receipt, excerpt_str)
     failing_modules = _resolve_admissible_test_modules(module_candidates, d6_root)
     details = {
         'check_name': check_name,
@@ -1756,6 +1762,179 @@ def _remote_test_failure_details(receipt, executor_task, d6_root):
         'details_unavailable': not excerpt_str.strip() and not failing_tests,
     }
     return details, failing_modules
+
+
+# #3319: a counted test repair cannot reach a failing test module that lies
+# outside the Task write list. When the next failure lists the same such modules
+# as the failure the last counted repair answered, advance stops and names the
+# PM spec correction instead of spending another counted repair.
+SAME_OUT_OF_WRITE_FAILURE = 'SAME_FAILURE_OUTSIDE_WRITE_SCOPE'
+SAME_OUT_OF_WRITE_NEXT = (
+    'the PM records a PM_SPEC_CORRECTION or a split child that adds these failing '
+    'test modules to write; no further counted repair is opened')
+_TEST_MODULE_SEARCH_DIRS = ('tools/llmtool/tests', 'scripts')
+
+
+def _failing_module_stems(modules):
+    """Sorted distinct test module names, or None when the list is empty or unclear."""
+    if type(modules) not in (list, tuple) or not modules:
+        return None
+    stems = [ci_failure_overlap._module_name(item) for item in modules]
+    if None in stems:
+        return None
+    return sorted(set(stems))
+
+
+def _task_write_paths(record):
+    """The Task's write paths as a list of strings, or None when unreadable."""
+    developer = record.get('developer') if type(record) is dict else None
+    paths = developer.get('write_paths') if type(developer) is dict else None
+    if (type(paths) is not list or not paths or
+            any(type(item) is not str or not item.strip() for item in paths)):
+        return None
+    return paths
+
+
+def _module_in_write(stem, write_paths):
+    """True when a write path names the module or holds it. Any doubt says True."""
+    candidates = [f'{directory}/{stem}.py' for directory in _TEST_MODULE_SEARCH_DIRS]
+    for raw in write_paths:
+        path = raw.strip()
+        while path.startswith('./'):
+            path = path[2:]
+        if path in ('', '.', '/') or any(mark in path for mark in '*?['):
+            return True
+        base = path.rstrip('/').rsplit('/', 1)[-1]
+        if path.endswith('/') or not base.endswith('.py'):
+            directory = path.rstrip('/')
+            if any(item.startswith(directory + '/') for item in candidates):
+                return True
+        elif base[:-3] == stem:
+            return True
+    return False
+
+
+def _outside_write_stems(record, modules):
+    """The failing module names when every one lies outside the write list, else None."""
+    stems = _failing_module_stems(modules)
+    write_paths = _task_write_paths(record)
+    if stems is None or write_paths is None:
+        return None
+    if any(_module_in_write(stem, write_paths) for stem in stems):
+        return None
+    return stems
+
+
+def _last_counted_test_repair_head(related, number, head):
+    """The failed head the newest counted test repair answered, or None.
+
+    Only the newest live claim of this PR counts, and only when it is a test
+    (EC2 or CI) repair that was dispatched for another head than the current one.
+    A replaced (FAILED) claim is skipped.
+    """
+    claims = related.get('repair_claims', []) if type(related) is dict else []
+    if type(claims) is not list:
+        return None
+    live = [item for item in claims if type(item) is dict and
+            item.get('pr') == number and item.get('state') != 'FAILED']
+    if not live:
+        return None
+    last = live[-1]
+    previous_head = last.get('head_sha')
+    if (review_repair.ec2_claim_kind(last) is None or last.get('state') != 'DISPATCHED' or
+            type(previous_head) is not str or _HEX40.fullmatch(previous_head) is None or
+            previous_head == head):
+        return None
+    return previous_head
+
+
+def _same_out_of_write_failure(record, related, number, head, current_modules,
+                               previous_modules):
+    """Return the stop result for a repeated out-of-write failure set, else None.
+
+    current_modules are the failing modules of this failure. previous_modules is
+    called with the head of the last counted test repair and returns that
+    failure's modules, or None when they cannot be established. Any doubt, a
+    module inside the write list, or a different set returns None, so the
+    existing routing runs unchanged.
+    """
+    current = _outside_write_stems(record, current_modules)
+    if current is None:
+        return None
+    previous_head = _last_counted_test_repair_head(related, number, head)
+    if previous_head is None:
+        return None
+    try:
+        previous = _failing_module_stems(previous_modules(previous_head))
+    except Exception:
+        return None
+    if previous != current:
+        return None
+    names = ', '.join(current)
+    return {
+        'failing_modules': current,
+        'head': head,
+        'previous_head': previous_head,
+        'next_step': SAME_OUT_OF_WRITE_NEXT,
+        'message': (
+            f"The failing test modules ({names}) are outside the Task write list and "
+            f"are the same as after the last counted repair (failed head "
+            f"{previous_head}); no further counted repair is opened. Next step: "
+            f"{SAME_OUT_OF_WRITE_NEXT}."),
+    }
+
+
+def _ci_check_failing_modules(run, head, linux_check, github_get, job_log_fetch):
+    """Failing test modules of one failed check run, as the CI routing reads them."""
+    modules = _failing_test_modules(run)
+    if (not modules and run.get('conclusion') == 'failure' and
+            run.get('name') == linux_check):
+        shard_job_ids = _failed_linux_shard_job_ids(run, head, github_get)
+        if shard_job_ids:
+            modules = _shard_log_failing_modules(shard_job_ids, job_log_fetch=job_log_fetch)
+    return modules
+
+
+def _previous_ci_failing_modules(run, previous_head, linux_check, github_get, job_log_fetch):
+    """Failing modules of the same check at the head the last repair answered, or None."""
+    previous_run = _newest_check_run(previous_head, run.get('name'), github_get)
+    if (type(previous_run) is not dict or
+            previous_run.get('conclusion') not in ('failure', 'timed_out')):
+        return None
+    return _ci_check_failing_modules(
+        previous_run, previous_head, linux_check, github_get, job_log_fetch)
+
+
+def _receipt_failing_modules(receipt, d6_root):
+    """Resolved failing module paths of a FAIL receipt, or None unless all resolve."""
+    if type(receipt) is not dict:
+        return None
+    excerpt = receipt.get('failure_excerpt')
+    candidates = _remote_receipt_module_candidates(
+        receipt, excerpt if type(excerpt) is str else '')
+    wanted = _failing_module_stems(candidates)
+    resolved = _resolve_admissible_test_modules(candidates, d6_root)
+    if wanted is None or _failing_module_stems(resolved) != wanted:
+        return None
+    return resolved
+
+
+def _same_out_of_write_remote_failure(record, related, number, d6, receipt):
+    """#3319 for an EC2 or hosted remote-test FAIL receipt on the current head."""
+    d6_root = d6.get('root') if type(d6) is dict else None
+    head = d6.get('result_head') if type(d6) is dict else None
+    current = _receipt_failing_modules(receipt, d6_root)
+    if current is None:
+        return None
+
+    def previous(previous_head):
+        status, _, previous_receipt = _remote_test_status(
+            record, dict(d6, result_head=previous_head))
+        if status != 'FAIL':
+            return None
+        return _receipt_failing_modules(previous_receipt, d6_root)
+
+    return _same_out_of_write_failure(record, related, number, head, current, previous)
 
 
 def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, related,
@@ -1863,6 +2042,13 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
             )
         if _test_family_used_up(record, number, head, store):
             return 'STOPPED', ['TEST_FAIL_LIMIT_REACHED'], None
+        # #3319: the same failing set outside write as after the last counted repair.
+        same_failure = _same_out_of_write_failure(
+            record, related, number, head, failing_modules,
+            lambda previous_head: _previous_ci_failing_modules(
+                run, previous_head, linux_check, github_get, cached_job_log_fetch))
+        if same_failure is not None:
+            return 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE], same_failure
     if type(d6.get('root')) is not str:
         return 'REFUSED', ['D6_BINDING_UNAVAILABLE'], None
     profile = (record.get('developer') or {}).get('provider_profile')
@@ -7502,6 +7688,11 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 type(result.get('next')) is str):
             # #3270, #3280: the stop names its next step, as the real advance does.
             planned['next'] = result['next']
+        if (SAME_OUT_OF_WRITE_FAILURE in planned['codes'] and
+                type(result.get('next')) is str):
+            # #3319: the stop names its modules and next step, as the real advance does.
+            planned['next'] = result['next']
+            planned['result'] = result.get('result')
         if (VERDICT_POST_IN_PROGRESS in planned['codes'] and
                 type(result.get('next')) is str):
             # #3273: the wait names its detail and next step, as the real advance does.
@@ -8260,6 +8451,14 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         _test_family_used_up(record, number, d6['result_head'], store)):
                     # #1502 WP-D D11: the shared EC2/CI count is used up.
                     step, codes = 'STOPPED', ['TEST_FAIL_LIMIT_REACHED']
+                if step == 'REPAIR_REVIEW' and remote_status == 'FAIL':
+                    # #3319: the same failing set outside write as after the last
+                    # counted repair; no further counted repair is opened.
+                    same_failure = _same_out_of_write_remote_failure(
+                        record, related, number, d6, failure_receipt)
+                    if same_failure is not None:
+                        step, codes = 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE]
+                        result = same_failure
                 if step in ('REPAIR_REVIEW', 'REPAIR_RETRY'):
                     if plan:
                         return _plan_action(record, step, codes)
@@ -8540,6 +8739,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                        else 'resume the reviewer to post its verdict')
     elif step == VERDICT_POST_WAIT_STEP:
         next_action = _verdict_post_wait_next(result)
+    elif (step == 'STOPPED' and codes == [SAME_OUT_OF_WRITE_FAILURE] and
+            type(result) is dict and type(result.get('next_step')) is str):
+        # #3319: the stop names its next step, on both the EC2 and the CI path.
+        next_action = result['next_step']
     else:
         next_action = review_unknown_next if review_unknown_next is not None else step
     advance_result = {'task_id': task_id, 'step': step, 'result': result,
