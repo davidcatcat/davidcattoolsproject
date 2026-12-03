@@ -28,7 +28,9 @@ The check is conservative: a doubtful reference is never reported.
 * an alias that is bound more than once, rebound by any other statement
   (assignment, parameter, loop variable, definition, ``global``, ``del`` and so
   on) or used in a file with a star import is not followed;
-* attribute Store and Del contexts are not reads.
+* attribute Store and Del contexts are not reads;
+* a dunder name (``__version__``, ``__dict__`` and so on) is never reported,
+  and a package ``__init__`` wins over a same-named module file, as in Python.
 
 An importer that does not parse is listed in ``unparsable`` and is never a
 finding. Guarded imports (``try`` / ``except ImportError``) are still reported.
@@ -40,11 +42,31 @@ import ast
 
 from . import main_incident_graph as graph
 
-# Attributes every module has without defining them in its source.
-_IMPLICIT = frozenset({
-    '__name__', '__doc__', '__file__', '__package__', '__spec__', '__loader__',
-    '__path__', '__builtins__', '__cached__',
-})
+
+def _dunder(name):
+    """True for a ``__name__``-style attribute (#3210 false refusal).
+
+    Every module object has dunder attributes it never defines in source
+    (``__dict__``, ``__class__``, ``__name__`` and the rest), and a dunder is
+    never a renamed helper, so a dunder name is never reported.
+    """
+    return len(name) > 4 and name.startswith('__') and name.endswith('__')
+
+
+def _module_index(files):
+    """{module: path} like ``graph._index``, but a package wins over a same-named module.
+
+    Python imports the package directory when ``x/__init__.py`` and ``x.py``
+    sit side by side (``tools/llmtool/llmtool/`` next to the
+    ``tools/llmtool/llmtool.py`` launcher), so its ``__init__`` is the module
+    the importer gets (#3210 false refusal on ``llmtool.__version__``).
+    """
+    index = graph._index(files)
+    for path in sorted(path for path in files if graph.is_package(path)):
+        name = graph.module_name(path)
+        if name is not None:
+            index[name] = path
+    return index
 
 
 def _definitions(tree):
@@ -98,7 +120,7 @@ def _scan(path, tree, index, infos):
         info = infos.get(target)
         if info is None:
             return False
-        return name not in info and name not in _IMPLICIT and target + '.' + name not in index
+        return name not in info and not _dunder(name) and target + '.' + name not in index
 
     def bind(name, target):
         # None marks a binding that is not a known module of the map.
@@ -161,7 +183,7 @@ def renamed_name_references(files):
     result = {'findings': [], 'unparsable': []}
     if not isinstance(files, dict):
         return result
-    index = graph._index(files)
+    index = _module_index(files)
     paths = sorted(path for path in files
                    if isinstance(path, str) and graph.module_name(path) is not None)
     trees = {path: graph.parse(files[path], path) for path in paths}
