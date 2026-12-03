@@ -262,13 +262,21 @@
       b.appendChild(el("div", "cap", m.inbox.length ? "GitHub 上開著、還沒建任務的 Issue" : "沒有等建任務的 Issue"));
     });
   }
-  function drawPm(m) {
+  // The PM figure follows the real PM: d.pm names the session that owns the
+  // work and says whether its CLI is running (busy, idle, waiting, away).
+  var PM_SAY = { busy: "工作中", idle: "待命中", waiting: "在等你回覆", running: "在線", away: "不在線", UNKNOWN: "狀態不明" };
+  function drawPm(m, d) {
+    var pm = d.pm || { line: "", state: "UNKNOWN" };
+    var state = PM_SAY[pm.state] ? pm.state : "UNKNOWN";
     zones.pm.count.textContent = "待派工 " + m.pm.length;
-    fill("pm", sig(m.pm), function (b) {
-      var who = el("div", "walker" + (m.pm.length ? " on" : ""), null,
-        bubble(m.pm.length ? "派工籃有 " + m.pm.length + " 張" : "派工籃是空的"), blob("#f7785a", m.pm.length ? "busy" : "still"));
-      var desk = el("div", "desk wide", null, el("i", "scr on pm"), art("cup", 3));
-      b.appendChild(el("div", "mid stack", null, who, desk, name("Claude PM")));
+    fill("pm", sig(m.pm) + "/" + pm.line + "/" + state, function (b) {
+      var here = state !== "away" && state !== "UNKNOWN";
+      var figure = blob(here ? "#f7785a" : "#b9aec0", state === "busy" ? "busy" : here ? "still" : "sleep");
+      var who = el("div", "walker" + (state === "busy" && m.pm.length ? " on" : ""), null,
+        bubble(PM_SAY[state], m.pm.length ? "派工籃有 " + m.pm.length + " 張" : "派工籃是空的"), figure);
+      var desk = el("div", "desk wide", null, el("i", "scr pm" + (state === "busy" ? " on" : here ? "" : " off")), art("cup", 3));
+      b.appendChild(el("div", "mid stack", null, who, desk,
+        name("PM " + (pm.line || "UNKNOWN"), null, state === "waiting" ? "⚠" : "")));
       b.appendChild(el("div", "trayrow", null, art("tray", 4), tickets(m.pm, CAP.pm)));
     });
   }
@@ -526,6 +534,17 @@
   });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") tip.hidden = true; });
 
+  // ---- full screen (the whole page, so the button stays in reach) -----------
+  var full = document.getElementById("full");
+  if (!document.fullscreenEnabled || !root.requestFullscreen) full.hidden = true;
+  full.addEventListener("click", function () {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else root.requestFullscreen().catch(function () { /* the browser refused: stay as is */ });
+  });
+  document.addEventListener("fullscreenchange", function () {
+    full.textContent = document.fullscreenElement ? "✕ 離開全螢幕" : "⛶ 全螢幕";
+  });
+
   // ---- polling ---------------------------------------------------------------
   var pulse = document.getElementById("pulse");
   var stamp = document.getElementById("stamp");
@@ -535,7 +554,7 @@
     var before = prev ? rects() : {};
     var m = sortInto(d);
     var devs = developers(m);
-    drawWall(m, d); drawInbox(m, d); drawPm(m); drawDev(m, devs); drawRest(m, devs);
+    drawWall(m, d); drawInbox(m, d); drawPm(m, d); drawDev(m, devs); drawRest(m, devs);
     drawTest(m); drawReview(m); drawRepair(m, devs); drawShip(m, d);
     motion(m, d, before);
   }

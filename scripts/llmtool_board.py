@@ -765,6 +765,48 @@ def live_tasks(processes) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# The PM: which session owns the work, and whether its CLI is running
+# ---------------------------------------------------------------------------
+
+LINE = re.compile(r"[0-9a-f]{8}")
+CLI_STATE = {"busy": "busy", "idle": "idle", "waiting": "waiting"}
+
+
+def running_clis(processes) -> dict[str, str] | None:
+    """{first 8 hex of a session id: status word} of running Claude CLIs, from
+    each CLI's own registry entry (the monitor's reader). None: no registry
+    could be read, so nothing is said about any session."""
+    found = monitor._claude_registered(monitor.claude_sessions(), processes)
+    if found is None:
+        return None
+    out = {}
+    for sid, entry in monitor._live_by_session(found).items():
+        if type(sid) is str and LINE.fullmatch(sid[:8]):
+            status = entry.get("status")
+            out[sid[:8]] = status if type(status) is str and status in CLI_STATE else "running"
+    return out
+
+
+def pm_status(cards: list, clis: dict | None) -> dict:
+    """{"line", "state"} for the office page's PM figure.
+
+    A Task records its PM as ``pm-<Claude session id>``. ``line`` is the PM of
+    the unfinished card that moved last (else of the newest finished one), so a
+    new PM shows once it owns a Task. ``state`` is that session's CLI status:
+    busy, idle, waiting (for a person), running (other), away (no running CLI
+    names the session) or UNKNOWN (no line, or the registry was unreadable)."""
+    def newest(rows):
+        rows = [c for c in rows if type(c.get("line")) is str and LINE.fullmatch(c["line"])]
+        return max(rows, key=lambda c: c.get("last") or 0)["line"] if rows else ""
+    tasks = [c for c in cards if c.get("kind") != "issue"]
+    line = (newest([c for c in tasks if c.get("column") != "done"])
+            or newest(tasks))
+    if not line or clis is None:
+        return {"line": line, "state": UNKNOWN}
+    return {"line": line, "state": clis.get(line, "away")}
+
+
+# ---------------------------------------------------------------------------
 # CI chips: open PRs' exact-head checks, the monitor's own GitHub read
 # ---------------------------------------------------------------------------
 
@@ -1087,8 +1129,9 @@ def column_since(cards: list, since: dict, now: float) -> dict:
 class Board:
     def __init__(self, scan: TaskScan, interval: float = 3.0, active_hours: float = 12.0,
                  done_hours: float = 24.0, process_source=None, ci: CiSource | None = None,
-                 snapshot_path: str | None = None):
+                 snapshot_path: str | None = None, cli_source=None):
         self.scan = scan
+        self.cli_source = cli_source or running_clis
         self.ci = ci
         self.interval = interval
         self.active_hours = active_hours
@@ -1114,16 +1157,22 @@ class Board:
         now = time.time() if now is None else now
         problems = []
         try:
-            live = live_tasks(self.process_source())
+            processes = self.process_source()
+            live = live_tasks(processes)
         except Exception as exc:
-            live = {}
+            processes, live = None, {}
             problems.append(f"PROCESS_TABLE_UNAVAILABLE ({type(exc).__name__})")
+        try:
+            clis = self.cli_source(processes) if processes is not None else None
+        except Exception:
+            clis = None    # the PM figure then shows UNKNOWN; cards are unaffected
         badges, closed_prs, issues, issue_total = (
             self.ci.snapshot() if self.ci is not None else (None, None, None, 0))
         if self.ci is not None and self.ci.problem:
             problems.append(self.ci.problem)
         store_changed = self.scan.changed(now)
-        inputs = (tuple(sorted(live.items())), tuple(problems),
+        inputs = (tuple(sorted(live.items())), tuple(problems), tuple(sorted((clis or {}).items())),
+                  clis is None,
                   json.dumps([badges, sorted(closed_prs or ()), issues, issue_total],
                              sort_keys=True, default=str))
         if (not store_changed and inputs == self.inputs and now - self.built_at < 30
@@ -1157,6 +1206,7 @@ class Board:
             "columns": [{"key": k, "title": t} for k, t in COLUMNS],
             "counts": counts,
             "problems": problems,
+            "pm": pm_status(cards, clis),
             "cards": cards,
         }
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

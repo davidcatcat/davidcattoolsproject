@@ -786,6 +786,7 @@ class ServerTests(unittest.TestCase):
         status, kind, body = self.get(f"/{t}/office")
         self.assertEqual((status, kind), (200, "text/html; charset=utf-8"))
         self.assertIn(b'src="office.js"', body)
+        self.assertIn(b'id="full"', body)
         self.assertNotIn(b"style=", body)       # style-src 'self': no inline style
         self.assertIn("javascript", self.get(f"/{t}/office.js")[1])
         self.assertIn("css", self.get(f"/{t}/office.css")[1])
@@ -803,6 +804,43 @@ class ServerTests(unittest.TestCase):
     def test_only_loopback_binds(self):
         with self.assertRaises(ValueError):
             board.monitor.StateServer(("0.0.0.0", 0), board.BoardRequestHandler)
+
+
+class PmStatusTests(unittest.TestCase):
+    """The office page's PM figure: who owns the work, and is its CLI running."""
+
+    def card(self, line, last, column="reviewing", kind=""):
+        return {"line": line, "last": last, "column": column, "kind": kind}
+
+    def test_line_is_the_pm_of_the_unfinished_card_that_moved_last(self):
+        cards = [self.card("aaaaaaaa", 10), self.card("bbbbbbbb", 30), self.card("cccccccc", 99, "done"),
+                 self.card("dddddddd", 200, "issues", "issue"), self.card(board.UNKNOWN, 500)]
+        self.assertEqual(board.pm_status(cards, {"bbbbbbbb": "busy"}), {"line": "bbbbbbbb", "state": "busy"})
+        self.assertEqual(board.pm_status(cards, {"aaaaaaaa": "idle"}), {"line": "bbbbbbbb", "state": "away"})
+
+    def test_finished_cards_name_the_pm_only_when_nothing_is_open(self):
+        cards = [self.card("cccccccc", 99, "done"), self.card("eeeeeeee", 5, "done")]
+        self.assertEqual(board.pm_status(cards, {"cccccccc": "waiting"}),
+                         {"line": "cccccccc", "state": "waiting"})
+
+    def test_unknown_is_never_read_as_away(self):
+        cards = [self.card("aaaaaaaa", 10)]
+        self.assertEqual(board.pm_status(cards, None), {"line": "aaaaaaaa", "state": board.UNKNOWN})
+        self.assertEqual(board.pm_status([], {"aaaaaaaa": "busy"}), {"line": "", "state": board.UNKNOWN})
+
+    def test_payload_carries_the_pm_and_a_failed_registry_read_is_unknown(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, folder, True)
+        scan = board.TaskScan(folder, step_reader=None)
+        b = board.Board(scan, process_source=lambda: [], cli_source=lambda processes: {"aaaaaaaa": "busy"})
+        self.assertEqual(json.loads(b.refresh(NOW))["pm"], {"line": "", "state": board.UNKNOWN})
+
+        def broken(processes):
+            raise OSError("registry")
+        b = board.Board(scan, process_source=lambda: [], cli_source=broken)
+        payload = json.loads(b.refresh(NOW))
+        self.assertEqual(payload["pm"]["state"], board.UNKNOWN)
+        self.assertEqual(payload["cards"], [])
 
 
 if __name__ == "__main__":

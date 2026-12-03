@@ -100,6 +100,7 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .desk.wide { width: 112px; height: 32px; }
 .scr { width: 34px; height: 16px; background: #9b96a3; border: 3px solid var(--ink); }
 .scr.pm { background: #f7785a; }
+.scr.pm.off { background: #9b96a3; }
 .scr.on { animation: glow .8s steps(2, jump-none) infinite; }
 .paper { width: 16px; height: 20px; background: #fff; border: 3px solid var(--ink); }
 .paper.flip { animation: flip 1.6s steps(3, jump-none) infinite; }
