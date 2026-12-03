@@ -294,6 +294,71 @@ class PmPackTests(unittest.TestCase):
         self.assertIn("等 EC2 測試", text)
 
 
+class SnapshotTests(unittest.TestCase):
+    """Owner 2026-12-04: the PM sweep reads the card list from a file."""
+
+    def test_tsv_rows_and_atomic_write(self):
+        payload = {"generated_at": "2026-12-04T01:00:00Z", "counts": {"queued": 1},
+                   "problems": [], "cards": [
+                       {"id": ROOT, "lead": OTHER, "root": ROOT, "column": "merging", "issue": 42,
+                        "pr": 7, "step": "READY_FOR_INTEGRATION", "step_text": "審查 PASS\t可合併",
+                        "route": "agy", "running": "", "column_seconds": 125,
+                        "ci": {"linux": "pass"}, "ready": True},
+                       {"id": "issue-9", "kind": "issue", "column": "issues", "issue": 9,
+                        "step": "ISSUE_OPEN", "step_text": "Issue 開啟中", "merged_open": True,
+                        "merged_part": "step 1"},
+                       {"id": CHILD, "column": "done", "step": "MERGED"}]}
+        text = board.render_tsv(payload)
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("# board generated_at 2026-12-04T01:00:00Z counts "))
+        self.assertEqual(lines[1].split("\t"), list(board.TSV_FIELDS))
+        self.assertEqual(len(lines), 4)
+        row = lines[2].split("\t")
+        self.assertEqual(len(row), len(board.TSV_FIELDS))
+        self.assertEqual((row[0], row[2], row[3], row[5], row[7], row[10], row[12]),
+                         ("merging", OTHER, ROOT, "7", "審查 PASS 可合併", "2", "可合併"))
+        issue = lines[3].split("\t")
+        self.assertEqual((issue[0], issue[2], issue[4], issue[12]),
+                         ("issues", "", "9", "部分合併（step 1）"))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "latest.tsv")
+        board.write_atomic(path, text)
+        board.write_atomic(path, text + "x\n")
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), text + "x\n")
+        self.assertEqual(os.listdir(tmp.name), ["latest.tsv"])
+
+
+class TokenTests(unittest.TestCase):
+    """Owner 2026-12-04: the page URL stays the same across restarts."""
+
+    def test_token_is_saved_private_and_reused(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "tok")
+        first = board.board_token(path)
+        self.assertRegex(first, board.TOKEN_SHAPE)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(board.board_token(path), first)
+        renewed = board.board_token(path, renew=True)
+        self.assertNotEqual(renewed, first)
+        self.assertEqual(board.board_token(path), renewed)
+
+    def test_readable_by_others_or_bad_shape_is_replaced(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "tok")
+        with open(path, "w", encoding="ascii") as handle:
+            handle.write("A" * 22 + "\n")
+        os.chmod(path, 0o644)
+        self.assertNotEqual(board.board_token(path), "A" * 22)
+        with open(path, "w", encoding="ascii") as handle:
+            handle.write("short\n")
+        os.chmod(path, 0o600)
+        self.assertNotEqual(board.board_token(path), "short")
+
+
 class GroupTests(unittest.TestCase):
     def test_repair_task_folds_into_its_root_card(self):
         root = record(ROOT, ago=7200, published_pr={"pr": 77, "head_sha": "d" * 40},
@@ -651,8 +716,12 @@ class GitHubExtraTests(unittest.TestCase):
             "c": {"finished": "MERGED", "issue": 8, "title": "#8 child B replacement 2"},
             "d": {"finished": "MERGED", "issue": 9, "title": "#9 D3 REPLAN of child A"},
             "e": {"finished": "MERGED", "issue": 10, "title": "#10 P1-3: regression guard"},
-            "f": {"finished": "MERGED", "issue": 11, "title": "#11: tests pin stepper"}})
-        self.assertEqual(merged, {7: "step 2", 8: "child B", 9: "REPLAN", 10: "P1-3", 11: ""})
+            "f": {"finished": "MERGED", "issue": 11, "title": "#11: tests pin stepper"},
+            "g": {"finished": "MERGED", "issue": 12, "title": "#12 P6: slim the guide"},
+            "h": {"finished": "MERGED", "issue": 13, "title": "#13 fix the P0 crash"},
+            "i": {"finished": "MERGED", "issue": 14, "title": "#14 P1-2b: the written rule"}})
+        self.assertEqual(merged, {7: "step 2", 8: "child B", 9: "REPLAN", 10: "P1-3", 11: "",
+                                  12: "P6", 13: "", 14: "P1-2b"})
 
     def test_umbrella_list_file(self):
         tmp = tempfile.TemporaryDirectory()

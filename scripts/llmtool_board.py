@@ -28,6 +28,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -966,7 +967,9 @@ def place_external(cards: list, counts: dict, badges_known: bool) -> None:
 
 # A merged Task titled "#N step 2", "#N child B", "#N P1-3" or "#N ... REPLAN"
 # did one part of a multi-part Issue (PM 2026-12-04).
-PARTIAL_TITLE = re.compile(r"\b(step\s*\d+|child\s+[A-Za-z0-9]+|P\d+-\d+|REPLAN)\b", re.I)
+# A title opening "#N P6:" names one phase of a phased plan (PM 2026-12-04).
+PARTIAL_TITLE = re.compile(r"\b(step\s*\d+|child\s+[A-Za-z0-9]+|P\d+-\d+[a-z]?|REPLAN)\b"
+                           r"|^#\d+\s*:?\s*(P\d+)\b(?!-)", re.I)
 # Umbrella or tracking Issues that stay open on purpose: a JSON array of Issue
 # numbers the PM keeps. Missing file: nothing is excluded.
 UMBRELLA_FILE = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool",
@@ -975,7 +978,7 @@ UMBRELLA_FILE = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtoo
 
 def merged_issues(summaries: dict) -> dict:
     """{Issue: "" when merged work carries the whole Issue, else the newest
-    partial label such as "step 2"} for Tasks merged to main (scan window)."""
+    partial label such as "step 2" or "P6"} for Tasks merged to main (scan window)."""
     out: dict = {}
     newest: dict = {}
     for s in summaries.values():
@@ -987,7 +990,7 @@ def merged_issues(summaries: dict) -> dict:
             at = s.get("finished_at") or 0
             if issue not in newest or at >= newest[issue]:
                 newest[issue] = at
-                out[issue] = part.group(1)
+                out[issue] = part.group(1) or part.group(2)
         else:
             out.setdefault(issue, "")
     return out
@@ -1082,7 +1085,8 @@ def column_since(cards: list, since: dict, now: float) -> dict:
 
 class Board:
     def __init__(self, scan: TaskScan, interval: float = 3.0, active_hours: float = 12.0,
-                 done_hours: float = 24.0, process_source=None, ci: CiSource | None = None):
+                 done_hours: float = 24.0, process_source=None, ci: CiSource | None = None,
+                 snapshot_path: str | None = None):
         self.scan = scan
         self.ci = ci
         self.interval = interval
@@ -1093,6 +1097,8 @@ class Board:
         self.inputs = None
         self.built_at = 0.0
         self.since: dict[str, tuple] = {}
+        self.snapshot_path = snapshot_path
+        self.snapshot_text = None
         self.lock = threading.Lock()
         self.payload = json.dumps({"schema_version": SCHEMA_VERSION, "loading": True,
                                    "columns": [{"key": k, "title": t} for k, t in COLUMNS],
@@ -1155,6 +1161,16 @@ class Board:
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         with self.lock:
             self.payload = data
+        if self.snapshot_path:
+            text = render_tsv(payload)
+            # Each rebuild (a change, or every 30 s at most) refreshes the
+            # header time too, so the PM can tell a live board from a stopped one.
+            if text != self.snapshot_text:
+                try:
+                    write_atomic(self.snapshot_path, text)
+                    self.snapshot_text = text
+                except OSError:
+                    pass   # the page still works; the next change tries again
         return data
 
     def get_bytes(self) -> bytes:
@@ -1246,6 +1262,64 @@ def render_text(payload: dict, *, with_done: bool = False) -> str:
     return "\n".join(lines) + "\n"
 
 
+# Owner 2026-12-04: the PM's 5-minute sweep reads the board. The served board
+# writes its card list here on each change, so the PM needs no page token.
+SNAPSHOT_FILE = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool",
+                             "gui-board-latest.tsv")
+TSV_FIELDS = ("column", "stage", "lead_task", "root_task", "issue", "pr", "step_code", "reason",
+              "route", "running", "in_column_min", "ci", "chip")
+
+
+def _cell(value) -> str:
+    return " ".join(str(value).split()) if value not in (None, "") else ""
+
+
+def render_tsv(payload: dict) -> str:
+    """Header line, column names, then one row per unfinished or Issue card."""
+    lines = [f"# board generated_at {payload.get('generated_at', UNKNOWN)} counts "
+             + json.dumps(payload.get("counts") or {}, sort_keys=True)
+             + (" problems " + "；".join(payload["problems"]) if payload.get("problems") else ""),
+             "\t".join(TSV_FIELDS)]
+    for card in payload.get("cards") or []:
+        if card.get("column") == "done":
+            continue
+        issue_card = card.get("kind") == "issue"
+        chip = ""
+        if issue_card and card.get("merged_open"):
+            chip = (f"部分合併（{card['merged_part']}）" if card.get("merged_part")
+                    else "已有合併，Issue 未關閉")
+        elif card.get("ready"):
+            chip = "可合併"
+        elif card.get("duplicate"):
+            chip = "可能重複"
+        row = (card.get("column"), card.get("stage"),
+               "" if issue_card else card.get("lead") or card.get("id"),
+               "" if issue_card else card.get("root") or card.get("id"),
+               card.get("issue"), card.get("pr"), card.get("step"), card.get("step_text"),
+               card.get("route"), card.get("running"),
+               int(card["column_seconds"] // 60) if isinstance(card.get("column_seconds"),
+                                                              (int, float)) else "",
+               json.dumps(card["ci"], sort_keys=True) if card.get("ci") else "", chip)
+        lines.append("\t".join(_cell(v) for v in row))
+    return "\n".join(lines) + "\n"
+
+
+def write_atomic(path: str, text: str) -> None:
+    """Write via a temporary file in the same directory, then rename."""
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=".gui-board-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 # ---------------------------------------------------------------------------
 # HTTP: the monitor's loopback StateServer, with the board's static files
 # ---------------------------------------------------------------------------
@@ -1289,8 +1363,43 @@ class BoardRequestHandler(monitor.StateRequestHandler):
             self._send_reply(404, b"Not Found\n", send_body=send_body)
 
 
-def make_board_server(get_bytes, port: int = 0):
+# Owner 2026-12-04: the page URL stays the same across restarts. The token is
+# kept in a file only this user can read; --new-token replaces it.
+TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool",
+                          "gui-board-token")
+TOKEN_SHAPE = re.compile(r"[A-Za-z0-9_-]{22,64}")
+
+
+def board_token(path: str = TOKEN_FILE, renew: bool = False) -> str:
+    """The saved page token, or a new one saved with mode 0600."""
+    if not renew:
+        try:
+            st = os.stat(path)
+            with open(path, encoding="ascii") as handle:
+                token = handle.read(128).strip()
+            if (st.st_mode & 0o077) == 0 and st.st_uid == os.getuid() and TOKEN_SHAPE.fullmatch(token):
+                return token
+        except (OSError, ValueError):
+            pass
     token = monitor.secrets.token_urlsafe(16)
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=".gui-board-token-", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(token + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return token
+
+
+def make_board_server(get_bytes, port: int = 0, token: str | None = None):
+    token = token or monitor.secrets.token_urlsafe(16)
     server = monitor.StateServer(("127.0.0.1", port), BoardRequestHandler,
                                  get_bytes=get_bytes, token=token)
     return server, f"http://127.0.0.1:{server.server_port}/{token}/"
@@ -1313,6 +1422,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-github", action="store_true",
                         help="do not read GitHub: no CI chips")
     parser.add_argument("--open", action="store_true", help="open the page in the browser")
+    parser.add_argument("--new-token", action="store_true",
+                        help="replace the saved page token (the URL changes)")
+    parser.add_argument("--no-snapshot", action="store_true",
+                        help="do not write the card list to " + SNAPSHOT_FILE)
     args = parser.parse_args(argv)
     if not 2 <= args.interval <= 60:
         parser.error("--interval must be between 2 and 60 seconds")
@@ -1320,7 +1433,8 @@ def main(argv: list[str] | None = None) -> int:
     ci = None if args.no_github else CiSource()
     board = Board(TaskScan(window=window, step_reader=_load_step_reader()),
                   interval=args.interval, active_hours=args.active_hours,
-                  done_hours=args.done_hours, ci=ci)
+                  done_hours=args.done_hours, ci=ci,
+                  snapshot_path=None if (args.no_snapshot or args.once or args.text) else SNAPSHOT_FILE)
     if ci is not None and (args.once or args.text):
         ci.refresh()
     if args.once:
@@ -1329,7 +1443,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.text:
         sys.stdout.write(render_text(json.loads(board.refresh()), with_done=args.all))
         return 0
-    server, url = make_board_server(board.get_bytes, args.port)
+    server, url = make_board_server(board.get_bytes, args.port,
+                                    token=board_token(renew=args.new_token))
     stop = threading.Event()
     threading.Thread(target=board.run_forever, args=(stop,), daemon=True).start()
     if ci is not None:
