@@ -6766,9 +6766,69 @@ def _direct_reassignment_plan(args, store, task, registration, snapshot, profile
                                        profile, read_paths, write_paths)
 
 
+def _env_bootstrap_redispatch_record(developer, profile):
+    """#3328: True only for a never-launched ENV_BOOTSTRAP_ stop of this route.
+
+    The record is the route's own DEVELOPER_UNAVAILABLE with an ENV_BOOTSTRAP_
+    error code, stopped at the durable dispatch boundary PREPARED, with no
+    execution facts and no result. Any other code, state, boundary or fact is
+    not eligible and keeps the duplicate-dispatch refusal.
+    """
+    if type(developer) is not dict or developer.get('provider_profile') != profile:
+        return False
+    code = developer.get('error_code')
+    return (developer.get('state') == 'DEVELOPER_UNAVAILABLE' and
+            type(code) is str and code.startswith('ENV_BOOTSTRAP_') and
+            developer.get('dispatch_boundary') == 'PREPARED' and
+            developer.get('execution') is None and
+            developer.get('artifact') is None and
+            developer.get('artifact_sha256') is None and
+            developer.get('usage') is None and
+            not developer.get('direct_handoffs'))
+
+
+def _env_bootstrap_redispatch_scope_matches(
+        task, previous, registration, snapshot, *, read_paths, write_paths, acceptance,
+        egress_basis, selection_source, model, max_tokens, repair_packet_text):
+    """#3328: the re-dispatch repeats the stored assignment's route, profile and scope.
+
+    A changed route, model profile, path scope, acceptance, egress basis, D6 or
+    source head is not a re-dispatch of this assignment; the caller refuses it
+    with the duplicate-dispatch refusal and nothing is written.
+    """
+    completion = task.get('completion')
+    evidence = completion.get('evidence') if type(completion) is dict else None
+    if type(evidence) is not dict:
+        return False
+    return (previous.get('read_paths') == read_paths and
+            previous.get('write_paths') == write_paths and
+            previous.get('acceptance') == acceptance and
+            previous.get('egress_basis') == egress_basis and
+            previous.get('selection_source') == selection_source and
+            previous.get('model') == model and
+            previous.get('max_tokens') == max_tokens and
+            previous.get('source_sha') == snapshot.head and
+            completion.get('executor_task_id') == registration.task_id and
+            evidence.get('executor_identity') == registration.trusted_agent_id and
+            evidence.get('root') == registration.root and
+            evidence.get('common_dir') == registration.common_dir and
+            evidence.get('branch') == registration.branch and
+            evidence.get('source_sha') == snapshot.head and
+            task.get('repair_packet') == repair_packet_text)
+
+
 @_serialize_direct_dispatch
 def run_task_opencode_delegate(args, *, store, d6_binding=None):
-    """Claim one PM-bound OpenCode run and capture its real scoped workspace diff."""
+    """Claim one PM-bound OpenCode run and capture its real scoped workspace diff.
+
+    #3328: a Task whose OpenCode developer record is a never-launched
+    ENV_BOOTSTRAP_ stop (see _env_bootstrap_redispatch_record) is dispatched
+    again under the same Task and assignment. The only write is the same-identity
+    DEVELOPER_UNAVAILABLE to DEVELOPER_DISPATCHING change, which the dispatch
+    gate classifies as RECOVERY: it is admitted once per assignment and refused
+    WORKER_RECOVERY_LIMIT_REACHED after that. No new Task, assignment or repair
+    run is made.
+    """
     timeout = _delegate_timeout(args, 'opencode')
     task = store.get(args.task_id)
     previous_developer = task.get('developer')
@@ -6785,7 +6845,9 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
     if (task['state'] != 'PM_RESPONDED' or not task['response'] or
             task['schema_version'] != 2):
         raise LLMToolError('task has no successful PM response')
-    if not reassigning and task['developer'] is not None:
+    recovering = (not reassigning and
+                  _env_bootstrap_redispatch_record(previous_developer, 'opencode'))
+    if not reassigning and task['developer'] is not None and not recovering:
         raise LLMToolError('developer assignment already exists; duplicate dispatch refused')
     if getattr(args, 'context_stdin', False):
         raise LLMToolError('OpenCode reads only its registered task-local file scope')
@@ -6830,6 +6892,17 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         raise LLMToolError('OpenCode task prompt exceeds the supported size')
     _screen_text(prompt, REQUEST_LIMIT)
     model, steps = _opencode_developer_profile()
+    if recovering:
+        packet_text = (None if repair_packet is None else
+                       start_failure.canonical(_validate_repair_packet(repair_packet)))
+        if not _env_bootstrap_redispatch_scope_matches(
+                task, previous_developer, registration, snapshot,
+                read_paths=read_paths, write_paths=write_paths, acceptance=acceptance,
+                egress_basis=egress_basis, selection_source=args.selection_source,
+                model=model, max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
+                repair_packet_text=packet_text):
+            raise LLMToolError(
+                'developer assignment already exists; duplicate dispatch refused')
     if reassignment is not None:
         if shutil.which('opencode') is None:
             raise LLMToolError('DIRECT_REASSIGN_ALTERNATE_UNAVAILABLE')
@@ -6887,8 +6960,28 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         'pm_response': None, 'pm_recommendation': None,
         'pm_usage': None, 'pm_error_code': None,
     }
+    if recovering:
+        # #3328: the same assignment goes back to DISPATCHING with its durable
+        # PREPARED boundary kept, so the gate sees one same-identity
+        # DEVELOPER_UNAVAILABLE -> DEVELOPER_DISPATCHING write (RECOVERY). Only
+        # what describes this launch attempt is refreshed; the assignment id,
+        # session id, scope, callback and completion stay as stored.
+        fresh = developer
+        developer = copy.deepcopy(previous_developer)
+        developer.update(
+            state='DEVELOPER_DISPATCHING', error_code=None,
+            context_sha256=fresh['context_sha256'], input_bytes=fresh['input_bytes'],
+            timeout_seconds=fresh['timeout_seconds'], quota_basis=fresh['quota_basis'])
+        completion = copy.deepcopy(task['completion'])
     try:
-        if reassignment is not None:
+        if recovering:
+            claimed = _delegate_chain_gate(
+                args, store, (registration, snapshot),
+                lambda: store.compare_and_update(
+                    task['task_id'], expected={'developer': previous_developer},
+                    developer=developer))
+            developer = copy.deepcopy(claimed['developer'])
+        elif reassignment is not None:
             claimed = _delegate_chain_gate(
                 args, store, (reassignment.original, snapshot),
                 lambda: direct_reassignment.claim(store, reassignment, developer, completion))
@@ -6909,13 +7002,17 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
             'developer assignment already exists; duplicate dispatch refused') from None
     try:
         expected_developer = copy.deepcopy(store.get(task['task_id'])['developer'])
-        developer.update(state='DEVELOPER_DISPATCHING', provider_type='opencode-cli',
-                         model=model,
-                         max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS)
-        dispatching_record = store.prepare_direct_dispatch(
-            task['task_id'], expected_developer=expected_developer, developer=developer)
-        developer = copy.deepcopy(dispatching_record['developer'])
-        expected_developer = copy.deepcopy(developer)
+        if recovering:
+            # The write above already made it DISPATCHING at PREPARED.
+            developer = copy.deepcopy(expected_developer)
+        else:
+            developer.update(state='DEVELOPER_DISPATCHING', provider_type='opencode-cli',
+                             model=model,
+                             max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS)
+            dispatching_record = store.prepare_direct_dispatch(
+                task['task_id'], expected_developer=expected_developer, developer=developer)
+            developer = copy.deepcopy(dispatching_record['developer'])
+            expected_developer = copy.deepcopy(developer)
 
         def validate_prelaunch_d6_binding():
             current_registration, current_snapshot = task_completion.bind_executor_task(
