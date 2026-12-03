@@ -10650,8 +10650,11 @@ def _claimed_repair_task_ids(records):
             if type(claim) is not dict:
                 return None
             repair_task_id = claim.get('repair_task_id')
-            if type(repair_task_id) is str and repair_task_id:
-                claimed.add(repair_task_id)
+            if type(repair_task_id) is not str or not repair_task_id:
+                # A claim that names no valid repair Task is malformed evidence:
+                # any doubt counts, so nothing is exempted.
+                return None
+            claimed.add(repair_task_id)
     return claimed
 
 
@@ -10798,11 +10801,19 @@ def _check_delegate_repair_cap(args, store, d6_binding=None):
             counted.append(task_id)
             stamps[task_id] = stamp
             newest_assignment = max(newest_assignment, stamp) if newest_assignment else stamp
+    # A review or EC2 repair claim is stored on the reviewed Task, which may sit
+    # on another D6 than the repair it names. The bucket of a run on this D6 is
+    # judged from the claims of the whole store; in doubt, the claims of this
+    # D6's own records stand and the PSC exclusion stays off (claim_records None).
+    store_claim_records = _store_claim_records(store)
+    if store_claim_records is not None:
+        for record in store_claim_records:
+            _collect_ec2_repair_task_ids(record, new_ec2_ids, legacy_ec2_ids)
     _check_repair_limits(args, store, d6_binding, policy, current_task_id, counted,
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=stamps,
                          reviewed_heads=_formal_reviewed_heads(d6_records),
                          records_by_id=records_by_id, all_records=d6_records,
-                         claim_records=lambda: _store_claim_records(store))
+                         claim_records=lambda: store_claim_records)
 
 
 def _formal_reviewed_heads(records):

@@ -492,6 +492,75 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
                 task_submission_cli._check_delegate_repair_cap(self._args(task_id), store)
         self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
+    def test_ec2_claims_stored_on_another_d6_select_the_ec2_bucket_per_d6(self):
+        # A root on ex0 names two new EC2 repair Tasks that run on ex1. The
+        # per-D6 cap on ex1 must see both claims, so the second EC2 repair meets
+        # test_fail_max=1 instead of being checked against repair_max.
+        claims = [
+            {'repair_task_id': 'ec2_a', 'family': 'pr-1-ec2', 'comment_id': None},
+            {'repair_task_id': 'ec2_b', 'family': 'pr-1-ec2', 'comment_id': None},
+        ]
+        records = [
+            _make_run('root', executor_task='ex0', created_at='2026-12-01T00:00:00Z',
+                      review_repair_claims=claims),
+            _make_run('ec2_a', executor_task='ex1', created_at='2026-12-01T01:00:00Z'),
+        ]
+        self._refuses_per_d6(records, 'ec2_b', {'repair_max': 5, 'test_fail_max': 1})
+        # The EC2 limit is the one applied: with room for a second EC2 run it is admitted.
+        with mock.patch.object(task_submission_cli, '_check_repair_rca'), \
+                self._policy_patch({'repair_max': 5, 'test_fail_max': 2}):
+            task_submission_cli._check_delegate_repair_cap(
+                self._args('ec2_b'), _make_store(records))
+        # A legacy EC2 claim stored on another D6 selects the EC2 bucket too.
+        legacy = [dict(claim, family='pr-1') for claim in claims]
+        legacy_records = [
+            _make_run('root', executor_task='ex0', created_at='2026-12-01T00:00:00Z',
+                      review_repair_claims=legacy),
+            _make_run('ec2_a', executor_task='ex1', created_at='2026-12-01T01:00:00Z'),
+        ]
+        self._refuses_per_d6(legacy_records, 'ec2_b', {'repair_max': 5, 'test_fail_max': 1})
+
+    def test_malformed_claim_entry_leaves_a_psc_shaped_run_counted_in_both_caps(self):
+        # A claim without a valid repair_task_id is malformed claim evidence:
+        # any doubt counts, so a PSC-shaped continuation is not exempted.
+        policy = {'repair_max': 1, 'test_fail_max': 5}
+        malformed_claims = {
+            'empty object': {},
+            'no repair task': {'pr': 1, 'comment_id': 1},
+            'empty id': {'repair_task_id': '', 'pr': 1, 'comment_id': 1},
+            'non-string id': {'repair_task_id': 7, 'pr': 1, 'comment_id': 1},
+            'null id': {'repair_task_id': None, 'pr': 1, 'comment_id': 1},
+        }
+        for label, claim in malformed_claims.items():
+            records = [
+                _make_run('root', created_at='2026-12-01T00:00:00Z',
+                          review_repair_claims=[claim]),
+                _psc_run('c1', 'root', '2026-12-01T01:00:00Z'),
+            ]
+            with self.subTest(label):
+                # ROOT and c1 are two counted runs: 1 + repair_max is reached.
+                self._refuses(records, 'c2', policy)
+            # The same shape with a well-formed claim list admits the next run.
+            well_formed = [
+                _make_run('root', created_at='2026-12-01T00:00:00Z',
+                          review_repair_claims=[{'repair_task_id': 'other', 'pr': 1,
+                                                 'comment_id': 1}]),
+                _psc_run('c1', 'root', '2026-12-01T01:00:00Z'),
+            ]
+            with self.subTest(label + ' control'):
+                self._admits(well_formed, 'c2', policy)
+
+        # The current Task is judged by the same rule: a PSC-shaped current Task
+        # is not exempted while a claim in the store is malformed.
+        base = [
+            _make_run('root', created_at='2026-12-01T00:00:00Z',
+                      review_repair_claims=[{'repair_task_id': 'r1', 'pr': 1, 'comment_id': 1},
+                                            {}]),
+            _make_run('r1', created_at='2026-12-01T01:00:00Z'),
+        ]
+        current = _psc_run('p2', 'r1', '2026-12-01T02:00:00Z')
+        self._refuses(base + [current], 'p2', policy)
+
     def test_current_cross_d6_continuation_is_judged_by_the_same_rule(self):
         policy = {'repair_max': 1, 'test_fail_max': 5}
         other_d6 = _make_run('other', executor_task='ex0', created_at='2026-12-01T00:00:00Z')
