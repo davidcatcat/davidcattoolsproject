@@ -40,6 +40,12 @@ def _chain_view(records):
     return {'keys': ['chain-1'], 'members': members}
 
 
+def _make_store(records):
+    store = _Store(count=0)
+    store.records = {r['task_id']: r for r in records}
+    return store
+
+
 class DelegateCapPscOriginalTests(unittest.TestCase):
     def _args(self, task_id, executor_task='ex1'):
         return SimpleNamespace(task_id=task_id, executor_task=executor_task)
@@ -65,7 +71,7 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             _make_run('r4', created_at='2026-12-01T05:00:00Z'),
         ]
         policy = {'repair_max': 5, 'test_fail_max': 5}
-        store = _Store({r['task_id']: r for r in records})
+        store = _make_store(records)
 
         with mock.patch.object(task_submission_cli, '_check_repair_rca'):
             # 5th review repair (r5) must be admitted.
@@ -76,7 +82,7 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
 
             # After r5 runs, 6th review repair (r6) must be refused.
             records_with_r5 = records + [_make_run('r5', created_at='2026-12-01T06:00:00Z')]
-            store_with_r5 = _Store({r['task_id']: r for r in records_with_r5})
+            store_with_r5 = _make_store(records_with_r5)
             with self.assertRaises(LLMToolError) as ctx:
                 task_submission_cli._check_chain_repair_count(
                     self._args('r6'), store_with_r5, None, policy, _chain_view(records_with_r5),
@@ -108,14 +114,14 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             _make_run('r4', continues='r3', created_at='2026-12-01T06:00:00Z'),
         ]
         policy = {'repair_max': 5, 'test_fail_max': 5}
-        store = _Store({r['task_id']: r for r in records})
+        store = _make_store(records)
 
         with mock.patch.object(task_submission_cli, '_check_repair_rca'):
             task_submission_cli._check_chain_repair_count(
                 self._args('r5'), store, None, policy, _chain_view(records),
             )
             records_with_r5 = records + [_make_run('r5', continues='r4', created_at='2026-12-01T07:00:00Z')]
-            store_with_r5 = _Store({r['task_id']: r for r in records_with_r5})
+            store_with_r5 = _make_store(records_with_r5)
             with self.assertRaises(LLMToolError) as ctx:
                 task_submission_cli._check_chain_repair_count(
                     self._args('r6'), store_with_r5, None, policy, _chain_view(records_with_r5),
@@ -143,7 +149,7 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
         ]
         with self.assertRaises(LLMToolError) as ctx:
             task_submission_cli._check_chain_repair_count(
-                self._args('c2'), _Store({r['task_id']: r for r in plain}), None, policy, _chain_view(plain),
+                self._args('c2'), _make_store(plain), None, policy, _chain_view(plain),
             )
         self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
@@ -163,7 +169,7 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
         ]
         with self.assertRaises(LLMToolError) as ctx:
             task_submission_cli._check_chain_repair_count(
-                self._args('c2'), _Store({r['task_id']: r for r in claimed}), None, policy, _chain_view(claimed),
+                self._args('c2'), _make_store(claimed), None, policy, _chain_view(claimed),
             )
         self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
@@ -180,7 +186,7 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
         ]
         with self.assertRaises(LLMToolError) as ctx:
             task_submission_cli._check_chain_repair_count(
-                self._args('c2'), _Store({r['task_id']: r for r in packet}), None, policy, _chain_view(packet),
+                self._args('c2'), _make_store(packet), None, policy, _chain_view(packet),
             )
         self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
@@ -196,7 +202,7 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
         ]
         with self.assertRaises(LLMToolError) as ctx:
             task_submission_cli._check_chain_repair_count(
-                self._args('c2'), _Store({r['task_id']: r for r in malformed}), None, policy, _chain_view(malformed),
+                self._args('c2'), _make_store(malformed), None, policy, _chain_view(malformed),
             )
         self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
@@ -213,7 +219,7 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             _make_run('ec2_1', created_at='2026-12-01T02:00:00Z'),
         ]
         policy = {'repair_max': 5, 'test_fail_max': 1}
-        store = _Store({r['task_id']: r for r in records})
+        store = _make_store(records)
 
         # ec2_2 is named by an EC2 claim and hits test_fail_max=1.
         records_with_ec2_claim = list(records)
@@ -225,7 +231,7 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
                 {'repair_task_id': 'ec2_2', 'family': 'pr-3250-ec2', 'comment_id': None},
             ],
         )
-        store_ec2 = _Store({r['task_id']: r for r in records_with_ec2_claim})
+        store_ec2 = _make_store(records_with_ec2_claim)
         with self.assertRaises(LLMToolError) as ctx:
             task_submission_cli._check_chain_repair_count(
                 self._args('ec2_2'), store_ec2, None, policy, _chain_view(records_with_ec2_claim),
@@ -245,7 +251,7 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             _make_run('r2', continues='r1', created_at='2026-12-01T03:00:00Z'),
         ]
         policy = {'repair_max': 5, 'test_fail_max': 5}
-        store = _Store({r['task_id']: r for r in records})
+        store = _make_store(records)
         with mock.patch.object(task_submission_cli, '_check_repair_rca') as rca_mock:
             task_submission_cli._check_chain_repair_count(
                 self._args('r3'), store, None, policy, _chain_view(records),
