@@ -310,10 +310,25 @@ def _attr_chain(node):
     return [node.id] + attrs[::-1]
 
 
+def _invalidate_names(names, current_imports, aliases):
+    """Mark rebound alias names as non-import bindings in current_imports."""
+    for name in names:
+        if name in aliases:
+            current_imports[name] = {None}
+
+
 def _walk_attr_shadowing(node, shadowed, current_imports, enclosing_imports,
-                         aliases, module, package, shadowed_reads,
-                         unshadowed_reads):
+                         enclosing_non_imports, aliases, module, package,
+                         shadowed_reads, unshadowed_reads):
     """Classify attribute reads on imported aliases as shadowed or unshadowed."""
+    def recur(child, child_shadowed=shadowed, child_imports=current_imports,
+              child_enc_imports=enclosing_imports,
+              child_enc_non_imports=enclosing_non_imports):
+        _walk_attr_shadowing(
+            child, child_shadowed, child_imports, child_enc_imports,
+            child_enc_non_imports, aliases, module, package,
+            shadowed_reads, unshadowed_reads)
+
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         for name, target in _node_import_bindings(node, module, package):
             current_imports[name] = {target}
@@ -332,47 +347,83 @@ def _walk_attr_shadowing(node, shadowed, current_imports, enclosing_imports,
                     target_reads = (unshadowed_reads if base == single_base
                                     else shadowed_reads)
                     target_reads.add((used_module, attr_name))
+    if isinstance(node, ast.Assign):
+        recur(node.value)
+        bound = set()
+        for target in node.targets:
+            recur(target)
+            _collect_target_names(target, bound)
+        _invalidate_names(bound, current_imports, aliases)
+        return
+    if isinstance(node, ast.AnnAssign):
+        recur(node.annotation)
+        if node.value is not None:
+            recur(node.value)
+        recur(node.target)
+        if node.value is not None:
+            bound = set()
+            _collect_target_names(node.target, bound)
+            _invalidate_names(bound, current_imports, aliases)
+        return
+    if isinstance(node, ast.AugAssign):
+        recur(node.target)
+        recur(node.value)
+        bound = set()
+        _collect_target_names(node.target, bound)
+        _invalidate_names(bound, current_imports, aliases)
+        return
+    if isinstance(node, ast.NamedExpr):
+        recur(node.value)
+        bound = set()
+        _collect_target_names(node.target, bound)
+        _invalidate_names(bound, current_imports, aliases)
+        return
+    if isinstance(node, ast.Delete):
+        bound = set()
+        for target in node.targets:
+            recur(target)
+            _collect_target_names(target, bound)
+        _invalidate_names(bound, current_imports, aliases)
+        return
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        for item in node.items:
+            recur(item.context_expr)
+            if item.optional_vars is not None:
+                recur(item.optional_vars)
+                bound = set()
+                _collect_target_names(item.optional_vars, bound)
+                _invalidate_names(bound, current_imports, aliases)
+        for stmt in node.body:
+            recur(stmt)
+        return
     if isinstance(node, ast.If):
-        _walk_attr_shadowing(node.test, shadowed, current_imports,
-                             enclosing_imports, aliases, module, package,
-                             shadowed_reads, unshadowed_reads)
+        recur(node.test)
         before = _copy_import_map(current_imports)
         body_imports = _copy_import_map(before)
         for stmt in node.body:
-            _walk_attr_shadowing(stmt, shadowed, body_imports,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(stmt, child_imports=body_imports)
         else_imports = _copy_import_map(before)
         for stmt in node.orelse:
-            _walk_attr_shadowing(stmt, shadowed, else_imports,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(stmt, child_imports=else_imports)
         current_imports.clear()
         current_imports.update(_merge_import_maps(body_imports, else_imports))
         return
     if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+        bound = set()
         if isinstance(node, ast.While):
-            _walk_attr_shadowing(node.test, shadowed, current_imports,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(node.test)
         else:
-            _walk_attr_shadowing(node.iter, shadowed, current_imports,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
-            _walk_attr_shadowing(node.target, shadowed, current_imports,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(node.iter)
+            recur(node.target)
+            _collect_target_names(node.target, bound)
         before = _copy_import_map(current_imports)
         body_imports = _copy_import_map(before)
+        _invalidate_names(bound, body_imports, aliases)
         for stmt in node.body:
-            _walk_attr_shadowing(stmt, shadowed, body_imports,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(stmt, child_imports=body_imports)
         else_imports = _copy_import_map(before)
         for stmt in node.orelse:
-            _walk_attr_shadowing(stmt, shadowed, else_imports,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(stmt, child_imports=else_imports)
         current_imports.clear()
         current_imports.update(
             _merge_import_maps(before, body_imports, else_imports))
@@ -381,135 +432,119 @@ def _walk_attr_shadowing(node, shadowed, current_imports, enclosing_imports,
         before = _copy_import_map(current_imports)
         body_imports = _copy_import_map(before)
         for stmt in node.body:
-            _walk_attr_shadowing(stmt, shadowed, body_imports,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(stmt, child_imports=body_imports)
         handler_maps = []
         for handler in node.handlers:
             if handler.type is not None:
-                _walk_attr_shadowing(handler.type, shadowed, before,
-                                     enclosing_imports, aliases, module,
-                                     package, shadowed_reads, unshadowed_reads)
+                recur(handler.type, child_imports=before)
             h_imports = _merge_import_maps(before, body_imports)
+            if handler.name:
+                _invalidate_names([handler.name], h_imports, aliases)
             for stmt in handler.body:
-                _walk_attr_shadowing(stmt, shadowed, h_imports,
-                                     enclosing_imports, aliases, module,
-                                     package, shadowed_reads, unshadowed_reads)
+                recur(stmt, child_imports=h_imports)
             handler_maps.append(h_imports)
         else_imports = _copy_import_map(body_imports)
         for stmt in node.orelse:
-            _walk_attr_shadowing(stmt, shadowed, else_imports,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(stmt, child_imports=else_imports)
         merged = _merge_import_maps(
             else_imports if node.orelse else body_imports, *handler_maps)
         for stmt in node.finalbody:
-            _walk_attr_shadowing(stmt, shadowed, merged,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(stmt, child_imports=merged)
         current_imports.clear()
         current_imports.update(merged)
         return
     if _MATCH is not None and isinstance(node, _MATCH):
-        _walk_attr_shadowing(node.subject, shadowed, current_imports,
-                             enclosing_imports, aliases, module, package,
-                             shadowed_reads, unshadowed_reads)
+        recur(node.subject)
         before = _copy_import_map(current_imports)
         case_maps = [before]
         for case in node.cases:
             c_imports = _copy_import_map(before)
+            bound = set()
+            _collect_pattern_names(case.pattern, bound)
+            _invalidate_names(bound, c_imports, aliases)
             if case.guard is not None:
-                _walk_attr_shadowing(case.guard, shadowed, c_imports,
-                                     enclosing_imports, aliases, module,
-                                     package, shadowed_reads, unshadowed_reads)
+                recur(case.guard, child_imports=c_imports)
             for stmt in case.body:
-                _walk_attr_shadowing(stmt, shadowed, c_imports,
-                                     enclosing_imports, aliases, module,
-                                     package, shadowed_reads, unshadowed_reads)
+                recur(stmt, child_imports=c_imports)
             case_maps.append(c_imports)
         current_imports.clear()
         current_imports.update(_merge_import_maps(*case_maps))
         return
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         for child in node.decorator_list:
-            _walk_attr_shadowing(child, shadowed, current_imports,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(child)
         if node.returns is not None:
-            _walk_attr_shadowing(node.returns, shadowed, current_imports,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(node.returns)
         for child in (*node.args.defaults, *node.args.kw_defaults):
             if child is not None:
-                _walk_attr_shadowing(child, shadowed, current_imports,
-                                     enclosing_imports, aliases, module,
-                                     package, shadowed_reads, unshadowed_reads)
-        inner = shadowed | _arg_names(node.args) | _scope_bindings(node.body)
+                recur(child)
+        arg_names = _arg_names(node.args)
+        local_non_imports = _scope_bindings(node.body)
         local_imports = _scope_import_bindings(node.body, module, package)
+        inner = ((shadowed | enclosing_non_imports | arg_names
+                  | local_non_imports) - set(local_imports))
         body_imports = {k: set(v) for k, v in enclosing_imports.items()
                         if k not in local_imports}
-        inner_enclosing = dict(enclosing_imports)
-        inner_enclosing.update(local_imports)
+        _invalidate_names(arg_names & set(local_imports), body_imports,
+                          aliases)
+        inner_enc_imports = dict(enclosing_imports)
+        inner_enc_imports.update(local_imports)
+        inner_enc_non_imports = enclosing_non_imports | local_non_imports
         for stmt in node.body:
-            _walk_attr_shadowing(stmt, inner, body_imports, inner_enclosing,
-                                 aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(stmt, child_shadowed=inner, child_imports=body_imports,
+                  child_enc_imports=inner_enc_imports,
+                  child_enc_non_imports=inner_enc_non_imports)
+        _invalidate_names([node.name], current_imports, aliases)
         return
     if isinstance(node, ast.Lambda):
         for child in (*node.args.defaults, *node.args.kw_defaults):
             if child is not None:
-                _walk_attr_shadowing(child, shadowed, current_imports,
-                                     enclosing_imports, aliases, module,
-                                     package, shadowed_reads, unshadowed_reads)
-        inner = shadowed | _arg_names(node.args) | _scope_bindings([node.body])
-        _walk_attr_shadowing(node.body, inner, enclosing_imports,
-                             enclosing_imports, aliases, module, package,
-                             shadowed_reads, unshadowed_reads)
+                recur(child)
+        inner = (shadowed | enclosing_non_imports | _arg_names(node.args)
+                 | _scope_bindings([node.body]))
+        recur(node.body, child_shadowed=inner,
+              child_imports=_copy_import_map(enclosing_imports))
         return
     if isinstance(node, ast.ClassDef):
         for child in (*node.decorator_list, *node.bases):
-            _walk_attr_shadowing(child, shadowed, current_imports,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(child)
         for kw in node.keywords:
-            _walk_attr_shadowing(kw.value, shadowed, current_imports,
-                                 enclosing_imports, aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
-        inner = shadowed | _scope_bindings(node.body)
+            recur(kw.value)
+        local_non_imports = _scope_bindings(node.body)
         local_imports = _scope_import_bindings(node.body, module, package)
+        inner = ((shadowed | enclosing_non_imports | local_non_imports)
+                 - set(local_imports))
         body_imports = {k: set(v) for k, v in enclosing_imports.items()
                         if k not in local_imports}
-        inner_enclosing = dict(enclosing_imports)
-        inner_enclosing.update(local_imports)
+        inner_enc_imports = dict(enclosing_imports)
+        inner_enc_imports.update(local_imports)
+        inner_enc_non_imports = enclosing_non_imports | local_non_imports
         for stmt in node.body:
-            _walk_attr_shadowing(stmt, inner, body_imports, inner_enclosing,
-                                 aliases, module, package,
-                                 shadowed_reads, unshadowed_reads)
+            recur(stmt, child_shadowed=inner, child_imports=body_imports,
+                  child_enc_imports=inner_enc_imports,
+                  child_enc_non_imports=inner_enc_non_imports)
+        _invalidate_names([node.name], current_imports, aliases)
         return
     if isinstance(node, _COMP_NODES):
-        _walk_attr_shadowing(node.generators[0].iter, shadowed, current_imports,
-                             enclosing_imports, aliases, module, package,
-                             shadowed_reads, unshadowed_reads)
+        recur(node.generators[0].iter)
         comp_bindings = set()
         for gen in node.generators:
             _collect_target_names(gen.target, comp_bindings)
         inner = shadowed | comp_bindings
+        comp_imports = current_imports
+        if isinstance(node, ast.GeneratorExp):
+            inner = inner | enclosing_non_imports
+            comp_imports = _copy_import_map(enclosing_imports)
         for child in ast.iter_child_nodes(node):
             if child is node.generators[0]:
                 for if_node in child.ifs:
-                    _walk_attr_shadowing(if_node, inner, current_imports,
-                                         enclosing_imports, aliases, module,
-                                         package, shadowed_reads,
-                                         unshadowed_reads)
+                    recur(if_node, child_shadowed=inner,
+                          child_imports=comp_imports)
             else:
-                _walk_attr_shadowing(child, inner, current_imports,
-                                     enclosing_imports, aliases, module,
-                                     package, shadowed_reads, unshadowed_reads)
+                recur(child, child_shadowed=inner, child_imports=comp_imports)
         return
     for child in ast.iter_child_nodes(node):
-        _walk_attr_shadowing(child, shadowed, current_imports,
-                             enclosing_imports, aliases, module, package,
-                             shadowed_reads, unshadowed_reads)
+        recur(child)
 
 
 def _from_imported_match(tree, module, name):
@@ -534,13 +569,14 @@ def _filter_shadowed_alias_reads(tree, path, used):
     if not aliases:
         return used
     module, package = module_name(path), is_package(path)
-    module_shadowed = _scope_bindings(tree.body)
+    module_non_imports = _scope_bindings(tree.body)
     module_all_imports = _scope_import_bindings(tree.body, module, package)
     current_imports = {}
     shadowed_reads, unshadowed_reads = set(), set()
     for stmt in tree.body:
-        _walk_attr_shadowing(stmt, module_shadowed, current_imports,
-                             module_all_imports, aliases, module, package,
+        _walk_attr_shadowing(stmt, set(), current_imports,
+                             module_all_imports, module_non_imports,
+                             aliases, module, package,
                              shadowed_reads, unshadowed_reads)
     if not shadowed_reads:
         return used

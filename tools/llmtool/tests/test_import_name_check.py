@@ -358,6 +358,79 @@ class ShadowedAliasTest(unittest.TestCase):
             ('tools/llmtool/llmtool/importer.py', 'llmtool.target', 'gone'),
         ])
 
+    def test_read_before_later_assignment_is_reported(self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'kept = 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target as t\n'
+                'x = t.gone\n'
+                't = object()\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [
+            ('tools/llmtool/llmtool/importer.py', 'llmtool.target', 'gone'),
+        ])
+
+    def test_read_on_reassignment_rhs_is_reported(self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'kept = 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target as t\n'
+                't = t.gone\n'
+                'y = t.local_only\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [
+            ('tools/llmtool/llmtool/importer.py', 'llmtool.target', 'gone'),
+        ])
+
+    def test_reimport_after_reassignment_restores_attribution(self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'kept = 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target as t\n'
+                't = object()\n'
+                'x = t.local_only\n'
+                'import llmtool.target as t\n'
+                'y = t.also_gone\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [
+            ('tools/llmtool/llmtool/importer.py', 'llmtool.target',
+             'also_gone'),
+        ])
+
+    def test_conditional_reassignment_preserves_earlier_read_and_suppresses_after(
+            self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'kept = 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target as t\n'
+                'x = t.gone\n'
+                'if True:\n'
+                '    t = object()\n'
+                'y = t.local_only\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [
+            ('tools/llmtool/llmtool/importer.py', 'llmtool.target', 'gone'),
+        ])
+
+    def test_deferred_function_read_suppressed_when_module_alias_reassigned_later(
+            self):
+        files = {
+            'tools/llmtool/llmtool/target.py': 'kept = 1\n',
+            'tools/llmtool/llmtool/importer.py': (
+                'import llmtool.target as t\n\n'
+                'def f():\n'
+                '    return t.local_only\n\n'
+                'class LocalObj:\n'
+                '    local_only = 1\n\n'
+                't = LocalObj()\n'
+            ),
+        }
+        self.assertEqual(check_import_names(files)['findings'], [])
+
 
 class UnparsableImporterTest(unittest.TestCase):
     def test_unparsable_importer_is_listed_not_reported(self):
