@@ -17,6 +17,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import d6_inventory as inventory  # noqa: E402
 import d6_worktree_lifecycle as lifecycle  # noqa: E402
+from llmtool.errors import LLMToolError  # noqa: E402
 from llmtool.task_store import TaskStore  # noqa: E402
 
 
@@ -32,13 +33,16 @@ def _git(cwd, *args, env=None):
 
 
 class _FakeTaskStore:
-    def __init__(self, records):
+    def __init__(self, records, *, errors=None):
         self._records = dict(records)
+        self._errors = dict(errors or {})
 
     def task_ids(self):
-        return sorted(self._records)
+        return sorted(set(self._records) | set(self._errors))
 
     def get(self, task_id):
+        if task_id in self._errors:
+            raise self._errors[task_id]
         return dict(self._records[task_id])
 
 
@@ -379,6 +383,91 @@ class D6InventoryTests(unittest.TestCase):
         self.assertFalse(any(args and args[0] == "fetch" for args in git_calls))
         self.assertEqual(record_path.read_bytes(), before_bytes)
         self.assertEqual(_git(self.source, "show-ref"), before_refs)
+
+    def test_failed_task_is_terminal_and_completion_reviewer_binds_d6(self):
+        self._create_d6("d6-failed-own", commits=1, commit_epoch=1700000000)
+        self._create_d6("d6-comp-reviewer", reviewer=True, commits=1,
+                        commit_epoch=1700000000)
+        fake_store = _FakeTaskStore({
+            "0" * 31 + "4": {
+                "task_id": "0" * 31 + "4",
+                "state": "PM_RESPONSE_REJECTED",
+                "developer": {"executor_task_id": "d6-failed-own"},
+            },
+            "0" * 31 + "5": {
+                "task_id": "0" * 31 + "5",
+                "state": "PM_PENDING",
+                "completion": {"reviewer_task_id": "d6-comp-reviewer"},
+            },
+        })
+
+        with patch.dict(os.environ, {"LLMTOOL_D6_TESTING": "1"}), \
+                patch.object(lifecycle, "_process_cwds",
+                             return_value=[("1", "/")]):
+            report = inventory.collect_inventory(
+                canonical_root=self.source,
+                workspace_root=self.tasks,
+                store=fake_store,
+                now=1700000600,
+            )
+
+        self.assertEqual(report["task_scan_errors"], [])
+        by_id = {item["d6_id"]: item for item in report["d6s"]}
+
+        failed_d6 = by_id["d6-failed-own"]
+        self.assertEqual(failed_d6["task_category"], "terminal")
+        self.assertEqual(
+            failed_d6["bound_tasks"],
+            [{"task_id": "0" * 31 + "4", "state": "FAILED"}],
+        )
+
+        comp_rev = by_id["d6-comp-reviewer"]
+        self.assertEqual(comp_rev["task_category"], "open")
+        self.assertEqual(
+            comp_rev["bound_tasks"],
+            [{"task_id": "0" * 31 + "5", "state": "RUNNING"}],
+        )
+
+        self.assertEqual(report["summary"]["terminal"]["own_commits"], 1)
+        self.assertEqual(report["summary"]["open"]["own_commits"], 1)
+
+    def test_task_scan_error_reports_error_and_marks_unmatched_d6_unknown(self):
+        self._create_d6("d6-open", commits=1, commit_epoch=1700000000)
+        self._create_d6("d6-unmatched", commits=0)
+        corrupt_id = "0" * 31 + "6"
+        fake_store = _FakeTaskStore(
+            {
+                "0" * 31 + "1": {
+                    "task_id": "0" * 31 + "1",
+                    "state": "PM_PENDING",
+                    "developer": {"executor_task_id": "d6-open"},
+                },
+            },
+            errors={corrupt_id: LLMToolError("TASK_STORE_INVALID")},
+        )
+
+        with patch.dict(os.environ, {"LLMTOOL_D6_TESTING": "1"}), \
+                patch.object(lifecycle, "_process_cwds",
+                             return_value=[("1", "/")]):
+            report = inventory.collect_inventory(
+                canonical_root=self.source,
+                workspace_root=self.tasks,
+                store=fake_store,
+                now=1700000600,
+            )
+
+        self.assertEqual(
+            report["task_scan_errors"],
+            [{"task_id": corrupt_id, "error": "TASK_STORE_INVALID"}],
+        )
+        by_id = {item["d6_id"]: item for item in report["d6s"]}
+        self.assertEqual(by_id["d6-open"]["task_category"], "open")
+        self.assertEqual(by_id["d6-unmatched"]["task_category"], "unknown")
+        self.assertEqual(report["summary"]["no_task"]["on_main"], 0)
+        self.assertEqual(report["summary"]["unknown"]["on_main"], 1)
+        summary_text = inventory.format_summary(report)
+        self.assertIn("unknown", summary_text)
+        self.assertIn("Task scan errors: 1", summary_text)
 
 
 if __name__ == "__main__":

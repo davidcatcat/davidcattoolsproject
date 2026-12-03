@@ -36,7 +36,7 @@ except ImportError:
     from llmtool.task_store import TaskStore
 
 
-TERMINAL_TASK_STATES = frozenset(("COMPLETED", "ABANDONED"))
+TERMINAL_TASK_STATES = frozenset(("COMPLETED", "ABANDONED", "FAILED"))
 TASK_CATEGORIES = ("open", "terminal", "no_task")
 WORK_CATEGORIES = ("on_main", "own_commits", "dirty")
 
@@ -44,6 +44,11 @@ WORK_CATEGORIES = ("on_main", "own_commits", "dirty")
 def _bound_d6_ids(record):
     """Return every D6 identifier referenced by one Task record."""
     ids = set(TaskStore._d6_named_ids(record))
+    completion = record.get("completion")
+    if type(completion) is dict:
+        reviewer_task_id = completion.get("reviewer_task_id")
+        if type(reviewer_task_id) is str and reviewer_task_id:
+            ids.add(reviewer_task_id)
     claim = record.get("review_dispatch_claim")
     claims = [claim] if type(claim) is dict else claim if type(claim) is list else []
     for item in claims:
@@ -65,10 +70,23 @@ def _bound_d6_ids(record):
 def _scan_task_bindings(store):
     """Map D6 task_id -> sorted list of {task_id, state} from TaskStore."""
     bindings = {}
-    for task_id in store.task_ids():
+    scan_errors = []
+    try:
+        task_ids = store.task_ids()
+    except LLMToolError as exc:
+        scan_errors.append({
+            "task_id": None,
+            "error": getattr(exc, "code", None) or str(exc),
+        })
+        return bindings, scan_errors
+    for task_id in task_ids:
         try:
             record = store.get(task_id)
-        except LLMToolError:
+        except LLMToolError as exc:
+            scan_errors.append({
+                "task_id": task_id,
+                "error": getattr(exc, "code", None) or str(exc),
+            })
             continue
         state = derive_state(record)
         for d6_id in _bound_d6_ids(record):
@@ -78,7 +96,7 @@ def _scan_task_bindings(store):
             })
     for items in bindings.values():
         items.sort(key=lambda item: item["task_id"])
-    return bindings
+    return bindings, scan_errors
 
 
 def _directory_bytes(root):
@@ -177,11 +195,11 @@ def _git_metrics(root, now):
     }
 
 
-def _task_category(bound_tasks):
+def _task_category(bound_tasks, *, has_scan_errors=False):
     if not bound_tasks:
-        return "no_task"
+        return "unknown" if has_scan_errors else "no_task"
     if all(item["state"] in TERMINAL_TASK_STATES for item in bound_tasks):
-        return "terminal"
+        return "unknown" if has_scan_errors else "terminal"
     return "open"
 
 
@@ -258,14 +276,16 @@ def collect_inventory(*, canonical_root, workspace_root=None, store=None, now=No
     lifecycle._safe_dir(registry, mode=0o700, uid=os.getuid())
 
     store = TaskStore() if store is None else store
-    task_bindings = _scan_task_bindings(store)
+    task_bindings, task_scan_errors = _scan_task_bindings(store)
+    has_scan_errors = bool(task_scan_errors)
     now_epoch = time.time() if now is None else now
 
     summary = {
         task_cat: {work_cat: 0 for work_cat in WORK_CATEGORIES}
         for task_cat in TASK_CATEGORIES
     }
-    unknown_work_counts = {task_cat: 0 for task_cat in TASK_CATEGORIES}
+    unknown_task_row = {work_cat: 0 for work_cat in WORK_CATEGORIES}
+    unknown_work_counts = {task_cat: 0 for task_cat in (*TASK_CATEGORIES, "unknown")}
     d6s = []
 
     for record_path in sorted(registry.glob("*.json")):
@@ -274,7 +294,7 @@ def collect_inventory(*, canonical_root, workspace_root=None, store=None, now=No
             record = lifecycle._read_registry_record(record_path)
         except lifecycle.LifecycleError as exc:
             bound_tasks = task_bindings.get(d6_id, [])
-            task_cat = _task_category(bound_tasks)
+            task_cat = _task_category(bound_tasks, has_scan_errors=has_scan_errors)
             unknown_work_counts[task_cat] += 1
             d6s.append({
                 "d6_id": d6_id,
@@ -336,11 +356,12 @@ def collect_inventory(*, canonical_root, workspace_root=None, store=None, now=No
             record.get("branch") if type(record.get("branch")) is str else None
         )
         bound_tasks = task_bindings.get(d6_id, [])
-        task_cat = _task_category(bound_tasks)
+        task_cat = _task_category(bound_tasks, has_scan_errors=has_scan_errors)
         work_cat = _work_category(exists, metrics)
 
         if work_cat in WORK_CATEGORIES:
-            summary[task_cat][work_cat] += 1
+            target_row = unknown_task_row if task_cat == "unknown" else summary[task_cat]
+            target_row[work_cat] += 1
         else:
             unknown_work_counts[task_cat] += 1
 
@@ -372,14 +393,17 @@ def collect_inventory(*, canonical_root, workspace_root=None, store=None, now=No
             "retire_reasons": retire_reasons,
         })
 
+    if any(unknown_task_row.values()) or unknown_work_counts["unknown"] > 0:
+        summary["unknown"] = unknown_task_row
     if any(unknown_work_counts.values()):
-        for task_cat in TASK_CATEGORIES:
+        for task_cat in summary:
             summary[task_cat]["unknown"] = unknown_work_counts[task_cat]
 
     return {
         "canonical_root": str(canonical_root),
         "workspace_root": str(workspace_root),
         "total": len(d6s),
+        "task_scan_errors": task_scan_errors,
         "summary": summary,
         "d6s": d6s,
     }
@@ -388,7 +412,8 @@ def collect_inventory(*, canonical_root, workspace_root=None, store=None, now=No
 def format_summary(report):
     """Format the Task-category x work-category count matrix."""
     summary = report["summary"]
-    has_unknown = any("unknown" in summary[t] for t in TASK_CATEGORIES)
+    task_rows = list(TASK_CATEGORIES) + (["unknown"] if "unknown" in summary else [])
+    has_unknown = any("unknown" in summary[t] for t in task_rows)
     cols = list(WORK_CATEGORIES) + (["unknown"] if has_unknown else [])
     labels = {
         "open": "open",
@@ -401,12 +426,15 @@ def format_summary(report):
     }
     header = f"{'Task \\ Work':<12}" + "".join(f"{labels[c]:>13}" for c in cols)
     lines = [header, "-" * len(header)]
-    for task_cat in TASK_CATEGORIES:
+    for task_cat in task_rows:
         row = f"{labels[task_cat]:<12}" + "".join(
             f"{summary[task_cat].get(c, 0):>13}" for c in cols
         )
         lines.append(row)
     lines.append(f"Total D6s: {report['total']}")
+    scan_errors = report.get("task_scan_errors") or []
+    if scan_errors:
+        lines.append(f"Task scan errors: {len(scan_errors)}")
     return "\n".join(lines)
 
 
