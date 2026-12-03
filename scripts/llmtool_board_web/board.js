@@ -60,6 +60,26 @@
       head.appendChild(el("span", null, c.title));
       var count = el("span", "count", "0");
       head.appendChild(count);
+      if (c.key === "done") {
+        // Folding only hides finished cards on this page; nothing is changed.
+        var fold = el("button", "fold");
+        fold.type = "button";
+        var setFold = function (on) {
+          col.classList.toggle("folded", on);
+          fold.textContent = on ? "▸" : "▾";
+          fold.title = on ? "展開已完成" : "折疊已完成";
+          fold.setAttribute("aria-expanded", on ? "false" : "true");
+        };
+        var folded = false;
+        try { folded = localStorage.getItem("llmtool-board-done-folded") === "1"; } catch (e) { folded = false; }
+        setFold(folded);
+        fold.addEventListener("click", function () {
+          folded = !folded;
+          setFold(folded);
+          try { localStorage.setItem("llmtool-board-done-folded", folded ? "1" : "0"); } catch (e) { /* none */ }
+        });
+        head.insertBefore(fold, head.firstChild);
+      }
       var list = el("div", "col-cards");
       col.appendChild(head);
       col.appendChild(list);
@@ -191,7 +211,14 @@
         if (list.children[i] !== n) list.insertBefore(n, list.children[i] || null);
       });
       var visible = perCol[k].filter(function (n) { return !n.classList.contains("hidden"); }).length;
-      cols[k].count.textContent = visible;
+      var count = cols[k].count;
+      // A newly finished card bumps the 已完成 count, seen even when folded.
+      if (k === "done" && !first && visible > Number(count.textContent)) {
+        count.classList.remove("bump");
+        void count.offsetWidth;
+        count.classList.add("bump");
+      }
+      count.textContent = visible;
     });
     lane.hidden = perCol.blocked.length === 0;
     // FLIP: animate from the old position to the new one.
