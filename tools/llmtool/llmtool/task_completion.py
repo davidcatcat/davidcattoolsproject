@@ -36,6 +36,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
+from . import ci_profile
 from . import github_identity
 from . import repair_policy
 from . import source_freshness
@@ -70,7 +71,7 @@ _TEST_OUTPUT_LIMIT = 256 * 1024
 # ``_ci_trust``). The Mac check name is the code check the Linux-only path
 # excludes, and ``_GITHUB_ACTIONS_APP_ID`` stays the fixed pin the trust
 # value ``github_actions_app_id`` must equal (the trust schema pins it too).
-_MAC_CHECK = 'check (macOS 3.13)'
+_MAC_CHECK = ci_profile.default_profile().macos_check
 _GITHUB_ACTIONS_APP_ID = 15368
 _D6_EVIDENCE_STATES = frozenset(('ACTIVE', 'REVIEW_PENDING', 'REPAIR'))
 # A GitHub-hosted job reports this runner group; self-hosted groups never do.
