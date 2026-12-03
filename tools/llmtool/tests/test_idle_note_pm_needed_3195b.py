@@ -249,7 +249,9 @@ class ExistingRulesTests(_Case):
         self.assertIs(self._shown()['valid'], False)
 
     def test_a_route_that_is_not_idle_is_refused_as_before(self):
-        self._observation(CODEX, 'quota', 'FAIL')
+        # A quota failure never excuses the codex route (no quota layer is kept
+        # for it), so the route is made not idle by an Owner policy pause.
+        self.policy = {CODEX: 'OWNER_PAUSED'}
         self.assertRefused(NOT_IDLE)
 
     def test_a_run_without_an_identity_is_refused_as_before(self):
