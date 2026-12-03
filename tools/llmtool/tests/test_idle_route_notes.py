@@ -84,6 +84,11 @@ class _NotesCase(fixture._Case):
             developer['created_at'] = created_at
         self._write_developer(task_id, developer)
         self._end(task_id, self._dispatch(task_id, developer))
+        # #3195 child B: an ended run left as it is needs the PM, and a route with
+        # such a Task cannot be noted. An abandoned Task is finished: it needs no
+        # one, and its run still counts toward the route's finished-run identity.
+        self.store.abandon(task_id, pm_session_id='pm-' + self.other_session,
+                           reason='Synthetic abandonment')
         return task_id
 
     def _wait(self, *steps, timeout=12, store=None):
@@ -302,8 +307,11 @@ class ValidityTests(_NotesCase):
         return note['valid']
 
     def _identified_record(self):
+        # #3195 child B: an unavailable run needs the PM and would refuse the note.
+        # A responded run with no published PR has the automatic next step PUBLISH;
+        # it is a finished run with the same identity fields.
         return self._raw_record({
-            'provider_profile': 'codex', 'state': 'DEVELOPER_UNAVAILABLE',
+            'provider_profile': 'codex', 'state': 'DEVELOPER_RESPONDED',
             'assignment_id': uuid.uuid4().hex, 'created_at': '2026-11-01T00:00:00Z'})
 
     def _audit(self, path, decision):
