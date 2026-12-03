@@ -1378,8 +1378,9 @@ def _ci_failure_overlap_status(run, record, number, github_get, *,
 
 
 # #3319: a counted test repair that did not change the same failing test
-# modules, none of which the Task may write, cannot be repaired again. The next
-# identical failure stops advance for a PM spec correction or a split child.
+# modules, none of which the Task may write, cannot be repaired again. The first
+# such failure still opens the counted repair; the next failure with the same
+# module set stops advance for a PM spec correction or a split child.
 SAME_OUT_OF_WRITE_FAILURE_STOP = 'SAME_OUT_OF_WRITE_FAILURE_STOP'
 _SAME_OUT_OF_WRITE_NEXT_STEP = (
     'a PM_SPEC_CORRECTION or a split child that adds the failing test modules '
