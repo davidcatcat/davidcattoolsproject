@@ -49,7 +49,7 @@ ATTACH_GRACE = 30.0                  # a session no page attached to by then is 
 IDLE_EXIT = 60.0                     # the host exits after this long without sessions
 MAX_SESSIONS = 16
 TITLE_MAX = 40
-FRAME_MAX = 1 << 20
+FRAME_MAX = 4 << 20                  # upper bound for one frame either way
 REQUEST_MAX = 4096
 
 
