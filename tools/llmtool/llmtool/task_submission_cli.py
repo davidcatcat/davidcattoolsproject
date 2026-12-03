@@ -948,9 +948,19 @@ def add_task_submission_parsers(actions):
     merge_closure = actions.add_parser(
         'merge-closure',
         help='Mark the Tasks whose work went into an already merged Task COMPLETED')
-    merge_closure.add_argument('task_id', metavar='ID', help='existing durable merged Task ID')
+    merge_closure.add_argument('task_id', metavar='ID', nargs='?', default=None,
+                               help='existing durable merged Task ID (omit with --backfill)')
     merge_closure.add_argument('--pm-session', required=True,
                                help='native PM session UUID (or stored pm- session ID)')
+    # #3364: the bounded backfill over every merged Task of the PM session.
+    merge_closure.add_argument('--backfill', action='store_true', default=False,
+                               help=('close the related Tasks of every merged Task of the PM '
+                                     'session that still has some; takes no Task ID'))
+    merge_closure.add_argument('--dry-run', action='store_true', default=False,
+                               help='with --backfill: list the selection, write nothing')
+    merge_closure.add_argument('--max-tasks', type=int, default=None, metavar='N',
+                               help=('with --backfill: lower the number of merged Tasks per run '
+                                     f'(1-{MERGE_CLOSURE_BACKFILL_MAX})'))
     submit =actions.add_parser('submit', help='Submit a development request to an explicit PM provider profile')
     submit.add_argument('--provider', required=True, help='configured PM provider profile; no implicit default')
     submit.add_argument('--issue', type=int,
@@ -1659,6 +1669,9 @@ def lineage_close_cause(exc):
 # marked (TaskStore field merged_into) so derive_state reads them COMPLETED.
 MERGE_CLOSURE_FAILED = 'MERGE_CLOSURE_FAILED'
 MERGE_CLOSURE_MAX_TASKS = 64
+# #3364: the most merged Tasks one backfill run closes; --max-tasks only lowers it.
+MERGE_CLOSURE_BACKFILL_MAX = 50
+MERGE_CLOSURE_ARGS_INVALID = 'MERGE_CLOSURE_ARGS_INVALID'
 
 
 def merged_pr_proof(record):
@@ -1846,6 +1859,76 @@ def mark_merge_closure(store, task_id, record, pr):
     return outcome
 
 
+def _merge_closure_backfill_select(store, pm_session, limit):
+    """([(task_id, record, pr)], more): the merged Tasks a backfill closes, oldest ID first.
+
+    A Task is selected only when the single-Task command would not refuse it
+    (same PM session, not abandoned, own merge proof) and it is due for closure
+    and some related Task is still markable. Reads only; at most limit are
+    returned, and more is True when another one was found beyond the limit.
+    """
+    selected, unreadable = [], 0
+    for task_id in store.task_ids():
+        record, bad = _merge_closure_read(store, task_id)
+        if record is None:
+            unreadable += 1 if bad else 0
+            continue
+        if record.get('pm_session_id') != pm_session or record.get('abandonment') is not None:
+            continue
+        pr = merged_pr_proof(record)
+        if pr is None or not merge_closure_due(record):
+            continue
+        related, _doubt = _merge_closure_related(store, record, pr)
+        if not any(_merge_closure_markable(item) for item in related):
+            continue
+        if len(selected) >= limit:
+            return selected, True, unreadable
+        selected.append((task_id, record, pr))
+    return selected, False, unreadable
+
+
+def merge_closure_backfill(store, pm_session, *, limit=MERGE_CLOSURE_BACKFILL_MAX, dry_run=False):
+    """#3364: close the related Tasks of every merged Task of the PM session, one at a time.
+
+    Reads the local store only (no GitHub call, no fresh source) and runs
+    mark_merge_closure per selected merged Task, so each Task's cap on related
+    Tasks and its idempotence are the single-Task command's. A second run over
+    the same store selects nothing. dry_run writes no Task record.
+
+    Returns {'backfill', 'dry_run', 'max_tasks', 'max_reached', 'visited',
+    'marked', 'unchanged', 'refusals' (code -> count), 'unreadable', 'merged'},
+    where each 'merged' entry lists a Task's marked (dry run: would_mark) and
+    unchanged related Task IDs.
+    """
+    selected, more, unreadable = _merge_closure_backfill_select(store, pm_session, limit)
+    entries, marked, unchanged, refusals = [], 0, 0, {}
+    for task_id, record, pr in selected:
+        if dry_run:
+            related, _doubt = _merge_closure_related(store, record, pr)
+            todo = [item['task_id'] for item in related if _merge_closure_markable(item)]
+            rest = [item['task_id'] for item in related if not _merge_closure_markable(item)]
+            marked += len(todo)
+            unchanged += len(rest)
+            entries.append({'task_id': task_id, 'pr': pr, 'would_mark': todo, 'unchanged': rest})
+            continue
+        try:
+            outcome = mark_merge_closure(store, task_id, record, pr)
+        except Exception:
+            outcome = {'task_id': task_id, 'pr': pr, 'marked': [], 'unchanged': [],
+                       'code': MERGE_CLOSURE_FAILED}
+        code = outcome.get('code')
+        if code is not None:
+            refusals[code] = refusals.get(code, 0) + 1
+        marked += len(outcome['marked'])
+        unchanged += len(outcome['unchanged'])
+        entries.append({'task_id': task_id, 'pr': pr, 'marked': outcome['marked'],
+                        'unchanged': outcome['unchanged']})
+    return {'backfill': True, 'dry_run': dry_run, 'max_tasks': limit, 'max_reached': more,
+            'visited': len(selected), 'marked': 0 if dry_run else marked,
+            'would_mark': marked if dry_run else 0, 'unchanged': unchanged,
+            'refusals': refusals, 'unreadable': unreadable, 'merged': entries}
+
+
 def run_task_merge_closure(args, *, store=None, stdout=None):
     """PM command: apply the post-merge marking to an already merged Task.
 
@@ -1855,7 +1938,31 @@ def run_task_merge_closure(args, *, store=None, stdout=None):
     MERGE_CLOSURE_TASK_ABANDONED, MERGE_CLOSURE_NOT_MERGED, or
     MERGE_CLOSURE_FAILED when a related Task could not be marked (the others
     still are). It writes Task records only, never GitHub.
+
+    #3364: with --backfill (no Task ID) it runs the same closure over every
+    merged Task of the PM session that still has open related Tasks; see
+    merge_closure_backfill.
     """
+    backfill = getattr(args, 'backfill', False) is True
+    dry_run = getattr(args, 'dry_run', False) is True
+    max_tasks = getattr(args, 'max_tasks', None)
+    task_id = getattr(args, 'task_id', None)
+    if backfill:
+        def run_backfill(store):
+            if task_id is not None or (max_tasks is not None and (
+                    type(max_tasks) is not int or
+                    not 1 <= max_tasks <= MERGE_CLOSURE_BACKFILL_MAX)):
+                _lineage_refuse(MERGE_CLOSURE_ARGS_INVALID)
+            return merge_closure_backfill(
+                store, active_pm_inbox.pm_session_key(args.pm_session),
+                limit=MERGE_CLOSURE_BACKFILL_MAX if max_tasks is None else max_tasks,
+                dry_run=dry_run)
+        return _lineage_cli(store, stdout, run_backfill,
+                            exit_code=lambda summary: 1 if summary['refusals'] else 0)
+    if task_id is None or dry_run or max_tasks is not None:
+        return _lineage_cli(store, stdout,
+                            lambda _store: _lineage_refuse(MERGE_CLOSURE_ARGS_INVALID))
+
     def call(store):
         from .task_store import _TaskNotFound
         pm_session = active_pm_inbox.pm_session_key(args.pm_session)
@@ -1879,8 +1986,11 @@ def run_task_merge_closure(args, *, store=None, stdout=None):
     return _lineage_cli(store, stdout, call)
 
 
-def _lineage_cli(store, stdout, call):
-    """Run one lineage action; a refusal prints only its code and exits 1."""
+def _lineage_cli(store, stdout, call, *, exit_code=None):
+    """Run one lineage action; a refusal prints only its code and exits 1.
+
+    exit_code, when given, maps a printed result to the exit status (default 0).
+    """
     store = TaskStore() if store is None else store
     try:
         result = call(store)
@@ -1897,7 +2007,7 @@ def _lineage_cli(store, stdout, call):
         _print(payload, stdout=stdout)
         return 1
     _print(result, stdout=stdout)
-    return 0
+    return 0 if exit_code is None else exit_code(result)
 
 
 def run_task_drop(args, *, store=None, stdout=None):
