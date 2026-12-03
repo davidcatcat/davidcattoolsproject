@@ -377,6 +377,56 @@ class PlanTests(_Base):
         self.assertEqual(self.posts, [])
         self.assertEqual(self.receipt()['state'], 'POSTING')
 
+    def test_plan_shows_the_same_wait_for_a_held_lock_without_a_receipt(self):
+        self.hold_lock()
+        self.assertIsNone(self.receipt())
+
+        planned = self.plan()
+        real = self.advance()
+
+        self.assertTrue(planned['plan'])
+        self.assertEqual(planned['step'], 'WAITING_VERDICT_POST')
+        self.assertEqual(planned['codes'], ['REVIEW_VERDICT_POST_IN_PROGRESS'])
+        self.assertEqual(planned['result']['verdict_post'], {'state': 'IN_PROGRESS'})
+        self.assertNotIn('earliest_takeover_at', planned['result']['verdict_post'])
+        self.assertEqual(planned['next'], task_advance.VERDICT_POST_IN_PROGRESS_NEXT)
+        self.assertEqual(planned['result']['verdict_post'],
+                         real['result']['verdict_post'])
+        self.assertEqual(planned['step'], real['step'])
+        self.assertEqual(planned['codes'], real['codes'])
+        self.assertEqual(planned['next'], real['next'])
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.events, [])
+        self.assertIsNone(self.receipt())
+
+    def test_plan_with_a_held_lock_and_a_fresh_receipt_names_no_time(self):
+        self.reserve_caller_post(age=10)
+        self.hold_lock()
+
+        planned = self.plan()
+        real = self.advance()
+
+        self.assertEqual(planned['step'], 'WAITING_VERDICT_POST')
+        self.assertEqual(planned['result']['verdict_post'], {'state': 'IN_PROGRESS'})
+        self.assertEqual(planned['result']['verdict_post'],
+                         real['result']['verdict_post'])
+        self.assertEqual(self.posts, [])
+
+    def test_plan_does_not_keep_the_lock_it_probed(self):
+        # An unheld existing lock file: the plan must neither report a wait nor
+        # leave the lock held for the real poster.
+        fd = review_dispatch._acquire_post_lock(self.post_dir(), self.post_name())
+        self.assertIsNotNone(fd)
+        os.close(fd)
+
+        planned = self.plan()
+
+        self.assertEqual(planned['step'], 'RECORD_REVIEW_RESULT')
+        again = review_dispatch._acquire_post_lock(self.post_dir(), self.post_name())
+        self.assertIsNotNone(again)
+        os.close(again)
+        self.assertEqual(self.posts, [])
+
     def test_plan_without_a_receipt_keeps_the_record_step_and_writes_nothing(self):
         planned = self.plan()
 

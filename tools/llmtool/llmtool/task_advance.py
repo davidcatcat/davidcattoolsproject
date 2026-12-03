@@ -2262,11 +2262,46 @@ def _verdict_post_wait_next(result):
     return VERDICT_POST_IN_PROGRESS_NEXT
 
 
-def _planned_verdict_post_wait(store, record, claim):
-    """#3273 plan only: the wait detail when a fresh caller receipt holds the post.
+def _post_lock_held(directory, name):
+    """True only when another holder has the claim's existing post lock.
 
-    It reads the receipt and nothing else: no directory, lock or file is made,
-    so it cannot see a bare held lock. Anything unreadable gives None.
+    #3273 plan only. It never creates a file or directory: a missing lock file
+    is not held. It tries a shared, non-blocking lock on the existing file and
+    drops it at once; the real poster's exclusive try-lock sees this only as an
+    in-progress wait, so it still never posts twice. Anything unreadable gives
+    False.
+    """
+    try:
+        import fcntl
+        path = Path(directory) / (name + '.lock')
+        flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
+                 getattr(os, 'O_CLOEXEC', 0))
+        fd = os.open(str(path), flags)
+    except (ImportError, OSError):
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(fd)
+
+
+def _planned_verdict_post_wait(store, record, claim):
+    """#3273 plan only: the wait detail when another poster holds the post.
+
+    Like the real post guard it checks the post lock first: a held lock is an
+    in-progress wait with no time. Otherwise a fresh caller receipt names its
+    start and the earliest takeover. It reads only: no directory, lock or file
+    is made. Anything unreadable gives None.
     """
     try:
         root = getattr(store, 'root', None)
@@ -2276,6 +2311,8 @@ def _planned_verdict_post_wait(store, record, claim):
         text = claim['review_result']['review_text']
         directory = root.parent / review_dispatch._VERDICT_POSTS_DIR
         name = review_dispatch._verdict_post_name(task_id, claim)
+        if _post_lock_held(directory, name):
+            return _verdict_post_wait({'state': 'IN_PROGRESS'})
         receipt = review_dispatch._read_receipt(directory, name)
         if receipt is None:
             return None
