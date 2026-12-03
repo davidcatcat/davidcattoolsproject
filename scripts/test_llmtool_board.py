@@ -166,6 +166,15 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("UNKNOWN", texts)
         self.assertNotIn("../x", texts)
 
+    def test_undispatched_task_shows_the_pm_assigned_route(self):
+        s = board.summarize(record(ROOT, developer=False), "QUEUED")
+        self.assertEqual((s["route"], s["model"]), ("claude", ""))
+        rec = record(ROOT, developer=False)
+        rec["pm_assignment"]["route"] = "Bad Route!"
+        self.assertEqual(board.summarize(rec, "QUEUED")["route"], "")
+        del rec["pm_assignment"]["route"]
+        self.assertEqual(board.summarize(rec, "QUEUED")["route"], "")
+
     def test_no_artifact_or_prompt_is_kept(self):
         rec = record(ROOT, developer={"state": "DEVELOPER_RESPONDED", "provider_profile": "claude",
                                       "model": "m", "created_at": stamp(1),

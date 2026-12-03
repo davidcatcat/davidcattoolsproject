@@ -241,6 +241,9 @@ def summarize(record: dict, step: str) -> dict:
     issue = ISSUE_REF.search(request) or ISSUE_REF.search(goal)
     published = record.get("published_pr") if isinstance(record.get("published_pr"), dict) else {}
     profile = developer.get("provider_profile")
+    if profile is None:
+        # Not dispatched yet: the route the PM recorded in its assignment.
+        profile = assignment.get("route")
     route = profile if type(profile) is str and ROUTE.fullmatch(profile) else ""
     model = developer.get("model")
     completion = record.get("completion") if isinstance(record.get("completion"), dict) else {}
