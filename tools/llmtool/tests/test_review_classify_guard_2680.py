@@ -2,10 +2,10 @@
 
 P1-2 added ``llmtool.review_classify``, the one place that classifies a review
 claim item kind and a verdict word fail-closed. This test locks that in. It
-parses the modules scoped by docs/design/review-reader-inventory-2680.md with
+parses every module scoped by docs/design/review-reader-inventory-2680.md with
 ``ast`` and finds every function that reads a claim's purpose, kind or version,
-or a verdict token, directly. A function found that is not on the baseline
-fails the test.
+or a verdict token, directly. A function found that is not on the baseline and
+is not a documented exception fails the test.
 
 What counts as a direct read (the detector, ``scan_source``). Each rule is on
 one AST node and needs no run of the code under test:
@@ -15,20 +15,30 @@ one AST node and needs no run of the code under test:
 * KIND_WORD: a comparison (``==``, ``!=``, ``in``, ``not in``) with the string
   ``formal``, ``security`` or ``dispute_ruling``, alone or inside a literal
   tuple, list or set.
-* VERSION: a comparison with the version boundary: the integer 90 or 91, or
-  the names ``_SECURITY_VERSION_MIN``, ``_FIRST_SECURITY_VERSION`` and
+* VERSION: a read of the key ``version`` (``x['version']``,
+  ``x.get('version')`` or ``'version' in x``), whatever it is compared with
+  afterwards, or a comparison with the version boundary: the integer 90 or 91,
+  or the names ``_SECURITY_VERSION_MIN``, ``_FIRST_SECURITY_VERSION`` and
   ``FORMAL_REVIEW_MAX_VERSION``.
-* VERDICT: a comparison with the string ``REVIEW_PASS``, ``REVIEW_FAIL``,
-  ``REVIEW_BLOCKED``, ``RULING`` or ``UPHELD``, or a comparison whose operand
-  reads the key ``verdict`` (a ``receipt`` base is a different vocabulary and
-  is not read here).
+* VERDICT: a read of the key ``verdict`` in any of those forms, also when the
+  word is assigned to a variable first (``status = reply.get('verdict')``)
+  and compared later, or a comparison with the string ``REVIEW_PASS``,
+  ``REVIEW_FAIL``, ``REVIEW_BLOCKED``, ``RULING`` or ``UPHELD``. A read whose
+  base is the name ``receipt`` is the review dispatch receipt, a different
+  vocabulary (inventory section 9.2), and is not read here.
 
 Not a direct read, so never found: a write (a dict literal, a keyword argument,
 ``x['purpose'] = v``), a comparison with a module constant such as
 ``review_classify.KIND_FORMAL``, and a comparison with a module-level set of
-words (an explicit local eligibility set). Words read through a variable named
-``status`` or ``outcome`` are not found either. That is a limit of the
-detector, not a licence; the inventory lists those readers in its section 4.
+words (an explicit local eligibility set). A word that reaches a comparison by
+another route than a read of the key ``verdict`` (a regular expression group,
+a function argument) is not found either. That is a limit of the detector, not
+a licence; the inventory lists those readers in its section 4.
+
+Every module of the inventory scope is scanned (``SCANNED_MODULES``). There is
+no exempt module. A function in a module that reads another vocabulary (an
+OpenCode Worker receipt, a review handoff record, a Reviewer route) is a
+function-level exception (``EXCEPTIONS``).
 
 The baseline is ``BASELINE``: the functions the inventory still lists as not
 migrated (section 11 of the inventory). It may only shrink.
@@ -36,26 +46,28 @@ migrated (section 11 of the inventory). It may only shrink.
 * A function found that is not on the baseline fails (a new reader).
 * A baseline entry the detector no longer finds fails (the entry is stale).
 * ``BASELINE`` must equal the table in section 11 of the inventory.
+* ``MERGE_TIME_BASELINE`` is the list of unmigrated readers at merge time. It
+  is the ceiling: neither ``BASELINE`` nor a row of section 11 may hold a
+  function that is not on it, so a reader added to both still fails.
 
 To remove a row when a slice migrates a reader onto review_classify: change
-the reader so the detector no longer finds it, delete its entry from
-``BASELINE`` below, and delete its row from section 11 of
-docs/design/review-reader-inventory-2680.md, all in the same change. Never
-add an entry to pass this test.
+the reader so the detector no longer finds it, add its entry to ``MIGRATED``
+below, and delete its row from section 11 of
+docs/design/review-reader-inventory-2680.md, all in the same change. Never edit
+``MERGE_TIME_BASELINE``, and never add an entry or a row to pass this test.
 
 An exception (a function that must keep a raw read) needs a reason, a location,
 a test and a revisit condition in section 12 of the inventory. Put it in
-``EXCEPTIONS`` and add the row; the test checks all four cells. Modules that
-never read a review claim item or verdict (the inventory's sections 9.1 and
-9.2) are exempt as whole modules and are listed in ``EXEMPT_MODULES``, with the
-same four cells in section 12.
+``EXCEPTIONS`` and add the row; the test checks all four cells.
 
-The test reads files located from this test file, starts no subprocess, uses
-no network, and contains no credential-shaped string.
+The test reads files located from this test file (and writes small modules to
+a temporary directory for the fixtures of ``scan_package``). It starts no
+subprocess, uses no network, and contains no credential-shaped string.
 """
 
 import ast
 import re
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -68,7 +80,6 @@ _DOC = (_LLMTOOL_ROOT.parent.parent / 'docs' / 'design' /
         'review-reader-inventory-2680.md')
 
 MODULE_LEVEL = '<module>'
-WHOLE_MODULE = '*'
 
 RULE_KEY = 'KEY'
 RULE_KIND_WORD = 'KIND_WORD'
@@ -81,62 +92,84 @@ _VERDICT_WORDS = frozenset(('REVIEW_PASS', 'REVIEW_FAIL', 'REVIEW_BLOCKED',
                             'RULING', 'UPHELD'))
 _VERDICT_KEY = 'verdict'
 _VERDICT_KEY_OTHER_VOCABULARY = frozenset(('receipt',))
+_VERSION_KEY = 'version'
 _VERSION_LIMITS = frozenset((90, 91))
 _VERSION_NAMES = frozenset(('_SECURITY_VERSION_MIN', '_FIRST_SECURITY_VERSION',
                             'FORMAL_REVIEW_MAX_VERSION'))
 _WORD_OPS = (ast.Eq, ast.NotEq, ast.In, ast.NotIn)
 
-# Modules scanned: the reader modules of section 4 of the inventory.
+# Modules scanned: every module of the inventory scope (section 2 of the
+# inventory). The test below checks this equals the scope the inventory names.
 SCANNED_MODULES = frozenset((
-    'active_pm_inbox', 'arbiter_recovery', 'board_check_part2',
-    'board_check_part3', 'chat_tui_events', 'chat_tui_status',
-    'dispute_arbiter', 'github_events', 'lineage_counts',
-    'merge_train_eligibility', 'repair_policy', 'review_dispatch',
-    'review_repair', 'review_result', 'review_transcript', 'start_failure',
-    'task_advance', 'task_completion', 'task_completion_part1', 'task_status',
-    'task_store', 'task_submission_cli'))
-
-# Modules of the inventory scope that never read a review claim item or a
-# review verdict (sections 9.1 and 9.2 of the inventory).
-EXEMPT_MODULES = frozenset((
-    'authorization_ledger', 'opencode_foreground_host',
+    'active_pm_inbox', 'arbiter_recovery', 'authorization_ledger',
+    'board_check_part2', 'board_check_part3', 'chat_tui_events',
+    'chat_tui_status', 'dispute_arbiter', 'github_events', 'lineage_counts',
+    'merge_train_eligibility', 'opencode_foreground_host',
     'opencode_result_delivery', 'opencode_result_receipt', 'opencode_worker',
-    'review_exchange', 'review_handoff', 'task_brief', 'task_review',
-    'task_review_part2', 'task_verification'))
+    'repair_policy', 'review_dispatch', 'review_exchange', 'review_handoff',
+    'review_repair', 'review_result', 'review_transcript', 'start_failure',
+    'task_advance', 'task_brief', 'task_completion', 'task_completion_part1',
+    'task_review', 'task_review_part2', 'task_status', 'task_store',
+    'task_submission_cli', 'task_verification'))
 
-# Function-level exceptions: (module, qualified function). None today.
-EXCEPTIONS = frozenset()
+# Function-level exceptions: (module, qualified function). Each reads another
+# vocabulary and has a row in section 12 of the inventory.
+EXCEPTIONS = frozenset((
+    ('opencode_result_delivery', '_locked'),
+    ('opencode_result_receipt', '_validate_store_payload'),
+    ('opencode_result_receipt', 'reserve_host_launch._reserve'),
+    ('opencode_result_receipt', 'record_host_receipt._record'),
+    ('opencode_result_receipt', 'record_preflight_receipt._record'),
+    ('review_handoff', '_dispatch_review_handoff'),
+    ('review_handoff', 'task_completion_adapter.adapt'),
+    ('task_review', 'run_review'),
+    ('task_review_part2', 'HostServices.__post_init__'),
+))
 
-# The inventory's readers that are not yet migrated: (module, function).
-# Section 11 of the inventory holds the same list. It may only shrink.
-_BASELINE_BY_MODULE = {
-    'active_pm_inbox': ('_higher_formal_claim',),
+# The inventory's readers that were not yet migrated when this guard merged:
+# (module, function). The ceiling. Never edit it (see the module docstring).
+_MERGE_TIME_BY_MODULE = {
+    'active_pm_inbox': ('_higher_formal_claim', '_review_digest'),
     'arbiter_recovery': ('recover',),
     'board_check_part3': ('_classify_task',),
-    'chat_tui_events': ('_other_events',),
+    'chat_tui_events': ('_dispute_entry_state', '_other_events'),
     'chat_tui_status': ('_formal_claim', '_repairing'),
     'dispute_arbiter': ('collect_claude_ruling',),
     'review_dispatch': (
-        '_match_posted', '_parse_codex_review_inner', '_preflight',
-        '_receipt_identity', '_refuse_version_used', '_replays_bound_verdict',
-        '_review_return', 'dispatch_arbiter', 'dispatch_review'),
-    'review_repair': ('_failed_event', '_no_code_finding'),
+        '_match_posted', '_parse_agy_review', '_parse_codex_review_inner',
+        '_preflight', '_receipt_identity', '_refusal_receipt_path',
+        '_refuse_version_used', '_replays_bound_verdict', '_review_return',
+        'dispatch_arbiter', 'dispatch_review', 'mark_refusal_rerun',
+        'read_refusal_receipt'),
+    'review_repair': (
+        '_claim_bound_packet', '_failed_event', '_no_code_finding',
+        '_record_repair_task', '_review_gate', '_stale_retry_head_claim',
+        'repair_review'),
     'review_result': (
-        '_claude_fail_result', '_comment_result_text',
+        '_claim_for', '_claude_fail_result', '_comment_result_text',
         '_completed_claim_result', '_hold_claude_fail',
         '_record_claude_claim_usage', '_settle_candidate',
         'diagnosis_review_body', 'record_review_result', 'review_kind'),
     'review_transcript': ('claim_usage', 'truncated_fail_repost',
                           'unposted_verdict'),
+    'start_failure': ('_matches', 'inherited_rca', 'repair_packet_shape_ok'),
     'task_advance': (
-        '_ack_reviewer_events', '_advance_step', '_completed_codex_claim',
+        '_ack_reviewer_events', '_advance_step', '_claim_version',
+        '_claim_version_comments', '_completed_codex_claim',
         '_completed_codex_pass_claim', '_completed_result_unrecordable',
-        '_formal_claim_on', '_is_ruling_claim', '_is_ruling_comment',
-        '_merge_pass_claim', '_merge_security_claim', '_merged_review_target',
-        '_named_next_review_dispatch', '_review_blocked_replaced',
-        '_review_event_claim', '_review_outcomes', '_review_pass_bound',
-        '_security_comment_code', '_unknown_claim_next_dispatch', 'decide'),
+        '_events_for_claim', '_formal_claim_on', '_head_review_claim',
+        '_is_ruling_claim', '_is_ruling_comment', '_merge_pass_claim',
+        '_merge_security_claim', '_merged_review_target',
+        '_named_next_review_dispatch', '_record_completed_codex_result',
+        '_review_blocked_replaced', '_review_event_claim',
+        '_review_event_claim.matches', '_review_event_id',
+        '_review_fail_repaired', '_review_outcomes', '_review_pass_bound',
+        '_review_refusal_rerun', '_review_verdict_absent',
+        '_security_comment_code', '_stop_for_unrecordable',
+        '_unknown_claim_next_dispatch', '_verdict_post_wait_result',
+        'decide'),
     'task_completion': ('collect_github_evidence',),
+    'task_completion_part1': ('_newer_claim_pending',),
     'task_status': ('_summary',),
     'task_store': (
         'TaskStore._update_record', 'TaskStore.create',
@@ -144,19 +177,28 @@ _BASELINE_BY_MODULE = {
         '_matching_arbiter_claims', '_review_comment_result_changes',
         '_review_comment_result_transition', '_valid_arbitrate_ruling_binding',
         '_valid_review_comment_result', '_validate',
-        '_validate_completion_events'),
+        '_validate_completion_events', '_validate_review_disputes'),
     'task_submission_cli': (
         '_arbitrate_step_12', '_check_newer_formal_outcome',
-        '_dispute_fail_verdict', '_dispute_ruling_claim',
-        '_formal_pass_at_repair_head', '_formal_reviewed_heads',
-        '_is_ruling_claim', '_repost_truncated_fail', '_replay_arbiter_claim',
-        '_ruling_check', 'dispute_arbitrate'),
+        '_dispute_append', '_dispute_fail_verdict', '_dispute_rule_verified',
+        '_dispute_ruling_claim', '_formal_pass_at_repair_head',
+        '_formal_reviewed_heads', '_is_ruling_claim', '_post_caller_verdict',
+        '_repost_truncated_fail', '_replay_arbiter_claim', '_ruling_check',
+        '_validate_repair_packet', 'dispute_arbitrate'),
 }
 
-BASELINE = frozenset(
+MERGE_TIME_BASELINE = frozenset(
     (module, function)
-    for module, functions in _BASELINE_BY_MODULE.items()
+    for module, functions in _MERGE_TIME_BY_MODULE.items()
     for function in functions)
+
+# Readers a slice has migrated onto review_classify since the merge. Add an
+# entry here, and delete its row from section 11 of the inventory, in the same
+# change that migrates the reader. Empty at merge time.
+MIGRATED = frozenset()
+
+# The readers still not migrated. It may only shrink.
+BASELINE = MERGE_TIME_BASELINE - MIGRATED
 
 
 # ---------------------------------------------------------------- detector
@@ -193,6 +235,12 @@ def _read_key(node):
             node.func.attr == 'get' and node.args):
         return _str_const(node.args[0]), node.func.value
     return None, None
+
+
+def _other_vocabulary(base):
+    """True when the base of a ``verdict`` read is another vocabulary's record."""
+    return (isinstance(base, ast.Name) and
+            base.id in _VERDICT_KEY_OTHER_VOCABULARY)
 
 
 class _Scanner(ast.NodeVisitor):
@@ -233,22 +281,25 @@ class _Scanner(ast.NodeVisitor):
             self.visit(statement)
         self._names.pop()
 
-    def visit_Subscript(self, node):
-        key, _ = _read_key(node)
+    def _record_key(self, key, base, node):
         if key in _KEY_NAMES:
             self._record(RULE_KEY, node)
+        elif key == _VERSION_KEY:
+            self._record(RULE_VERSION, node)
+        elif key == _VERDICT_KEY and not _other_vocabulary(base):
+            self._record(RULE_VERDICT, node)
+
+    def _visit_read(self, node):
+        key, base = _read_key(node)
+        self._record_key(key, base, node)
         self.generic_visit(node)
 
-    def visit_Call(self, node):
-        key, _ = _read_key(node)
-        if key in _KEY_NAMES:
-            self._record(RULE_KEY, node)
-        self.generic_visit(node)
+    visit_Subscript = _visit_read
+    visit_Call = _visit_read
 
     def visit_Compare(self, node):
-        if (isinstance(node.ops[0], (ast.In, ast.NotIn)) and
-                _str_const(node.left) in _KEY_NAMES):
-            self._record(RULE_KEY, node)
+        if isinstance(node.ops[0], (ast.In, ast.NotIn)):
+            self._record_key(_str_const(node.left), node.comparators[0], node)
         word_op = any(isinstance(op, _WORD_OPS) for op in node.ops)
         for operand in [node.left] + list(node.comparators):
             if word_op:
@@ -256,11 +307,6 @@ class _Scanner(ast.NodeVisitor):
                 if any(word in _KIND_WORDS for word in words):
                     self._record(RULE_KIND_WORD, node)
                 if any(word in _VERDICT_WORDS for word in words):
-                    self._record(RULE_VERDICT, node)
-                key, base = _read_key(operand)
-                if key == _VERDICT_KEY and not (
-                        isinstance(base, ast.Name) and
-                        base.id in _VERDICT_KEY_OTHER_VOCABULARY):
                     self._record(RULE_VERDICT, node)
             if (isinstance(operand, ast.Constant) and
                     type(operand.value) is int and
@@ -287,7 +333,10 @@ def scan_source(source, filename='<source>'):
 
 
 def scan_package(modules=SCANNED_MODULES, package=_PACKAGE):
-    """Return ``{(module, function): [(rule, line)]}`` for the scanned modules."""
+    """Return ``{(module, function): [(rule, line)]}`` for the given modules.
+
+    Every named module is read and parsed; a missing module is an error.
+    """
     found = {}
     for module in sorted(modules):
         path = package / (module + '.py')
@@ -312,6 +361,11 @@ def compare_to_baseline(found, baseline, exceptions):
     stale_baseline = sorted(baseline - found)
     stale_exceptions = sorted((exceptions - found) | (exceptions & baseline))
     return new, stale_baseline, stale_exceptions
+
+
+def outside_ceiling(entries, ceiling):
+    """Return the sorted entries that are not on the ceiling (growth)."""
+    return sorted(set(entries) - set(ceiling))
 
 
 def format_found(found, keys):
@@ -357,6 +411,22 @@ def doc_scope_modules(text):
     return set(re.findall(r'`([a-z0-9_]+)`', text[start:end]))
 
 
+def doc_pairs(text):
+    """Return the ``(module, function)`` rows of the table in section 11."""
+    pairs = []
+    for row in table_rows(doc_section(text, 11)):
+        if len(row) != 3:
+            raise AssertionError(f'section 11 row needs three cells: {row}')
+        module, function, reference = row
+        if not (_bare(module) and _bare(function)):
+            raise AssertionError(f'section 11 row has an empty name: {row}')
+        if re.match(r'(4\.[1-7]\b|none\b)', reference) is None:
+            raise AssertionError(
+                f'section 11 row needs a section 4 reference or "none": {row}')
+        pairs.append((_bare(module), _bare(function)))
+    return pairs
+
+
 # ------------------------------------------------------------------ fixtures
 
 # A deliberately duplicated reader: a copy of the classifier in review_result.
@@ -383,6 +453,19 @@ def counts(outcome):
     return outcome == 'REVIEW_PASS'
 '''
 
+# A verdict read into a variable first and compared later (Reviewer F2).
+ASSIGNED_VERDICT_READER = '''
+def parse(reply):
+    status = reply.get('verdict')
+    if status == 'FIX':
+        return 'marker FIX'
+    return 'marker PASS' if status == 'PASS' else None
+
+def settle(claim):
+    word = claim['review_result']['verdict']
+    return word in ('FAIL', 'FIX', 'BLOCKED')
+'''
+
 DUPLICATED_VERSION_READER = '''
 _SECURITY_VERSION_MIN = 91
 
@@ -393,17 +476,32 @@ def is_formal_version(version):
     return 1 <= version <= 90
 '''
 
+# A claim version read with no boundary in sight (Reviewer F1): it is compared
+# with another version, or only tested for presence.
+VERSION_KEY_READER = '''
+def newer(claim, other):
+    return other.get('version', 0) > claim['version']
+
+def has_version(event):
+    return 'version' in event
+
+def same(item, wanted):
+    version = item.get('version')
+    return version == wanted
+'''
+
 # A legitimate raw writer: it builds and stores the shape and reads nothing.
 RAW_WRITER = '''
 def build_claim(kind, state):
     claim = {'purpose': 'dispute_ruling', 'review_kind': 'formal',
-             'state': state}
+             'state': state, 'version': 1}
     claim['review_kind'] = kind
+    claim['version'] = 2
     claim['review_result'] = {'verdict': 'RULING', 'outcome': 'UPHELD'}
     return dict(claim, review_kind='security')
 
 def post(store, text):
-    return store.write(kind='formal', verdict='BLOCKED', text=text)
+    return store.write(kind='formal', verdict='BLOCKED', version=3, text=text)
 '''
 
 # A legitimate validator of the stored shape: it names no kind, version or
@@ -482,11 +580,27 @@ class DetectorFixtureTests(unittest.TestCase):
             _rules(scan_source(DUPLICATED_VERDICT_READER)),
             {'passed': [RULE_VERDICT], 'counts': [RULE_VERDICT]})
 
+    def test_verdict_assigned_to_a_variable_before_comparison_is_found(self):
+        self.assertEqual(
+            _rules(scan_source(ASSIGNED_VERDICT_READER)),
+            {'parse': [RULE_VERDICT], 'settle': [RULE_VERDICT]})
+
+    def test_verdict_read_is_found_without_any_comparison(self):
+        source = "def get(reply):\n    return reply['verdict']\n"
+        self.assertEqual(_rules(scan_source(source)),
+                         {'get': [RULE_VERDICT]})
+
     def test_duplicated_version_reader_is_found(self):
         self.assertEqual(
             _rules(scan_source(DUPLICATED_VERSION_READER)),
             {'is_security_version': [RULE_VERSION],
              'is_formal_version': [RULE_VERSION]})
+
+    def test_version_read_is_found_without_the_boundary(self):
+        self.assertEqual(
+            _rules(scan_source(VERSION_KEY_READER)),
+            {'newer': [RULE_VERSION], 'has_version': [RULE_VERSION],
+             'same': [RULE_VERSION]})
 
     def test_raw_writer_is_not_found(self):
         self.assertEqual(scan_source(RAW_WRITER), {})
@@ -507,6 +621,11 @@ class DetectorFixtureTests(unittest.TestCase):
     def test_other_vocabulary_receipt_verdict_is_not_found(self):
         source = "def gate(receipt):\n    return receipt['verdict'] != 'BLOCKED'\n"
         self.assertEqual(scan_source(source), {})
+
+    def test_other_vocabulary_applies_to_the_verdict_key_only(self):
+        source = "def gate(receipt):\n    return receipt['version']\n"
+        self.assertEqual(_rules(scan_source(source)),
+                         {'gate': [RULE_VERSION]})
 
     def test_bool_is_not_a_version_limit(self):
         source = 'def f(x):\n    return x == True\n'
@@ -573,6 +692,88 @@ class BaselineComparisonTests(unittest.TestCase):
             found, {self.READER}, {self.READER, self.OTHER})
         self.assertEqual(stale_exceptions, sorted((self.READER, self.OTHER)))
 
+    def test_a_new_reader_in_any_scoped_module_fails(self):
+        # No module of the scope is exempt as a whole (Reviewer F3).
+        for module in sorted(SCANNED_MODULES):
+            with self.subTest(module=module):
+                found = {(module, name)
+                         for name in scan_source(DUPLICATED_RULING_READER)}
+                new, _, _ = compare_to_baseline(found, BASELINE, EXCEPTIONS)
+                self.assertEqual(new, [(module, 'is_ruling')])
+
+
+class ScanPackageTests(unittest.TestCase):
+    def write(self, package, modules):
+        for name, source in modules.items():
+            (package / (name + '.py')).write_text(source, encoding='utf-8')
+
+    def test_every_named_module_is_scanned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            self.write(package, {'one': DUPLICATED_RULING_READER,
+                                 'two': ASSIGNED_VERDICT_READER,
+                                 'three': RAW_WRITER,
+                                 'four': VERSION_KEY_READER})
+            found = scan_package(('one', 'two', 'three', 'four'), package)
+        self.assertEqual(
+            {key[0] for key in found}, {'one', 'two', 'four'})
+        self.assertEqual(
+            set(found),
+            {('one', 'is_ruling'), ('two', 'parse'), ('two', 'settle'),
+             ('four', 'newer'), ('four', 'has_version'), ('four', 'same')})
+
+    def test_a_module_that_is_not_named_is_not_scanned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            self.write(package, {'one': DUPLICATED_RULING_READER,
+                                 'two': DUPLICATED_RULING_READER})
+            found = scan_package(('one',), package)
+        self.assertEqual(set(found), {('one', 'is_ruling')})
+
+    def test_a_missing_module_is_an_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(FileNotFoundError):
+                scan_package(('absent',), Path(directory))
+
+
+class ShrinkOnlyTests(unittest.TestCase):
+    CEILING = frozenset((('mod', 'a'), ('mod', 'b')))
+    DOC = ('# T\n\n## 11. Baseline\n\n'
+           '| Module | Function | Section 4 row |\n| --- | --- | --- |\n'
+           '| `mod` | `a` | 4.1 `a` |\n'
+           '| `mod` | `b` | none (not named in section 4) |\n'
+           '%s\n## 12. Exceptions\n\n| C |\n| --- |\n| q |\n')
+
+    def test_removing_an_entry_is_allowed(self):
+        self.assertEqual(
+            outside_ceiling({('mod', 'a')}, self.CEILING), [])
+
+    def test_adding_an_entry_is_growth(self):
+        self.assertEqual(
+            outside_ceiling(self.CEILING | {('mod', 'c')}, self.CEILING),
+            [('mod', 'c')])
+
+    def test_a_reader_added_to_baseline_and_inventory_is_still_growth(self):
+        text = self.DOC % '| `mod` | `c` | none (new) |\n'
+        pairs = doc_pairs(text)
+        self.assertEqual(pairs, [('mod', 'a'), ('mod', 'b'), ('mod', 'c')])
+        baseline = set(pairs)
+        # Baseline and inventory agree, and the new reader is found, so the
+        # comparison with the found set alone would pass; the ceiling does not.
+        self.assertEqual(
+            compare_to_baseline(baseline, baseline, set()), ([], [], []))
+        self.assertEqual(outside_ceiling(baseline, self.CEILING),
+                         [('mod', 'c')])
+        self.assertEqual(outside_ceiling(pairs, self.CEILING),
+                         [('mod', 'c')])
+
+    def test_the_inventory_after_a_migration_is_not_growth(self):
+        text = self.DOC % ''
+        pairs = doc_pairs(text.replace('| `mod` | `b` | none (not named in '
+                                       'section 4) |\n', ''))
+        self.assertEqual(pairs, [('mod', 'a')])
+        self.assertEqual(outside_ceiling(pairs, self.CEILING), [])
+
 
 class InventoryParserTests(unittest.TestCase):
     TEXT = ('# T\n\n## 1. One\n\nbody\n\n## 11. Eleven\n\n'
@@ -594,6 +795,15 @@ class InventoryParserTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             doc_section(self.TEXT, 13)
 
+    def test_a_section_11_row_needs_three_cells_and_a_reference(self):
+        two_cells = ('## 11. T\n\n| A | B |\n| --- | --- |\n| `x` | `y` |\n')
+        with self.assertRaises(AssertionError):
+            doc_pairs(two_cells)
+        bad_reference = ('## 11. T\n\n| A | B | C |\n| --- | --- | --- |\n'
+                         '| `x` | `y` | see 4.1 |\n')
+        with self.assertRaises(AssertionError):
+            doc_pairs(bad_reference)
+
 
 class RepositoryGuardTests(unittest.TestCase):
     @classmethod
@@ -603,22 +813,25 @@ class RepositoryGuardTests(unittest.TestCase):
 
     def test_review_classify_is_the_one_source(self):
         self.assertNotIn('review_classify', SCANNED_MODULES)
-        self.assertNotIn('review_classify', EXEMPT_MODULES)
         for name in ('classify_item_kind', 'classify_verdict_word',
                      'is_known', 'eligible_to_count', 'eligible_to_pass'):
             self.assertTrue(callable(getattr(review_classify, name)), name)
 
-    def test_scanned_and_exempt_modules_cover_the_inventory_scope(self):
-        self.assertEqual(SCANNED_MODULES & EXEMPT_MODULES, frozenset())
-        self.assertEqual(SCANNED_MODULES | EXEMPT_MODULES,
-                         doc_scope_modules(self.doc))
-        for module in SCANNED_MODULES | EXEMPT_MODULES:
+    def test_scanned_modules_are_the_whole_inventory_scope(self):
+        self.assertEqual(SCANNED_MODULES, doc_scope_modules(self.doc))
+        for module in SCANNED_MODULES:
             self.assertTrue((_PACKAGE / (module + '.py')).is_file(), module)
 
     def test_baseline_modules_are_scanned(self):
         self.assertTrue({module for module, _ in BASELINE} <= SCANNED_MODULES)
-        self.assertEqual(len(BASELINE),
-                         sum(len(v) for v in _BASELINE_BY_MODULE.values()))
+        self.assertTrue(
+            {module for module, _ in MERGE_TIME_BASELINE} <= SCANNED_MODULES)
+        self.assertEqual(len(MERGE_TIME_BASELINE),
+                         sum(len(v) for v in _MERGE_TIME_BY_MODULE.values()))
+
+    def test_exceptions_are_scanned_modules(self):
+        self.assertTrue({module for module, _ in EXCEPTIONS} <= SCANNED_MODULES)
+        self.assertEqual(EXCEPTIONS & MERGE_TIME_BASELINE, frozenset())
 
     def test_no_new_reader_and_no_stale_baseline_entry(self):
         new, stale, stale_exceptions = compare_to_baseline(
@@ -628,16 +841,17 @@ class RepositoryGuardTests(unittest.TestCase):
             '#2680 P1-3: a function reads a review claim kind, version or '
             'verdict word directly. Classify through llmtool.review_classify '
             'instead. If this reader is not yet migrated and the inventory '
-            'does not list it, record it in section 4 and section 11 of '
+            'does not list it, record it in section 4 of '
             'docs/design/review-reader-inventory-2680.md first; a baseline '
             'entry is never added to pass this test. If it must keep a raw '
-            'read, record an exception (reason, location, test, revisit '
-            'condition) in section 12.\n' + format_found(self.found, new))
+            'read of another vocabulary, record an exception (reason, '
+            'location, test, revisit condition) in section 12.\n' +
+            format_found(self.found, new))
         self.assertEqual(
             stale, [],
             '#2680 P1-3: these baseline entries match no direct read any '
-            'more, so the reader is migrated. Delete each entry from '
-            'BASELINE in this test and its row from section 11 of '
+            'more, so the reader is migrated. Add each entry to MIGRATED in '
+            'this test and delete its row from section 11 of '
             'docs/design/review-reader-inventory-2680.md in the same '
             'change:\n' + '\n'.join(f'{m}.{f}' for m, f in stale))
         self.assertEqual(
@@ -646,19 +860,26 @@ class RepositoryGuardTests(unittest.TestCase):
             'remove them from EXCEPTIONS and section 12:\n' +
             '\n'.join(f'{m}.{f}' for m, f in stale_exceptions))
 
+    def test_baseline_only_shrinks_from_the_merge_time_list(self):
+        self.assertEqual(
+            outside_ceiling(BASELINE, MERGE_TIME_BASELINE), [],
+            'BASELINE holds a function that was not unmigrated at merge '
+            'time. The baseline may only shrink.')
+        self.assertEqual(
+            outside_ceiling(MIGRATED, MERGE_TIME_BASELINE), [],
+            'MIGRATED names a function that is not on MERGE_TIME_BASELINE.')
+        self.assertEqual(BASELINE & MIGRATED, frozenset())
+        self.assertEqual(BASELINE | MIGRATED, MERGE_TIME_BASELINE)
+
     def test_baseline_equals_the_inventory_unmigrated_rows(self):
-        rows = table_rows(doc_section(self.doc, 11))
-        self.assertTrue(rows, 'section 11 of the inventory has no rows')
-        pairs = []
-        for row in rows:
-            self.assertEqual(len(row), 3, row)
-            module, function, reference = row
-            self.assertTrue(_bare(module) and _bare(function), row)
-            self.assertTrue(
-                re.match(r'(4\.[1-7]\b|none\b)', reference),
-                f'section 11 row needs a section 4 reference or "none": {row}')
-            pairs.append((_bare(module), _bare(function)))
+        pairs = doc_pairs(self.doc)
+        self.assertTrue(pairs, 'section 11 of the inventory has no rows')
         self.assertEqual(len(pairs), len(set(pairs)), 'duplicate rows')
+        self.assertEqual(
+            outside_ceiling(pairs, MERGE_TIME_BASELINE), [],
+            'section 11 of the inventory holds a function that was not '
+            'unmigrated at merge time. A row may be deleted when a slice '
+            'migrates its reader, never added.')
         self.assertEqual(
             set(pairs), set(BASELINE),
             'BASELINE and section 11 of the inventory differ:\n'
@@ -668,17 +889,18 @@ class RepositoryGuardTests(unittest.TestCase):
     def test_exceptions_are_recorded_in_the_inventory(self):
         rows = table_rows(doc_section(self.doc, 12))
         self.assertTrue(rows, 'section 12 of the inventory has no rows')
-        recorded = set()
+        recorded = []
         for row in rows:
             self.assertEqual(len(row), 6, row)
             module, function, reason, location, test, revisit = row
             for cell in row:
                 self.assertTrue(cell, f'empty cell in section 12 row: {row}')
-            recorded.add((_bare(module), _bare(function)))
-        whole_modules = {m for m, f in recorded if f == WHOLE_MODULE}
-        functions = {(m, f) for m, f in recorded if f != WHOLE_MODULE}
-        self.assertEqual(whole_modules, set(EXEMPT_MODULES))
-        self.assertEqual(functions, set(EXCEPTIONS))
+            self.assertTrue(location.startswith('section '), row)
+            self.assertTrue(hasattr(RepositoryGuardTests, _bare(test)),
+                            f'section 12 names a test that is not here: {row}')
+            recorded.append((_bare(module), _bare(function)))
+        self.assertEqual(len(recorded), len(set(recorded)), 'duplicate rows')
+        self.assertEqual(set(recorded), set(EXCEPTIONS))
 
 
 if __name__ == '__main__':
