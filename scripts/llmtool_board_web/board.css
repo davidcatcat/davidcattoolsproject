@@ -154,3 +154,4 @@ button { cursor: pointer; }
 .card.dup { opacity: .6; }
 .chip.merged-open { background: rgba(31,157,85,.15); color: var(--green); font-weight: 600; }
 .card.merged-open { border-left-style: solid; border-left-color: var(--green); }
+.chip.merged-part { background: rgba(47,111,222,.12); color: var(--blue); }

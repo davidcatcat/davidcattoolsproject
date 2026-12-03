@@ -964,14 +964,52 @@ def place_external(cards: list, counts: dict, badges_known: bool) -> None:
                 f"・{card['running']} 執行中" if card.get("running") and "執行中" not in reason else "")
 
 
-def merged_issues(summaries: dict) -> set:
-    """Issues that a Task merged to main refers to (within the scan window)."""
-    return {s["issue"] for s in summaries.values()
-            if not s.get("unreadable") and s.get("finished") == "MERGED" and s.get("issue")}
+# A merged Task titled "#N step 2", "#N child B", "#N P1-3" or "#N ... REPLAN"
+# did one part of a multi-part Issue (PM 2026-12-04).
+PARTIAL_TITLE = re.compile(r"\b(step\s*\d+|child\s+[A-Za-z0-9]+|P\d+-\d+|REPLAN)\b", re.I)
+# Umbrella or tracking Issues that stay open on purpose: a JSON array of Issue
+# numbers the PM keeps. Missing file: nothing is excluded.
+UMBRELLA_FILE = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool",
+                             "board-umbrella-issues.json")
+
+
+def merged_issues(summaries: dict) -> dict:
+    """{Issue: "" when merged work carries the whole Issue, else the newest
+    partial label such as "step 2"} for Tasks merged to main (scan window)."""
+    out: dict = {}
+    newest: dict = {}
+    for s in summaries.values():
+        if s.get("unreadable") or s.get("finished") != "MERGED" or not s.get("issue"):
+            continue
+        issue = s["issue"]
+        part = PARTIAL_TITLE.search((s.get("title") or "")[:80])
+        if part:
+            at = s.get("finished_at") or 0
+            if issue not in newest or at >= newest[issue]:
+                newest[issue] = at
+                out[issue] = part.group(1)
+        else:
+            out.setdefault(issue, "")
+    return out
+
+
+def read_umbrellas(path: str = UMBRELLA_FILE) -> tuple[set, str]:
+    """(Issue numbers, problem). Absent file: (set(), "")."""
+    try:
+        with open(path, "rb") as handle:
+            value = json.loads(handle.read(1 << 16))
+    except FileNotFoundError:
+        return set(), ""
+    except (OSError, ValueError):
+        return set(), "UMBRELLA_LIST_UNREADABLE"
+    if type(value) is not list or not all(type(n) is int and not isinstance(n, bool) for n in value):
+        return set(), "UMBRELLA_LIST_UNREADABLE"
+    return set(value), ""
 
 
 def apply_github(cards: list, counts: dict, closed_prs: set | None, issues: list | None,
-                 issue_total: int, now: float, merged: set | None = None) -> list:
+                 issue_total: int, now: float, merged: dict | None = None,
+                 umbrellas: set | None = None) -> list:
     """Owner 2026-12-03: an unfinished card whose PR GitHub shows closed (not
     merged) leaves the board and is only counted; open Issues that no
     unfinished card works on fill 待建任務. Unknown GitHub data changes nothing."""
@@ -1000,7 +1038,9 @@ def apply_github(cards: list, counts: dict, closed_prs: set | None, issues: list
             "column": "issues", "step": "ISSUE_OPEN", "step_text": "Issue 開啟中，尚無任務",
             # Owner 2026-12-04: work already merged for an Issue still open is
             # marked, so the PM checks whether to close it.
-            "merged_open": bool(merged and number in merged),
+            "merged_open": bool(merged and number in merged
+                                and number not in (umbrellas or ())),
+            "merged_part": (merged or {}).get(number) or "",
             "blocked": False, "title": issue.get("title") or "", "goal": "", "issue": number,
             "pr": None, "route": "", "model": "", "repairs": 0, "verdict": "",
             "project": PROJECT_NAME, "line": "", "started": created,
@@ -1092,8 +1132,11 @@ class Board:
                                     done_hours=self.done_hours, step_of=self.scan.step,
                                     closed_prs=closed_prs)
         attach_ci(cards, badges)
+        umbrellas, umbrella_problem = read_umbrellas()
+        if umbrella_problem:
+            problems.append(umbrella_problem)
         cards = apply_github(cards, counts, closed_prs, issues, issue_total, now,
-                             merged=merged_issues(summaries))
+                             merged=merged_issues(summaries), umbrellas=umbrellas)
         place_external(cards, counts, badges is not None)
         self.since = column_since(cards, self.since, now)
         payload = {

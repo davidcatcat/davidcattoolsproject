@@ -111,7 +111,8 @@ class WaitTests(unittest.TestCase):
                             ("UNKNOWN", "審查結果待確認，等 drive 處理")):
             for step in ("REVIEW_OUTCOME_UNKNOWN", "REVIEW_CLAIMS_AMBIGUOUS",
                          "REVIEW_CLAIM_REFUSED"):
-                rec = self._published(self._claim("UNKNOWN", 1), self._claim(state, 2))
+                rec = self._published(self._claim("UNKNOWN", 1),
+                                      self._claim(state, 2, native_session_id="s1"))
                 cards, counts = cards_for(summaries(rec), {ROOT: step})
                 card = cards[0]
                 self.assertEqual((card["column"], card["step"], card["wait"], card["step_text"]),
@@ -631,14 +632,40 @@ class GitHubExtraTests(unittest.TestCase):
     def test_open_issue_with_merged_work_is_marked(self):
         counts = {"reviewing": 1, "testing": 1, "done": 1}
         _, issues, total = board.github_extra(self.PAYLOAD)
-        merged = board.merged_issues({"a": {"finished": "MERGED", "issue": 43},
+        merged = board.merged_issues({"a": {"finished": "MERGED", "issue": 43, "title": "#43 fix"},
                                       "b": {"finished": "CLOSED", "issue": 44},
                                       "c": {"unreadable": True}})
-        self.assertEqual(merged, {43})
+        self.assertEqual(merged, {43: ""})
         out = board.apply_github(self.cards(), counts, {70}, issues, total, NOW, merged=merged)
-        self.assertTrue(out[0]["merged_open"])
+        self.assertEqual((out[0]["merged_open"], out[0]["merged_part"]), (True, ""))
         out = board.apply_github(self.cards(), dict(counts), {70}, issues, total, NOW)
         self.assertFalse(out[0]["merged_open"])
+        out = board.apply_github(self.cards(), dict(counts), {70}, issues, total, NOW,
+                                 merged=merged, umbrellas={43})
+        self.assertFalse(out[0]["merged_open"])
+
+    def test_partial_merge_names_the_newest_part(self):
+        merged = board.merged_issues({
+            "a": {"finished": "MERGED", "issue": 7, "title": "#7 step 1: x", "finished_at": 1},
+            "b": {"finished": "MERGED", "issue": 7, "title": "#7 step 2: y", "finished_at": 2},
+            "c": {"finished": "MERGED", "issue": 8, "title": "#8 child B replacement 2"},
+            "d": {"finished": "MERGED", "issue": 9, "title": "#9 D3 REPLAN of child A"},
+            "e": {"finished": "MERGED", "issue": 10, "title": "#10 P1-3: regression guard"},
+            "f": {"finished": "MERGED", "issue": 11, "title": "#11: tests pin stepper"}})
+        self.assertEqual(merged, {7: "step 2", 8: "child B", 9: "REPLAN", 10: "P1-3", 11: ""})
+
+    def test_umbrella_list_file(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "u.json")
+        self.assertEqual(board.read_umbrellas(path), (set(), ""))
+        for text, want in (("[1019, 683]", ({1019, 683}, "")),
+                           ("{}", (set(), "UMBRELLA_LIST_UNREADABLE")),
+                           ("[true]", (set(), "UMBRELLA_LIST_UNREADABLE")),
+                           ("not json", (set(), "UMBRELLA_LIST_UNREADABLE"))):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            self.assertEqual(board.read_umbrellas(path), want, text)
 
     def test_unknown_github_changes_nothing(self):
         counts = {"reviewing": 1, "testing": 1, "done": 1}
