@@ -164,11 +164,11 @@ class EnvBootstrapRedispatchTests(unittest.TestCase):
 
     # ---- every other record keeps the duplicate refusal ----------------
 
-    def _assert_refused_unchanged(self, task, args, run, *, call=None):
+    def _assert_refused_unchanged(self, task, args, run):
         store = self._store()
         before = store.get(task['task_id'])
         with self.assertRaises(LLMToolError) as raised:
-            (call or (lambda: self._delegate(args, run)))()
+            self._delegate(args, run)
         self.assertIn(DUPLICATE, str(raised.exception))
         run.assert_not_called()
         self.assertEqual(store.get(task['task_id']), before)
@@ -233,9 +233,8 @@ class EnvBootstrapRedispatchTests(unittest.TestCase):
             with self.subTest(route):
                 changed = self._opencode_delegate_args(
                     task, provider=route, mode='direct', owner_ref=None, timeout=None)
-                self._assert_refused_unchanged(
-                    task, changed, MagicMock(),
-                    call=lambda changed=changed: run_task_delegate(changed))
+                # _delegate runs under the test HOME, so the real Task store is read.
+                self._assert_refused_unchanged(task, changed, MagicMock())
         self.assertEqual(self._actions(task['task_id'], 'RECOVERY'), [])
 
     # ---- the eligibility rule itself ------------------------------------
