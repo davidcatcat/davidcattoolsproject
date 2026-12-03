@@ -741,6 +741,44 @@ def spec_tier(spec, context_bytes=0, repo=None):
     return LADDER_MAX_TIER if matched is None else matched
 
 
+def scope_advice_lines(spec: dict[str, Any], repo_dir: Path) -> list[str]:
+    """#3349: the delegate-time scope advice for a spec, as advisory lines.
+
+    The lines carry only fixed kinds, repository paths and fixed notes. Any
+    error gives no lines, so the advice never changes a preflight result.
+    """
+    try:
+        from llmtool import read_scope_advice
+
+        writes = _spec_paths(spec, "write", "write_paths")
+        reads = _spec_paths(spec, "read", "read_paths")
+        provider = spec.get("provider")
+        items = read_scope_advice.spec_advice_items(
+            root=repo_dir,
+            read_paths=[_norm_path(p) for p in reads if isinstance(p, str)],
+            write_paths=[_norm_path(p) for p in writes if isinstance(p, str)],
+            texts=[spec.get("goal"), spec.get("acceptance")],
+            provider=provider if isinstance(provider, str) else None,
+        )
+        lines = []
+        for value in items:
+            line = "SPEC_PREFLIGHT_ADVICE:" + str(value["kind"])
+            if value.get("path"):
+                line += " " + str(value["path"])
+            if value.get("note"):
+                line += ": " + str(value["note"])
+            lines.append(line)
+        return lines
+    except Exception:
+        return []
+
+
+def print_scope_advice(spec: dict[str, Any], repo_dir: Path) -> None:
+    """Print the advisory lines on stderr; stdout and the exit status stay as they were."""
+    for line in scope_advice_lines(spec, repo_dir):
+        print(line, file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     ladder_log: str | None = None
@@ -820,6 +858,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
 
     if repo_given:
+        print_scope_advice(spec, repo_dir)
         scope_failures = check_read_scope(spec, repo=repo_dir)
         if scope_failures:
             print("SPEC_PREFLIGHT_FAIL:" + ",".join(scope_failures))

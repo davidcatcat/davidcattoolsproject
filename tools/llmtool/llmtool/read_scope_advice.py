@@ -492,6 +492,75 @@ _STOP_WORDS = frozenset('''
 '''.split())
 
 
+# #3349: an upper-case refusal code is a string literal, never a defined name.
+# It is searched as text. Route codes are the route name upper-cased, an
+# underscore and a suffix (developer_routes/base.py _route_code), so a code with
+# a route prefix is also searched under any other route prefix.
+_CODE_WORD = re.compile(r'(?<![A-Za-z0-9_])([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?![A-Za-z0-9_])')
+_ROUTE_PREFIXES = ('GW_AGENT_', 'OPENCODE_', 'CLAUDE_', 'AGY_', 'FAKE_')
+
+
+_CODE_QUOTES = ('`', '"', "'")
+
+
+def _is_code_shaped(text, match):
+    """True when the upper-case word is written as a code, not as prose.
+
+    A code carries a route prefix (CLAUDE_, AGY_, ...) or is set off in
+    backticks or quotes.  An unquoted upper-case compound without a route
+    prefix is prose and is not searched.
+    """
+    code = match.group(1)
+    if _code_suffix(code) is not None:
+        return True
+    before = text[match.start() - 1] if match.start() > 0 else ''
+    after = text[match.end()] if match.end() < len(text) else ''
+    return before in _CODE_QUOTES and after == before
+
+
+def _code_names(text):
+    """Upper-case codes in one text, in first-seen order.
+
+    A code has at least one underscore, so plain upper-case prose words are
+    never searched; a word made only of advice stop words stays out as well,
+    and so does an upper-case compound that is neither route-prefixed nor
+    quoted.
+    """
+    found = []
+    for match in _CODE_WORD.finditer(text):
+        code = match.group(1)
+        if code in found or len(code) > MAX_PATH_CHARS:
+            continue
+        if all(part.lower() in _STOP_WORDS for part in code.split('_')):
+            continue
+        if not _is_code_shaped(text, match):
+            continue
+        found.append(code)
+    return found
+
+
+def _code_suffix(code):
+    """The part of a route code after its route prefix, or None for any other name."""
+    for prefix in _ROUTE_PREFIXES:
+        if code.startswith(prefix):
+            rest = code[len(prefix):]
+            if '_' in rest:
+                return rest
+    return None
+
+
+def _name_pattern(name, *, callable_name, defined):
+    """git grep -E pattern that finds a test using the name."""
+    if callable_name:
+        # A function or class is exercised by a call, not by an import alone.
+        return '(^|[^A-Za-z0-9_])' + _ere(name) + '[[:space:]]*\\('
+    suffix = None if defined else _code_suffix(name)
+    if suffix is not None:
+        return ('(^|[^A-Za-z0-9_])(GW_AGENT_|[A-Z][A-Z0-9]*_)?' + _ere(suffix) +
+                '([^A-Za-z0-9_]|$)')
+    return '(^|[^A-Za-z0-9_])' + _ere(name) + '([^A-Za-z0-9_]|$)'
+
+
 def _module_sources(run, root, commit, write_paths, *, deadline=None):
     """Sources at commit of the written non-test Python modules; {} on any read error."""
     sources = {}
@@ -583,6 +652,10 @@ def _precise_referencing_tests(*, root, commit, read_paths, write_paths, texts, 
         for name in _candidate_names(text, definitions):
             if name not in names:
                 names.append(name)
+    for text in given:
+        for code in _code_names(text):
+            if code not in names:
+                names.append(code)
     if not names:
         return None
     if len(names) > MAX_PRECISE_IDENTIFIERS:
@@ -590,9 +663,11 @@ def _precise_referencing_tests(*, root, commit, read_paths, write_paths, texts, 
             'identifier limit %d reached (%d matched)' % (MAX_PRECISE_IDENTIFIERS, len(names)),
             deadline=deadline)
     write = {path.strip('/') for path in write_paths or [] if type(path) is str}
+    read = {path.strip('/') for path in read_paths or [] if type(path) is str}
     found = {}
     more = []
     greps = 0
+    matched_any = False
     for name in names:
         if greps >= MAX_PRECISE_GREPS:
             raise _PreciseSearchCapped(
@@ -603,11 +678,12 @@ def _precise_referencing_tests(*, root, commit, read_paths, write_paths, texts, 
             raise _PreciseSearchCapped(
                 'time limit %.1fs reached' % PRECISE_SEARCH_MAX_SECONDS,
                 deadline=deadline, greps=greps)
-        if name in callable_names:
-            # A function or class is exercised by a call, not by an import alone.
-            pattern = '(^|[^A-Za-z0-9_])' + _ere(name) + '[[:space:]]*\\('
-        else:
-            pattern = '(^|[^A-Za-z0-9_])' + _ere(name) + '([^A-Za-z0-9_]|$)'
+        defined = name in definitions
+        # A code that is no defined name is searched as text, and a test already
+        # in read or write is not flagged for it.
+        # A defined upper-case code (module-level constant) is a code too (#3349).
+        code_only = not defined or _CODE_WORD.fullmatch(name) is not None
+        pattern = _name_pattern(name, callable_name=name in callable_names, defined=defined)
         argv = ['git', '-C', str(root), 'grep', '-l', '-E', '-e', pattern,
                 commit, '--', *test_paths]
         greps += 1
@@ -628,6 +704,9 @@ def _precise_referencing_tests(*, root, commit, read_paths, write_paths, texts, 
                     _is_test_path(test_entries, test, legacy=legacy)):
                 tests.append(test)
         tests.sort()
+        matched_any = matched_any or bool(tests)
+        if code_only:
+            tests = [test for test in tests if test not in write and test not in read]
         for test in tests[:MAX_TESTS_PER_PATH]:
             if test not in write:
                 found.setdefault(test, [])
@@ -637,6 +716,9 @@ def _precise_referencing_tests(*, root, commit, read_paths, write_paths, texts, 
             more.append(item(TEST_REFERENCES_MORE, (definitions.get(name) or [None])[0],
                              ('%d test files directly exercise %s; shown: the first %d'
                               % (len(tests), name, MAX_TESTS_PER_PATH))[:MAX_NOTE_CHARS]))
+    if not matched_any and not any(name in definitions for name in names):
+        # Only codes that no test uses: keep the module-level list.
+        return None
     return [item(TEST_LOCKS_CHANGE, test,
                  ('may lock the behaviour the acceptance changes; it belongs in write under '
                   'the locked-test rule; directly exercises ' +
@@ -827,3 +909,39 @@ def size_items(provider, root, read_paths, write_paths, *, limits=None):
                                   '%d lines > route guide %d (policy.json)'
                                   % (content.count(b'\n'), limit)))
     return items
+
+
+# --- #3349: the same advice items for a spec, before it is delegated --------
+
+def spec_advice_items(*, root, read_paths, write_paths, texts, provider=None, commit='HEAD'):
+    """Advisory scope items for a spec (the delegate-time checks); never raises.
+
+    Each check is fail-open on its own, and the result is deduplicated by kind
+    and path and bounded by MAX_ITEMS, as at delegate time.
+    """
+    read = [path for path in read_paths or [] if type(path) is str]
+    write = [path for path in write_paths or [] if type(path) is str]
+    items = []
+
+    def add(check):
+        try:
+            items.extend(check())
+        except Exception:
+            pass
+
+    add(lambda: [item(READ_MISSING, path, 'named in the spec, findings or RCA but not in read')
+                 for path in missing_read_paths(texts=texts, read_paths=read, write_paths=write,
+                                                exists=git_exists(root, commit))])
+    add(lambda: companion_items(read_paths=read, write_paths=write))
+    add(lambda: referencing_tests(root=root, commit=commit, read_paths=read,
+                                  write_paths=write, texts=texts))
+    add(lambda: route_path_items(provider, read + write))
+    add(lambda: shell_items(provider, texts))
+    add(lambda: size_items(provider, root, read, write))
+    seen, unique = set(), []
+    for value in items:
+        key = (value['kind'], value['path'])
+        if key not in seen:
+            seen.add(key)
+            unique.append(value)
+    return unique[:MAX_ITEMS]
