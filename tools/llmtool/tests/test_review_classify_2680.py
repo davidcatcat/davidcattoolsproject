@@ -123,8 +123,12 @@ def _kind_rows():
         (G_RECORD, G_KIND), 'DIFF-K1')
     add('stored ruling, codex reviewer', _ruling(reviewer='codex-reviewer'), 'ruling',
         'formal', (G_RECORD,), 'DIFF-K1')
-    add('stored ruling, no version', _ruling(version=_DROP), 'ruling', 'formal',
-        (), 'DIFF-K1')
+    add('stored ruling, version 9999', _ruling(version=9999), 'ruling',
+        'unknown', (G_KIND,), 'DIFF-K1')
+    add('stored ruling, pr 1', _ruling(pr=1, dispute=_dispute(pr=1)), 'ruling', 'formal',
+        (G_KIND,), 'DIFF-K1')
+    add('stored ruling, pr 999999999', _ruling(pr=999999999, dispute=_dispute(pr=999999999)),
+        'ruling', 'formal', (G_KIND,), 'DIFF-K1')
     # Section 3: unknown. Unkinded at version 91 or above.
     for version in (91, 92, 9999, 10 ** 6):
         add('unkinded version %d' % version, {'version': version}, 'unknown', 'unknown',
@@ -193,6 +197,22 @@ def _kind_rows():
             (G_KIND,), 'DIFF-K2')
     add('ruling, review_version 9999 is accepted', _ruling(
         dispute=_dispute(review_version=9999)), 'ruling', 'formal', (G_KIND,), 'DIFF-K1')
+    # A ruling-shaped item the Task store validation rejects: pr outside
+    # 1..999999999 (the dispute pr is kept equal so only the range fails).
+    for value in (0, -1, 1000000000, 10 ** 12):
+        add('ruling, pr %r outside the store range' % (value,),
+            _ruling(pr=value, dispute=_dispute(pr=value)), 'unknown', 'formal',
+            (G_KIND,), 'DIFF-K2')
+    # Version missing, bool, non-int or outside 1..9999.
+    for value in (_DROP, None, True, False, '1', 1.0, [], b'1'):
+        add('ruling, version %r' % (value,), _ruling(version=value), 'unknown', 'formal',
+            (G_KIND,), 'DIFF-K2')
+    for value in (0, -1):
+        add('ruling, version %r below the store range' % (value,), _ruling(version=value),
+            'unknown', 'formal', (G_KIND,), 'DIFF-K2')
+    for value in (10000, 10 ** 6):
+        add('ruling, version %r above the store range' % (value,), _ruling(version=value),
+            'unknown', 'unknown', (G_KIND,))
     add('ruling without reviewer', _ruling(reviewer=_DROP), 'unknown', 'formal',
         (G_KIND,), 'DIFF-K2')
     for value in ('other-reviewer', 'Claude-Reviewer', 'claude-reviewer ', '', None, 1,
@@ -308,10 +328,15 @@ def _word_rows():
     add('accepted: stored formal PASS', (), 'PASS', 'stored_formal_result', 'PASS')
     add('accepted: derived outcome', (), 'REVIEW_BLOCKED', 'event_outcome', 'BLOCKED')
     add('accepted: stored ruling BLOCKED', (), 'BLOCKED', 'stored_ruling_result', 'BLOCKED')
-    # A ruling word is not a verdict category: the verdict classifier gives unknown.
-    add('ruling word RULING is not a verdict', (), 'RULING', 'stored_ruling_result')
-    add('ruling word UPHELD is not a verdict', (), 'UPHELD', 'ruling_comment')
-    add('ruling word WITHDRAWN is not a verdict', (), 'WITHDRAWN', 'ruling_comment')
+    # The ruling words are accepted at the places section 3 lists them for.
+    add('accepted: stored ruling RULING', (), 'RULING', 'stored_ruling_result', 'RULING')
+    add('accepted: ruling comment UPHELD', (), 'UPHELD', 'ruling_comment', 'UPHELD')
+    add('accepted: ruling comment WITHDRAWN', (), 'WITHDRAWN', 'ruling_comment', 'WITHDRAWN')
+    # ... and nowhere else.
+    for word in ('RULING', 'UPHELD', 'WITHDRAWN'):
+        for place in EXPECTED_WORDS:
+            if EXPECTED_WORDS[place].get(word) is None:
+                add('ruling word %s is unknown at %s' % (word, place), (), word, place)
     return rows
 
 
@@ -392,9 +417,8 @@ class VerdictWordTableTest(unittest.TestCase):
             for word in universe:
                 with self.subTest(place=place, word=word):
                     category = expected.get(word, UNKNOWN)
-                    want_verdict = category if category in VERDICT_SET else UNKNOWN
                     want_ruling = category if category in RULING_SET else UNKNOWN
-                    self.assertEqual(classify_verdict_word(word, place), want_verdict)
+                    self.assertEqual(classify_verdict_word(word, place), category)
                     self.assertEqual(review_classify.classify_ruling_word(word, place),
                                      want_ruling)
                     listed = review_classify.is_listed_word(word, place)
@@ -408,26 +432,25 @@ class VerdictWordTableTest(unittest.TestCase):
             for word, category in expected.items():
                 with self.subTest(place=place, word=word):
                     self.assertTrue(review_classify.is_listed_word(word, place))
+                    self.assertEqual(classify_verdict_word(word, place), category)
                     if category in VERDICT_SET:
-                        self.assertEqual(classify_verdict_word(word, place), category)
                         self.assertEqual(
                             review_classify.classify_ruling_word(word, place), UNKNOWN)
                     else:
-                        self.assertEqual(classify_verdict_word(word, place), UNKNOWN)
                         self.assertEqual(
                             review_classify.classify_ruling_word(word, place), category)
 
-    def test_verdict_result_set_is_pass_fail_fix_blocked_or_unknown(self):
+    def test_verdict_result_set_is_the_section_3_words_or_unknown(self):
+        allowed = VERDICT_SET | RULING_SET | {UNKNOWN}
         universe = _word_universe() + list(NON_STR_VALUES)
         places = list(EXPECTED_WORDS) + ['nope', None]
         for place in places:
             for word in universe:
                 with self.subTest(place=place, word=word):
-                    self.assertIn(classify_verdict_word(word, place),
-                                  VERDICT_SET | {UNKNOWN})
+                    self.assertIn(classify_verdict_word(word, place), allowed)
         for _case, _readers, word, place, expected in WORD_ROWS:
-            self.assertIn(expected, VERDICT_SET | RULING_SET | {UNKNOWN})
-            self.assertIn(classify_verdict_word(word, place), VERDICT_SET | {UNKNOWN})
+            self.assertIn(expected, allowed)
+            self.assertIn(classify_verdict_word(word, place), allowed)
 
     def test_section_7_word_cases(self):
         for case, _readers, word, place, expected in WORD_ROWS:
@@ -449,7 +472,7 @@ class VerdictWordTableTest(unittest.TestCase):
                 self.assertEqual(review_classify.classify_ruling_word('RULING', place), want)
                 self.assertEqual(review_classify.is_listed_word('RULING', place),
                                  place == 'stored_ruling_result')
-                self.assertEqual(classify_verdict_word('RULING', place), UNKNOWN)
+                self.assertEqual(classify_verdict_word('RULING', place), want)
 
     def test_non_str_words_are_unknown_in_every_place(self):
         for place in EXPECTED_WORDS:

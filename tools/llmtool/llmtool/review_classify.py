@@ -17,8 +17,10 @@ or ``'unknown'``:
   ``'dispute_ruling'`` and the stored ruling shape holds, and otherwise
   unknown. The stored ruling shape mirrors the claim check in
   ``task_store._validate``: no ``review_kind`` key; ``reviewer`` is one of the
-  two known Reviewer ids; ``pr`` is an int (not bool) and ``head_sha`` is 40
-  lower-case hex characters; ``dispute`` is a dict with exactly the keys
+  two known Reviewer ids; ``pr`` is an int (not bool) from 1 to 999999999;
+  ``version`` is an int (not bool) from 1 to 9999 (a missing, bool, non-int or
+  out-of-range ``pr`` or ``version`` is unknown, as the Task store rejects it);
+  ``head_sha`` is 40 lower-case hex characters; ``dispute`` is a dict with exactly the keys
   ``pr``, ``finding_id``, ``head_sha``, ``review_version`` and
   ``dispute_text_sha256``, where ``pr`` is an int (not bool) equal to the
   item's ``pr``, ``finding_id`` is ``F`` and one to four digits without a
@@ -33,18 +35,19 @@ or ``'unknown'``:
   above is unknown; a missing, bool or non-int version is unknown.
 
 ``classify_verdict_word(word, place)`` returns ``'PASS'``, ``'FAIL'``,
-``'FIX'``, ``'BLOCKED'`` or ``'unknown'``, and nothing else. ``place`` is one of
-the ``PLACE_*`` names below, one per row of the section 3 place table. A word
-is accepted only when it is a ``str`` and exactly equals a word listed for that
-place: no case folding, no stripping. The derived event outcomes
-``REVIEW_PASS``, ``REVIEW_FAIL`` and ``REVIEW_BLOCKED`` give the categories
-``'PASS'``, ``'FAIL'`` and ``'BLOCKED'``. The ruling words ``RULING``,
-``UPHELD`` and ``WITHDRAWN`` are not verdict categories: ``classify_verdict_word``
-gives ``'unknown'`` for them in every place, so a ruling word can never pass.
-``classify_ruling_word(word, place)`` returns them (``'RULING'``, ``'UPHELD'``,
-``'WITHDRAWN'`` or ``'unknown'``) for the places that list them, and
-``is_listed_word(word, place)`` is True exactly for the words section 3 lists
-for the place, ruling words included.
+``'FIX'``, ``'BLOCKED'``, ``'RULING'``, ``'UPHELD'``, ``'WITHDRAWN'`` or
+``'unknown'``, and nothing else. ``place`` is one of the ``PLACE_*`` names
+below, one per row of the section 3 place table. A word is accepted only when
+it is a ``str`` and exactly equals a word listed for that place: no case
+folding, no stripping. The derived event outcomes ``REVIEW_PASS``,
+``REVIEW_FAIL`` and ``REVIEW_BLOCKED`` give the categories ``'PASS'``,
+``'FAIL'`` and ``'BLOCKED'``. The ruling words are accepted only where section
+3 lists them: ``RULING`` at ``stored_ruling_result`` and ``UPHELD`` and
+``WITHDRAWN`` at ``ruling_comment``; each returns its own word. Only the
+``'PASS'`` category is eligible to pass, so a ruling word can never pass.
+``classify_ruling_word(word, place)`` returns only the ruling words (``'unknown'``
+for every verdict category), and ``is_listed_word(word, place)`` is True exactly
+for the words section 3 lists for the place, ruling words included.
 
 Differences from ``review_result.review_kind`` (the difference list; the test
 module test_review_classify_2680 asserts both values side by side for each).
@@ -54,10 +57,11 @@ module test_review_classify_2680 asserts both values side by side for each).
 - DIFF-K1: a stored ruling claim (no ``review_kind``). The current function
   returns ``'formal'`` below version 91 and ``None`` from 91; this module
   returns ``'ruling'``.
-- DIFF-K2: a ``purpose`` key with any other value or a broken ruling shape,
-  and no ``review_kind`` key. The current function ignores ``purpose`` and
-  returns ``'formal'`` below version 91 (``None`` from 91); this module
-  returns ``'unknown'``.
+- DIFF-K2: a ``purpose`` key with any other value or a broken ruling shape
+  (including a ``pr`` outside 1..999999999 and a missing, bool, non-int or
+  out-of-range ``version``), and no ``review_kind`` key. The current function
+  ignores ``purpose`` and returns ``'formal'`` below version 91 (``None`` from
+  91); this module returns ``'unknown'``.
 - DIFF-K3: a ``purpose`` key together with a ``review_kind`` key. The current
   function returns that kind; this module returns ``'unknown'``.
 - DIFF-K4: no ``review_kind`` key and a version that is missing, a bool or not
@@ -97,6 +101,8 @@ PLACE_EVENT_OUTCOME = 'event_outcome'
 PLACE_RULING_COMMENT = 'ruling_comment'
 
 _FIRST_SECURITY_VERSION = 91
+_MAX_PR = 999999999
+_MAX_VERSION = 9999
 _RULING_PURPOSE = 'dispute_ruling'
 _RULING_REVIEWERS = ('claude-reviewer', 'codex-reviewer')
 
@@ -153,6 +159,9 @@ def _is_stored_ruling(item):
             type(reviewer) is str and
             reviewer in _RULING_REVIEWERS and
             _is_int(item.get('pr')) and
+            1 <= item['pr'] <= _MAX_PR and
+            _is_int(item.get('version')) and
+            1 <= item['version'] <= _MAX_VERSION and
             _is_hex(item.get('head_sha'), 40) and
             type(dispute) is dict):
         return False
@@ -200,23 +209,24 @@ def _listed_category(word, place):
 
 
 def classify_verdict_word(word, place):
-    """Return 'PASS', 'FAIL', 'FIX', 'BLOCKED' or 'unknown' for word at place.
+    """Return the section 3 category of word at place, or 'unknown'.
 
-    Only an exact str (not a subclass) that equals a word listed for a known
-    place is accepted. Case variants, surrounding whitespace, non-str values, a
-    word listed only for another place, an unknown or non-str place, and the
-    ruling words (RULING, UPHELD, WITHDRAWN, see classify_ruling_word) all give
-    'unknown'.
+    The result is 'PASS', 'FAIL', 'FIX', 'BLOCKED', 'RULING', 'UPHELD',
+    'WITHDRAWN' or 'unknown'. Only an exact str (not a subclass) that equals a
+    word listed for a known place is accepted. Case variants, surrounding
+    whitespace, non-str values, a word not listed for that place (RULING outside
+    stored_ruling_result, UPHELD and WITHDRAWN outside ruling_comment), and an
+    unknown or non-str place all give 'unknown'.
     """
-    category = _listed_category(word, place)
-    return category if category in VERDICT_CATEGORIES else UNKNOWN
+    return _listed_category(word, place)
 
 
 def classify_ruling_word(word, place):
     """Return 'RULING', 'UPHELD', 'WITHDRAWN' or 'unknown' for word at place.
 
-    Same exact-match rule as classify_verdict_word. A ruling word is never a
-    verdict category, so it is never eligible to pass.
+    Same exact-match rule as classify_verdict_word, narrowed to the ruling
+    words. A ruling word is never the PASS category, so it is never eligible
+    to pass.
     """
     category = _listed_category(word, place)
     return category if category in RULING_WORDS else UNKNOWN
