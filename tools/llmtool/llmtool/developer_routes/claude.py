@@ -30,6 +30,11 @@ CLI_SUBTYPES = {
 CLI_SUBTYPE_OTHER = 'OTHER'
 CLI_MAX_TURNS = 1_000_000
 CLI_MAX_DURATION_MS = 86_400_000
+# #3000: metadata-only observation of out-of-scope Read, Glob and Grep calls.
+OUTSIDE_REPO_PLACEHOLDER = '[outside-repo]'
+MAX_OUTSIDE_READ_TARGETS = 64
+MAX_OUTSIDE_READ_TARGET_CHARS = 256
+_OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
 
 
 def cli_run_fields(obj):
@@ -102,12 +107,81 @@ def _is_quota_fallback(parsed):
         return False
 
 
+def _normalize_read_target(tool_name, tool_input, root):
+    """Return a repository-relative target for Read/Glob/Grep, or a fixed placeholder."""
+    if type(tool_input) is not dict:
+        return '.' if tool_name in ('Glob', 'Grep') else OUTSIDE_REPO_PLACEHOLDER
+    if tool_name == 'Read':
+        raw = tool_input.get('file_path')
+        if type(raw) is not str or not raw.strip():
+            return OUTSIDE_REPO_PLACEHOLDER
+    else:
+        raw = tool_input.get('path')
+        if raw is None or (type(raw) is str and not raw.strip()):
+            return '.'
+        if type(raw) is not str:
+            return OUTSIDE_REPO_PLACEHOLDER
+    if '\x00' in raw or any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        return OUTSIDE_REPO_PLACEHOLDER
+    try:
+        root_resolved = Path(root).resolve(strict=False)
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = root_resolved / candidate
+        resolved = candidate.resolve(strict=False)
+        return resolved.relative_to(root_resolved).as_posix()
+    except (OSError, RuntimeError, ValueError):
+        return OUTSIDE_REPO_PLACEHOLDER
+
+
+def _in_read_scope(rel, read_scope):
+    """True when repository-relative ``rel`` lies inside a path in ``read_scope``."""
+    if rel in ('.', OUTSIDE_REPO_PLACEHOLDER):
+        return False
+    return any(rel == scope or rel.startswith(scope + '/') for scope in read_scope)
+
+
+def _collect_outside_reads(events, root, read_scope):
+    """Count and deduplicate out-of-scope Read/Glob/Grep targets from stream events."""
+    count = 0
+    targets = []
+    seen = set()
+    for event in events:
+        if event.get('type') != 'assistant':
+            continue
+        message = event.get('message')
+        if type(message) is not dict:
+            continue
+        content = message.get('content')
+        if type(content) is not list:
+            continue
+        for block in content:
+            if type(block) is not dict or block.get('type') != 'tool_use':
+                continue
+            name = block.get('name')
+            if name not in _OBSERVED_READ_TOOLS:
+                continue
+            rel = _normalize_read_target(name, block.get('input'), root)
+            if _in_read_scope(rel, read_scope):
+                continue
+            count += 1
+            bounded = rel[:MAX_OUTSIDE_READ_TARGET_CHARS]
+            if bounded not in seen:
+                seen.add(bounded)
+                if len(targets) < MAX_OUTSIDE_READ_TARGETS:
+                    targets.append(bounded)
+    return {'count': count, 'targets': tuple(targets)}
+
+
 class ClaudeRoute(DeveloperRoute):
     name = 'claude'
     worker_key = 'claude-developer'
     # #2275: cli_run_fields() of this route's last parsed stdout; None until
     # parse_output runs, {} when stdout held no CLI result object.
     cli_fields = None
+    _read_scope_root = None
+    _read_scope = None
+    _outside_reads = None
 
     @property
     def family(self):
@@ -122,8 +196,9 @@ class ClaudeRoute(DeveloperRoute):
 
     def build_argv(self, executable, request):
         # --tools is variadic, so -- ends it before the user prompt.
-        return [executable, '-p', '--output-format', 'json', '--model', request['model'],
-                '--effort', request['effort'], '--no-session-persistence', '--restricted',
+        return [executable, '-p', '--output-format', 'stream-json', '--verbose',
+                '--model', request['model'], '--effort', request['effort'],
+                '--no-session-persistence', '--restricted',
                 '--tools', 'Read,Edit,Write,Glob,Grep', '--permission-mode', 'acceptEdits',
                 '--permission-prompts', 'none', '--strict-mcp-config', '--', request['prompt']]
 
@@ -165,14 +240,26 @@ class ClaudeRoute(DeveloperRoute):
             config_dir = self.config['config_dir']
             if type(config_dir) is not str or not os.path.isabs(config_dir):
                 raise RouteError('CLAUDE_CONFIG_INVALID')
+        self._read_scope_root = value['root']
+        self._read_scope = tuple(dict.fromkeys(
+            (*value.get('read_paths', ()), *value['write_paths'])))
         return value
 
     def parse_output(self, stdout, stderr, log_text):
         self._model_usage = None
         self.cli_fields = {}
+        self._outside_reads = None
         try:
-            obj = json.loads(stdout.decode('utf-8'), object_pairs_hook=_unique_pairs,
-                             parse_constant=_reject_constant)
+            text = stdout.decode('utf-8')
+            events = []
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                item = json.loads(line, object_pairs_hook=_unique_pairs,
+                                  parse_constant=_reject_constant)
+                if type(item) is not dict:
+                    raise ValueError('CLI stream event must be a JSON object')
+                events.append(item)
         except (UnicodeError, ValueError, TypeError, RecursionError):
             # A quota stderr with non-JSON stdout gives the fixed quota-fallback
             # result; validate_status maps it to CLAUDE_QUOTA_EXHAUSTED (#2158).
@@ -180,6 +267,14 @@ class ClaudeRoute(DeveloperRoute):
             if _QUOTA.search(stderr.decode('utf-8', 'replace')):
                 return _quota_fallback()
             raise RouteError('CLAUDE_OUTPUT_INVALID') from None
+        obj = None
+        for event in events:
+            if event.get('type') == 'result':
+                obj = event
+        if obj is None:
+            if _QUOTA.search(stderr.decode('utf-8', 'replace')):
+                return _quota_fallback()
+            raise RouteError('CLAUDE_OUTPUT_INVALID')
         # #2275: kept before validation, so a result object that is refused
         # (CLAUDE_OUTPUT_INVALID) still gives its well-typed fields.
         self.cli_fields = cli_run_fields(obj)
@@ -187,6 +282,9 @@ class ClaudeRoute(DeveloperRoute):
                 type(obj.get('is_error')) is not bool or type(obj.get('subtype')) is not str or
                 not _is_canonical_uuid(obj.get('session_id'))):
             raise RouteError('CLAUDE_OUTPUT_INVALID')
+        if self._read_scope_root is not None and self._read_scope is not None:
+            self._outside_reads = _collect_outside_reads(
+                events, self._read_scope_root, self._read_scope)
         model_usage = obj.get('modelUsage')
         self._model_usage = model_usage if type(model_usage) is dict else None
         usage = self._normalized_usage(obj.get('usage'))
@@ -196,6 +294,10 @@ class ClaudeRoute(DeveloperRoute):
                            else 'error'),
                 'summary': summary, 'session_id': obj['session_id'], 'usage': usage,
                 'raw': obj}
+
+    def outside_reads(self, parsed):
+        """Metadata-only count and bounded targets of out-of-scope Read/Glob/Grep calls."""
+        return self._outside_reads
 
     @staticmethod
     def _normalized_usage(value):
