@@ -160,3 +160,5 @@ button { cursor: pointer; }
 .pages a { padding: 4px 10px; border-radius: 6px; color: var(--muted); text-decoration: none; font-weight: 600; }
 .pages a:hover { background: var(--chip); color: var(--text); }
 .pages a.on { background: var(--chip); color: var(--text); }
+/* Inside the Terminal page the outer bar switches pages (#3416). */
+.embedded .pages { display: none; }

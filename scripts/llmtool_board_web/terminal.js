@@ -256,6 +256,30 @@
   }
   layoutBtn.addEventListener("click", function () { setGrid(!grid); });
 
+  // ---- 任務白板 | 終端機 in one page: the board is shown in a frame, so
+  // switching never leaves this page and never ends a terminal -------------
+  var frame = document.getElementById("board-frame");
+  var goBoard = document.getElementById("go-board");
+  var goTerm = document.getElementById("go-term");
+  function view(which) {
+    var board = which === "board";
+    if (board && !frame.getAttribute("src")) frame.setAttribute("src", "./");
+    document.body.classList.toggle("view-board", board);
+    frame.hidden = !board;
+    goBoard.classList.toggle("on", board);
+    goTerm.classList.toggle("on", !board);
+    if (board) { goBoard.setAttribute("aria-current", "page"); goTerm.removeAttribute("aria-current"); }
+    else {
+      goTerm.setAttribute("aria-current", "page"); goBoard.removeAttribute("aria-current");
+      requestAnimationFrame(function () {
+        refit();
+        if (active && tabs[active]) tabs[active].term.focus();
+      });
+    }
+  }
+  goBoard.addEventListener("click", function (e) { e.preventDefault(); view("board"); });
+  goTerm.addEventListener("click", function (e) { e.preventDefault(); view("term"); });
+
   document.getElementById("new-tab").addEventListener("click", newTab);
   window.addEventListener("resize", relayout);
   if (window.ResizeObserver) new ResizeObserver(refit).observe(panesEl);

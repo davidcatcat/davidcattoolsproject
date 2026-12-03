@@ -1331,6 +1331,9 @@ STATIC = {
     "terminal.js": "text/javascript; charset=utf-8",
     "terminal.css": "text/css; charset=utf-8",
 }
+# The monitor's policy, except that a page of this same server may frame the board.
+BOARD_CSP = ("default-src 'none'; frame-ancestors 'self'; form-action 'none'; "
+             "script-src 'self'; style-src 'self'; connect-src 'self'")
 # xterm.js, vendored unchanged (#3416; see vendor/README.txt).
 VENDOR = {
     "xterm.js": "text/javascript; charset=utf-8",
@@ -1370,14 +1373,17 @@ class BoardRequestHandler(monitor.StateRequestHandler):
         return "/".join(pieces[2:]), dict(parse_qsl(query, keep_blank_values=True))
 
     def _send_terminal_page(self, send_body: bool) -> None:
-        body = _static("terminal.html")
+        self._send_page("terminal.html", board_term.page_csp(self.server.server_port), send_body)
+
+    def _send_page(self, name: str, csp: str, send_body: bool) -> None:
+        body = _static(name)
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", board_term.page_csp(self.server.server_port))
+        self.send_header("Content-Security-Policy", csp)
         self.end_headers()
         if send_body:
             self.wfile.write(body)
@@ -1412,8 +1418,9 @@ class BoardRequestHandler(monitor.StateRequestHandler):
         elif name == "term-ws" and send_body:
             board_term.websocket(self, query, self.server.term_state_dir)
         elif name == "":
-            self._send_reply(200, _static("board.html"), "text/html; charset=utf-8",
-                             send_body=send_body)
+            # The Terminal page shows the board in a same-origin frame, so
+            # switching pages never unloads the terminals (#3416).
+            self._send_page("board.html", BOARD_CSP, send_body)
         elif name == "board.json":
             self._send_reply(200, self.server.get_bytes(), "application/json",
                              send_body=send_body)

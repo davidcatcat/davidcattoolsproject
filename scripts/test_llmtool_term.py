@@ -245,6 +245,16 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.http("POST", "/wrong-token/term-new", {})[0], 404)
         self.assertEqual(self.http("POST", f"/{self.token}/board.json", {})[0], 405)
 
+    def test_terminal_page_frames_the_board_and_nothing_else_can(self):
+        _, csp, body = self.http("GET", f"/{self.token}/terminal")
+        self.assertIn("frame-src 'self'", csp)
+        self.assertIn(b'id="board-frame"', body)
+        _, board_csp, _ = self.http("GET", f"/{self.token}/")
+        self.assertIn("frame-ancestors 'self'", board_csp)
+        self.assertIn("script-src 'self';", board_csp)
+        _, json_csp, _ = self.http("GET", f"/{self.token}/board.json")
+        self.assertIn("frame-ancestors 'none'", json_csp)
+
     def test_posts_need_the_page_origin(self):
         path = f"/{self.token}/term-new"
         self.assertEqual(self.http("POST", path, {}, origin=False)[0], 403)
