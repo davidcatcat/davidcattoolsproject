@@ -150,6 +150,54 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
             'inner_code': 'EXCEPTION',
         })
 
+    def test_non_llmtool_code_attribute_cannot_set_the_inner_code(self):
+        failure = OSError('private path')
+        failure.code = 'PRIVATE_REF'
+        with mock.patch('llmtool.developer_routes.base.task_completion.collect_git_snapshot',
+                        return_value=self.git):
+            with self.assertRaises(RouteError) as caught:
+                run_route(self.route, request('.'), gate=lambda: True,
+                          runner=lambda *args: (0, b'ok', b''),
+                          boundary=SnapshotBoundary(),
+                          snapshot=mock.Mock(side_effect=failure))
+        self.assertEqual(caught.exception.code, 'FAKE_GIT_STATE_CHANGED_SNAPSHOT')
+        self.assertEqual(caught.exception.facts, {
+            'git_state_label': 'SNAPSHOT',
+            'snapshot_step': 'GIT_IDENTITY',
+            'inner_code': 'EXCEPTION',
+        })
+
+    def test_route_error_facts_are_rebuilt_with_valid_metadata(self):
+        cases = (
+            ({'snapshot_step': 'REFS', 'inner_code': '/private/path',
+              'git_subcommand': 'for-each-ref --format=%(refname)',
+              'git_exit_code': '128'}, 'ROUTE_GIT_INSPECTION_FAILED'),
+            ({'snapshot_step': 'STATUS'}, 'ROUTE_GIT_INSPECTION_FAILED'),
+        )
+        for facts, inner_code in cases:
+            with self.subTest(facts=facts):
+                failure = RouteError('ROUTE_GIT_INSPECTION_FAILED', facts=facts)
+                with mock.patch(
+                        'llmtool.developer_routes.base.task_completion.collect_git_snapshot',
+                        return_value=self.git):
+                    with self.assertRaises(RouteError) as caught:
+                        run_route(self.route, request('.'), gate=lambda: True,
+                                  runner=lambda *args: (0, b'ok', b''),
+                                  boundary=SnapshotBoundary(),
+                                  snapshot=mock.Mock(side_effect=failure))
+                self.assertEqual(caught.exception.code,
+                                 'FAKE_GIT_STATE_CHANGED_SNAPSHOT')
+                self.assertEqual(caught.exception.facts, {
+                    'git_state_label': 'SNAPSHOT',
+                    'snapshot_step': facts['snapshot_step'],
+                    'inner_code': inner_code,
+                })
+                rendered = ' '.join((caught.exception.code,
+                                     repr(caught.exception.facts),
+                                     str(caught.exception)))
+                self.assertNotIn('/private/path', rendered)
+                self.assertNotIn('%(refname)', rendered)
+
     def test_git_read_failure_records_the_real_exit_status(self):
         with tempfile.TemporaryDirectory() as temp:
             with self.assertRaises(task_completion.LLMToolError) as caught:

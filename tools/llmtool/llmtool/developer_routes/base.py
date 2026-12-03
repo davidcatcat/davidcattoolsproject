@@ -762,7 +762,13 @@ _GIT_SUBCOMMANDS = frozenset((
 
 
 def _fixed_inner_code(exc):
-    """Return the fixed inner code of a snapshot read failure, else a constant."""
+    """Return the fixed inner code of a snapshot read failure, else a constant.
+
+    Only LLMToolError (including RouteError) may supply a code; an arbitrary
+    exception's ``code`` attribute is never trusted as diagnostic metadata.
+    """
+    if not isinstance(exc, LLMToolError):
+        return SNAPSHOT_GENERIC_INNER_CODE
     for candidate in (getattr(exc, 'code', None),
                       getattr(exc, 'completion_code', None)):
         if type(candidate) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', candidate):
@@ -797,13 +803,28 @@ def _snapshot_read_facts(exc, *, fallback_step, fallback_subcommand=None):
 
 
 def _snapshot_failure_facts(exc, fallback_step):
-    """Reuse facts from a snapshot read, or derive them from the exception."""
+    """Reuse facts from a snapshot read, or derive them from the exception.
+
+    Facts carried by a RouteError are rebuilt field by field so an invalid or
+    missing value can never reach the refusal, and ``inner_code`` is always
+    present.
+    """
     if isinstance(exc, RouteError):
         facts = exc.observed_facts
         if facts.get('snapshot_step') in _SNAPSHOT_STEPS:
-            return {key: facts[key] for key in
-                    ('snapshot_step', 'git_subcommand', 'git_exit_code', 'inner_code')
-                    if key in facts}
+            inner_code = facts.get('inner_code')
+            if (type(inner_code) is not str or
+                    re.fullmatch(r'[A-Z0-9_]{1,64}', inner_code) is None):
+                inner_code = _fixed_inner_code(exc)
+            rebuilt = {'snapshot_step': facts['snapshot_step'],
+                       'inner_code': inner_code}
+            subcommand = facts.get('git_subcommand')
+            if type(subcommand) is str and subcommand in _GIT_SUBCOMMANDS:
+                rebuilt['git_subcommand'] = subcommand
+            exit_code = facts.get('git_exit_code')
+            if type(exit_code) is int and not isinstance(exit_code, bool):
+                rebuilt['git_exit_code'] = exit_code
+            return rebuilt
     return _snapshot_read_facts(exc, fallback_step=fallback_step)
 
 
