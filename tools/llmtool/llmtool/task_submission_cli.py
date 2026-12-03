@@ -35,7 +35,8 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
                          CLAUDE_FAILURE_EXIT_CODE_RANGE, valid_claude_failure_evidence,
                          valid_claude_failure_evidence_record, _valid_reported_text,
                          DEVELOPER_STDERR_EXCERPT_MAX_BYTES, valid_quota_basis,
-                         QUOTA_BASIS_OBSERVATION_KEYS, QUOTA_BASIS_UNKNOWN_REASON)
+                         QUOTA_BASIS_OBSERVATION_KEYS, QUOTA_BASIS_UNKNOWN_REASON,
+                         valid_outside_reads)
 from . import active_pm_inbox
 from . import ci_profile
 from . import remote_test
@@ -771,6 +772,11 @@ def _direct_result_packet(task, developer, executor_task_id, evidence):
     }
     if 'reported' in developer:
         packet['developer_reported'] = _developer_reported_packet(developer['reported'])
+    if 'outside_reads' in developer:
+        outside_reads = _bounded_outside_reads(developer['outside_reads'])
+        if outside_reads is not None:
+            packet['developer_outside_reads'] = _developer_outside_reads_packet(
+                outside_reads)
     if 'stderr_excerpt' in developer:
         # #2503: the CLI's stderr tail, kept apart from the Developer's own claims.
         packet['developer_stderr'] = {'label': 'Developer-runtime, unverified',
@@ -781,6 +787,50 @@ def _direct_result_packet(task, developer, executor_task_id, evidence):
 def _developer_reported_packet(reported):
     """Clearly separate unverified Developer claims from run evidence."""
     return {'label': 'Developer-reported, unverified', **reported}
+
+
+# #3000: metadata-only outside-read observation of one Claude Developer run.
+DEVELOPER_OUTSIDE_READS_LABEL = 'Developer-runtime, unverified'
+
+
+def _bounded_outside_reads(outside_reads):
+    """The store-validated {'count', 'targets'} of a route result, else None.
+
+    A zero count records nothing. targets is kept as a list, the JSON form the
+    Task record reloads as.
+    """
+    try:
+        if type(outside_reads) is not dict or set(outside_reads) != {'count', 'targets'}:
+            return None
+        count = outside_reads['count']
+        targets = outside_reads['targets']
+        if (type(count) is not int or count <= 0 or
+                type(targets) not in (list, tuple)):
+            return None
+        value = {'count': count, 'targets': list(targets)}
+        return value if valid_outside_reads(value) else None
+    except Exception:
+        return None
+
+
+def _attach_outside_reads(developer, outside_reads):
+    """#3000: set developer.outside_reads only to a TaskStore-valid value.
+
+    It is runtime-observed metadata, not a Developer claim. A malformed or
+    oversize value is never stored and never raises, so it cannot block
+    persisting the Developer record, exactly like developer.reported.
+    """
+    try:
+        value = _bounded_outside_reads(outside_reads)
+        if value is not None:
+            developer['outside_reads'] = value
+    except Exception:
+        pass
+
+
+def _developer_outside_reads_packet(outside_reads):
+    """Fixed runtime-observation label next to developer_reported."""
+    return {'label': DEVELOPER_OUTSIDE_READS_LABEL, **outside_reads}
 
 
 def _test_packet(item):
@@ -8608,6 +8658,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             carried_reply = getattr(route, 'parsed_cli_result', None)
             _attach_developer_reply(
                 carry[0], carried_reply.get('result') if type(carried_reply) is dict else None)
+            _attach_outside_reads(carry[0], getattr(result, 'outside_reads', None))
             _attach_stderr_excerpt(carry[0], getattr(result, 'stderr_excerpt', None))
             try:
                 store.compare_and_update(task['task_id'], expected={'developer': developer},
@@ -8639,6 +8690,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         parsed_reply = getattr(route, 'parsed_cli_result', None)
         _attach_developer_reply(
             developer, parsed_reply.get('result') if type(parsed_reply) is dict else None)
+        _attach_outside_reads(developer, getattr(result, 'outside_reads', None))
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
     except _ClaudeCommittedCarry:
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
@@ -8649,6 +8701,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         # #2503: Claude's stderr (auth, quota or CLI errors) for the PM.
         _attach_stderr_excerpt(developer, getattr(exc, 'stderr_excerpt', None) or
                                getattr(result, 'stderr_excerpt', None))
+        _attach_outside_reads(developer, getattr(result, 'outside_reads', None))
         if result is not None:
             # #2275: a returned route result decides, not the error code.
             execution, usage = _claude_post_result_execution(result)
@@ -8691,6 +8744,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                          error_code='CLAUDE_RESULT_UNKNOWN', artifact=None,
                          artifact_sha256=None)
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
+        _attach_outside_reads(developer, getattr(result, 'outside_reads', None))
         if result is not None:
             # #2275: a failure after run_route returned a result (registry read,
             # Git snapshot, worktree diff, UTF-8 decoding, ...) keeps the
