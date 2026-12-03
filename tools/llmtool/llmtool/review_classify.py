@@ -14,22 +14,37 @@ or ``'unknown'``:
 
 - not a dict: unknown.
 - the dict has a ``purpose`` key: ruling only when ``purpose`` is exactly
-  ``'dispute_ruling'`` and the stored ruling shape holds (a ``dispute`` dict, a
-  ``reviewer`` that is one of the two known Reviewer ids, and no
-  ``review_kind`` key); every other ``purpose`` shape or value is unknown.
+  ``'dispute_ruling'`` and the stored ruling shape holds, and otherwise
+  unknown. The stored ruling shape mirrors the claim check in
+  ``task_store._validate``: no ``review_kind`` key; ``reviewer`` is one of the
+  two known Reviewer ids; ``pr`` is an int (not bool) and ``head_sha`` is 40
+  lower-case hex characters; ``dispute`` is a dict with exactly the keys
+  ``pr``, ``finding_id``, ``head_sha``, ``review_version`` and
+  ``dispute_text_sha256``, where ``pr`` is an int (not bool) equal to the
+  item's ``pr``, ``finding_id`` is ``F`` and one to four digits without a
+  leading zero, ``head_sha`` equals the item's ``head_sha``,
+  ``review_version`` is an int (not bool) from 1 to 9999, and
+  ``dispute_text_sha256`` is 64 lower-case hex characters. The check that a
+  matching dispute entry exists in the Task record needs the record and is not
+  made here. Every other ``purpose`` shape or value is unknown.
 - otherwise, a ``review_kind`` key decides: ``'formal'`` or ``'security'``;
   any other value is unknown (version is not read).
 - otherwise the version decides: an int (not bool) below 91 is formal; 91 or
   above is unknown; a missing, bool or non-int version is unknown.
 
-``classify_verdict_word(word, place)`` returns the accepted word's category or
-``'unknown'``. ``place`` is one of the ``PLACE_*`` names below, one per row of
-the section 3 place table. A word is accepted only when it is a ``str`` and
-exactly equals a word listed for that place: no case folding, no stripping.
-The result is ``'PASS'``, ``'FAIL'``, ``'FIX'`` or ``'BLOCKED'``; in a ruling
-place it is also ``'RULING'``, ``'UPHELD'`` or ``'WITHDRAWN'``. The derived
-event outcomes ``REVIEW_PASS``, ``REVIEW_FAIL`` and ``REVIEW_BLOCKED`` give the
-categories ``'PASS'``, ``'FAIL'`` and ``'BLOCKED'``.
+``classify_verdict_word(word, place)`` returns ``'PASS'``, ``'FAIL'``,
+``'FIX'``, ``'BLOCKED'`` or ``'unknown'``, and nothing else. ``place`` is one of
+the ``PLACE_*`` names below, one per row of the section 3 place table. A word
+is accepted only when it is a ``str`` and exactly equals a word listed for that
+place: no case folding, no stripping. The derived event outcomes
+``REVIEW_PASS``, ``REVIEW_FAIL`` and ``REVIEW_BLOCKED`` give the categories
+``'PASS'``, ``'FAIL'`` and ``'BLOCKED'``. The ruling words ``RULING``,
+``UPHELD`` and ``WITHDRAWN`` are not verdict categories: ``classify_verdict_word``
+gives ``'unknown'`` for them in every place, so a ruling word can never pass.
+``classify_ruling_word(word, place)`` returns them (``'RULING'``, ``'UPHELD'``,
+``'WITHDRAWN'`` or ``'unknown'``) for the places that list them, and
+``is_listed_word(word, place)`` is True exactly for the words section 3 lists
+for the place, ruling words included.
 
 Differences from ``review_result.review_kind`` (the difference list; the test
 module test_review_classify_2680 asserts both values side by side for each).
@@ -102,21 +117,57 @@ _PLACE_WORDS = {
 
 PLACES = tuple(_PLACE_WORDS)
 ITEM_KINDS = (KIND_FORMAL, KIND_SECURITY, KIND_RULING)
-VERDICT_CATEGORIES = (WORD_PASS, WORD_FAIL, WORD_FIX, WORD_BLOCKED,
-                      WORD_RULING, WORD_UPHELD, WORD_WITHDRAWN)
+VERDICT_CATEGORIES = (WORD_PASS, WORD_FAIL, WORD_FIX, WORD_BLOCKED)
+RULING_WORDS = (WORD_RULING, WORD_UPHELD, WORD_WITHDRAWN)
 
-_KNOWN = frozenset(ITEM_KINDS) | frozenset(VERDICT_CATEGORIES)
+_KNOWN = frozenset(ITEM_KINDS) | frozenset(VERDICT_CATEGORIES) | frozenset(RULING_WORDS)
+
+_DISPUTE_KEYS = frozenset(('pr', 'finding_id', 'head_sha', 'review_version',
+                           'dispute_text_sha256'))
+_HEX_DIGITS = frozenset('0123456789abcdef')
+_DIGITS = frozenset('0123456789')
+
+
+def _is_hex(value, length):
+    return (type(value) is str and len(value) == length and
+            all(char in _HEX_DIGITS for char in value))
+
+
+def _is_finding_id(value):
+    """F followed by one to four digits, the first not zero."""
+    return (type(value) is str and 2 <= len(value) <= 5 and value[0] == 'F' and
+            value[1] != '0' and all(char in _DIGITS for char in value[1:]))
+
+
+def _is_int(value):
+    return type(value) is int
 
 
 def _is_stored_ruling(item):
     """True when a dict that has a purpose key holds the stored ruling shape."""
     reviewer = item.get('reviewer')
-    return (type(item['purpose']) is str and
+    dispute = item.get('dispute')
+    if not (type(item['purpose']) is str and
             item['purpose'] == _RULING_PURPOSE and
             'review_kind' not in item and
-            type(item.get('dispute')) is dict and
             type(reviewer) is str and
-            reviewer in _RULING_REVIEWERS)
+            reviewer in _RULING_REVIEWERS and
+            _is_int(item.get('pr')) and
+            _is_hex(item.get('head_sha'), 40) and
+            type(dispute) is dict):
+        return False
+    try:
+        keys = frozenset(dispute)
+    except TypeError:
+        return False
+    if keys != _DISPUTE_KEYS:
+        return False
+    review_version = dispute['review_version']
+    return (_is_int(dispute['pr']) and dispute['pr'] == item['pr'] and
+            _is_finding_id(dispute['finding_id']) and
+            dispute['head_sha'] == item['head_sha'] and
+            _is_int(review_version) and 1 <= review_version <= 9999 and
+            _is_hex(dispute['dispute_text_sha256'], 64))
 
 
 def classify_item_kind(item):
@@ -138,20 +189,42 @@ def classify_item_kind(item):
     return UNKNOWN
 
 
-def classify_verdict_word(word, place):
-    """Return the category of word at place, or 'unknown'.
-
-    Only an exact str (not a subclass) that equals a word listed for a known
-    place is accepted. Case variants, surrounding whitespace, non-str values, a word listed only
-    for another place (for example RULING outside a ruling place) and an
-    unknown or non-str place all give 'unknown'.
-    """
+def _listed_category(word, place):
+    """The section 3 category of an exactly listed word at a place, else 'unknown'."""
     if type(place) is not str or type(word) is not str:
         return UNKNOWN
     words = _PLACE_WORDS.get(place)
     if words is None:
         return UNKNOWN
     return words.get(word, UNKNOWN)
+
+
+def classify_verdict_word(word, place):
+    """Return 'PASS', 'FAIL', 'FIX', 'BLOCKED' or 'unknown' for word at place.
+
+    Only an exact str (not a subclass) that equals a word listed for a known
+    place is accepted. Case variants, surrounding whitespace, non-str values, a
+    word listed only for another place, an unknown or non-str place, and the
+    ruling words (RULING, UPHELD, WITHDRAWN, see classify_ruling_word) all give
+    'unknown'.
+    """
+    category = _listed_category(word, place)
+    return category if category in VERDICT_CATEGORIES else UNKNOWN
+
+
+def classify_ruling_word(word, place):
+    """Return 'RULING', 'UPHELD', 'WITHDRAWN' or 'unknown' for word at place.
+
+    Same exact-match rule as classify_verdict_word. A ruling word is never a
+    verdict category, so it is never eligible to pass.
+    """
+    category = _listed_category(word, place)
+    return category if category in RULING_WORDS else UNKNOWN
+
+
+def is_listed_word(word, place):
+    """True exactly when section 3 lists word for place (ruling words included)."""
+    return _listed_category(word, place) != UNKNOWN
 
 
 def is_known(value):

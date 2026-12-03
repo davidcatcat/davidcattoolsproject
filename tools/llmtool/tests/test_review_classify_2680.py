@@ -67,18 +67,33 @@ class _FrozenDict(dict):
     __setitem__ = __delitem__ = pop = popitem = update = setdefault = clear = _no
 
 
+_DROP = object()
+
+# Built at run time: synthetic claim shapes, not real hashes.
+HEAD = 'ab' * 20
+TEXT_HASH = '0123456789abcdef' * 4
+
+
+def _dispute(**changes):
+    dispute = {'pr': 7, 'finding_id': 'F1', 'head_sha': HEAD, 'review_version': 1,
+               'dispute_text_sha256': TEXT_HASH}
+    for key, value in changes.items():
+        if value is _DROP:
+            dispute.pop(key, None)
+        else:
+            dispute[key] = value
+    return dispute
+
+
 def _ruling(**changes):
-    item = {'purpose': 'dispute_ruling', 'dispute': {'pr': 1},
-            'reviewer': 'claude-reviewer', 'version': 1}
+    item = {'purpose': 'dispute_ruling', 'dispute': _dispute(), 'pr': 7,
+            'head_sha': HEAD, 'reviewer': 'claude-reviewer', 'version': 1}
     for key, value in changes.items():
         if value is _DROP:
             item.pop(key, None)
         else:
             item[key] = value
     return item
-
-
-_DROP = object()
 
 
 def _kind_rows():
@@ -144,6 +159,40 @@ def _kind_rows():
     for value in (None, [], 'x', 1, ('pr',)):
         add('ruling, dispute %r' % (value,), _ruling(dispute=value), 'unknown', 'formal',
             (G_KIND,), 'DIFF-K2')
+    add('ruling, empty dispute', _ruling(dispute={}), 'unknown', 'formal',
+        (G_KIND, G_RECORD), 'DIFF-K2')
+    add('ruling, old incomplete dispute', _ruling(dispute={'pr': 7}), 'unknown', 'formal',
+        (G_KIND,), 'DIFF-K2')
+    for key in ('pr', 'finding_id', 'head_sha', 'review_version', 'dispute_text_sha256'):
+        add('ruling, dispute without %s' % key, _ruling(dispute=_dispute(**{key: _DROP})),
+            'unknown', 'formal', (G_KIND,), 'DIFF-K2')
+    add('ruling, dispute with extra key', _ruling(dispute=_dispute(extra=1)), 'unknown',
+        'formal', (G_KIND,), 'DIFF-K2')
+    for value in (8, True, '7', None, 7.0):
+        add('ruling, dispute pr %r' % (value,), _ruling(dispute=_dispute(pr=value)),
+            'unknown', 'formal', (G_KIND,), 'DIFF-K2')
+    for value in (True, '7', None, 7.0, _DROP):
+        add('ruling, item pr %r' % (value,), _ruling(pr=value), 'unknown', 'formal',
+            (G_KIND,), 'DIFF-K2')
+    for value in ('', 'f1', 'F0', 'F01', 'F12345', 'F', 'F1 ', ' F1', 'F1a', 'G1', 1, None):
+        add('ruling, finding_id %r' % (value,), _ruling(dispute=_dispute(finding_id=value)),
+            'unknown', 'formal', (G_KIND,), 'DIFF-K2')
+    for value in ('cd' * 20, HEAD[:39], HEAD + 'a', HEAD.upper(), '', None, 1):
+        add('ruling, dispute head_sha %r' % (value,),
+            _ruling(dispute=_dispute(head_sha=value)), 'unknown', 'formal', (G_KIND,), 'DIFF-K2')
+    for value in (HEAD[:39], HEAD.upper(), 'xy' * 20, '', None, 1, _DROP):
+        add('ruling, item head_sha %r' % (value,), _ruling(head_sha=value), 'unknown',
+            'formal', (G_KIND,), 'DIFF-K2')
+    for value in (0, 10000, -1, True, '1', None, 1.0):
+        add('ruling, review_version %r' % (value,),
+            _ruling(dispute=_dispute(review_version=value)), 'unknown', 'formal',
+            (G_KIND,), 'DIFF-K2')
+    for value in (TEXT_HASH[:63], TEXT_HASH + '0', TEXT_HASH.upper(), 'g' * 64, '', None, 1):
+        add('ruling, dispute_text_sha256 %r' % (value,),
+            _ruling(dispute=_dispute(dispute_text_sha256=value)), 'unknown', 'formal',
+            (G_KIND,), 'DIFF-K2')
+    add('ruling, review_version 9999 is accepted', _ruling(
+        dispute=_dispute(review_version=9999)), 'ruling', 'formal', (G_KIND,), 'DIFF-K1')
     add('ruling without reviewer', _ruling(reviewer=_DROP), 'unknown', 'formal',
         (G_KIND,), 'DIFF-K2')
     for value in ('other-reviewer', 'Claude-Reviewer', 'claude-reviewer ', '', None, 1,
@@ -190,6 +239,9 @@ EXPECTED_WORDS = {
                       'REVIEW_BLOCKED': 'BLOCKED'},
     'ruling_comment': {'UPHELD': 'UPHELD', 'WITHDRAWN': 'WITHDRAWN'},
 }
+
+VERDICT_SET = frozenset(('PASS', 'FAIL', 'FIX', 'BLOCKED'))
+RULING_SET = frozenset(('RULING', 'UPHELD', 'WITHDRAWN'))
 
 _BASE_WORDS = ('PASS', 'FIX', 'FAIL', 'BLOCKED', 'RULING', 'UPHELD', 'WITHDRAWN',
                'REVIEW_PASS', 'REVIEW_FAIL', 'REVIEW_BLOCKED')
@@ -255,7 +307,11 @@ def _word_rows():
     # The accepted words next to the rows above.
     add('accepted: stored formal PASS', (), 'PASS', 'stored_formal_result', 'PASS')
     add('accepted: derived outcome', (), 'REVIEW_BLOCKED', 'event_outcome', 'BLOCKED')
-    add('accepted: stored ruling RULING', (), 'RULING', 'stored_ruling_result', 'RULING')
+    add('accepted: stored ruling BLOCKED', (), 'BLOCKED', 'stored_ruling_result', 'BLOCKED')
+    # A ruling word is not a verdict category: the verdict classifier gives unknown.
+    add('ruling word RULING is not a verdict', (), 'RULING', 'stored_ruling_result')
+    add('ruling word UPHELD is not a verdict', (), 'UPHELD', 'ruling_comment')
+    add('ruling word WITHDRAWN is not a verdict', (), 'WITHDRAWN', 'ruling_comment')
     return rows
 
 
@@ -335,9 +391,15 @@ class VerdictWordTableTest(unittest.TestCase):
             accepted = set()
             for word in universe:
                 with self.subTest(place=place, word=word):
-                    want = expected.get(word, UNKNOWN)
-                    self.assertEqual(classify_verdict_word(word, place), want)
-                    if want != UNKNOWN:
+                    category = expected.get(word, UNKNOWN)
+                    want_verdict = category if category in VERDICT_SET else UNKNOWN
+                    want_ruling = category if category in RULING_SET else UNKNOWN
+                    self.assertEqual(classify_verdict_word(word, place), want_verdict)
+                    self.assertEqual(review_classify.classify_ruling_word(word, place),
+                                     want_ruling)
+                    listed = review_classify.is_listed_word(word, place)
+                    self.assertEqual(listed, category != UNKNOWN)
+                    if listed:
                         accepted.add(word)
             self.assertEqual(accepted, set(expected), place)
 
@@ -345,7 +407,27 @@ class VerdictWordTableTest(unittest.TestCase):
         for place, expected in EXPECTED_WORDS.items():
             for word, category in expected.items():
                 with self.subTest(place=place, word=word):
-                    self.assertEqual(classify_verdict_word(word, place), category)
+                    self.assertTrue(review_classify.is_listed_word(word, place))
+                    if category in VERDICT_SET:
+                        self.assertEqual(classify_verdict_word(word, place), category)
+                        self.assertEqual(
+                            review_classify.classify_ruling_word(word, place), UNKNOWN)
+                    else:
+                        self.assertEqual(classify_verdict_word(word, place), UNKNOWN)
+                        self.assertEqual(
+                            review_classify.classify_ruling_word(word, place), category)
+
+    def test_verdict_result_set_is_pass_fail_fix_blocked_or_unknown(self):
+        universe = _word_universe() + list(NON_STR_VALUES)
+        places = list(EXPECTED_WORDS) + ['nope', None]
+        for place in places:
+            for word in universe:
+                with self.subTest(place=place, word=word):
+                    self.assertIn(classify_verdict_word(word, place),
+                                  VERDICT_SET | {UNKNOWN})
+        for _case, _readers, word, place, expected in WORD_ROWS:
+            self.assertIn(expected, VERDICT_SET | RULING_SET | {UNKNOWN})
+            self.assertIn(classify_verdict_word(word, place), VERDICT_SET | {UNKNOWN})
 
     def test_section_7_word_cases(self):
         for case, _readers, word, place, expected in WORD_ROWS:
@@ -360,17 +442,23 @@ class VerdictWordTableTest(unittest.TestCase):
                     with self.subTest(place=place, word=variant):
                         self.assertEqual(classify_verdict_word(variant, place), UNKNOWN)
 
-    def test_ruling_is_accepted_only_in_a_ruling_place(self):
+    def test_ruling_is_listed_only_in_a_ruling_place(self):
         for place in EXPECTED_WORDS:
             with self.subTest(place=place):
                 want = 'RULING' if place == 'stored_ruling_result' else UNKNOWN
-                self.assertEqual(classify_verdict_word('RULING', place), want)
+                self.assertEqual(review_classify.classify_ruling_word('RULING', place), want)
+                self.assertEqual(review_classify.is_listed_word('RULING', place),
+                                 place == 'stored_ruling_result')
+                self.assertEqual(classify_verdict_word('RULING', place), UNKNOWN)
 
     def test_non_str_words_are_unknown_in_every_place(self):
         for place in EXPECTED_WORDS:
             for word in NON_STR_VALUES:
                 with self.subTest(place=place, word=word):
                     self.assertEqual(classify_verdict_word(word, place), UNKNOWN)
+                    self.assertEqual(review_classify.classify_ruling_word(word, place),
+                                     UNKNOWN)
+                    self.assertFalse(review_classify.is_listed_word(word, place))
 
     def test_unknown_or_non_str_places_are_unknown(self):
         places = (None, True, 0, 1, '', ' ', 'nope', 'STORED_FORMAL_RESULT',
@@ -453,7 +541,7 @@ class PureModuleTest(unittest.TestCase):
         before = copy.deepcopy(item)
         self.assertEqual(classify_item_kind(item), 'ruling')
         self.assertEqual(item, before)
-        self.assertEqual(item['dispute'], {'pr': 1})
+        self.assertEqual(item['dispute'], _dispute())
 
 
 if __name__ == '__main__':
