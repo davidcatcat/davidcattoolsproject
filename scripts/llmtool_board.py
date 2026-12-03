@@ -968,7 +968,7 @@ def place_external(cards: list, counts: dict, badges_known: bool) -> None:
 # A merged Task titled "#N step 2", "#N child B", "#N P1-3" or "#N ... REPLAN"
 # did one part of a multi-part Issue (PM 2026-12-04).
 # A title opening "#N P6:" names one phase of a phased plan (PM 2026-12-04).
-PARTIAL_TITLE = re.compile(r"\b(step\s*\d+|child\s+[A-Za-z0-9]+|P\d+-\d+|REPLAN)\b"
+PARTIAL_TITLE = re.compile(r"\b(step\s*\d+|child\s+[A-Za-z0-9]+|P\d+-\d+[a-z]?|REPLAN)\b"
                            r"|^#\d+\s*:?\s*(P\d+)\b(?!-)", re.I)
 # Umbrella or tracking Issues that stay open on purpose: a JSON array of Issue
 # numbers the PM keeps. Missing file: nothing is excluded.

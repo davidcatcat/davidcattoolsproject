@@ -689,9 +689,10 @@ class GitHubExtraTests(unittest.TestCase):
             "e": {"finished": "MERGED", "issue": 10, "title": "#10 P1-3: regression guard"},
             "f": {"finished": "MERGED", "issue": 11, "title": "#11: tests pin stepper"},
             "g": {"finished": "MERGED", "issue": 12, "title": "#12 P6: slim the guide"},
-            "h": {"finished": "MERGED", "issue": 13, "title": "#13 fix the P0 crash"}})
+            "h": {"finished": "MERGED", "issue": 13, "title": "#13 fix the P0 crash"},
+            "i": {"finished": "MERGED", "issue": 14, "title": "#14 P1-2b: the written rule"}})
         self.assertEqual(merged, {7: "step 2", 8: "child B", 9: "REPLAN", 10: "P1-3", 11: "",
-                                  12: "P6", 13: ""})
+                                  12: "P6", 13: "", 14: "P1-2b"})
 
     def test_umbrella_list_file(self):
         tmp = tempfile.TemporaryDirectory()
