@@ -1818,13 +1818,14 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
     else:
         _refuse('HIGH_DEBUG_ARGUMENT_INVALID')
     if failed_corrections is not None:
-        claims = task.get('review_repair_claims', [])
-        if type(claims) is not list:
-            _refuse('HIGH_DEBUG_ARGUMENT_INVALID')
-        family_claims = [claim for claim in claims
-                         if type(claim) is dict and
-                         claim.get('family', f"pr-{claim.get('pr')}") == family]
-        if len(family_claims) < failed_corrections:
+        from . import lineage_counts
+        is_ec2 = family.endswith('-ec2')
+        base_family = family[:-len('-ec2')] if is_ec2 else family
+        counts = lineage_counts.lineage_counts(
+            store, task, base_family=base_family,
+            include_successors=callable(getattr(store, 'task_ids', None)))
+        count = counts['test_fails' if is_ec2 else 'review_repairs']
+        if type(count) is not int or count < failed_corrections:
             _refuse('HIGH_DEBUG_ARGUMENT_INVALID')
     _require_screen_cleared(task_id, family)
     # #1887: the review repair gate finds a confirmed RCA by the repair claim
