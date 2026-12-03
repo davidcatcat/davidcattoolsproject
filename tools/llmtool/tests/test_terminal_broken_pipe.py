@@ -130,12 +130,15 @@ class SilenceBrokenPipeNoLeakTest(unittest.TestCase):
     def test_no_file_descriptor_is_leaked_for_a_real_descriptor(self):
         read_fd, write_fd = os.pipe()
         write_stream = os.fdopen(write_fd, 'wb')
+        sink_fd = None
+        opened = closed = None
         try:
             with mock.patch('os.open', wraps=os.open) as spy_open, \
                     mock.patch('os.close', wraps=os.close) as spy_close:
                 silence_broken_pipe(write_stream)
-            opened = list(spy_open.call_args_list)
-            closed = list(spy_close.call_args_list)
+                opened = list(spy_open.call_args_list)
+                closed = list(spy_close.call_args_list)
+                sink_fd = spy_open.return_value
         finally:
             write_stream.close()
             os.close(read_fd)
@@ -144,7 +147,10 @@ class SilenceBrokenPipeNoLeakTest(unittest.TestCase):
                          'descriptor')
         self.assertEqual(opened[0].args, (os.devnull, os.O_WRONLY),
                          'the temporary sink is not opened on devnull')
-        sink_fd = opened[0].args[0]
+        self.assertIsInstance(sink_fd, int,
+                              'the temporary sink fd was not captured')
+        self.assertNotIn(sink_fd, (read_fd, write_fd),
+                         'the sink reused a descriptor owned by the test')
         self.assertEqual(closed, [mock.call(sink_fd)],
                          'the temporary devnull sink was not closed')
 
