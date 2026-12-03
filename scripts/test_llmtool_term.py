@@ -55,7 +55,7 @@ class WebSocketFrameTests(unittest.TestCase):
         return bt.WebSocket(io.BufferedReader(io.BytesIO(data)), out), out
 
     def test_accept_key_matches_rfc_example(self):
-        self.assertEqual(bt.accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzZxK+xOo1s=")
+        self.assertEqual(bt.accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
 
     def test_masked_text_binary_and_large_frames(self):
         big = os.urandom(70000)
