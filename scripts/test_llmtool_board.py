@@ -364,7 +364,8 @@ class CiTests(unittest.TestCase):
         self.assertEqual(cards[2].get("ci"), None)
 
     def test_read_failure_is_a_problem_not_a_guess(self):
-        ci = board.CiSource(read=mock.Mock(side_effect=RuntimeError("gh")))
+        ci = board.CiSource(read=mock.Mock(side_effect=RuntimeError("gh")),
+                            read_extra=lambda: (set(), [], 0))
         ci.badges = {10: {"linux": "pass"}}
         ci.refresh()
         self.assertIsNone(ci.badges)
@@ -372,7 +373,7 @@ class CiTests(unittest.TestCase):
 
     def test_board_payload_carries_ci_and_rebuilds_when_it_changes(self):
         ci = board.CiSource(read=lambda: {(77, self.SHA): self.head(
-            {"linux"}, {"linux": ("in_progress", "")})})
+            {"linux"}, {"linux": ("in_progress", "")})}, read_extra=lambda: (set(), [], 0))
         ci.refresh()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -394,6 +395,57 @@ class CiTests(unittest.TestCase):
         payload = {"cards": [{"short": "aaaa1111", "column": "reviewing", "step": "DISPATCH_REVIEW",
                               "pr": 77, "ci": {"linux": "pass", "mac": "running"}}]}
         self.assertIn("CI Linux✓ Mac⏳", board.render_text(payload))
+
+
+class GitHubExtraTests(unittest.TestCase):
+    PAYLOAD = {"data": {"repository": {
+        "pullRequests": {"nodes": [{"number": 70}, {"number": "x"}]},
+        "issues": {"totalCount": 5, "nodes": [
+            {"number": 42, "title": "worked on", "createdAt": "2026-12-01T00:00:00Z"},
+            {"number": 43, "title": "nobody yet", "createdAt": "2026-12-02T00:00:00Z"},
+            {"title": "no number"}]}}}}
+
+    def test_parse(self):
+        closed, issues, total = board.github_extra(self.PAYLOAD)
+        self.assertEqual((closed, [i["number"] for i in issues], total), ({70}, [42, 43], 5))
+        for bad in ({}, {"errors": [{}], "data": {}}, {"data": {"repository": {}}}):
+            with self.assertRaises(ValueError):
+                board.github_extra(bad)
+
+    def cards(self):
+        return [{"id": "r1", "column": "reviewing", "pr": 70, "issue": 41},
+                {"id": "r2", "column": "testing", "pr": 71, "issue": 42},
+                {"id": "d1", "column": "done", "pr": 70, "issue": 43}]
+
+    def test_closed_pr_card_leaves_and_open_issues_without_work_are_listed(self):
+        counts = {"reviewing": 1, "testing": 1, "done": 1}
+        _, issues, total = board.github_extra(self.PAYLOAD)
+        out = board.apply_github(self.cards(), counts, {70}, issues, total, NOW)
+        self.assertEqual([c["id"] for c in out], ["issue-43", "r2", "d1"])
+        self.assertEqual((counts["reviewing"], counts["pr_closed"], counts["issues"],
+                          counts["issues_unlisted"]), (0, 1, 1, 3))
+        self.assertEqual((out[0]["column"], out[0]["kind"], out[0]["short"]),
+                         ("issues", "issue", "#43"))
+
+    def test_unknown_github_changes_nothing(self):
+        counts = {"reviewing": 1, "testing": 1, "done": 1}
+        out = board.apply_github(self.cards(), counts, None, None, 0, NOW)
+        self.assertEqual([c["id"] for c in out], ["r1", "r2", "d1"])
+        self.assertEqual((counts["reviewing"], counts["pr_closed"]), (1, 0))
+
+    def test_extra_read_failure_is_a_problem(self):
+        ci = board.CiSource(read=lambda: {}, read_extra=mock.Mock(side_effect=OSError()))
+        ci.closed_prs = {1}
+        ci.refresh()
+        self.assertEqual((ci.closed_prs, ci.issues, ci.badges), (None, None, {}))
+        self.assertIn("GITHUB_ISSUES_UNAVAILABLE", ci.problem)
+
+    def test_text_lists_issues(self):
+        payload = {"cards": [{"short": "#43", "kind": "issue", "column": "issues",
+                              "title": "nobody yet", "waiting_seconds": 7200}]}
+        text = board.render_text(payload)
+        self.assertIn("[待建任務]", text)
+        self.assertIn("#43  已開 2h00m  nobody yet", text)
 
 
 class ServerTests(unittest.TestCase):
