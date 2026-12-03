@@ -183,6 +183,34 @@ class UnattributedTests(_Case):
         self.assertRefused(NOT_IDLE)
         self.assertEqual(self._note(AGY)['worker'], AGY)
 
+    def _finished_unreadable_state(self, profile):
+        """A finished (abandoned) Task of ``profile`` whose Developer state is unknown.
+
+        The route is readable, so the Task is attributed; the state is not, so the
+        route view cannot summarize it, and being finished it is not PM-needed.
+        """
+        task_id = uuid.uuid4().hex
+        path = self.store.root / (task_id + '.json')
+        path.write_text(json.dumps({
+            'task_id': task_id, 'abandonment': {'reason': 'Synthetic abandonment'},
+            'developer': {'provider_profile': profile, 'state': 'SYNTHETIC_UNKNOWN_STATE'}}),
+            encoding='utf-8')
+        os.chmod(path, 0o600)
+        return task_id
+
+    def test_a_finished_task_of_the_route_with_an_unreadable_state_still_refuses(self):
+        # F1 of PR #3307 v3: such a Task is in neither pm_needed nor the run
+        # identities, so the named route keeps the run identity refusal.
+        self._finished_unreadable_state('codex')
+        self.assertEqual(idle_route_reminder.pm_needed(self.store, rescan=True), {})
+        self.assertRefused(RUN_UNREADABLE)
+        # Another route is not held by it.
+        self.assertEqual(self._note(AGY)['worker'], AGY)
+
+    def test_a_finished_unreadable_task_of_another_route_does_not_refuse_this_route(self):
+        self._finished_unreadable_state('agy')
+        self.assertEqual(self._note()['worker'], CODEX)
+
     def test_the_refusal_still_shows_an_unattributed_task_apart_from_the_route(self):
         task_id = self._needs_pm()
         loose = self._raw_record('not-an-object').stem

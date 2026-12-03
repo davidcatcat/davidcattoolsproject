@@ -42,7 +42,11 @@ a note is never recorded on doubt. An unattributed Task (an unreadable record)
 belongs to no route, so it never blocks a note: ``record`` judges the route view
 and the run identities from the same scan without the all-or-nothing rule of
 ``observe_runs``. The refusal still lists it, apart from the route's own Tasks;
-the inbox read is unchanged and still treats an unreadable record as doubt. A route with no PM-needed Task keeps every rule above.
+the inbox read is unchanged and still treats an unreadable record as doubt. A
+record whose route is the named one but whose Developer state cannot be read
+(for example a finished Task) is not unattributed: its run identity is missing,
+so the note is refused as ``IDLE_NOTE_RUN_UNREADABLE``, as before. A route with
+no PM-needed Task keeps every rule above.
 """
 
 import json
@@ -249,18 +253,55 @@ def _refuse_pm_needed(store, route):
                               unattributed=entries[len(held):])
 
 
-def _route_state(store):
+def _holds_unreadable_run(store, route, task_ids):
+    """True when one of these unreadable-summary Tasks is attributed to ``route``.
+
+    A record that cannot be read at all, or whose Developer route cannot be read,
+    is unattributed (``idle_route_reminder._developer_route`` gives None) and
+    never counts. A finished Task whose route is readable but whose Developer
+    state is not is left out of ``pm_needed`` and of the run identities, so the
+    named route's identity is incomplete: that is the old refusal (F1 of PR #3307
+    v3). Reads only; raises ``IdleNoteRefused`` when the store cannot be opened.
+    """
+    if not task_ids:
+        return False
+    directory = None
+    try:
+        directory = store._dirfd(create=False)
+        if directory is None:
+            raise OSError('Task store root is gone')
+        for task_id in task_ids:
+            try:
+                record = store._read_at(directory, task_id, validate=False)
+            except Exception:
+                continue
+            if idle_route_reminder._developer_route(record) == route:
+                return True
+    except Exception:
+        raise IdleNoteRefused(PM_NEEDED_UNREADABLE) from None
+    finally:
+        if directory is not None:
+            os.close(directory)
+    return False
+
+
+def _route_state(store, route):
     """(route view, finished-run identity by route) from the scan of the PM-needed check.
 
     Unlike ``observe_runs``, a record that cannot be read does not blank the view:
     such a record is unattributed, belongs to no route and must not block the note
     of a named route (#3195 child B). A record whose route is known is already
-    refused by ``_refuse_pm_needed``. The scan is reused, never taken again, and
-    the route view is the child A one (``_route_view``). Reads only.
+    refused by ``_refuse_pm_needed`` while it is unfinished; a finished one whose
+    Developer state cannot be read leaves ``route`` without a complete run
+    identity and is refused as ``IDLE_NOTE_RUN_UNREADABLE``, as before. The scan
+    is reused, never taken again, and the route view is the child A one
+    (``_route_view``). Reads only.
     """
     scan = idle_route_reminder._full_scan(store, False)
     if scan is None:
         raise IdleNoteRefused(PM_NEEDED_UNREADABLE)
+    if _holds_unreadable_run(store, route, sorted(scan[5])):
+        raise IdleNoteRefused('IDLE_NOTE_RUN_UNREADABLE')
     return idle_route_reminder._route_view(store, scan[:5]), dict(scan[2])
 
 
@@ -287,7 +328,7 @@ def record(store, *, route, kind, reason, reference=None):
     _refuse_pm_needed(store, route)
     # Read before the note is written: a run that ends later invalidates it. The
     # scan of the check above is reused, so both come from the same read.
-    view, runs = _route_state(store)
+    view, runs = _route_state(store, route)
     if route not in runs:
         raise IdleNoteRefused('IDLE_NOTE_RUN_UNREADABLE')
     if route not in view['idle']:
