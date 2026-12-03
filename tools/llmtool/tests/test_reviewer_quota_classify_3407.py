@@ -279,7 +279,11 @@ class ClaudeReviewerBridgeAndBlockTests(unittest.TestCase):
             common_dir='/repo/.git',
         )
 
-        def invoke_bridge(args, **_kwargs):
+        real_run = review_dispatch.subprocess.run
+
+        def invoke_bridge(args, **kwargs):
+            if len(args) < 3 or args[1] != '-B' or Path(args[2]).name != 'claude_bg_dispatch.py':
+                return real_run(args, **kwargs)
             out, err = StringIO(), StringIO()
             # Drop [python, -B, script.py] and pass CLI args to the real bridge _main;
             # inside the bridge, subprocess.run executes the real stubbed `claude` binary.
@@ -392,7 +396,10 @@ class ClaudeReviewerBridgeAndBlockTests(unittest.TestCase):
             self.assertEqual(
                 review_dispatch._select_reviewer(task, 'agy-reviewer', store=store),
                 'agy-reviewer')
-            agy_task = dict(task, developer=dict(task['developer'], provider_profile='agy'))
+            agy_task = dict(
+                task,
+                developer=dict(task['developer'], provider_profile='agy', model='gemini-2.5-pro'),
+            )
             self.assertEqual(
                 review_dispatch._select_reviewer(agy_task, 'codex-reviewer', store=store),
                 'codex-reviewer')
