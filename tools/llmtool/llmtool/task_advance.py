@@ -550,10 +550,6 @@ def _issue_comments(number, github_get):
 # check. The gates load that same classifier (never a local copy) and require
 # the union of the checks: a code PR that also changes docs, the gateway or
 # ai-loop still needs those checks. Never a check that cannot appear.
-_AI_LOOP_CHECK = 'ai-loop helper tests (Python 3.14)'
-_GATEWAY_CHECK = 'gateway tests (Linux 3.14)'
-# In linux_flags() order: code, docs, gateway, ai_loop.
-_LINUX_FLAG_CHECKS = ('check (Linux 3.14)', 'check (docs)', _GATEWAY_CHECK, _AI_LOOP_CHECK)
 _CI_PATH_CLASSES = []
 _UNSET = mac_full_due._UNSET
 MERGE_CI_PROFILE_INVALID = 'MERGE_CI_PROFILE_INVALID'
@@ -572,6 +568,50 @@ def _resolve_ci_profile(profile=_UNSET):
     if len(set(checks)) != len(checks):
         raise mac_full_due.ProfileError('ci_profile')
     return resolved
+
+
+try:
+    _DEFAULT_PROFILE = _resolve_ci_profile()
+except Exception:
+    _DEFAULT_PROFILE = None
+
+
+def _default_ci_profile():
+    """Return the cold-loaded default CiProfile, or resolve it on demand."""
+    if _DEFAULT_PROFILE is not None:
+        return _DEFAULT_PROFILE
+    return _resolve_ci_profile()
+
+
+if _DEFAULT_PROFILE is not None:
+    _AI_LOOP_CHECK = _DEFAULT_PROFILE.ai_loop_check
+    _GATEWAY_CHECK = _DEFAULT_PROFILE.gateway_check
+    # In linux_flags() order: code, docs, gateway, ai_loop.
+    _LINUX_FLAG_CHECKS = (
+        _DEFAULT_PROFILE.linux_code_check,
+        _DEFAULT_PROFILE.docs_check,
+        _GATEWAY_CHECK,
+        _AI_LOOP_CHECK,
+    )
+    _MAC_CHECK = _DEFAULT_PROFILE.macos_check
+
+
+def __getattr__(name):
+    if name in ('_AI_LOOP_CHECK', '_GATEWAY_CHECK', '_LINUX_FLAG_CHECKS', '_MAC_CHECK'):
+        resolved = _resolve_ci_profile()
+        values = {
+            '_AI_LOOP_CHECK': resolved.ai_loop_check,
+            '_GATEWAY_CHECK': resolved.gateway_check,
+            '_LINUX_FLAG_CHECKS': (
+                resolved.linux_code_check,
+                resolved.docs_check,
+                resolved.gateway_check,
+                resolved.ai_loop_check,
+            ),
+            '_MAC_CHECK': resolved.macos_check,
+        }
+        return values[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _ci_path_classes():
@@ -597,7 +637,16 @@ def _required_linux_checks(paths, old_paths=(), *, profile=_UNSET):
     for callers outside the merge gate (such as ``_review_ci_gate``).
     """
     if profile is _UNSET:
-        flag_checks = _LINUX_FLAG_CHECKS
+        if '_LINUX_FLAG_CHECKS' in globals():
+            flag_checks = _LINUX_FLAG_CHECKS
+        else:
+            resolved = _default_ci_profile()
+            flag_checks = (
+                resolved.linux_code_check,
+                resolved.docs_check,
+                resolved.gateway_check,
+                resolved.ai_loop_check,
+            )
     else:
         resolved = _resolve_ci_profile(profile)
         flag_checks = (
@@ -821,7 +870,10 @@ def _review_ci_gate(number, head, github_get, latest_out=None, read_out=None, *,
     runs = checks['check_runs']
     if any(type(item) is not dict for item in runs):
         return 'WAITING_CI', 'LINUX_CI_UNAVAILABLE'
-    required_checks = _required_linux_checks(paths, old_paths, profile=profile)
+    try:
+        required_checks = _required_linux_checks(paths, old_paths, profile=profile)
+    except mac_full_due.ProfileError:
+        return 'REFUSED', MERGE_CI_PROFILE_INVALID
     if required_checks is None:
         return 'WAITING_CI', 'LINUX_CI_UNAVAILABLE'
     # Any required Linux-workflow check failure routes to CI_FAILED; the Mac
@@ -857,8 +909,6 @@ def _review_ci_gate(number, head, github_get, latest_out=None, read_out=None, *,
     return None, None
 
 
-# #1502 WP-D D11: required exact-head CI checks a CI repair may answer.
-_MAC_CHECK = 'check (macOS 3.13)'
 # These conclusions say the CI environment stopped the check: wait uncounted,
 # never re-run or re-request CI (main PM open-item 1).
 _CI_ENV_CONCLUSIONS = ('cancelled', 'startup_failure')
@@ -1072,7 +1122,12 @@ def _mac_capacity_cancel(run, head, github_get, number=None, *, profile=_UNSET):
     file; one that does not validate returns None (#2793 A13.0 slice 6).
     """
     if profile is _UNSET:
-        mac_check, mac_workflow = _MAC_CHECK, '.github/workflows/llmtool-mac-ci.yml'
+        try:
+            resolved = _default_ci_profile()
+        except mac_full_due.ProfileError:
+            return None
+        mac_check = _MAC_CHECK if '_MAC_CHECK' in globals() else resolved.macos_check
+        mac_workflow = '.github/workflows/' + resolved.macos_workflow_file
     else:
         try:
             resolved = _resolve_ci_profile(profile)
@@ -1620,7 +1675,13 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
     refuses with MERGE_CI_PROFILE_INVALID (#2793 A13.0 slice 6).
     """
     if profile is _UNSET:
-        mac_check, linux_check = _MAC_CHECK, _LINUX_FLAG_CHECKS[0]
+        try:
+            resolved = _default_ci_profile()
+        except mac_full_due.ProfileError:
+            return 'REFUSED', [MERGE_CI_PROFILE_INVALID], None
+        mac_check = _MAC_CHECK if '_MAC_CHECK' in globals() else resolved.macos_check
+        linux_check = (_LINUX_FLAG_CHECKS[0] if '_LINUX_FLAG_CHECKS' in globals()
+                       else resolved.linux_code_check)
     else:
         try:
             profile = _resolve_ci_profile(profile)
