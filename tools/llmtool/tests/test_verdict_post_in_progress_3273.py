@@ -324,6 +324,35 @@ class OtherCausesUnchangedTests(_Base):
         self.assert_not_posted_stop(result)
         self.assertEqual(self.posts, [])
 
+    def test_fenced_refusal(self):
+        # A newer attempt claims the post between this owner's list and its post,
+        # so the fence refuses (VERDICT_POST_FENCED) and nothing is posted.
+        newer = dict(
+            review_dispatch._receipt_identity(TASK, self.claim, codex_text()),
+            state='POSTING', owner='dispatch', attempt='f' * 32,
+            started_at=time.time(), updated_at=time.time())
+        claimed = []
+
+        def github_get(path):
+            if not path.startswith('issues/'):
+                return []
+            current = self.receipt()
+            if (not claimed and type(current) is dict and
+                    current.get('state') == 'POSTING' and
+                    current.get('owner') == 'dispatch'):
+                claimed.append(True)
+                review_dispatch._write_receipt(
+                    self.post_dir(), self.post_name(), newer)
+            return []
+
+        self.github_get = github_get
+        result = self.advance()
+        self.assert_not_posted_stop(result)
+        self.assertEqual(claimed, [True])
+        self.assertEqual(self.posts, [])
+        # The newer attempt's receipt is left exactly as it wrote it.
+        self.assertEqual(self.receipt(), newer)
+
     def test_posted_but_never_listed_is_unverified(self):
         self.github_get = self.make_github_get(visible_after_reads=None)
         result = self.advance()
