@@ -534,6 +534,17 @@
   });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") tip.hidden = true; });
 
+  // ---- full screen (the whole page, so the button stays in reach) -----------
+  var full = document.getElementById("full");
+  if (!document.fullscreenEnabled || !root.requestFullscreen) full.hidden = true;
+  full.addEventListener("click", function () {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else root.requestFullscreen().catch(function () { /* the browser refused: stay as is */ });
+  });
+  document.addEventListener("fullscreenchange", function () {
+    full.textContent = document.fullscreenElement ? "✕ 離開全螢幕" : "⛶ 全螢幕";
+  });
+
   // ---- polling ---------------------------------------------------------------
   var pulse = document.getElementById("pulse");
   var stamp = document.getElementById("stamp");

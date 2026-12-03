@@ -786,6 +786,7 @@ class ServerTests(unittest.TestCase):
         status, kind, body = self.get(f"/{t}/office")
         self.assertEqual((status, kind), (200, "text/html; charset=utf-8"))
         self.assertIn(b'src="office.js"', body)
+        self.assertIn(b'id="full"', body)
         self.assertNotIn(b"style=", body)       # style-src 'self': no inline style
         self.assertIn("javascript", self.get(f"/{t}/office.js")[1])
         self.assertIn("css", self.get(f"/{t}/office.css")[1])

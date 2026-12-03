@@ -250,6 +250,7 @@ class ServerTests(unittest.TestCase):
         self.assertIn("frame-src 'self'", csp)
         self.assertIn(b'id="board-frame"', body)
         self.assertIn(b'id="office-frame"', body)
+        self.assertIn(b'title="\xe8\xbe\xa6\xe5\x85\xac\xe5\xae\xa4" allowfullscreen', body)   # its full-screen button
         _, office_csp, _ = self.http("GET", f"/{self.token}/office")
         self.assertIn("frame-ancestors 'self'", office_csp)
         self.assertIn("script-src 'self';", office_csp)
