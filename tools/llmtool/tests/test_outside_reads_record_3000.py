@@ -106,7 +106,9 @@ def _write_allowed_policy(path):
 class OutsideReadsStoreTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name) / 'store'
+        # Resolve before TaskStore opens the root: macOS temp dirs live under
+        # /var, a symlink, and TaskStore rejects symlinked path components.
+        self.root = Path(self.temp.name).resolve() / 'store'
         self.root.mkdir(mode=0o700)
         self.policy_path = _write_allowed_policy(
             Path(self.temp.name) / 'worker-dispatch.json')
