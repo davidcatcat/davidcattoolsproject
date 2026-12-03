@@ -886,15 +886,30 @@ def capture_snapshot(root):
                     exc, fallback_step=step,
                     fallback_subcommand=(args[0] if args else None))) from None
 
+    def text(raw, *, step, subcommand):
+        """Decode one read and name the step/command when decoding fails."""
+        try:
+            return raw.decode().strip()
+        except Exception as exc:
+            raise RouteError(
+                'ROUTE_GIT_INSPECTION_FAILED',
+                facts=_snapshot_read_facts(
+                    exc, fallback_step=step,
+                    fallback_subcommand=subcommand)) from None
+
     files = _snapshot_files(root)
-    branch = git('branch', '--show-current', limit=4096).decode().strip()
-    branch_ref = (git(
-        'rev-parse', '--verify', f'refs/heads/{branch}', limit=4096).decode().strip()
+    branch = text(git('branch', '--show-current', limit=4096),
+                  step=SNAPSHOT_STEP_GIT_IDENTITY, subcommand='branch')
+    branch_ref = (text(
+        git('rev-parse', '--verify', f'refs/heads/{branch}', limit=4096),
+        step=SNAPSHOT_STEP_GIT_IDENTITY, subcommand='rev-parse')
                   if branch else '')
-    git_dir = Path(git(
-        'rev-parse', '--path-format=absolute', '--git-dir', limit=4096).decode().strip())
-    common_dir = Path(git(
-        'rev-parse', '--path-format=absolute', '--git-common-dir', limit=4096).decode().strip())
+    git_dir = Path(text(
+        git('rev-parse', '--path-format=absolute', '--git-dir', limit=4096),
+        step=SNAPSHOT_STEP_GIT_IDENTITY, subcommand='rev-parse'))
+    common_dir = Path(text(
+        git('rev-parse', '--path-format=absolute', '--git-common-dir', limit=4096),
+        step=SNAPSHOT_STEP_GIT_IDENTITY, subcommand='rev-parse'))
     refs_raw = git(
         'for-each-ref',
         '--format=%(refname) %(objectname) %(*objectname) %(objecttype)',
@@ -912,14 +927,25 @@ def capture_snapshot(root):
                 exc, fallback_step=SNAPSHOT_STEP_REFS,
                 fallback_subcommand='for-each-ref')) from None
     # Read after refs: a list older than refs could miss a new worktree's branch.
-    branch_line = b'branch refs/heads/'
-    worktree_branches = frozenset(
-        os.fsdecode(line[len(branch_line):])
-        for line in git('worktree', 'list', '--porcelain', limit=1024 * 1024).split(b'\n')
-        if line.startswith(branch_line)) - {branch}
-    head = git('rev-parse', '--verify', 'HEAD', limit=4096).decode().strip()
-    head_commits = frozenset(git(
-        'rev-list', '--topo-order', 'HEAD', limit=1024 * 1024).decode().splitlines())
+    try:
+        branch_line = b'branch refs/heads/'
+        worktree_branches = frozenset(
+            os.fsdecode(line[len(branch_line):])
+            for line in git('worktree', 'list', '--porcelain', limit=1024 * 1024).split(b'\n')
+            if line.startswith(branch_line)) - {branch}
+    except RouteError:
+        raise
+    except Exception as exc:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_read_facts(
+                exc, fallback_step=SNAPSHOT_STEP_GIT_IDENTITY,
+                fallback_subcommand='worktree')) from None
+    head = text(git('rev-parse', '--verify', 'HEAD', limit=4096),
+                step=SNAPSHOT_STEP_GIT_IDENTITY, subcommand='rev-parse')
+    head_commits = frozenset(text(
+        git('rev-list', '--topo-order', 'HEAD', limit=1024 * 1024),
+        step=SNAPSHOT_STEP_GIT_IDENTITY, subcommand='rev-list').splitlines())
 
     def file_digest(path):
         try:
@@ -980,22 +1006,30 @@ def capture_snapshot(root):
         if name.startswith('refs/heads/')
     }
     default_branches = {b'main', b'master', b'default'}
+    configured_default = ''
     try:
-        configured_default = task_completion._git(
+        configured_raw = task_completion._git(
             root, ('config', '--no-includes', '--get', 'init.defaultBranch'),
-            limit=4096).decode().strip()
-        if configured_default:
-            default_branches.add(os.fsencode(configured_default))
+            limit=4096)
     except LLMToolError:
         pass
+    else:
+        configured_default = text(
+            configured_raw, step=SNAPSHOT_STEP_GIT_IDENTITY, subcommand='config')
+    if configured_default:
+        default_branches.add(os.fsencode(configured_default))
+    remote_head = ''
     try:
-        remote_head = task_completion._git(
+        remote_raw = task_completion._git(
             root, ('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'),
-            limit=4096).decode().strip()
-        if remote_head.startswith('refs/remotes/origin/'):
-            default_branches.add(os.fsencode(remote_head[len('refs/remotes/origin/'):]))
+            limit=4096)
     except LLMToolError:
         pass
+    else:
+        remote_head = text(
+            remote_raw, step=SNAPSHOT_STEP_GIT_IDENTITY, subcommand='symbolic-ref')
+    if remote_head.startswith('refs/remotes/origin/'):
+        default_branches.add(os.fsencode(remote_head[len('refs/remotes/origin/'):]))
 
     git = {
         'head': head,
@@ -1120,7 +1154,13 @@ def _git_status_paths(root):
         raw = task_completion._git(
             root, ('status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored'),
             limit=1024 * 1024)
-    except LLMToolError as exc:
+    except Exception as exc:
+        if not isinstance(exc, LLMToolError):
+            raise RouteError(
+                'ROUTE_GIT_INSPECTION_FAILED',
+                facts=_snapshot_read_facts(
+                    exc, fallback_step=SNAPSHOT_STEP_PORCELAIN_STATUS,
+                    fallback_subcommand='status')) from None
         if getattr(exc, 'snapshot_step', None) is None:
             exc.snapshot_step = SNAPSHOT_STEP_PORCELAIN_STATUS
         raise

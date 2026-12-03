@@ -294,6 +294,85 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
             'inner_code': 'GIT_INSPECTION_FAILED',
         })
 
+    def test_baseline_status_non_llmtool_failure_keeps_step_and_command(self):
+        def git(root, args, *, limit=None, **kwargs):
+            command = args[0]
+            if command == 'status':
+                raise OSError('synthetic status failure')
+            if command == 'rev-parse':
+                if '--show-toplevel' in args:
+                    return str(root).encode()
+                if '--git-common-dir' in args or '--git-dir' in args:
+                    return (str(root) + '/missing-git-dir').encode()
+                return b'a' * 40
+            if command == 'branch':
+                return b'main'
+            raise AssertionError('unexpected Git read: ' + command)
+
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch('llmtool.task_completion._git', side_effect=git):
+                with self.assertRaises(RouteError) as caught:
+                    run_route(self.route, request(temp), gate=lambda: True,
+                              runner=lambda *args: self.fail('runner must not start'),
+                              boundary=SnapshotBoundary(),
+                              snapshot=lambda root: self.before)
+
+        self.assertEqual(caught.exception.code, 'FAKE_D6_BINDING_INVALID')
+        self.assertEqual(caught.exception.facts, {
+            'snapshot_step': 'STATUS',
+            'git_subcommand': 'status',
+            'inner_code': 'EXCEPTION',
+        })
+
+    def test_invalid_utf8_git_output_records_step_and_command(self):
+        for target in ('branch', 'rev-parse', 'rev-list'):
+            with self.subTest(target=target):
+                with tempfile.TemporaryDirectory() as temp:
+                    def git(root, args, *, limit=None, step=None, **kwargs):
+                        command = args[0]
+                        if command == target:
+                            return b'\xff'
+                        if command == 'branch':
+                            return b'main'
+                        if command == 'rev-parse':
+                            if '--git-dir' in args or '--git-common-dir' in args:
+                                return b'/private/tmp/git-dir'
+                            return b'a' * 40
+                        if command in ('for-each-ref', 'ls-files', 'worktree'):
+                            return b''
+                        if command in ('config', 'symbolic-ref'):
+                            raise task_completion.LLMToolError('synthetic missing')
+                        raise AssertionError('unexpected Git read: ' + command)
+
+                    with mock.patch('llmtool.developer_routes.base.task_completion._git',
+                                    side_effect=git):
+                        with self.assertRaises(RouteError) as caught:
+                            capture_snapshot(temp)
+
+                self.assertEqual(caught.exception.code, 'ROUTE_GIT_INSPECTION_FAILED')
+                self.assertEqual(caught.exception.facts, {
+                    'snapshot_step': 'GIT_IDENTITY',
+                    'git_subcommand': target,
+                    'inner_code': 'EXCEPTION',
+                })
+                rendered = ' '.join((caught.exception.code,
+                                     repr(caught.exception.facts),
+                                     str(caught.exception)))
+                self.assertNotIn('/private/tmp', rendered)
+
+    def test_porcelain_status_non_llmtool_failure_records_step_and_command(self):
+        from llmtool.developer_routes import base as route_base
+        with mock.patch.object(route_base.task_completion, '_git',
+                               side_effect=OSError('synthetic status failure')):
+            with self.assertRaises(RouteError) as caught:
+                route_base._git_status_paths('/root')
+        self.assertEqual(caught.exception.code, 'ROUTE_GIT_INSPECTION_FAILED')
+        self.assertEqual(caught.exception.facts, {
+            'snapshot_step': 'PORCELAIN_STATUS',
+            'git_subcommand': 'status',
+            'inner_code': 'EXCEPTION',
+        })
+
 
 if __name__ == '__main__':
     unittest.main()

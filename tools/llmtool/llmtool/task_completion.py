@@ -421,13 +421,41 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
         process.stderr.close()
 
 
+def _label_git_failure(exc, *, step=None, subcommand=None):
+    """Attach fixed snapshot metadata to a failed Git read without copying output."""
+    if step is not None and getattr(exc, 'snapshot_step', None) is None:
+        try:
+            exc.snapshot_step = step
+        except Exception:
+            pass
+    if subcommand is not None and getattr(exc, 'git_subcommand', None) is None:
+        try:
+            exc.git_subcommand = subcommand
+        except Exception:
+            pass
+    return exc
+
+
 def _git_step(root, args, *, limit=_GIT_LIMIT, step=None):
     """Run one fixed Git read and label a failure with its snapshot step."""
     try:
         return _git(root, args, limit=limit)
-    except LLMToolError as exc:
-        if step is not None and getattr(exc, 'snapshot_step', None) is None:
-            exc.snapshot_step = step
+    except Exception as exc:
+        _label_git_failure(
+            exc, step=step,
+            subcommand=(args[0] if args and type(args[0]) is str else None))
+        raise
+
+
+def _git_text(root, args, *, limit=_GIT_LIMIT, step=None):
+    """Run one fixed Git read and decode it, labelling a decode failure too."""
+    raw = _git_step(root, args, limit=limit, step=step)
+    try:
+        return raw.decode().strip()
+    except Exception as exc:
+        _label_git_failure(
+            exc, step=step,
+            subcommand=(args[0] if args and type(args[0]) is str else None))
         raise
 
 
@@ -442,15 +470,15 @@ class GitSnapshot:
 
 def collect_git_snapshot(root):
     root = os.path.realpath(root)
-    actual_root = _git_step(root, ('rev-parse', '--show-toplevel'), limit=4096,
-                            step='GIT_IDENTITY').decode().strip()
-    common = _git_step(root, ('rev-parse', '--path-format=absolute', '--git-common-dir'),
-                       limit=4096, step='GIT_IDENTITY').decode().strip()
+    actual_root = _git_text(root, ('rev-parse', '--show-toplevel'), limit=4096,
+                            step='GIT_IDENTITY')
+    common = _git_text(root, ('rev-parse', '--path-format=absolute', '--git-common-dir'),
+                       limit=4096, step='GIT_IDENTITY')
     _reject_legacy_grafts(root, common, step='GIT_IDENTITY')
-    branch = _git_step(root, ('branch', '--show-current'), limit=4096,
-                       step='GIT_IDENTITY').decode().strip()
-    head = _git_step(root, ('rev-parse', '--verify', 'HEAD'), limit=4096,
-                     step='GIT_IDENTITY').decode().strip()
+    branch = _git_text(root, ('branch', '--show-current'), limit=4096,
+                       step='GIT_IDENTITY')
+    head = _git_text(root, ('rev-parse', '--verify', 'HEAD'), limit=4096,
+                     step='GIT_IDENTITY')
     status = _git_step(root, ('status', '--porcelain=v1', '-z', '--untracked-files=all'),
                        limit=1024*1024, step='STATUS')
     if (actual_root != root or not branch or _HEX40.fullmatch(head) is None or
@@ -463,11 +491,12 @@ def collect_git_snapshot(root):
 def _reject_legacy_grafts(root, common_dir=None, *, step=None):
     """Refuse repositories whose legacy graft files can rewrite ancestry."""
     try:
-        common_dir = common_dir or _git_step(
+        common_dir = common_dir or _git_text(
             root, ('rev-parse', '--path-format=absolute', '--git-common-dir'),
-            limit=4096, step=step).decode('utf-8', 'strict').strip()
-        git_dir = _git_step(root, ('rev-parse', '--path-format=absolute', '--git-dir'),
-                            limit=4096, step=step).decode('utf-8', 'strict').strip()
+            limit=4096, step=step)
+        git_dir = _git_text(
+            root, ('rev-parse', '--path-format=absolute', '--git-dir'),
+            limit=4096, step=step)
         for info_dir in {Path(common_dir) / 'info', Path(git_dir) / 'info'}:
             grafts = info_dir / 'grafts'
             try:
@@ -481,8 +510,11 @@ def _reject_legacy_grafts(root, common_dir=None, *, step=None):
             _stop('LEGACY_GRAFTS_UNSUPPORTED')
     except LLMToolError:
         raise
-    except Exception:
-        _stop('LEGACY_GRAFTS_UNSUPPORTED')
+    except Exception as exc:
+        _stop('LEGACY_GRAFTS_UNSUPPORTED',
+              snapshot_step=getattr(exc, 'snapshot_step', None),
+              git_subcommand=getattr(exc, 'git_subcommand', None),
+              git_exit_code=getattr(exc, 'git_exit_code', None))
 
 
 def bind_executor_task(task_id, *, expected_common_dir, root=None):
