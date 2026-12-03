@@ -52,6 +52,9 @@ class FailingStore(TaskStore):
 
 
 class MergeClosureBase(unittest.TestCase):
+    # Every fixture Task belongs to one PM session, as Tasks of one PM do.
+    session = 'pm-merge-closure-3308'
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -59,6 +62,7 @@ class MergeClosureBase(unittest.TestCase):
         self.store = FailingStore(Path(self.root).resolve() / 'tasks')
 
     def mk(self, **extra):
+        extra.setdefault('pm_session_id', self.session)
         if 'review_repair_claims' in extra:
             # The store accepts review_repair_claims on a schema 2 record only.
             extra = dict(extra, schema_version=2, developer=None, pm_assignment=None)
@@ -386,10 +390,6 @@ class MergeClosureCommandTests(MergeClosureBase):
         args = SimpleNamespace(task_id=task_id, pm_session=pm_session or self.session)
         code = cli.run_task_merge_closure(args, store=self.store, stdout=out)
         return code, json.loads(out.getvalue())
-
-    def setUp(self):
-        super().setUp()
-        self.session = self.mk()['pm_session_id']
 
     def test_marks_the_related_tasks_of_an_already_merged_task(self):
         merged_id = self.family(merge_attempt=merged_attempt())
