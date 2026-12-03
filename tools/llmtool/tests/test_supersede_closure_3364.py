@@ -500,8 +500,10 @@ class ReadDoubtTests(SupersedeBase):
         gh = FakeGh(failing={('pr', SUCCESSOR_PR)})
         records = {TASK_A: task(TASK_A), TASK_B: replacer(TASK_B, SUCCESSOR_PR, TASK_A)}
         _store, report, _gh = self.assertNotEnded(records, gh)
-        # Task A cannot read its successor; Task B cannot read its own bound PR.
-        self.assertEqual(report['refusals'], {supersede_closure.GH_UNREADABLE: 2})
+        # Task A cannot read its successor and is skipped and counted. Task B is
+        # terminal (abandoned), so it is unchanged and its own PR is never read.
+        self.assertEqual(report['refusals'], {supersede_closure.GH_UNREADABLE: 1})
+        self.assertEqual(report['unchanged'], 1)
 
     def test_unreadable_output_is_a_doubt(self):
         gh = FakeGh(issues={ISSUE: 'CLOSED'}, garbage={('pr', CLOSED_PR)})
