@@ -2372,8 +2372,13 @@ def _reserve_caller_post(*, store, task_id, claim, text, clock):
 
 
 def _ensure_verdict_posted(*, store, task, task_id, claim, text, login_resolver, root,
-                           lister, poster, clock, allowed):
-    """Post a COMPLETED claim's stored verdict once, verbatim, under its lock."""
+                           lister, poster, clock, allowed, report_start=False):
+    """Post a COMPLETED claim's stored verdict once, verbatim, under its lock.
+
+    #3273: with report_start, an IN_PROGRESS answer that comes from a fresh
+    caller POSTING receipt also carries that receipt's start time
+    (``started_at``). The default answer is unchanged.
+    """
     try:
         directory = _verdict_post_dir(store)
         name = _verdict_post_name(task_id, claim)
@@ -2386,13 +2391,14 @@ def _ensure_verdict_posted(*, store, task, task_id, claim, text, login_resolver,
         return _post_under_lock(
             fd=fd, directory=directory, name=name, task=task, task_id=task_id,
             claim=claim, text=text, login_resolver=login_resolver, root=root,
-            lister=lister, poster=poster, clock=clock, allowed=allowed)
+            lister=lister, poster=poster, clock=clock, allowed=allowed,
+            report_start=report_start)
     finally:
         os.close(fd)
 
 
 def _post_under_lock(*, fd, directory, name, task, task_id, claim, text, login_resolver,
-                     root, lister, poster, clock, allowed):
+                     root, lister, poster, clock, allowed, report_start=False):
     identity = _receipt_identity(task_id, claim, text)
     lock_path = Path(directory) / (name + '.lock')
     try:
@@ -2406,6 +2412,8 @@ def _post_under_lock(*, fd, directory, name, task, task_id, claim, text, login_r
     if (receipt is not None and receipt['state'] == 'POSTING' and
             receipt['owner'] == 'caller' and
             now - receipt['started_at'] < _VERDICT_POST_STALE_SECONDS):
+        if report_start:
+            return {'state': 'IN_PROGRESS', 'started_at': receipt['started_at']}
         return {'state': 'IN_PROGRESS'}
     login = login_resolver()
     if receipt is not None and receipt['state'] == 'POSTED':

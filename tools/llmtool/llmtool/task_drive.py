@@ -11,7 +11,10 @@ from . import task_advance
 # polling uses RECORD_REVIEW_RESULT with result.state NOT_READY. A ready PR
 # carries WAITING_INTEGRATION until merged, but that is a stop/merge decision,
 # not a reason to poll here.
-_WAITING_STEPS = {'WAITING_CI', 'WAITING_EXECUTOR', 'WAITING_REPAIR'}
+_WAITING_STEPS = {'WAITING_CI', 'WAITING_EXECUTOR', 'WAITING_REPAIR',
+                  # #3273: another poster holds a Codex/AGY verdict post; wait for it
+                  # or for its stale takeover instead of handing back to the PM.
+                  task_advance.VERDICT_POST_WAIT_STEP}
 _UNKNOWN = {
     'UNKNOWN', 'OUTCOME_UNKNOWN', 'REVIEW_OUTCOME_UNKNOWN',
     'REPAIR_OUTCOME_UNKNOWN', 'MERGE_OUTCOME_UNKNOWN',
