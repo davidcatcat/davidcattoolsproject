@@ -10633,6 +10633,64 @@ def _check_repair_packet_rca(packet, store, executor_task, repair_task_id):
                                'DELEGATE_HIGH_DEBUG_TASK_INVALID') from None
 
 
+def _claimed_repair_task_ids(records):
+    """Return claimed repair Task IDs across ``records``, or None if malformed."""
+    claimed = set()
+    for record in records:
+        if type(record) is not dict:
+            return None
+        claims = record.get('review_repair_claims')
+        if claims is None:
+            continue
+        if type(claims) is not list:
+            return None
+        for claim in claims:
+            if type(claim) is not dict:
+                return None
+            repair_task_id = claim.get('repair_task_id')
+            if type(repair_task_id) is str and repair_task_id:
+                claimed.add(repair_task_id)
+    return claimed
+
+
+def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids):
+    """True only when ``record`` is an established PM_SPEC_CORRECTION original.
+
+    Fails closed (False, counted as a repair) on any missing, malformed, or
+    contradictory evidence: a PSC original must be a ``continues`` continuation,
+    must not be named by any review/EC2 repair claim or carry ``repair_packet``,
+    and must carry a JSON ``response`` with ``decision == 'PM_SPEC_CORRECTION'``.
+    """
+    if claimed_repair_ids is None or type(record) is not dict:
+        return False
+    if task_id in claimed_repair_ids or task_id in ec2_ids:
+        return False
+    if 'repair_packet' in record:
+        return False
+    continues = record.get('continues')
+    if type(continues) is not str or not continues:
+        return False
+    response = record.get('response')
+    if type(response) is not str:
+        return False
+    try:
+        parsed = json.loads(response)
+    except Exception:
+        return False
+    return type(parsed) is dict and parsed.get('decision') == 'PM_SPEC_CORRECTION'
+
+
+def _count_psc_originals(records_by_id, task_ids, ec2_ids, all_records):
+    """Count established PSC originals among ``task_ids``; fail closed to 0."""
+    claimed_repair_ids = _claimed_repair_task_ids(all_records)
+    if claimed_repair_ids is None:
+        return 0
+    return sum(
+        1 for tid in task_ids
+        if _is_psc_original(tid, records_by_id.get(tid), claimed_repair_ids, ec2_ids)
+    )
+
+
 def _check_delegate_repair_cap(args, store, d6_binding=None):
     """Fail closed before dispatch when this D6 has exhausted its repair rounds.
 
@@ -10669,6 +10727,7 @@ def _check_delegate_repair_cap(args, store, d6_binding=None):
     d6_unchanged = _d6_unchanged_probe(args, d6_binding)
 
     d6_records = []
+    records_by_id = {}
     for task_id in task_ids:
         if task_id == current_task_id:
             continue
@@ -10679,6 +10738,7 @@ def _check_delegate_repair_cap(args, store, d6_binding=None):
                 f'DELEGATE_REPAIR_COUNT_UNAVAILABLE: Task {task_id}',
                 'DELEGATE_REPAIR_COUNT_UNAVAILABLE') from None
         d6_records.append(record)
+        records_by_id[task_id] = record
         completion = record.get('completion')
         if (type(completion) is dict and
                 completion.get('executor_task_id') == executor_task):
@@ -10697,7 +10757,8 @@ def _check_delegate_repair_cap(args, store, d6_binding=None):
             newest_assignment = max(newest_assignment, stamp) if newest_assignment else stamp
     _check_repair_limits(args, store, d6_binding, policy, current_task_id, counted,
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=stamps,
-                         reviewed_heads=_formal_reviewed_heads(d6_records))
+                         reviewed_heads=_formal_reviewed_heads(d6_records),
+                         records_by_id=records_by_id, all_records=d6_records)
 
 
 def _formal_reviewed_heads(records):
@@ -10910,7 +10971,7 @@ def _formal_pass_at_repair_head(args, store, d6_binding, current_task_id):
 
 def _check_repair_limits(args, store, d6_binding, policy, current_task_id, counted,
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=None,
-                         reviewed_heads=None):
+                         reviewed_heads=None, records_by_id=None, all_records=None):
     """Apply the review and EC2 limits to counted runs, then the root cause.
 
     #2775: the root cause is required only when at least
@@ -10930,13 +10991,35 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
                                    'DELEGATE_REPAIR_LIMIT_REACHED')
         return
     # Review rounds: every counted run except new EC2 repair runs; a
-    # legacy EC2 run still counts here. The first run is the original
-    # Developer run, so a prior count of N makes this repair #N.
+    # legacy EC2 run still counts here. The first run is the ROOT original
+    # Developer run, and any established PM_SPEC_CORRECTION continuation is
+    # another original run, so only repair runs count toward repair_max.
     review_runs = [task_id for task_id in counted if task_id not in new_ec2_ids]
     count = len(review_runs)
-    if count >= 1 + policy['repair_max']:
-        raise _prelaunch_error('DELEGATE_REPAIR_LIMIT_REACHED',
-                               'DELEGATE_REPAIR_LIMIT_REACHED')
+    ec2_ids = new_ec2_ids | legacy_ec2_ids
+    psc_originals = (
+        _count_psc_originals(records_by_id, review_runs, ec2_ids, all_records)
+        if records_by_id is not None and all_records is not None else 0
+    )
+    if count >= 1 + psc_originals + policy['repair_max']:
+        current_record = None
+        if records_by_id is not None and current_task_id in records_by_id:
+            current_record = records_by_id[current_task_id]
+        elif current_task_id is not None and store is not None and all_records is not None:
+            try:
+                current_record = store.get(current_task_id)
+            except Exception:
+                current_record = None
+        current_is_psc = (
+            _is_psc_original(
+                current_task_id, current_record,
+                _claimed_repair_task_ids(all_records), ec2_ids,
+            )
+            if current_record is not None and all_records is not None else False
+        )
+        if not current_is_psc:
+            raise _prelaunch_error('DELEGATE_REPAIR_LIMIT_REACHED',
+                                   'DELEGATE_REPAIR_LIMIT_REACHED')
     if count <= REVIEW_REPAIRS_WITHOUT_DEBUG:
         packet = getattr(args, 'repair_packet', None)
         if type(packet) is dict and 'high_debug_report_sha256' in packet:
@@ -11181,11 +11264,12 @@ def _check_chain_repair_count(args, store, d6_binding, policy, view):
         counted.append(member_id)
         stamps[member_id] = stamp
         newest_assignment = max(newest_assignment, stamp) if newest_assignment else stamp
+    other_records = [view['members'][key] for key in sorted(view['members'])
+                     if key != task_id]
     _check_repair_limits(args, store, d6_binding, policy, task_id, counted,
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=stamps,
-                         reviewed_heads=_formal_reviewed_heads(
-                             [view['members'][key] for key in sorted(view['members'])
-                              if key != task_id]))
+                         reviewed_heads=_formal_reviewed_heads(other_records),
+                         records_by_id=view['members'], all_records=other_records)
 
 
 def _delegate_chain_gate(args, store, d6_binding, claim):
