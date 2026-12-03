@@ -330,6 +330,35 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(os.listdir(tmp.name), ["latest.tsv"])
 
 
+class TokenTests(unittest.TestCase):
+    """Owner 2026-12-04: the page URL stays the same across restarts."""
+
+    def test_token_is_saved_private_and_reused(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "tok")
+        first = board.board_token(path)
+        self.assertRegex(first, board.TOKEN_SHAPE)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(board.board_token(path), first)
+        renewed = board.board_token(path, renew=True)
+        self.assertNotEqual(renewed, first)
+        self.assertEqual(board.board_token(path), renewed)
+
+    def test_readable_by_others_or_bad_shape_is_replaced(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "tok")
+        with open(path, "w", encoding="ascii") as handle:
+            handle.write("A" * 22 + "\n")
+        os.chmod(path, 0o644)
+        self.assertNotEqual(board.board_token(path), "A" * 22)
+        with open(path, "w", encoding="ascii") as handle:
+            handle.write("short\n")
+        os.chmod(path, 0o600)
+        self.assertNotEqual(board.board_token(path), "short")
+
+
 class GroupTests(unittest.TestCase):
     def test_repair_task_folds_into_its_root_card(self):
         root = record(ROOT, ago=7200, published_pr={"pr": 77, "head_sha": "d" * 40},

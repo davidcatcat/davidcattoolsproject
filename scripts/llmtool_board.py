@@ -1363,8 +1363,43 @@ class BoardRequestHandler(monitor.StateRequestHandler):
             self._send_reply(404, b"Not Found\n", send_body=send_body)
 
 
-def make_board_server(get_bytes, port: int = 0):
+# Owner 2026-12-04: the page URL stays the same across restarts. The token is
+# kept in a file only this user can read; --new-token replaces it.
+TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool",
+                          "gui-board-token")
+TOKEN_SHAPE = re.compile(r"[A-Za-z0-9_-]{22,64}")
+
+
+def board_token(path: str = TOKEN_FILE, renew: bool = False) -> str:
+    """The saved page token, or a new one saved with mode 0600."""
+    if not renew:
+        try:
+            st = os.stat(path)
+            with open(path, encoding="ascii") as handle:
+                token = handle.read(128).strip()
+            if (st.st_mode & 0o077) == 0 and st.st_uid == os.getuid() and TOKEN_SHAPE.fullmatch(token):
+                return token
+        except (OSError, ValueError):
+            pass
     token = monitor.secrets.token_urlsafe(16)
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=".gui-board-token-", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(token + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return token
+
+
+def make_board_server(get_bytes, port: int = 0, token: str | None = None):
+    token = token or monitor.secrets.token_urlsafe(16)
     server = monitor.StateServer(("127.0.0.1", port), BoardRequestHandler,
                                  get_bytes=get_bytes, token=token)
     return server, f"http://127.0.0.1:{server.server_port}/{token}/"
@@ -1387,6 +1422,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-github", action="store_true",
                         help="do not read GitHub: no CI chips")
     parser.add_argument("--open", action="store_true", help="open the page in the browser")
+    parser.add_argument("--new-token", action="store_true",
+                        help="replace the saved page token (the URL changes)")
     parser.add_argument("--no-snapshot", action="store_true",
                         help="do not write the card list to " + SNAPSHOT_FILE)
     args = parser.parse_args(argv)
@@ -1406,7 +1443,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.text:
         sys.stdout.write(render_text(json.loads(board.refresh()), with_done=args.all))
         return 0
-    server, url = make_board_server(board.get_bytes, args.port)
+    server, url = make_board_server(board.get_bytes, args.port,
+                                    token=board_token(renew=args.new_token))
     stop = threading.Event()
     threading.Thread(target=board.run_forever, args=(stop,), daemon=True).start()
     if ci is not None:
