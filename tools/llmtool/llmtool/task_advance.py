@@ -65,8 +65,12 @@ def _publish_run_git(root, args):
         except AiIdentityError as exc:
             print(f'llmtool: GITHUB_AI_IDENTITY_REFUSED {exc.code}', file=sys.stderr)
             return subprocess.CompletedProcess(cmd, 2, stdout=b'', stderr=b'')
+        # #3318: only a push keeps its stderr, and only so _publish_push_cause can
+        # match fixed patterns. The text stays in this result object: it is never
+        # stored, printed or reported.
         return subprocess.run(cmd, cwd=root, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE if args[0] == 'push' else subprocess.DEVNULL,
                               check=False, timeout=30, env=env)
     return subprocess.run(cmd, cwd=root, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -100,12 +104,98 @@ def _publish_output(result):
     raise _PublishRefusal('PUBLISH_COMMAND_FAILED')
 
 
-def _publish_command(runner, root, args, *, code='PUBLISH_COMMAND_FAILED'):
+# #3318: the closed list of push-failure cause categories. Each word maps to one
+# fixed next-step hint; only the word leaves _publish_push_cause.
+_PUSH_CAUSE_HINTS = {
+    'NON_FAST_FORWARD': (
+        'the remote branch holds commits this D6 does not. If the remote head is a '
+        'clean trusted-main merge, run llmtool task advance again and the #3284 adopt '
+        'path fast-forwards the D6; otherwise run llmtool task update-branch.'),
+    'REMOTE_REJECTED': (
+        'the remote or a server hook rejected the push (for example a protected '
+        'branch or a hook). Check the branch rules and hooks, then run llmtool task '
+        'advance again.'),
+    'AUTHENTICATION': (
+        'the push was refused for credentials or permission. Check the AI GitHub '
+        'identity and its write access to the repository, then run llmtool task '
+        'advance again.'),
+    'NETWORK_OR_TIMEOUT': (
+        'the remote was unreachable or the push timed out. Check the network, then '
+        'run llmtool task advance again.'),
+    'RUNNER_EXCEPTION': (
+        'the git runner raised before git gave an exit status. Check that git runs '
+        'in the D6, then run llmtool task advance again.'),
+    'OTHER': (
+        'the push failed for a reason not in the fixed list. Run git push by hand '
+        'from the D6 to read the reason, then run llmtool task advance again.'),
+}
+
+# Checked in this order; the first group with a match wins. Lower-case substrings
+# of git's own stderr.
+_PUSH_STDERR_PATTERNS = (
+    ('NON_FAST_FORWARD', ('non-fast-forward', 'fetch first',
+                          'tip of your current branch is behind')),
+    ('AUTHENTICATION', ('authentication failed', 'could not read username',
+                        'could not read password', 'terminal prompts disabled',
+                        'permission denied', 'invalid credentials', 'bad credentials',
+                        'write access to repository not granted',
+                        'returned error: 401', 'returned error: 403')),
+    ('REMOTE_REJECTED', ('[remote rejected]', 'hook declined', 'pre-receive',
+                         'update hook', 'protected branch', 'gh006', 'gh013')),
+    ('NETWORK_OR_TIMEOUT', ('could not resolve host', 'timed out', 'connection refused',
+                            'connection reset', 'network is unreachable',
+                            'could not connect', 'unable to access', 'early eof',
+                            'hung up unexpectedly', 'ssl connect', 'ssl_', 'ssl certificate')),
+)
+_PUSH_STDERR_MAX = 65536
+
+
+def _publish_push_cause(result=None, exc=None):
+    """Return one fixed cause word for a failed push; never any stderr text.
+
+    exc is a runner exception: a timeout is NETWORK_OR_TIMEOUT, any other
+    exception RUNNER_EXCEPTION. For a non-zero exit, fixed patterns are matched
+    on the bounded git stderr; no match is OTHER. The text is read and dropped.
+    """
+    if exc is not None:
+        if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+            return 'NETWORK_OR_TIMEOUT'
+        return 'RUNNER_EXCEPTION'
+    raw = getattr(result, 'stderr', None)
+    if type(raw) is bytes:
+        text = raw[:_PUSH_STDERR_MAX].decode('utf-8', errors='replace')
+    elif type(raw) is str:
+        text = raw[:_PUSH_STDERR_MAX]
+    else:
+        return 'OTHER'
+    text = text.lower()
+    for cause, needles in _PUSH_STDERR_PATTERNS:
+        if any(needle in text for needle in needles):
+            return cause
+    return 'OTHER'
+
+
+def _publish_push_refusal(code, cause):
+    return _PublishRefusal(
+        code,
+        message=f'{code}: cause {cause}. Next step: {_PUSH_CAUSE_HINTS[cause]}',
+        details={'push_cause': cause})
+
+
+def _publish_command(runner, root, args, *, code='PUBLISH_COMMAND_FAILED', cause=False):
+    """Run one publish command; a refusal carries its code only.
+
+    cause=True (#3318) also adds the fixed cause word and its next-step hint.
+    """
     try:
         result = runner(root, args)
-    except Exception:
+    except Exception as exc:
+        if cause:
+            raise _publish_push_refusal(code, _publish_push_cause(exc=exc)) from None
         raise _PublishRefusal(code) from None
     if getattr(result, 'returncode', 1) != 0:
+        if cause:
+            raise _publish_push_refusal(code, _publish_push_cause(result=result))
         raise _PublishRefusal(code)
     return _publish_output(result)
 
@@ -3720,7 +3810,7 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     if remote_head != local_head:
         _publish_command(git_runner, root,
             ['push', 'origin', f'HEAD:refs/heads/{branch}'],
-            code='PUBLISH_PUSH_FAILED')
+            code='PUBLISH_PUSH_FAILED', cause=True)
     _require_published_head(git_runner, root, branch, local_head)
     title, body = _publication_text(record, executor_task, branch)
     number = _publish_pr(gh_runner, root, branch, task_id, local_head, title, body,
