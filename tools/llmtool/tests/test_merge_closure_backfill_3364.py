@@ -22,8 +22,12 @@ PR = base.PR
 class BackfillBase(base.MergeClosureBase):
     session = 'pm-merge-closure-3364'
 
-    def merged(self, pr=PR, **extra):
-        """A merged Task that continues a predecessor and claims one repair Task."""
+    def merged_family(self, pr=PR, **extra):
+        """A merged Task that continues a predecessor and claims one repair Task.
+
+        The name differs from ``merged``, which ``family()`` of the #3308 base sets
+        as an instance attribute.
+        """
         pred = self.mk()
         repair = self.mk()
         task = self.mk(continues=pred['task_id'],
@@ -50,8 +54,8 @@ class BackfillBase(base.MergeClosureBase):
 
 class SelectionTests(BackfillBase):
     def test_marks_the_related_tasks_of_every_merged_task(self):
-        first = self.merged(PR)
-        second = self.merged(PR + 1)
+        first = self.merged_family(PR)
+        second = self.merged_family(PR + 1)
         code, out = self.backfill()
         self.assertEqual(code, 0)
         self.assertEqual(out['visited'], 2)
@@ -69,10 +73,10 @@ class SelectionTests(BackfillBase):
         # No merge proof.
         unproven = self.family()
         # Abandoned.
-        abandoned, _, _ = self.merged(PR + 1)
+        abandoned, _, _ = self.merged_family(PR + 1)
         self.store.abandon(abandoned, pm_session_id=self.session, reason='abandoned in test')
         # Another PM session.
-        foreign, foreign_pred, _ = self.merged(PR + 2, pm_session_id='pm-someone-else')
+        foreign, foreign_pred, _ = self.merged_family(PR + 2, pm_session_id='pm-someone-else')
         # Merged, in the session, with nothing related.
         plain = self.mk(merge_attempt=base.merged_attempt(PR + 3))['task_id']
         before = self.snapshot()
@@ -93,14 +97,14 @@ class SelectionTests(BackfillBase):
         self.assertEqual(self.snapshot(), before)
 
     def test_task_whose_related_tasks_are_all_terminal_is_not_selected(self):
-        merged_id, pred_id, repair_id = self.merged()
+        merged_id, pred_id, repair_id = self.merged_family()
         self.store.abandon(pred_id, pm_session_id=self.session, reason='abandoned in test')
         self.store.mark_merged_into(repair_id, merged_task_id=merged_id, pr=PR)
         code, out = self.backfill()
         self.assertEqual((code, out['visited'], out['marked']), (0, 0, 0))
 
     def test_unrelated_tasks_stay_unchanged(self):
-        self.merged()
+        self.merged_family()
         other = self.mk()
         before = self.store.get(other['task_id'])
         self.backfill()
@@ -108,8 +112,8 @@ class SelectionTests(BackfillBase):
         self.assertEqual(self.state(other['task_id']), 'RUNNING')
 
     def test_a_second_run_marks_nothing(self):
-        self.merged(PR)
-        self.merged(PR + 1)
+        self.merged_family(PR)
+        self.merged_family(PR + 1)
         first_code, first = self.backfill()
         self.assertEqual((first_code, first['marked']), (0, 4))
         stored = self.snapshot()
@@ -120,7 +124,7 @@ class SelectionTests(BackfillBase):
         self.assertEqual(self.snapshot(), stored)
 
     def test_rerun_after_a_failure_finishes_the_rest(self):
-        merged_id, pred_id, repair_id = self.merged()
+        merged_id, pred_id, repair_id = self.merged_family()
         self.store.failing = {repair_id}
         code, out = self.backfill()
         self.assertEqual(code, 1)
@@ -135,8 +139,8 @@ class SelectionTests(BackfillBase):
         self.assertEqual(self.marker(repair_id), {'task_id': merged_id, 'pr': PR})
 
     def test_one_failing_merged_task_does_not_stop_the_others(self):
-        _, _, bad_repair = self.merged(PR)
-        _, good_pred, good_repair = self.merged(PR + 1)
+        _, _, bad_repair = self.merged_family(PR)
+        _, good_pred, good_repair = self.merged_family(PR + 1)
         self.store.failing = {bad_repair}
         code, out = self.backfill()
         self.assertEqual(code, 1)
@@ -146,7 +150,7 @@ class SelectionTests(BackfillBase):
             self.assertEqual(self.state(task_id), 'COMPLETED')
 
     def test_unchanged_related_tasks_are_counted(self):
-        merged_id, pred_id, repair_id = self.merged()
+        merged_id, pred_id, repair_id = self.merged_family()
         # An abandoned related Task is never marked, so it is reported unchanged.
         self.store.abandon(pred_id, pm_session_id=self.session, reason='abandoned in test')
         code, out = self.backfill()
@@ -157,8 +161,8 @@ class SelectionTests(BackfillBase):
 
 class DryRunTests(BackfillBase):
     def test_dry_run_lists_the_selection_and_writes_nothing(self):
-        first = self.merged(PR)
-        second = self.merged(PR + 1)
+        first = self.merged_family(PR)
+        second = self.merged_family(PR + 1)
         before = self.snapshot()
         with patch.object(self.store, 'mark_merged_into',
                           side_effect=AssertionError('no write expected')), \
@@ -177,14 +181,14 @@ class DryRunTests(BackfillBase):
 
     def test_dry_run_honours_the_maximum(self):
         for offset in range(3):
-            self.merged(PR + offset)
+            self.merged_family(PR + offset)
         code, out = self.backfill(dry_run=True, max_tasks=2)
         self.assertEqual((code, out['visited'], out['max_reached']), (0, 2, True))
 
 
 class MaximumTests(BackfillBase):
     def test_maximum_is_honoured_and_reported(self):
-        families = [self.merged(PR + offset) for offset in range(3)]
+        families = [self.merged_family(PR + offset) for offset in range(3)]
         code, out = self.backfill(max_tasks=2)
         self.assertEqual(code, 0)
         self.assertEqual((out['visited'], out['max_tasks'], out['max_reached']), (2, 2, True))
@@ -199,8 +203,8 @@ class MaximumTests(BackfillBase):
         self.assertEqual(self.state(left[0][1]), 'COMPLETED')
 
     def test_exactly_the_maximum_is_not_reported_as_reached(self):
-        self.merged(PR)
-        self.merged(PR + 1)
+        self.merged_family(PR)
+        self.merged_family(PR + 1)
         code, out = self.backfill(max_tasks=2)
         self.assertEqual((code, out['visited'], out['max_reached']), (0, 2, False))
 
@@ -209,7 +213,7 @@ class MaximumTests(BackfillBase):
         self.assertEqual((code, out['max_tasks']), (0, cli.MERGE_CLOSURE_BACKFILL_MAX))
 
     def test_the_flag_only_lowers_the_maximum(self):
-        merged_id, pred_id, _ = self.merged()
+        merged_id, pred_id, _ = self.merged_family()
         before = self.snapshot()
         for bad in (0, -1, cli.MERGE_CLOSURE_BACKFILL_MAX + 1, True, '5'):
             with self.subTest(bad=bad):
@@ -222,7 +226,7 @@ class MaximumTests(BackfillBase):
 
 class NoGithubTests(BackfillBase):
     def test_no_github_call_and_no_fresh_source(self):
-        self.merged()
+        self.merged_family()
         with patch.object(cli.subprocess, 'run', side_effect=AssertionError('no GitHub')), \
                 patch.object(cli.subprocess, 'Popen', side_effect=AssertionError('no GitHub')):
             code, out = self.backfill()
@@ -258,7 +262,7 @@ class ArgumentTests(BackfillBase):
             self.parse(['merge-closure', '--backfill'])
 
     def test_backfill_with_a_task_id_is_refused_and_writes_nothing(self):
-        merged_id, _, _ = self.merged()
+        merged_id, _, _ = self.merged_family()
         before = self.snapshot()
         out = io.StringIO()
         args = SimpleNamespace(task_id=merged_id, pm_session=self.session, backfill=True,
@@ -269,7 +273,7 @@ class ArgumentTests(BackfillBase):
         self.assertEqual(self.snapshot(), before)
 
     def test_single_form_refuses_a_missing_id_and_backfill_only_flags(self):
-        merged_id, _, _ = self.merged()
+        merged_id, _, _ = self.merged_family()
         before = self.snapshot()
         for fields in ({'task_id': None}, {'task_id': merged_id, 'dry_run': True},
                        {'task_id': merged_id, 'max_tasks': 2}):
@@ -284,14 +288,14 @@ class ArgumentTests(BackfillBase):
         self.assertEqual(self.snapshot(), before)
 
     def test_single_task_command_output_is_unchanged(self):
-        merged_id, pred_id, repair_id = self.merged()
+        merged_id, pred_id, repair_id = self.merged_family()
         code, out = self.single(merged_id)
         self.assertEqual(code, 0)
         self.assertEqual(sorted(out), ['marked', 'pr', 'task_id', 'unchanged'])
         self.assertEqual(sorted(out['marked']), sorted([pred_id, repair_id]))
 
     def test_backfill_by_another_session_selects_nothing(self):
-        self.merged()
+        self.merged_family()
         before = self.snapshot()
         code, out = self.backfill(pm_session='pm-someone-else')
         self.assertEqual((code, out['visited'], out['marked']), (0, 0, 0))
