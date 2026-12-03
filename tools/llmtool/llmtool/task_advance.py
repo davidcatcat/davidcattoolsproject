@@ -6347,17 +6347,22 @@ def _stored_merge_replay(record, number, head, pr):
             'result': {'pr': number, 'head': head, 'replay': True}}
 
 
-def _lineage_after_merge(result, store, task_id, record, *, merged_now=False):
+def _lineage_after_merge(result, store, task_id, record, *, merged_now=False,
+                         merged_pr=None):
     """The post-merge path: the lineage close, then the #3308 merge closure.
 
     Both run only after the merge is recorded, never change the merge result,
-    and report a failure as one fixed code in result['codes'].
+    and report a failure as one fixed code in result['codes']. merged_pr is the
+    PR number of a merge verified and recorded in this call, for a caller whose
+    record was read before that merge event was stored.
     """
     result = _lineage_close_after_merge(result, store, task_id, record, merged_now=merged_now)
-    return _merge_closure_after_merge(result, store, task_id, record, merged_now=merged_now)
+    return _merge_closure_after_merge(result, store, task_id, record, merged_now=merged_now,
+                                      merged_pr=merged_pr)
 
 
-def _merge_closure_after_merge(result, store, task_id, record, *, merged_now=False):
+def _merge_closure_after_merge(result, store, task_id, record, *, merged_now=False,
+                               merged_pr=None):
     """#3308: mark the Tasks whose work went into the merged PR; the merge result never changes.
 
     The related Tasks are the merged Task's claimed review repair Tasks, its
@@ -6374,7 +6379,9 @@ def _merge_closure_after_merge(result, store, task_id, record, *, merged_now=Fal
         if not task_submission_cli.merge_closure_due(record):
             return result
         pr = None
-        if merged_now:
+        if type(merged_pr) is int and 1 <= merged_pr <= 9999999:
+            pr = merged_pr
+        elif merged_now:
             merged = result.get('result')
             pr = merged.get('pr') if type(merged) is dict else None
             if type(pr) is not int or not 1 <= pr <= 9999999:
@@ -7262,7 +7269,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # (_recorded_merge_lineage_close).
             closed = _lineage_after_merge(
                 {'task_id': task_id, 'step': 'CLOSED', 'result': None,
-                 'next': 'CLOSED', 'codes': []}, store, task_id, record)
+                 'next': 'CLOSED', 'codes': []}, store, task_id, record,
+                merged_pr=merge_number)
             return _ack_consumed_events(
                 closed, record, store,
                 d6.get('result_head') if type(d6) is dict else None)

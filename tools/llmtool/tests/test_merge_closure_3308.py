@@ -124,6 +124,50 @@ class MarkingTests(MergeClosureBase):
         for task_id, before in stored.items():
             self.assertEqual(self.store.get(task_id), before)
 
+    def test_github_merge_event_path_marks_from_a_record_read_before_the_event(self):
+        # advance reads the record, then verifies and stores the GitHub merge event;
+        # the record it holds has no merge proof, so the verified PR number rides along.
+        merged_id = self.family()
+        stale = self.store.get(merged_id)
+        self.assertIsNone(cli.merged_pr_proof(stale))
+        result = {'task_id': merged_id, 'step': 'CLOSED', 'result': None,
+                  'next': 'CLOSED', 'codes': []}
+        out = task_advance._lineage_after_merge(
+            result, self.store, merged_id, stale, merged_pr=PR)
+        self.assertEqual(out['codes'], [])
+        self.assertIsNone(out['result'])
+        for item in (self.pred, self.repair):
+            self.assertEqual(self.state(item['task_id']), 'COMPLETED')
+            self.assertEqual(self.marker(item['task_id']), {'task_id': merged_id, 'pr': PR})
+        self.assertEqual(self.state(self.other['task_id']), 'RUNNING')
+        # Replaying the same event changes nothing.
+        before = self.store.get(self.pred['task_id'])
+        task_advance._lineage_after_merge(
+            dict(result, codes=[]), self.store, merged_id, stale, merged_pr=PR)
+        self.assertEqual(self.store.get(self.pred['task_id']), before)
+
+    def test_event_path_failure_is_one_fixed_code(self):
+        merged_id = self.family()
+        self.store.failing = {self.pred['task_id']}
+        result = {'task_id': merged_id, 'step': 'CLOSED', 'result': None,
+                  'next': 'CLOSED', 'codes': []}
+        out = task_advance._lineage_after_merge(
+            result, self.store, merged_id, self.store.get(merged_id), merged_pr=PR)
+        self.assertEqual(out['step'], 'CLOSED')
+        self.assertEqual(out['codes'], ['MERGE_CLOSURE_FAILED'])
+        self.assertEqual(out['merge_closure'],
+                         {'code': 'MERGE_CLOSURE_FAILED', 'cause': 'TEST_MARK_REFUSED'})
+        self.assertEqual(self.state(self.repair['task_id']), 'COMPLETED')
+
+    def test_invalid_merged_pr_marks_nothing(self):
+        merged_id = self.family()
+        for bad in (True, 0, '3308', 10 ** 8):
+            with self.subTest(bad=bad):
+                task_advance._lineage_after_merge(
+                    {'task_id': merged_id, 'step': 'CLOSED', 'result': None, 'codes': []},
+                    self.store, merged_id, self.store.get(merged_id), merged_pr=bad)
+                self.assertIsNone(self.marker(self.pred['task_id']))
+
     def test_replay_without_merge_proof_marks_nothing(self):
         merged_id = self.family()
         self.post_merge(merged_id, replay=True)
@@ -450,6 +494,17 @@ class MergeClosureCommandTests(MergeClosureBase):
         code, out = self.run_command(merged_id)
         self.assertEqual((code, out['marked']), (0, [self.repair['task_id']]))
         self.assertEqual(self.state(self.repair['task_id']), 'COMPLETED')
+
+    def test_parser_registers_the_command(self):
+        import argparse
+        parser = argparse.ArgumentParser()
+        actions = parser.add_subparsers(dest='action')
+        cli.add_task_submission_parsers(actions)
+        args = parser.parse_args(['merge-closure', 'f' * 32, '--pm-session', self.session])
+        self.assertEqual((args.action, args.task_id, args.pm_session),
+                         ('merge-closure', 'f' * 32, self.session))
+        with self.assertRaises(SystemExit), patch('sys.stderr', new_callable=io.StringIO):
+            parser.parse_args(['merge-closure', 'f' * 32])
 
     def test_merged_task_without_related_tasks_changes_nothing(self):
         plain = self.mk(merge_attempt=merged_attempt())

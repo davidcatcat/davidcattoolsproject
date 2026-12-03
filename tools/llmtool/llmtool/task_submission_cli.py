@@ -944,6 +944,13 @@ def add_task_submission_parsers(actions):
     drop.add_argument('--pm-session', required=True,
                       help='native PM session UUID (or stored pm- session ID)')
     drop.add_argument('--reason', required=True, help='printable reason (1-500 characters)')
+    # #3308: the PM command that marks the Tasks related to an already merged Task.
+    merge_closure = actions.add_parser(
+        'merge-closure',
+        help='Mark the Tasks whose work went into an already merged Task COMPLETED')
+    merge_closure.add_argument('task_id', metavar='ID', help='existing durable merged Task ID')
+    merge_closure.add_argument('--pm-session', required=True,
+                               help='native PM session UUID (or stored pm- session ID)')
     submit =actions.add_parser('submit', help='Submit a development request to an explicit PM provider profile')
     submit.add_argument('--provider', required=True, help='configured PM provider profile; no implicit default')
     submit.add_argument('--issue', type=int,
