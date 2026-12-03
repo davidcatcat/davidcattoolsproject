@@ -77,6 +77,9 @@ TURN_CAP_KEY = 'gw_agent_max_turns'
 # #2622 (Owner decision relayed in the issue): consecutive route failures after
 # which a Developer route pauses; set in the repository policy.json.
 ROUTE_FAILURE_KEY = 'route_failure_pause_after'
+# #3280: the skipped-Mac labeller wait in seconds; set in the repository
+# policy.json and kept in repair_policy.OPTIONAL_WAIT_POLICY_KEYS.
+MAC_LABEL_WAIT_KEY = 'mac_ci_label_no_run_wait_seconds'
 # #289: optional formal Reviewer preference order; set in the repository
 # policy.json to Codex Reviewer then Claude Reviewer.
 FORMAL_REVIEWER_ORDER_KEY = 'formal_reviewer_order'
@@ -396,12 +399,15 @@ class PolicyLimitKeysTests(unittest.TestCase):
         self.assertEqual(policy['timeout_continuation_max'], 1)
         # Row 12 (and row 18) are omitted from the repository policy.json;
         # #2622 adds route_failure_pause_after at its Owner value, 3.
+        # #3280 adds mac_ci_label_no_run_wait_seconds, 1800.
         self.assertEqual(set(policy), {*BASE, 'timeout_continuation_max', *LIMITS,
                                        *LATER_LIMITS, ROUTE_FAILURE_KEY,
+                                       MAC_LABEL_WAIT_KEY,
                                        FORMAL_REVIEWER_ORDER_KEY,
                                        # #1019: the author route to Reviewer map.
                                        'formal_reviewer_by_author_route'})
         self.assertEqual(policy[ROUTE_FAILURE_KEY], 3)
+        self.assertEqual(policy[MAC_LABEL_WAIT_KEY], 1800)
         self.assertEqual(policy[FORMAL_REVIEWER_ORDER_KEY], FORMAL_REVIEWER_ORDER)
         self.assertNotIn(PACKET_ROW12_KEY, policy)
         self.assertNotIn(SOURCE_ROW12_KEY, policy)

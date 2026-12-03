@@ -118,6 +118,18 @@ OPTIONAL_POSITIVE_POLICY_KEYS = ('spec_preflight_large_file_lines', 'merge_train
                                  'remote_test_total_timeout_seconds',
                                  'reviewer_excerpt_max_chars', 'ci_excerpt_max_lines',
                                  'monitor_ec2_busy_window_seconds')
+# #3280: the optional wait keys of the skipped-Mac labeller. Same type rule as
+# OPTIONAL_POSITIVE_POLICY_KEYS (an integer >= 1, no upper bound), kept in its
+# own tuple so the existing key-set locks of that tuple stay as they are.
+#   mac_ci_label_no_run_wait_seconds: how long a PR that already carries the
+#           mac-ci label may wait for its Mac CI run before advance stops
+#           with MAC_CI_LABEL_NO_RUN; caller default
+#           MAC_CI_LABEL_NO_RUN_WAIT_SECONDS below
+OPTIONAL_WAIT_POLICY_KEYS = ('mac_ci_label_no_run_wait_seconds',)
+# #3280: how long (seconds) after the latest mac-ci labeled event a head with no
+# Mac CI run created at or after it keeps waiting. The key above is optional; a
+# policy that omits it keeps this value, and tools/llmtool/policy.json records it.
+MAC_CI_LABEL_NO_RUN_WAIT_SECONDS = 1800
 # #2281 row 18 (basis #819): Developer assignment wait. The key above is
 # optional; a policy that omits it keeps the caller default, the hard-coded
 # wait at its point of use (llmtool.developer_assignment_inbox).
@@ -240,13 +252,13 @@ def load_policy(path=None):
     except (OSError, ValueError, UnicodeError):
         _refuse('POLICY_INVALID')
     allowed = {'schema_version', *POLICY_KEYS, *OPTIONAL_POLICY_LIMITS,
-               *OPTIONAL_POSITIVE_POLICY_KEYS, 'formal_reviewer_order',
-               'formal_reviewer_by_author_route'}
+               *OPTIONAL_POSITIVE_POLICY_KEYS, *OPTIONAL_WAIT_POLICY_KEYS,
+               'formal_reviewer_order', 'formal_reviewer_by_author_route'}
     if (type(data) is not dict or not {'schema_version', *POLICY_KEYS} <= set(data) <= allowed or
             any(key in data and (type(data[key]) is not int or not low <= data[key] <= high)
                 for key, (low, high) in OPTIONAL_POLICY_LIMITS.items()) or
             any(key in data and (type(data[key]) is not int or data[key] < 1)
-                for key in OPTIONAL_POSITIVE_POLICY_KEYS) or
+                for key in (*OPTIONAL_POSITIVE_POLICY_KEYS, *OPTIONAL_WAIT_POLICY_KEYS)) or
             ('formal_reviewer_order' in data and
              (type(data['formal_reviewer_order']) is not list or
               not data['formal_reviewer_order'] or
@@ -424,6 +436,17 @@ def route_failure_pause_after(path=None):
     """
     policy = load_policy(path)
     return policy.get('route_failure_pause_after', ROUTE_FAILURE_PAUSE_AFTER)
+
+
+def mac_ci_label_no_run_wait_seconds(path=None):
+    """#3280: the seconds a mac-ci labelled PR waits for its Mac CI run.
+
+    The key is optional; a policy that omits it keeps
+    MAC_CI_LABEL_NO_RUN_WAIT_SECONDS.
+    """
+    policy = load_policy(path)
+    return policy.get('mac_ci_label_no_run_wait_seconds',
+                      MAC_CI_LABEL_NO_RUN_WAIT_SECONDS)
 
 
 def local_test_timeout_seconds(path=None, default=LOCAL_TEST_TIMEOUT_SECONDS):
