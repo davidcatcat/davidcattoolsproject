@@ -257,7 +257,7 @@ _NEW_TASK_CLI_ACTION = re.compile(
     r"|"
     r"\b(?:add|adds|adding|introduce|introduces|introducing|create|creates|creating"
     r"|implement|implements|implementing)\s+"
-    r"(?:(?:a|an|the)\s+)?(?:new\s+)?task\s+(?:cli\s+)?" + _TASK_CLI_NOUN + r"\b"
+    r"(?:(?:a|an|the)\s+)?new\s+task\s+(?:cli\s+)?" + _TASK_CLI_NOUN + r"\b"
     r")",
     re.IGNORECASE,
 )

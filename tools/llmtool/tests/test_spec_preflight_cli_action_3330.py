@@ -74,6 +74,8 @@ class NewTaskCliActionTests(unittest.TestCase):
                  acceptance=["Add tests for the task advance command."]),
             dict(BASE_SPEC,
                  acceptance=["No new sub-command is added; task advance stays as is."]),
+            dict(BASE_SPEC,
+                 goal="Add a task command example for the existing task advance."),
         )
         for spec in specs:
             with self.subTest(goal=spec["goal"], acceptance=spec["acceptance"]):
