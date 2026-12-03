@@ -340,6 +340,23 @@ def validate_review_dispatch_intent(intent):
 def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
          return_exit_code=False, env_overrides=None):
     """Run one fixed Git read with bounded output and no inherited Git config."""
+    subcommand = args[0] if args and type(args[0]) is str else None
+    started = False
+
+    def fail(code, exit_status=None):
+        """Refuse with the fixed code plus the Git subcommand/status metadata."""
+        try:
+            _stop(code)
+        except LLMToolError as exc:
+            # #3347: metadata only; never stderr text, a path or output.
+            if (started and type(subcommand) is str and
+                    re.fullmatch(r'[a-z][a-z0-9-]{0,31}', subcommand) is not None):
+                exc.git_subcommand = subcommand
+            if (type(exit_status) is int and not isinstance(exit_status, bool) and
+                    -255 <= exit_status <= 255):
+                exc.git_exit_status = exit_status
+            raise
+
     env = {
         'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GIT_CONFIG_NOSYSTEM': '1',
         'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_ATTR_NOSYSTEM': '1',
@@ -352,7 +369,7 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
         if (type(env_overrides) is not dict or
                 any(type(key) is not str or type(value) is not str
                     for key, value in env_overrides.items())):
-            _stop('GIT_INSPECTION_FAILED')
+            fail('GIT_INSPECTION_FAILED')
         env.update(env_overrides)
     safe = ('-c', 'core.useReplaceRefs=false', '-c', 'core.fsmonitor=false',
             '-c', 'core.hooksPath=/dev/null',
@@ -364,7 +381,8 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
             cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, shell=False, close_fds=True, start_new_session=True)
     except OSError:
-        _stop('GIT_INSPECTION_UNAVAILABLE')
+        fail('GIT_INSPECTION_UNAVAILABLE')
+    started = True
     selector = selectors.DefaultSelector()
     out, errors = bytearray(), 0
     deadline = time.monotonic() + _TIMEOUT
@@ -375,28 +393,28 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _stop('GIT_INSPECTION_TIMEOUT')
+                fail('GIT_INSPECTION_TIMEOUT')
             for key, _ in selector.select(min(remaining, .1)):
                 chunk = os.read(key.fileobj.fileno(), 65536)
                 if not chunk:
                     selector.unregister(key.fileobj)
                 elif key.data == 'out':
                     if len(out) + len(chunk) > limit:
-                        _stop('GIT_EVIDENCE_TOO_LARGE')
+                        fail('GIT_EVIDENCE_TOO_LARGE')
                     out.extend(chunk)
                 else:
                     errors += len(chunk)
                     if errors > 16 * 1024:
-                        _stop('GIT_INSPECTION_FAILED')
+                        fail('GIT_INSPECTION_FAILED')
         returncode = process.wait(timeout=max(0, deadline-time.monotonic()))
         if time.monotonic() >= deadline or returncode not in ((0, 1) if allow_exit_1 else (0,)):
-            _stop('GIT_INSPECTION_FAILED')
+            fail('GIT_INSPECTION_FAILED', returncode)
         if errors:
-            _stop('GIT_INSPECTION_FAILED')
+            fail('GIT_INSPECTION_FAILED', returncode)
         result = bytes(out)
         return (result, returncode) if return_exit_code else result
     except subprocess.TimeoutExpired:
-        _stop('GIT_INSPECTION_TIMEOUT')
+        fail('GIT_INSPECTION_TIMEOUT')
     finally:
         selector.close()
         if process.poll() is None:
