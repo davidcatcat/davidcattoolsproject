@@ -339,6 +339,36 @@ class ReviewerRetireTests(unittest.TestCase):
         self.assertEqual(summary["bytes_freed"], len(content))
         self.assertTrue(calls[0][1])
 
+    def test_partial_removal_is_reported_with_bytes_freed(self):
+        content = b"synthetic content for partial removal\n"
+        _path, _root, store = self._one()
+
+        def lifecycle_call(candidates, execute):
+            self.assertTrue(execute)
+            task_id = candidates[0][0]
+            line = {"task_id": task_id, "result": "BLOCKED",
+                    "reasons": ["D6_RETIRE_REGISTRY_UNAVAILABLE"],
+                    "tree_removed": True}
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(json.dumps(line) + "\n").encode("utf-8"), stderr=b"")
+
+        # Recreate the root content with a known size after the record is read.
+        root = self.workspace / "review-one"
+        (root / "synthetic-file.txt").write_bytes(content)
+
+        summary = self._run(store=store, lifecycle_call=lifecycle_call,
+                            execute=True)
+
+        self.assertEqual(summary["retired"], 0)
+        self.assertEqual(summary["partially_retired"], 1)
+        self.assertEqual(summary["bytes_freed"], len(content))
+        self.assertEqual(summary["skipped"], {})
+        record = [item for item in summary["records"]
+                  if item["task_id"] == "review-one"][0]
+        self.assertEqual(record["result"], "PARTIALLY_RETIRED")
+        self.assertEqual(record["reason"], "D6_RETIRE_REGISTRY_UNAVAILABLE")
+
     def test_lifecycle_refusal_reason_is_reported(self):
         _path, _root, store = self._one()
         lifecycle_call, _calls = _lifecycle_call(

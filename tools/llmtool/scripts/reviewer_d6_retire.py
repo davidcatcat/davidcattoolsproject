@@ -409,6 +409,7 @@ def run(*, execute=False, limit=DEFAULT_LIMIT, repo_root=None, workspace_root=No
             bytes_before[task_id] = _tree_bytes(root)
 
     retired = 0
+    partially_retired = 0
     retire_ready = 0
     bytes_freed = 0
     if candidates:
@@ -425,10 +426,19 @@ def run(*, execute=False, limit=DEFAULT_LIMIT, repo_root=None, workspace_root=No
                            evidence)
                 continue
             result = item.get("result")
+            tree_removed = item.get("tree_removed") is True
             if execute and result == "REMOVED":
                 retired += 1
                 bytes_freed += bytes_before.get(task_id, 0)
                 add_result(task_id, "RETIRED", evidence=evidence)
+            elif execute and tree_removed:
+                # The lifecycle removes the tree before its registry update; a
+                # later registry failure reports BLOCKED with tree_removed=true.
+                # The tree is gone, so report the partial removal and its bytes.
+                partially_retired += 1
+                bytes_freed += bytes_before.get(task_id, 0)
+                add_result(task_id, "PARTIALLY_RETIRED",
+                           reason=_reason_from_lifecycle(item), evidence=evidence)
             elif not execute and result == "RETIRE_READY":
                 retire_ready += 1
                 add_result(task_id, "WOULD_RETIRE", evidence=evidence)
@@ -448,6 +458,7 @@ def run(*, execute=False, limit=DEFAULT_LIMIT, repo_root=None, workspace_root=No
     if not execute:
         summary["retire_ready"] = retire_ready
     if execute:
+        summary["partially_retired"] = partially_retired
         summary["bytes_freed"] = bytes_freed
     if cap_reached:
         summary["cap_reached"] = True
