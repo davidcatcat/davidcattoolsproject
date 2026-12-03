@@ -1647,6 +1647,23 @@ def _known_review_unknown_reason(value):
     return type(value) is str and value in UNKNOWN_CLAIM_REASONS
 
 
+_REVIEW_EXIT_FACT_KEYS = frozenset(('exit_code', 'session_seen', 'elapsed_seconds'))
+
+
+def _valid_review_exit_facts(facts):
+    """#3253: exactly an exit code, a session-seen flag and whole elapsed seconds.
+
+    Facts only; the shape has no place for output text.
+    """
+    if type(facts) is not dict or set(facts) != _REVIEW_EXIT_FACT_KEYS:
+        return False
+    code = facts['exit_code']
+    seconds = facts['elapsed_seconds']
+    return (type(code) is int and -255 <= code <= 255 and
+            type(facts['session_seen']) is bool and
+            type(seconds) is int and 0 <= seconds <= 604800)
+
+
 _BINDING_MISMATCH_KEY_NAMES = frozenset(('task_id', 'run_id', 'head'))
 
 
@@ -3015,7 +3032,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
             if (type(item) is not dict or
                     set(item) - frozenset(('failure_reason', 'binding_mismatch_keys',
                                            'rules_sha256', 'bind_failure_reason',
-                                           'unknown_reason',
+                                           'unknown_reason', 'exit_facts',
                                            'review_kind', 'purpose', 'dispute',
                                            'reviewer', 'launch_refusal',
                                            'usage', 'usage_unknown',
@@ -3050,6 +3067,11 @@ def _validate(record, *, strict=True, repository_pattern=None):
                       'bind_failure_reason' in item)) or
                     ('binding_mismatch_keys' in item and
                      not _valid_binding_mismatch_keys(item)) or
+                    # #3253: only an UNKNOWN claim that carries an unknown_reason.
+                    ('exit_facts' in item and
+                     (not _valid_review_exit_facts(item['exit_facts']) or
+                      item.get('state') != 'UNKNOWN' or
+                      'unknown_reason' not in item)) or
                     # #1502 WP-F: sha256 of the exact Reviewer rule prefix sent.
                     ('rules_sha256' in item and
                      (type(item['rules_sha256']) is not str or
@@ -7348,7 +7370,8 @@ class TaskStore:
                                     type(before.get('native_session_id')) is str and
                                     before.get('review_kind') != 'security' and
                                     after.get('review_kind') != 'security' and
-                                    set(after) == set(before) - {'unknown_reason'} and
+                                    set(after) == set(before) - {'unknown_reason',
+                                                                 'exit_facts'} and
                                     all(before.get(key) == after.get(key) for key in after
                                         if key not in ('state', 'updated_at')) and
                                     any(type(event) is dict and
