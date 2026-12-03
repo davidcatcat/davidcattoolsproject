@@ -28,6 +28,8 @@ The Advisor is the [independent development line](../independent-line/SKILL.md) 
    - Read the code on current main, the Task record, the claims, the D6 `git log`, and the receipts or session history the claim depends on.
    - Most wrong rulings so far came from unverified premises: a PR "in review" that had stopped, budgets "too small" that were not the cause, a module list that did not exist.
    - If the premise in the PM's question is wrong, say so first.
+   - Before prescribing a command that moves remote state (`update-branch`, `label`, `push`), trace the next advance step against the new state (#3269).
+   - Before calling a leftover record state a defect, read the code that later consumes it (#3278).
 2. **Classify every answer.**
    - A: a legal command exists. Name the exact command and the expected result.
    - B: a verified deadlock. Take it on the independent line.
@@ -42,6 +44,9 @@ The Advisor is the [independent development line](../independent-line/SKILL.md) 
    - a "Gates:" line in acceptance.
 
    A new module's read list includes `tools/llmtool/tests/test_owner_literal_guard.py`. Grep the tests that pin any touched function.
+   - Before handing over a package, run the read-scope advice on its write list and add every `COMPANION_READ` or `COMPANION_WRITE` file (#3280).
+   - Size a `gw-agent` package as the written module plus every in-package `llmtool` module it imports (lazy imports included, as `tools/llmtool/scripts/spec_preflight.py` `check_read_scope` requires) plus `tools/llmtool/tests/test_owner_literal_guard.py`, at or under 24 KB (#3274, #3290).
+   - Before naming a refusal code in a ruling or acceptance, quote the branch that raises it (#3262).
 4. **Window and closure rulings.**
    - Judge each criterion from the records, with numerators and denominators.
    - Give a verdict (PASS, FAIL or conditional) and the evidence still missing.
