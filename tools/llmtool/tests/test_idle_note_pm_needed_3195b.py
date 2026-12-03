@@ -164,20 +164,24 @@ class AutomaticOrRunningTests(_Case):
 
 class UnattributedTests(_Case):
     def test_an_unattributed_task_never_blocks_a_note(self):
-        # ``pm_needed`` is replaced: a record that cannot be read is always
-        # unattributed, and an unreadable record stops the run identities, so no
-        # store holds both a readable route and an unattributed Task. This shows
-        # that the unattributed entry alone is not a reason to refuse.
-        listed = {idle_route_reminder.UNATTRIBUTED: [uuid.uuid4().hex]}
-        with patch.object(idle_route_reminder, 'pm_needed', return_value=listed):
-            recorded = self._note()
+        # A real unreadable record, nothing replaced: it is listed as unattributed
+        # and the named route is still noted.
+        loose = self._raw_record('not-an-object').stem
+        self.assertEqual(idle_route_reminder.pm_needed(self.store, rescan=True),
+                         {idle_route_reminder.UNATTRIBUTED: [loose]})
+        recorded = self._note()
         self.assertEqual(recorded['worker'], CODEX)
         self.assertEqual(list(self._stored()['notes']), [CODEX])
+        self.assertEqual(self._note(AGY)['worker'], AGY)
 
-    def test_an_unreadable_record_alone_keeps_the_existing_refusal(self):
-        # Not a PM-needed refusal: the run identities cannot be read, as before.
+    def test_an_unreadable_record_does_not_hide_the_route_state(self):
+        # The route still has to be idle: a busy route is refused as not idle,
+        # even while an unreadable record is in the store.
         self._raw_record('not-an-object')
-        self.assertRefused(RUN_UNREADABLE)
+        task_id, developer = self._pending_task('codex', session=self.other_session)
+        self._dispatch(task_id, developer)
+        self.assertRefused(NOT_IDLE)
+        self.assertEqual(self._note(AGY)['worker'], AGY)
 
     def test_the_refusal_still_shows_an_unattributed_task_apart_from_the_route(self):
         task_id = self._needs_pm()
@@ -196,10 +200,12 @@ class UnattributedTests(_Case):
     def test_another_route_is_not_given_the_pm_needed_refusal_by_these_tasks(self):
         self._needs_pm()
         self._raw_record('not-an-object')
-        # Nothing of this route needs the PM, so there is no PM-needed refusal;
-        # the unreadable record still stops the run read, as before.
-        refused = self.assertRefused(RUN_UNREADABLE, AGY)
-        self.assertIsNone(refused.tasks)
+        # The route that holds the PM-needed Task is still refused.
+        self.assertRefused(PM_NEEDED)
+        # Nothing of this route needs the PM, and the unreadable record is
+        # unattributed, so this route is noted.
+        self.assertEqual(self._note(AGY)['worker'], AGY)
+        self.assertEqual(list(self._stored()['notes']), [AGY])
 
 
 class UnreadableStoreTests(_Case):

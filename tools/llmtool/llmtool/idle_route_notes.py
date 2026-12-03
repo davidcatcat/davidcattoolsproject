@@ -39,8 +39,10 @@ here) and records nothing. The check runs before the finished-run identities are
 read, on the same scan. When the Task store cannot be scanned at all,
 ``pm_needed`` gives None and the refusal is ``IDLE_NOTE_PM_NEEDED_UNREADABLE``:
 a note is never recorded on doubt. An unattributed Task (an unreadable record)
-belongs to no route, so it never blocks a note; the refusal still lists it, apart
-from the route's own Tasks. A route with no PM-needed Task keeps every rule above.
+belongs to no route, so it never blocks a note: ``record`` judges the route view
+and the run identities from the same scan without the all-or-nothing rule of
+``observe_runs``. The refusal still lists it, apart from the route's own Tasks;
+the inbox read is unchanged and still treats an unreadable record as doubt. A route with no PM-needed Task keeps every rule above.
 """
 
 import json
@@ -247,6 +249,21 @@ def _refuse_pm_needed(store, route):
                               unattributed=entries[len(held):])
 
 
+def _route_state(store):
+    """(route view, finished-run identity by route) from the scan of the PM-needed check.
+
+    Unlike ``observe_runs``, a record that cannot be read does not blank the view:
+    such a record is unattributed, belongs to no route and must not block the note
+    of a named route (#3195 child B). A record whose route is known is already
+    refused by ``_refuse_pm_needed``. The scan is reused, never taken again, and
+    the route view is the child A one (``_route_view``). Reads only.
+    """
+    scan = idle_route_reminder._full_scan(store, False)
+    if scan is None:
+        raise IdleNoteRefused(PM_NEEDED_UNREADABLE)
+    return idle_route_reminder._route_view(store, scan[:5]), dict(scan[2])
+
+
 def record(store, *, route, kind, reason, reference=None):
     """Replace an idle route's note, bound to the route's current finished runs.
 
@@ -270,7 +287,7 @@ def record(store, *, route, kind, reason, reference=None):
     _refuse_pm_needed(store, route)
     # Read before the note is written: a run that ends later invalidates it. The
     # scan of the check above is reused, so both come from the same read.
-    view, runs = idle_route_reminder.observe_runs(store, rescan=False)
+    view, runs = _route_state(store)
     if route not in runs:
         raise IdleNoteRefused('IDLE_NOTE_RUN_UNREADABLE')
     if route not in view['idle']:
