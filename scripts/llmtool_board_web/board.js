@@ -183,12 +183,69 @@
     });
   }
 
+  // ---- a card that changes column is pulled across in 1 s ---------------
+  // Each column's card list clips its overflow, so the card itself cannot
+  // travel between columns. A copy flies above the board instead, and the
+  // real card shows again when the copy lands.
+  var REDUCED = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  var FLY_MS = 1000;
+  function land(entry) {
+    var ghost = entry.ghost;
+    if (!ghost) return;
+    entry.ghost = null;
+    clearTimeout(entry.flyTimer);
+    if (ghost.parentNode) ghost.parentNode.removeChild(ghost);
+    entry.el.style.visibility = "";
+  }
+  function fly(entry, from) {
+    var n = entry.el;
+    var to = n.getBoundingClientRect();
+    var shrink = 1;
+    if (!to.width) {
+      // Folded column: fly into its count in the column head.
+      to = (cols[entry.data.column] || cols.blocked).count.getBoundingClientRect();
+      shrink = 0.3;
+    }
+    var ghost = n.cloneNode(true);
+    ghost.classList.add("flying");
+    ghost.classList.remove("enter", "fx-fail", "fx-repair", "fx-blocked", "fx-pass", "fx-merged");
+    ghost.setAttribute("aria-hidden", "true");
+    ghost.style.transition = "";   // drop any copied in-column move
+    ghost.style.transform = "";
+    ghost.style.visibility = "";
+    ghost.style.left = from.left + "px";
+    ghost.style.top = from.top + "px";
+    ghost.style.width = from.width + "px";
+    ghost.style.height = from.height + "px";
+    document.body.appendChild(ghost);
+    n.style.visibility = "hidden";
+    entry.ghost = ghost;
+    var fx = entry.fx;
+    entry.fx = null;
+    void ghost.offsetWidth;   // commit the start position so the move animates
+    ghost.style.transform = "translate(" + (to.left - from.left) + "px," + (to.top - from.top) + "px)" +
+      (shrink < 1 ? " scale(" + shrink + ")" : "");
+    if (shrink < 1) ghost.style.opacity = "0";
+    entry.flyTimer = setTimeout(function () {
+      if (entry.ghost !== ghost) return;
+      land(entry);
+      play(n, fx);
+    }, FLY_MS + 50);
+  }
+
   // ---- render with FLIP moves (no full repaint, no flicker) -------------
   function render(d) {
     var rects = {};
     Object.keys(cards).forEach(function (id) {
-      var n = cards[id].el;
-      if (n.isConnected && !n.classList.contains("hidden")) rects[id] = n.getBoundingClientRect();
+      var entry = cards[id];
+      var n = entry.el;
+      if (entry.ghost) {
+        // Still flying from the last poll: start the next move from where it is now.
+        rects[id] = entry.ghost.getBoundingClientRect();
+        land(entry);
+      } else if (n.isConnected && !n.classList.contains("hidden")) {
+        rects[id] = n.getBoundingClientRect();
+      }
     });
     var seen = {};
     var perCol = {};
@@ -205,6 +262,7 @@
       var sig = signature(c);
       if (sig !== entry.sig) { fill(entry.el, c); entry.sig = sig; }
       entry.fx = feedback(prev, c);
+      entry.moved = !!prev && prev.column !== c.column;
       entry.data = c;
       entry.el.classList.toggle("hidden", !show(c));
       (perCol[c.column] || perCol.blocked).push(entry.el);
@@ -239,6 +297,12 @@
       var entry = cards[id];
       var n = entry.el;
       var before = rects[id];
+      if (entry.moved && before && before.width > 0 && !n.classList.contains("hidden") && !REDUCED) {
+        fly(entry, before);
+        entry.moved = false;
+        return;
+      }
+      entry.moved = false;
       if (before && !n.classList.contains("hidden")) {
         var after = n.getBoundingClientRect();
         var dx = before.left - after.left, dy = before.top - after.top;
