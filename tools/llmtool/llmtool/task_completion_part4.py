@@ -253,8 +253,9 @@ def _collect_one_ci_workflow(*, pr_number, result_sha, workflow_path,
             r'https://api\.github\.com/repos/' + re.escape(slug) + r'/'
             r'check-runs/([1-9][0-9]{0,18})', check_url))
         if (check_name in required_jobs or job.get('run_id') != run_id or
-                not _trusted_ci_runner(job, mode=mode, runner_names=runner_names,
-                                       runner_labels=runner_labels) or
+                (job.get('status') == 'completed' and
+                 not _trusted_ci_runner(job, mode=mode, runner_names=runner_names,
+                                        runner_labels=runner_labels)) or
                 type(job.get('id')) is not int or job['id'] <= 0 or
                 check_id_match is None):
             _stop('CI_WORKFLOW_JOBS_INVALID')
