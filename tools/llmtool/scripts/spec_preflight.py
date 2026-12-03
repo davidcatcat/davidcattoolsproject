@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Screen a PM dispatch spec shaped as request, summary, goal, acceptance, optional route and risk."""
+"""Screen a PM dispatch spec shaped as request, summary, goal, acceptance, optional route and risk.
+
+#3330 new-task CLI action rule: when the goal or an acceptance item uses a
+fixed phrase for adding a new task sub-command or CLI action (such as "new
+task sub-command", "new task CLI action", or "add a new task command") and the
+spec does not list tools/llmtool/llmtool/cli.py in its write paths, preflight
+fails with the single label new_task_cli_action_write_missing. The rule is
+deterministic text matching on the spec's goal and acceptance fields only; it
+never reads repository code to decide.
+"""
 
 from __future__ import annotations
 
@@ -149,6 +158,7 @@ def check(spec: dict[str, Any]) -> list[str]:
         _read_pm_record_input(io.BytesIO(envelope.encode("utf-8")))
     except LLMToolError:
         failures.append("response")
+    failures.extend(check_new_task_cli_action(spec))
     return failures
 
 
@@ -234,6 +244,40 @@ def _norm_path(path: Any) -> str:
     if not isinstance(path, str):
         return ""
     return path.replace("\\", "/").removeprefix("./")
+
+
+# #3330: the one write path a new task CLI action or sub-command needs.
+CLI_WRITE_PATH = "tools/llmtool/llmtool/cli.py"
+NEW_TASK_CLI_ACTION_LABEL = "new_task_cli_action_write_missing"
+
+_TASK_CLI_NOUN = r"(?:sub[\s-]?command|command|action|verb)"
+_NEW_TASK_CLI_ACTION = re.compile(
+    r"(?:"
+    r"\bnew\s+task\s+(?:cli\s+)?" + _TASK_CLI_NOUN + r"\b"
+    r"|"
+    r"\b(?:add|adds|adding|introduce|introduces|introducing|create|creates|creating"
+    r"|implement|implements|implementing)\s+"
+    r"(?:(?:a|an|the)\s+)?new\s+task\s+(?:cli\s+)?" + _TASK_CLI_NOUN + r"\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def check_new_task_cli_action(spec: dict[str, Any]) -> list[str]:
+    """#3330: a new task CLI action needs cli.py in write.
+
+    The fixed label is returned when the goal or an acceptance item matches the
+    text patterns for a new task sub-command or CLI action and the write paths
+    do not include tools/llmtool/llmtool/cli.py. Only the spec text is read.
+    """
+    writes = _spec_paths(spec, "write", "write_paths")
+    if any(isinstance(w, str) and _norm_path(w) == CLI_WRITE_PATH for w in writes):
+        return []
+    fields = [spec.get("goal")]
+    fields.extend(spec.get("acceptance") or [])
+    if any(isinstance(value, str) and _NEW_TASK_CLI_ACTION.search(value) for value in fields):
+        return [NEW_TASK_CLI_ACTION_LABEL]
+    return []
 
 
 _LLMTOOL_PKG_PREFIX = "tools/llmtool/llmtool/"
