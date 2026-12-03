@@ -60,6 +60,26 @@
       head.appendChild(el("span", null, c.title));
       var count = el("span", "count", "0");
       head.appendChild(count);
+      if (c.key === "done") {
+        // Folding only hides finished cards on this page; nothing is changed.
+        var fold = el("button", "fold");
+        fold.type = "button";
+        var setFold = function (on) {
+          col.classList.toggle("folded", on);
+          fold.textContent = on ? "▸" : "▾";
+          fold.title = on ? "展開已完成" : "折疊已完成";
+          fold.setAttribute("aria-expanded", on ? "false" : "true");
+        };
+        var folded = false;
+        try { folded = localStorage.getItem("llmtool-board-done-folded") === "1"; } catch (e) { folded = false; }
+        setFold(folded);
+        fold.addEventListener("click", function () {
+          folded = !folded;
+          setFold(folded);
+          try { localStorage.setItem("llmtool-board-done-folded", folded ? "1" : "0"); } catch (e) { /* none */ }
+        });
+        head.insertBefore(fold, head.firstChild);
+      }
       var list = el("div", "col-cards");
       col.appendChild(head);
       col.appendChild(list);
@@ -72,6 +92,28 @@
 
   // ---- one card ----------------------------------------------------------
   function chip(text, cls) { return el("span", "chip" + (cls ? " " + cls : ""), text); }
+  var CI_LABEL = { linux: "Linux", mac: "Mac", docs: "Docs", all: "CI" };
+  var CI_MARK = { pass: "✓", fail: "✗", running: "⏳", waiting: "…", skipped: "–", UNKNOWN: "?" };
+  var CI_WORD = { pass: "通過", fail: "失敗", running: "執行中", waiting: "尚未開始",
+    skipped: "略過", UNKNOWN: "讀不到" };
+  function ciChips(ci) {
+    var box = el("span", "ci");
+    Object.keys(ci).forEach(function (k) {
+      var c = chip(CI_LABEL[k] + " " + (CI_MARK[ci[k]] || "?"), "ci-" + ci[k]);
+      c.title = (CI_LABEL[k] || k) + " CI：" + (CI_WORD[ci[k]] || ci[k]);
+      box.appendChild(c);
+    });
+    return box;
+  }
+  function ciText(ci) {
+    if (!ci) return "沒有開啟中的 PR，或尚未讀到";
+    return Object.keys(ci).map(function (k) {
+      return (CI_LABEL[k] || k) + " " + (CI_WORD[ci[k]] || ci[k]);
+    }).join("、");
+  }
+  function ciFailed(ci) {
+    return !!ci && Object.keys(ci).some(function (k) { return ci[k] === "fail"; });
+  }
   function fill(node, c) {
     node.textContent = "";
     node.dataset.col = c.column;
@@ -89,6 +131,7 @@
     chips.appendChild(chip(c.model));
     if (c.repairs) chips.appendChild(chip("修復 " + c.repairs, "warn"));
     if (c.verdict) chips.appendChild(chip("審查 " + c.verdict, c.verdict === "PASS" ? "ok" : "bad"));
+    if (c.ci) chips.appendChild(ciChips(c.ci));
     chips.appendChild(chip("⏱ " + dur(c.work_seconds)));
     node.appendChild(chips);
     if (c.running) {
@@ -100,10 +143,13 @@
   }
   function signature(c) {
     return [c.column, c.step, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
-      c.running, Math.floor((c.work_seconds || 0) / 60), Math.floor((c.waiting_seconds || 0) / 60)].join("|");
+      c.running, Math.floor((c.work_seconds || 0) / 60), Math.floor((c.waiting_seconds || 0) / 60),
+      JSON.stringify(c.ci || null)].join("|");
   }
   function feedback(prev, c) {
     if (!prev) return first ? null : "enter";
+    // A CI check that just failed on GitHub flashes red, like a review FAIL.
+    if (prev.column === c.column && ciFailed(c.ci) && !ciFailed(prev.ci)) return "fx-fail";
     if (prev.column === c.column && prev.verdict === c.verdict) return null;
     if (c.column === "done") return c.step === "MERGED" ? "fx-merged" : "fx-pass";
     if (c.column === "blocked") return "fx-blocked";
@@ -165,7 +211,14 @@
         if (list.children[i] !== n) list.insertBefore(n, list.children[i] || null);
       });
       var visible = perCol[k].filter(function (n) { return !n.classList.contains("hidden"); }).length;
-      cols[k].count.textContent = visible;
+      var count = cols[k].count;
+      // A newly finished card bumps the 已完成 count, seen even when folded.
+      if (k === "done" && !first && visible > Number(count.textContent)) {
+        count.classList.remove("bump");
+        void count.offsetWidth;
+        count.classList.add("bump");
+      }
+      count.textContent = visible;
     });
     lane.hidden = perCol.blocked.length === 0;
     // FLIP: animate from the old position to the new one.
@@ -252,6 +305,7 @@
     row("Model", c.model);
     row("修復次數", String(c.repairs));
     row("最新審查", c.verdict || "尚無");
+    row("CI", ciText(c.ci));
     row("工作時間", dur(c.work_seconds));
     row("Developer 執行", c.dev_seconds ? dur(c.dev_seconds) : "UNKNOWN");
     row("最後活動", clock(c.last) + "（" + dur(c.waiting_seconds) + " 前）");
@@ -297,7 +351,8 @@
       problems.hidden = !d.problems.length;
       problems.textContent = d.problems.join("；");
       foot.textContent = "資料來源：llmtool TaskStore 真實紀錄＋本機程序表（唯讀）。顯示 " +
-        d.active_hours + " 小時內有活動的工作、" + d.done_hours + " 小時內結案的工作；" +
+        d.active_hours + " 小時內有活動的工作、" + d.done_hours + " 小時內合併到 main 的工作；" +
+        "結案、放棄或已拆分的 " + (d.counts.ended || 0) + " 件不顯示；" +
         "較舊未結案 " + d.counts.hidden_old + " 件未顯示。";
     }).catch(function () {
       if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }

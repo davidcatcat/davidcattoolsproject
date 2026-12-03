@@ -127,13 +127,31 @@ class GroupTests(unittest.TestCase):
 
 
 class DoneAndAgeTests(unittest.TestCase):
-    def test_merged_and_abandoned_are_done(self):
+    def test_only_merged_work_is_done_ended_work_is_counted(self):
         merged = record(ROOT, merge_attempt={"state": "MERGED", "merged_at": stamp(120)})
         gone = record(OTHER, abandonment={"abandoned_at": stamp(60), "reason": "x"})
-        cards, counts = cards_for(summaries(merged, gone), {})
-        steps = {c["id"]: c["step"] for c in cards}
-        self.assertEqual(steps, {ROOT: "MERGED", OTHER: "ABANDONED"})
-        self.assertEqual(counts["done"], 2)
+        closed = record(CHILD, lineage={"kind": "root", "state": "CLOSED",
+                                        "recorded_at": stamp(30)})
+        cards, counts = cards_for(summaries(merged, gone, closed), {})
+        self.assertEqual({c["id"]: c["step"] for c in cards}, {ROOT: "MERGED"})
+        self.assertEqual((counts["done"], counts["ended"]), (1, 2))
+
+    def test_parked_split_root_ends_its_card(self):
+        lineage = {"kind": "root", "state": "PARKED", "recorded_at": stamp(60),
+                   "splits": [{"children": [CHILD]}, {"children": [OTHER]}]}
+        sums = summaries(record(ROOT, lineage=lineage))
+        self.assertEqual(sums[ROOT]["finished"], "SPLIT")
+        self.assertIn(f"{CHILD[:8]}、{OTHER[:8]}", sums[ROOT]["events"][-1][2])
+        cards, counts = cards_for(sums, {ROOT: "REPAIR_REVIEW"})
+        self.assertEqual((cards, counts["ended"]), ([], 1))
+        psc = record(OTHER, ago=30, continues=ROOT, request="#42 PM_SPEC_CORRECTION")
+        cards, counts = cards_for(summaries(record(ROOT, lineage=lineage), psc),
+                                  {ROOT: "REPAIR_REVIEW", OTHER: "REPAIR_REVIEW"})
+        self.assertEqual((cards, counts["ended"]), ([], 1))
+        for state, splits in (("OPEN", [{"children": [CHILD]}]), ("PARKED", [])):
+            lineage.update(state=state, splits=splits)
+            cards, _ = cards_for(summaries(record(ROOT, lineage=lineage)), {ROOT: "REPAIR_REVIEW"})
+            self.assertEqual(cards[0]["column"], "repairing", state)
 
     def test_old_work_is_hidden_unless_running(self):
         old = record(ROOT, ago=3 * 86400)
@@ -149,8 +167,8 @@ class DoneAndAgeTests(unittest.TestCase):
         cards, counts = cards_for(summaries(root, child), {ROOT: "DEVELOPER_ATTENTION"})
         self.assertEqual((cards, counts["hidden_old"]), ([], 1))
         root["abandonment"] = {"abandoned_at": stamp(10), "reason": "clean-up"}
-        cards, _ = cards_for(summaries(root, child), {})
-        self.assertEqual((cards[0]["column"], cards[0]["step"]), ("done", "ABANDONED"))
+        cards, counts = cards_for(summaries(root, child), {})
+        self.assertEqual((cards, counts["ended"]), ([], 1))
 
     def test_old_merge_is_hidden(self):
         merged = record(ROOT, ago=5 * 86400,
@@ -313,6 +331,69 @@ class TextTests(unittest.TestCase):
         text = board.render_text({})
         self.assertIn("UNKNOWN", text.splitlines()[0])
         self.assertIn("未顯示的舊工作 0", text)
+
+
+class CiTests(unittest.TestCase):
+    SHA = "a" * 40
+
+    def head(self, required, runs):
+        return board.monitor.HeadChecks(None if required is None else frozenset(required), runs)
+
+    def test_states_from_exact_head_checks(self):
+        checks = {
+            (10, self.SHA): self.head({"linux", "mac"}, {
+                "linux": ("completed", "success"), "docs": ("completed", "skipped")}),
+            (11, self.SHA): self.head({"linux", "docs"}, {
+                "linux": ("in_progress", ""), "docs": ("completed", "failure")}),
+            (12, self.SHA): self.head(None, None),
+            (13, self.SHA): self.head(None, {"mac": ("completed", "skipped")}),
+        }
+        self.assertEqual(board.ci_badges(checks), {
+            10: {"linux": "pass", "mac": "waiting"},
+            11: {"linux": "running", "docs": "fail"},
+            12: {"all": board.UNKNOWN},
+            13: {"mac": "skipped"},
+        })
+
+    def test_only_unfinished_cards_with_an_open_pr_get_chips(self):
+        cards = [{"pr": 10, "column": "reviewing"}, {"pr": 10, "column": "done"},
+                 {"pr": 99, "column": "testing"}, {"pr": None, "column": "developing"}]
+        board.attach_ci(cards, {10: {"linux": "pass"}})
+        self.assertEqual([c.get("ci") for c in cards], [{"linux": "pass"}, None, None, None])
+        board.attach_ci(cards, None)
+        self.assertEqual(cards[2].get("ci"), None)
+
+    def test_read_failure_is_a_problem_not_a_guess(self):
+        ci = board.CiSource(read=mock.Mock(side_effect=RuntimeError("gh")))
+        ci.badges = {10: {"linux": "pass"}}
+        ci.refresh()
+        self.assertIsNone(ci.badges)
+        self.assertIn("GITHUB_CI_UNAVAILABLE", ci.problem)
+
+    def test_board_payload_carries_ci_and_rebuilds_when_it_changes(self):
+        ci = board.CiSource(read=lambda: {(77, self.SHA): self.head(
+            {"linux"}, {"linux": ("in_progress", "")})})
+        ci.refresh()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        directory = tmp.name
+        path = os.path.join(directory, ROOT + ".json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(record(ROOT, published_pr={"pr": 77, "head_sha": "d" * 40}), handle)
+        os.utime(path, (NOW - 10, NOW - 10))
+        scan = board.TaskScan(directory, step_reader=mock.Mock(task_step=lambda rec, read_child: "DISPATCH_REVIEW"))
+        b = board.Board(scan, process_source=lambda: [], ci=ci)
+        card = json.loads(b.refresh(NOW))["cards"][0]
+        self.assertEqual(card["ci"], {"linux": "running"})
+        ci.read = lambda: {(77, self.SHA): self.head({"linux"}, {"linux": ("completed", "failure")})}
+        ci.refresh()
+        card = json.loads(b.refresh(NOW + 1))["cards"][0]
+        self.assertEqual(card["ci"], {"linux": "fail"})
+
+    def test_text_shows_ci_marks(self):
+        payload = {"cards": [{"short": "aaaa1111", "column": "reviewing", "step": "DISPATCH_REVIEW",
+                              "pr": 77, "ci": {"linux": "pass", "mac": "running"}}]}
+        self.assertIn("CI Linux✓ Mac⏳", board.render_text(payload))
 
 
 class ServerTests(unittest.TestCase):
