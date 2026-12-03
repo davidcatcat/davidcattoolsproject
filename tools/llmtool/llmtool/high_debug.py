@@ -1830,11 +1830,16 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
     _require_screen_cleared(task_id, family)
     # #1887: the review repair gate finds a confirmed RCA by the repair claim
     # family, so a Debug for a PR that has repair claims must name one of them.
+    # #3438: only claims of the same kind constrain the family. An EC2 test
+    # repair claim ('-ec2') never names the review family, and a review claim
+    # never names the '-ec2' family, so a claim of the other kind does not refuse.
     claims = task.get('review_repair_claims', []) if pr_number is not None else []
+    wants_ec2 = family.endswith('-ec2')
     families = sorted({claim.get('family', f"pr-{claim.get('pr')}")
                        for claim in (claims if type(claims) is list else [])
                        if type(claim) is dict and claim.get('pr') == pr_number and
-                       type(claim.get('family', '')) is str})
+                       type(claim.get('family', '')) is str and
+                       claim.get('family', f"pr-{claim.get('pr')}").endswith('-ec2') == wants_ec2})
     if families and family not in families:
         _refuse('HIGH_DEBUG_FAMILY_MISMATCH', 'expected=' + ','.join(families))
     if evidence is not None:

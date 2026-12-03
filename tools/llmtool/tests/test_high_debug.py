@@ -840,6 +840,38 @@ class HighDebugTests(unittest.TestCase):
                     self.assertEqual(caught.exception.high_debug_detail, 'expected=pr-17')
                     gate.assert_not_called()
 
+    def test_family_check_only_compares_claims_of_the_same_kind(self):
+        # #3438: an EC2 test repair claim must not block the review-family Debug
+        # that the review repair gate requires, and the reverse.
+        claims = {
+            3438: [{'family': 'pr-3438-ec2', 'pr': 3438}],
+            40: [{'family': 'pr-40', 'pr': 40}],
+            41: [{'family': 'pr-41', 'pr': 41}, {'family': 'pr-41-ec2', 'pr': 41}],
+        }
+        cases = ((3438, 'pr-3438', 'HIGH_DEBUG_DISPATCH_REFUSED', None),
+                 (3438, 'pr-3438-ec2', 'HIGH_DEBUG_DISPATCH_REFUSED', None),
+                 (3438, 'pr-9-ec2', 'HIGH_DEBUG_FAMILY_MISMATCH', 'expected=pr-3438-ec2'),
+                 (40, 'pr-40-ec2', 'HIGH_DEBUG_DISPATCH_REFUSED', None),
+                 (40, 'pr-9', 'HIGH_DEBUG_FAMILY_MISMATCH', 'expected=pr-40'),
+                 (41, 'pr-41', 'HIGH_DEBUG_DISPATCH_REFUSED', None),
+                 (41, 'pr-41-ec2', 'HIGH_DEBUG_DISPATCH_REFUSED', None),
+                 (41, 'pr-9', 'HIGH_DEBUG_FAMILY_MISMATCH', 'expected=pr-41'),
+                 (41, 'pr-9-ec2', 'HIGH_DEBUG_FAMILY_MISMATCH', 'expected=pr-41-ec2'))
+        for pr_number, family, code, detail in cases:
+            store = SimpleNamespace(get=lambda _task, pr=pr_number: {
+                'task_id': 'a' * 32, 'review_repair_claims': claims[pr]})
+            with self.subTest(pr=pr_number, family=family), \
+                    patch.object(high_debug.worker_dispatch, 'evaluate',
+                                 return_value=SimpleNamespace(allowed=False)) as gate:
+                with self.assertRaises(LLMToolError) as caught:
+                    high_debug.run_high_debug(store=store, task_id='a' * 32,
+                        executor_task='executor', pr_number=pr_number, family=family,
+                        early_reason='early')
+                self.assertEqual(caught.exception.high_debug_code, code)
+                if detail is not None:
+                    self.assertEqual(caught.exception.high_debug_detail, detail)
+                    gate.assert_not_called()
+
     def test_neither_and_both_reason_forms_are_refused(self):
         store = SimpleNamespace(get=lambda _task: {'task_id': 'a' * 32})
         with patch.object(high_debug.worker_dispatch, 'evaluate',
