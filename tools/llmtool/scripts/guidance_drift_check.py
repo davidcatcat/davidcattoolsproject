@@ -383,8 +383,8 @@ RULE_SCHEMAS: dict[str, Any] = {
         # positive-integer rule as the keys above.
         "route_failure_pause_after": Int(1),
         # #3280: bounded wait after the latest mac-ci labeled event when no Mac
-        # CI run exists at the exact head; same bounds as the key in
-        # repair_policy's OPTIONAL_POLICY_LIMITS.
+        # CI run exists at the exact head; same bounds as
+        # repair_policy.MAC_LABEL_NO_RUN_WAIT_LIMIT.
         "mac_label_no_run_wait_seconds": Int(1, 2 ** 63 - 1),
         # #289: optional formal Reviewer preference order; each entry is one
         # known Reviewer key, with no repeats and at least one entry.

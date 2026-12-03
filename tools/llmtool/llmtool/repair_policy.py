@@ -43,11 +43,12 @@ SAME_FAMILY_ROUTE_REVIEWERS = frozenset((
     ('claude', 'claude-reviewer'), ('claude', 'agy-reviewer'),
     ('codex', 'codex-reviewer')))
 # #1815 T3: optional limits as key -> (min, max); an absent key keeps its caller default.
-# #3280: the Mac label wait is a bounded optional limit. Its upper bound is the
-# signed 64-bit maximum, so it keeps the positive-integer rule without capping a
-# real wait.
-OPTIONAL_POLICY_LIMITS = {'timeout_continuation_max': (0, 3),
-                          'mac_label_no_run_wait_seconds': (1, 2 ** 63 - 1)}
+OPTIONAL_POLICY_LIMITS = {'timeout_continuation_max': (0, 3)}
+# #3280: the Mac label wait is a bounded optional limit with the same key ->
+# (min, max) rule. It stays out of OPTIONAL_POLICY_LIMITS so that mapping keeps
+# the #2281 key contract unchanged. Its upper bound is the signed 64-bit
+# maximum, so it keeps the positive-integer rule without capping a real wait.
+MAC_LABEL_NO_RUN_WAIT_LIMIT = ('mac_label_no_run_wait_seconds', (1, 2 ** 63 - 1))
 # #2281 L0b: optional AI-set limits from the #2281 limit table, each a positive
 # integer (>= 1) with no upper validation bound. An absent key keeps its caller
 # default; a present key of the wrong type, zero or negative refuses
@@ -251,10 +252,11 @@ def load_policy(path=None):
         _refuse('POLICY_INVALID')
     allowed = {'schema_version', *POLICY_KEYS, *OPTIONAL_POLICY_LIMITS,
                *OPTIONAL_POSITIVE_POLICY_KEYS, 'formal_reviewer_order',
-               'formal_reviewer_by_author_route'}
+               'formal_reviewer_by_author_route', MAC_LABEL_NO_RUN_WAIT_LIMIT[0]}
     if (type(data) is not dict or not {'schema_version', *POLICY_KEYS} <= set(data) <= allowed or
             any(key in data and (type(data[key]) is not int or not low <= data[key] <= high)
-                for key, (low, high) in OPTIONAL_POLICY_LIMITS.items()) or
+                for key, (low, high) in
+                (*OPTIONAL_POLICY_LIMITS.items(), MAC_LABEL_NO_RUN_WAIT_LIMIT)) or
             any(key in data and (type(data[key]) is not int or data[key] < 1)
                 for key in OPTIONAL_POSITIVE_POLICY_KEYS) or
             ('formal_reviewer_order' in data and
