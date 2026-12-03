@@ -23,17 +23,51 @@ threshold of 500) -- both of which ``parse`` catches and turns into
 from __future__ import annotations
 
 import ast
+import importlib
 import importlib.util
 import os
 
-# Load the module under test directly from its file so the test is
-# independent of how (or whether) the harness has put the package on
-# sys.path; no sys.path or sys.modules entry is added or changed.
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_SOURCE = os.path.join(_HERE, os.pardir, 'llmtool', 'main_incident_graph.py')
-_spec = importlib.util.spec_from_file_location('main_incident_graph_under_test', _SOURCE)
-m = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(m)
+
+# Repository locations of the module under test, in order of likelihood:
+# the normal layout (tests/ and llmtool/ as siblings under tools/llmtool),
+# a run from the repository root or from tools/llmtool, and a checkout
+# that places the llmtool package at the repository root.
+_CANDIDATES = tuple(
+    os.path.abspath(p)
+    for p in (
+        os.path.join(_HERE, os.pardir, 'llmtool', 'main_incident_graph.py'),
+        os.path.abspath('tools/llmtool/llmtool/main_incident_graph.py'),
+        os.path.abspath('llmtool/main_incident_graph.py'),
+    )
+)
+
+
+def _load_module_under_test():
+    """Import the module under test robustly and return it.
+
+    Loads it straight from the file when one of the known repository
+    locations is intact, then falls back to importing it by name; no
+    sys.path or sys.modules entry is added or changed.
+    """
+    for path in _CANDIDATES:
+        if not os.path.isfile(path):
+            continue
+        spec = importlib.util.spec_from_file_location(
+            'main_incident_graph_under_test', path)
+        if spec is not None and spec.loader is not None:
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+    for name in ('llmtool.main_incident_graph', 'main_incident_graph'):
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            pass
+    raise ImportError('cannot locate llmtool/main_incident_graph.py')
+
+
+m = _load_module_under_test()
 
 PATH = 'tools/llmtool/llmtool/main_incident_graph.py'
 VALID = 'import ast\n\nX = 1\n'
