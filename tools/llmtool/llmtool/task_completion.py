@@ -130,9 +130,17 @@ ENV2_PASS_MARKER_SCHEMA2_KEYS = ENV2_PASS_MARKER_SCHEMA1_KEYS | frozenset({
 })
 
 
-def _stop(code):
+def _stop(code, *, snapshot_step=None, git_subcommand=None, git_exit_code=None):
     error = LLMToolError('Executor completion evidence is unavailable; details omitted')
     error.completion_code = code
+    # #3347: metadata only. Fixed step and subcommand words plus an exit status
+    # let a snapshot read refusal name the failing read without storing output.
+    if snapshot_step is not None:
+        error.snapshot_step = snapshot_step
+    if git_subcommand is not None:
+        error.git_subcommand = git_subcommand
+    if git_exit_code is not None:
+        error.git_exit_code = git_exit_code
     raise error from None
 
 
@@ -340,6 +348,10 @@ def validate_review_dispatch_intent(intent):
 def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
          return_exit_code=False, env_overrides=None):
     """Run one fixed Git read with bounded output and no inherited Git config."""
+    def fail(code, *, exit_code=None):
+        _stop(code,
+              git_subcommand=(args[0] if args and type(args[0]) is str else None),
+              git_exit_code=exit_code)
     env = {
         'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GIT_CONFIG_NOSYSTEM': '1',
         'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_ATTR_NOSYSTEM': '1',
@@ -352,7 +364,7 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
         if (type(env_overrides) is not dict or
                 any(type(key) is not str or type(value) is not str
                     for key, value in env_overrides.items())):
-            _stop('GIT_INSPECTION_FAILED')
+            fail('GIT_INSPECTION_FAILED')
         env.update(env_overrides)
     safe = ('-c', 'core.useReplaceRefs=false', '-c', 'core.fsmonitor=false',
             '-c', 'core.hooksPath=/dev/null',
@@ -364,7 +376,7 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
             cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, shell=False, close_fds=True, start_new_session=True)
     except OSError:
-        _stop('GIT_INSPECTION_UNAVAILABLE')
+        fail('GIT_INSPECTION_UNAVAILABLE')
     selector = selectors.DefaultSelector()
     out, errors = bytearray(), 0
     deadline = time.monotonic() + _TIMEOUT
@@ -375,28 +387,28 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _stop('GIT_INSPECTION_TIMEOUT')
+                fail('GIT_INSPECTION_TIMEOUT')
             for key, _ in selector.select(min(remaining, .1)):
                 chunk = os.read(key.fileobj.fileno(), 65536)
                 if not chunk:
                     selector.unregister(key.fileobj)
                 elif key.data == 'out':
                     if len(out) + len(chunk) > limit:
-                        _stop('GIT_EVIDENCE_TOO_LARGE')
+                        fail('GIT_EVIDENCE_TOO_LARGE')
                     out.extend(chunk)
                 else:
                     errors += len(chunk)
                     if errors > 16 * 1024:
-                        _stop('GIT_INSPECTION_FAILED')
+                        fail('GIT_INSPECTION_FAILED')
         returncode = process.wait(timeout=max(0, deadline-time.monotonic()))
         if time.monotonic() >= deadline or returncode not in ((0, 1) if allow_exit_1 else (0,)):
-            _stop('GIT_INSPECTION_FAILED')
+            fail('GIT_INSPECTION_FAILED', exit_code=returncode)
         if errors:
-            _stop('GIT_INSPECTION_FAILED')
+            fail('GIT_INSPECTION_FAILED', exit_code=returncode)
         result = bytes(out)
         return (result, returncode) if return_exit_code else result
     except subprocess.TimeoutExpired:
-        _stop('GIT_INSPECTION_TIMEOUT')
+        fail('GIT_INSPECTION_TIMEOUT')
     finally:
         selector.close()
         if process.poll() is None:
@@ -407,6 +419,16 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
             process.wait()
         process.stdout.close()
         process.stderr.close()
+
+
+def _git_step(root, args, *, limit=_GIT_LIMIT, step=None):
+    """Run one fixed Git read and label a failure with its snapshot step."""
+    try:
+        return _git(root, args, limit=limit)
+    except LLMToolError as exc:
+        if step is not None and getattr(exc, 'snapshot_step', None) is None:
+            exc.snapshot_step = step
+        raise
 
 
 @dataclass(frozen=True)
@@ -420,28 +442,32 @@ class GitSnapshot:
 
 def collect_git_snapshot(root):
     root = os.path.realpath(root)
-    actual_root = _git(root, ('rev-parse', '--show-toplevel'), limit=4096).decode().strip()
-    common = _git(root, ('rev-parse', '--path-format=absolute', '--git-common-dir'),
-                  limit=4096).decode().strip()
-    _reject_legacy_grafts(root, common)
-    branch = _git(root, ('branch', '--show-current'), limit=4096).decode().strip()
-    head = _git(root, ('rev-parse', '--verify', 'HEAD'), limit=4096).decode().strip()
-    status = _git(root, ('status', '--porcelain=v1', '-z', '--untracked-files=all'), limit=1024*1024)
+    actual_root = _git_step(root, ('rev-parse', '--show-toplevel'), limit=4096,
+                            step='GIT_IDENTITY').decode().strip()
+    common = _git_step(root, ('rev-parse', '--path-format=absolute', '--git-common-dir'),
+                       limit=4096, step='GIT_IDENTITY').decode().strip()
+    _reject_legacy_grafts(root, common, step='GIT_IDENTITY')
+    branch = _git_step(root, ('branch', '--show-current'), limit=4096,
+                       step='GIT_IDENTITY').decode().strip()
+    head = _git_step(root, ('rev-parse', '--verify', 'HEAD'), limit=4096,
+                     step='GIT_IDENTITY').decode().strip()
+    status = _git_step(root, ('status', '--porcelain=v1', '-z', '--untracked-files=all'),
+                       limit=1024*1024, step='STATUS')
     if (actual_root != root or not branch or _HEX40.fullmatch(head) is None or
             os.path.realpath(common) != common):
         _stop('GIT_BINDING_INVALID')
-    _reject_legacy_grafts(root, common)
+    _reject_legacy_grafts(root, common, step='GIT_IDENTITY')
     return GitSnapshot(root, common, branch, head, status == b'')
 
 
-def _reject_legacy_grafts(root, common_dir=None):
+def _reject_legacy_grafts(root, common_dir=None, *, step=None):
     """Refuse repositories whose legacy graft files can rewrite ancestry."""
     try:
-        common_dir = common_dir or _git(
+        common_dir = common_dir or _git_step(
             root, ('rev-parse', '--path-format=absolute', '--git-common-dir'),
-            limit=4096).decode('utf-8', 'strict').strip()
-        git_dir = _git(root, ('rev-parse', '--path-format=absolute', '--git-dir'),
-                       limit=4096).decode('utf-8', 'strict').strip()
+            limit=4096, step=step).decode('utf-8', 'strict').strip()
+        git_dir = _git_step(root, ('rev-parse', '--path-format=absolute', '--git-dir'),
+                            limit=4096, step=step).decode('utf-8', 'strict').strip()
         for info_dir in {Path(common_dir) / 'info', Path(git_dir) / 'info'}:
             grafts = info_dir / 'grafts'
             try:

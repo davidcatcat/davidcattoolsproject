@@ -740,6 +740,73 @@ def _route_code(route, suffix):
     return route.name.upper() + '_' + suffix
 
 
+# #3347: fixed words for the Git snapshot read that failed. Values come from
+# code paths, never from Git output, so a refusal stays metadata-only.
+SNAPSHOT_STEP_TREE_WALK = 'TREE_WALK'
+SNAPSHOT_STEP_GIT_IDENTITY = 'GIT_IDENTITY'
+SNAPSHOT_STEP_REFS = 'REFS'
+SNAPSHOT_STEP_STATUS = 'STATUS'
+SNAPSHOT_STEP_PORCELAIN_STATUS = 'PORCELAIN_STATUS'
+_SNAPSHOT_STEPS = frozenset((
+    SNAPSHOT_STEP_TREE_WALK, SNAPSHOT_STEP_GIT_IDENTITY, SNAPSHOT_STEP_REFS,
+    SNAPSHOT_STEP_STATUS, SNAPSHOT_STEP_PORCELAIN_STATUS,
+))
+# A non-LLMTool exception, or a coded one that exposes no fixed code, still
+# records one stable inner code.
+SNAPSHOT_GENERIC_INNER_CODE = 'EXCEPTION'
+# Only fixed Git read subcommands this module runs may appear in facts.
+_GIT_SUBCOMMANDS = frozenset((
+    'branch', 'config', 'for-each-ref', 'ls-files', 'rev-list', 'rev-parse',
+    'status', 'symbolic-ref', 'worktree',
+))
+
+
+def _fixed_inner_code(exc):
+    """Return the fixed inner code of a snapshot read failure, else a constant."""
+    for candidate in (getattr(exc, 'code', None),
+                      getattr(exc, 'completion_code', None)):
+        if type(candidate) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', candidate):
+            return candidate
+    diagnostic = getattr(exc, 'diagnostic', None)
+    candidate = getattr(diagnostic, 'code', None)
+    candidate = getattr(candidate, 'value', candidate)
+    if type(candidate) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', candidate):
+        return candidate
+    return SNAPSHOT_GENERIC_INNER_CODE
+
+
+def _snapshot_read_facts(exc, *, fallback_step, fallback_subcommand=None):
+    """Return metadata-only facts for one failed snapshot read.
+
+    The step, Git subcommand and exit status are fixed tokens. Stderr text,
+    paths, ref names and raw Git output are never copied.
+    """
+    step = getattr(exc, 'snapshot_step', None)
+    if step not in _SNAPSHOT_STEPS:
+        step = fallback_step if fallback_step in _SNAPSHOT_STEPS else SNAPSHOT_STEP_GIT_IDENTITY
+    facts = {'snapshot_step': step, 'inner_code': _fixed_inner_code(exc)}
+    subcommand = getattr(exc, 'git_subcommand', None)
+    if type(subcommand) is not str or subcommand not in _GIT_SUBCOMMANDS:
+        subcommand = fallback_subcommand
+    if type(subcommand) is str and subcommand in _GIT_SUBCOMMANDS:
+        facts['git_subcommand'] = subcommand
+    exit_code = getattr(exc, 'git_exit_code', None)
+    if type(exit_code) is int and not isinstance(exit_code, bool):
+        facts['git_exit_code'] = exit_code
+    return facts
+
+
+def _snapshot_failure_facts(exc, fallback_step):
+    """Reuse facts from a snapshot read, or derive them from the exception."""
+    if isinstance(exc, RouteError):
+        facts = exc.observed_facts
+        if facts.get('snapshot_step') in _SNAPSHOT_STEPS:
+            return {key: facts[key] for key in
+                    ('snapshot_step', 'git_subcommand', 'git_exit_code', 'inner_code')
+                    if key in facts}
+    return _snapshot_read_facts(exc, fallback_step=fallback_step)
+
+
 def _snapshot_value(value):
     """Canonicalize snapshots while retaining only diagnostic-safe file names."""
     if isinstance(value, Mapping):
@@ -749,40 +816,56 @@ def _snapshot_value(value):
     raise RouteError('ROUTE_SNAPSHOT_INVALID')
 
 
+def _snapshot_files(root):
+    """Fingerprint the worktree tree; failures name the tree-walk step."""
+    try:
+        files = {}
+        for base, dirs, names in os.walk(root, topdown=True, followlinks=False):
+            if Path(base) == root:
+                dirs[:] = [name for name in dirs if name != '.git']
+            for name in list(dirs):
+                path = Path(base) / name
+                if path.is_symlink():
+                    rel = path.relative_to(root).as_posix()
+                    files[rel] = ('symlink', os.readlink(path))
+                    dirs.remove(name)
+            for name in names:
+                path = Path(base) / name
+                rel = path.relative_to(root).as_posix()
+                try:
+                    info = path.lstat()
+                    if stat.S_ISLNK(info.st_mode):
+                        files[rel] = ('symlink', os.readlink(path))
+                    elif stat.S_ISREG(info.st_mode):
+                        files[rel] = (stat.S_IMODE(info.st_mode),
+                                      hashlib.sha256(path.read_bytes()).hexdigest())
+                    else:
+                        files[rel] = ('unsupported', stat.S_IFMT(info.st_mode))
+                except OSError:
+                    files[rel] = ('unavailable',)
+        return files
+    except Exception as exc:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_read_facts(
+                exc, fallback_step=SNAPSHOT_STEP_TREE_WALK)) from None
+
+
 def capture_snapshot(root):
     """Fingerprint worktree files and read-only Git identity/state."""
     root = Path(root).resolve(strict=True)
 
-    def git(*args, limit):
+    def git(*args, limit, step=SNAPSHOT_STEP_GIT_IDENTITY):
         try:
             return task_completion._git(root, args, limit=limit)
-        except LLMToolError:
-            raise RouteError('ROUTE_GIT_INSPECTION_FAILED') from None
+        except Exception as exc:
+            raise RouteError(
+                'ROUTE_GIT_INSPECTION_FAILED',
+                facts=_snapshot_read_facts(
+                    exc, fallback_step=step,
+                    fallback_subcommand=(args[0] if args else None))) from None
 
-    files = {}
-    for base, dirs, names in os.walk(root, topdown=True, followlinks=False):
-        if Path(base) == root:
-            dirs[:] = [name for name in dirs if name != '.git']
-        for name in list(dirs):
-            path = Path(base) / name
-            if path.is_symlink():
-                rel = path.relative_to(root).as_posix()
-                files[rel] = ('symlink', os.readlink(path))
-                dirs.remove(name)
-        for name in names:
-            path = Path(base) / name
-            rel = path.relative_to(root).as_posix()
-            try:
-                info = path.lstat()
-                if stat.S_ISLNK(info.st_mode):
-                    files[rel] = ('symlink', os.readlink(path))
-                elif stat.S_ISREG(info.st_mode):
-                    files[rel] = (stat.S_IMODE(info.st_mode),
-                                  hashlib.sha256(path.read_bytes()).hexdigest())
-                else:
-                    files[rel] = ('unsupported', stat.S_IFMT(info.st_mode))
-            except OSError:
-                files[rel] = ('unavailable',)
+    files = _snapshot_files(root)
     branch = git('branch', '--show-current', limit=4096).decode().strip()
     branch_ref = (git(
         'rev-parse', '--verify', f'refs/heads/{branch}', limit=4096).decode().strip()
@@ -794,12 +877,18 @@ def capture_snapshot(root):
     refs_raw = git(
         'for-each-ref',
         '--format=%(refname) %(objectname) %(*objectname) %(objecttype)',
-        limit=REF_SNAPSHOT_MAX_BYTES)
+        limit=REF_SNAPSHOT_MAX_BYTES, step=SNAPSHOT_STEP_REFS)
     refs = {}
-    for line in refs_raw.decode().splitlines():
-        name, object_id, peeled_id, object_type = line.split(' ', 3)
-        commit_id = peeled_id or (object_id if object_type == 'commit' else '')
-        refs[name] = (object_id, commit_id)
+    try:
+        for line in refs_raw.decode().splitlines():
+            name, object_id, peeled_id, object_type = line.split(' ', 3)
+            commit_id = peeled_id or (object_id if object_type == 'commit' else '')
+            refs[name] = (object_id, commit_id)
+    except Exception as exc:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_read_facts(
+                exc, fallback_step=SNAPSHOT_STEP_REFS)) from None
     # Read after refs: a list older than refs could miss a new worktree's branch.
     branch_line = b'branch refs/heads/'
     worktree_branches = frozenset(
@@ -815,6 +904,11 @@ def capture_snapshot(root):
             return hashlib.sha256(path.read_bytes()).hexdigest()
         except FileNotFoundError:
             return None
+        except Exception as exc:
+            raise RouteError(
+                'ROUTE_GIT_INSPECTION_FAILED',
+                facts=_snapshot_read_facts(
+                    exc, fallback_step=SNAPSHOT_STEP_GIT_IDENTITY)) from None
 
     def common_config_digest(path, current_branch, existing_branches, default_branches):
         """Fingerprint common config except another existing branch's tracking data."""
@@ -886,9 +980,10 @@ def capture_snapshot(root):
         'branch': branch,
         'branch_ref': branch_ref,
         'git_dir': str(git_dir),
-        'index': git('ls-files', '--stage', '-z', limit=1024 * 1024),
+        'index': git('ls-files', '--stage', '-z', limit=1024 * 1024,
+                     step=SNAPSHOT_STEP_STATUS),
         'stash': git('for-each-ref', '--format=%(objectname)',
-                     'refs/stash', limit=4096).strip(),
+                     'refs/stash', limit=4096, step=SNAPSHOT_STEP_REFS).strip(),
         'refs': refs,
         'worktree_branches': worktree_branches,
         'head_commits': head_commits,
@@ -897,12 +992,18 @@ def capture_snapshot(root):
             common_dir / 'config', branch, existing_branches, default_branches),
     }
     pointer = root / '.git'
-    if pointer.is_symlink():
-        git['pointer'] = ('symlink', os.readlink(pointer))
-    elif pointer.is_file():
-        git['pointer'] = ('file', pointer.read_bytes())
-    else:
-        git['pointer'] = ('directory',)
+    try:
+        if pointer.is_symlink():
+            git['pointer'] = ('symlink', os.readlink(pointer))
+        elif pointer.is_file():
+            git['pointer'] = ('file', pointer.read_bytes())
+        else:
+            git['pointer'] = ('directory',)
+    except Exception as exc:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_read_facts(
+                exc, fallback_step=SNAPSHOT_STEP_GIT_IDENTITY)) from None
     return {'files': files, 'git_state': git}
 
 
@@ -983,16 +1084,24 @@ def _git_state_changed(before, after):
     return _git_state_difference(before, after) is not None
 
 
-def _git_state_refusal(route, label):
+def _git_state_refusal(route, label, *, facts=None):
+    payload = {'git_state_label': label}
+    if facts:
+        payload.update(facts)
     return RouteError(_route_code(route, f'GIT_STATE_CHANGED_{label}'),
-                      facts={'git_state_label': label})
+                      facts=payload)
 
 
 def _git_status_paths(root):
     """Return dirty and ignored paths from porcelain v1."""
-    raw = task_completion._git(
-        root, ('status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored'),
-        limit=1024 * 1024)
+    try:
+        raw = task_completion._git(
+            root, ('status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored'),
+            limit=1024 * 1024)
+    except LLMToolError as exc:
+        if getattr(exc, 'snapshot_step', None) is None:
+            exc.snapshot_step = SNAPSHOT_STEP_PORCELAIN_STATUS
+        raise
     records = raw.split(b'\0')
     paths = []
     index = 0
@@ -1136,19 +1245,27 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         raise RouteError(_route_code(route, 'DISPATCH_DENIED'), blocked_reason='OWNER_DISPATCH_DENIED')
     try:
         before_git = task_completion.collect_git_snapshot(value['root'])
-    except Exception:
-        raise RouteError(_route_code(route, 'D6_BINDING_INVALID')) from None
+    except Exception as exc:
+        raise RouteError(_route_code(route, 'D6_BINDING_INVALID'),
+                         facts=_snapshot_failure_facts(
+                             exc, SNAPSHOT_STEP_GIT_IDENTITY)) from None
     if (before_git.branch != value['expected_branch'] or
             before_git.head != value['expected_head'] or not before_git.clean):
         raise RouteError(_route_code(route, 'D6_BINDING_INVALID'))
     try:
         before = snapshot(value['root'])
-    except Exception:
-        raise _git_state_refusal(route, 'SNAPSHOT') from None
+    except Exception as exc:
+        raise _git_state_refusal(
+            route, 'SNAPSHOT',
+            facts=_snapshot_failure_facts(
+                exc, SNAPSHOT_STEP_GIT_IDENTITY)) from None
     try:
         before_status_paths = set(_git_status_paths(value['root']))
-    except Exception:
-        raise _git_state_refusal(route, 'SNAPSHOT') from None
+    except Exception as exc:
+        raise _git_state_refusal(
+            route, 'SNAPSHOT',
+            facts=_snapshot_failure_facts(
+                exc, SNAPSHOT_STEP_PORCELAIN_STATUS)) from None
     try:
         boundary = route.configure_boundary(boundary)
     except Exception:
@@ -1300,9 +1417,18 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
             raise RouteError(_route_code(route, 'RUNNER_RESULT_INVALID'))
         try:
             after = snapshot(value['root'])
+        except Exception as exc:
+            raise _git_state_refusal(
+                route, 'SNAPSHOT',
+                facts=_snapshot_failure_facts(
+                    exc, SNAPSHOT_STEP_GIT_IDENTITY)) from None
+        try:
             after_git = task_completion.collect_git_snapshot(value['root'])
-        except Exception:
-            raise _git_state_refusal(route, 'SNAPSHOT') from None
+        except Exception as exc:
+            raise _git_state_refusal(
+                route, 'SNAPSHOT',
+                facts=_snapshot_failure_facts(
+                    exc, SNAPSHOT_STEP_GIT_IDENTITY)) from None
         changed_paths = _changed_files(before, after)
         changed = changed_paths[:200]
         # Git identity/state changes must be classified before cleanliness so a
@@ -1316,8 +1442,11 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         allowed = set(value['write_paths'])
         try:
             after_status_paths = set(_git_status_paths(value['root']))
-        except Exception:
-            raise _git_state_refusal(route, 'SNAPSHOT') from None
+        except Exception as exc:
+            raise _git_state_refusal(
+                route, 'SNAPSHOT',
+                facts=_snapshot_failure_facts(
+                    exc, SNAPSHOT_STEP_PORCELAIN_STATUS)) from None
         new_status_paths = after_status_paths - before_status_paths
         scope_violation = (any(path not in allowed for path in new_status_paths) or
                            any(path not in allowed for path in changed_paths) or
