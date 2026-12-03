@@ -222,6 +222,59 @@ class PublishTimeValueTests(unittest.TestCase):
                 self.assertEqual(spec_preflight.check_publish_time_value_requested(spec), [])
                 self.assertEqual(self.run_main(spec), (0, OK))
 
+    def test_drift_destination_with_guidance_hash_cases(self):
+        positives = (
+            dict(
+                BASE_SPEC,
+                goal="Update guidance-drift.json with the AGENTS.md hash.",
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Update guidance-drift.json with the AGENTS.md hash."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Update tools/llmtool/guidance-drift.json with the CLAUDE.md digest."],
+                write=["CLAUDE.md"],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Update guidance-drift.json with the hash of AGENTS.md."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["guidance-drift.json with the AGENTS.md hash updated."],
+            ),
+        )
+        for spec in positives:
+            with self.subTest(kind="positive", goal=spec["goal"], acceptance=spec["acceptance"]):
+                self.assertEqual(
+                    spec_preflight.check_publish_time_value_requested(spec),
+                    ["publish_time_value_requested"],
+                )
+                self.assertEqual(spec_preflight.check(spec), ["publish_time_value_requested"])
+                self.assertEqual(self.run_main(spec), (1, FAIL))
+
+        negatives = (
+            dict(
+                BASE_SPEC,
+                goal="Do not update guidance-drift.json with the AGENTS.md hash.",
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Update guidance-drift.json with a note about the AGENTS.md hash."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["guidance-drift.json with the AGENTS.md hash is not updated."],
+            ),
+        )
+        for spec in negatives:
+            with self.subTest(kind="negative", goal=spec["goal"], acceptance=spec["acceptance"]):
+                self.assertEqual(spec_preflight.check_publish_time_value_requested(spec), [])
+                self.assertEqual(spec_preflight.check(spec), [])
+                self.assertEqual(self.run_main(spec), (0, OK))
+
     def test_module_docstring_states_the_detection_rule(self):
         docstring = spec_preflight.__doc__ or ""
         self.assertIn("publish_time_value_requested", docstring)

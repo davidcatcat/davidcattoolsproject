@@ -348,16 +348,22 @@ _PUBLISH_VALUE_MODIFIERS = (
     r"|current|expected|latest|resulting|file|content|contents)\s+)*"
 )
 
-_PUBLISH_VALUE_TARGET_HASH = re.compile(
+_PUBLISH_VALUE_TARGET_HASH_CORE = (
     r"(?:"
     rf"{_PUBLISH_VALUE_TARGET}(?:\s+(?:and|or)\s+{_PUBLISH_VALUE_TARGET})?"
     rf"(?:'s)?\s+{_PUBLISH_VALUE_MODIFIERS}{_PUBLISH_VALUE_HASH_PHRASE}"
     r"|"
     rf"{_PUBLISH_VALUE_HASH_PHRASE}\s+(?:of|for|in|from|to)\s+"
     rf"(?:the\s+)?{_PUBLISH_VALUE_TARGET}"
+    r")"
+)
+
+_PUBLISH_VALUE_TARGET_HASH = re.compile(
+    r"(?:"
+    rf"{_PUBLISH_VALUE_TARGET_HASH_CORE}"
     r"|"
     rf"{_PUBLISH_VALUE_DRIFT_TARGET}\s+with\s+{_PUBLISH_VALUE_MODIFIERS}"
-    rf"{_PUBLISH_VALUE_HASH_PHRASE}"
+    rf"(?:{_PUBLISH_VALUE_TARGET_HASH_CORE}|{_PUBLISH_VALUE_HASH_PHRASE})"
     r")",
     re.IGNORECASE,
 )
