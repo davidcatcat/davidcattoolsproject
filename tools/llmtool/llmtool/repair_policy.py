@@ -43,9 +43,7 @@ SAME_FAMILY_ROUTE_REVIEWERS = frozenset((
     ('claude', 'claude-reviewer'), ('claude', 'agy-reviewer'),
     ('codex', 'codex-reviewer')))
 # #1815 T3: optional limits as key -> (min, max); an absent key keeps its caller default.
-# #3280: the Mac label wait is a positive value with a one-day ceiling.
-OPTIONAL_POLICY_LIMITS = {'timeout_continuation_max': (0, 3),
-                          'mac_label_no_run_wait_seconds': (1, 86400)}
+OPTIONAL_POLICY_LIMITS = {'timeout_continuation_max': (0, 3)}
 # #2281 L0b: optional AI-set limits from the #2281 limit table, each a positive
 # integer (>= 1) with no upper validation bound. An absent key keeps its caller
 # default; a present key of the wrong type, zero or negative refuses
@@ -101,10 +99,9 @@ OPTIONAL_POLICY_LIMITS = {'timeout_continuation_max': (0, 3),
 #           number of consecutive route failures after which a Developer route
 #           pauses; the Owner decision is 3, set in policy.json; caller default
 #           ROUTE_FAILURE_PAUSE_AFTER below)
-#   #3280:  mac_label_no_run_wait_seconds is an optional positive limit with a
-#           one-day ceiling (OPTIONAL_POLICY_LIMITS below); the bounded wait
-#           after the latest mac-ci labeled event with no Mac CI run at the
-#           exact head; caller default MAC_LABEL_NO_RUN_WAIT_SECONDS below
+#   #3280:  mac_label_no_run_wait_seconds (the bounded wait after the latest
+#           mac-ci labeled event with no Mac CI run at the exact head; caller
+#           default MAC_LABEL_NO_RUN_WAIT_SECONDS below)
 OPTIONAL_POSITIVE_POLICY_KEYS = ('spec_preflight_large_file_lines', 'merge_train_members_max',
                                  'merge_train_files_per_pr_max', 'revert_scope_prs_max',
                                  'd6_writer_lease_hours', 'developer_assignment_wait_seconds',
@@ -115,6 +112,9 @@ OPTIONAL_POSITIVE_POLICY_KEYS = ('spec_preflight_large_file_lines', 'merge_train
                                  'start_retries_max', 'committed_result_carries_max',
                                  'ai_debug_excerpt_max_chars', 'gw_agent_max_turns',
                                  'route_failure_pause_after',
+                                 # #3280: the Mac label wait, the same optional
+                                 # positive-integer rule as every key above.
+                                 'mac_label_no_run_wait_seconds',
                                  'local_test_timeout_seconds',
                                  # #2281 rows 9, 19 and 20: remote test timeouts,
                                  # reviewer/CI excerpt bounds and the EC2 busy
