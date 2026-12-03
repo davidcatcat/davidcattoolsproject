@@ -186,6 +186,14 @@ def _files(module):
     return [{'filename': _test_path(module), 'status': 'modified'}]
 
 
+def _ec2_fail_record(*, claims=None, write_paths=None, module='test_alpha'):
+    excerpt = f'FAIL: test_case ({module}.Case)\nAssertionError'
+    record = _base_record(claims=claims, write_paths=write_paths)
+    record['remote_test_receipts'] = [
+        _fail_receipt(record, failures=[_test_path(module)], excerpt=excerpt)]
+    return record
+
+
 class SameOutOfWriteFailureStopTests(unittest.TestCase):
     def _advance(self, record, github_get, *, repair_modules=('test_beta',)):
         repair = Mock(return_value={'repair_task_id': '4' * 32, 'state': 'DISPATCHED'})
@@ -289,6 +297,39 @@ class SameOutOfWriteFailureStopTests(unittest.TestCase):
         self.assertEqual(result['result']['failing_modules'], ['test_alpha'])
         self.assertEqual(result['result']['check'], 'EC2 remote-test')
         repair.assert_not_called()
+
+    def test_ec2_first_failure_still_opens_counted_repair(self):
+        record = _ec2_fail_record()
+        result, repair, _store = self._advance(
+            record, _github(_files('test_alpha'), _ci_failure('test_alpha')),
+            repair_modules=('test_alpha',))
+
+        self.assertEqual(result['step'], 'REPAIR_REVIEW')
+        self.assertEqual(result['codes'], [])
+        repair.assert_called_once()
+
+    def test_ec2_failing_module_in_write_opens_counted_repair(self):
+        record = _ec2_fail_record(
+            claims=[_prior_claim()], write_paths=[_test_path('test_alpha')])
+        result, repair, _store = self._advance(
+            record, _github(_files('test_alpha'), _ci_failure('test_alpha')),
+            repair_modules=('test_alpha',))
+
+        self.assertEqual(result['step'], 'REPAIR_REVIEW')
+        self.assertEqual(result['codes'], [])
+        repair.assert_called_once()
+
+    def test_ec2_plan_shows_the_same_stop_and_details_as_the_real_run(self):
+        record = _ec2_fail_record(claims=[_prior_claim()])
+        github_get = _github(_files('test_alpha'), _ci_failure('test_alpha'))
+        real, _repair, _store = self._advance(
+            record, github_get, repair_modules=('test_alpha',))
+        planned = self._plan(record, github_get, repair_modules=('test_alpha',))
+
+        self.assertEqual(planned['step'], real['step'])
+        self.assertEqual(planned['codes'], real['codes'])
+        self.assertEqual(planned['result'], real['result'])
+        self.assertEqual(planned['next'], real['next'])
 
     def test_ec2_changed_set_opens_counted_repair(self):
         excerpt = 'FAIL: test_case (test_alpha.Case)\nAssertionError'
