@@ -395,7 +395,13 @@ class RecordPmCase(StoreCase):
         with self.assertRaises(LLMToolError) as caught:
             self.record_pm(continues, task_id=task_id)
         self.assertEqual(getattr(caught.exception, 'continues_code', None), code)
-        self.assertEqual(str(caught.exception), code)
+        message = str(caught.exception)
+        if code == 'CONTINUES_LOCK_UNAVAILABLE':
+            # #3353: the code is unchanged; the refusal adds holder metadata.
+            self.assertTrue(message.startswith(code + ' holder='), message)
+            self.assertIn(' held_seconds=', message)
+        else:
+            self.assertEqual(message, code)
         self.assertEqual(self.store.task_ids(), before)
 
 

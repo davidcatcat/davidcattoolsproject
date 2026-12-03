@@ -31,6 +31,7 @@ chain locks in sorted order. Doubt returns None or refuses.
 import contextlib
 import re
 import threading
+import time
 
 from .errors import LLMToolError
 from .repair_policy import UNKNOWN
@@ -51,11 +52,15 @@ def _hex40(value):
     return type(value) is str and _HEX40.fullmatch(value) is not None
 
 
-def _refuse(code, successor=None):
-    error = LLMToolError(code)
+def _refuse(code, successor=None, *, detail=None, holder=None, held_seconds=None):
+    error = LLMToolError(code if detail is None else f'{code} {detail}')
     error.continues_code = code
     if successor is not None:
         error.continues_successor = successor
+    if holder is not None:
+        error.continues_holder = holder
+    if held_seconds is not None:
+        error.continues_held_seconds = held_seconds
     raise error from None
 
 
@@ -438,7 +443,16 @@ def check_continues(store, task_id, predecessor):
     successor, a cycle and a chain over MAX_CHAIN Tasks. Any read doubt refuses.
     A CONTINUES_PREDECESSOR_HAS_SUCCESSOR refusal sets continues_successor to
     the successor's ID only when that successor is empty (#2188 section 6).
+    #3353: under record-pm's continues lock, this names the new Task as the
+    lock's holder; the metadata is best effort and never changes a check.
     """
+    if _hex32(task_id):
+        name_holder = getattr(store, 'set_continues_lock_holder', None)
+        if callable(name_holder):
+            try:
+                name_holder(task_id)
+            except Exception:
+                pass
     if not _hex32(predecessor):
         _refuse('CONTINUES_TASK_INVALID')
     if predecessor == task_id:
@@ -503,38 +517,72 @@ def check_continues(store, task_id, predecessor):
 # TaskStore always takes its flock sidecar.
 _LOCAL_GUARD = threading.Lock()
 _LOCAL_LOCKS = {}
+_LOCAL_HOLDERS = {}
 
 
 @contextlib.contextmanager
-def _local_lock(name):
+def _local_lock(name, *, holder=None):
     from .task_store import LINEAGE_LOCK_TIMEOUT_SECONDS
     with _LOCAL_GUARD:
         lock = _LOCAL_LOCKS.setdefault(name, threading.Lock())
     if not lock.acquire(timeout=LINEAGE_LOCK_TIMEOUT_SECONDS):
-        raise LLMToolError('LINEAGE_LOCK_BUSY')
+        error = LLMToolError('LINEAGE_LOCK_BUSY')
+        if type(name) is tuple and name[0] == 'continues':
+            with _LOCAL_GUARD:
+                held = _LOCAL_HOLDERS.get(name)
+            held_holder, started_at = held if held is not None else ('pending', None)
+            error.continues_holder = held_holder
+            error.continues_held_seconds = (
+                0 if started_at is None else max(0, int(time.time() - started_at)))
+        raise error
+    if type(name) is tuple and name[0] == 'continues':
+        with _LOCAL_GUARD:
+            _LOCAL_HOLDERS[name] = (holder or 'pending', time.time())
     try:
         yield
     finally:
+        if type(name) is tuple and name[0] == 'continues':
+            with _LOCAL_GUARD:
+                _LOCAL_HOLDERS.pop(name, None)
         lock.release()
 
 
-def _store_lock(store, kind, key=None):
+def _continues_holder(holder):
+    """Only a Task ID or the word pending is recorded; anything else is pending."""
+    return holder if holder == 'pending' or _hex32(holder) else 'pending'
+
+
+def _store_lock(store, kind, key=None, *, holder=None):
     from .task_store import TaskStore
     if isinstance(store, TaskStore):
-        return store.continues_lock() if kind == 'continues' else store.chain_lock(key)
-    return _local_lock((kind, key))
+        return (store.continues_lock(holder) if kind == 'continues'
+                else store.chain_lock(key))
+    return _local_lock((kind, key), holder=holder)
 
 
 @contextlib.contextmanager
-def continues_lock(store):
+def continues_lock(store, holder=None):
     """Hold the store-wide continues lock across check_continues and the create.
 
     A lock that cannot be taken refuses CONTINUES_LOCK_UNAVAILABLE before any
-    check or write; the lock is released on every path.
+    check or write; the lock is released on every path. The holder is the Task
+    ID creating the successor, or pending when it is not known; the refusal
+    reports that metadata and the held seconds, never the holder's content.
     """
+    holder = _continues_holder(holder)
     stack = contextlib.ExitStack()
     try:
-        stack.enter_context(_store_lock(store, 'continues'))
+        stack.enter_context(_store_lock(store, 'continues', holder=holder))
+    except LLMToolError as error:
+        held_holder = getattr(error, 'continues_holder', 'pending')
+        if held_holder != 'pending' and not _hex32(held_holder):
+            held_holder = 'pending'
+        held_seconds = getattr(error, 'continues_held_seconds', 0)
+        if type(held_seconds) is not int or held_seconds < 0:
+            held_seconds = 0
+        _refuse('CONTINUES_LOCK_UNAVAILABLE',
+                detail=f'holder={held_holder} held_seconds={held_seconds}',
+                holder=held_holder, held_seconds=held_seconds)
     except Exception:
         _refuse('CONTINUES_LOCK_UNAVAILABLE')
     with stack:
