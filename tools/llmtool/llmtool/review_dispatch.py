@@ -18,7 +18,7 @@ import tempfile
 import time
 
 from .errors import LLMToolError
-from . import developer_routes, github_identity, repair_policy, role_config, skill_manifest, task_completion, worker_dispatch
+from . import developer_routes, github_identity, repair_policy, role_config, skill_manifest, task_completion, worker_availability, worker_dispatch
 from .resource_locator import (AMBIGUOUS_RESOURCE_CODE, ResourceLocatorError,
                                locate_resource, script_candidate_dirs)
 
@@ -1759,6 +1759,21 @@ def _dispatch_agy(*, reviewer_root, prompt, task, head, version=1,
     return parsed
 
 
+def _claude_launch_quota_refusal(stdout, stderr):
+    """True when a pre-session Claude Reviewer launch output names a quota/limit."""
+    from .developer_routes.claude import _QUOTA as _CLAUDE_QUOTA
+    for raw in (stdout, stderr):
+        if type(raw) is bytes:
+            text = raw[:_NONZERO_SCAN_BYTES].decode('utf-8', 'replace')
+        elif type(raw) is str:
+            text = raw[:_NONZERO_SCAN_BYTES]
+        else:
+            continue
+        if _CLAUDE_QUOTA.search(text) or _QUOTA_OR_USAGE_LIMIT_RE.search(text):
+            return True
+    return False
+
+
 def _dispatch(*, task_id, prompt, repo_root, env, model,
               authorization_task_id=None, owner_assignment_ref=None):
     # #1502 WP-E R1: the admitted model is passed explicitly; the bridge checks it again.
@@ -1785,7 +1800,10 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
     try:
         receipt = json.loads(result.stdout.decode('utf-8'))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        raise RuntimeError('REVIEWER_DISPATCH_UNKNOWN') from None
+        error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+        if _claude_launch_quota_refusal(result.stdout, result.stderr):
+            error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
+        raise error from None
     if (type(receipt) is dict and receipt.get('result') == 'REJECTED' and
             receipt.get('reason') in ('OWNER_ASSIGNMENT_REQUIRED', 'OWNER_PAUSED')):
         error = RuntimeError('REVIEWER_DISPATCH_REJECTED')
@@ -1793,14 +1811,24 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
         raise error
     if (type(receipt) is dict and receipt.get('result') == 'NOT_DELIVERED' and
             receipt.get('reason') in ('SESSION_NOT_STARTED', 'PROMPT_NOT_DELIVERED')):
+        session_id = receipt.get('actual_session_id')
+        has_session = type(session_id) is str and bool(session_id)
+        if not has_session and _claude_launch_quota_refusal(result.stdout, result.stderr):
+            error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+            error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
+            raise error
         error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
         error.review_failure_reason = receipt['reason']
-        session_id = receipt.get('actual_session_id')
-        if type(session_id) is str and session_id:
+        if has_session:
             error.native_session_id = session_id
         raise error
     if result.returncode or type(receipt) is not dict or receipt.get('result') != 'DELIVERED':
-        raise RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+        error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+        session_id = receipt.get('actual_session_id') if type(receipt) is dict else None
+        has_session = type(session_id) is str and bool(session_id)
+        if not has_session and _claude_launch_quota_refusal(result.stdout, result.stderr):
+            error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
+        raise error
     session_id = receipt.get('actual_session_id')
     if type(session_id) is not str or not session_id:
         raise RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
@@ -3062,6 +3090,14 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             claim_updated = True
         except Exception:
             pass
+        if (reviewer_key == 'claude-reviewer' and
+                unknown.get('unknown_reason') == 'QUOTA_OR_USAGE_LIMIT'):
+            try:
+                worker_availability.observe_reviewer(
+                    store, reviewer_key, task_id=task_id,
+                    reviewer_task=reviewer_task, reason='QUOTA_OR_USAGE_LIMIT')
+            except Exception:
+                pass
         if claim_updated and reason in REVIEW_FAILURE_REASONS:
             raw_excerpt = getattr(exc, 'review_excerpt', None)
             reply_diagnostic = getattr(exc, 'review_reply_diagnostic', None)

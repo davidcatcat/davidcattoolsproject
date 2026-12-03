@@ -414,6 +414,38 @@ def observe(store, record, *, now=None, reset_at=None):
     return result if result is not None else route_result
 
 
+_REVIEWER_QUOTA_WORKERS = frozenset(('claude-reviewer',))
+
+
+def observe_reviewer(store, worker, *, task_id=None, reviewer_task=None,
+                     reason=None, now=None, reset_at=None):
+    """Record one formal Reviewer quota observation (#3407).
+
+    Writes a FAIL observation in the quota layer only when ``worker`` is an
+    eligible reviewer worker and ``reason == 'QUOTA_OR_USAGE_LIMIT'``, so the
+    existing 30-minute quota block (``fresh_quota_fail`` / ``quota_refusal``)
+    applies to the next reviewer choice. Never stores CLI text.
+    """
+    if (type(worker) is not str or worker not in _REVIEWER_QUOTA_WORKERS or
+            worker in NO_WRITE_WORKERS or reason != 'QUOTA_OR_USAGE_LIMIT'):
+        return None
+    observed = _utc_now(now)
+    reset = _reset_time(reset_at, observed)
+    fresh_until = (min(reset, observed + FRESH_FOR) if reset is not None
+                   else observed + FRESH_FOR)
+    digest = hashlib.sha256(json.dumps({
+        'task_id': task_id,
+        'reviewer_task': reviewer_task,
+        'worker_key': worker,
+        'result': QUOTA_EXHAUSTED,
+    }, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+    store.record_worker_observation(
+        worker_key=worker, layer=QUOTA_LAYER, status='FAIL',
+        observed_at=_stamp(observed), fresh_until=_stamp(fresh_until),
+        source='LOCAL_OBSERVATION', evidence_sha256=digest)
+    return QUOTA_EXHAUSTED
+
+
 _SLUG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$')
 _OWNER_RECOVERY_MARKER = '<!-- activity: type=pm_progress actor=PM target=Owner status=ANSWERED -->'
 
