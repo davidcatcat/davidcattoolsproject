@@ -294,6 +294,42 @@ class PmPackTests(unittest.TestCase):
         self.assertIn("等 EC2 測試", text)
 
 
+class SnapshotTests(unittest.TestCase):
+    """Owner 2026-12-04: the PM sweep reads the card list from a file."""
+
+    def test_tsv_rows_and_atomic_write(self):
+        payload = {"generated_at": "2026-12-04T01:00:00Z", "counts": {"queued": 1},
+                   "problems": [], "cards": [
+                       {"id": ROOT, "lead": OTHER, "root": ROOT, "column": "merging", "issue": 42,
+                        "pr": 7, "step": "READY_FOR_INTEGRATION", "step_text": "審查 PASS\t可合併",
+                        "route": "agy", "running": "", "column_seconds": 125,
+                        "ci": {"linux": "pass"}, "ready": True},
+                       {"id": "issue-9", "kind": "issue", "column": "issues", "issue": 9,
+                        "step": "ISSUE_OPEN", "step_text": "Issue 開啟中", "merged_open": True,
+                        "merged_part": "step 1"},
+                       {"id": CHILD, "column": "done", "step": "MERGED"}]}
+        text = board.render_tsv(payload)
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("# board generated_at 2026-12-04T01:00:00Z counts "))
+        self.assertEqual(lines[1].split("\t"), list(board.TSV_FIELDS))
+        self.assertEqual(len(lines), 4)
+        row = lines[2].split("\t")
+        self.assertEqual(len(row), len(board.TSV_FIELDS))
+        self.assertEqual((row[0], row[2], row[3], row[5], row[7], row[10], row[12]),
+                         ("merging", OTHER, ROOT, "7", "審查 PASS 可合併", "2", "可合併"))
+        issue = lines[3].split("\t")
+        self.assertEqual((issue[0], issue[2], issue[4], issue[12]),
+                         ("issues", "", "9", "部分合併（step 1）"))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "latest.tsv")
+        board.write_atomic(path, text)
+        board.write_atomic(path, text + "x\n")
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), text + "x\n")
+        self.assertEqual(os.listdir(tmp.name), ["latest.tsv"])
+
+
 class GroupTests(unittest.TestCase):
     def test_repair_task_folds_into_its_root_card(self):
         root = record(ROOT, ago=7200, published_pr={"pr": 77, "head_sha": "d" * 40},

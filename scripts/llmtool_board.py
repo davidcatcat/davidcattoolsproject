@@ -28,6 +28,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -1082,7 +1083,8 @@ def column_since(cards: list, since: dict, now: float) -> dict:
 
 class Board:
     def __init__(self, scan: TaskScan, interval: float = 3.0, active_hours: float = 12.0,
-                 done_hours: float = 24.0, process_source=None, ci: CiSource | None = None):
+                 done_hours: float = 24.0, process_source=None, ci: CiSource | None = None,
+                 snapshot_path: str | None = None):
         self.scan = scan
         self.ci = ci
         self.interval = interval
@@ -1093,6 +1095,8 @@ class Board:
         self.inputs = None
         self.built_at = 0.0
         self.since: dict[str, tuple] = {}
+        self.snapshot_path = snapshot_path
+        self.snapshot_text = None
         self.lock = threading.Lock()
         self.payload = json.dumps({"schema_version": SCHEMA_VERSION, "loading": True,
                                    "columns": [{"key": k, "title": t} for k, t in COLUMNS],
@@ -1155,6 +1159,16 @@ class Board:
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         with self.lock:
             self.payload = data
+        if self.snapshot_path:
+            text = render_tsv(payload)
+            # Each rebuild (a change, or every 30 s at most) refreshes the
+            # header time too, so the PM can tell a live board from a stopped one.
+            if text != self.snapshot_text:
+                try:
+                    write_atomic(self.snapshot_path, text)
+                    self.snapshot_text = text
+                except OSError:
+                    pass   # the page still works; the next change tries again
         return data
 
     def get_bytes(self) -> bytes:
@@ -1246,6 +1260,64 @@ def render_text(payload: dict, *, with_done: bool = False) -> str:
     return "\n".join(lines) + "\n"
 
 
+# Owner 2026-12-04: the PM's 5-minute sweep reads the board. The served board
+# writes its card list here on each change, so the PM needs no page token.
+SNAPSHOT_FILE = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool",
+                             "gui-board-latest.tsv")
+TSV_FIELDS = ("column", "stage", "lead_task", "root_task", "issue", "pr", "step_code", "reason",
+              "route", "running", "in_column_min", "ci", "chip")
+
+
+def _cell(value) -> str:
+    return " ".join(str(value).split()) if value not in (None, "") else ""
+
+
+def render_tsv(payload: dict) -> str:
+    """Header line, column names, then one row per unfinished or Issue card."""
+    lines = [f"# board generated_at {payload.get('generated_at', UNKNOWN)} counts "
+             + json.dumps(payload.get("counts") or {}, sort_keys=True)
+             + (" problems " + "；".join(payload["problems"]) if payload.get("problems") else ""),
+             "\t".join(TSV_FIELDS)]
+    for card in payload.get("cards") or []:
+        if card.get("column") == "done":
+            continue
+        issue_card = card.get("kind") == "issue"
+        chip = ""
+        if issue_card and card.get("merged_open"):
+            chip = (f"部分合併（{card['merged_part']}）" if card.get("merged_part")
+                    else "已有合併，Issue 未關閉")
+        elif card.get("ready"):
+            chip = "可合併"
+        elif card.get("duplicate"):
+            chip = "可能重複"
+        row = (card.get("column"), card.get("stage"),
+               "" if issue_card else card.get("lead") or card.get("id"),
+               "" if issue_card else card.get("root") or card.get("id"),
+               card.get("issue"), card.get("pr"), card.get("step"), card.get("step_text"),
+               card.get("route"), card.get("running"),
+               int(card["column_seconds"] // 60) if isinstance(card.get("column_seconds"),
+                                                              (int, float)) else "",
+               json.dumps(card["ci"], sort_keys=True) if card.get("ci") else "", chip)
+        lines.append("\t".join(_cell(v) for v in row))
+    return "\n".join(lines) + "\n"
+
+
+def write_atomic(path: str, text: str) -> None:
+    """Write via a temporary file in the same directory, then rename."""
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=".gui-board-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 # ---------------------------------------------------------------------------
 # HTTP: the monitor's loopback StateServer, with the board's static files
 # ---------------------------------------------------------------------------
@@ -1313,6 +1385,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-github", action="store_true",
                         help="do not read GitHub: no CI chips")
     parser.add_argument("--open", action="store_true", help="open the page in the browser")
+    parser.add_argument("--no-snapshot", action="store_true",
+                        help="do not write the card list to " + SNAPSHOT_FILE)
     args = parser.parse_args(argv)
     if not 2 <= args.interval <= 60:
         parser.error("--interval must be between 2 and 60 seconds")
@@ -1320,7 +1394,8 @@ def main(argv: list[str] | None = None) -> int:
     ci = None if args.no_github else CiSource()
     board = Board(TaskScan(window=window, step_reader=_load_step_reader()),
                   interval=args.interval, active_hours=args.active_hours,
-                  done_hours=args.done_hours, ci=ci)
+                  done_hours=args.done_hours, ci=ci,
+                  snapshot_path=None if (args.no_snapshot or args.once or args.text) else SNAPSHOT_FILE)
     if ci is not None and (args.once or args.text):
         ci.refresh()
     if args.once:
