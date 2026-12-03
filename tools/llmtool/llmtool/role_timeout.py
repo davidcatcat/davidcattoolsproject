@@ -10,13 +10,13 @@ Route timeout codes, confirmed at source 65f5993137007e26a5d14dabf444c7e99b5fcaa
 
 * developer_routes/base.py ``run_route`` raises
   ``RouteError(_route_code(route, 'TIMEOUT'))`` when the runner raises
-  ``TimeoutError`` or ``subprocess.TimeoutExpired`` (lines 878-883), and
-  ``_route_code(route, suffix)`` is ``route.name.upper() + '_' + suffix``
-  (lines 385-386). ``RouteError`` keeps a code only if it matches
-  ``[A-Z0-9_]{1,64}``; any other code becomes ``ROUTE_ERROR`` (lines 56-57).
-* opencode_direct_developer.py rejects with the literal ``OPENCODE_TIMEOUT``
-  for the run deadline (line 905), the version probe deadline (line 747) and
-  a process that does not exit by its deadline (line 592).
+  ``TimeoutError`` or ``subprocess.TimeoutExpired``. ``_route_code``
+  builds the code as ``route.name.upper() + '_' + suffix``. ``RouteError``
+  keeps a code only if it matches ``[A-Z0-9_]{1,64}``; any other code
+  becomes ``ROUTE_ERROR``.
+* opencode_direct_developer.py rejects with the literal
+  ``OPENCODE_TIMEOUT`` for the run deadline, the version probe deadline
+  and a process that does not exit by its deadline.
 
 | Route    | Timeout code       | Source                                       |
 | -------- | ------------------ | -------------------------------------------- |
@@ -25,13 +25,13 @@ Route timeout codes, confirmed at source 65f5993137007e26a5d14dabf444c7e99b5fcaa
 | gw-agent | GW_AGENT_TIMEOUT   | base.py _route_code(route, 'TIMEOUT')        |
 | opencode | OPENCODE_TIMEOUT   | opencode_direct_developer.py OPENCODE_TIMEOUT |
 
-The route name ``agy`` is confirmed by base.py line 1001. The claude and
-gw-agent adapters were not in this Task's read paths: their names are taken
-as ``claude`` and ``gw_agent``, the names that ``_route_timeout_limits``
-(base.py lines 240-244, ``name.lower().replace('_', '-')``) maps to the
-registry keys ``claude`` and ``gw-agent``. A name ``gw-agent`` would give no
-distinct code (``-`` fails the RouteError pattern). UNVERIFIED until the PR
-that wires this module reads those adapters.
+All three base.py route names are confirmed: ``claude`` is declared by
+developer_routes/claude.py and ``gw_agent`` by developer_routes/gw_agent.py,
+so the table codes ``CLAUDE_TIMEOUT`` and ``GW_AGENT_TIMEOUT`` are
+confirmed, and the ``agy`` adapter declares ``agy``. ``_route_timeout_limits``
+maps each route name to its registry key via
+``name.lower().replace('_', '-')``; that is why the ``gw_agent`` route name
+yields the registry key ``gw-agent``.
 
 These strings replace the proposed ``*_DEVELOPER_TIMEOUT`` names in the
 design section 3.1 table. Matching is exact: no prefix, pattern, substring
