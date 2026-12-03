@@ -4469,10 +4469,14 @@ class TaskAdvanceMergeCurrentMainTests(unittest.TestCase):
     def test_head_behind_or_diverged_from_main_merges_when_mergeable(self):
         for status in ('behind', 'diverged'):
             for state in ('clean', 'behind', 'unstable', 'has_hooks'):
-                with self.subTest(status=status, state=state):
+                with self.subTest(status=status, state=state), \
+                     patch.object(task_advance.merge_import_gate, 'check',
+                                  return_value=None) as import_gate:
                     result, _reads, calls, claims = self.merge(
                         compare_reply={'status': status, 'behind_by': 2},
                         mergeable_state=state)
+                    import_gate.assert_called_once()
+                    self.assertEqual(import_gate.call_args.args[1:], (MAIN_SHA, HEAD))
                     self.assertEqual(result['step'], 'MERGED')
                     self.assertEqual(calls[0], ['pr', 'merge', '17', '--squash',
                                                 '--match-head-commit', HEAD])
@@ -4527,9 +4531,13 @@ class TaskAdvanceMergeCurrentMainTests(unittest.TestCase):
             'MERGE_STALE_HEAD')
 
     def test_behind_pr_with_clean_mergeable_state_reaches_mac_label_step(self):
-        result, _reads, calls, claims = self.merge(
-            compare_reply={'status': 'behind', 'behind_by': 2},
-            check_runs=[self.LINUX], labels=(), mergeable_state='clean')
+        with patch.object(task_advance.merge_import_gate, 'check',
+                          return_value=None) as import_gate:
+            result, _reads, calls, claims = self.merge(
+                compare_reply={'status': 'behind', 'behind_by': 2},
+                check_runs=[self.LINUX], labels=(), mergeable_state='clean')
+        import_gate.assert_called_once()
+        self.assertEqual(import_gate.call_args.args[1:], (MAIN_SHA, HEAD))
         self.assertEqual(result['step'], 'WAITING_CI')
         self.assertEqual(calls, [['pr', 'edit', '17', '--add-label', 'mac-ci']])
         self.assertEqual(claims, [])
@@ -4641,9 +4649,13 @@ class TaskAdvanceMergeCurrentMainTests(unittest.TestCase):
         close.assert_not_called()
 
     def test_diverged_pr_with_clean_mergeable_state_merges(self):
-        result, _reads, calls, claims = self.merge(
-            compare_reply={'status': 'diverged', 'ahead_by': 5, 'behind_by': 3},
-            mergeable_state='clean', labels=('mac-ci',))
+        with patch.object(task_advance.merge_import_gate, 'check',
+                          return_value=None) as import_gate:
+            result, _reads, calls, claims = self.merge(
+                compare_reply={'status': 'diverged', 'ahead_by': 5, 'behind_by': 3},
+                mergeable_state='clean', labels=('mac-ci',))
+        import_gate.assert_called_once()
+        self.assertEqual(import_gate.call_args.args[1:], (MAIN_SHA, HEAD))
         self.assertEqual(result['step'], 'MERGED')
         self.assertEqual(calls[0], ['pr', 'merge', '17', '--squash',
                                     '--match-head-commit', HEAD])

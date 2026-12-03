@@ -23,6 +23,7 @@ from . import lineage_counts, mac_full_due, mac_full_suite, repair_policy, revie
 from . import remote_test, start_failure, task_submission_cli
 from . import guidance_refresh
 from . import main_incident_graph
+from . import merge_import_gate
 from . import test_profile
 from .test_profile import TestProfile
 from . import dispute_arbiter
@@ -732,10 +733,13 @@ def _merge_checks(record, number, head, pr, github_get, *, allow_missing_macos=F
     return None
 
 
-def _merge_main_gate(head, github_get, pr):
+def _merge_main_gate(head, github_get, pr, main_out=None):
     """Owner decision #1317 (loose merge rule): a head behind main may merge
     when GitHub reports it mergeable; exact-head review and CI evidence stay
-    required; any doubt fails closed."""
+    required; any doubt fails closed.
+
+    main_out, when a dict, gets main_sha (the main commit judged) only on the
+    behind or diverged admit path (#3210)."""
     try:
         branch = github_get('branches/main')
         commit = branch.get('commit') if type(branch) is dict else None
@@ -762,6 +766,8 @@ def _merge_main_gate(head, github_get, pr):
         if type(mergeable_state) is not str or mergeable_state == 'unknown':
             return 'MERGE_MERGEABLE_UNKNOWN', None
         if mergeable_state in ('clean', 'behind', 'unstable', 'has_hooks'):
+            if type(main_out) is dict:
+                main_out['main_sha'] = main_sha
             return None, behind_by
         return 'MERGE_PR_NOT_MERGEABLE', None
     return 'MERGE_CHECKS_UNAVAILABLE', None
@@ -2923,9 +2929,16 @@ def _merge_once(*, store, record, number, head, pr, events, github_get,
         return _merge_refusal('MERGE_PR_NOT_OPEN')
     if current_pr.get('mergeable') is not True:
         return _merge_refusal('MERGE_PR_NOT_MERGEABLE')
-    main_code, behind_by = _merge_main_gate(head, github_get, current_pr)
+    main_out = {}
+    main_code, behind_by = _merge_main_gate(head, github_get, current_pr, main_out=main_out)
     if main_code:
         return _merge_refusal(main_code)
+    if behind_by >= 1:
+        # #3210: a head behind main must not import a name main renamed.
+        import_refusal = merge_import_gate.check(
+            root, main_out.get('main_sha'), head, git_runner=_publish_run_git)
+        if import_refusal is not None:
+            return import_refusal
     if code in ('MERGE_MACOS_CHECK_MISSING', 'MERGE_MACOS_CHECK_SKIPPED'):
         has_mac_ci = _has_pr_label(current_pr, 'mac-ci')
         if has_mac_ci is None:
