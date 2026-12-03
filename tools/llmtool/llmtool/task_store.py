@@ -15,6 +15,7 @@ import math
 import os
 import re
 import stat
+import threading
 import time
 import unicodedata
 import uuid
@@ -949,6 +950,13 @@ DRIVER_LOCK_SUFFIX = '.driver.lock'
 # store-wide lock; a review repair reads chain counts and writes its claim
 # under the chain lock '.<oldest_task_id>.json.chain.lock'.
 CONTINUES_LOCK_NAME = '.task-continues.lock'
+# #3353: the lock file also holds the holder's Task ID (or pending) and start
+# time while the lock is held; the metadata is cleared before the lock release.
+CONTINUES_LOCK_HOLDER_PENDING = 'pending'
+_CONTINUES_LOCK_METADATA_MAX_BYTES = 256
+# The continues lock fd and start time of the lock this thread currently holds,
+# so check_continues can name its Task in the metadata without a caller change.
+_CONTINUES_LOCK_STATE = threading.local()
 CHAIN_LOCK_SUFFIX = '.chain.lock'
 LINEAGE_LOCK_TIMEOUT_SECONDS = 10.0
 ASSIGNMENTS_MAX_BYTES = 256 * 1024
@@ -6350,14 +6358,131 @@ class TaskStore:
         return self._exclusive_sidecar('.' + self._name(task_id) + '.direct-dispatch.lock',
                                        'DIRECT_DISPATCH_LEASE')
 
-    def continues_lock(self):
+    @staticmethod
+    def _continues_lock_metadata_at(directory):
+        """(holder, started_at) recorded in the continues lock file, or pending.
+
+        Anything missing, unreadable or malformed is metadata doubt: the word
+        pending and no start time. This never changes the lock itself, so a
+        stale record from a crashed holder can never block a later lock.
+        """
+        try:
+            fd = os.open(CONTINUES_LOCK_NAME,
+                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=directory)
+        except OSError:
+            return CONTINUES_LOCK_HOLDER_PENDING, None
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                    stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or
+                    info.st_size > _CONTINUES_LOCK_METADATA_MAX_BYTES):
+                return CONTINUES_LOCK_HOLDER_PENDING, None
+            raw = os.read(fd, _CONTINUES_LOCK_METADATA_MAX_BYTES + 1)
+        except OSError:
+            return CONTINUES_LOCK_HOLDER_PENDING, None
+        finally:
+            os.close(fd)
+        try:
+            value = json.loads(raw.decode('utf-8'))
+        except Exception:
+            return CONTINUES_LOCK_HOLDER_PENDING, None
+        if (type(value) is not dict or
+                set(value) != {'holder', 'started_at'} or
+                (value['holder'] != CONTINUES_LOCK_HOLDER_PENDING and
+                 not _safe_identifier(value['holder'], TASK_ID))):
+            return CONTINUES_LOCK_HOLDER_PENDING, None
+        started_at = value['started_at']
+        if (type(started_at) not in (int, float) or isinstance(started_at, bool) or
+                not math.isfinite(started_at)):
+            return CONTINUES_LOCK_HOLDER_PENDING, None
+        return value['holder'], started_at
+
+    @staticmethod
+    def _write_continues_lock_metadata(lock_fd, holder, started_at):
+        raw = _json_bytes({'holder': holder, 'started_at': started_at})
+        os.lseek(lock_fd, 0, os.SEEK_SET)
+        os.ftruncate(lock_fd, 0)
+        offset = 0
+        while offset < len(raw):
+            written = os.write(lock_fd, raw[offset:])
+            if written <= 0:
+                raise OSError('continues lock metadata write failed')
+            offset += written
+
+    @staticmethod
+    def _clear_continues_lock_metadata(lock_fd):
+        try:
+            os.lseek(lock_fd, 0, os.SEEK_SET)
+            os.ftruncate(lock_fd, 0)
+        except OSError:
+            pass
+
+    def set_continues_lock_holder(self, holder):
+        """Name this thread's held continues lock after its Task ID is known.
+
+        record-pm takes the lock before check_continues runs; check_continues
+        then names the new Task. A thread that holds no continues lock, or an
+        invalid holder, is left unchanged. The start time stays the acquisition
+        time.
+        """
+        state = _CONTINUES_LOCK_STATE
+        if (getattr(state, 'store', None) is not self or
+                getattr(state, 'fd', None) is None or
+                not _safe_identifier(holder, TASK_ID)):
+            return
+        started_at = getattr(state, 'started_at', None)
+        if started_at is None:
+            return
+        self._write_continues_lock_metadata(state.fd, holder, started_at)
+        state.holder = holder
+
+    @contextlib.contextmanager
+    def continues_lock(self, holder=None):
         """#1502 WP-D L1: hold the store-wide continues lock exclusively.
 
         record-pm --continues holds it across check_continues and the create,
         so a predecessor gets at most one successor. A holder past the bounded
-        wait is TASK_CONTINUES_LOCK_BUSY.
+        wait is TASK_CONTINUES_LOCK_BUSY. While held, the lock file keeps the
+        holder's Task ID (or pending) and its start time; that metadata is
+        cleared before the lock is released on every path, including errors.
+        #3353: the refusal carries that metadata and the held seconds.
         """
-        return self._exclusive_sidecar(CONTINUES_LOCK_NAME, 'TASK_CONTINUES_LOCK')
+        if holder != CONTINUES_LOCK_HOLDER_PENDING:
+            holder = (holder if _safe_identifier(holder, TASK_ID)
+                      else CONTINUES_LOCK_HOLDER_PENDING)
+        directory = self._dirfd()
+        lock_fd = None
+        try:
+            try:
+                lock_fd = self._lock_sidecar(
+                    directory, CONTINUES_LOCK_NAME, exclusive=True,
+                    code='TASK_CONTINUES_LOCK',
+                    timeout=LINEAGE_LOCK_TIMEOUT_SECONDS)
+            except LLMToolError as error:
+                held_holder, started_at = self._continues_lock_metadata_at(directory)
+                error.continues_holder = held_holder
+                error.continues_held_seconds = (
+                    0 if started_at is None
+                    else max(0, int(time.time() - started_at)))
+                raise
+            state = _CONTINUES_LOCK_STATE
+            previous = (getattr(state, 'store', None), getattr(state, 'fd', None),
+                        getattr(state, 'started_at', None), getattr(state, 'holder', None))
+            started_at = time.time()
+            try:
+                self._write_continues_lock_metadata(lock_fd, holder, started_at)
+                state.store, state.fd = self, lock_fd
+                state.started_at, state.holder = started_at, holder
+                yield
+            finally:
+                state.store, state.fd, state.started_at, state.holder = previous
+                try:
+                    self._clear_continues_lock_metadata(lock_fd)
+                finally:
+                    self._unlock_sidecar(lock_fd)
+        finally:
+            os.close(directory)
 
     def chain_lock(self, chain_key):
         """#1502 WP-D L1: hold one continuation chain's lock exclusively.
