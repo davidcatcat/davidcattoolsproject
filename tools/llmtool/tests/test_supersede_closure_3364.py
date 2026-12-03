@@ -58,8 +58,14 @@ def lineage(state, *, kind='child', replaces=(), lineage_id=TASK_F):
 
 
 def replacer(task_id, pr, replaced):
-    """A Task of the same Issue whose ended lineage replaces ``replaced``."""
-    return task(task_id, pr=pr, lineage=lineage('CLOSED', kind='replan', replaces=[replaced]))
+    """A finished Task of the same Issue whose ended lineage replaces ``replaced``.
+
+    It is terminal (abandoned): only a terminal replacer stops being an open Task that
+    names the replaced one, whatever its lineage state.
+    """
+    return task(task_id, pr=pr, lineage=lineage('CLOSED', kind='replan', replaces=[replaced]),
+                abandonment={'reason': 'earlier', 'abandoned_at': STAMP,
+                             'pm_session_id': SESSION})
 
 
 def repair_claim(repair_task_id, pr=CLOSED_PR):
@@ -72,15 +78,22 @@ def repair_claim(repair_task_id, pr=CLOSED_PR):
 class FakeStore:
     """In-memory store; abandon is the only write and every write is recorded."""
 
-    def __init__(self, records, unreadable=(), changed_after_scan=()):
+    def __init__(self, records, unreadable=(), changed_after_scan=(), late_records=None):
         self.records = copy.deepcopy(records)
         self.unreadable = set(unreadable)
         self.changed_after_scan = set(changed_after_scan)
+        # Records another writer creates after the first full scan (#3364 F2).
+        self.late_records = copy.deepcopy(late_records or {})
+        self.scans = 0
         self.reads = {}
         self.calls = []
         self.abandon_error = None
 
     def task_ids(self):
+        self.scans += 1
+        if self.scans > 1:
+            self.records.update(self.late_records)
+            self.late_records = {}
         return sorted(set(self.records) | self.unreadable)
 
     def get(self, task_id):
@@ -163,7 +176,8 @@ def run(store, gh, *, execute=False, max_tasks=20, pm_session=SESSION, environ=N
 class SupersedeBase(unittest.TestCase):
     def execute(self, records, gh=None, **kwargs):
         store = FakeStore(records, **{key: kwargs.pop(key) for key in
-                                      ('unreadable', 'changed_after_scan') if key in kwargs})
+                                      ('unreadable', 'changed_after_scan', 'late_records')
+                                      if key in kwargs})
         gh = FakeGh() if gh is None else gh
         status, report, sweep = run(store, gh, execute=True, **kwargs)
         self.assertEqual(status, 0, report)
@@ -336,11 +350,27 @@ class SelectionRuleTests(SupersedeBase):
         self.assertNotEnded({TASK_A: task(TASK_A), TASK_B: replacer},
                             FakeGh(issues={ISSUE: 'CLOSED'}))
 
-    def test_replaces_by_an_ended_task_does_not_block(self):
-        replacer = task(TASK_B, pr=None, issue=None,
-                        lineage=lineage('DROPPED', kind='replan', replaces=[TASK_A]))
-        self.assertEnded({TASK_A: task(TASK_A), TASK_B: replacer}, [TASK_A],
-                         FakeGh(issues={ISSUE: 'CLOSED'}))
+    def test_nonterminal_replacer_blocks_whatever_its_lineage_state(self):
+        # An ended lineage does not make the replacer's Task terminal (#3364 F1).
+        for state in ('OPEN', 'PARKED', 'PENDING', 'CLOSED', 'DROPPED', 'STOPPED',
+                      'FAILED_FINAL'):
+            with self.subTest(state=state):
+                replacer = task(TASK_B, pr=None, issue=None,
+                                lineage=lineage(state, kind='replan', replaces=[TASK_A]))
+                store, report, _gh = self.assertNotEnded(
+                    {TASK_A: task(TASK_A), TASK_B: replacer},
+                    FakeGh(issues={ISSUE: 'CLOSED'}))
+                self.assertNotIn('abandonment', store.records[TASK_A])
+
+    def test_replaces_by_a_terminal_task_does_not_block(self):
+        for state in ('OPEN', 'DROPPED'):
+            with self.subTest(state=state):
+                replacer = task(TASK_B, pr=None, issue=None,
+                                lineage=lineage(state, kind='replan', replaces=[TASK_A]),
+                                abandonment={'reason': 'earlier', 'abandoned_at': STAMP,
+                                             'pm_session_id': SESSION})
+                self.assertEnded({TASK_A: task(TASK_A), TASK_B: replacer}, [TASK_A],
+                                 FakeGh(issues={ISSUE: 'CLOSED'}))
 
     def test_already_terminal_task_is_never_ended_again(self):
         abandoned = task(TASK_A, abandonment={'reason': 'earlier', 'abandoned_at': STAMP,
@@ -506,6 +536,87 @@ class ReadDoubtTests(SupersedeBase):
             {TASK_A: task(TASK_A)}, FakeGh(issues={ISSUE: 'CLOSED'}),
             changed_after_scan={TASK_A})
         self.assertEqual(report['refusals'], {supersede_closure.TASK_CHANGED: 1})
+
+    def test_continuer_created_after_the_scan_stops_the_abandonment(self):
+        late = {TASK_B: task(TASK_B, pr=None, issue=None, continues=TASK_A)}
+        store, report, _gh = self.assertNotEnded(
+            {TASK_A: task(TASK_A)}, FakeGh(issues={ISSUE: 'CLOSED'}), late_records=late)
+        self.assertNotIn('abandonment', store.records[TASK_A])
+        self.assertEqual(report['refusals'], {supersede_closure.TASK_CHANGED: 1})
+
+    def test_open_replacer_created_after_the_scan_stops_the_abandonment(self):
+        late = {TASK_B: task(TASK_B, pr=None, issue=None,
+                             lineage=lineage('DROPPED', kind='replan', replaces=[TASK_A]))}
+        store, report, _gh = self.assertNotEnded(
+            {TASK_A: task(TASK_A)}, FakeGh(issues={ISSUE: 'CLOSED'}), late_records=late)
+        self.assertNotIn('abandonment', store.records[TASK_A])
+        self.assertEqual(report['refusals'], {supersede_closure.TASK_CHANGED: 1})
+
+    def test_unreadable_record_created_after_the_scan_stops_the_abandonment(self):
+        store = FakeStore({TASK_A: task(TASK_A)})
+        real = store.task_ids
+
+        def task_ids():
+            ids = real()
+            return ids + [TASK_B] if store.scans > 1 else ids
+        store.task_ids = task_ids
+        store.unreadable = set()
+        original_get = store.get
+
+        def get(task_id):
+            if task_id == TASK_B:
+                raise LLMToolError('record unreadable')
+            return original_get(task_id)
+        store.get = get
+        status, report, _sweep = run(store, FakeGh(issues={ISSUE: 'CLOSED'}), execute=True)
+        self.assertEqual(status, 0)
+        self.assertEqual(store.abandoned(), [])
+        self.assertEqual(report['refusals'], {supersede_closure.STORE_DOUBT: 1})
+
+    def test_abandonment_runs_under_the_continues_lock_after_a_fresh_scan(self):
+        events = []
+        store = FakeStore({TASK_A: task(TASK_A)})
+        real_task_ids, real_abandon = store.task_ids, store.abandon
+
+        class Lock:
+            def __enter__(self):
+                events.append('lock')
+
+            def __exit__(self, *exc):
+                events.append('unlock')
+
+        def task_ids():
+            events.append('scan')
+            return real_task_ids()
+
+        def abandon(task_id, **kwargs):
+            events.append('abandon')
+            return real_abandon(task_id, **kwargs)
+        store.task_ids, store.abandon = task_ids, abandon
+        with patch('llmtool.lineage_counts.continues_lock', return_value=Lock()):
+            status, report, _sweep = run(store, FakeGh(issues={ISSUE: 'CLOSED'}), execute=True)
+        self.assertEqual(status, 0)
+        self.assertEqual(report['ended'], 1)
+        self.assertEqual(events, ['scan', 'lock', 'scan', 'abandon', 'unlock'])
+
+    def test_dry_run_takes_no_lock(self):
+        store = FakeStore({TASK_A: task(TASK_A)})
+        with patch('llmtool.lineage_counts.continues_lock') as lock:
+            status, report, _sweep = run(store, FakeGh(issues={ISSUE: 'CLOSED'}))
+        self.assertEqual(status, 0)
+        self.assertEqual(report['would_end'], 1)
+        lock.assert_not_called()
+
+    def test_lock_that_cannot_be_taken_ends_nothing_and_is_counted(self):
+        store = FakeStore({TASK_A: task(TASK_A)})
+        error = LLMToolError('CONTINUES_LOCK_UNAVAILABLE')
+        error.continues_code = 'CONTINUES_LOCK_UNAVAILABLE'
+        with patch('llmtool.lineage_counts.continues_lock', side_effect=error):
+            status, report, _sweep = run(store, FakeGh(issues={ISSUE: 'CLOSED'}), execute=True)
+        self.assertEqual(status, 0)
+        self.assertEqual(store.abandoned(), [])
+        self.assertEqual(report['ended'], 0)
+        self.assertEqual(report['refusals'], {'CONTINUES_LOCK_UNAVAILABLE': 1})
 
     def test_abandon_refusal_is_counted_by_its_code_and_does_not_stop_the_rest(self):
         store = FakeStore({TASK_A: task(TASK_A), TASK_B: task(TASK_B)})

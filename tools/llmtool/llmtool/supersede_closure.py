@@ -17,7 +17,8 @@ cap (never raises it above ``MAX_CAP``). A Task is selected only when ALL hold:
    Task the bound PR came from (the claim owner for a repair Task);
 4. no other Task continues it;
 5. its lineage is ended (CLOSED, DROPPED, STOPPED, FAILED_FINAL) or absent;
-6. no open Task names it in ``lineage.replaces``;
+6. no open Task names it in ``lineage.replaces`` (open means not terminal, whatever
+   its lineage state);
 7. it is not already terminal (ABANDONED or COMPLETED).
 
 A selected Task is ended through ``TaskStore.abandon`` with one fixed reason. No
@@ -31,9 +32,15 @@ SUPERSEDE_CLOSURE_REPO_UNKNOWN. Per-Task refusals are counted by code in the
 report: SUPERSEDE_CLOSURE_STORE_DOUBT, SUPERSEDE_CLOSURE_PR_AMBIGUOUS,
 SUPERSEDE_CLOSURE_CHAIN_UNREADABLE, SUPERSEDE_CLOSURE_GH_UNREADABLE,
 SUPERSEDE_CLOSURE_TASK_CHANGED and SUPERSEDE_CLOSURE_ABANDON_FAILED (or the
-store's own refusal code).
+store's own refusal code, or the continues-lock code when the lock cannot be taken).
+
+Execute takes the store-wide continues lock that ``record-pm --continues`` holds,
+re-scans the whole store under it and re-checks the cross-Task rules (continued,
+open replacer, bound PR, record digest) before the abandonment, so a Task created
+after the first scan cannot be missed.
 """
 
+import contextlib
 import json
 import re
 import sys
@@ -91,11 +98,6 @@ def _terminal(record):
 def _lineage_state(record):
     line = record.get('lineage')
     return line.get('state') if type(line) is dict else None
-
-
-def _open(record):
-    """True for a Task that is neither terminal nor in an ended lineage."""
-    return not _terminal(record) and _lineage_state(record) not in _LINEAGE_END_STATES
 
 
 def _own_pr(record):
@@ -158,7 +160,9 @@ class _Scan:
                 for item in replaces:
                     if not _hex32(item):
                         continue
-                    if _open(record):
+                    # An ended lineage does not end the Task: every nonterminal
+                    # replacer is an open Task that still names the replaced one.
+                    if not _terminal(record):
                         self.replaced_by_open.add(item)
                     if pr is not None:
                         self.replacer_prs.setdefault(item, set()).add(pr)
@@ -270,6 +274,51 @@ def _refusal_code(exc):
     return ABANDON_FAILED
 
 
+def _lock_code(exc):
+    code = getattr(exc, 'continues_code', None)
+    if type(code) is str and _CODE.fullmatch(code):
+        return code
+    return ABANDON_FAILED
+
+
+def _end_locked(store, task_id, record, pr, caller_key):
+    """End one selected Task under the continues lock; None on success, else a code.
+
+    record-pm --continues creates a Task under the same lock, so after a fresh
+    store-wide scan taken while holding it no Task can appear unseen before the
+    abandonment. The cross-Task rules and the candidate's own record are checked
+    again on that scan; any change or doubt ends nothing.
+    """
+    from . import lineage_counts
+    stack = contextlib.ExitStack()
+    try:
+        stack.enter_context(lineage_counts.continues_lock(store))
+    except Exception as exc:
+        return _lock_code(exc)
+    with stack:
+        try:
+            fresh = _Scan(store)
+        except Exception:
+            return STORE_DOUBT
+        if fresh.doubt:
+            return STORE_DOUBT
+        current = fresh.records.get(task_id)
+        if (current is None or current.get('pm_session_id') != caller_key or
+                current.get('record_sha256') != record.get('record_sha256')):
+            return TASK_CHANGED
+        if (_terminal(current) or task_id in fresh.continued or
+                task_id in fresh.replaced_by_open):
+            return TASK_CHANGED
+        if fresh.bound_pr(task_id)[0] != pr:
+            return TASK_CHANGED
+        try:
+            store.abandon(task_id, pm_session_id=caller_key,
+                          reason=REASON_TEMPLATE.format(pr=pr))
+        except Exception as exc:
+            return _refusal_code(exc)
+        return None
+
+
 def _evaluate(task_id, record, scan, reader):
     """('SELECT', pr) | ('UNCHANGED', None) | ('REFUSED', code) for one own Task."""
     if _terminal(record):
@@ -372,20 +421,8 @@ def run_task_supersede_closure(args, *, store=None, gh_runner=None, stdout=None,
         if not execute:
             listed.append(task_id)
             continue
-        try:
-            current = store.get(task_id)
-        except Exception:
-            refusals[TASK_CHANGED] = refusals.get(TASK_CHANGED, 0) + 1
-            continue
-        if (type(current) is not dict or
-                current.get('record_sha256') != record.get('record_sha256')):
-            refusals[TASK_CHANGED] = refusals.get(TASK_CHANGED, 0) + 1
-            continue
-        try:
-            store.abandon(task_id, pm_session_id=caller_key,
-                          reason=REASON_TEMPLATE.format(pr=detail))
-        except Exception as exc:
-            code = _refusal_code(exc)
+        code = _end_locked(store, task_id, record, detail, caller_key)
+        if code is not None:
             refusals[code] = refusals.get(code, 0) + 1
             continue
         listed.append(task_id)
