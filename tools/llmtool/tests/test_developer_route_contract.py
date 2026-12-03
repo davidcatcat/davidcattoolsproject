@@ -231,7 +231,8 @@ class DeveloperRouteContractTests(unittest.TestCase):
     def test_snapshot_and_status_failures_use_snapshot_label(self):
         failure = OSError('private detail')
         for snapshots, statuses, label, step in (
-                ((self.before,), (failure,), 'PRE_SPAWN_SNAPSHOT', 'tree_walk'),
+                ((self.before,), (failure,), 'PRE_SPAWN_SNAPSHOT',
+                 'porcelain_status_read'),
                 ((self.before, failure), ((),), 'SNAPSHOT', 'tree_walk'),
                 ((self.before, self.after), ((), failure), 'SNAPSHOT',
                  'porcelain_status_read')):
