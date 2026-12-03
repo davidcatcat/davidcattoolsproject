@@ -29,20 +29,32 @@ def is_devnull_descriptor(fd):
     mode = os.fstat(fd).st_mode
     if not stat.S_ISCHR(mode):
         return False
-    return stat.Smajor(mode) == stat.Smajor(os.stat(os.devnull).st_mode)
+    devnull_mode = os.stat(os.devnull).st_mode
+    return (os.major(mode), os.minor(mode)) == \
+        (os.major(devnull_mode), os.minor(devnull_mode))
 
 
 def open_fds():
     """Return the set of file descriptors open in this process.
 
     Prefers ``/proc/self/fd``; falls back to probing candidate descriptors
-    with ``os.fstat`` on platforms without procfs.
+    with ``os.fstat`` on platforms without procfs. ``os.fstat`` is used
+    (not ``os.fdopen``) because it raises no matter which access mode a
+    descriptor was opened with and leaves no new object behind.
     """
     try:
         return {int(name) for name in os.listdir('/proc/self/fd')}
     except OSError:
-        return {fd for fd in range(3, 1024)
-                if os.fdopen(fd, 'r', closefd=False) is not None}
+        return {fd for fd in range(3, 1024) if _fd_is_open(fd)}
+
+
+def _fd_is_open(fd):
+    """Return True when this process has descriptor ``fd`` open."""
+    try:
+        os.fstat(fd)
+        return True
+    except OSError:
+        return False
 
 
 class SilenceBrokenPipeRedirectTest(unittest.TestCase):
