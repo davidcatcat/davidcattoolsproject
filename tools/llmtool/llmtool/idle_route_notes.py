@@ -29,6 +29,18 @@ route for no longer than 30 minutes from that read.
 
 An unreadable or unwritable file fails closed: no route is reported idle, the
 view carries a fixed ``error_code`` and no reminder is due.
+
+#3195 child B. A note is also refused while the named route holds a Task that
+``idle_route_reminder.pm_needed`` reports as needing the PM, because the note
+would record a false idle-by-choice reason on the board. The refusal code is
+``IDLE_NOTE_PM_NEEDED``; it lists each such Task with its next-step code from
+``idle_route_reminder.task_step`` (the one step reading; no second list is kept
+here) and records nothing. The check runs before the finished-run identities are
+read, on the same scan. When the Task store cannot be scanned at all,
+``pm_needed`` gives None and the refusal is ``IDLE_NOTE_PM_NEEDED_UNREADABLE``:
+a note is never recorded on doubt. An unattributed Task (an unreadable record)
+belongs to no route, so it never blocks a note; the refusal still lists it, apart
+from the route's own Tasks. A route with no PM-needed Task keeps every rule above.
 """
 
 import json
@@ -58,14 +70,25 @@ _UTC_SECONDS = '%Y-%m-%dT%H:%M:%SZ'
 _REFERENCE = re.compile(r'(?:PR )?#[1-9][0-9]{0,9}')
 _RUN = re.compile(r'[0-9a-f]{64}')
 _NOTE_FIELDS = frozenset(('kind', 'reason', 'reference', 'run', 'noted_at'))
+PM_NEEDED_REFUSED = 'IDLE_NOTE_PM_NEEDED'
+PM_NEEDED_UNREADABLE = 'IDLE_NOTE_PM_NEEDED_UNREADABLE'
+# Printed for a Task whose next step cannot be named as a fixed code.
+STEP_UNRECOGNIZED = 'STEP_UNRECOGNIZED'
+_STEP_CODE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
 
 
 class IdleNoteRefused(LLMToolError):
-    """An idle note was refused; ``idle_note_code`` says why."""
+    """An idle note was refused; ``idle_note_code`` says why.
 
-    def __init__(self, code):
+    ``tasks`` and ``unattributed`` are set only by the PM-needed refusal: lists
+    of ``{'task_id', 'step'}`` for the route's Tasks and for unattributed Tasks.
+    """
+
+    def __init__(self, code, tasks=None, unattributed=None):
         super().__init__('idle route note refused; details omitted')
         self.idle_note_code = code
+        self.tasks = tasks
+        self.unattributed = unattributed
 
 
 def _now():
@@ -167,11 +190,70 @@ def _update(store, change):
         os.close(directory)
 
 
+def _step_entries(store, task_ids):
+    """``[{'task_id', 'step'}]`` for these Tasks, from ``idle_route_reminder.task_step``.
+
+    A Task whose record cannot be read or judged is listed with
+    ``idle_route_reminder.STEP_RECORD_UNREADABLE``, as ``needs_pm`` counts it
+    PM-needed; a step that is not a fixed code is ``STEP_UNRECOGNIZED``. Reads
+    only; never raises.
+    """
+    steps = dict.fromkeys(task_ids, idle_route_reminder.STEP_RECORD_UNREADABLE)
+    directory = None
+    try:
+        directory = store._dirfd(create=False)
+        if directory is not None:
+            def read_child(task_id):
+                if type(task_id) is not str or idle_route_reminder._HEX32.fullmatch(
+                        task_id) is None:
+                    raise ValueError('repair Task ID is not readable')
+                return store._read_at(directory, task_id, validate=False)
+
+            for task_id in task_ids:
+                try:
+                    step = idle_route_reminder.task_step(
+                        store._read_at(directory, task_id, validate=False), read_child)
+                except Exception:
+                    continue
+                steps[task_id] = (step if type(step) is str and
+                                  _STEP_CODE.fullmatch(step) is not None
+                                  else STEP_UNRECOGNIZED)
+    except Exception:
+        pass
+    finally:
+        if directory is not None:
+            os.close(directory)
+    return [{'task_id': task_id, 'step': steps[task_id]} for task_id in task_ids]
+
+
+def _refuse_pm_needed(store, route):
+    """Raise unless ``route`` holds no Task that needs the PM; reads only.
+
+    The scan is taken afresh here, and ``observe_runs`` then reuses it, so the
+    check and the run identities come from one read of the store.
+    """
+    try:
+        needed = idle_route_reminder.pm_needed(store, rescan=True)
+    except Exception:
+        needed = None
+    if needed is None:
+        raise IdleNoteRefused(PM_NEEDED_UNREADABLE)
+    held = needed.get(route, [])
+    if held:
+        # An unattributed Task is shown, but it belongs to no route and blocks nothing.
+        loose = needed.get(idle_route_reminder.UNATTRIBUTED, [])
+        entries = _step_entries(store, list(held) + list(loose))
+        raise IdleNoteRefused(PM_NEEDED_REFUSED, tasks=entries[:len(held)],
+                              unattributed=entries[len(held):])
+
+
 def record(store, *, route, kind, reason, reference=None):
     """Replace an idle route's note, bound to the route's current finished runs.
 
     A route that is busy, excused, not allowed or unknown is refused: no run
-    need end before it becomes idle, so its note would still be valid then.
+    need end before it becomes idle, so its note would still be valid then. A
+    route that holds a PM-needed Task is refused before anything is read for the
+    note, and a store that cannot be scanned is refused as its own code.
     """
     if route not in idle_route_reminder.DEVELOPER_ROUTES:
         raise IdleNoteRefused('IDLE_NOTE_ROUTE_INVALID')
@@ -183,8 +265,12 @@ def record(store, *, route, kind, reason, reference=None):
         raise IdleNoteRefused('IDLE_NOTE_REASON_SENSITIVE')
     if not _valid_reference(reference):
         raise IdleNoteRefused('IDLE_NOTE_REFERENCE_INVALID')
-    # Read before the note is written: a run that ends later invalidates it.
-    view, runs = idle_route_reminder.observe_runs(store)
+    # Before the runs are read: a store that cannot be scanned must give its own
+    # code, not IDLE_NOTE_RUN_UNREADABLE, and a PM-needed route gets no note.
+    _refuse_pm_needed(store, route)
+    # Read before the note is written: a run that ends later invalidates it. The
+    # scan of the check above is reused, so both come from the same read.
+    view, runs = idle_route_reminder.observe_runs(store, rescan=False)
     if route not in runs:
         raise IdleNoteRefused('IDLE_NOTE_RUN_UNREADABLE')
     if route not in view['idle']:
@@ -315,6 +401,10 @@ def run_idle_note(args, store=None, stdout=None):
         result = {'code': (getattr(exc, 'idle_note_code', None) or
                            getattr(exc, 'task_store_error_code', None) or
                            'IDLE_NOTE_UNAVAILABLE')}
+        if getattr(exc, 'tasks', None):
+            result['tasks'] = exc.tasks
+            if exc.unattributed:
+                result['unattributed'] = exc.unattributed
         code = 1
     print(json.dumps(result, ensure_ascii=True, sort_keys=True), file=stdout)
     return code
