@@ -10802,13 +10802,11 @@ def _check_delegate_repair_cap(args, store, d6_binding=None):
             stamps[task_id] = stamp
             newest_assignment = max(newest_assignment, stamp) if newest_assignment else stamp
     # A review or EC2 repair claim is stored on the reviewed Task, which may sit
-    # on another D6 than the repair it names. The bucket of a run on this D6 is
-    # judged from the claims of the whole store; in doubt, the claims of this
-    # D6's own records stand and the PSC exclusion stays off (claim_records None).
+    # on another D6 than the repair it names. The bucket of a run (review or
+    # EC2) is judged from this D6's own records only, unchanged from main. The
+    # claims of the whole store are read only to keep a claimed run from being
+    # taken as a PSC original; in doubt the PSC exclusion stays off (0 originals).
     store_claim_records = _store_claim_records(store)
-    if store_claim_records is not None:
-        for record in store_claim_records:
-            _collect_ec2_repair_task_ids(record, new_ec2_ids, legacy_ec2_ids)
     _check_repair_limits(args, store, d6_binding, policy, current_task_id, counted,
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=stamps,
                          reviewed_heads=_formal_reviewed_heads(d6_records),

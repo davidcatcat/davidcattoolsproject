@@ -466,8 +466,9 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             r1 = _make_run('r1', executor_task='ex1', created_at='2026-12-01T02:00:00Z')
             records = [root, cross, r1]
             with self.subTest(label):
-                # Per-D6 cap on ex1: c1 (named by the claim) and r1 are two
-                # repair runs, which reaches 1 + repair_max.
+                # Per-D6 cap on ex1: c1 (named by the claim, stored on ex0, so
+                # it stays on this D6's review count and is no PSC original)
+                # and r1 are two repair runs, which reaches 1 + repair_max.
                 self._refuses_per_d6(records, 'next', policy)
                 # Chain-wide cap: ROOT, c1 and r1 are three runs, one the ROOT.
                 with mock.patch.object(task_submission_cli, '_check_repair_rca'):
@@ -492,10 +493,11 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
                 task_submission_cli._check_delegate_repair_cap(self._args(task_id), store)
         self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
-    def test_ec2_claims_stored_on_another_d6_select_the_ec2_bucket_per_d6(self):
-        # A root on ex0 names two new EC2 repair Tasks that run on ex1. The
-        # per-D6 cap on ex1 must see both claims, so the second EC2 repair meets
-        # test_fail_max=1 instead of being checked against repair_max.
+    def test_ec2_bucket_per_d6_is_judged_from_its_own_records_unchanged(self):
+        # A root on ex0 names two new EC2 repair Tasks that run on ex1. The EC2
+        # bucket is unchanged from main: the per-D6 cap on ex1 does not see the
+        # claims stored on ex0, so ec2_b is checked against repair_max; the
+        # chain-wide cap sees both claims and applies test_fail_max=1.
         claims = [
             {'repair_task_id': 'ec2_a', 'family': 'pr-1-ec2', 'comment_id': None},
             {'repair_task_id': 'ec2_b', 'family': 'pr-1-ec2', 'comment_id': None},
@@ -505,20 +507,27 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
                       review_repair_claims=claims),
             _make_run('ec2_a', executor_task='ex1', created_at='2026-12-01T01:00:00Z'),
         ]
-        self._refuses_per_d6(records, 'ec2_b', {'repair_max': 5, 'test_fail_max': 1})
-        # The EC2 limit is the one applied: with room for a second EC2 run it is admitted.
+        policy = {'repair_max': 5, 'test_fail_max': 1}
         with mock.patch.object(task_submission_cli, '_check_repair_rca'), \
-                self._policy_patch({'repair_max': 5, 'test_fail_max': 2}):
+                self._policy_patch(policy):
             task_submission_cli._check_delegate_repair_cap(
                 self._args('ec2_b'), _make_store(records))
-        # A legacy EC2 claim stored on another D6 selects the EC2 bucket too.
-        legacy = [dict(claim, family='pr-1') for claim in claims]
-        legacy_records = [
+            with self.assertRaises(LLMToolError) as ctx:
+                task_submission_cli._check_chain_repair_count(
+                    self._args('ec2_b'), _make_store(records), None, policy,
+                    _chain_view(records))
+        self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
+        # Claim evidence from another D6 still keeps a claimed run from being
+        # a PSC original: ex1 holds c1 (claimed on ex0) and r1, two repair runs.
+        review_claim = {'repair_task_id': 'c1', 'pr': 1, 'comment_id': 1}
+        claimed = [
             _make_run('root', executor_task='ex0', created_at='2026-12-01T00:00:00Z',
-                      review_repair_claims=legacy),
-            _make_run('ec2_a', executor_task='ex1', created_at='2026-12-01T01:00:00Z'),
+                      review_repair_claims=[review_claim]),
+            _psc_run('c1', 'root', '2026-12-01T01:00:00Z'),
+            _make_run('r1', executor_task='ex1', created_at='2026-12-01T02:00:00Z'),
         ]
-        self._refuses_per_d6(legacy_records, 'ec2_b', {'repair_max': 5, 'test_fail_max': 1})
+        claimed[1]['completion'] = {'executor_task_id': 'ex1'}
+        self._refuses_per_d6(claimed, 'next', {'repair_max': 1, 'test_fail_max': 5})
 
     def test_malformed_claim_entry_leaves_a_psc_shaped_run_counted_in_both_caps(self):
         # A claim without a valid repair_task_id is malformed claim evidence:
