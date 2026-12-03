@@ -8,6 +8,13 @@ spec does not list tools/llmtool/llmtool/cli.py in its write paths, preflight
 fails with the single label new_task_cli_action_write_missing. The rule is
 deterministic text matching on the spec's goal and acceptance fields only; it
 never reads repository code to decide.
+
+#3404 publish-time value rule: when the goal or an acceptance item asks the
+Developer to compute, update, refresh, or write the guidance-drift.json hash
+(or any hash, digest, or sha256 of AGENTS.md or CLAUDE.md), preflight fails
+with the single label publish_time_value_requested. The rule is deterministic
+text matching on the spec's goal and acceptance fields only; limits and write
+paths are not scanned, and it never reads repository code to decide.
 """
 
 from __future__ import annotations
@@ -159,6 +166,7 @@ def check(spec: dict[str, Any]) -> list[str]:
     except LLMToolError:
         failures.append("response")
     failures.extend(check_new_task_cli_action(spec))
+    failures.extend(check_publish_time_value_requested(spec))
     return failures
 
 
@@ -277,6 +285,80 @@ def check_new_task_cli_action(spec: dict[str, Any]) -> list[str]:
     fields.extend(spec.get("acceptance") or [])
     if any(isinstance(value, str) and _NEW_TASK_CLI_ACTION.search(value) for value in fields):
         return [NEW_TASK_CLI_ACTION_LABEL]
+    return []
+
+
+# #3404: guidance-drift.json hashes are refreshed by llmtool at publish (#2497),
+# so a spec must not ask the Developer to compute or update them.
+PUBLISH_TIME_VALUE_LABEL = "publish_time_value_requested"
+
+_PUBLISH_VALUE_VERB_STEMS = (
+    r"(?:"
+    r"comput(?:e|es|ing|ed)"
+    r"|recomput(?:e|es|ing|ed)"
+    r"|calculat(?:e|es|ing|ed)"
+    r"|recalculat(?:e|es|ing|ed)"
+    r"|updat(?:e|es|ing|ed)"
+    r"|refresh(?:es|ing|ed)?"
+    r"|writ(?:e|es|ing)|written"
+    r"|rewrit(?:e|es|ing)|rewritten"
+    r"|regenerat(?:e|es|ing|ed)"
+    r")"
+)
+
+_PUBLISH_VALUE_VERB = re.compile(
+    r"\b" + _PUBLISH_VALUE_VERB_STEMS + r"\b",
+    re.IGNORECASE,
+)
+
+_PUBLISH_VALUE_NEGATION = re.compile(
+    r"(?:do\s+not|don't|does\s+not|doesn't|never|must\s+not|mustn't"
+    r"|should\s+not|shouldn't|cannot|can't|not\s+to|without)\s+"
+    r"(?:" + _PUBLISH_VALUE_VERB_STEMS + r"(?:\s*,\s*(?:(?:or|and|nor)\s+)?|\s+(?:or|and|nor)\s+))*$",
+    re.IGNORECASE,
+)
+
+_PUBLISH_VALUE_HASH = re.compile(
+    r"\b(?:hash(?:es)?|digest(?:s)?|sha-?256)\b",
+    re.IGNORECASE,
+)
+
+_PUBLISH_VALUE_TARGET = re.compile(
+    r"(?<![a-zA-Z0-9_.-])"
+    r"(?:(?:tools/llmtool/)?guidance-drift\.json|AGENTS\.md|CLAUDE\.md)"
+    r"(?![a-zA-Z0-9_.-])",
+)
+
+_SENTENCE_SPLIT = re.compile(r"(?:\.(?=\s|$)|[;\n]+)")
+
+
+def _has_positive_publish_verb(sentence: str) -> bool:
+    for match in _PUBLISH_VALUE_VERB.finditer(sentence):
+        if not _PUBLISH_VALUE_NEGATION.search(sentence[: match.start()]):
+            return True
+    return False
+
+
+def check_publish_time_value_requested(spec: dict[str, Any]) -> list[str]:
+    """#3404: refuse specs asking the Developer to compute publish-time guidance hashes.
+
+    The fixed label is returned when the goal or an acceptance item asks to
+    compute, update, refresh, or write the guidance-drift.json hash or any
+    hash, digest, or sha256 of AGENTS.md or CLAUDE.md. Only goal and acceptance
+    text are read; limits and repository code are never scanned.
+    """
+    fields = [spec.get("goal")]
+    fields.extend(spec.get("acceptance") or [])
+    for value in fields:
+        if not isinstance(value, str):
+            continue
+        for sentence in _SENTENCE_SPLIT.split(value):
+            if (
+                _PUBLISH_VALUE_TARGET.search(sentence)
+                and _PUBLISH_VALUE_HASH.search(sentence)
+                and _has_positive_publish_verb(sentence)
+            ):
+                return [PUBLISH_TIME_VALUE_LABEL]
     return []
 
 

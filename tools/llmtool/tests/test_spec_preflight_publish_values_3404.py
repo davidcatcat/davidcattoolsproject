@@ -1,0 +1,163 @@
+"""#3404: refuse specs asking the Developer to compute publish-time guidance hashes.
+
+The detection rule is deterministic text matching on the spec's goal and
+acceptance fields only. Listing guidance-drift.json in write, naming the hash
+only in limits, unrelated sha256 digests, and negated limits are not refused,
+and the check never reads repository code.
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "spec_preflight.py"
+
+SPEC = importlib.util.spec_from_file_location("spec_preflight_publish_values_3404", SCRIPT)
+spec_preflight = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(spec_preflight)
+
+FAIL = "SPEC_PREFLIGHT_FAIL:publish_time_value_requested\n"
+OK = "SPEC_PREFLIGHT_OK\n"
+
+BASE_SPEC = {
+    "request": "Update guidance rules.",
+    "summary": "Document a policy update.",
+    "goal": "Update AGENTS.md with the agreed wording.",
+    "acceptance": ["The updated wording is present in AGENTS.md."],
+    "write": ["AGENTS.md"],
+}
+
+
+class PublishTimeValueTests(unittest.TestCase):
+    def run_main(self, spec):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "spec.json"
+            path.write_text(json.dumps(spec), encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                status = spec_preflight.main([str(path)])
+            return status, output.getvalue()
+
+    def test_positive_cases_fail_with_fixed_label(self):
+        cases = (
+            dict(
+                BASE_SPEC,
+                goal="Compute the guidance-drift.json hash after editing AGENTS.md.",
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Update tools/llmtool/guidance-drift.json with the new sha256."],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Refresh the digest of AGENTS.md."],
+            ),
+            dict(
+                BASE_SPEC,
+                goal="Write the CLAUDE.md sha256 hash.",
+                write=["CLAUDE.md"],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Recompute the SHA-256 digest for CLAUDE.md."],
+                write=["CLAUDE.md"],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["The AGENTS.md hash in guidance-drift.json is updated."],
+            ),
+        )
+        for spec in cases:
+            with self.subTest(goal=spec["goal"], acceptance=spec["acceptance"]):
+                self.assertEqual(
+                    spec_preflight.check_publish_time_value_requested(spec),
+                    ["publish_time_value_requested"],
+                )
+                self.assertEqual(spec_preflight.check(spec), ["publish_time_value_requested"])
+                self.assertEqual(self.run_main(spec), (1, FAIL))
+
+    def test_guidance_drift_in_write_only_passes(self):
+        for key in ("write", "write_paths"):
+            with self.subTest(key=key):
+                spec = dict(
+                    BASE_SPEC,
+                    goal="Add a codex_only exception to guidance-drift.json.",
+                    acceptance=["tools/llmtool/guidance-drift.json contains the new exception."],
+                )
+                spec.pop("write", None)
+                spec[key] = ["tools/llmtool/guidance-drift.json"]
+                self.assertEqual(spec_preflight.check_publish_time_value_requested(spec), [])
+                self.assertEqual(self.run_main(spec), (0, OK))
+
+    def test_hash_named_only_in_limits_passes(self):
+        specs = (
+            dict(
+                BASE_SPEC,
+                limits=["Compute or refresh the guidance-drift.json hash for AGENTS.md."],
+            ),
+            dict(
+                BASE_SPEC,
+                limits="Do not update the CLAUDE.md sha256 digest.",
+            ),
+            dict(
+                BASE_SPEC,
+                request="Compute the AGENTS.md hash.",
+                summary="Refresh the CLAUDE.md digest.",
+            ),
+        )
+        for spec in specs:
+            with self.subTest(spec=spec):
+                self.assertEqual(spec_preflight.check_publish_time_value_requested(spec), [])
+                self.assertEqual(self.run_main(spec), (0, OK))
+
+    def test_unrelated_sha256_passes(self):
+        spec = dict(
+            BASE_SPEC,
+            goal="Compute and verify the sha256 digest of the test fixture.",
+            acceptance=["The test fixture sha256 digest matches the expected value."],
+        )
+        self.assertEqual(spec_preflight.check_publish_time_value_requested(spec), [])
+        self.assertEqual(self.run_main(spec), (0, OK))
+
+    def test_corrected_task_3bb19c08_wording_passes(self):
+        specs = (
+            dict(
+                BASE_SPEC,
+                goal="Update AGENTS.md with the #3404 rule.",
+                acceptance=["AGENTS.md documents the rule."],
+                limits=[
+                    "Do not edit tools/llmtool/guidance-drift.json and do not compute any hash."
+                ],
+            ),
+            dict(
+                BASE_SPEC,
+                goal="Update AGENTS.md with the #3404 rule.",
+                acceptance=[
+                    "AGENTS.md documents the rule.",
+                    "Do not edit tools/llmtool/guidance-drift.json and do not compute any hash.",
+                ],
+            ),
+            dict(
+                BASE_SPEC,
+                acceptance=["Do not compute or update the guidance-drift.json hash."],
+            ),
+        )
+        for spec in specs:
+            with self.subTest(acceptance=spec["acceptance"], limits=spec.get("limits")):
+                self.assertEqual(spec_preflight.check_publish_time_value_requested(spec), [])
+                self.assertEqual(self.run_main(spec), (0, OK))
+
+    def test_module_docstring_states_the_detection_rule(self):
+        docstring = spec_preflight.__doc__ or ""
+        self.assertIn("publish_time_value_requested", docstring)
+        self.assertIn("guidance-drift.json", docstring)
+        self.assertIn("goal and acceptance", docstring)
+        self.assertIn("never reads repository code", docstring)
+
+
+if __name__ == "__main__":
+    unittest.main()
