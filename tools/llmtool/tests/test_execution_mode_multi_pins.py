@@ -23,22 +23,32 @@ from llmtool.execution_mode import (
 
 
 class ParseExecutionModeMultiPinTests(unittest.TestCase):
+    def _check_error_no_leak(self, err, expected_code, samples):
+        # The error never carries the caller value: the error text and
+        # every attribute except ``code`` are checked.
+        self.assertIsInstance(err, ExecutionModeError)
+        self.assertEqual(err.code, expected_code)
+        self.assertEqual(str(err), expected_code)
+        for sample in samples:
+            self.assertNotIn(sample, str(err))
+            self.assertNotIn(sample, repr(err))
+            self.assertNotIn(sample, repr(err.args))
+            for attr, attr_val in vars(err).items():
+                if attr == 'code':
+                    continue
+                self.assertNotIn(sample, str(attr_val),
+                                 'attribute %r leaks caller value' % attr)
+
     def _assert_refused_no_leak(self, value, expected_code, sample):
         with self.assertRaises(ExecutionModeError) as ctx:
             parse_execution_mode(value)
-        err = ctx.exception
-        self.assertEqual(err.code, expected_code)
-        # The error never carries the caller value: the error text and
-        # every attribute except ``code`` are checked.
-        self.assertEqual(str(err), expected_code)
-        self.assertNotIn(sample, str(err))
-        self.assertNotIn(sample, repr(err))
-        self.assertNotIn(sample, repr(err.args))
-        for attr, attr_val in vars(err).items():
-            if attr == 'code':
-                continue
-            self.assertNotIn(sample, str(attr_val),
-                             'attribute %r leaks caller value' % attr)
+        self._check_error_no_leak(ctx.exception, expected_code, [sample])
+
+    def _assert_evidence_refused_no_leak(self, mode, flag, expected_code):
+        with self.assertRaises(ExecutionModeError) as ctx:
+            require_evidence_for_mode(mode, flag)
+        self._check_error_no_leak(
+            ctx.exception, expected_code, [str(mode), str(flag)])
 
     # ------------------------------------------------------------------
     # Separators in the module's own separator tuple, iterated.
@@ -127,25 +137,16 @@ class ParseExecutionModeMultiPinTests(unittest.TestCase):
     def test_require_evidence_for_mode_false(self):
         for mode in execution_mode.EXECUTION_MODES:
             with self.subTest(mode=mode):
-                with self.assertRaises(ExecutionModeError) as ctx:
-                    require_evidence_for_mode(mode, False)
-                err = ctx.exception
-                self.assertEqual(
-                    err.code, EXECUTION_MODE_EVIDENCE_UNAVAILABLE)
-                self.assertEqual(
-                    str(err), EXECUTION_MODE_EVIDENCE_UNAVAILABLE)
+                self._assert_evidence_refused_no_leak(
+                    mode, False, EXECUTION_MODE_EVIDENCE_UNAVAILABLE)
 
     def test_require_evidence_for_mode_one(self):
-        with self.assertRaises(ExecutionModeError) as ctx:
-            require_evidence_for_mode('local', 1)
-        self.assertEqual(
-            ctx.exception.code, EXECUTION_MODE_EVIDENCE_UNAVAILABLE)
+        self._assert_evidence_refused_no_leak(
+            'local', 1, EXECUTION_MODE_EVIDENCE_UNAVAILABLE)
 
     def test_require_evidence_for_mode_none(self):
-        with self.assertRaises(ExecutionModeError) as ctx:
-            require_evidence_for_mode('local', None)
-        self.assertEqual(
-            ctx.exception.code, EXECUTION_MODE_EVIDENCE_UNAVAILABLE)
+        self._assert_evidence_refused_no_leak(
+            'local', None, EXECUTION_MODE_EVIDENCE_UNAVAILABLE)
 
 
 if __name__ == '__main__':
