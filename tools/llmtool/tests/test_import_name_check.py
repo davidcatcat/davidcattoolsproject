@@ -280,5 +280,38 @@ class PurityTests(unittest.TestCase):
         self.assertEqual(len(run(dict(items))['findings']), 4)
 
 
+class MergeGateFalseRefusalTests(unittest.TestCase):
+    """#3210 live false refusal (PR #3317 merge, main b3b6d39b)."""
+
+    def test_dunder_attribute_reads_are_not_reported(self):
+        files = {GATE: GATE_TEXT,
+                 USER: ('from llmtool import gate\n'
+                        'gate.__dict__\ngate.__class__\ngate.__annotations__\n'
+                        'from llmtool.gate import __version__\n')}
+        self.assertEqual(found(files), [])
+
+    def test_renamed_non_dunder_name_beside_dunders_is_still_reported(self):
+        files = {GATE: GATE_TEXT,
+                 USER: 'from llmtool import gate\ngate.__dict__\ngate.old_decide\n'}
+        self.assertEqual(found(files), [(USER, 'llmtool.gate', 'old_decide')])
+
+    def test_package_wins_over_same_named_launcher_module(self):
+        files = {'tools/llmtool/llmtool.py': 'def main():\n    pass\n',
+                 P + '__init__.py': 'helper = 1\n',
+                 USER: 'from . import helper\nfrom llmtool import helper as again\n'}
+        self.assertEqual(found(files), [])
+
+    def test_package_name_missing_from_init_is_reported_not_judged_by_launcher(self):
+        files = {'tools/llmtool/llmtool.py': 'def old_helper():\n    pass\n',
+                 P + '__init__.py': 'helper = 1\n',
+                 USER: 'from . import old_helper\n'}
+        self.assertEqual(found(files), [(USER, 'llmtool', 'old_helper')])
+
+    def test_launcher_module_alone_is_still_checked(self):
+        files = {'tools/llmtool/llmtool.py': 'def main():\n    pass\n',
+                 'tools/llmtool/other.py': 'from llmtool import old_main\n'}
+        self.assertEqual(found(files), [('tools/llmtool/other.py', 'llmtool', 'old_main')])
+
+
 if __name__ == '__main__':
     unittest.main()
