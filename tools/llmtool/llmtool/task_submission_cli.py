@@ -10956,19 +10956,44 @@ def _record_scope_advice(args, store, items):
             pass
 
 
-def _delegate_with_scope_advice(args, store, call):
-    """#2503: show scope advice, run the dispatch unchanged, then record the advice.
+DELEGATE_COMPANION_READ_MISSING = 'DELEGATE_COMPANION_READ_MISSING'
 
-    The advice never blocks: it is printed before the dispatch, the dispatch
-    runs exactly as without it, and the advice is recorded only after the
-    dispatch returned (so no Task write precedes the route's own checks).
-    --read-scope-check prints the advice and dispatches nothing.
+
+def _delegate_with_scope_advice(args, store, call):
+    """#2503/#3282: show scope advice, gate missing COMPANION_READs, run dispatch, record.
+
+    --read-scope-check prints the advice and dispatches nothing. Otherwise,
+    for a new dispatch (no repair_packet and no reassign_from), any
+    COMPANION_READ item whose path is outside read and write refuses with
+    DELEGATE_COMPANION_READ_MISSING before any Task write, fork or provider
+    call. All other advice items stay advisory and fail open: they are
+    printed before the dispatch, the dispatch runs unchanged, and the advice
+    is recorded only after the dispatch returned.
     """
     from . import read_scope_advice
-    items = _scope_advice_items(args, store)
+    try:
+        items = _scope_advice_items(args, store)
+    except Exception:
+        items = []
     if getattr(args, 'read_scope_check', False) is True:
         _print({'task_id': args.task_id, 'scope_advice': items}, None)
         return 0
+    if (getattr(args, 'repair_packet', None) is None and
+            getattr(args, 'reassign_from', None) is None):
+        try:
+            missing_companions = read_scope_advice.blocking_companion_read_paths(
+                items,
+                read_paths=getattr(args, 'read_path', None),
+                write_paths=getattr(args, 'write_path', None),
+            )
+        except Exception:
+            missing_companions = []
+        if missing_companions:
+            raise _prelaunch_error(
+                f'{DELEGATE_COMPANION_READ_MISSING}: missing companion read path(s) '
+                f'{", ".join(missing_companions)}',
+                DELEGATE_COMPANION_READ_MISSING,
+            )
     if items:
         try:
             print(read_scope_advice.warning(items), file=sys.stderr)

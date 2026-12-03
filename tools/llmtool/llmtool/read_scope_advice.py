@@ -333,6 +333,20 @@ def companion_items(*, read_paths, write_paths):
     return items
 
 
+def blocking_companion_read_paths(items, *, read_paths=(), write_paths=()):
+    """#3282: companion paths from COMPANION_READ items outside read and write."""
+    allowed = {path.strip('/') for path in list(read_paths or []) + list(write_paths or [])
+               if type(path) is str}
+    paths = []
+    for entry in items or ():
+        if type(entry) is not dict or entry.get('kind') != COMPANION_READ:
+            continue
+        path = entry.get('path')
+        if type(path) is str and path and path.strip('/') not in allowed and path not in paths:
+            paths.append(path)
+    return paths
+
+
 def _ere(text):
     return re.sub(r'([.^$*+?()\[\]{}|\\])', r'\\\1', text)
 
