@@ -297,8 +297,11 @@ class TrainMemberClosureTests(unittest.TestCase):
 
         self.assert_not_closed(self.task(), self.integration(merge_sha=MISSING_SHA),
                                git_runner=runner)
-        fetches = [args for args in calls if args[0] == 'fetch']
-        self.assertEqual(fetches, [['fetch', 'origin', 'main', f'refs/pull/{TRAIN_PR}/head']])
+        fetches = [args for args in calls if 'fetch' in args]
+        self.assertEqual(fetches, [[
+            '-c', 'gc.auto=0', '-c', 'maintenance.auto=0',
+            'fetch', 'origin', 'main', f'refs/pull/{TRAIN_PR}/head',
+        ]])
 
     # Non-train integration PR ----------------------------------------------
 

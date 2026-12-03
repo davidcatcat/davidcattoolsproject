@@ -68,6 +68,9 @@ def _has_commit(git_runner, root, sha):
     return _run(git_runner, root, ['cat-file', '-e', f'{sha}^{{commit}}']) is not None
 
 
+_FETCH_NO_AUTO_GC_OPTS = ('-c', 'gc.auto=0', '-c', 'maintenance.auto=0')
+
+
 def _main_refusal(git_runner, root, main_sha):
     """Return a refusal when main_sha cannot be used in the D6, else None.
 
@@ -76,7 +79,7 @@ def _main_refusal(git_runner, root, main_sha):
     """
     if _has_commit(git_runner, root, main_sha):
         return None
-    if _run(git_runner, root, ['fetch', 'origin', 'main']) is None:
+    if _run(git_runner, root, [*_FETCH_NO_AUTO_GC_OPTS, 'fetch', 'origin', 'main']) is None:
         return _refusal([MAIN_UNAVAILABLE])
     fetched = _run(git_runner, root, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}'])
     if not _hex40(fetched) or not _has_commit(git_runner, root, main_sha):

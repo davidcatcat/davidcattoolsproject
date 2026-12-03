@@ -132,7 +132,7 @@ class SourceFreshnessTests(unittest.TestCase):
                 return '', ''
 
         def popen_with_fetch_timeout(argv, *args, **kwargs):
-            if argv[:2] == ['git', 'fetch']:
+            if argv and argv[0] == 'git' and 'fetch' in argv:
                 return TimedOutFetch()
             return original_popen(argv, *args, **kwargs)
 
@@ -145,7 +145,7 @@ class SourceFreshnessTests(unittest.TestCase):
         original_popen = subprocess.Popen
 
         def popen_with_fake_git(argv, *args, **kwargs):
-            if argv[:2] == ['git', 'fetch']:
+            if argv and argv[0] == 'git' and 'fetch' in argv:
                 # The child inherits the captured stdout pipe and outlives fake git.
                 code = ('import subprocess, time; '
                         'subprocess.Popen(["/bin/sleep", "30"]); time.sleep(30)')
@@ -195,7 +195,7 @@ class SourceFreshnessTests(unittest.TestCase):
         fetch_calls = []
 
         def record_fetch(argv, *args, **kwargs):
-            if argv[:2] == ['git', 'fetch']:
+            if argv and argv[0] == 'git' and 'fetch' in argv:
                 fetch_calls.append(argv)
             return original_popen(argv, *args, **kwargs)
 

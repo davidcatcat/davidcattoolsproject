@@ -98,6 +98,9 @@ def read_pin():
     return value
 
 
+_FETCH_NO_AUTO_GC_OPTS = ('-c', 'gc.auto=0', '-c', 'maintenance.auto=0')
+
+
 def _fetch_origin_main(repo_root):
     """Fetch origin/main, stopping the full process group if it times out."""
     home = os.environ.get('HOME') or os.path.expanduser('~')
@@ -106,7 +109,7 @@ def _fetch_origin_main(repo_root):
     except (ValueError, TypeError):
         return
     env['GIT_TERMINAL_PROMPT'] = '0'
-    argv = ['git', 'fetch', '--quiet', '--no-tags', 'origin', 'main']
+    argv = ['git', *_FETCH_NO_AUTO_GC_OPTS, 'fetch', '--quiet', '--no-tags', 'origin', 'main']
     try:
         process = subprocess.Popen(
             argv, cwd=str(repo_root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,

@@ -193,7 +193,10 @@ class PublishAdoptMainMergeTests(unittest.TestCase):
         self.assertEqual(result, {'pr': PR, 'head': new_head})
         self.assertEqual(_git(self.d6_root, 'rev-parse', 'HEAD'), new_head)
         self.assertEqual(self.recorded_heads, [new_head])
-        self.assertIn(['fetch', '--no-tags', 'origin', new_head], self.git_calls)
+        self.assertIn(
+            ['-c', 'gc.auto=0', '-c', 'maintenance.auto=0', 'fetch', '--no-tags', 'origin', new_head],
+            self.git_calls,
+        )
         self.assertIn(['merge', '--ff-only', new_head], self.git_calls)
         self.assertFalse(any(call and call[0] == 'push' for call in self.git_calls))
 
@@ -300,7 +303,7 @@ class PublishAdoptMainMergeTests(unittest.TestCase):
         self.assertEqual(result, {'pr': PR, 'head': self.local_head})
         self.assertEqual(_git(self.d6_root, 'rev-parse', 'HEAD'), self.local_head)
         self.assertEqual(self.recorded_heads, [])
-        self.assertFalse(any(call and call[0] in ('fetch', 'merge', 'push')
+        self.assertFalse(any(call and (call[0] in ('fetch', 'merge', 'push') or 'fetch' in call)
                              for call in self.git_calls))
 
 

@@ -57,25 +57,48 @@ _HEX40 = re.compile(r'[0-9a-f]{40}')
 
 _REMOTE_GIT_COMMANDS = frozenset(('push', 'fetch', 'pull', 'ls-remote', 'clone'))
 _PUSH_IDENTITY_MARKER = b'llmtool: GITHUB_AI_IDENTITY_REFUSED'
+_FETCH_NO_AUTO_GC_OPTS = ('-c', 'gc.auto=0', '-c', 'maintenance.auto=0')
+
+
+def _fetch_args(*args):
+    """Build git fetch argv with automatic gc and maintenance disabled per-command."""
+    return [*_FETCH_NO_AUTO_GC_OPTS, 'fetch', *args]
+
+
+def _git_subcommand(args):
+    """Return the git subcommand name from args, skipping leading -c options."""
+    if type(args) not in (list, tuple):
+        return None
+    index = 0
+    while index < len(args):
+        item = args[index]
+        if item == '-c':
+            index += 2
+        elif type(item) is str and item.startswith('-c'):
+            index += 1
+        else:
+            return item
+    return None
 
 
 def _publish_run_git(root, args):
     cmd = ['git', *args]
-    if args and args[0] in _REMOTE_GIT_COMMANDS:
+    subcommand = _git_subcommand(args)
+    if subcommand in _REMOTE_GIT_COMMANDS:
         try:
             env = verified_ai_env()
         except AiIdentityError as exc:
             print(f'llmtool: GITHUB_AI_IDENTITY_REFUSED {exc.code}', file=sys.stderr)
             # #3318: a push refused for identity carries a fixed marker (never the
             # exception text) so _publish_push_cause reports AUTHENTICATION.
-            marker = _PUSH_IDENTITY_MARKER if args[0] == 'push' else b''
+            marker = _PUSH_IDENTITY_MARKER if subcommand == 'push' else b''
             return subprocess.CompletedProcess(cmd, 2, stdout=b'', stderr=marker)
         # #3318: only a push keeps its stderr, and only so _publish_push_cause can
         # match fixed patterns. The text stays in this result object: it is never
         # stored, printed or reported.
         return subprocess.run(cmd, cwd=root, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE if args[0] == 'push' else subprocess.DEVNULL,
+                              stderr=subprocess.PIPE if subcommand == 'push' else subprocess.DEVNULL,
                               check=False, timeout=30, env=env)
     return subprocess.run(cmd, cwd=root, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -3953,7 +3976,7 @@ def _adopt_remote_main_merge(git_runner, root, d6, changed, local_head, remote_h
             type(remote_head) is not str or _HEX40.fullmatch(remote_head) is None):
         return False
     try:
-        fetched = git_runner(root, ['fetch', '--no-tags', 'origin', remote_head])
+        fetched = git_runner(root, _fetch_args('--no-tags', 'origin', remote_head))
         if getattr(fetched, 'returncode', 1) != 0:
             return False
         present = git_runner(root, ['cat-file', '-e', f'{remote_head}^{{commit}}'])
@@ -6531,8 +6554,8 @@ def _integration_delta_verified(root, reviewed_head, integration_head, merge_sha
 
         trusted = anchor()
         if trusted is None:
-            _publish_command(run, root, ['fetch', 'origin', 'main',
-                                         f'refs/pull/{number}/head'])
+            _publish_command(run, root, _fetch_args('origin', 'main',
+                                                     f'refs/pull/{number}/head'))
             trusted = anchor()
             if trusted is None:
                 return False
@@ -6594,8 +6617,8 @@ def _train_member_merged(train, task_id, number, head, integration, integration_
             return True
 
         if not present():
-            _publish_command(run, root, ['fetch', 'origin', 'main',
-                                         f'refs/pull/{integration_pr}/head'])
+            _publish_command(run, root, _fetch_args('origin', 'main',
+                                                     f'refs/pull/{integration_pr}/head'))
             if not present():
                 return False
         # A graft file could rewrite the parents read below.
@@ -6959,7 +6982,7 @@ def _fast_forward_steps(root, run):
     if len(listed) != 2 or listed[1] != _FF_MAIN_REF or not _HEX40.fullmatch(listed[0]):
         raise _FastForwardRefused('FETCH_FAILED')
     target = listed[0]
-    _ff_git(run, root, ['fetch', '--no-tags', 'origin', _FF_MAIN_REF], 'FETCH_FAILED')
+    _ff_git(run, root, _fetch_args('--no-tags', 'origin', _FF_MAIN_REF), 'FETCH_FAILED')
     _ff_git(run, root, ['cat-file', '-e', f'{target}^{{commit}}'], 'FETCH_FAILED')
 
     if not _ff_head_on_main(run, root):
@@ -7402,10 +7425,11 @@ def _plan_runner(runner, *, gh):
         if gh:
             allowed = list(args[:2]) in _PLAN_GH_READS
         else:
-            allowed = bool(args) and args[0] in _PLAN_GIT_READS
+            subcommand = _git_subcommand(args)
+            allowed = subcommand in _PLAN_GIT_READS
         if not allowed:
             raise _PlanStop(PLAN_REQUIRES_GIT_FETCH
-                            if not gh and list(args[:1]) == ['fetch'] else
+                            if not gh and subcommand == 'fetch' else
                             PLAN_ACTION_BLOCKED)
         return runner(root, args, *rest, **kwargs)
     return run
