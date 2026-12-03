@@ -57,6 +57,10 @@ from . import skill_manifest
 from . import source_freshness
 from . import start_failure
 from .task_update_branch import run_task_update_branch  # noqa: F401  (#3215 CLI handler)
+from .supersede_closure import (  # noqa: F401  (#3364 CLI handler and limits)
+    DEFAULT_CAP as SUPERSEDE_CLOSURE_DEFAULT_CAP,
+    MAX_CAP as SUPERSEDE_CLOSURE_MAX_CAP,
+    run_task_supersede_closure)
 from . import trust
 from .developer_routes import (AgyRoute, ClaudeRoute, GwAgentRoute, RouteError, capture_snapshot,
                                UnsupportedBoundary, check_route_model, for_platform,
@@ -1001,6 +1005,23 @@ def add_task_submission_parsers(actions):
     merge_closure.add_argument('task_id', metavar='ID', help='existing durable merged Task ID')
     merge_closure.add_argument('--pm-session', required=True,
                                help='native PM session UUID (or stored pm- session ID)')
+    # #3364: PM command that ends the Tasks of a PR closed without merge once their
+    # work was replaced. A dry run unless --execute is given.
+    supersede_closure = actions.add_parser(
+        'supersede-closure',
+        help=('End the Tasks of a PR closed without merge whose work was replaced; '
+              'a dry run unless --execute is given (PM only)'))
+    supersede_closure.add_argument(
+        '--pm-session',
+        help=('caller PM session (native UUID or pm- ID); default: '
+              'CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID'))
+    supersede_closure.add_argument(
+        '--execute', action='store_true', default=False,
+        help='end the selected Tasks; without it nothing is written')
+    supersede_closure.add_argument(
+        '--max-tasks', type=int, default=SUPERSEDE_CLOSURE_DEFAULT_CAP,
+        help=(f'lower the per-run cap of Tasks ended (1-{SUPERSEDE_CLOSURE_MAX_CAP}, '
+              f'default {SUPERSEDE_CLOSURE_DEFAULT_CAP})'))
     submit =actions.add_parser('submit', help='Submit a development request to an explicit PM provider profile')
     submit.add_argument('--provider', required=True, help='configured PM provider profile; no implicit default')
     submit.add_argument('--issue', type=int,
