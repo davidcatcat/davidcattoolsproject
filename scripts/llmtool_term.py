@@ -45,7 +45,7 @@ LOCK_NAME = "host.lock"
 SCROLLBACK_BYTES = 2 << 20          # kept per session for a page that attaches again
 MAX_SESSIONS = 16
 TITLE_MAX = 40
-FRAME_MAX = 1 << 20
+FRAME_MAX = 4 << 20                  # the replay of SCROLLBACK_BYTES fits in one frame
 REQUEST_MAX = 4096
 SEND_TIMEOUT = 5.0                   # a page that stops reading is dropped, the shell keeps running
 

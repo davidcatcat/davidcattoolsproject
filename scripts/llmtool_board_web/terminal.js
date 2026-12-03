@@ -11,6 +11,9 @@
   var tabs = {};          // id -> {info, tab, pane, term, fit, ws, retry, closing, note}
   var order = [];
   var active = null;
+  var grid = false;       // 並排: all terminals at once
+  try { grid = localStorage.getItem("llmtool-term-layout") === "grid"; } catch (e) { grid = false; }
+  var layoutBtn = document.getElementById("layout");
   var encoder = new TextEncoder();
   var dark = true;
   try { dark = localStorage.getItem("llmtool-board-theme") !== "light"; } catch (e) { dark = true; }
@@ -49,7 +52,14 @@
     tabsEl.appendChild(t.tab);
 
     t.pane = el("div", "pane");
-    t.pane.hidden = true;
+    t.pane.hidden = !grid;
+    t.head = el("div", "pane-head", info.title);
+    t.head.title = "雙擊：只看這個";
+    t.body = el("div", "pane-body");
+    t.pane.appendChild(t.head);
+    t.pane.appendChild(t.body);
+    t.pane.addEventListener("mousedown", function () { if (grid && active !== info.id) show(info.id); });
+    t.head.addEventListener("dblclick", function () { setGrid(false); show(info.id); });
     panesEl.appendChild(t.pane);
     t.term = new window.Terminal({
       allowProposedApi: true,          // the Unicode 11 width table
@@ -65,7 +75,7 @@
     t.term.loadAddon(t.fit);
     t.term.loadAddon(new window.Unicode11Addon.Unicode11Addon());
     t.term.unicode.activeVersion = "11";
-    t.term.open(t.pane);
+    t.term.open(t.body);
     t.term.onData(function (d) { send(t, encoder.encode(d)); });
     t.term.onBinary(function (d) {
       var b = new Uint8Array(d.length);
@@ -79,6 +89,7 @@
     t.term.onTitleChange(function (title) { t.tab.title = title + "（雙擊改名）"; });
     tabs[info.id] = t;
     order.push(info.id);
+    relayout();
     if (info.alive === false) ended(t, info.exit_code);
     else connect(t);
     return t;
@@ -141,13 +152,15 @@
     if (!t) return;
     active = id;
     order.forEach(function (k) {
-      tabs[k].pane.hidden = k !== id;
+      tabs[k].pane.hidden = !grid && k !== id;
+      tabs[k].pane.classList.toggle("on", k === id);
       tabs[k].tab.classList.toggle("on", k === id);
       tabs[k].tab.setAttribute("aria-selected", k === id ? "true" : "false");
     });
     try { localStorage.setItem("llmtool-term-active", id); } catch (e) { /* none */ }
     requestAnimationFrame(function () {
-      try { t.fit.fit(); } catch (e) { /* none */ }
+      if (grid) fitAll();
+      else { try { t.fit.fit(); } catch (e) { /* none */ } }
       t.term.focus();
     });
   }
@@ -162,6 +175,7 @@
     t.pane.remove();
     delete tabs[id];
     order = order.filter(function (k) { return k !== id; });
+    relayout();
     if (active === id) { active = null; if (order.length) show(order[order.length - 1]); }
     emptyEl.hidden = order.length > 0;
   }
@@ -183,7 +197,11 @@
     var title = window.prompt("終端名稱", t.info.title);
     if (title === null || !title.trim()) return;
     call("term-rename", { id: id, title: title }).then(function (a) {
-      if (a.ok) { t.info.title = title.trim().slice(0, 40); t.name.textContent = t.info.title; }
+      if (a.ok) {
+        t.info.title = title.trim().slice(0, 40);
+        t.name.textContent = t.info.title;
+        t.head.textContent = t.info.title;
+      }
     });
   }
 
@@ -204,7 +222,11 @@
           seen[info.id] = true;
           var t = tabs[info.id];
           if (!t) { makeTab(info); return; }
-          if (t.info.title !== info.title) { t.info.title = info.title; t.name.textContent = info.title; }
+          if (t.info.title !== info.title) {
+            t.info.title = info.title;
+            t.name.textContent = info.title;
+            t.head.textContent = info.title;
+          }
           if (info.alive === false && !t.tab.classList.contains("ended")) ended(t, info.exit_code);
         });
         order.slice().forEach(function (id) { if (!seen[id]) removeTab(id); });
@@ -219,14 +241,42 @@
       }).catch(function () { setStatus("連不到白板服務"); });
   }
 
-  document.getElementById("new-tab").addEventListener("click", newTab);
-  window.addEventListener("resize", function () {
-    if (active && tabs[active]) { try { tabs[active].fit.fit(); } catch (e) { /* none */ } }
-  });
-  if (window.ResizeObserver) {
-    new ResizeObserver(function () {
-      if (active && tabs[active]) { try { tabs[active].fit.fit(); } catch (e) { /* none */ } }
-    }).observe(panesEl);
+  // ---- layout: 分頁 (one at a time) or 並排 (all at once in a grid) ---------
+  function fitAll() {
+    order.forEach(function (k) { try { tabs[k].fit.fit(); } catch (e) { /* none */ } });
   }
+  function refit() {
+    if (grid) fitAll();
+    else if (active && tabs[active]) { try { tabs[active].fit.fit(); } catch (e) { /* none */ } }
+  }
+  function relayout() {
+    var n = order.length;
+    panesEl.classList.toggle("grid", grid);
+    if (grid && n) {
+      var cols = Math.ceil(Math.sqrt(n));
+      var rows = Math.ceil(n / cols);
+      panesEl.style.gridTemplateColumns = "repeat(" + cols + ", minmax(0, 1fr))";
+      panesEl.style.gridTemplateRows = "repeat(" + rows + ", minmax(0, 1fr))";
+    } else {
+      panesEl.style.gridTemplateColumns = "";
+      panesEl.style.gridTemplateRows = "";
+    }
+    order.forEach(function (k) { tabs[k].pane.hidden = !grid && k !== active; });
+    layoutBtn.textContent = grid ? "分頁" : "並排";
+    layoutBtn.title = grid ? "改回一次看一個（分頁）" : "把所有終端並排在同一頁";
+    requestAnimationFrame(refit);
+  }
+  function setGrid(on) {
+    grid = on;
+    try { localStorage.setItem("llmtool-term-layout", on ? "grid" : "tabs"); } catch (e) { /* none */ }
+    relayout();
+    if (active && tabs[active]) tabs[active].term.focus();
+  }
+  layoutBtn.addEventListener("click", function () { setGrid(!grid); });
+
+  document.getElementById("new-tab").addEventListener("click", newTab);
+  window.addEventListener("resize", refit);
+  if (window.ResizeObserver) new ResizeObserver(refit).observe(panesEl);
+  relayout();
   sync(true).then(function () { setInterval(function () { sync(false); }, 5000); });
 })();
