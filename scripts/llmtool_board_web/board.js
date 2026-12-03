@@ -53,6 +53,27 @@
   }
 
   // ---- columns -----------------------------------------------------------
+  // Folding only hides cards on this page; nothing is changed.
+  function addFold(col, head, c) {
+    var fold = el("button", "fold");
+    fold.type = "button";
+    var key = "llmtool-board-" + c.key + "-folded";
+    var folded = false;
+    function setFold(on) {
+      col.classList.toggle("folded", on);
+      fold.textContent = on ? "▸" : "▾";
+      fold.title = (on ? "展開" : "折疊") + c.title;
+      fold.setAttribute("aria-expanded", on ? "false" : "true");
+    }
+    try { folded = localStorage.getItem(key) === "1"; } catch (e) { folded = false; }
+    setFold(folded);
+    fold.addEventListener("click", function () {
+      folded = !folded;
+      setFold(folded);
+      try { localStorage.setItem(key, folded ? "1" : "0"); } catch (e) { /* none */ }
+    });
+    head.insertBefore(fold, head.firstChild);
+  }
   function buildColumns(columns) {
     columns.forEach(function (c) {
       var col = el("section", "col");
@@ -60,26 +81,7 @@
       head.appendChild(el("span", null, c.title));
       var count = el("span", "count", "0");
       head.appendChild(count);
-      if (c.key === "done") {
-        // Folding only hides finished cards on this page; nothing is changed.
-        var fold = el("button", "fold");
-        fold.type = "button";
-        var setFold = function (on) {
-          col.classList.toggle("folded", on);
-          fold.textContent = on ? "▸" : "▾";
-          fold.title = on ? "展開已完成" : "折疊已完成";
-          fold.setAttribute("aria-expanded", on ? "false" : "true");
-        };
-        var folded = false;
-        try { folded = localStorage.getItem("llmtool-board-done-folded") === "1"; } catch (e) { folded = false; }
-        setFold(folded);
-        fold.addEventListener("click", function () {
-          folded = !folded;
-          setFold(folded);
-          try { localStorage.setItem("llmtool-board-done-folded", folded ? "1" : "0"); } catch (e) { /* none */ }
-        });
-        head.insertBefore(fold, head.firstChild);
-      }
+      if (c.key === "done" || c.key === "issues") addFold(col, head, c);
       var list = el("div", "col-cards");
       col.appendChild(head);
       col.appendChild(list);
@@ -117,6 +119,17 @@
   function fill(node, c) {
     node.textContent = "";
     node.dataset.col = c.column;
+    if (c.kind === "issue") {
+      var itop = el("div", "top");
+      itop.appendChild(el("span", "id", "Issue " + c.short));
+      node.appendChild(itop);
+      node.appendChild(el("div", "title", c.title));
+      var ichips = el("div", "chips");
+      ichips.appendChild(chip("已開 " + dur(c.waiting_seconds)));
+      node.appendChild(ichips);
+      node.title = "GitHub 上開啟中、還沒有任務在做的 Issue";
+      return;
+    }
     var top = el("div", "top");
     top.appendChild(el("span", "id", c.short));
     if (c.issue) top.appendChild(el("span", null, "#" + c.issue));
@@ -295,6 +308,19 @@
     box.appendChild(el("h2", null, c.title));
     var kv = el("div", "kv");
     function row(k, v) { kv.appendChild(el("div", null, k)); kv.appendChild(el("div", null, v)); }
+    if (c.kind === "issue") {
+      row("欄位", "待建任務");
+      row("Issue", c.short);
+      row("開啟時間", clock(c.started) + "（" + dur(c.waiting_seconds) + " 前）");
+      row("狀態", "GitHub 上開啟中；白板上沒有進行中的任務在做它");
+      box.appendChild(kv);
+      var link = el("a", null, "在 GitHub 開啟 " + c.short);
+      link.href = "https://github.com/davidcatcat/davidcattoolsproject/issues/" + c.issue;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      box.appendChild(link);
+      return;
+    }
     var col = (data.columns.filter(function (x) { return x.key === c.column; })[0] || { title: "阻塞" }).title;
     row("欄位", col);
     row("下一步", c.step_text + "（" + c.step + "）");
@@ -353,6 +379,8 @@
       foot.textContent = "資料來源：llmtool TaskStore 真實紀錄＋本機程序表（唯讀）。顯示 " +
         d.active_hours + " 小時內有活動的工作、" + d.done_hours + " 小時內合併到 main 的工作；" +
         "結案、放棄或已拆分的 " + (d.counts.ended || 0) + " 件不顯示；" +
+        "PR 已關閉、等 llmtool 結案的 " + (d.counts.pr_closed || 0) + " 件不顯示；" +
+        (d.counts.issues_unlisted ? "另有 " + d.counts.issues_unlisted + " 張較舊 Issue 未列出；" : "") +
         "較舊未結案 " + d.counts.hidden_old + " 件未顯示。";
     }).catch(function () {
       if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }

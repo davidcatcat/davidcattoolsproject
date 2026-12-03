@@ -48,13 +48,15 @@ button { cursor: pointer; }
 .col.folded .col-cards { display: none; }
 .count.bump { animation: bump .6s ease-out; }
 @keyframes bump { 0% { transform: scale(1.5); color: var(--green); } 100% { transform: none; } }
-.col-cards { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; min-height: 40px; padding: 1px; }
+.col-cards { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; overflow-x: hidden; min-height: 40px; padding: 1px; }
 .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
 .dot.red { background: var(--red); }
 .card { background: var(--card); border-radius: 8px; box-shadow: var(--shadow); padding: 8px 10px;
   cursor: pointer; border-left: 4px solid var(--grey); position: relative; will-change: transform;
   transition: box-shadow .2s, border-color .4s, background .4s; }
 .card:hover { box-shadow: 0 4px 10px rgba(9,30,66,.25); }
+.card[data-col=issues] { border-left-color: var(--line); border-left-style: dashed; }
+.card[data-col=issues] .title { -webkit-line-clamp: 2; font-weight: 400; }
 .card[data-col=queued] { border-left-color: var(--grey); }
 .card[data-col=developing] { border-left-color: var(--blue); }
 .card[data-col=testing] { border-left-color: var(--teal); }
@@ -70,7 +72,8 @@ button { cursor: pointer; }
 .card .step { font-size: 11px; color: var(--muted); margin-bottom: 6px; }
 .card[data-col=blocked] .step { color: var(--red); font-weight: 600; }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.chip { background: var(--chip); border-radius: 4px; padding: 0 5px; font-size: 11px; white-space: nowrap; }
+.chip { background: var(--chip); border-radius: 4px; padding: 0 5px; font-size: 11px; white-space: nowrap;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .chip.route { color: #fff; background: var(--grey); }
 .chip.route.claude { background: #c2703d; } .chip.route.agy { background: #3a7bd5; }
 .chip.route.opencode { background: #2b9a77; } .chip.route.gw-agent { background: #8a63c9; }

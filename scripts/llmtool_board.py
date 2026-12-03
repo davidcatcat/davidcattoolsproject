@@ -44,6 +44,7 @@ SCHEMA_VERSION = 1
 
 # Columns in board order. "blocked" is drawn as its own lane.
 COLUMNS = (
+    ("issues", "待建任務"),   # open Issues no unfinished card works on (GitHub)
     ("queued", "待派工"),
     ("developing", "開發中"),
     ("testing", "測試中"),
@@ -674,26 +675,46 @@ class CiSource:
     """Reads open PRs' checks on its own thread, so the board never waits on
     GitHub. ``badges`` is None until the first read and after a failed one."""
 
-    def __init__(self, read=None, interval: float = CI_REFRESH):
+    def __init__(self, read=None, interval: float = CI_REFRESH, read_extra=None):
         self.read = read or self._read
+        self.read_extra = read_extra or self._read_extra
         self.interval = interval
         self.github = None
         self.badges: dict | None = None
+        self.closed_prs: set | None = None   # closed, not merged
+        self.issues: list | None = None
+        self.issue_total = 0
         self.problem = ""
 
-    def _read(self):
+    def _graphql(self, query: str):
         if self.github is None:
             self.github = monitor.GitHubSource(monitor.DEFAULT_GITHUB_REPO)
         owner, name = monitor.DEFAULT_GITHUB_REPO.split("/", 1)
-        return monitor.pr_head_checks(
-            self.github._graphql(monitor.PR_CHECKS_QUERY, owner=owner, name=name))
+        return self.github._graphql(query, owner=owner, name=name)
+
+    def _read_extra(self):
+        return github_extra(self._graphql(GITHUB_EXTRA_QUERY))
+
+    def _read(self):
+        return monitor.pr_head_checks(self._graphql(monitor.PR_CHECKS_QUERY))
 
     def refresh(self) -> None:
+        problems = []
         try:
-            self.badges, self.problem = ci_badges(self.read()), ""
+            self.badges = ci_badges(self.read())
         except Exception as exc:
             self.badges = None
-            self.problem = f"GITHUB_CI_UNAVAILABLE ({type(exc).__name__})：CI 標記暫不顯示"
+            problems.append(f"GITHUB_CI_UNAVAILABLE ({type(exc).__name__})：CI 標記暫不顯示")
+        try:
+            self.closed_prs, self.issues, self.issue_total = self.read_extra()
+        except Exception as exc:
+            self.closed_prs, self.issues, self.issue_total = None, None, 0
+            problems.append(f"GITHUB_ISSUES_UNAVAILABLE ({type(exc).__name__})："
+                            "待建任務與已關閉 PR 暫不判斷")
+        self.problem = "；".join(problems)
+
+    def snapshot(self) -> tuple:
+        return (self.badges, self.closed_prs, self.issues, self.issue_total)
 
     def run_forever(self, stop: threading.Event) -> None:
         while not stop.is_set():
@@ -701,11 +722,97 @@ class CiSource:
             stop.wait(self.interval)
 
 
+GITHUB_EXTRA_QUERY = """
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: CLOSED, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number }
+    }
+    issues(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
+      totalCount
+      nodes { number title createdAt }
+    }
+  }
+}
+""".strip()
+ISSUE_TITLE_MAX = 120
+PROJECT_NAME = monitor.DEFAULT_GITHUB_REPO.split("/", 1)[1]
+
+
+def github_extra(payload) -> tuple[set, list, int]:
+    """(closed-not-merged PR numbers, open Issues, open Issue total) from one
+    GITHUB_EXTRA_QUERY answer. Issues are {"number", "title", "created"};
+    titles pass the monitor's redaction. Raises ValueError on any other shape."""
+    if type(payload) is not dict or payload.get("errors"):
+        raise ValueError("GraphQL answer")
+    data = payload.get("data")
+    repository = data.get("repository") if type(data) is dict else None
+    if type(repository) is not dict:
+        raise ValueError("GraphQL repository")
+    pulls = repository.get("pullRequests")
+    nodes = pulls.get("nodes") if type(pulls) is dict else None
+    if type(nodes) is not list:
+        raise ValueError("GraphQL pull requests")
+    closed = {n["number"] for n in nodes if type(n) is dict and type(n.get("number")) is int}
+    issues_block = repository.get("issues")
+    items = issues_block.get("nodes") if type(issues_block) is dict else None
+    total = issues_block.get("totalCount") if type(issues_block) is dict else None
+    if type(items) is not list or type(total) is not int:
+        raise ValueError("GraphQL issues")
+    issues = []
+    for item in items:
+        if type(item) is not dict or type(item.get("number")) is not int:
+            continue
+        issues.append({"number": item["number"], "title": _text(item.get("title"), ISSUE_TITLE_MAX),
+                       "created": _ts(item.get("createdAt"))})
+    return closed, issues, total
+
+
 def attach_ci(cards: list, badges: dict | None) -> None:
     """Give every unfinished card with an open PR its CI chip data."""
     for card in cards:
         if badges is not None and card.get("column") != "done" and card.get("pr") in badges:
             card["ci"] = badges[card["pr"]]
+
+
+def apply_github(cards: list, counts: dict, closed_prs: set | None, issues: list | None,
+                 issue_total: int, now: float) -> list:
+    """Owner 2026-12-03: an unfinished card whose PR GitHub shows closed (not
+    merged) leaves the board and is only counted; open Issues that no
+    unfinished card works on fill 待建任務. Unknown GitHub data changes nothing."""
+    out = []
+    closed_count = 0
+    for card in cards:
+        if (closed_prs is not None and card.get("column") != "done"
+                and card.get("pr") in closed_prs):
+            counts[card["column"]] = counts.get(card["column"], 0) - 1
+            closed_count += 1
+            continue
+        out.append(card)
+    counts["pr_closed"] = closed_count
+    if issues is None:
+        counts["issues_unlisted"] = 0
+        return out
+    working = {card.get("issue") for card in out if card.get("column") != "done"}
+    issue_cards = []
+    for issue in issues:
+        number = issue["number"]
+        if number in working:
+            continue
+        created = issue.get("created")
+        issue_cards.append({
+            "id": f"issue-{number}", "short": f"#{number}", "kind": "issue",
+            "column": "issues", "step": "ISSUE_OPEN", "step_text": "Issue 開啟中，尚無任務",
+            "blocked": False, "title": issue.get("title") or "", "goal": "", "issue": number,
+            "pr": None, "route": "", "model": "", "repairs": 0, "verdict": "",
+            "project": PROJECT_NAME, "line": "", "started": created,
+            "work_seconds": (max(0, now - created) if created else None), "dev_seconds": None,
+            "last": created, "waiting_seconds": (max(0, now - created) if created else None),
+            "running": "", "tasks": 0, "events": [],
+        })
+    counts["issues"] = len(issue_cards)
+    counts["issues_unlisted"] = max(0, issue_total - len(issues))
+    return issue_cards + out
 
 
 # ---------------------------------------------------------------------------
@@ -742,12 +849,14 @@ class Board:
         except Exception as exc:
             live = {}
             problems.append(f"PROCESS_TABLE_UNAVAILABLE ({type(exc).__name__})")
-        badges = self.ci.badges if self.ci is not None else None
+        badges, closed_prs, issues, issue_total = (
+            self.ci.snapshot() if self.ci is not None else (None, None, None, 0))
         if self.ci is not None and self.ci.problem:
             problems.append(self.ci.problem)
         store_changed = self.scan.changed(now)
         inputs = (tuple(sorted(live.items())), tuple(problems),
-                  json.dumps(badges, sort_keys=True))
+                  json.dumps([badges, sorted(closed_prs or ()), issues, issue_total],
+                             sort_keys=True, default=str))
         if (not store_changed and inputs == self.inputs and now - self.built_at < 30
                 and self.built_at):
             return self.get_bytes()
@@ -760,6 +869,7 @@ class Board:
         cards, counts = build_cards(summaries, live, now, active_hours=self.active_hours,
                                     done_hours=self.done_hours, step_of=self.scan.step)
         attach_ci(cards, badges)
+        cards = apply_github(cards, counts, closed_prs, issues, issue_total, now)
         payload = {
             "schema_version": SCHEMA_VERSION,
             "generated_at": datetime.fromtimestamp(now, timezone.utc).strftime(
@@ -826,6 +936,7 @@ def render_text(payload: dict, *, with_done: bool = False) -> str:
     order = [BLOCKED] + [key for key, _ in COLUMNS]
     lines.append(" · ".join(f"{titles[key]} {counts.get(key, 0)}" for key in order)
                  + f" · 結案或放棄（不顯示）{counts.get('ended', 0)}"
+                 + f" · PR 已關閉、待結案（不顯示）{counts.get('pr_closed', 0)}"
                  + f" · 未顯示的舊工作 {counts.get('hidden_old', 0)}")
     for problem in payload.get("problems") or []:
         lines.append(f"問題：{problem}")
@@ -839,6 +950,11 @@ def render_text(payload: dict, *, with_done: bool = False) -> str:
         lines.append("")
         lines.append(f"[{titles[key]}]")
         for card in shown:
+            if card.get("kind") == "issue":
+                title = str(card.get("title") or "")
+                lines.append(f"  {card.get('short')}  已開 {_span(card.get('waiting_seconds'))}  "
+                             + (title if len(title) <= 60 else title[:59] + "…"))
+                continue
             parts = [str(card.get("short") or UNKNOWN), str(card.get("step") or UNKNOWN)]
             if key == BLOCKED:
                 parts.append(f"已等 {_span(card.get('waiting_seconds'))}")
