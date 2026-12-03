@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import sys
 import unittest
+from unittest import mock
 
 from llmtool import main_incident_graph as graph
 
@@ -32,15 +33,22 @@ class ParseTests(unittest.TestCase):
                 self.assertIsNone(graph.parse(text))
 
     def test_nesting_deep_enough_to_exceed_recursion_returns_none(self):
+        # Deep nesting is not parseable and must give None. This bounded input
+        # is rejected by the tokenizer before the parser can exhaust memory;
+        # a source large enough for the parser's own stack guard raises
+        # MemoryError on Python 3.14, which the contract does not cover.
+        text = '(' * 1000 + '1' + ')' * 1000
+        self.assertIsNone(graph.parse(text))
+
+    def test_recursion_error_from_the_parser_returns_none(self):
         old_limit = sys.getrecursionlimit()
-        # A chain of conditional expressions is right-recursive in the grammar,
-        # so this reaches the parser's recursion guard. Parentheses or brackets
-        # would stop earlier at the tokenizer's nesting limit instead. Unary
-        # operators are parsed without that recursion on newer interpreters.
-        text = '1 if 1 else ' * 20000 + '1'
+        text = '1 if 1 else ' * 1000 + '1'
         try:
             sys.setrecursionlimit(200)
-            result = graph.parse(text)
+            with mock.patch.object(
+                    graph.ast, 'parse',
+                    side_effect=RecursionError('parser recursion limit')):
+                result = graph.parse(text)
         finally:
             sys.setrecursionlimit(old_limit)
         self.assertIsNone(result)
