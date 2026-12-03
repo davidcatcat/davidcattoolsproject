@@ -1648,6 +1648,9 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
     if action == 'PUBLISH':
         # The repair answered but the head did not move: nothing to publish.
         return 'REPAIR_RESULT_NOT_PUBLISHED', ['REPAIR_RESULT_NOT_PUBLISHED'], None
+    if action == TEST_REPAIR_NO_CHANGE_STOP:
+        # #3268: a no-change answer to a test repair is not retried.
+        return action, [action], None
     retry_claim_id = None
     shard_job_ids = None
     fetch_log = _read_ci_job_log if job_log_fetch is None else job_log_fetch
@@ -3853,6 +3856,69 @@ def _review_refusal_rerun(record, claim, d6, pr, store, github_get):
     return max(versions, default=0) + 1, None
 
 
+# #3253: a formal review version runs 1 to 90; 91 and up belong to security and ruling claims.
+FORMAL_REVIEW_MAX_VERSION = 90
+REVIEW_VERSION_RANGE_EXHAUSTED = 'REVIEW_VERSION_RANGE_EXHAUSTED'
+
+
+def _older_attempt_may_be_live(item):
+    """#3253 F1: True when another claim on the head may still have a running reviewer.
+
+    COMPLETED has ended. An UNKNOWN claim has ended only when it carries neither
+    a native session id nor a bind failure (the session may live on after a bind
+    failure). Any other state, or a non-dict claim, is doubt and counts as live.
+    """
+    if type(item) is not dict:
+        return True
+    state = item.get('state')
+    if state == 'COMPLETED':
+        return False
+    if state == 'UNKNOWN':
+        return (item.get('native_session_id') is not None or
+                'bind_failure_reason' in item)
+    return True
+
+
+def _unknown_claim_next_dispatch(record, claim):
+    """#3253: name the next review dispatch for an UNKNOWN claim without a failure reason.
+
+    Return None when the claim does not qualify, so advance keeps its plain stop.
+    Otherwise return {'version': N} for the next free version on the same head, or
+    {'range_stop': True, 'version': N} when N is above the formal maximum. Nothing
+    is dispatched here.
+
+    A claim qualifies only when no reviewer attempt for the head may still be
+    running: it has no failure_reason, no bind failure (the session may live on),
+    no native session id, and no other claim on the head (ruling claims included)
+    may still be running: CLAIMED, DISPATCHED, or UNKNOWN with a native session id
+    or a bind failure.
+    """
+    if (type(claim) is not dict or claim.get('state') != 'UNKNOWN' or
+            'failure_reason' in claim or 'bind_failure_reason' in claim or
+            claim.get('native_session_id') is not None or
+            claim.get('review_kind') == 'security' or
+            type(claim.get('pr')) is not int or
+            type(claim.get('head_sha')) is not str):
+        return None
+    pr, head = claim['pr'], claim['head_sha']
+    versions = []
+    for item in _claims(record):
+        if type(item) is not dict:
+            return None
+        if item.get('pr') != pr:
+            continue
+        version = item.get('version')
+        if type(version) is int and not isinstance(version, bool):
+            versions.append(version)
+        if (item is not claim and item.get('head_sha') == head and
+                _older_attempt_may_be_live(item)):
+            return None
+    next_version = max(versions, default=0) + 1
+    if next_version > FORMAL_REVIEW_MAX_VERSION:
+        return {'range_stop': True, 'version': next_version}
+    return {'version': next_version}
+
+
 def _may_be_review_verdict(body, head, version):
     """Treat anything shaped like a verdict for this head and version as posted."""
     if head not in body or not any(mark in body for mark in (
@@ -4024,8 +4090,17 @@ def _run_remote_test(store, task_id, executor_task, head, ref, pr):
         return value if type(value) is dict else {}
 
 
+TEST_REPAIR_NO_CHANGE_STOP = 'TEST_REPAIR_NO_CHANGE_STOP'
+
+
 def _remote_fail_action(related, result_head):
-    """Return the repair action for an exact-head EC2 FAIL."""
+    """Return the repair action for an exact-head test failure.
+
+    #3268: a test repair (an '-ec2' or legacy EC2 claim) whose run ended
+    BLOCKED with no change is not retried automatically. A review-family
+    BLOCKED claim keeps the existing REPAIR_RETRY rule; the review repair path
+    is decided in decide().
+    """
     repairs = related.get('repair_claims', []) if type(related) is dict else []
     current_repair = next((item for item in reversed(repairs)
                            if type(item) is dict and item.get('head_sha') == result_head), None)
@@ -4033,7 +4108,14 @@ def _remote_fail_action(related, result_head):
         state = current_repair.get('repair_state')
         if state == 'START_FAILED':
             return 'DEVELOPER_START_FAILED'
-        if state in ('UNAVAILABLE', 'BLOCKED', 'OUTPUT_REJECTED'):
+        if state == 'BLOCKED':
+            # A review repair claim carries a verdict comment id; a test claim
+            # (new or legacy) carries none.
+            if (review_repair.ec2_claim_kind(current_repair) is None and
+                    current_repair.get('comment_id') is not None):
+                return 'REPAIR_RETRY'
+            return TEST_REPAIR_NO_CHANGE_STOP
+        if state in ('UNAVAILABLE', 'OUTPUT_REJECTED'):
             return 'REPAIR_RETRY'
         if state == 'RECOVERABLE_DIRECT':
             return 'REPAIR_REVIEW'
@@ -4132,6 +4214,22 @@ def derive_repair_state(repair_record):
             return 'BLOCKED'
         return 'UNKNOWN'
     return 'UNKNOWN'
+
+
+def derive_advance_repair_state(repair_record):
+    """Advance's reading of a repair Task: retry-start runs stop like a start failure.
+
+    #3258: `task retry-start` also admits a no-change quota stop and a status
+    failure that proves the run did no work (start_failure.retry_checks). Such
+    a repair is retryable by the same command as a start failure, so advance
+    stops at DEVELOPER_START_FAILED for it too. Every other caller keeps the
+    narrower derive_repair_state reading, which still admits only a start
+    failure (start_failure.record_checks).
+    """
+    if (type(repair_record) is dict and
+            start_failure.retry_checks(repair_record).start_failure):
+        return 'START_FAILED'
+    return derive_repair_state(repair_record)
 
 
 def unknown_repair_reason(repair_record, claim, d6, pr):
@@ -4358,7 +4456,7 @@ def _pr_docs_only(number, head, github_get):
 _EC2_DERIVED_STEPS = frozenset((
     'RUN_REMOTE_TEST', 'REPAIR_REVIEW', 'NEEDS_ATTENTION', 'WAITING_OWNER',
     'WAITING_REPAIR', 'REPAIR_RETRY', 'DEVELOPER_START_FAILED',
-    'REPAIR_OUTCOME_UNKNOWN'))
+    'REPAIR_OUTCOME_UNKNOWN', TEST_REPAIR_NO_CHANGE_STOP))
 
 
 def _remote_test_waiting_result(task_id, number, d6, remote_status):
@@ -6929,7 +7027,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         repair_record = None
         try:
             repair_record = store.get(claim['repair_task_id'])
-            repair_state = (derive_repair_state(repair_record)
+            repair_state = (derive_advance_repair_state(repair_record)
                             if type(repair_record) is dict else 'RECORD_UNAVAILABLE')
         except Exception:
             repair_state = 'RECORD_UNAVAILABLE'
@@ -7078,6 +7176,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     rerun_claim = None
     rerun_contract = None
     rerun_refusal_code = None
+    review_unknown_next = None
     if (step in ('REPAIR_REVIEW', 'REPAIR_RETRY', 'NEEDS_ATTENTION') and
             number is not None and
             _head_review_claim(record, number, d6['result_head']) is None):
@@ -7676,6 +7775,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         codes.append(step)
         result = _start_failed_repair(
             related, d6.get('result_head') if type(d6) is dict else None)
+    elif step == TEST_REPAIR_NO_CHANGE_STOP:
+        # #3268: stop for the PM. A no-change answer to a test repair is not
+        # retried automatically, so no new counted claim is made.
+        codes.append(step)
     elif step == 'WAITING_OWNER':
         remote_status, _, _ = _remote_test_status(record, d6)
         waiting_codes, result = _remote_test_waiting_result(
@@ -7699,6 +7802,20 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         failure = _failure_reason(claim.get('failure_reason')) if claim else None
         if failure is not None:
             codes.append(failure)
+        elif step == 'REVIEW_OUTCOME_UNKNOWN' and rerun_refusal_code is None:
+            # #3253: an UNKNOWN claim with no failure reason ended without a
+            # verdict; name the next free version. Naming runs nothing.
+            named = _unknown_claim_next_dispatch(record, claim)
+            if named is not None:
+                result = {'pr': claim.get('pr'), 'head_sha': claim.get('head_sha'),
+                          'after_version': claim.get('version'),
+                          'version': named['version']}
+                if named.get('range_stop'):
+                    codes.append(REVIEW_VERSION_RANGE_EXHAUSTED)
+                    review_unknown_next = REVIEW_VERSION_RANGE_EXHAUSTED
+                else:
+                    review_unknown_next = (
+                        f"DISPATCH_REVIEW version={named['version']}")
     elif step in ('WAITING_REPAIR', 'NEEDS_CWD', 'RUNTIME_NOT_ON_PATH',
                   'REVIEW_NO_CODE_FINDING'):
         codes.append(step)
@@ -7709,7 +7826,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         next_action = (VERDICT_NOT_POSTED_NEXT if _completed_codex_claim(stop_claim)
                        else 'resume the reviewer to post its verdict')
     else:
-        next_action = step
+        next_action = review_unknown_next if review_unknown_next is not None else step
     advance_result = {'task_id': task_id, 'step': step, 'result': result,
                       'next': next_action, 'codes': codes}
     if refusal_dict is not None:
