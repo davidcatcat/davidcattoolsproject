@@ -1,4 +1,7 @@
-"""#2124: do failing CI test modules overlap a PR's changes? Pure; not wired in yet.
+"""#2124: do failing CI test modules overlap a PR's changes? Pure.
+
+Called by ``task_advance._ci_failure_overlap_status`` and
+``hosted_ci_repair.failure_for_task``.
 
 A counted CI repair should start only when a failing test module relates to the
 PR. The caller gives module names (``test_x`` or ``.../test_x.py``), the PR's
