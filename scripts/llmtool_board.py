@@ -1330,6 +1330,8 @@ STATIC = {
     "board.css": "text/css; charset=utf-8",
     "terminal.js": "text/javascript; charset=utf-8",
     "terminal.css": "text/css; charset=utf-8",
+    "office.js": "text/javascript; charset=utf-8",
+    "office.css": "text/css; charset=utf-8",
 }
 # The monitor's policy, except that a page of this same server may frame the board.
 BOARD_CSP = ("default-src 'none'; frame-ancestors 'self'; form-action 'none'; "
@@ -1421,6 +1423,9 @@ class BoardRequestHandler(monitor.StateRequestHandler):
             # The Terminal page shows the board in a same-origin frame, so
             # switching pages never unloads the terminals (#3416).
             self._send_page("board.html", BOARD_CSP, send_body)
+        elif name == "office":
+            # The same read-only data drawn as an office (#3286); it reads board.json.
+            self._send_page("office.html", BOARD_CSP, send_body)
         elif name == "board.json":
             self._send_reply(200, self.server.get_bytes(), "application/json",
                              send_body=send_body)
