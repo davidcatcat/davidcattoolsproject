@@ -463,13 +463,42 @@ _QUOTA_BASIS_KEYS = frozenset(('worker_key', 'status', 'observation', 'unknown_r
 QUOTA_BASIS_OBSERVATION_KEYS = frozenset((
     'observed_at', 'fresh_until', 'source', 'evidence_sha256'))
 QUOTA_BASIS_UNKNOWN_REASON = 'QUOTA_GATE_READ_UNAVAILABLE'
+# #3000: metadata-only outside-read observation of a Claude Developer run,
+# bounded exactly as the Claude route bounds it (developer_routes/claude.py).
+_DEVELOPER_OUTSIDE_READS_FIELDS = frozenset(('outside_reads',))
+MAX_OUTSIDE_READ_TARGETS = 64
+MAX_OUTSIDE_READ_TARGET_CHARS = 256
+MAX_OUTSIDE_READ_COUNT = 1_000_000
 _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HANDOFF_HISTORY)) |
                               _DEVELOPER_DATA_CLASS_FIELDS | _DEVELOPER_NO_CHANGES_FIELDS |
                               _DEVELOPER_CLAUDE_FAILURE_EVIDENCE_FIELDS |
                               _DEVELOPER_STDERR_FIELDS | _DEVELOPER_ERROR_CAUSE_FIELDS |
                               _DEVELOPER_MODEL_PROVENANCE_FIELDS |
                               _DEVELOPER_CARD_DELIVERY_FIELDS |
-                              _DEVELOPER_QUOTA_BASIS_FIELDS)
+                              _DEVELOPER_QUOTA_BASIS_FIELDS |
+                              _DEVELOPER_OUTSIDE_READS_FIELDS)
+
+
+def valid_outside_reads(value):
+    """#3000: strict value of developer.outside_reads.
+
+    Exactly a positive count and its bounded, distinct repository-relative
+    targets. Only metadata: no tool result, content or credential-shaped text.
+    """
+    if type(value) is not dict or set(value) != {'count', 'targets'}:
+        return False
+    count, targets = value['count'], value['targets']
+    if (type(count) is not int or not 1 <= count <= MAX_OUTSIDE_READ_COUNT or
+            type(targets) not in (list, tuple) or
+            len(targets) > MAX_OUTSIDE_READ_TARGETS or count < len(targets)):
+        return False
+    seen = set()
+    for item in targets:
+        if (type(item) is not str or not 1 <= len(item) <= MAX_OUTSIDE_READ_TARGET_CHARS or
+                not item.isprintable() or _emitted_sensitive(item) or item in seen):
+            return False
+        seen.add(item)
+    return True
 
 
 def valid_quota_basis(basis, provider_profile):
@@ -3629,6 +3658,9 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     _fail()
                 if reported_size > 8 * 1024:
                     _fail()
+            if ('outside_reads' in developer and
+                    not valid_outside_reads(developer['outside_reads'])):
+                _fail('TASK_OUTSIDE_READS_INVALID')
             if (not _safe_identifier(developer['assignment_id'], TASK_ID) or
                     developer['selection_source'] not in ('PM', 'USER') or
                     developer['state'] not in ('DEVELOPER_PENDING', 'DEVELOPER_DISPATCHING',
