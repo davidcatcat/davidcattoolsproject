@@ -964,8 +964,14 @@ def place_external(cards: list, counts: dict, badges_known: bool) -> None:
                 f"・{card['running']} 執行中" if card.get("running") and "執行中" not in reason else "")
 
 
+def merged_issues(summaries: dict) -> set:
+    """Issues that a Task merged to main refers to (within the scan window)."""
+    return {s["issue"] for s in summaries.values()
+            if not s.get("unreadable") and s.get("finished") == "MERGED" and s.get("issue")}
+
+
 def apply_github(cards: list, counts: dict, closed_prs: set | None, issues: list | None,
-                 issue_total: int, now: float) -> list:
+                 issue_total: int, now: float, merged: set | None = None) -> list:
     """Owner 2026-12-03: an unfinished card whose PR GitHub shows closed (not
     merged) leaves the board and is only counted; open Issues that no
     unfinished card works on fill 待建任務. Unknown GitHub data changes nothing."""
@@ -992,6 +998,9 @@ def apply_github(cards: list, counts: dict, closed_prs: set | None, issues: list
         issue_cards.append({
             "id": f"issue-{number}", "short": f"#{number}", "kind": "issue",
             "column": "issues", "step": "ISSUE_OPEN", "step_text": "Issue 開啟中，尚無任務",
+            # Owner 2026-12-04: work already merged for an Issue still open is
+            # marked, so the PM checks whether to close it.
+            "merged_open": bool(merged and number in merged),
             "blocked": False, "title": issue.get("title") or "", "goal": "", "issue": number,
             "pr": None, "route": "", "model": "", "repairs": 0, "verdict": "",
             "project": PROJECT_NAME, "line": "", "started": created,
@@ -1083,7 +1092,8 @@ class Board:
                                     done_hours=self.done_hours, step_of=self.scan.step,
                                     closed_prs=closed_prs)
         attach_ci(cards, badges)
-        cards = apply_github(cards, counts, closed_prs, issues, issue_total, now)
+        cards = apply_github(cards, counts, closed_prs, issues, issue_total, now,
+                             merged=merged_issues(summaries))
         place_external(cards, counts, badges is not None)
         self.since = column_since(cards, self.since, now)
         payload = {

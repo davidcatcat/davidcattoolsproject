@@ -152,3 +152,5 @@ button { cursor: pointer; }
 .chip.stuck { background: rgba(224,138,30,.18); color: var(--orange); font-weight: 600; }
 .chip.stage { background: rgba(47,111,222,.12); color: var(--blue); }
 .card.dup { opacity: .6; }
+.chip.merged-open { background: rgba(31,157,85,.15); color: var(--green); font-weight: 600; }
+.card.merged-open { border-left-style: solid; border-left-color: var(--green); }

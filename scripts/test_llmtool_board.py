@@ -628,6 +628,18 @@ class GitHubExtraTests(unittest.TestCase):
         self.assertEqual((out[0]["column"], out[0]["kind"], out[0]["short"]),
                          ("issues", "issue", "#43"))
 
+    def test_open_issue_with_merged_work_is_marked(self):
+        counts = {"reviewing": 1, "testing": 1, "done": 1}
+        _, issues, total = board.github_extra(self.PAYLOAD)
+        merged = board.merged_issues({"a": {"finished": "MERGED", "issue": 43},
+                                      "b": {"finished": "CLOSED", "issue": 44},
+                                      "c": {"unreadable": True}})
+        self.assertEqual(merged, {43})
+        out = board.apply_github(self.cards(), counts, {70}, issues, total, NOW, merged=merged)
+        self.assertTrue(out[0]["merged_open"])
+        out = board.apply_github(self.cards(), dict(counts), {70}, issues, total, NOW)
+        self.assertFalse(out[0]["merged_open"])
+
     def test_unknown_github_changes_nothing(self):
         counts = {"reviewing": 1, "testing": 1, "done": 1}
         out = board.apply_github(self.cards(), counts, None, None, 0, NOW)

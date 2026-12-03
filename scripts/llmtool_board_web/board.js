@@ -149,8 +149,12 @@
       node.appendChild(el("div", "title", c.title));
       var ichips = el("div", "chips");
       ichips.appendChild(chip("已開 " + dur(c.waiting_seconds)));
+      if (c.merged_open) ichips.appendChild(chip("已有合併，Issue 未關閉", "merged-open"));
       node.appendChild(ichips);
-      node.title = "GitHub 上開啟中、還沒有任務在做的 Issue";
+      node.classList.toggle("merged-open", !!c.merged_open);
+      node.title = c.merged_open
+        ? "這個 Issue 已有任務合併到 main，但 GitHub 上仍開著：請 PM 確認是否結案"
+        : "GitHub 上開啟中、還沒有任務在做的 Issue";
       return;
     }
     // PM 2026-12-04: the PR number is the main label; the Task ID is small.
@@ -190,7 +194,7 @@
     node.title = c.step + " · 最後活動 " + clock(c.last);
   }
   function signature(c) {
-    return [c.column, c.step, c.wait, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
+    return [c.column, c.step, c.wait, c.merged_open, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
       c.running, c.ready, c.stage, c.stuck, c.since_known, c.review_by, c.review_version, c.debugs,
       Math.floor((c.column_seconds || 0) / 60), Math.floor((c.work_seconds || 0) / 60), Math.floor((c.waiting_seconds || 0) / 60),
       JSON.stringify(c.ci || null)].join("|");
@@ -445,7 +449,9 @@
       row("欄位", "待建任務");
       row("Issue", c.short);
       row("開啟時間", clock(c.started) + "（" + dur(c.waiting_seconds) + " 前）");
-      row("狀態", "GitHub 上開啟中；白板上沒有進行中的任務在做它");
+      row("狀態", c.merged_open
+        ? "GitHub 上開啟中；已有任務合併到 main，請 PM 確認是否結案"
+        : "GitHub 上開啟中；白板上沒有進行中的任務在做它");
       box.appendChild(kv);
       var link = el("a", null, "在 GitHub 開啟 " + c.short);
       link.href = "https://github.com/davidcatcat/davidcattoolsproject/issues/" + c.issue;
