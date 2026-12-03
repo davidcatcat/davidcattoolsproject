@@ -3503,6 +3503,46 @@ def _no_new_commit_refusal():
                  'changed commit, then run llmtool task advance again.'))
 
 
+def _adopt_remote_main_merge(git_runner, root, d6, changed, local_head, remote_head):
+    """#3284: adopt a clean trusted-main merge on the remote PR head by fast-forward.
+
+    Returns True only when the D6 is clean, remote_head is fetched by its exact
+    SHA, local_head is an ancestor of remote_head, and task_completion's
+    _developer_tip from local_head to remote_head anchored on
+    read_authenticated_main_sha gives local_head, and the D6 fast-forwards to
+    remote_head. Every other case or failure returns False so publish keeps
+    PUBLISH_NON_FAST_FORWARD.
+    """
+    if changed or (type(d6) is dict and (d6.get('dirty') is True or d6.get('state') == 'DIRTY')):
+        return False
+    if (type(local_head) is not str or _HEX40.fullmatch(local_head) is None or
+            type(remote_head) is not str or _HEX40.fullmatch(remote_head) is None):
+        return False
+    try:
+        fetched = git_runner(root, ['fetch', '--no-tags', 'origin', remote_head])
+        if getattr(fetched, 'returncode', 1) != 0:
+            return False
+        present = git_runner(root, ['cat-file', '-e', f'{remote_head}^{{commit}}'])
+        if getattr(present, 'returncode', 1) != 0:
+            return False
+        ancestor = git_runner(root, ['merge-base', '--is-ancestor', local_head, remote_head])
+        if getattr(ancestor, 'returncode', 1) != 0:
+            return False
+        main_sha = task_completion.read_authenticated_main_sha()
+        if not task_completion.ensure_main_commit(root, main_sha):
+            return False
+        task_completion._reject_legacy_grafts(root)
+        if task_completion._developer_tip(root, local_head, remote_head, main_sha) != local_head:
+            return False
+        merged = git_runner(root, ['merge', '--ff-only', remote_head])
+        if getattr(merged, 'returncode', 1) != 0:
+            return False
+        new_head = _publish_command(git_runner, root, ['rev-parse', '--verify', 'HEAD']).strip()
+    except Exception:
+        return False
+    return new_head == remote_head
+
+
 def _publish_task(record, d6, executor_task, *, git_runner=None,
                   gh_runner=None, record_result_call=None):
     """Commit scoped D6 changes, record the result, push and open or reuse a PR."""
@@ -3563,7 +3603,9 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
         except Exception:
             raise _PublishRefusal('PUBLISH_COMMAND_FAILED') from None
         if getattr(ancestor, 'returncode', 1) != 0:
-            raise _PublishRefusal('PUBLISH_NON_FAST_FORWARD')
+            if not _adopt_remote_main_merge(git_runner, root, d6, changed, local_head, remote_head):
+                raise _PublishRefusal('PUBLISH_NON_FAST_FORWARD')
+            local_head = remote_head
 
     # #2367 A-sec/A-rca: commits already on HEAD (an earlier publish or the
     # D6 writer) pass the same write-scope check and Developer-output

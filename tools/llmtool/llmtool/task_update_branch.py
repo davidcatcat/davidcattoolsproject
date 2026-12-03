@@ -38,8 +38,11 @@ One JSON line is printed. Codes:
 
 - ``UPDATE_BRANCH_OK``: ``gh`` succeeded and the head moved.
 - ``UPDATE_BRANCH_HEAD_UNCHANGED``: ``gh`` succeeded and the head read back is
-  the old head (the branch was already current, or GitHub has not applied the
-  update yet); read the head again before reviewing.
+  the old head even after the head is re-read first (a small bounded number of
+  times, with a short pause; GitHub applies the update asynchronously, #3290).
+  The branch was already current, or GitHub is still slow; read the head again
+  before reviewing. A re-read that fails or is unreadable ends the re-reading
+  and keeps the last readable head. No second ``gh pr update-branch`` is made.
 - ``UPDATE_BRANCH_REPAIR_IN_FLIGHT``, ``UPDATE_BRANCH_TASK_UNREADABLE``,
   ``UPDATE_BRANCH_PR_OWNER_UNKNOWN``: refused before any ``gh`` call.
 - ``UPDATE_BRANCH_REPO_UNKNOWN``: the trusted repository slug is not usable;
@@ -63,6 +66,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 
 from . import pm_caller
 from .ai_github_exec import AiIdentityError, verified_ai_env
@@ -82,6 +86,11 @@ PR_OWNER_UNKNOWN = 'UPDATE_BRANCH_PR_OWNER_UNKNOWN'
 _HEAD = re.compile(r'[0-9a-f]{40}')
 _SLUG = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 _GH_TIMEOUT_SECONDS = 60
+# #3290: GitHub applies ``update-branch`` asynchronously. After the first read
+# after the update shows the old head, re-read at most this many more times,
+# pausing between reads. Added wait is at most COUNT * PAUSE = 4.5 seconds.
+_REREAD_COUNT = 3
+_REREAD_PAUSE_SECONDS = 1.5
 
 
 class _TaskUnreadable(Exception):
@@ -214,6 +223,30 @@ def _read_head(gh_runner, repo, pr):
     return head if _HEAD.fullmatch(head) else None
 
 
+def _pause(seconds):
+    """Sleep between head re-reads; the one place tests replace."""
+    time.sleep(seconds)
+
+
+def _reread_head(gh_runner, repo, pr, old_head, new_head):
+    """Re-read the head while it still equals ``old_head``; return the last readable head.
+
+    Only ``gh pr view`` repeats, at most ``_REREAD_COUNT`` times, with
+    ``_pause`` before each re-read. It stops at once when the head moves, and
+    when a re-read fails or is unreadable (the last readable head is kept).
+    """
+    head = new_head
+    for _ in range(_REREAD_COUNT):
+        if head != old_head:
+            break
+        _pause(_REREAD_PAUSE_SECONDS)
+        again = _read_head(gh_runner, repo, pr)
+        if again is None:
+            break
+        head = again
+    return head
+
+
 def _update_branch(gh_runner, repo, pr):
     """Run ``gh pr update-branch`` once; True only on a zero exit."""
     try:
@@ -275,6 +308,7 @@ def run_task_update_branch(args, *, store=None, gh_runner=None, stdout=None,
         _print({'pr': pr, 'old_head': old_head, 'new_head': None,
                 'code': HEAD_UNKNOWN_AFTER}, stdout)
         return 1
+    new_head = _reread_head(gh_runner, repo, pr, old_head, new_head)
     code = OK if new_head != old_head else HEAD_UNCHANGED
     _print({'pr': pr, 'old_head': old_head, 'new_head': new_head, 'code': code}, stdout)
     return 0
