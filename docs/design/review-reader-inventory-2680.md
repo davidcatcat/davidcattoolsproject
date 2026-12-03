@@ -425,9 +425,19 @@ What the test counts as a direct read (one AST node each):
   afterwards (a claim version compared with another version is a read, not
   only a comparison with the boundary);
 - the key `verdict` read the same way, also when the word is assigned to a
-  variable first (`status = reply.get('verdict')`) and compared later, unless
-  the base is the name `receipt` (the review dispatch receipt, another
-  vocabulary, section 9.2);
+  variable first (`status = reply.get('verdict')`) and compared later. No
+  variable name is exempt: a claim's `review_result` assigned to a variable
+  named `receipt` and read there is found like any other read. A function that
+  reads the key `verdict` of another vocabulary (the review dispatch receipt or
+  the review handoff receipt, section 9.2) has a row in section 12;
+- a comparison (`==`, `!=`, `in`, `not in`) with the plain word `PASS`, `FIX`,
+  `FAIL` or `BLOCKED`, alone or inside a literal tuple, list or set, when the
+  other operand reads a verdict: it holds a name, an attribute or a constant
+  mapping key that contains `verdict` or `outcome` (`outcome == 'FAIL'`), a
+  regular expression group call (`match.group(2) == 'PASS'`), or a variable the
+  same function assigned from a regular expression group call. A literal
+  collection that also holds another word (`('PASS', 'FAIL', 'TIMEOUT')`,
+  `('RUNNING', 'BLOCKED')`) is another vocabulary and is not read;
 - a comparison with the string `formal`, `security` or `dispute_ruling`;
 - a comparison with the version boundary: the integer 90 or 91, or the names
   `_SECURITY_VERSION_MIN`, `_FIRST_SECURITY_VERSION` and
@@ -437,10 +447,13 @@ What the test counts as a direct read (one AST node each):
 
 A write (a dict literal, a keyword argument, an item assignment), a
 comparison with a module constant, and a comparison with a module-level set of
-words are not reads. Limit of the test, not a licence: a word that reaches a
-comparison by another route than a read of the key `verdict` (a regular
-expression group, a function argument) is not found. Readers the test cannot
-find stay listed in section 4 and section 7.
+words are not reads. Limit of the test, not a licence: a plain word compared
+with a name that carries none of the marks above (`state == 'BLOCKED'`,
+`receipt.get('result') == 'PASS'`) is not found, because `PASS`, `FAIL` and
+`BLOCKED` are also remote-test, observation and Task state words; nor is a word
+that reaches a comparison through a function argument or an attribute read by
+`getattr`. Readers the test cannot find stay listed in section 4 and section
+7.
 
 The table is the unmigrated readers at the time the guard merged. Every row has
 a function the test found at the time of writing, found by reading the code and
@@ -470,6 +483,7 @@ another vocabulary, it gets an exception in section 12.
 | `chat_tui_status` | `_formal_claim` | 4.7 `chat_tui_status._formal_claim` |
 | `chat_tui_status` | `_repairing` | 4.7 `chat_tui_status._repairing` |
 | `dispute_arbiter` | `collect_claude_ruling` | 4.6 `dispute_arbiter.collect_claude_ruling` |
+| `repair_policy` | `review_fail_count` | 4.6 `repair_policy.review_fail_count` (the test finds the plain word `FAIL` compared with the derived outcome of each reviewed head) |
 | `review_dispatch` | `_match_posted` | 4.2 `_match_posted`, `_receipt_identity` |
 | `review_dispatch` | `_parse_agy_review` | 4.2 `_parse_agy_review` (the test finds the read of the key `verdict` into `status`) |
 | `review_dispatch` | `_parse_codex_review_inner` | 4.2 `_parse_codex_review_inner`, `_parse_codex_review` |
@@ -493,6 +507,7 @@ another vocabulary, it gets an exception in section 12.
 | `review_result` | `_claim_for` | 4.1 `_claim_for` |
 | `review_result` | `_claude_fail_result` | 4.1 `_comment_result_text`, `_claude_fail_result`, `_hold_claude_fail` |
 | `review_result` | `_comment_result_text` | 4.1 `_comment_result_text`, `_claude_fail_result`, `_hold_claude_fail` |
+| `review_result` | `_comment_verdict` | 4.1 `_comment_verdict` (the test finds the plain word `PASS` compared with the status word read from the comment status line by a regular expression) |
 | `review_result` | `_completed_claim_result` | 4.1 `_completed_claim_result` |
 | `review_result` | `_hold_claude_fail` | 4.1 `_comment_result_text`, `_claude_fail_result`, `_hold_claude_fail` |
 | `review_result` | `_record_claude_claim_usage` | 4.1 `_record_claude_claim_usage` |
@@ -539,6 +554,7 @@ another vocabulary, it gets an exception in section 12.
 | `task_advance` | `decide` | 4.3 `decide` |
 | `task_completion` | `collect_github_evidence` | 4.6 `task_completion.collect_github_evidence` |
 | `task_completion_part1` | `_newer_claim_pending` | 4.6 `task_completion_part1._newer_claim_pending`, `is_formal_claude_pass` |
+| `task_completion_part1` | `is_formal_claude_pass` | 4.6 `task_completion_part1._newer_claim_pending`, `is_formal_claude_pass` (the test finds the plain word `PASS` compared with the marker and status words read by a regular expression) |
 | `task_status` | `_summary` | 4.7 `task_status._summary` |
 | `task_store` | `TaskStore._update_record` | 4.4 `_update`, `compare_and_update` (the transition block) |
 | `task_store` | `TaskStore.create` | 4.4 `create` |
@@ -584,10 +600,13 @@ No module is exempt as a whole: the test scans all 33 modules of this file's
 scope. Six of the former whole-module exemptions (`authorization_ledger`,
 `opencode_foreground_host`, `opencode_worker`, `review_exchange`, `task_brief`,
 `task_verification`) are scanned and the test finds nothing in them, so they
-need no row. The other five modules hold nine functions that read another
-vocabulary by the key `verdict` or `version`. Each of those is an exception
-below, narrowly: a new function in the same module that reads a claim item or a
-verdict fails the test.
+need no row. Seven other modules hold sixteen functions that read another
+vocabulary by the key `verdict`, a plain verdict word or the key `version`.
+Each of those is an exception below, narrowly: a new function in the same
+module that reads a claim item or a verdict fails the test. No variable name
+exempts a read: the review dispatch receipt and review handoff receipt readers
+below are rows here because their variable is named `receipt`, not because of
+the name.
 
 | Module | Function | Reason | Location | Test | Revisit when |
 | --- | --- | --- | --- | --- | --- |
@@ -596,7 +615,14 @@ verdict fails the test.
 | `opencode_result_receipt` | `reserve_host_launch._reserve` | Reads the key `verdict` of an existing OpenCode Worker result receipt to refuse a duplicate launch | section 9.1 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
 | `opencode_result_receipt` | `record_host_receipt._record` | Reads the key `verdict` of an existing OpenCode Worker result receipt so a terminal receipt is never overwritten | section 9.1 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
 | `opencode_result_receipt` | `record_preflight_receipt._record` | Reads the key `verdict` of an existing OpenCode Worker result receipt so a reservation is never replaced | section 9.1 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
+| `review_handoff` | `ReviewHandoffReceipt.__post_init__` | Compares the attribute `verdict` of the review handoff receipt with `PASS`, `FAIL` and `BLOCKED` to check it against the security, functional and execution status fields; a separate record with no `review_kind` | section 9.2 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
 | `review_handoff` | `_dispatch_review_handoff` | Reads the key `verdict` of the raw review handoff result (`PASS`, `FAIL`, `BLOCKED` of a handoff record), a separate record with no `review_kind` | section 9.2 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
 | `review_handoff` | `task_completion_adapter.adapt` | Reads the key `verdict` of the raw review handoff result to attach its findings, a separate record with no `review_kind` | section 9.2 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
 | `task_review` | `run_review` | Reads `route['version']`, the version of a Reviewer route registry entry, not a claim version | section 9.2 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
+| `task_completion_part1` | `review_handoff_record` | Reads the key `verdict` of the review dispatch receipt (`PASS`, `FAIL`, `BLOCKED`) to choose the next PM step, a separate record with no `review_kind` | section 9.2 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
+| `task_completion_part1` | `review_repair_intent` | Reads the key `verdict` of the review dispatch receipt to bind the one allowed repair to a receipt `FAIL`, a separate record with no `review_kind` | section 9.2 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
+| `task_completion_part1` | `review_return_decision_allowed` | Compares a review dispatch receipt verdict passed in as an argument with `PASS`, `FAIL` and `BLOCKED` to list the allowed PM decisions, a separate record with no `review_kind` | section 9.2 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
+| `task_completion_part1` | `review_return_record` | Reads the key `verdict` of the review dispatch receipt to check the PM decision of a returned receipt, a separate record with no `review_kind` | section 9.2 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
+| `task_completion_part1` | `validate_review_dispatch_receipt` | Checks the key `verdict` of the review dispatch receipt against `_REVIEW_VERDICTS` and the security and functional fields, a separate record with no `review_kind` | section 9.2 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
 | `task_review_part2` | `HostServices.__post_init__` | Validates the key set of a Reviewer route and reads `route['version']`, a route version, not a claim version | section 9.1 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
+| `task_submission_cli` | `_resume_review_result_return` | Reads the key `verdict` of the review handoff receipt to choose the exit code and to report a returned review exchange, a separate record with no `review_kind` | section 9.2 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |

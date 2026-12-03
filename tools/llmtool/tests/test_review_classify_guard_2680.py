@@ -23,22 +23,38 @@ one AST node and needs no run of the code under test:
 * VERDICT: a read of the key ``verdict`` in any of those forms, also when the
   word is assigned to a variable first (``status = reply.get('verdict')``)
   and compared later, or a comparison with the string ``REVIEW_PASS``,
-  ``REVIEW_FAIL``, ``REVIEW_BLOCKED``, ``RULING`` or ``UPHELD``. A read whose
-  base is the name ``receipt`` is the review dispatch receipt, a different
-  vocabulary (inventory section 9.2), and is not read here.
+  ``REVIEW_FAIL``, ``REVIEW_BLOCKED``, ``RULING`` or ``UPHELD``. No variable
+  name is exempt: a claim's ``review_result`` assigned to a variable named
+  ``receipt`` and read there is found like any other read. A function that
+  reads the key ``verdict`` of another vocabulary (a review dispatch or
+  handoff receipt, inventory section 9.2) needs a function-level exception.
+* VERDICT (plain word): a comparison (``==``, ``!=``, ``in``, ``not in``) with
+  ``PASS``, ``FIX``, ``FAIL`` or ``BLOCKED``, alone or inside a literal tuple,
+  list or set, when the other operand reads a verdict. The other operand reads
+  a verdict when it holds a name, an attribute or a constant mapping key that
+  contains ``verdict`` or ``outcome`` (``outcome == 'FAIL'``,
+  ``handoff.verdict in ('PASS',)``), a regular expression group call
+  (``match.group(2) == 'PASS'``), or a variable that the same function assigned
+  from a regular expression group call (``status, v = m.groups()`` and later
+  ``status == 'PASS'``). A literal collection that also holds a word outside
+  those four (``('PASS', 'FAIL', 'TIMEOUT')``, ``('RUNNING', 'BLOCKED')``) is
+  another vocabulary and is not read here.
 
 Not a direct read, so never found: a write (a dict literal, a keyword argument,
 ``x['purpose'] = v``), a comparison with a module constant such as
 ``review_classify.KIND_FORMAL``, and a comparison with a module-level set of
-words (an explicit local eligibility set). A word that reaches a comparison by
-another route than a read of the key ``verdict`` (a regular expression group,
-a function argument) is not found either. That is a limit of the detector, not
-a licence; the inventory lists those readers in its section 4.
+words (an explicit local eligibility set). A plain word compared with a name
+that carries none of the marks above (``state == 'BLOCKED'``,
+``receipt.get('result') == 'PASS'``) is not found either: ``PASS``, ``FAIL`` and
+``BLOCKED`` are also remote-test, observation and Task state words. Nor is a
+word that reaches a comparison through a function argument or an attribute
+read by ``getattr``. These are limits of the detector, not a licence; the
+inventory lists those readers in its section 4.
 
 Every module of the inventory scope is scanned (``SCANNED_MODULES``). There is
 no exempt module. A function in a module that reads another vocabulary (an
-OpenCode Worker receipt, a review handoff record, a Reviewer route) is a
-function-level exception (``EXCEPTIONS``).
+OpenCode Worker receipt, a review dispatch or handoff receipt, a Reviewer
+route) is a function-level exception (``EXCEPTIONS``).
 
 The baseline is ``BASELINE``: the functions the inventory still lists as not
 migrated (section 11 of the inventory). It may only shrink.
@@ -91,7 +107,9 @@ _KIND_WORDS = frozenset(('formal', 'security', 'dispute_ruling'))
 _VERDICT_WORDS = frozenset(('REVIEW_PASS', 'REVIEW_FAIL', 'REVIEW_BLOCKED',
                             'RULING', 'UPHELD'))
 _VERDICT_KEY = 'verdict'
-_VERDICT_KEY_OTHER_VOCABULARY = frozenset(('receipt',))
+_PLAIN_WORDS = frozenset(('PASS', 'FIX', 'FAIL', 'BLOCKED'))
+_VERDICT_NAME_PARTS = ('verdict', 'outcome')
+_GROUP_CALLS = frozenset(('group', 'groups'))
 _VERSION_KEY = 'version'
 _VERSION_LIMITS = frozenset((90, 91))
 _VERSION_NAMES = frozenset(('_SECURITY_VERSION_MIN', '_FIRST_SECURITY_VERSION',
@@ -120,10 +138,17 @@ EXCEPTIONS = frozenset((
     ('opencode_result_receipt', 'reserve_host_launch._reserve'),
     ('opencode_result_receipt', 'record_host_receipt._record'),
     ('opencode_result_receipt', 'record_preflight_receipt._record'),
+    ('review_handoff', 'ReviewHandoffReceipt.__post_init__'),
     ('review_handoff', '_dispatch_review_handoff'),
     ('review_handoff', 'task_completion_adapter.adapt'),
+    ('task_completion_part1', 'review_handoff_record'),
+    ('task_completion_part1', 'review_repair_intent'),
+    ('task_completion_part1', 'review_return_decision_allowed'),
+    ('task_completion_part1', 'review_return_record'),
+    ('task_completion_part1', 'validate_review_dispatch_receipt'),
     ('task_review', 'run_review'),
     ('task_review_part2', 'HostServices.__post_init__'),
+    ('task_submission_cli', '_resume_review_result_return'),
 ))
 
 # The inventory's readers that were not yet migrated when this guard merged:
@@ -135,6 +160,7 @@ _MERGE_TIME_BY_MODULE = {
     'chat_tui_events': ('_dispute_entry_state', '_other_events'),
     'chat_tui_status': ('_formal_claim', '_repairing'),
     'dispute_arbiter': ('collect_claude_ruling',),
+    'repair_policy': ('review_fail_count',),
     'review_dispatch': (
         '_match_posted', '_parse_agy_review', '_parse_codex_review_inner',
         '_preflight', '_receipt_identity', '_refusal_receipt_path',
@@ -147,7 +173,7 @@ _MERGE_TIME_BY_MODULE = {
         'repair_review'),
     'review_result': (
         '_claim_for', '_claude_fail_result', '_comment_result_text',
-        '_completed_claim_result', '_hold_claude_fail',
+        '_comment_verdict', '_completed_claim_result', '_hold_claude_fail',
         '_record_claude_claim_usage', '_settle_candidate',
         'diagnosis_review_body', 'record_review_result', 'review_kind'),
     'review_transcript': ('claim_usage', 'truncated_fail_repost',
@@ -169,7 +195,7 @@ _MERGE_TIME_BY_MODULE = {
         '_unknown_claim_next_dispatch', '_verdict_post_wait_result',
         'decide'),
     'task_completion': ('collect_github_evidence',),
-    'task_completion_part1': ('_newer_claim_pending',),
+    'task_completion_part1': ('_newer_claim_pending', 'is_formal_claude_pass'),
     'task_status': ('_summary',),
     'task_store': (
         'TaskStore._update_record', 'TaskStore.create',
@@ -237,10 +263,63 @@ def _read_key(node):
     return None, None
 
 
-def _other_vocabulary(base):
-    """True when the base of a ``verdict`` read is another vocabulary's record."""
-    return (isinstance(base, ast.Name) and
-            base.id in _VERDICT_KEY_OTHER_VOCABULARY)
+def _plain_words(node):
+    """The plain verdict words of a comparison operand, else an empty tuple.
+
+    The operand is a string constant or a literal tuple, list or set. Every
+    string in it must be one of PASS, FIX, FAIL and BLOCKED: a collection that
+    also holds another word is another vocabulary.
+    """
+    words = _words(node)
+    if words and all(word in _PLAIN_WORDS for word in words):
+        return words
+    return ()
+
+
+def _verdict_name(name):
+    lowered = name.lower()
+    return any(part in lowered for part in _VERDICT_NAME_PARTS)
+
+
+def _is_group_call(node):
+    """True for ``x.group(...)`` and ``x.groups()``: a regular expression read."""
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _GROUP_CALLS)
+
+
+def _reads_verdict(node, tainted):
+    """True when a comparison operand reads a verdict (see the module docstring)."""
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and (_verdict_name(sub.id) or
+                                          sub.id in tainted):
+            return True
+        if isinstance(sub, ast.Attribute) and _verdict_name(sub.attr):
+            return True
+        if _is_group_call(sub):
+            return True
+        key, _ = _read_key(sub)
+        if key is not None and _verdict_name(key):
+            return True
+    return False
+
+
+def _tainted_names(function):
+    """Names the function assigns from a regular expression group call."""
+    names = set()
+    for sub in ast.walk(function):
+        if isinstance(sub, ast.Assign):
+            targets, value = sub.targets, sub.value
+        elif isinstance(sub, (ast.AnnAssign, ast.NamedExpr)):
+            targets, value = [sub.target], sub.value
+        else:
+            continue
+        if value is None or not any(_is_group_call(n) for n in ast.walk(value)):
+            continue
+        for target in targets:
+            for node in ast.walk(target):
+                if isinstance(node, ast.Name):
+                    names.add(node.id)
+    return names
 
 
 class _Scanner(ast.NodeVisitor):
@@ -248,6 +327,7 @@ class _Scanner(ast.NodeVisitor):
         self.findings = {}
         self._names = []
         self._functions = 0
+        self._tainted = [frozenset()]
 
     def _record(self, rule, node):
         name = '.'.join(self._names) if self._functions else MODULE_LEVEL
@@ -261,8 +341,10 @@ class _Scanner(ast.NodeVisitor):
             self.visit(node.returns)
         self._names.append(node.name)
         self._functions += 1
+        self._tainted.append(frozenset(_tainted_names(node)))
         for statement in node.body:
             self.visit(statement)
+        self._tainted.pop()
         self._functions -= 1
         self._names.pop()
 
@@ -281,17 +363,17 @@ class _Scanner(ast.NodeVisitor):
             self.visit(statement)
         self._names.pop()
 
-    def _record_key(self, key, base, node):
+    def _record_key(self, key, node):
         if key in _KEY_NAMES:
             self._record(RULE_KEY, node)
         elif key == _VERSION_KEY:
             self._record(RULE_VERSION, node)
-        elif key == _VERDICT_KEY and not _other_vocabulary(base):
+        elif key == _VERDICT_KEY:
             self._record(RULE_VERDICT, node)
 
     def _visit_read(self, node):
-        key, base = _read_key(node)
-        self._record_key(key, base, node)
+        key, _ = _read_key(node)
+        self._record_key(key, node)
         self.generic_visit(node)
 
     visit_Subscript = _visit_read
@@ -299,9 +381,19 @@ class _Scanner(ast.NodeVisitor):
 
     def visit_Compare(self, node):
         if isinstance(node.ops[0], (ast.In, ast.NotIn)):
-            self._record_key(_str_const(node.left), node.comparators[0], node)
+            self._record_key(_str_const(node.left), node)
         word_op = any(isinstance(op, _WORD_OPS) for op in node.ops)
-        for operand in [node.left] + list(node.comparators):
+        operands = [node.left] + list(node.comparators)
+        if word_op:
+            tainted = self._tainted[-1]
+            for index, operand in enumerate(operands):
+                if _plain_words(operand) and any(
+                        _reads_verdict(other, tainted)
+                        for position, other in enumerate(operands)
+                        if position != index):
+                    self._record(RULE_VERDICT, node)
+                    break
+        for operand in operands:
             if word_op:
                 words = _words(operand)
                 if any(word in _KIND_WORDS for word in words):
@@ -466,6 +558,69 @@ def settle(claim):
     return word in ('FAIL', 'FIX', 'BLOCKED')
 '''
 
+# A claim's stored result assigned to a variable named ``receipt``: the name
+# does not make it another vocabulary (Reviewer F2).
+RECEIPT_ALIAS_READER = '''
+def settle(claim):
+    receipt = claim['review_result']
+    return receipt.get('verdict') == 'PASS'
+
+def word(claim):
+    receipt = claim['review_result']
+    return receipt['verdict']
+'''
+
+# The derived outcome of a formal review compared with a plain word, and the
+# other plain-word readers the key and REVIEW_* rules do not see (Reviewer F1).
+PLAIN_WORD_READER = '''
+def fail_count(heads):
+    return sum(outcome == 'FAIL' for outcome in heads.values())
+
+def passed(verdict):
+    return verdict in ('PASS', 'FIX')
+
+def blocked(record):
+    return 'BLOCKED' == record.verdict
+
+def stored(entry):
+    return entry.get('outcome') != 'PASS'
+'''
+
+# A verdict word taken from a regular expression group.
+GROUP_WORD_READER = '''
+def is_pass(match):
+    return match.group(2) == 'PASS'
+
+def split(line):
+    status, version = _PATTERN.fullmatch(line).groups()
+    return status in ('FAIL', 'FIX') and version
+
+def word_first(line):
+    found = _PATTERN.search(line)
+    word = found.group(1)
+    return 'BLOCKED' == word
+'''
+
+# The same words in another vocabulary: a Task or stage state, a remote-test
+# result, a collection with a word outside the four, a module-level set.
+OTHER_WORD_VOCABULARY = '''
+_WORDS = frozenset(('PASS', 'FAIL'))
+
+def gate(state, receipt, developer):
+    if state == 'BLOCKED' or developer.get('state') == 'BLOCKED':
+        return receipt.get('result') != 'FAIL'
+    return receipt['result'] in ('PASS', 'FAIL', 'TIMEOUT', 'SHA_MISMATCH')
+
+def stage(current):
+    return current in ('BLOCKED', 'UNAVAILABLE', 'FAILED')
+
+def eligible(word):
+    return word in _WORDS
+
+def opencode(receipt):
+    return getattr(receipt, 'verdict', None) == 'BLOCKED'
+'''
+
 DUPLICATED_VERSION_READER = '''
 _SECURITY_VERSION_MIN = 91
 
@@ -618,14 +773,58 @@ class DetectorFixtureTests(unittest.TestCase):
     def test_migrated_reader_is_not_found(self):
         self.assertEqual(scan_source(MIGRATED_READER), {})
 
-    def test_other_vocabulary_receipt_verdict_is_not_found(self):
+    def test_a_variable_named_receipt_is_not_exempt(self):
+        self.assertEqual(
+            _rules(scan_source(RECEIPT_ALIAS_READER)),
+            {'settle': [RULE_VERDICT], 'word': [RULE_VERDICT]})
         source = "def gate(receipt):\n    return receipt['verdict'] != 'BLOCKED'\n"
-        self.assertEqual(scan_source(source), {})
+        self.assertEqual(_rules(scan_source(source)),
+                         {'gate': [RULE_VERDICT]})
 
-    def test_other_vocabulary_applies_to_the_verdict_key_only(self):
+    def test_receipt_reader_of_another_vocabulary_needs_an_exception(self):
+        source = "def gate(receipt):\n    return receipt['verdict'] != 'BLOCKED'\n"
+        found = {('mod', name) for name in scan_source(source)}
+        gate = ('mod', 'gate')
+        self.assertEqual(compare_to_baseline(found, set(), set())[0], [gate])
+        self.assertEqual(
+            compare_to_baseline(found, set(), {gate}), ([], [], []))
+
+    def test_receipt_version_read_is_found(self):
         source = "def gate(receipt):\n    return receipt['version']\n"
         self.assertEqual(_rules(scan_source(source)),
                          {'gate': [RULE_VERSION]})
+
+    def test_plain_verdict_word_compared_with_a_verdict_is_found(self):
+        self.assertEqual(
+            _rules(scan_source(PLAIN_WORD_READER)),
+            {'fail_count': [RULE_VERDICT], 'passed': [RULE_VERDICT],
+             'blocked': [RULE_VERDICT], 'stored': [RULE_VERDICT]})
+
+    def test_plain_verdict_word_from_a_regular_expression_group_is_found(self):
+        self.assertEqual(
+            _rules(scan_source(GROUP_WORD_READER)),
+            {'is_pass': [RULE_VERDICT], 'split': [RULE_VERDICT],
+             'word_first': [RULE_VERDICT]})
+
+    def test_plain_words_of_another_vocabulary_are_not_found(self):
+        self.assertEqual(scan_source(OTHER_WORD_VOCABULARY), {})
+
+    def test_a_plain_word_reader_in_any_scoped_module_fails(self):
+        for module in sorted(SCANNED_MODULES):
+            with self.subTest(module=module):
+                found = {(module, name)
+                         for name in scan_source(PLAIN_WORD_READER)}
+                new, _, _ = compare_to_baseline(found, BASELINE, EXCEPTIONS)
+                self.assertEqual(
+                    new, sorted((module, name) for name in
+                                ('fail_count', 'passed', 'blocked', 'stored')))
+
+    def test_review_fail_count_shape_is_found(self):
+        source = ("def review_fail_count(heads):\n"
+                  "    return sum(outcome == 'FAIL' "
+                  "for outcome in heads.values())\n")
+        self.assertEqual(_rules(scan_source(source)),
+                         {'review_fail_count': [RULE_VERDICT]})
 
     def test_bool_is_not_a_version_limit(self):
         source = 'def f(x):\n    return x == True\n'
