@@ -131,3 +131,7 @@ button { cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+/* A card changing column: a copy above the board, pulled across in 1 s. */
+.card.flying { position: fixed; margin: 0; z-index: 12; pointer-events: none; box-sizing: border-box;
+  transform-origin: 0 0; box-shadow: 0 10px 24px rgba(9,30,66,.35);
+  transition: transform 1s cubic-bezier(.45,0,.2,1), opacity 1s ease-in; }
