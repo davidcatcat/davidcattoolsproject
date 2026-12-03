@@ -782,6 +782,16 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.get(f"/{t}/board.json")[2], b'{"cards":[]}')
         self.assertIn("javascript", self.get(f"/{t}/board.js")[1])
         self.assertIn("css", self.get(f"/{t}/board.css")[1])
+        # The office page (#3286) is the same read-only data, drawn differently.
+        status, kind, body = self.get(f"/{t}/office")
+        self.assertEqual((status, kind), (200, "text/html; charset=utf-8"))
+        self.assertIn(b'src="office.js"', body)
+        self.assertNotIn(b"style=", body)       # style-src 'self': no inline style
+        self.assertIn("javascript", self.get(f"/{t}/office.js")[1])
+        self.assertIn("css", self.get(f"/{t}/office.css")[1])
+        self.assertEqual(self.get(f"/{t}/office", method="POST")[0], 405)
+        self.assertEqual(self.get(f"/{t}/office.html")[0], 404)
+        self.assertIn(b'href="office"', self.get(f"/{t}/")[2])
         for path in ("/", "/board.json", f"/{t}x/board.json", f"/{t}/../llmtool_board.py",
                      f"/{t}/board.html/x", f"/{t}/llmtool_board.py"):
             self.assertEqual(self.get(path)[0], 404, path)

@@ -256,29 +256,34 @@
   }
   layoutBtn.addEventListener("click", function () { setGrid(!grid); });
 
-  // ---- 任務白板 | 終端機 in one page: the board is shown in a frame, so
+  // ---- 辦公室 | 任務白板 | 終端機 in one page: the other pages are shown in frames, so
   // switching never leaves this page and never ends a terminal -------------
-  var frame = document.getElementById("board-frame");
-  var goBoard = document.getElementById("go-board");
-  var goTerm = document.getElementById("go-term");
+  var views = {
+    office: { link: document.getElementById("go-office"), frame: document.getElementById("office-frame"), src: "office" },
+    board: { link: document.getElementById("go-board"), frame: document.getElementById("board-frame"), src: "./" },
+    term: { link: document.getElementById("go-term"), frame: null }
+  };
   function view(which) {
-    var board = which === "board";
-    if (board && !frame.getAttribute("src")) frame.setAttribute("src", "./");
-    document.body.classList.toggle("view-board", board);
-    frame.hidden = !board;
-    goBoard.classList.toggle("on", board);
-    goTerm.classList.toggle("on", !board);
-    if (board) { goBoard.setAttribute("aria-current", "page"); goTerm.removeAttribute("aria-current"); }
-    else {
-      goTerm.setAttribute("aria-current", "page"); goBoard.removeAttribute("aria-current");
+    Object.keys(views).forEach(function (key) {
+      var v = views[key], on = key === which;
+      if (v.frame) {
+        if (on && !v.frame.getAttribute("src")) v.frame.setAttribute("src", v.src);
+        v.frame.hidden = !on;
+      }
+      v.link.classList.toggle("on", on);
+      if (on) v.link.setAttribute("aria-current", "page"); else v.link.removeAttribute("aria-current");
+    });
+    document.body.classList.toggle("view-board", which !== "term");
+    if (which === "term") {
       requestAnimationFrame(function () {
         refit();
         if (active && tabs[active]) tabs[active].term.focus();
       });
     }
   }
-  goBoard.addEventListener("click", function (e) { e.preventDefault(); view("board"); });
-  goTerm.addEventListener("click", function (e) { e.preventDefault(); view("term"); });
+  Object.keys(views).forEach(function (key) {
+    views[key].link.addEventListener("click", function (e) { e.preventDefault(); view(key); });
+  });
 
   document.getElementById("new-tab").addEventListener("click", newTab);
   window.addEventListener("resize", relayout);
