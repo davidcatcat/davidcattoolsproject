@@ -33,9 +33,11 @@ class ParseTests(unittest.TestCase):
 
     def test_nesting_deep_enough_to_exceed_recursion_returns_none(self):
         old_limit = sys.getrecursionlimit()
-        # Unary operators do not hit the tokenizer's parenthesis limit, so this
-        # reaches the parser's recursion guard quickly and stays small.
-        text = '-' * 3000 + '1'
+        # A chain of conditional expressions is right-recursive in the grammar,
+        # so this reaches the parser's recursion guard. Parentheses or brackets
+        # would stop earlier at the tokenizer's nesting limit instead. Unary
+        # operators are parsed without that recursion on newer interpreters.
+        text = '1 if 1 else ' * 20000 + '1'
         try:
             sys.setrecursionlimit(200)
             result = graph.parse(text)
