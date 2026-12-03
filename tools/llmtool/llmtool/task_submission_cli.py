@@ -1829,6 +1829,23 @@ def _merge_closure_markable(record):
             (line is None or (type(line) is dict and line.get('state') == 'CLOSED')))
 
 
+def _merge_closure_nonterminal(record):
+    """True when a related Task is not yet terminal (#3364).
+
+    Terminal: abandoned, carrying the marker, derive_state COMPLETED, or a
+    lineage member ended by a drop, stop or final failure. A markable Task is
+    nonterminal; so is a lineage member still OPEN, PARKED or PENDING, which the
+    closure cannot mark yet and reports as unchanged.
+    """
+    if _merge_closure_markable(record):
+        return True
+    from . import task_status
+    line = record.get('lineage')
+    return (record.get('abandonment') is None and 'merged_into' not in record and
+            task_status.derive_state(record) != 'COMPLETED' and
+            type(line) is dict and line.get('state') in ('OPEN', 'PARKED', 'PENDING'))
+
+
 def mark_merge_closure(store, task_id, record, pr):
     """Mark the Tasks related to the merged Task task_id; idempotent, GitHub is never written.
 
@@ -1864,7 +1881,8 @@ def _merge_closure_backfill_select(store, pm_session, limit):
 
     A Task is selected only when the single-Task command would not refuse it
     (same PM session, not abandoned, own merge proof) and it is due for closure
-    and some related Task is still markable or a related read is in doubt (the
+    and some related Task is not terminal (markable, or a lineage member still
+    open or parked) or a related read is in doubt (the
     closure would refuse it with MERGE_CLOSURE_FAILED). Reads only; at most limit are
     returned, and more is True when another one was found beyond the limit.
     """
@@ -1882,7 +1900,9 @@ def _merge_closure_backfill_select(store, pm_session, limit):
         related, doubt = _merge_closure_related(store, record, pr)
         # A doubtful (unreadable) related read is selected too: the single-Task
         # command refuses it with MERGE_CLOSURE_FAILED, so the backfill reports it.
-        if not doubt and not any(_merge_closure_markable(item) for item in related):
+        # A nonterminal related Task that is not markable yet (a lineage member
+        # still OPEN or PARKED) is selected too and reported as unchanged.
+        if not doubt and not any(_merge_closure_nonterminal(item) for item in related):
             continue
         if len(selected) >= limit:
             return selected, True, unreadable

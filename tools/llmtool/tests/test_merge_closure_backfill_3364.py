@@ -159,6 +159,64 @@ class SelectionTests(BackfillBase):
                                           'marked': [repair_id], 'unchanged': [pred_id]}])
 
 
+class NonterminalLineageRelatedTests(BackfillBase):
+    """A related Task that is nonterminal but not markable yet is still selected."""
+
+    LINEAGE = {'replaces': [], 'reason': None, 'base_sha': None, 'recorded_at': base.STAMP}
+
+    def parked_root(self, task_id):
+        self.store.update(task_id, lineage=dict(
+            self.LINEAGE, lineage_id=task_id, kind='root', parent=None, state='PARKED'))
+
+    def open_child(self, task_id):
+        root = self.mk()
+        self.parked_root(root['task_id'])
+        self.store.update(task_id, lineage=dict(
+            self.LINEAGE, lineage_id=root['task_id'], kind='child',
+            parent=root['task_id'], state='OPEN'))
+
+    def only_predecessor(self):
+        pred = self.mk()
+        merged = self.mk(continues=pred['task_id'], merge_attempt=base.merged_attempt(PR))
+        return merged['task_id'], pred['task_id']
+
+    def check_reported_unchanged(self, merged_id, pred_id):
+        before = self.snapshot()
+        code, dry = self.backfill(dry_run=True)
+        self.assertEqual((code, dry['visited'], dry['would_mark'], dry['unchanged']), (0, 1, 0, 1))
+        self.assertEqual(dry['merged'], [{'task_id': merged_id, 'pr': PR,
+                                          'would_mark': [], 'unchanged': [pred_id]}])
+        self.assertEqual(self.snapshot(), before)
+        code, out = self.backfill()
+        self.assertEqual((code, out['visited'], out['marked'], out['unchanged']), (0, 1, 0, 1))
+        self.assertEqual(out['refusals'], {})
+        self.assertEqual(out['merged'], [{'task_id': merged_id, 'pr': PR,
+                                          'marked': [], 'unchanged': [pred_id]}])
+        self.assertEqual(self.snapshot(), before)
+        self.assertIsNone(self.marker(pred_id))
+        # A second run marks nothing.
+        code, again = self.backfill()
+        self.assertEqual((code, again['marked']), (0, 0))
+
+    def test_parked_related_task_is_selected_and_reported_unchanged(self):
+        merged_id, pred_id = self.only_predecessor()
+        self.parked_root(pred_id)
+        self.check_reported_unchanged(merged_id, pred_id)
+
+    def test_open_related_task_is_selected_and_reported_unchanged(self):
+        merged_id, pred_id = self.only_predecessor()
+        self.open_child(pred_id)
+        self.check_reported_unchanged(merged_id, pred_id)
+
+    def test_nonterminal_related_task_counts_against_the_maximum(self):
+        _, first_pred = self.only_predecessor()
+        self.parked_root(first_pred)
+        _, second_pred = self.only_predecessor()
+        self.parked_root(second_pred)
+        code, out = self.backfill(max_tasks=1)
+        self.assertEqual((code, out['visited'], out['max_reached']), (0, 1, True))
+
+
 class UnreadableRelatedTests(BackfillBase):
     """A related record that cannot be read is a refusal, never a silent skip."""
 
