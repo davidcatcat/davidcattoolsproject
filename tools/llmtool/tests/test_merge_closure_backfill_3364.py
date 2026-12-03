@@ -159,6 +159,89 @@ class SelectionTests(BackfillBase):
                                           'marked': [repair_id], 'unchanged': [pred_id]}])
 
 
+class UnreadableRelatedTests(BackfillBase):
+    """A related record that cannot be read is a refusal, never a silent skip."""
+
+    def unreadable_predecessor(self, pr=PR):
+        """A merged Task whose only related Task (its predecessor) cannot be read."""
+        pred = self.mk()
+        task = self.mk(continues=pred['task_id'], merge_attempt=base.merged_attempt(pr))
+        return task['task_id'], pred['task_id']
+
+    def unreadable(self, bad_ids):
+        real_get = self.store.get
+
+        def get(task_id, *args, **kwargs):
+            if task_id in bad_ids:
+                raise RuntimeError('unreadable in test')
+            return real_get(task_id, *args, **kwargs)
+        return patch.object(self.store, 'get', side_effect=get)
+
+    def test_single_command_refuses_the_case(self):
+        merged_id, pred_id = self.unreadable_predecessor()
+        with self.unreadable({pred_id}):
+            code, out = self.single(merged_id)
+        self.assertEqual(code, 1)
+        self.assertEqual(out['code'], 'MERGE_CLOSURE_FAILED')
+
+    def test_backfill_counts_the_refusal_when_nothing_else_is_markable(self):
+        merged_id, pred_id = self.unreadable_predecessor()
+        with self.unreadable({pred_id}):
+            code, out = self.backfill()
+        self.assertEqual(code, 1)
+        self.assertEqual(out['visited'], 1)
+        self.assertEqual(out['refusals'], {'MERGE_CLOSURE_FAILED': 1})
+        self.assertEqual((out['marked'], out['unchanged']), (0, 0))
+        self.assertEqual([entry['task_id'] for entry in out['merged']], [merged_id])
+
+    def test_backfill_matches_the_single_command_code(self):
+        merged_id, pred_id = self.unreadable_predecessor()
+        with self.unreadable({pred_id}):
+            _, single = self.single(merged_id)
+            _, out = self.backfill()
+        self.assertEqual(out['refusals'], {single['code']: 1})
+
+    def test_unreadable_repair_with_no_other_related_task_is_counted(self):
+        repair = self.mk()
+        task = self.mk(review_repair_claims=[base.repair_claim(repair['task_id'])],
+                       merge_attempt=base.merged_attempt())
+        with self.unreadable({repair['task_id']}):
+            code, out = self.backfill()
+            _, single = self.single(task['task_id'])
+        self.assertEqual((code, out['visited'], out['refusals']),
+                         (1, 1, {'MERGE_CLOSURE_FAILED': 1}))
+        self.assertEqual(single['code'], 'MERGE_CLOSURE_FAILED')
+
+    def test_other_merged_tasks_are_still_closed(self):
+        _, pred_id = self.unreadable_predecessor(PR)
+        _, good_pred, good_repair = self.merged_family(PR + 1)
+        with self.unreadable({pred_id}):
+            code, out = self.backfill()
+        self.assertEqual(code, 1)
+        self.assertEqual(out['visited'], 2)
+        self.assertEqual(out['refusals'], {'MERGE_CLOSURE_FAILED': 1})
+        for task_id in (good_pred, good_repair):
+            self.assertEqual(self.state(task_id), 'COMPLETED')
+
+    def test_dry_run_reports_the_refusal_and_writes_nothing(self):
+        _, pred_id = self.unreadable_predecessor()
+        before = self.snapshot()
+        with self.unreadable({pred_id}), \
+                patch.object(self.store, 'mark_merged_into',
+                             side_effect=AssertionError('no write expected')):
+            code, out = self.backfill(dry_run=True)
+        self.assertEqual((code, out['visited'], out['would_mark']), (1, 1, 0))
+        self.assertEqual(out['refusals'], {'MERGE_CLOSURE_FAILED': 1})
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_case_counts_against_the_maximum(self):
+        _, first_pred = self.unreadable_predecessor(PR)
+        _, second_pred = self.unreadable_predecessor(PR + 1)
+        with self.unreadable({first_pred, second_pred}):
+            code, out = self.backfill(max_tasks=1)
+        self.assertEqual((code, out['visited'], out['max_reached']), (1, 1, True))
+
+
 class DryRunTests(BackfillBase):
     def test_dry_run_lists_the_selection_and_writes_nothing(self):
         first = self.merged_family(PR)

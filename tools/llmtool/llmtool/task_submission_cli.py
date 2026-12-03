@@ -1864,7 +1864,8 @@ def _merge_closure_backfill_select(store, pm_session, limit):
 
     A Task is selected only when the single-Task command would not refuse it
     (same PM session, not abandoned, own merge proof) and it is due for closure
-    and some related Task is still markable. Reads only; at most limit are
+    and some related Task is still markable or a related read is in doubt (the
+    closure would refuse it with MERGE_CLOSURE_FAILED). Reads only; at most limit are
     returned, and more is True when another one was found beyond the limit.
     """
     selected, unreadable = [], 0
@@ -1878,8 +1879,10 @@ def _merge_closure_backfill_select(store, pm_session, limit):
         pr = merged_pr_proof(record)
         if pr is None or not merge_closure_due(record):
             continue
-        related, _doubt = _merge_closure_related(store, record, pr)
-        if not any(_merge_closure_markable(item) for item in related):
+        related, doubt = _merge_closure_related(store, record, pr)
+        # A doubtful (unreadable) related read is selected too: the single-Task
+        # command refuses it with MERGE_CLOSURE_FAILED, so the backfill reports it.
+        if not doubt and not any(_merge_closure_markable(item) for item in related):
             continue
         if len(selected) >= limit:
             return selected, True, unreadable
@@ -1904,8 +1907,10 @@ def merge_closure_backfill(store, pm_session, *, limit=MERGE_CLOSURE_BACKFILL_MA
     entries, marked, unchanged, refusals = [], 0, 0, {}
     for task_id, record, pr in selected:
         if dry_run:
-            related, _doubt = _merge_closure_related(store, record, pr)
-            todo = [item['task_id'] for item in related if _merge_closure_markable(item)]
+            related, doubt = _merge_closure_related(store, record, pr)
+            if doubt:
+                refusals[MERGE_CLOSURE_FAILED] = refusals.get(MERGE_CLOSURE_FAILED, 0) + 1
+            todo =[item['task_id'] for item in related if _merge_closure_markable(item)]
             rest = [item['task_id'] for item in related if not _merge_closure_markable(item)]
             marked += len(todo)
             unchanged += len(rest)
