@@ -1,7 +1,9 @@
 # Review reader inventory (#2680 revision 3, P1 package 1)
 
 Status: documentation only. No code changed. Written for the Owner release
-relayed on #2680 (comment 7353753955).
+relayed on #2680 (comment 7353753955). Sections 11 and 12 were added with the
+#2680 P1-3 guard test (`test_review_classify_guard_2680`); they are the
+baseline and the exception list that test reads.
 
 Source state read: the D6 worktree at the Task's `source_sha` (short form
 `e4cc3af4`, the head of `main` when the Task was dispatched). This file did
@@ -405,3 +407,152 @@ the `\bPASS\b`, `\bFAIL\b` and `\bBLOCKED\b` search of section 2.
 - No test was run, so no row is checked at run time. UNKNOWN: whether every
   call path to a "latent" reader in section 7 is unreachable for a security
   claim in practice; the reading shows no writer that creates one.
+
+## 11. Guard baseline: readers not yet migrated
+
+The guard test `tools/llmtool/tests/test_review_classify_guard_2680.py` parses
+the modules of this file's scope and finds every function that reads a claim's
+purpose, kind or version, or a verdict token, directly. A function found that
+is not in the table below fails the test. A row whose function the test no
+longer finds fails it too, so the table may only shrink.
+
+What the test counts as a direct read (one AST node each):
+
+- the key `purpose` or `review_kind` read as `x['k']`, `x.get('k')` or
+  `'k' in x`;
+- a comparison with the string `formal`, `security` or `dispute_ruling`;
+- a comparison with the version boundary: the integer 90 or 91, or the names
+  `_SECURITY_VERSION_MIN`, `_FIRST_SECURITY_VERSION` and
+  `FORMAL_REVIEW_MAX_VERSION`;
+- a comparison with the string `REVIEW_PASS`, `REVIEW_FAIL`,
+  `REVIEW_BLOCKED`, `RULING` or `UPHELD`, or a comparison on a read of the
+  key `verdict` (a `receipt` base is another vocabulary, section 9.2).
+
+A write (a dict literal, a keyword argument, an item assignment), a
+comparison with a module constant, and a comparison with a module-level set of
+words are not reads. Limits of the test, not a licence: a word read through a
+variable called `status` or `outcome` is not found, and the version is counted
+only at the 90 and 91 boundary, not where it only binds a claim to an event.
+Readers the test cannot find stay listed in section 4 and section 7.
+
+The table is the unmigrated readers. Every row has a function the test found
+at the time of writing, found by reading the code and not by a run: UNKNOWN
+until the PM runs the test. The last column names the section 4 row that covers
+the function, or `none` where section 4 does not name it (the test found it;
+this table is then the first record of it).
+
+To remove a row when a slice migrates a reader onto `review_classify`: make the
+reader stop reading directly, then in the same change delete its row here and
+its entry in `BASELINE` in the test. Never add a row to pass the test; a new
+reader is recorded in section 4 and here first, with the Owner's release.
+
+The scan covers 22 of the 33 module names listed in section 2 (that sentence
+says 34; the list has 33). The other 11 are exempt as whole modules in
+section 12.
+
+| Module | Function | Section 4 row |
+| --- | --- | --- |
+| `active_pm_inbox` | `_higher_formal_claim` | 4.7 `active_pm_inbox._higher_formal_claim` |
+| `arbiter_recovery` | `recover` | 4.6 `arbiter_recovery.recover` |
+| `board_check_part3` | `_classify_task` | 4.7 `board_check_part3._classify_task` |
+| `chat_tui_events` | `_other_events` | 4.7 `chat_tui_events._other_events` |
+| `chat_tui_status` | `_formal_claim` | 4.7 `chat_tui_status._formal_claim` |
+| `chat_tui_status` | `_repairing` | 4.7 `chat_tui_status._repairing` |
+| `dispute_arbiter` | `collect_claude_ruling` | 4.6 `dispute_arbiter.collect_claude_ruling` |
+| `review_dispatch` | `_match_posted` | 4.2 `_match_posted`, `_receipt_identity` |
+| `review_dispatch` | `_parse_codex_review_inner` | 4.2 `_parse_codex_review_inner`, `_parse_codex_review` |
+| `review_dispatch` | `_preflight` | 4.2 `_preflight` |
+| `review_dispatch` | `_receipt_identity` | 4.2 `_match_posted`, `_receipt_identity` |
+| `review_dispatch` | `_refuse_version_used` | 4.2 `_refuse_version_used` |
+| `review_dispatch` | `_replays_bound_verdict` | 4.2 `_replays_bound_verdict` |
+| `review_dispatch` | `_review_return` | 4.2 `_review_return` |
+| `review_dispatch` | `dispatch_arbiter` | 4.2 `dispatch_arbiter` |
+| `review_dispatch` | `dispatch_review` | 4.2 `dispatch_review` |
+| `review_repair` | `_failed_event` | 4.6 `review_repair._failed_event` |
+| `review_repair` | `_no_code_finding` | 4.6 `review_repair._no_code_finding` |
+| `review_result` | `_claude_fail_result` | 4.1 `_comment_result_text`, `_claude_fail_result`, `_hold_claude_fail` |
+| `review_result` | `_comment_result_text` | 4.1 `_comment_result_text`, `_claude_fail_result`, `_hold_claude_fail` |
+| `review_result` | `_completed_claim_result` | 4.1 `_completed_claim_result` |
+| `review_result` | `_hold_claude_fail` | 4.1 `_comment_result_text`, `_claude_fail_result`, `_hold_claude_fail` |
+| `review_result` | `_record_claude_claim_usage` | 4.1 `_record_claude_claim_usage` |
+| `review_result` | `_settle_candidate` | 4.1 `_settle_candidate`, `_settle_unknown_claim` |
+| `review_result` | `diagnosis_review_body` | 4.1 `diagnosis_review_body`, `diagnosis_findings` |
+| `review_result` | `record_review_result` | 4.1 `record_review_result` |
+| `review_result` | `review_kind` | 4.1 `review_kind` |
+| `review_transcript` | `claim_usage` | 4.6 `review_transcript.unposted_verdict`, `truncated_fail_repost`, `select_verdict`, `claim_usage` |
+| `review_transcript` | `truncated_fail_repost` | 4.6 `review_transcript.unposted_verdict`, `truncated_fail_repost`, `select_verdict`, `claim_usage` |
+| `review_transcript` | `unposted_verdict` | 4.6 `review_transcript.unposted_verdict`, `truncated_fail_repost`, `select_verdict`, `claim_usage` |
+| `task_advance` | `_ack_reviewer_events` | 4.3 `_ack_reviewer_events` |
+| `task_advance` | `_advance_step` | none (4.3 names the `RUN_TASK_COMPLETE` and `REVIEWER_ATTENTION` steps of `advance`; the test finds the reads of `REVIEW_BLOCKED` in `_advance_step`) |
+| `task_advance` | `_completed_codex_claim` | 4.3 `_completed_codex_claim`, `_completed_codex_pass_claim` |
+| `task_advance` | `_completed_codex_pass_claim` | 4.3 `_completed_codex_claim`, `_completed_codex_pass_claim` |
+| `task_advance` | `_completed_result_unrecordable` | none (not named in section 4) |
+| `task_advance` | `_formal_claim_on` | 4.3 `_formal_claim_on` |
+| `task_advance` | `_is_ruling_claim` | 4.3 `_is_ruling_claim`, `_non_ruling_claims` |
+| `task_advance` | `_is_ruling_comment` | 4.3 `_is_ruling_comment` |
+| `task_advance` | `_merge_pass_claim` | 4.3 `_merge_pass_claim` |
+| `task_advance` | `_merge_security_claim` | 4.3 `_merge_security_claim` |
+| `task_advance` | `_merged_review_target` | 4.3 `_merged_review_target` |
+| `task_advance` | `_named_next_review_dispatch` | none (not named in section 4) |
+| `task_advance` | `_review_blocked_replaced` | 4.3 `_review_pass_bound`, `_review_blocked_replaced`, `_review_fail_repaired` |
+| `task_advance` | `_review_event_claim` | 4.3 `_review_event_claim` |
+| `task_advance` | `_review_outcomes` | 4.3 `_review_outcomes` |
+| `task_advance` | `_review_pass_bound` | 4.3 `_review_pass_bound`, `_review_blocked_replaced`, `_review_fail_repaired` |
+| `task_advance` | `_security_comment_code` | 4.3 `_security_comment_code` |
+| `task_advance` | `_unknown_claim_next_dispatch` | none (not named in section 4) |
+| `task_advance` | `decide` | 4.3 `decide` |
+| `task_completion` | `collect_github_evidence` | 4.6 `task_completion.collect_github_evidence` |
+| `task_status` | `_summary` | 4.7 `task_status._summary` |
+| `task_store` | `TaskStore._update_record` | 4.4 `_update`, `compare_and_update` (the transition block) |
+| `task_store` | `TaskStore.create` | 4.4 `create` |
+| `task_store` | `TaskStore.record_completion_event` | 4.4 `record_completion_event` |
+| `task_store` | `_arbiter_claim_transition_matches` | 4.4 `_arbiter_claim_transition_matches` |
+| `task_store` | `_matching_arbiter_claims` | 4.4 `_matching_arbiter_claims` |
+| `task_store` | `_review_comment_result_changes` | 4.4 `_review_comment_result_transition`, `_review_comment_result_changes` |
+| `task_store` | `_review_comment_result_transition` | 4.4 `_review_comment_result_transition`, `_review_comment_result_changes` |
+| `task_store` | `_valid_arbitrate_ruling_binding` | 4.4 `_valid_arbitrate_ruling_binding` |
+| `task_store` | `_valid_review_comment_result` | 4.4 `_valid_review_comment_result` |
+| `task_store` | `_validate` | 4.4 `_validate` |
+| `task_store` | `_validate_completion_events` | 4.4 `_validate_completion_events` |
+| `task_submission_cli` | `_arbitrate_step_12` | 4.5 `dispute_arbitrate` and its helpers |
+| `task_submission_cli` | `_check_newer_formal_outcome` | 4.5 `_check_newer_formal_outcome` |
+| `task_submission_cli` | `_dispute_fail_verdict` | 4.5 `_dispute_fail_verdict` |
+| `task_submission_cli` | `_dispute_ruling_claim` | 4.5 `_dispute_ruling_claim` |
+| `task_submission_cli` | `_formal_pass_at_repair_head` | 4.5 `_formal_pass_at_repair_head` |
+| `task_submission_cli` | `_formal_reviewed_heads` | 4.5 `_formal_reviewed_heads` |
+| `task_submission_cli` | `_is_ruling_claim` | 4.5 `_is_ruling_claim` |
+| `task_submission_cli` | `_replay_arbiter_claim` | 4.5 `_replay_arbiter_claim` |
+| `task_submission_cli` | `_repost_truncated_fail` | 4.5 `run_task_review_result` and the truncated-FAIL repost command |
+| `task_submission_cli` | `_ruling_check` | 4.5 `dispute_arbitrate` and its helpers |
+| `task_submission_cli` | `dispute_arbitrate` | 4.5 `dispute_arbitrate` |
+
+Readers named in section 4 that this table does not list are not found by the
+test (for example `task_advance._head_review_claim`, which reads no key or word
+itself and calls `_non_ruling_claims`). They are not migrated either; section 4
+and section 7 stay the record for them.
+
+## 12. Guard exceptions
+
+An exception to the guard needs all four of: a reason, a location, a test and
+a revisit condition. The test checks that every cell below is filled and that
+the rows equal the exempt modules and function exceptions in the test file.
+
+There is no function-level exception today. Eleven modules of this file's scope
+are exempt as whole modules (function `*`): the test does not scan them. They
+never read a review dispatch claim item, a REVIEWER event or a stored review
+verdict; sections 9.1 and 9.2 give the reading. The test does not scan them, so
+it cannot see a change in them; the revisit condition is the check.
+
+| Module | Function | Reason | Location | Test | Revisit when |
+| --- | --- | --- | --- | --- | --- |
+| `authorization_ledger` | `*` | The words `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` are the authorization ledger column `review_status`, not a claim item | section 9.2 | `test_scanned_and_exempt_modules_cover_the_inventory_scope` | The module reads a `review_dispatch_claim` item, a REVIEWER event or a stored verdict |
+| `opencode_foreground_host` | `*` | `SUCCESS`, `FAILED`, `BLOCKED`, `UNKNOWN` are OpenCode Worker result receipt verdicts | section 9.1 | `test_scanned_and_exempt_modules_cover_the_inventory_scope` | The module reads a `review_dispatch_claim` item, a REVIEWER event or a stored verdict |
+| `opencode_result_delivery` | `*` | OpenCode Worker result receipt verdicts, not claim verdicts | section 9.1 | `test_scanned_and_exempt_modules_cover_the_inventory_scope` | The module reads a `review_dispatch_claim` item, a REVIEWER event or a stored verdict |
+| `opencode_result_receipt` | `*` | OpenCode Worker result receipt verdicts; it reads the key `verdict` of its own receipt record | section 9.1 | `test_scanned_and_exempt_modules_cover_the_inventory_scope` | The module reads a `review_dispatch_claim` item, a REVIEWER event or a stored verdict |
+| `opencode_worker` | `*` | A Worker result status `BLOCKED`, not a review verdict | section 9.1 | `test_scanned_and_exempt_modules_cover_the_inventory_scope` | The module reads a `review_dispatch_claim` item, a REVIEWER event or a stored verdict |
+| `review_exchange` | `*` | Review exchange report words `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED`; a separate record with no `review_kind` | section 9.2 | `test_scanned_and_exempt_modules_cover_the_inventory_scope` | The module reads a `review_dispatch_claim` item, a REVIEWER event or a stored verdict |
+| `review_handoff` | `*` | Review handoff receipt words `PASS`, `FAIL`, `BLOCKED`; a separate record with no `review_kind` | section 9.2 | `test_scanned_and_exempt_modules_cover_the_inventory_scope` | The module reads a `review_dispatch_claim` item, a REVIEWER event or a stored verdict |
+| `task_brief` | `*` | Task state tuples and a label text, not review verdicts | section 9.1 | `test_scanned_and_exempt_modules_cover_the_inventory_scope` | The module reads a `review_dispatch_claim` item, a REVIEWER event or a stored verdict |
+| `task_review` | `*` | The verdict parser for `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED`; a separate record | section 9.2 | `test_scanned_and_exempt_modules_cover_the_inventory_scope` | The module reads a `review_dispatch_claim` item, a REVIEWER event or a stored verdict |
+| `task_review_part2` | `*` | A refusal result `status` of `BLOCKED`, not a review verdict | section 9.1 | `test_scanned_and_exempt_modules_cover_the_inventory_scope` | The module reads a `review_dispatch_claim` item, a REVIEWER event or a stored verdict |
+| `task_verification` | `*` | The `VerificationStatus` enumeration of acceptance verification, not a review verdict | section 9.1 | `test_scanned_and_exempt_modules_cover_the_inventory_scope` | The module reads a `review_dispatch_claim` item, a REVIEWER event or a stored verdict |
