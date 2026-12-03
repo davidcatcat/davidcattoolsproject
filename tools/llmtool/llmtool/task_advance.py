@@ -2133,12 +2133,17 @@ def _verified_posted_verdict_id(task, claim, github_get):
             not isinstance(comment_id, bool) and comment_id > 0 else None)
 
 
-def _ensure_completed_codex_posted(*, store, task, task_id, claim, root, github_get):
-    """Post a COMPLETED structured Reviewer verdict once; return its comment id."""
+def _post_completed_codex(*, store, task, task_id, claim, root, github_get):
+    """Post a COMPLETED structured Reviewer verdict once.
+
+    Returns (comment id or None, the post guard's answer or None). #3273: the
+    answer is kept so an IN_PROGRESS post can be told from a verdict that was
+    not posted; it carries the receipt start time when the guard knows it.
+    """
     result = claim.get('review_result')
     text = result.get('review_text') if type(result) is dict else None
     if type(text) is not str or not text:
-        return None
+        return None, None
 
     def lister(pr_number):
         comments, code = _issue_comments(pr_number, github_get)
@@ -2159,13 +2164,18 @@ def _ensure_completed_codex_posted(*, store, task, task_id, claim, root, github_
         store=store, task=task, task_id=task_id, claim=claim, text=text,
         login_resolver=review_dispatch._resolve_github_login, root=root,
         lister=lister, poster=review_dispatch._create_issue_comment,
-        clock=time.time, allowed=allowed)
+        clock=time.time, allowed=allowed, report_start=True)
     if type(output) is not dict or output.get('state') not in (
             'POSTED', 'ALREADY_POSTED'):
-        return None
+        return None, output
     comment_id = output.get('comment_id')
     return (comment_id if type(comment_id) is int and
-            not isinstance(comment_id, bool) and comment_id > 0 else None)
+            not isinstance(comment_id, bool) and comment_id > 0 else None), output
+
+
+def _ensure_completed_codex_posted(**kwargs):
+    """Post a COMPLETED structured Reviewer verdict once; return its comment id."""
+    return _post_completed_codex(**kwargs)[0]
 
 
 # #3256: GitHub can list a just-posted verdict comment a moment late. When the
@@ -2175,25 +2185,160 @@ VERDICT_REREAD_DELAY_SECONDS = 1.5
 VERDICT_NOT_POSTED_NEXT = ('re-run task advance or task drive; llmtool posts the '
                            'Codex verdict, there is no reviewer to resume')
 
+# #3273: another poster holds the verdict post (a fresh caller POSTING receipt
+# younger than the stale window, or a held post lock). Advance waits for it
+# instead of calling the verdict not posted; task drive treats this step as a
+# waiting state.
+VERDICT_POST_WAIT_STEP = 'WAITING_VERDICT_POST'
+VERDICT_POST_IN_PROGRESS = 'REVIEW_VERDICT_POST_IN_PROGRESS'
+VERDICT_POST_IN_PROGRESS_NEXT = ('re-run task advance or task drive; another poster is '
+                                 'posting the Codex verdict')
+
 
 def _verdict_reread_pause(seconds):
     time.sleep(seconds)
 
 
-def _ensure_completed_codex_posted_reread(**kwargs):
-    """Run _ensure_completed_codex_posted, re-reading a bounded number of times.
+def _post_completed_codex_reread(**kwargs):
+    """Run _post_completed_codex, re-reading a bounded number of times.
 
     Each pass goes through the same posting guard, so a verdict already posted
     or receipted is matched by its marker and never posted twice. An exception
-    is not retried. Returns the comment id, or None when none came back.
+    is not retried. Returns (comment id or None, the last guard answer or None).
     """
-    comment_id = _ensure_completed_codex_posted(**kwargs)
+    comment_id, output = _post_completed_codex(**kwargs)
     for _ in range(VERDICT_REREAD_COUNT):
         if comment_id is not None:
             break
         _verdict_reread_pause(VERDICT_REREAD_DELAY_SECONDS)
-        comment_id = _ensure_completed_codex_posted(**kwargs)
-    return comment_id
+        comment_id, output = _post_completed_codex(**kwargs)
+    return comment_id, output
+
+
+def _ensure_completed_codex_posted_reread(**kwargs):
+    """Like _post_completed_codex_reread, but return only the comment id."""
+    return _post_completed_codex_reread(**kwargs)[0]
+
+
+def _utc_stamp(seconds, *, round_up=False):
+    """A UTC time stamp for epoch seconds, or None when they are not a time.
+
+    The stamp has whole-second precision. By default the fraction is dropped;
+    with round_up it is rounded up, so a time that means "not before" is never
+    shown earlier than it is (#3273).
+    """
+    if (type(seconds) not in (int, float) or isinstance(seconds, bool) or
+            not math.isfinite(seconds)):
+        return None
+    try:
+        whole = math.ceil(seconds) if round_up else math.floor(seconds)
+        return datetime.fromtimestamp(whole, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _verdict_post_wait(output):
+    """The wait detail for an IN_PROGRESS post answer, or None for any other answer.
+
+    With a known receipt start time it names that time and the earliest takeover
+    time (start plus the unchanged stale window). Without one (only the lock is
+    held) it says the post is in progress and names no time.
+    """
+    if type(output) is not dict or output.get('state') != 'IN_PROGRESS':
+        return None
+    wait = {'state': 'IN_PROGRESS'}
+    started = output.get('started_at')
+    started_stamp = _utc_stamp(started)
+    takeover_stamp = (None if started_stamp is None else _utc_stamp(
+        started + review_dispatch._VERDICT_POST_STALE_SECONDS, round_up=True))
+    if started_stamp is not None and takeover_stamp is not None:
+        wait['receipt_started_at'] = started_stamp
+        wait['earliest_takeover_at'] = takeover_stamp
+    return wait
+
+
+def _verdict_post_wait_result(claim, wait):
+    """The advance result body for a verdict post that is in progress."""
+    return {'reviewer_task': claim.get('reviewer_task'),
+            'reviewer_session_id': claim.get('native_session_id'),
+            'pr': claim.get('pr'), 'head_sha': claim.get('head_sha'),
+            'version': claim.get('version'), 'verdict_post': dict(wait)}
+
+
+def _verdict_post_wait_next(result):
+    """The next action for a WAITING_VERDICT_POST result."""
+    wait = result.get('verdict_post') if type(result) is dict else None
+    takeover = wait.get('earliest_takeover_at') if type(wait) is dict else None
+    if type(takeover) is str:
+        return f'{VERDICT_POST_IN_PROGRESS_NEXT}; it can be taken over at {takeover}'
+    return VERDICT_POST_IN_PROGRESS_NEXT
+
+
+def _post_lock_held(directory, name):
+    """True only when another holder has the claim's existing post lock.
+
+    #3273 plan only. It never creates a file or directory: a missing lock file
+    is not held. It tries a shared, non-blocking lock on the existing file and
+    drops it at once; the real poster's exclusive try-lock sees this only as an
+    in-progress wait, so it still never posts twice. Anything unreadable gives
+    False.
+    """
+    try:
+        import fcntl
+        path = Path(directory) / (name + '.lock')
+        flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
+                 getattr(os, 'O_CLOEXEC', 0))
+        fd = os.open(str(path), flags)
+    except (ImportError, OSError):
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(fd)
+
+
+def _planned_verdict_post_wait(store, record, claim):
+    """#3273 plan only: the wait detail when another poster holds the post.
+
+    Like the real post guard it checks the post lock first: a held lock is an
+    in-progress wait with no time. Otherwise a fresh caller receipt names its
+    start and the earliest takeover. It reads only: no directory, lock or file
+    is made. Anything unreadable gives None.
+    """
+    try:
+        root = getattr(store, 'root', None)
+        if not isinstance(root, Path):
+            return None
+        task_id = record.get('task_id')
+        text = claim['review_result']['review_text']
+        directory = root.parent / review_dispatch._VERDICT_POSTS_DIR
+        name = review_dispatch._verdict_post_name(task_id, claim)
+        if _post_lock_held(directory, name):
+            return _verdict_post_wait({'state': 'IN_PROGRESS'})
+        receipt = review_dispatch._read_receipt(directory, name)
+        if receipt is None:
+            return None
+        review_dispatch._check_receipt(
+            receipt, review_dispatch._receipt_identity(task_id, claim, text))
+        review_dispatch._verdict_binding_line(record, task_id, claim, text)
+    except Exception:
+        return None
+    if (receipt['state'] == 'POSTING' and receipt['owner'] == 'caller' and
+            time.time() - receipt['started_at'] <
+            review_dispatch._VERDICT_POST_STALE_SECONDS):
+        return _verdict_post_wait({'state': 'IN_PROGRESS',
+                                   'started_at': receipt['started_at']})
+    return None
 
 
 def _record_completed_codex_result(*, store, task, claim, comment_id):
@@ -7145,6 +7290,11 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 type(result.get('next')) is str):
             # #3270, #3280: the stop names its next step, as the real advance does.
             planned['next'] = result['next']
+        if (VERDICT_POST_IN_PROGRESS in planned['codes'] and
+                type(result.get('next')) is str):
+            # #3273: the wait names its detail and next step, as the real advance does.
+            planned['next'] = result['next']
+            planned['result'] = result.get('result')
         return planned
 
     if owner_acceptance is not None and not merge:
@@ -7598,7 +7748,15 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # #3270: the stored result of a COMPLETED claim is read from the Task
         # record alone, so a plan shows the stop the real advance would reach.
         stop_claim = _head_review_claim(record, number, d6['result_head'])
-        if (_completed_result_unrecordable(record, stop_claim, executor_task) and
+        # #3273: the real advance posts a Codex/AGY verdict first, so a fresh
+        # caller receipt means it would wait; the plan shows that same wait.
+        plan_wait = (_planned_verdict_post_wait(store, record, stop_claim)
+                     if _completed_codex_claim(stop_claim) else None)
+        if plan_wait is not None:
+            step, unrecordable_stop = VERDICT_POST_WAIT_STEP, True
+            codes = [VERDICT_POST_IN_PROGRESS]
+            result = _verdict_post_wait_result(stop_claim, plan_wait)
+        elif (_completed_result_unrecordable(record, stop_claim, executor_task) and
                 _verdict_post_not_refused_first(record, stop_claim)):
             step, unrecordable_stop = _UNRECORDABLE_STOP_STEP, True
             codes, result, review_unknown_next = _stop_for_unrecordable(
@@ -7769,15 +7927,22 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         claim = _head_record_claim(record, number, d6['result_head'])
         root = (d6.get('root') if type(d6) is dict and type(d6.get('root')) is str
                 else (cwd or os.getcwd()))
-        comment_id = None
+        comment_id, post_output = None, None
         try:
-            comment_id = _ensure_completed_codex_posted_reread(
+            comment_id, post_output = _post_completed_codex_reread(
                 store=store, task=record, task_id=task_id, claim=claim,
                 root=root, github_get=get)
         except Exception as exc:
             ack_context['failed'] = True
             codes.append(_refusal(exc, 'review_dispatch_code'))
-        if comment_id is None:
+        post_wait = _verdict_post_wait(post_output) if comment_id is None else None
+        if post_wait is not None:
+            # #3273: another poster holds the post. Wait; this is not a verdict
+            # that failed to post, and nothing was posted here.
+            step = VERDICT_POST_WAIT_STEP
+            codes.append(VERDICT_POST_IN_PROGRESS)
+            result = _verdict_post_wait_result(claim, post_wait)
+        elif comment_id is None:
             step = 'REVIEW_NOT_POSTED'
             if 'REVIEW_VERDICT_NOT_POSTED' not in codes:
                 codes.append('REVIEW_VERDICT_NOT_POSTED')
@@ -8160,6 +8325,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # #3256: a COMPLETED Codex claim has no reviewer to resume; llmtool posts it.
         next_action = (VERDICT_NOT_POSTED_NEXT if _completed_codex_claim(stop_claim)
                        else 'resume the reviewer to post its verdict')
+    elif step == VERDICT_POST_WAIT_STEP:
+        next_action = _verdict_post_wait_next(result)
     else:
         next_action = review_unknown_next if review_unknown_next is not None else step
     advance_result = {'task_id': task_id, 'step': step, 'result': result,
