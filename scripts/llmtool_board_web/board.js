@@ -351,7 +351,8 @@
       problems.hidden = !d.problems.length;
       problems.textContent = d.problems.join("；");
       foot.textContent = "資料來源：llmtool TaskStore 真實紀錄＋本機程序表（唯讀）。顯示 " +
-        d.active_hours + " 小時內有活動的工作、" + d.done_hours + " 小時內結案的工作；" +
+        d.active_hours + " 小時內有活動的工作、" + d.done_hours + " 小時內合併到 main 的工作；" +
+        "結案、放棄或已拆分的 " + (d.counts.ended || 0) + " 件不顯示；" +
         "較舊未結案 " + d.counts.hidden_old + " 件未顯示。";
     }).catch(function () {
       if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }

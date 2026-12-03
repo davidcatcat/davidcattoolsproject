@@ -508,7 +508,7 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
     def live_of(task_id):
         return live.get(task_id) or live.get(task_id[:8]) or ""
 
-    cards, hidden_old = [], 0
+    cards, hidden_old, ended = [], 0, 0
     for root, members in groups.items():
         rows = [summaries[m] for m in members if m in summaries]
         readable = [r for r in rows if not r.get("unreadable")]
@@ -530,6 +530,11 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
             column, step = "done", lead["finished"]
             if not running and now - (lead.get("finished_at") or last or 0) > done_hours * 3600:
                 hidden_old += 1
+                continue
+            if step != "MERGED":
+                # Owner 2026-12-03: 已完成 shows only work merged to main.
+                # Closed, abandoned or split work is counted, not drawn.
+                ended += 1
                 continue
         else:
             # Unfinished work is shown when it had real work recently. Another
@@ -597,6 +602,7 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
     for card in cards:
         counts[card["column"]] = counts.get(card["column"], 0) + 1
     counts["hidden_old"] = hidden_old
+    counts["ended"] = ended
     return cards, counts
 
 
@@ -819,6 +825,7 @@ def render_text(payload: dict, *, with_done: bool = False) -> str:
     lines = [f"llmtool 任務白板（唯讀快照）{payload.get('generated_at', UNKNOWN)}"]
     order = [BLOCKED] + [key for key, _ in COLUMNS]
     lines.append(" · ".join(f"{titles[key]} {counts.get(key, 0)}" for key in order)
+                 + f" · 結案或放棄（不顯示）{counts.get('ended', 0)}"
                  + f" · 未顯示的舊工作 {counts.get('hidden_old', 0)}")
     for problem in payload.get("problems") or []:
         lines.append(f"問題：{problem}")

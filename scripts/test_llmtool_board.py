@@ -127,24 +127,27 @@ class GroupTests(unittest.TestCase):
 
 
 class DoneAndAgeTests(unittest.TestCase):
-    def test_merged_and_abandoned_are_done(self):
+    def test_only_merged_work_is_done_ended_work_is_counted(self):
         merged = record(ROOT, merge_attempt={"state": "MERGED", "merged_at": stamp(120)})
         gone = record(OTHER, abandonment={"abandoned_at": stamp(60), "reason": "x"})
-        cards, counts = cards_for(summaries(merged, gone), {})
-        steps = {c["id"]: c["step"] for c in cards}
-        self.assertEqual(steps, {ROOT: "MERGED", OTHER: "ABANDONED"})
-        self.assertEqual(counts["done"], 2)
+        closed = record(CHILD, lineage={"kind": "root", "state": "CLOSED",
+                                        "recorded_at": stamp(30)})
+        cards, counts = cards_for(summaries(merged, gone, closed), {})
+        self.assertEqual({c["id"]: c["step"] for c in cards}, {ROOT: "MERGED"})
+        self.assertEqual((counts["done"], counts["ended"]), (1, 2))
 
-    def test_parked_split_root_is_done_and_names_its_children(self):
+    def test_parked_split_root_ends_its_card(self):
         lineage = {"kind": "root", "state": "PARKED", "recorded_at": stamp(60),
                    "splits": [{"children": [CHILD]}, {"children": [OTHER]}]}
-        cards, _ = cards_for(summaries(record(ROOT, lineage=lineage)), {ROOT: "REPAIR_REVIEW"})
-        self.assertEqual((cards[0]["column"], cards[0]["step"]), ("done", "SPLIT"))
-        self.assertIn(f"{CHILD[:8]}、{OTHER[:8]}", cards[0]["events"][-1]["text"])
+        sums = summaries(record(ROOT, lineage=lineage))
+        self.assertEqual(sums[ROOT]["finished"], "SPLIT")
+        self.assertIn(f"{CHILD[:8]}、{OTHER[:8]}", sums[ROOT]["events"][-1][2])
+        cards, counts = cards_for(sums, {ROOT: "REPAIR_REVIEW"})
+        self.assertEqual((cards, counts["ended"]), ([], 1))
         psc = record(OTHER, ago=30, continues=ROOT, request="#42 PM_SPEC_CORRECTION")
-        cards, _ = cards_for(summaries(record(ROOT, lineage=lineage), psc),
-                             {ROOT: "REPAIR_REVIEW", OTHER: "REPAIR_REVIEW"})
-        self.assertEqual((len(cards), cards[0]["column"], cards[0]["step"]), (1, "done", "SPLIT"))
+        cards, counts = cards_for(summaries(record(ROOT, lineage=lineage), psc),
+                                  {ROOT: "REPAIR_REVIEW", OTHER: "REPAIR_REVIEW"})
+        self.assertEqual((cards, counts["ended"]), ([], 1))
         for state, splits in (("OPEN", [{"children": [CHILD]}]), ("PARKED", [])):
             lineage.update(state=state, splits=splits)
             cards, _ = cards_for(summaries(record(ROOT, lineage=lineage)), {ROOT: "REPAIR_REVIEW"})
@@ -164,8 +167,8 @@ class DoneAndAgeTests(unittest.TestCase):
         cards, counts = cards_for(summaries(root, child), {ROOT: "DEVELOPER_ATTENTION"})
         self.assertEqual((cards, counts["hidden_old"]), ([], 1))
         root["abandonment"] = {"abandoned_at": stamp(10), "reason": "clean-up"}
-        cards, _ = cards_for(summaries(root, child), {})
-        self.assertEqual((cards[0]["column"], cards[0]["step"]), ("done", "ABANDONED"))
+        cards, counts = cards_for(summaries(root, child), {})
+        self.assertEqual((cards, counts["ended"]), ([], 1))
 
     def test_old_merge_is_hidden(self):
         merged = record(ROOT, ago=5 * 86400,
