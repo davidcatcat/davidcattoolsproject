@@ -114,9 +114,10 @@ class CodeSearchTest(CodePinTestBase):
         self.assertEqual(self.kinds(items), [(advice.TEST_LOCKS_CHANGE, PIN_START)])
         self.assertIn('START_FAILURE_CODES', items[0]['note'])
 
-    def test_defined_name_keeps_flagging_a_test_that_is_read(self):
-        items = self.refs(['Update START_FAILURE_CODES.'], write=[START], read=[PIN_START])
-        self.assertEqual(self.kinds(items), [(advice.TEST_LOCKS_CHANGE, PIN_START)])
+    def test_defined_code_does_not_flag_a_test_that_is_read_or_written(self):
+        text = ['Update START_FAILURE_CODES.']
+        self.assertEqual(self.refs(text, write=[START], read=[PIN_START]), [])
+        self.assertEqual(self.refs(text, write=[START, PIN_START]), [])
 
     def test_test_in_read_or_write_is_not_flagged_for_a_code(self):
         text = ['Refuse with ' + CODE + '.']
@@ -128,20 +129,22 @@ class CodeSearchTest(CodePinTestBase):
 
     def test_prose_words_and_stop_words_are_not_searched(self):
         recorder = _Recorder()
-        text = ['Please ADD the NEW_ITEM and keep UPPER words and a NOTE out; also THE_LIST.']
+        text = ['Please ADD the NEW_ITEM and keep UPPER words and a NOTE out; also THE_LIST, '
+                'UPPER_WORDS and SOME_PROSE_COMPOUND are prose.']
         items = self.refs(text, runner=recorder)
         joined = '\n'.join(recorder.patterns)
-        for word in ('ADD', 'NEW_ITEM', 'UPPER', 'NOTE', 'THE_LIST'):
+        for word in ('ADD', 'NEW_ITEM', 'UPPER', 'NOTE', 'THE_LIST', 'UPPER_WORDS',
+                     'SOME_PROSE_COMPOUND'):
             self.assertNotIn(word, joined)
         # No searched name: the module-level list is kept.
         self.assertNotIn(advice.TEST_LOCKS_CHANGE, [entry['kind'] for entry in items])
 
     def test_code_without_a_test_keeps_the_module_level_list(self):
-        items = self.refs(['Add the code SOMETHING_NOBODY_PINS.'])
+        items = self.refs(['Add the code `SOMETHING_NOBODY_PINS`.'])
         self.assertEqual(self.kinds(items), [(advice.TEST_REFERENCES_WRITE, READ_ONLY)])
 
     def test_code_search_keeps_the_identifier_limit(self):
-        codes = ['CODE_NUMBER_%02d' % number
+        codes = ['CLAUDE_NUMBER_%02d' % number
                  for number in range(advice.MAX_PRECISE_IDENTIFIERS + 1)]
         items = self.refs([' '.join(codes)])
         self.assertEqual(items[0]['kind'], advice.TEST_REFERENCES_CAPPED)
@@ -149,14 +152,19 @@ class CodeSearchTest(CodePinTestBase):
 
     def test_code_search_keeps_the_grep_limit(self):
         recorder = _Recorder()
-        codes = ['CODE_NUMBER_%02d' % number for number in range(advice.MAX_PRECISE_IDENTIFIERS)]
+        codes = ['CLAUDE_NUMBER_%02d' % number
+                 for number in range(advice.MAX_PRECISE_IDENTIFIERS)]
         self.refs([' '.join(codes)], runner=recorder)
         self.assertLessEqual(len(recorder.patterns), advice.MAX_PRECISE_GREPS)
 
     def test_code_names_helper(self):
-        self.assertEqual(advice._code_names('Use AB_CD and EF_GH2, not PLAIN or ab_cd or X_y.'),
-                         ['AB_CD', 'EF_GH2'])
-        self.assertEqual(advice._code_names('ADD_NEW and NOT_ONLY'), [])
+        self.assertEqual(
+            advice._code_names('Use `AB_CD` and "EF_GH2", not PLAIN or ab_cd or X_y.'),
+            ['AB_CD', 'EF_GH2'])
+        self.assertEqual(advice._code_names('Use AGY_AB_CD and FAKE_EF_GH.'),
+                         ['AGY_AB_CD', 'FAKE_EF_GH'])
+        self.assertEqual(advice._code_names('ADD_NEW and NOT_ONLY and UPPER_WORDS'), [])
+        self.assertEqual(advice._code_names('`ADD_NEW` and `NOT_ONLY`'), [])
         self.assertEqual(advice._code_suffix(CODE), 'GIT_STATE_CHANGED_SNAPSHOT')
         self.assertIsNone(advice._code_suffix('CLAUDE_TIMEOUT'))
         self.assertIsNone(advice._code_suffix('START_FAILURE_CODES'))

@@ -500,11 +500,31 @@ _CODE_WORD = re.compile(r'(?<![A-Za-z0-9_])([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?![A-
 _ROUTE_PREFIXES = ('GW_AGENT_', 'OPENCODE_', 'CLAUDE_', 'AGY_', 'FAKE_')
 
 
+_CODE_QUOTES = ('`', '"', "'")
+
+
+def _is_code_shaped(text, match):
+    """True when the upper-case word is written as a code, not as prose.
+
+    A code carries a route prefix (CLAUDE_, AGY_, ...) or is set off in
+    backticks or quotes.  An unquoted upper-case compound without a route
+    prefix is prose and is not searched.
+    """
+    code = match.group(1)
+    if _code_suffix(code) is not None:
+        return True
+    before = text[match.start() - 1] if match.start() > 0 else ''
+    after = text[match.end()] if match.end() < len(text) else ''
+    return before in _CODE_QUOTES and after == before
+
+
 def _code_names(text):
     """Upper-case codes in one text, in first-seen order.
 
     A code has at least one underscore, so plain upper-case prose words are
-    never searched; a word made only of advice stop words stays out as well.
+    never searched; a word made only of advice stop words stays out as well,
+    and so does an upper-case compound that is neither route-prefixed nor
+    quoted.
     """
     found = []
     for match in _CODE_WORD.finditer(text):
@@ -512,6 +532,8 @@ def _code_names(text):
         if code in found or len(code) > MAX_PATH_CHARS:
             continue
         if all(part.lower() in _STOP_WORDS for part in code.split('_')):
+            continue
+        if not _is_code_shaped(text, match):
             continue
         found.append(code)
     return found
@@ -659,7 +681,8 @@ def _precise_referencing_tests(*, root, commit, read_paths, write_paths, texts, 
         defined = name in definitions
         # A code that is no defined name is searched as text, and a test already
         # in read or write is not flagged for it.
-        code_only = not defined
+        # A defined upper-case code (module-level constant) is a code too (#3349).
+        code_only = not defined or _CODE_WORD.fullmatch(name) is not None
         pattern = _name_pattern(name, callable_name=name in callable_names, defined=defined)
         argv = ['git', '-C', str(root), 'grep', '-l', '-E', '-e', pattern,
                 commit, '--', *test_paths]
