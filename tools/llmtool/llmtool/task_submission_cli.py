@@ -10653,7 +10653,15 @@ def _claimed_repair_task_ids(records):
     return claimed
 
 
-def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids):
+def _record_d6(record):
+    """The D6 (executor Task) a record's Developer run is claimed on, or None."""
+    completion = record.get('completion') if type(record) is dict else None
+    executor = completion.get('executor_task_id') if type(completion) is dict else None
+    return executor if type(executor) is str and executor else None
+
+
+def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids,
+                     records_by_id=None, d6=None):
     """True only when ``record`` is an established PM_SPEC_CORRECTION original.
 
     #3277: judged from fields a real ``record-pm --continues`` Task carries.
@@ -10661,7 +10669,10 @@ def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids):
     a record shaped exactly like that command's output: a ``continues``
     continuation whose ``response`` is one strict JSON object with exactly the
     keys schema_version (1), summary and developer_assignment, that no review
-    or EC2 repair claim names and that carries no ``repair_packet``.
+    or EC2 repair claim names and that carries no ``repair_packet``. A spec
+    correction goes back to the D6 it corrects, so the Task it continues must
+    be a known record on the same D6 (``d6``, or the record's own claimed D6).
+    A continuation onto its own D6 is the next work item, not a correction.
 
     Fails closed (False, counted as a repair) on any missing, malformed, or
     contradictory evidence.
@@ -10674,6 +10685,10 @@ def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids):
         return False
     continues = record.get('continues')
     if type(continues) is not str or not continues:
+        return False
+    own_d6 = d6 if d6 is not None else _record_d6(record)
+    if (type(own_d6) is not str or not own_d6 or type(records_by_id) is not dict or
+            _record_d6(records_by_id.get(continues)) != own_d6):
         return False
     response = record.get('response')
     if type(response) is not str:
@@ -10694,7 +10709,8 @@ def _count_psc_originals(records_by_id, task_ids, ec2_ids, all_records):
         return 0
     return sum(
         1 for tid in task_ids
-        if _is_psc_original(tid, records_by_id.get(tid), claimed_repair_ids, ec2_ids)
+        if _is_psc_original(tid, records_by_id.get(tid), claimed_repair_ids, ec2_ids,
+                            records_by_id)
     )
 
 
@@ -11021,6 +11037,7 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
             _is_psc_original(
                 current_task_id, current_record,
                 _claimed_repair_task_ids(all_records), ec2_ids,
+                records_by_id, getattr(args, 'executor_task', None),
             )
             if current_record is not None and all_records is not None else False
         )

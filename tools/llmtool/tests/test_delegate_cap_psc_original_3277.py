@@ -71,9 +71,16 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
     def _args(self, task_id, executor_task='ex1'):
         return SimpleNamespace(task_id=task_id, executor_task=executor_task)
 
+    def _policy_patch(self, policy):
+        """The per-D6 cap loads policy.json itself; give it the policy under test."""
+        return mock.patch.object(
+            repair_policy, 'load_policy',
+            return_value=dict(repair_policy.load_policy(), **policy))
+
     def _admits(self, records, task_id, policy):
         store = _make_store(records)
-        with mock.patch.object(task_submission_cli, '_check_repair_rca'):
+        with mock.patch.object(task_submission_cli, '_check_repair_rca'), \
+                self._policy_patch(policy):
             task_submission_cli._check_chain_repair_count(
                 self._args(task_id), store, None, policy, _chain_view(records),
             )
@@ -81,7 +88,8 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
 
     def _refuses(self, records, task_id, policy):
         store = _make_store(records)
-        with mock.patch.object(task_submission_cli, '_check_repair_rca'):
+        with mock.patch.object(task_submission_cli, '_check_repair_rca'), \
+                self._policy_patch(policy):
             with self.assertRaises(LLMToolError) as ctx:
                 task_submission_cli._check_chain_repair_count(
                     self._args(task_id), store, None, policy, _chain_view(records),
@@ -374,10 +382,46 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
         records = self._chain_3319(extra_review_repairs=5)
         self._refuses(records, 'cur', policy)
 
-    def test_3319_chain_with_four_real_review_repairs_is_admitted(self):
+    def test_3319_chain_counts_real_repairs_up_to_the_cap(self):
+        # The ROOT and the plain continuation are two runs that are not PSC
+        # originals, so 1 + repair_max = 6 non-PSC runs are reached at 4 real
+        # review repairs; the 4 PSC originals never count.
         policy = {'repair_max': 5, 'test_fail_max': 5}
-        records = self._chain_3319(extra_review_repairs=4)
-        self._admits(records, 'cur', policy)
+        self._admits(self._chain_3319(extra_review_repairs=3), 'cur', policy)
+        self._refuses(self._chain_3319(extra_review_repairs=4), 'cur', policy)
+
+    def test_continuation_onto_its_own_d6_is_not_a_psc_original(self):
+        # A record-pm --continues Task that runs on another D6 than the Task it
+        # continues is the next work item, not a spec correction: it counts.
+        policy = {'repair_max': 1, 'test_fail_max': 5}
+        records = [
+            _make_run('root', executor_task='ex0', created_at='2026-12-01T00:00:00Z'),
+            _make_run('c1', executor_task='ex1', continues='root',
+                      created_at='2026-12-01T01:00:00Z', response=_psc_response()),
+        ]
+        with mock.patch.object(task_submission_cli, '_check_repair_rca'):
+            with self.assertRaises(LLMToolError) as ctx:
+                task_submission_cli._check_chain_repair_count(
+                    self._args('c2'), _make_store(records), None, policy,
+                    _chain_view(records),
+                )
+        self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
+
+        # The current Task is judged by the D6 it is delegated to.
+        base = [
+            _make_run('root', created_at='2026-12-01T00:00:00Z',
+                      review_repair_claims=[{'repair_task_id': 'r1', 'pr': 1, 'comment_id': 1}]),
+            _make_run('r1', created_at='2026-12-01T01:00:00Z'),
+        ]
+        current = _psc_run('c2', 'r1', '2026-12-01T02:00:00Z')
+        self._admits(base + [current], 'c2', policy)
+        with mock.patch.object(task_submission_cli, '_check_repair_rca'):
+            with self.assertRaises(LLMToolError) as ctx:
+                task_submission_cli._check_chain_repair_count(
+                    self._args('c2', executor_task='ex9'), _make_store(base + [current]),
+                    None, policy, _chain_view(base + [current]),
+                )
+        self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
     def test_current_psc_original_is_judged_by_the_same_rule(self):
         policy = {'repair_max': 1, 'test_fail_max': 5}
