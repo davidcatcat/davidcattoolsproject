@@ -251,6 +251,38 @@ class PmPackTests(unittest.TestCase):
         board.column_since([done], {}, NOW)
         self.assertFalse(done["stuck"])
 
+    def test_stale_undispatched_task_is_hidden_and_counted(self):
+        old = record(ROOT, ago=3 * 86400, developer=False,
+                     dispatch_audit=[{"at": stamp(60), "action": "X", "decision": "Y"}])
+        cards, counts = cards_for(summaries(old), {ROOT: "QUEUED"})
+        self.assertEqual((cards, counts["stale_queued"]), ([], 1))
+        cards, _ = cards_for(summaries(old), {ROOT: "QUEUED"}, live={ROOT: "drive"})
+        self.assertEqual(cards[0]["column"], "queued")
+
+    def test_queued_duplicate_of_a_working_issue_says_so(self):
+        working = record(ROOT, ago=600)
+        extra = record(OTHER, ago=300, developer=False)
+        cards, _ = cards_for(summaries(working, extra), {ROOT: "PUBLISH", OTHER: "QUEUED"})
+        queued = next(c for c in cards if c["column"] == "queued")
+        self.assertTrue(queued["duplicate"])
+        self.assertIn("可能重複", queued["step_text"])
+
+    def test_review_claim_without_session_names_it(self):
+        rec = record(ROOT, ago=3600, published_pr={"pr": 88, "head_sha": "e" * 40},
+                     review_dispatch_claim=[{"head_sha": "e" * 40, "state": "UNKNOWN", "version": 1,
+                                             "account": "claude3"}])
+        cards, _ = cards_for(summaries(rec), {ROOT: "REVIEW_CLAIM_REFUSED"})
+        self.assertEqual(cards[0]["column"], "reviewing")
+        self.assertIn("無 session", cards[0]["wait"])
+
+    def test_pass_with_a_failed_check_is_blocked(self):
+        cards = [self._card("merging", ci={"linux": "pass", "mac": "fail", "docs": "pass"})]
+        counts = {"merging": 1}
+        board.place_external(cards, counts, True)
+        self.assertEqual((cards[0]["column"], cards[0]["step"], cards[0]["step_text"]),
+                         (board.BLOCKED, "CI_FAILED", "審查 PASS，但 CI 失敗：Mac"))
+        self.assertEqual((counts["merging"], counts[board.BLOCKED]), (0, 1))
+
     def test_text_lists_the_external_lane(self):
         payload = {"counts": {board.EXTERNAL: 1}, "cards": [
             {"short": "aaaa1111", "column": board.EXTERNAL, "step": "RUN_REMOTE_TEST",

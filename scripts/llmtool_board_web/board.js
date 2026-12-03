@@ -163,6 +163,7 @@
     var step = c.step_text;
     if (c.wait) step = "⏳ " + c.wait + " · 已等 " + dur(c.waiting_seconds);
     if (c.column === "blocked") step = "⛔ " + c.step_text + "（" + c.step + "）· 已等 " + dur(c.waiting_seconds);
+    node.classList.toggle("dup", !!c.duplicate);
     node.appendChild(el("div", c.ready ? "step ready" : c.wait && c.column !== "blocked" ? "step wait" : "step", step));
     var chips = el("div", "chips");
     if (c.stage && STAGE[c.stage]) chips.appendChild(chip("階段 " + STAGE[c.stage], "stage"));
@@ -518,6 +519,7 @@
       foot.textContent = "資料來源：llmtool TaskStore 真實紀錄＋本機程序表（唯讀）。顯示 " +
         d.active_hours + " 小時內有活動的工作、" + d.done_hours + " 小時內合併到 main 的工作；" +
         "結案、放棄或已拆分的 " + (d.counts.ended || 0) + " 件不顯示；" +
+        (d.counts.stale_queued ? "建立超過 24 小時仍未派工的 " + d.counts.stale_queued + " 件不顯示；" : "") +
         "PR 已關閉、等 llmtool 結案的 " + (d.counts.pr_closed || 0) + " 件不顯示；" +
         (d.counts.issues_unlisted ? "另有 " + d.counts.issues_unlisted + " 張較舊 Issue 未列出；" : "") +
         "較舊未結案 " + d.counts.hidden_old + " 件未顯示。";

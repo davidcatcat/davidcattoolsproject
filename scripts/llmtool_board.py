@@ -61,6 +61,9 @@ EXTERNAL = "external"
 UNKNOWN = "UNKNOWN"
 # A card in one column longer than this is marked (PM 2026-12-04).
 STUCK_SECONDS = 30 * 60
+# A Task created this long ago and never dispatched is left over, not queued
+# work (PM check 2026-12-04: an 11-17 Task still showed in 待派工).
+STALE_QUEUED_SECONDS = 24 * 3600
 
 # Next-step codes (task_advance.decide / idle_route_reminder.task_step) that are
 # normal progress. Every other code, including an unknown or future one, is a
@@ -107,6 +110,7 @@ STEP_TEXT = {
     "REPAIR_CLAIM_NOT_LIVE": "修復紀錄未在進行",
     "REPAIR_TASK_RECORD_UNAVAILABLE": "修復任務紀錄讀不到",
     "RECORD_UNREADABLE": "紀錄無法判讀",
+    "CI_FAILED": "審查 PASS，但 CI 失敗",
     UNKNOWN: "狀態不明",
 }
 # Codes ``task_step`` gives when the record alone cannot tell, although drive
@@ -305,6 +309,8 @@ def _review_now(record: dict, head) -> str:
     if claim.get("failure_reason") is not None:
         return "REFUSED"
     state = claim.get("state")
+    if state == "UNKNOWN" and not claim.get("native_session_id"):
+        return "NO_SESSION"
     if state in ("CLAIMED", "DISPATCHED"):
         return "RUNNING"
     if state == "COMPLETED":
@@ -334,6 +340,7 @@ def wait_reason(step: str, lead: dict, running: str):
             column, text = "repairing", "審查未通過，等 drive 下一步"
         else:
             text = {"RUNNING": "審查進行中", "DONE": "審查已完成，等 drive 記錄結果",
+                    "NO_SESSION": "審查員沒有啟動（無 session，常見原因是審查員額度用完）",
                     "UNKNOWN": "審查結果待確認，等 drive 處理"}.get(review, "狀態待確認")
     else:
         text = "修復紀錄待接續" if step == "REPAIR_CLAIM_NOT_LIVE" else "修復結果待確認"
@@ -604,7 +611,7 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
     def live_of(task_id):
         return live.get(task_id) or live.get(task_id[:8]) or ""
 
-    cards, hidden_old, ended = [], 0, 0
+    cards, hidden_old, ended, stale_queued = [], 0, 0, 0
     for root, members in groups.items():
         rows = [summaries[m] for m in members if m in summaries]
         readable = [r for r in rows if not r.get("unreadable")]
@@ -651,6 +658,10 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
                 # The Developer process is running before its record is written.
                 column, step = "developing", "DEVELOPER_RUNNING"
             elif step == "QUEUED":
+                if (not running and lead.get("created")
+                        and now - lead["created"] > STALE_QUEUED_SECONDS):
+                    stale_queued += 1
+                    continue
                 column = "queued"
             else:
                 column = STEP_COLUMN.get(step, BLOCKED)
@@ -724,6 +735,15 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
         counts[card["column"]] = counts.get(card["column"], 0) + 1
     counts["hidden_old"] = hidden_old
     counts["ended"] = ended
+    counts["stale_queued"] = stale_queued
+    # A queued Task whose Issue another unfinished card already carries is
+    # most likely a duplicate; it stays, but says so.
+    working = {card["issue"] for card in cards
+               if card["issue"] and card["column"] not in ("queued", "done")}
+    for card in cards:
+        if card["column"] == "queued" and card["issue"] in working:
+            card["duplicate"] = True
+            card["step_text"] = "未派工；同一 Issue 已有其他任務在進行（可能重複）"
     return cards, counts
 
 
@@ -920,6 +940,15 @@ def place_external(cards: list, counts: dict, badges_known: bool) -> None:
             reason = "等 EC2 測試"
         elif column == "merging" and badges_known and card.get("pr"):
             ci = card.get("ci")
+            failed = [CI_WAIT_NAME.get(k, k) for k, v in (ci or {}).items() if v == "fail"]
+            if failed:
+                # PASS but a check failed: someone must rerun or fix it.
+                counts[column] = counts.get(column, 0) - 1
+                counts[BLOCKED] = counts.get(BLOCKED, 0) + 1
+                card["column"], card["blocked"], card["step"] = BLOCKED, True, "CI_FAILED"
+                card["step_text"] = "審查 PASS，但 CI 失敗：" + "、".join(failed)
+                card["wait"] = ""
+                continue
             if _ci_ready(ci):
                 card["ready"] = True
                 card["step_text"] = card["wait"] = "審查 PASS、CI 全綠，可合併"
