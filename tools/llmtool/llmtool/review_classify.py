@@ -1,0 +1,252 @@
+"""Fail-closed classifiers for review claim item kinds and verdict words (#2680).
+
+P1 package 2 of #2680. The vocabulary is section 3 of
+docs/design/review-reader-inventory-2680.md. This module is new and nothing
+imports it yet; later slices migrate the readers listed in section 7 of that
+file onto it one at a time.
+
+Two classifiers, one rule: any shape, key, word or place not recognised gives
+``UNKNOWN``, and ``UNKNOWN`` is never eligible to pass or to count (see
+``is_known``, ``eligible_to_count`` and ``eligible_to_pass``).
+
+``classify_item_kind(item)`` returns ``'formal'``, ``'security'``, ``'ruling'``
+or ``'unknown'``:
+
+- not a dict: unknown.
+- the dict has a ``purpose`` key: ruling only when ``purpose`` is exactly
+  ``'dispute_ruling'`` and the stored ruling shape holds, and otherwise
+  unknown. The stored ruling shape mirrors the claim check in
+  ``task_store._validate``: no ``review_kind`` key; ``reviewer`` is one of the
+  two known Reviewer ids; ``pr`` is an int (not bool) from 1 to 999999999;
+  ``version`` is an int (not bool) from 1 to 9999 (a missing, bool, non-int or
+  out-of-range ``pr`` or ``version`` is unknown, as the Task store rejects it);
+  ``head_sha`` is 40 lower-case hex characters; ``dispute`` is a dict with exactly the keys
+  ``pr``, ``finding_id``, ``head_sha``, ``review_version`` and
+  ``dispute_text_sha256``, where ``pr`` is an int (not bool) equal to the
+  item's ``pr``, ``finding_id`` is ``F`` and one to four digits without a
+  leading zero, ``head_sha`` equals the item's ``head_sha``,
+  ``review_version`` is an int (not bool) from 1 to 9999, and
+  ``dispute_text_sha256`` is 64 lower-case hex characters. The check that a
+  matching dispute entry exists in the Task record needs the record and is not
+  made here. Every other ``purpose`` shape or value is unknown.
+- otherwise, a ``review_kind`` key decides: ``'formal'`` or ``'security'``;
+  any other value is unknown (version is not read).
+- otherwise the version decides: an int (not bool) below 91 is formal; 91 or
+  above is unknown; a missing, bool or non-int version is unknown.
+
+``classify_verdict_word(word, place)`` returns ``'PASS'``, ``'FAIL'``,
+``'FIX'``, ``'BLOCKED'``, ``'RULING'``, ``'UPHELD'``, ``'WITHDRAWN'`` or
+``'unknown'``, and nothing else. ``place`` is one of the ``PLACE_*`` names
+below, one per row of the section 3 place table. A word is accepted only when
+it is a ``str`` and exactly equals a word listed for that place: no case
+folding, no stripping. The derived event outcomes ``REVIEW_PASS``,
+``REVIEW_FAIL`` and ``REVIEW_BLOCKED`` give the categories ``'PASS'``,
+``'FAIL'`` and ``'BLOCKED'``. The ruling words are accepted only where section
+3 lists them: ``RULING`` at ``stored_ruling_result`` and ``UPHELD`` and
+``WITHDRAWN`` at ``ruling_comment``; each returns its own word. Only the
+``'PASS'`` category is eligible to pass, so a ruling word can never pass.
+``classify_ruling_word(word, place)`` returns only the ruling words (``'unknown'``
+for every verdict category), and ``is_listed_word(word, place)`` is True exactly
+for the words section 3 lists for the place, ruling words included.
+
+Differences from ``review_result.review_kind`` (the difference list; the test
+module test_review_classify_2680 asserts both values side by side for each).
+``review_result.review_kind`` returns ``None`` where this module returns
+``'unknown'``; that is the same answer and is not listed. These inputs differ:
+
+- DIFF-K1: a stored ruling claim (no ``review_kind``). The current function
+  returns ``'formal'`` below version 91 and ``None`` from 91; this module
+  returns ``'ruling'``.
+- DIFF-K2: a ``purpose`` key with any other value or a broken ruling shape
+  (including a ``pr`` outside 1..999999999 and a missing, bool, non-int or
+  out-of-range ``version``), and no ``review_kind`` key. The current function
+  ignores ``purpose`` and returns ``'formal'`` below version 91 (``None`` from
+  91); this module returns ``'unknown'``.
+- DIFF-K3: a ``purpose`` key together with a ``review_kind`` key. The current
+  function returns that kind; this module returns ``'unknown'``.
+- DIFF-K4: no ``review_kind`` key and a version that is missing, a bool or not
+  an int. The current function returns ``'formal'``; this module returns
+  ``'unknown'``.
+- DIFF-K5: a ``review_kind`` value that is a ``str`` subclass equal to
+  ``'formal'`` or ``'security'``. The current function accepts it; this module
+  requires an exact ``str`` and returns ``'unknown'``.
+
+The module is pure: it reads its arguments and module constants only. It does
+no I/O, Git, subprocess, network or store access, imports nothing, and never
+changes its input. The two Reviewer ids below mirror ``REVIEW_DISPUTE_REVIEWERS``
+in task_store; a change there needs the same change here.
+"""
+
+UNKNOWN = 'unknown'
+
+KIND_FORMAL = 'formal'
+KIND_SECURITY = 'security'
+KIND_RULING = 'ruling'
+
+WORD_PASS = 'PASS'
+WORD_FAIL = 'FAIL'
+WORD_FIX = 'FIX'
+WORD_BLOCKED = 'BLOCKED'
+WORD_RULING = 'RULING'
+WORD_UPHELD = 'UPHELD'
+WORD_WITHDRAWN = 'WITHDRAWN'
+
+PLACE_STORED_FORMAL_RESULT = 'stored_formal_result'
+PLACE_STORED_RULING_RESULT = 'stored_ruling_result'
+PLACE_COMMENT_RESULT = 'comment_result'
+PLACE_MARKER_STATUS = 'marker_status'
+PLACE_STATUS_LINE_VERSION_HEAD = 'status_line_version_head'
+PLACE_STATUS_LINE_COMPLETION = 'status_line_completion'
+PLACE_EVENT_OUTCOME = 'event_outcome'
+PLACE_RULING_COMMENT = 'ruling_comment'
+
+_FIRST_SECURITY_VERSION = 91
+_MAX_PR = 999999999
+_MAX_VERSION = 9999
+_RULING_PURPOSE = 'dispute_ruling'
+_RULING_REVIEWERS = ('claude-reviewer', 'codex-reviewer')
+
+# Section 3 place table: place -> {accepted word: category}.
+_PLACE_WORDS = {
+    PLACE_STORED_FORMAL_RESULT: {
+        'PASS': WORD_PASS, 'FIX': WORD_FIX, 'FAIL': WORD_FAIL, 'BLOCKED': WORD_BLOCKED},
+    PLACE_STORED_RULING_RESULT: {'RULING': WORD_RULING, 'BLOCKED': WORD_BLOCKED},
+    PLACE_COMMENT_RESULT: {'FAIL': WORD_FAIL, 'FIX': WORD_FIX},
+    PLACE_MARKER_STATUS: {'PASS': WORD_PASS, 'FIX': WORD_FIX, 'FAIL': WORD_FAIL},
+    PLACE_STATUS_LINE_VERSION_HEAD: {
+        'PASS': WORD_PASS, 'FIX': WORD_FIX, 'FAIL': WORD_FAIL, 'BLOCKED': WORD_BLOCKED},
+    PLACE_STATUS_LINE_COMPLETION: {'PASS': WORD_PASS, 'FIX': WORD_FIX, 'FAIL': WORD_FAIL},
+    PLACE_EVENT_OUTCOME: {
+        'REVIEW_PASS': WORD_PASS, 'REVIEW_FAIL': WORD_FAIL, 'REVIEW_BLOCKED': WORD_BLOCKED},
+    PLACE_RULING_COMMENT: {'UPHELD': WORD_UPHELD, 'WITHDRAWN': WORD_WITHDRAWN},
+}
+
+PLACES = tuple(_PLACE_WORDS)
+ITEM_KINDS = (KIND_FORMAL, KIND_SECURITY, KIND_RULING)
+VERDICT_CATEGORIES = (WORD_PASS, WORD_FAIL, WORD_FIX, WORD_BLOCKED)
+RULING_WORDS = (WORD_RULING, WORD_UPHELD, WORD_WITHDRAWN)
+
+_KNOWN = frozenset(ITEM_KINDS) | frozenset(VERDICT_CATEGORIES) | frozenset(RULING_WORDS)
+
+_DISPUTE_KEYS = frozenset(('pr', 'finding_id', 'head_sha', 'review_version',
+                           'dispute_text_sha256'))
+_HEX_DIGITS = frozenset('0123456789abcdef')
+_DIGITS = frozenset('0123456789')
+
+
+def _is_hex(value, length):
+    return (type(value) is str and len(value) == length and
+            all(char in _HEX_DIGITS for char in value))
+
+
+def _is_finding_id(value):
+    """F followed by one to four digits, the first not zero."""
+    return (type(value) is str and 2 <= len(value) <= 5 and value[0] == 'F' and
+            value[1] != '0' and all(char in _DIGITS for char in value[1:]))
+
+
+def _is_int(value):
+    return type(value) is int
+
+
+def _is_stored_ruling(item):
+    """True when a dict that has a purpose key holds the stored ruling shape."""
+    reviewer = item.get('reviewer')
+    dispute = item.get('dispute')
+    if not (type(item['purpose']) is str and
+            item['purpose'] == _RULING_PURPOSE and
+            'review_kind' not in item and
+            type(reviewer) is str and
+            reviewer in _RULING_REVIEWERS and
+            _is_int(item.get('pr')) and
+            1 <= item['pr'] <= _MAX_PR and
+            _is_int(item.get('version')) and
+            1 <= item['version'] <= _MAX_VERSION and
+            _is_hex(item.get('head_sha'), 40) and
+            type(dispute) is dict):
+        return False
+    try:
+        keys = frozenset(dispute)
+    except TypeError:
+        return False
+    if keys != _DISPUTE_KEYS:
+        return False
+    review_version = dispute['review_version']
+    return (_is_int(dispute['pr']) and dispute['pr'] == item['pr'] and
+            _is_finding_id(dispute['finding_id']) and
+            dispute['head_sha'] == item['head_sha'] and
+            _is_int(review_version) and 1 <= review_version <= 9999 and
+            _is_hex(dispute['dispute_text_sha256'], 64))
+
+
+def classify_item_kind(item):
+    """Return 'formal', 'security', 'ruling' or 'unknown' for a claim item."""
+    if not isinstance(item, dict):
+        return UNKNOWN
+    if 'purpose' in item:
+        return KIND_RULING if _is_stored_ruling(item) else UNKNOWN
+    if 'review_kind' in item:
+        kind = item['review_kind']
+        if type(kind) is str and kind == KIND_FORMAL:
+            return KIND_FORMAL
+        if type(kind) is str and kind == KIND_SECURITY:
+            return KIND_SECURITY
+        return UNKNOWN
+    version = item.get('version')
+    if type(version) is int and version < _FIRST_SECURITY_VERSION:
+        return KIND_FORMAL
+    return UNKNOWN
+
+
+def _listed_category(word, place):
+    """The section 3 category of an exactly listed word at a place, else 'unknown'."""
+    if type(place) is not str or type(word) is not str:
+        return UNKNOWN
+    words = _PLACE_WORDS.get(place)
+    if words is None:
+        return UNKNOWN
+    return words.get(word, UNKNOWN)
+
+
+def classify_verdict_word(word, place):
+    """Return the section 3 category of word at place, or 'unknown'.
+
+    The result is 'PASS', 'FAIL', 'FIX', 'BLOCKED', 'RULING', 'UPHELD',
+    'WITHDRAWN' or 'unknown'. Only an exact str (not a subclass) that equals a
+    word listed for a known place is accepted. Case variants, surrounding
+    whitespace, non-str values, a word not listed for that place (RULING outside
+    stored_ruling_result, UPHELD and WITHDRAWN outside ruling_comment), and an
+    unknown or non-str place all give 'unknown'.
+    """
+    return _listed_category(word, place)
+
+
+def classify_ruling_word(word, place):
+    """Return 'RULING', 'UPHELD', 'WITHDRAWN' or 'unknown' for word at place.
+
+    Same exact-match rule as classify_verdict_word, narrowed to the ruling
+    words. A ruling word is never the PASS category, so it is never eligible
+    to pass.
+    """
+    category = _listed_category(word, place)
+    return category if category in RULING_WORDS else UNKNOWN
+
+
+def is_listed_word(word, place):
+    """True exactly when section 3 lists word for place (ruling words included)."""
+    return _listed_category(word, place) != UNKNOWN
+
+
+def is_known(value):
+    """True only for a recognised kind or verdict category; 'unknown' is never known."""
+    return type(value) is str and value in _KNOWN
+
+
+def eligible_to_count(value):
+    """Whether a classifier result may be counted. 'unknown' is never eligible."""
+    return is_known(value)
+
+
+def eligible_to_pass(value):
+    """Whether a classifier result may pass. Only the PASS category; 'unknown' never."""
+    return type(value) is str and value == WORD_PASS
