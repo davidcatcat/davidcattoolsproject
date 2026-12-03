@@ -11,6 +11,7 @@ from llmtool import telegram_bot_api as api
 
 CHAT = 'opaque-chat-value'
 SECRET_TEXT = 'provider says something private'
+OMIT = object()  # sentinel: omit the key entirely from the stub reply
 
 
 class FakeHttp:
@@ -30,8 +31,10 @@ def resolve(alias):
 
 
 def failed_reply(error_code, parameters):
-    return {'ok': False, 'error_code': error_code, 'parameters': parameters,
-            'description': SECRET_TEXT}
+    reply = {'ok': False, 'error_code': error_code, 'description': SECRET_TEXT}
+    if parameters is not OMIT:
+        reply['parameters'] = parameters
+    return reply
 
 
 class RateLimitPinTests(unittest.TestCase):
@@ -46,7 +49,10 @@ class RateLimitPinTests(unittest.TestCase):
         self.assertEqual(http.calls, [('sendMessage', {'chat_id': CHAT, 'text': text})])
 
     def test_parameters_missing(self):
-        self.send_failed(429, None)
+        transport, http = self.transport(failed_reply(429, OMIT))
+        self.assertNotIn('parameters', http.reply)
+        self.assertEqual(transport.send('owner', 'hello'), {'status': 'FAILED'})
+        self.assertEqual(http.calls, [('sendMessage', {'chat_id': CHAT, 'text': 'hello'})])
 
     def test_parameters_not_a_dict(self):
         self.send_failed(429, [7])
@@ -79,7 +85,7 @@ class RateLimitPinTests(unittest.TestCase):
         self.assertEqual(http.calls, [('sendMessage', {'chat_id': CHAT, 'text': 'hello'})])
 
     def test_429_without_a_valid_retry_after(self):
-        for parameters in (None, [7], {}, {'retry_after': -1},
+        for parameters in (OMIT, [7], {}, {'retry_after': -1},
                            {'retry_after': True}, {'retry_after': 7.0},
                            {'retry_after': '7'}):
             with self.subTest(parameters=repr(parameters)):
