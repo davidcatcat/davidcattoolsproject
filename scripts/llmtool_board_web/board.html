@@ -18,8 +18,9 @@
   <div class="status"><span id="pulse" class="beat"></span><span id="stamp">載入中…</span></div>
 </header>
 <div id="problems" class="problems" hidden></div>
-<section id="blocked-lane" class="lane" hidden>
+<section id="blocked-lane" class="lane">
   <div class="lane-head"><span class="dot red"></span>阻塞<span class="count" id="count-blocked">0</span></div>
+  <div class="lane-empty" id="blocked-empty" hidden>✓ 目前沒有阻塞：沒有需要 PM 或 Owner 出手的工作</div>
   <div class="lane-cards" id="col-blocked"></div>
 </section>
 <main id="board" class="board"></main>

@@ -5,6 +5,7 @@
   var POLL_MS = 3000;
   var board = document.getElementById("board");
   var lane = document.getElementById("blocked-lane");
+  var laneEmpty = document.getElementById("blocked-empty");
   var cols = {};
   var cards = {};      // id -> {el, data}
   var first = true;
@@ -292,7 +293,14 @@
       }
       count.textContent = visible;
     });
-    lane.hidden = perCol.blocked.length === 0;
+    // Owner 2026-12-04: the lane always shows; empty, it says so.
+    var clear = Number(cols.blocked.count.textContent) === 0;
+    lane.hidden = false;
+    lane.classList.toggle("clear", clear);
+    laneEmpty.hidden = !clear;
+    laneEmpty.textContent = perCol.blocked.length
+      ? "✓ 目前的篩選條件下沒有阻塞（全部共 " + perCol.blocked.length + " 張）"
+      : "✓ 目前沒有阻塞：沒有需要 PM 或 Owner 出手的工作";
     // FLIP: animate from the old position to the new one.
     Object.keys(cards).forEach(function (id) {
       var entry = cards[id];
