@@ -22,6 +22,13 @@ The per-run ``--limit`` caps how many candidates one run sends to the
 lifecycle.  A refusal on one D6 is reported and the run continues with the
 next D6.  Exit status distinguishes nothing to do (3), done (0) and some
 refused (1).
+
+The opt-in ``--if-disk-above-threshold`` mode first measures the used percent
+of the volume holding the D6 workspaces and asks the policy disk due-check
+(``repair_policy.disk_cleanup_due``) whether cleanup is due.  When no
+threshold is configured, the measurement cannot be taken, or the measurement
+is at or below the threshold, nothing is listed for retirement and the report
+records why.  The command adds no threshold rule of its own.
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -41,12 +49,18 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.append(str(PACKAGE_ROOT))
 import d6_inventory as inventory  # noqa: E402
 import d6_worktree_lifecycle as lifecycle  # noqa: E402
+from llmtool import repair_policy  # noqa: E402
 
 
 SKIP_TASK_NOT_TERMINAL = "TASK_NOT_TERMINAL"
 SKIP_CAP = "PER_RUN_LIMIT_REACHED"
 SKIP_LIFECYCLE_RESULT_UNKNOWN = "LIFECYCLE_RESULT_UNKNOWN"
 SKIP_LIFECYCLE_RUN_FAILED = "D6_CLEANUP_LIFECYCLE_UNAVAILABLE"
+SKIP_DISK_NOT_DUE = "DISK_CLEANUP_NOT_DUE"
+DISK_THRESHOLD_NOT_CONFIGURED = "DISK_THRESHOLD_NOT_CONFIGURED"
+DISK_THRESHOLD_UNAVAILABLE = "DISK_THRESHOLD_UNAVAILABLE"
+DISK_MEASUREMENT_UNAVAILABLE = "DISK_MEASUREMENT_UNAVAILABLE"
+DISK_NOT_ABOVE_THRESHOLD = "DISK_NOT_ABOVE_THRESHOLD"
 TERMINAL_TASK_CATEGORY = "terminal"
 ELIGIBLE_CLASSIFICATION = "RETIRE_READY"
 DEFAULT_LIMIT = 25
@@ -159,14 +173,63 @@ def _inventory_reason(item):
     return SKIP_LIFECYCLE_RESULT_UNKNOWN
 
 
+def _disk_used_percent(path):
+    """The used percent of the volume holding ``path``, or None if unreadable."""
+    try:
+        usage = shutil.disk_usage(path)
+    except (OSError, ValueError):
+        return None
+    total = usage.total
+    used = usage.used
+    if type(total) is not int or type(used) is not int or total <= 0:
+        return None
+    return used * 100.0 / total
+
+
+def _measured_disk_used_percent(path, measure=None):
+    """Measure used percent through the injected callable; None on any doubt."""
+    try:
+        value = (_disk_used_percent if measure is None else measure)(path)
+    except Exception:
+        return None
+    if (type(value) not in (int, float) or isinstance(value, bool) or
+            value != value or not 0 <= value <= 100):
+        return None
+    return value
+
+
+def _disk_status(workspace_root, measure=None):
+    """Return (used percent, threshold, due, reason).
+
+    ``due`` is exactly the policy due-check; this command adds no threshold
+    rule of its own.  ``reason`` explains a not-due decision.
+    """
+    try:
+        threshold = repair_policy.disk_cleanup_used_percent()
+    except Exception:
+        return None, None, False, DISK_THRESHOLD_UNAVAILABLE
+    used = _measured_disk_used_percent(workspace_root, measure)
+    due = repair_policy.disk_cleanup_due(threshold, used)
+    if due:
+        reason = None
+    elif threshold is None:
+        reason = DISK_THRESHOLD_NOT_CONFIGURED
+    elif used is None:
+        reason = DISK_MEASUREMENT_UNAVAILABLE
+    else:
+        reason = DISK_NOT_ABOVE_THRESHOLD
+    return used, threshold, due, reason
+
+
 def run(*, execute=False, limit=DEFAULT_LIMIT, repo_root=None, workspace_root=None,
         trust=None, inventory_reader=None, inventory_report=None,
-        lifecycle_call=None):
+        lifecycle_call=None, check_disk=False, disk_measure=None):
     """Plan or execute cleanup of eligible D6 worktrees; return the summary.
 
-    ``inventory_reader``, ``inventory_report`` and ``lifecycle_call`` exist for
-    tests.  Production passes none of them, so the D-1 inventory and the
-    lifecycle subprocess are used.
+    ``inventory_reader``, ``inventory_report``, ``lifecycle_call`` and
+    ``disk_measure`` exist for tests.  Production passes none of them, so the
+    D-1 inventory, the lifecycle subprocess and the real volume measurement are
+    used.
     """
     if type(limit) is not int or isinstance(limit, bool) or limit < 1:
         _stop("D6_CLEANUP_LIMIT_INVALID")
@@ -175,6 +238,14 @@ def run(*, execute=False, limit=DEFAULT_LIMIT, repo_root=None, workspace_root=No
     repo_root = Path(trust["canonical_root"] if repo_root is None else repo_root)
     if workspace_root is None:
         workspace_root = trust["tasks_root"]
+
+    disk_used = None
+    disk_threshold = None
+    disk_due = True
+    disk_reason = None
+    if check_disk:
+        disk_used, disk_threshold, disk_due, disk_reason = _disk_status(
+            workspace_root, disk_measure)
 
     if inventory_report is not None:
         report = inventory_report
@@ -205,6 +276,14 @@ def run(*, execute=False, limit=DEFAULT_LIMIT, repo_root=None, workspace_root=No
                                   reason=SKIP_TASK_NOT_TERMINAL))
             skipped[SKIP_TASK_NOT_TERMINAL] = skipped.get(
                 SKIP_TASK_NOT_TERMINAL, 0) + 1
+            continue
+        if not disk_due:
+            # The disk guard is not due: list the terminal D6 as skipped, never
+            # as a retirement candidate, so no removal can be planned or run.
+            entries.append(_entry(item, result="SKIPPED",
+                                  reason=SKIP_DISK_NOT_DUE))
+            skipped[SKIP_DISK_NOT_DUE] = skipped.get(
+                SKIP_DISK_NOT_DUE, 0) + 1
             continue
         if item.get("retire_classification") != ELIGIBLE_CLASSIFICATION:
             reason = _inventory_reason(item)
@@ -293,7 +372,13 @@ def run(*, execute=False, limit=DEFAULT_LIMIT, repo_root=None, workspace_root=No
         "bytes": bytes_freed,
         "records": entries,
         "exit_status": exit_status,
+        "skipped_task_not_terminal": skipped.get(SKIP_TASK_NOT_TERMINAL, 0),
     }
+    if check_disk:
+        summary["disk_used_percent"] = disk_used
+        summary["disk_threshold"] = disk_threshold
+        summary["disk_cleanup_due"] = disk_due
+        summary["disk_cleanup_reason"] = disk_reason
     if execute:
         summary["partially_retired"] = partially_retired
         summary["bytes_freed"] = bytes_freed
@@ -317,13 +402,18 @@ def _main(argv=None):
                         default=DEFAULT_LIMIT, dest="limit",
                         help="most eligible D6s one run retires (default %d)"
                              % DEFAULT_LIMIT)
+    parser.add_argument("--if-disk-above-threshold", action="store_true",
+                        dest="check_disk",
+                        help="only clean when policy's disk used-percent "
+                             "threshold is exceeded")
     parser.add_argument("--repo-root", default=None)
     parser.add_argument("--workspace-root", default=None)
     args = parser.parse_args(argv)
     try:
         summary = run(execute=args.execute and not args.dry_run,
                       limit=args.limit, repo_root=args.repo_root,
-                      workspace_root=args.workspace_root)
+                      workspace_root=args.workspace_root,
+                      check_disk=args.check_disk)
     except (lifecycle.LifecycleError, lifecycle.TrustError, CleanupError) as exc:
         print("STOP: D6 cleanup rejected (" + exc.code + ")", file=sys.stderr)
         return EXIT_REFUSED
