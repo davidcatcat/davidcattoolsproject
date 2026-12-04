@@ -469,6 +469,18 @@ QUOTA_BASIS_UNKNOWN_REASON = 'QUOTA_GATE_READ_UNAVAILABLE'
 _DEVELOPER_OUTSIDE_READS_FIELDS = frozenset(('outside_reads',))
 # #3484: whether the D6 worktree holds partial work after ROUTE_OUTPUT_TOO_LARGE.
 _DEVELOPER_PARTIAL_WORK_FIELDS = frozenset(('d6_partial_work',))
+# #3347: fixed Git-state / Git-inspection refusal facts from a direct Developer run.
+_DEVELOPER_SNAPSHOT_REFUSAL_DETAIL_FIELDS = frozenset(('snapshot_refusal_detail',))
+SNAPSHOT_REFUSAL_DETAIL_KEYS = frozenset((
+    'snapshot_step', 'inner_code', 'git_subcommand', 'git_exit_status',
+    'git_state_label',
+))
+SNAPSHOT_REFUSAL_DETAIL_MAX_BYTES = 512
+_SNAPSHOT_STEP_RE = re.compile(r'[a-z][a-z0-9_]{0,63}')
+_SNAPSHOT_INNER_CODE_RE = re.compile(r'[A-Z0-9_]{1,64}')
+_SNAPSHOT_GIT_SUBCOMMAND_RE = re.compile(r'[a-z][a-z0-9-]{0,31}')
+_SNAPSHOT_GIT_STATE_LABEL_RE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
+SNAPSHOT_REFUSAL_EXIT_STATUS_RANGE = (-65535, 65535)
 MAX_OUTSIDE_READ_TARGETS = 64
 MAX_OUTSIDE_READ_TARGET_CHARS = 256
 MAX_OUTSIDE_READ_COUNT = 1_000_000
@@ -480,7 +492,42 @@ _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HAND
                               _DEVELOPER_CARD_DELIVERY_FIELDS |
                               _DEVELOPER_QUOTA_BASIS_FIELDS |
                               _DEVELOPER_OUTSIDE_READS_FIELDS |
-                              _DEVELOPER_PARTIAL_WORK_FIELDS)
+                              _DEVELOPER_PARTIAL_WORK_FIELDS |
+                              _DEVELOPER_SNAPSHOT_REFUSAL_DETAIL_FIELDS)
+
+
+def valid_snapshot_refusal_detail(value):
+    """#3347: strict value of developer.snapshot_refusal_detail.
+
+    A non-empty dict with a subset of SNAPSHOT_REFUSAL_DETAIL_KEYS, each matching
+    the fixed shape defined by developer_routes/base.py, and bounded in JSON size.
+    """
+    if (type(value) is not dict or not value or
+            not set(value) <= SNAPSHOT_REFUSAL_DETAIL_KEYS):
+        return False
+    low, high = SNAPSHOT_REFUSAL_EXIT_STATUS_RANGE
+    for key, item in value.items():
+        if key == 'snapshot_step':
+            ok = type(item) is str and _SNAPSHOT_STEP_RE.fullmatch(item) is not None
+        elif key == 'inner_code':
+            ok = type(item) is str and _SNAPSHOT_INNER_CODE_RE.fullmatch(item) is not None
+        elif key == 'git_subcommand':
+            ok = (type(item) is str and
+                  _SNAPSHOT_GIT_SUBCOMMAND_RE.fullmatch(item) is not None)
+        elif key == 'git_exit_status':
+            ok = type(item) is int and low <= item <= high
+        else:
+            ok = (type(item) is str and
+                  _SNAPSHOT_GIT_STATE_LABEL_RE.fullmatch(item) is not None)
+        if not ok:
+            return False
+    try:
+        encoded = json.dumps(
+            value, ensure_ascii=True, sort_keys=True, separators=(',', ':')
+        ).encode('ascii')
+    except (TypeError, UnicodeError):
+        return False
+    return len(encoded) <= SNAPSHOT_REFUSAL_DETAIL_MAX_BYTES
 
 
 def valid_outside_reads(value):
@@ -3679,6 +3726,9 @@ def _validate(record, *, strict=True, repository_pattern=None):
                         developer.get('error_code') != 'ROUTE_OUTPUT_TOO_LARGE' or
                         not (type(partial) is bool or partial == 'UNKNOWN')):
                     _fail()
+            if ('snapshot_refusal_detail' in developer and
+                    not valid_snapshot_refusal_detail(developer['snapshot_refusal_detail'])):
+                _fail()
             if (not _safe_identifier(developer['assignment_id'], TASK_ID) or
                     developer['selection_source'] not in ('PM', 'USER') or
                     developer['state'] not in ('DEVELOPER_PENDING', 'DEVELOPER_DISPATCHING',

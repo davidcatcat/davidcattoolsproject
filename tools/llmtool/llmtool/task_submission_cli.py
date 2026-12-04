@@ -36,7 +36,8 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
                          valid_claude_failure_evidence_record, _valid_reported_text,
                          DEVELOPER_STDERR_EXCERPT_MAX_BYTES, valid_quota_basis,
                          QUOTA_BASIS_OBSERVATION_KEYS, QUOTA_BASIS_UNKNOWN_REASON,
-                         valid_outside_reads)
+                         valid_outside_reads, SNAPSHOT_REFUSAL_DETAIL_KEYS,
+                         valid_snapshot_refusal_detail)
 from . import active_pm_inbox
 from . import ci_profile
 from . import remote_test
@@ -856,6 +857,35 @@ def _attach_partial_work(developer, exc, error_code):
     developer['d6_partial_work'] = (
         partial if (type(partial) is bool or partial == 'UNKNOWN') else 'UNKNOWN'
     )
+
+
+def _snapshot_refusal_detail(exc):
+    """#3347: extract only fixed-shape snapshot/git-state refusal facts, or None."""
+    facts = getattr(exc, 'facts', None)
+    if not isinstance(facts, dict):
+        facts = getattr(exc, 'observed_facts', None)
+    if not isinstance(facts, dict):
+        return None
+    detail = {}
+    for key in SNAPSHOT_REFUSAL_DETAIL_KEYS:
+        if key not in facts:
+            continue
+        candidate = {key: facts[key]}
+        if valid_snapshot_refusal_detail(candidate):
+            detail[key] = facts[key]
+    if not detail or not valid_snapshot_refusal_detail(detail):
+        return None
+    return detail
+
+
+def _attach_snapshot_refusal_detail(developer, exc):
+    """#3347: attach developer.snapshot_refusal_detail when exc carries valid facts."""
+    try:
+        detail = _snapshot_refusal_detail(exc)
+        if detail is not None:
+            developer['snapshot_refusal_detail'] = detail
+    except Exception:
+        pass
 
 
 def _developer_outside_reads_packet(outside_reads):
@@ -8257,6 +8287,8 @@ def run_task_agy_delegate(args, *, store, route_runner=None):
             if execution is not None:
                 developer['execution'] = execution
         _attach_partial_work(developer, exc, error_code)
+        if not owner_gate_denied:
+            _attach_snapshot_refusal_detail(developer, exc)
         store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer)
         _print(_task_view(store.get(task['task_id'])))
@@ -9098,6 +9130,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         if exc.progress is not None:
             developer['progress'] = exc.progress
         _attach_partial_work(developer, exc, error_code)
+        if not owner_gate_denied:
+            _attach_snapshot_refusal_detail(developer, exc)
         store.update(task['task_id'], developer=developer)
         _print(_task_view(store.get(task['task_id'])))
         return 1
@@ -9567,7 +9601,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
 
     def persist_failure(error_code, *, state='DEVELOPER_UNAVAILABLE',
                         provider_evidence=None, interrupted=False, stderr=None,
-                        error_cause=None, retry_after=None, usage=None, budget=False):
+                        error_cause=None, retry_after=None, usage=None, budget=False,
+                        snapshot_refusal_detail=None):
         # #2367: file the failure class in the existing availability record
         # before the Developer failure write, so a later admission sees the
         # hold even when that write is what fails (S2). This never raises.
@@ -9582,6 +9617,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
         # one the store gate lets a failure state keep. A claim refused before
         # DISPATCHING therefore stays unbound, with no provider type or model.
         failed = {**expected_developer, 'state': state, 'error_code': error_code[:64]}
+        if valid_snapshot_refusal_detail(snapshot_refusal_detail):
+            failed['snapshot_refusal_detail'] = snapshot_refusal_detail
         if type(error_cause) is str and _ERROR_CAUSE_CODE.fullmatch(error_cause):
             # #2532 follow-up: the fixed code behind a refused result write
             # (e.g. TASK_STORE_ARTIFACT_SENSITIVE); never the refused content.
@@ -9646,6 +9683,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
             # the served-model fields that were added only for the usage.
             without_usage = {**expected_developer, 'state': state,
                              'error_code': error_code[:64], 'usage': None}
+            if 'snapshot_refusal_detail' in failed:
+                without_usage['snapshot_refusal_detail'] = failed['snapshot_refusal_detail']
             if type(failed.get('execution')) is dict:
                 without_usage['execution'] = {
                     **failed['execution'], 'usage_source': 'UNKNOWN'}
@@ -9819,7 +9858,9 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
             retry_after=(getattr(exc, 'retry_after', None) or
                          facts.get('retry_after') or facts.get('retry_after_seconds')),
             usage=_gw_agent_refusal_usage(exc, route) if budget else None,
-            budget=budget)
+            budget=budget,
+            snapshot_refusal_detail=(
+                None if owner_gate_denied else _snapshot_refusal_detail(exc)))
     except Exception:
         return persist_failure('DEVELOPER_RESULT_UNKNOWN',
                                state='DEVELOPER_OUTCOME_UNKNOWN')
