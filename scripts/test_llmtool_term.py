@@ -242,7 +242,7 @@ class ServerTests(unittest.TestCase):
         return sock, head.split(b"\r\n")[0], key, head
 
     def test_an_upgrade_without_the_connection_header_is_refused(self):
-        session = json.loads(self.http("POST", f"/{self.token}/term-new", {"title": "c"})[2])
+        session = json.loads(self.http("POST", f"/{self.token}/term-new", {"title": "c"})[2])["session"]
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
         self.addCleanup(sock.close)
         key = base64.b64encode(os.urandom(16)).decode()
