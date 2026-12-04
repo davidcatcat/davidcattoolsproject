@@ -227,7 +227,8 @@ Mark: fail-closed, NOT fail-closed (also listed in section 7), intentional
 | `dispute_arbiter.collect_claude_ruling`, `parse_ruling`, `parse_codex_ruling`, `select_ruling` | `purpose` equal to `dispute_ruling` and reviewer `claude-reviewer` | Ruling `UPHELD`, `WITHDRAWN`; writes `RULING` or `BLOCKED` | Returns a fixed refusal code | fail-closed |
 | `arbiter_recovery.recover` | Classified by `review_classify` (`ruling` with valid version, matching the pointer); must be UNKNOWN with no native session | none | Refuses (`ARBITER_RECOVERY_CLAIM_INVALID`) | migrated |
 | `merge_train_eligibility._review_version`, `_codex_verdict_code` | None of its own; delegates to `task_advance._review_outcomes`, `_claims`, `_merge_pass_claim`, `_completed_codex_pass_claim`, `_verified_posted_verdict_id` | `PASS` only | An exception or a non-int result gives `TRAIN_MEMBER_REVIEW_NOT_PASS`; a Codex `PASS` without a verified posted comment refuses | fail-closed |
-| `repair_policy.review_fail_count` | The `heads` map built by its callers (from repair claims, not from stored verdicts) | `PASS`, `FAIL`, `FAIL_NO_BLOCKING` | Any other value makes the count UNKNOWN | fail-closed |
+| `repair_policy.review_fail_count` | The `heads` map built by its callers (from repair claims, not from stored verdicts) | `PASS`, `FAIL`, `FAIL_NO_BLOCKING` | Any other value makes the count UNKNOWN | exception, section 12 |
+| `start_failure.repair_packet_shape_ok`, `_matches` | A repair packet (not a claim item): the shape check tests that the packet `version` is an int; the match compares the packet `version` with the repair claim's `version` (0 for a test claim) | none | A malformed packet or a mismatch returns `False` | exception, section 12 |
 
 ### 4.7 Display and monitoring readers
 
@@ -343,7 +344,7 @@ status of something else. No per-function row is kept.
 | `task_verification` | The `VerificationStatus` enumeration (`PASS`, `FAIL`, and others) of acceptance verification against the pinned contract |
 | `task_brief` | Task state tuples (`BLOCKED`, `FAILED`, `UNAVAILABLE`, and others) and a label text |
 | `task_review_part2` | A `status` value `BLOCKED` in a refusal result |
-| `start_failure` (its `BLOCKED` hits) | The Developer state `BLOCKED`. Its review use is the delegated row `inherited_rca` in section 4.6 |
+| `start_failure` (its `BLOCKED` hits) | The Developer state `BLOCKED`. Its review use is the delegated row `inherited_rca` in section 4.6; its repair packet readers are exceptions (section 4.6 and section 12) |
 | `board_check_part3` (its `BLOCKED` hits) | The board classification `BLOCKED` and the Task state test `RUNNING` or `BLOCKED` |
 | `active_pm_inbox` (its `BLOCKED` hits) | The terminal Developer state tuple and an inbox entry kind `BLOCKED`. Its review use is in section 4.7 |
 | `chat_tui_status` (its token hits) | Stage labels `BLOCKED`, `UNAVAILABLE`, `FAILED` and display strings that contain `PASS`; the strings are written, never parsed |
@@ -367,7 +368,7 @@ and refuses another word.
 | `review_exchange.validate_report` and `_decision_projection` | `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`EXCHANGE_VERDICT_INVALID`) |
 | `task_review` (the verdict parser) | `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`REVIEW_VERDICT_INVALID`) |
 | `authorization_ledger.finalize_notification`, `finish_notification_turn` | Column `review_status`: `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`NOT_ALLOWED`) |
-| `repair_policy.review_fail_count` | See section 4.6 (it reads a derived map) | UNKNOWN |
+| `repair_policy.review_fail_count` | See section 4.6 (it reads a derived map; exception, section 12) | UNKNOWN |
 
 ### 9.3 Token hits in reader modules that are not review verdicts
 
@@ -470,12 +471,23 @@ The table may only shrink. The test keeps the merge-time list as
 `MERGE_TIME_BASELINE` and compares both the baseline and this table with it, so
 a reader added to the baseline and to this table together still fails.
 
+Every merge-time entry is in exactly one of three recorded states: still in
+the baseline (a row here), migrated (`MIGRATED` in the test), or reclassified
+as another vocabulary (`RECLASSIFIED` in the test, and a row in section 12).
+The baseline, the migrated entries and the reclassified entries together equal
+the merge-time list; an exception that is on the merge-time list is allowed
+only if it is reclassified.
+
 To remove a row when a slice migrates a reader onto `review_classify`: make the
 reader stop reading directly, then in the same change add its entry to
-`MIGRATED` in the test and delete its row here. Never edit
-`MERGE_TIME_BASELINE`, and never add a row to pass the test. A new reader does
-not get a row here: it classifies through `review_classify`, or, when it reads
-another vocabulary, it gets an exception in section 12.
+`MIGRATED` in the test and delete its row here. A row leaves as reclassified
+only by an Advisor ruling recorded on #2680 that the reader reads no stored
+verdict and no claim's kind: in the same change add its entry to
+`RECLASSIFIED` and `EXCEPTIONS` in the test, delete its row here and add its
+row to section 12. Never edit `MERGE_TIME_BASELINE`, and never add a row to
+pass the test. A new reader does not get a row here: it classifies through
+`review_classify`, or, when it reads another vocabulary, it gets an exception
+in section 12.
 
 | Module | Function | Section 4 row |
 | --- | --- | --- |
@@ -487,7 +499,6 @@ another vocabulary, it gets an exception in section 12.
 | `chat_tui_status` | `_formal_claim` | 4.7 `chat_tui_status._formal_claim` |
 | `chat_tui_status` | `_repairing` | 4.7 `chat_tui_status._repairing` |
 | `dispute_arbiter` | `collect_claude_ruling` | 4.6 `dispute_arbiter.collect_claude_ruling` |
-| `repair_policy` | `review_fail_count` | 4.6 `repair_policy.review_fail_count` (the test finds the plain word `FAIL` compared with the derived outcome of each reviewed head) |
 | `review_dispatch` | `_match_posted` | 4.2 `_match_posted`, `_receipt_identity` |
 | `review_dispatch` | `_parse_agy_review` | 4.2 `_parse_agy_review` (the test finds the read of the key `verdict` into `status`) |
 | `review_dispatch` | `_parse_codex_review_inner` | 4.2 `_parse_codex_review_inner`, `_parse_codex_review` |
@@ -519,9 +530,7 @@ another vocabulary, it gets an exception in section 12.
 | `review_result` | `diagnosis_review_body` | 4.1 `diagnosis_review_body`, `diagnosis_findings` |
 | `review_result` | `record_review_result` | 4.1 `record_review_result` |
 | `review_result` | `review_kind` | 4.1 `review_kind` |
-| `start_failure` | `_matches` | none (not named in section 4; it compares the packet `version` with the claim `version`) |
-| `start_failure` | `inherited_rca` | 4.6 `start_failure.inherited_rca` |
-| `start_failure` | `repair_packet_shape_ok` | none (not named in section 4; it checks the packet `version` is an int) |
+| `start_failure` | `inherited_rca` | 4.6 `start_failure.inherited_rca` (the test finds the packet `version` it passes as an argument to `review_result.diagnosis_findings`; it moves with the `review_result` work) |
 | `task_advance` | `_ack_reviewer_events` | 4.3 `_ack_reviewer_events` |
 | `task_advance` | `_advance_step` | none (4.3 names the `RUN_TASK_COMPLETE` and `REVIEWER_ATTENTION` steps of `advance`; the test finds the reads of `REVIEW_BLOCKED` in `_advance_step`) |
 | `task_advance` | `_claim_version` | none (not named in section 4; it reads the claim `version`) |
@@ -600,13 +609,22 @@ No module is exempt as a whole: the test scans all 33 modules of this file's
 scope. Six of the former whole-module exemptions (`authorization_ledger`,
 `opencode_foreground_host`, `opencode_worker`, `review_exchange`, `task_brief`,
 `task_verification`) are scanned and the test finds nothing in them, so they
-need no row. Seven other modules hold sixteen functions that read another
+need no row. Nine other modules hold nineteen functions that read another
 vocabulary by the key `verdict`, a plain verdict word or the key `version`.
 Each of those is an exception below, narrowly: a new function in the same
 module that reads a claim item or a verdict fails the test. No variable name
 exempts a read: the review dispatch receipt and review handoff receipt readers
 below are rows here because their variable is named `receipt`, not because of
 the name.
+
+Three of the nineteen were on the merge-time baseline of section 11 and are
+reclassified as another vocabulary by an Advisor ruling recorded on #2680
+(`RECLASSIFIED` in the test): `repair_policy.review_fail_count`,
+`start_failure.repair_packet_shape_ok` and `start_failure._matches`. A
+merge-time entry is an exception only in that third state; an addition to it
+needs an Advisor ruling recorded on #2680. `start_failure.inherited_rca` is
+not reclassified: it stays in the baseline and moves with the `review_result`
+work.
 
 | Module | Function | Reason | Location | Test | Revisit when |
 | --- | --- | --- | --- | --- | --- |
@@ -626,3 +644,6 @@ the name.
 | `task_completion_part1` | `validate_review_dispatch_receipt` | Checks the key `verdict` of the review dispatch receipt against `_REVIEW_VERDICTS` and the security and functional fields, a separate record with no `review_kind` | section 9.2 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
 | `task_review_part2` | `HostServices.__post_init__` | Validates the key set of a Reviewer route and reads `route['version']`, a route version, not a claim version | section 9.1 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
 | `task_submission_cli` | `_resume_review_result_return` | Reads the key `verdict` of the review handoff receipt to choose the exit code and to report a returned review exchange, a separate record with no `review_kind` | section 9.2 | `test_no_new_reader_and_no_stale_baseline_entry` | The function reads a `review_dispatch_claim` item, a REVIEWER event or a stored review verdict |
+| `repair_policy` | `review_fail_count` | Another vocabulary by a plain verdict word (reclassified, Advisor ruling on #2680): compares the plain word `FAIL` with the values of the `heads` map its callers build (`PASS`, `FAIL`, `FAIL_NO_BLOCKING`), that map's own vocabulary, not a stored verdict or a claim's kind | section 4.6 | `test_reclassified_readers_are_the_ruled_three` | The callers' map is replaced by `review_classify` values |
+| `start_failure` | `repair_packet_shape_ok` | Another vocabulary by the version key (reclassified, Advisor ruling on #2680): checks that the `version` key of a repair packet is an int; a repair packet, not a claim item, and no kind or verdict word | section 4.6 | `test_reclassified_readers_are_the_ruled_three` | A repair packet carries a kind or a verdict word |
+| `start_failure` | `_matches` | Another vocabulary by the version key (reclassified, Advisor ruling on #2680): compares the `version` key of a repair packet with the repair claim's `version` (0 for a test claim) to bind the packet to the claim; no kind or verdict word | section 4.6 | `test_reclassified_readers_are_the_ruled_three` | A repair packet carries a kind or a verdict word |

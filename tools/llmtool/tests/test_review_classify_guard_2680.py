@@ -57,7 +57,8 @@ OpenCode Worker receipt, a review dispatch or handoff receipt, a Reviewer
 route) is a function-level exception (``EXCEPTIONS``).
 
 The baseline is ``BASELINE``: the functions the inventory still lists as not
-migrated (section 11 of the inventory). It may only shrink.
+migrated and not reclassified (section 11 of the inventory). It may only
+shrink.
 
 * A function found that is not on the baseline fails (a new reader).
 * A baseline entry the detector no longer finds fails (the entry is stale).
@@ -66,11 +67,27 @@ migrated (section 11 of the inventory). It may only shrink.
   is the ceiling: neither ``BASELINE`` nor a row of section 11 may hold a
   function that is not on it, so a reader added to both still fails.
 
+Every ``MERGE_TIME_BASELINE`` entry is in exactly one of three recorded states:
+
+* still in the baseline (``BASELINE``, a row of section 11);
+* migrated (``MIGRATED``): the reader classifies through review_classify;
+* reclassified as another vocabulary (``RECLASSIFIED``): by an Advisor ruling
+  recorded on Issue #2680 the reader reads no stored verdict and no claim's
+  kind, so it is a function exception (``EXCEPTIONS``, a row of section 12).
+
+``BASELINE``, ``MIGRATED`` and ``RECLASSIFIED`` are disjoint and together equal
+``MERGE_TIME_BASELINE``. An exception that is on the merge-time list is allowed
+only if it is reclassified.
+
 To remove a row when a slice migrates a reader onto review_classify: change
 the reader so the detector no longer finds it, add its entry to ``MIGRATED``
 below, and delete its row from section 11 of
-docs/design/review-reader-inventory-2680.md, all in the same change. Never edit
-``MERGE_TIME_BASELINE``, and never add an entry or a row to pass this test.
+docs/design/review-reader-inventory-2680.md, all in the same change. A
+baseline entry leaves as reclassified only by an Advisor ruling recorded on
+Issue #2680: add it to ``RECLASSIFIED`` and ``EXCEPTIONS``, delete its row
+from section 11 and add its row to section 12, all in the same change. Never
+edit ``MERGE_TIME_BASELINE``, and never add an entry or a row to pass this
+test.
 
 An exception (a function that must keep a raw read) needs a reason, a location,
 a test and a revisit condition in section 12 of the inventory. Put it in
@@ -156,6 +173,11 @@ EXCEPTIONS = frozenset((
     ('task_review', 'run_review'),
     ('task_review_part2', 'HostServices.__post_init__'),
     ('task_submission_cli', '_resume_review_result_return'),
+    # Merge-time baseline entries reclassified as another vocabulary
+    # (RECLASSIFIED below).
+    ('repair_policy', 'review_fail_count'),
+    ('start_failure', '_matches'),
+    ('start_failure', 'repair_packet_shape_ok'),
 ))
 
 # The inventory's readers that were not yet migrated when this guard merged:
@@ -236,8 +258,20 @@ MIGRATED = frozenset((
     ('task_status', '_summary'),
 ))
 
-# The readers still not migrated. It may only shrink.
-BASELINE = MERGE_TIME_BASELINE - MIGRATED
+# Merge-time baseline entries reclassified as another vocabulary: they read no
+# stored verdict and no claim's kind. Each is also in EXCEPTIONS with a row in
+# section 12 of the inventory. repair_policy.review_fail_count reads the heads
+# map its callers build (that map's own words); start_failure._matches and
+# repair_packet_shape_ok read the version key of a repair packet.
+# An addition here needs an Advisor ruling recorded on Issue #2680.
+RECLASSIFIED = frozenset((
+    ('repair_policy', 'review_fail_count'),
+    ('start_failure', '_matches'),
+    ('start_failure', 'repair_packet_shape_ok'),
+))
+
+# The readers still not migrated and not reclassified. It may only shrink.
+BASELINE = MERGE_TIME_BASELINE - MIGRATED - RECLASSIFIED
 
 
 # ---------------------------------------------------------------- detector
@@ -1063,7 +1097,11 @@ class RepositoryGuardTests(unittest.TestCase):
 
     def test_exceptions_are_scanned_modules(self):
         self.assertTrue({module for module, _ in EXCEPTIONS} <= SCANNED_MODULES)
-        self.assertEqual(EXCEPTIONS & MERGE_TIME_BASELINE, frozenset())
+        # An exception on the merge-time list is allowed only if reclassified.
+        self.assertEqual(
+            outside_ceiling(EXCEPTIONS & MERGE_TIME_BASELINE, RECLASSIFIED), [],
+            'EXCEPTIONS holds a merge-time baseline entry that is not '
+            'RECLASSIFIED.')
 
     def test_no_new_reader_and_no_stale_baseline_entry(self):
         new, stale, stale_exceptions = compare_to_baseline(
@@ -1100,8 +1138,36 @@ class RepositoryGuardTests(unittest.TestCase):
         self.assertEqual(
             outside_ceiling(MIGRATED, MERGE_TIME_BASELINE), [],
             'MIGRATED names a function that is not on MERGE_TIME_BASELINE.')
+        self.assertEqual(
+            outside_ceiling(RECLASSIFIED, MERGE_TIME_BASELINE), [],
+            'RECLASSIFIED names a function that is not on '
+            'MERGE_TIME_BASELINE.')
+        # Every merge-time entry is in exactly one of the three states.
         self.assertEqual(BASELINE & MIGRATED, frozenset())
-        self.assertEqual(BASELINE | MIGRATED, MERGE_TIME_BASELINE)
+        self.assertEqual(BASELINE & RECLASSIFIED, frozenset())
+        self.assertEqual(MIGRATED & RECLASSIFIED, frozenset())
+        self.assertEqual(BASELINE | MIGRATED | RECLASSIFIED,
+                         MERGE_TIME_BASELINE)
+        for entry in sorted(MERGE_TIME_BASELINE):
+            with self.subTest(entry=entry):
+                states = [entry in BASELINE, entry in MIGRATED,
+                          entry in RECLASSIFIED]
+                self.assertEqual(states.count(True), 1, entry)
+
+    def test_reclassified_readers_are_the_ruled_three(self):
+        # Advisor ruling on Issue #2680: exactly these three merge-time
+        # readers read another vocabulary. Any other member fails.
+        self.assertEqual(
+            RECLASSIFIED,
+            frozenset((('repair_policy', 'review_fail_count'),
+                       ('start_failure', '_matches'),
+                       ('start_failure', 'repair_packet_shape_ok'))),
+            'RECLASSIFIED differs from the readers the Advisor ruling on '
+            'Issue #2680 names. An addition needs an Advisor ruling recorded '
+            'on Issue #2680.')
+        self.assertTrue(RECLASSIFIED <= EXCEPTIONS,
+                        'a reclassified reader must be a function exception')
+        self.assertIn(('start_failure', 'inherited_rca'), BASELINE)
 
     def test_baseline_equals_the_inventory_unmigrated_rows(self):
         pairs = doc_pairs(self.doc)
