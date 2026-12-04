@@ -253,8 +253,10 @@ def _dispatched(*, version=1, verdict='FAIL', **changes):
     returned the text for every shape that had no purpose key.
     """
     claim = {'state': 'DISPATCHED', 'executor_task': EXECUTOR, 'pr': PR, 'head_sha': HEAD,
-             'version': version, 'updated_at': T1}
-    claim = _apply(claim, changes)
+             'updated_at': T1}
+    # version goes through _apply too, so version=_DROP removes the key
+    # instead of storing the sentinel.
+    claim = _apply(claim, dict(changes, version=version))
     held, event = _held(claim.get('version'), verdict=verdict)
     claim['comment_result'] = held
     return claim, _task(claim, events=[event])
