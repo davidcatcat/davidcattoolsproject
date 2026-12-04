@@ -136,7 +136,8 @@ def _stop(code):
     raise error from None
 
 
-def _stop_git(code, *, subcommand=None, started=False, exit_status=None):
+def _stop_git(code, *, subcommand=None, started=False, exit_status=None,
+              snapshot_step=None):
     error = LLMToolError('Executor completion evidence is unavailable; details omitted')
     error.completion_code = code
     error.git_started = started
@@ -144,6 +145,8 @@ def _stop_git(code, *, subcommand=None, started=False, exit_status=None):
         error.git_subcommand = subcommand
     if exit_status is not None:
         error.git_exit_status = exit_status
+    if snapshot_step is not None:
+        error.snapshot_step = snapshot_step
     raise error from None
 
 
@@ -433,15 +436,89 @@ class GitSnapshot:
     clean: bool
 
 
+def _git_snapshot_read(root, step, args, *, limit, decode=False):
+    subcommand = args[0]
+    try:
+        raw = _git(root, args, limit=limit)
+    except LLMToolError as exc:
+        if getattr(exc, 'snapshot_step', None) is None:
+            exc.snapshot_step = step
+        raise
+    if type(raw) is not bytes:
+        _stop_git('GIT_OUTPUT_INVALID', subcommand=subcommand, started=True,
+                  exit_status=0, snapshot_step=step)
+    if not decode:
+        return raw
+    try:
+        return raw.decode('utf-8', 'strict').strip()
+    except UnicodeError:
+        _stop_git('GIT_OUTPUT_INVALID', subcommand=subcommand, started=True,
+                  exit_status=0, snapshot_step=step)
+
+
+def _validate_porcelain_z_status(raw, *, step):
+    if not raw:
+        return
+    if not raw.endswith(b'\0'):
+        _stop_git('GIT_OUTPUT_INVALID', subcommand='status', started=True,
+                  exit_status=0, snapshot_step=step)
+    records = raw.split(b'\0')
+    index = 0
+    while index < len(records):
+        record = records[index]
+        index += 1
+        if not record:
+            continue
+        if len(record) < 4 or record[2:3] != b' ':
+            _stop_git('GIT_OUTPUT_INVALID', subcommand='status', started=True,
+                      exit_status=0, snapshot_step=step)
+        try:
+            record[3:].decode('utf-8', 'strict')
+        except UnicodeError:
+            _stop_git('GIT_OUTPUT_INVALID', subcommand='status', started=True,
+                      exit_status=0, snapshot_step=step)
+        if record[:2] in (b'R ', b'C ', b' R', b' C'):
+            if index >= len(records) or not records[index]:
+                _stop_git('GIT_OUTPUT_INVALID', subcommand='status', started=True,
+                          exit_status=0, snapshot_step=step)
+            try:
+                records[index].decode('utf-8', 'strict')
+            except UnicodeError:
+                _stop_git('GIT_OUTPUT_INVALID', subcommand='status', started=True,
+                          exit_status=0, snapshot_step=step)
+            index += 1
+
+
 def collect_git_snapshot(root):
     root = os.path.realpath(root)
-    actual_root = _git(root, ('rev-parse', '--show-toplevel'), limit=4096).decode().strip()
-    common = _git(root, ('rev-parse', '--path-format=absolute', '--git-common-dir'),
-                  limit=4096).decode().strip()
+    actual_root = _git_snapshot_read(
+        root, 'git_snapshot_toplevel', ('rev-parse', '--show-toplevel'),
+        limit=4096, decode=True)
+    if not actual_root:
+        _stop_git('GIT_OUTPUT_INVALID', subcommand='rev-parse', started=True,
+                  exit_status=0, snapshot_step='git_snapshot_toplevel')
+    common = _git_snapshot_read(
+        root, 'git_snapshot_common_dir',
+        ('rev-parse', '--path-format=absolute', '--git-common-dir'),
+        limit=4096, decode=True)
+    if not common:
+        _stop_git('GIT_OUTPUT_INVALID', subcommand='rev-parse', started=True,
+                  exit_status=0, snapshot_step='git_snapshot_common_dir')
     _reject_legacy_grafts(root, common)
-    branch = _git(root, ('branch', '--show-current'), limit=4096).decode().strip()
-    head = _git(root, ('rev-parse', '--verify', 'HEAD'), limit=4096).decode().strip()
-    status = _git(root, ('status', '--porcelain=v1', '-z', '--untracked-files=all'), limit=1024*1024)
+    branch = _git_snapshot_read(
+        root, 'git_snapshot_branch', ('branch', '--show-current'),
+        limit=4096, decode=True)
+    head = _git_snapshot_read(
+        root, 'git_snapshot_head', ('rev-parse', '--verify', 'HEAD'),
+        limit=4096, decode=True)
+    if not head:
+        _stop_git('GIT_OUTPUT_INVALID', subcommand='rev-parse', started=True,
+                  exit_status=0, snapshot_step='git_snapshot_head')
+    status = _git_snapshot_read(
+        root, 'git_snapshot_status',
+        ('status', '--porcelain=v1', '-z', '--untracked-files=all'),
+        limit=1024*1024, decode=False)
+    _validate_porcelain_z_status(status, step='git_snapshot_status')
     if (actual_root != root or not branch or _HEX40.fullmatch(head) is None or
             os.path.realpath(common) != common):
         _stop('GIT_BINDING_INVALID')
@@ -451,26 +528,35 @@ def collect_git_snapshot(root):
 
 def _reject_legacy_grafts(root, common_dir=None):
     """Refuse repositories whose legacy graft files can rewrite ancestry."""
+    if common_dir is None:
+        common_dir = _git_snapshot_read(
+            root, 'grafts_common_dir',
+            ('rev-parse', '--path-format=absolute', '--git-common-dir'),
+            limit=4096, decode=True)
+        if not common_dir:
+            _stop_git('GIT_OUTPUT_INVALID', subcommand='rev-parse', started=True,
+                      exit_status=0, snapshot_step='grafts_common_dir')
+    git_dir = _git_snapshot_read(
+        root, 'grafts_git_dir',
+        ('rev-parse', '--path-format=absolute', '--git-dir'),
+        limit=4096, decode=True)
+    if not git_dir:
+        _stop_git('GIT_OUTPUT_INVALID', subcommand='rev-parse', started=True,
+                  exit_status=0, snapshot_step='grafts_git_dir')
     try:
-        common_dir = common_dir or _git(
-            root, ('rev-parse', '--path-format=absolute', '--git-common-dir'),
-            limit=4096).decode('utf-8', 'strict').strip()
-        git_dir = _git(root, ('rev-parse', '--path-format=absolute', '--git-dir'),
-                       limit=4096).decode('utf-8', 'strict').strip()
-        for info_dir in {Path(common_dir) / 'info', Path(git_dir) / 'info'}:
-            grafts = info_dir / 'grafts'
-            try:
-                grafts.lstat()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                _stop('LEGACY_GRAFTS_UNSUPPORTED')
-            # Any entry is unsupported: this includes symlinks, unreadable files,
-            # directories, and other unexpected file types.
-            _stop('LEGACY_GRAFTS_UNSUPPORTED')
-    except LLMToolError:
-        raise
+        info_dirs = {Path(common_dir) / 'info', Path(git_dir) / 'info'}
     except Exception:
+        _stop('LEGACY_GRAFTS_UNSUPPORTED')
+    for info_dir in info_dirs:
+        grafts = info_dir / 'grafts'
+        try:
+            grafts.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            _stop('LEGACY_GRAFTS_UNSUPPORTED')
+        # Any entry is unsupported: this includes symlinks, unreadable files,
+        # directories, and other unexpected file types.
         _stop('LEGACY_GRAFTS_UNSUPPORTED')
 
 

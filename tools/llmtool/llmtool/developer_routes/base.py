@@ -782,10 +782,13 @@ def _snapshot_failure_facts(exc, *, default_step):
             facts['git_exit_status'] = exit_status
         return facts
     if isinstance(exc, LLMToolError):
+        step = getattr(exc, 'snapshot_step', None)
+        if type(step) is not str or _FIXED_STEP_RE.fullmatch(step) is None:
+            step = default_step
         inner = getattr(exc, 'completion_code', None)
         if type(inner) is not str or _FIXED_CODE_RE.fullmatch(inner) is None:
             inner = 'GIT_INSPECTION_FAILED'
-        facts = {'snapshot_step': default_step, 'inner_code': inner}
+        facts = {'snapshot_step': step, 'inner_code': inner}
         started = getattr(exc, 'git_started', None)
         subcommand = getattr(exc, 'git_subcommand', None)
         if started is True and type(subcommand) is str and _GIT_SUBCOMMAND_RE.fullmatch(subcommand) is not None:
@@ -1179,6 +1182,12 @@ def _git_status_paths(root):
             facts=_snapshot_failure_facts(exc, default_step='status'),
         ) from None
     if type(raw) is not bytes:
+        raise RouteError(
+            'ROUTE_GIT_STATUS_INVALID',
+            facts=_snapshot_output_invalid_facts(
+                'status', 'status', inner_code='ROUTE_GIT_STATUS_INVALID'),
+        )
+    if raw and not raw.endswith(b'\0'):
         raise RouteError(
             'ROUTE_GIT_STATUS_INVALID',
             facts=_snapshot_output_invalid_facts(

@@ -16,26 +16,35 @@ except ImportError:
     from tests.test_developer_route_contract import FakeBoundary, FakeRoute
 
 
-# Every Git read performed by capture_snapshot() and _git_status_paths().
-# Tuple: (snapshot_step, git_subcommand, args_prefix, bad_output)
+# Every Git read performed by capture_snapshot(), collect_git_snapshot(), and _git_status_paths().
+# Tuple: (snapshot_step, git_subcommand, args_pattern, bad_output, before_occ, after_occ)
 SNAPSHOT_GIT_READS = (
-    ('branch', 'branch', ('branch', '--show-current'), b'\xff'),
-    ('branch_ref', 'rev-parse', ('rev-parse', '--verify', 'refs/heads/'), b'\xff'),
-    ('git_dir', 'rev-parse', ('rev-parse', '--path-format=absolute', '--git-dir'), b'\n'),
-    ('common_dir', 'rev-parse', ('rev-parse', '--path-format=absolute', '--git-common-dir'), b'\xff'),
+    ('branch', 'branch', ('branch', '--show-current'), b'\xff', 2, 1),
+    ('branch_ref', 'rev-parse', ('rev-parse', '--verify', 'refs/heads/'), b'\xff', 1, 1),
+    ('git_dir', 'rev-parse', ('rev-parse', '--path-format=absolute', '--git-dir'), b'\n', 3, 1),
+    ('common_dir', 'rev-parse', ('rev-parse', '--path-format=absolute', '--git-common-dir'), b'\xff', 2, 1),
     ('refs', 'for-each-ref',
      ('for-each-ref', '--format=%(refname) %(objectname) %(*objectname) %(objecttype)'),
-     b'malformed-ref-line\n'),
+     b'malformed-ref-line\n', 1, 1),
     ('worktree_branches', 'worktree', ('worktree', 'list', '--porcelain'),
-     b'branch refs/heads/\xff\n'),
-    ('head', 'rev-parse', ('rev-parse', '--verify', 'HEAD'), b''),
-    ('head_commits', 'rev-list', ('rev-list', '--topo-order', 'HEAD'), b'\xff'),
-    ('index', 'ls-files', ('ls-files', '--stage', '-z'), b'bad-index-without-nul'),
+     b'branch refs/heads/\xff\n', 1, 1),
+    ('head', 'rev-parse', ('rev-parse', '--verify', 'HEAD'), b'', 2, 1),
+    ('head_commits', 'rev-list', ('rev-list', '--topo-order', 'HEAD'), b'\xff', 1, 1),
+    ('index', 'ls-files', ('ls-files', '--stage', '-z'), b'bad-index-without-nul', 1, 1),
     ('stash', 'for-each-ref', ('for-each-ref', '--format=%(objectname)', 'refs/stash'),
-     b'not-a-sha\n'),
+     b'not-a-sha\n', 1, 1),
     ('status', 'status',
      ('status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored'),
-     b'??x\0'),
+     b'??x\0', 1, 1),
+    ('git_snapshot_toplevel', 'rev-parse', ('rev-parse', '--show-toplevel'), b'\xff', None, 1),
+    ('git_snapshot_common_dir', 'rev-parse',
+     ('rev-parse', '--path-format=absolute', '--git-common-dir'), b'\xff', None, 2),
+    ('grafts_git_dir', 'rev-parse',
+     ('rev-parse', '--path-format=absolute', '--git-dir'), b'\n', None, 2),
+    ('git_snapshot_branch', 'branch', ('branch', '--show-current'), b'\xff', None, 2),
+    ('git_snapshot_head', 'rev-parse', ('rev-parse', '--verify', 'HEAD'), b'', None, 2),
+    ('git_snapshot_status', 'status',
+     ('status', '--porcelain=v1', '-z', '--untracked-files=all'), b'?? out.txt', None, 1),
 )
 
 # Tolerated/fallback reads in capture_snapshot() that do not refuse the snapshot.
@@ -48,22 +57,19 @@ TOLERATED_GIT_READS = (
 FAILURE_CASES = ('not_started', 'failed_status', 'unusable_output', 'too_large')
 
 
-def _matches_prefix(args, prefix):
-    if len(args) < len(prefix):
-        return False
-    for index, item in enumerate(prefix):
-        if index == len(prefix) - 1 and item.endswith('/'):
-            if not args[index].startswith(item):
-                return False
-        elif args[index] != item:
-            return False
-    return True
+def _matches_args(args, pattern):
+    if pattern == ('config', '--no-includes', '--null', '--list', '--file'):
+        return len(args) == len(pattern) + 1 and tuple(args[:len(pattern)]) == pattern
+    if pattern[-1].endswith('/'):
+        return (len(args) == len(pattern) and
+                tuple(args[:-1]) == pattern[:-1] and
+                args[-1].startswith(pattern[-1]))
+    return tuple(args) == pattern
 
 
-def _match_index(args):
-    matches = [index for index, entry in enumerate(SNAPSHOT_GIT_READS)
-               if _matches_prefix(args, entry[2])]
-    return matches[0] if len(matches) == 1 else None
+def _match_indices(args):
+    return [index for index, entry in enumerate(SNAPSHOT_GIT_READS)
+            if _matches_args(args, entry[2])]
 
 
 def _init_repo(root):
@@ -119,19 +125,25 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / 'repo'
             root.mkdir()
-            _init_repo(root)
+            request = _init_repo(root)
             with mock.patch.object(route_base.task_completion, '_git', side_effect=spy):
-                route_base.capture_snapshot(root)
-                route_base._git_status_paths(root)
+                route_base.run_route(
+                    self.route,
+                    request,
+                    gate=lambda: True,
+                    runner=lambda *_args: (0, b'output', b''),
+                    boundary=FakeBoundary(),
+                    snapshot=route_base.capture_snapshot,
+                )
 
         seen_indices = set()
         for args in recorded:
-            idx = _match_index(args)
-            if idx is not None:
-                seen_indices.add(idx)
+            indices = _match_indices(args)
+            if indices:
+                seen_indices.update(indices)
                 continue
             self.assertTrue(
-                any(_matches_prefix(args, prefix) for prefix in TOLERATED_GIT_READS),
+                any(_matches_args(args, pattern) for pattern in TOLERATED_GIT_READS),
                 f'Unlisted Git read performed by route: {args!r}',
             )
         self.assertEqual(seen_indices, set(range(len(SNAPSHOT_GIT_READS))))
@@ -142,19 +154,23 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
             root.mkdir()
             request = _init_repo(root)
             real_git = task_completion._git
-            git_snap = route_base.task_completion.collect_git_snapshot(root)
 
             for phase in ('before', 'after'):
                 expected_label = 'PRE_SPAWN_SNAPSHOT' if phase == 'before' else 'SNAPSHOT'
                 expected_code = f'FAKE_GIT_STATE_CHANGED_{expected_label}'
-                for target_step, subcommand, prefix, bad_output in SNAPSHOT_GIT_READS:
+                for target_step, subcommand, pattern, bad_output, before_occ, after_occ in SNAPSHOT_GIT_READS:
+                    target_occ = before_occ if phase == 'before' else after_occ
+                    if target_occ is None:
+                        continue
                     for case in FAILURE_CASES:
                         with self.subTest(phase=phase, step=target_step, case=case):
-                            seen_before = {'done': False}
+                            state = {'after_runner': False, 'hits': 0}
 
                             def failing_git(repo_root, args, **kwargs):
-                                if _matches_prefix(args, prefix):
-                                    if phase == 'before' or seen_before['done']:
+                                if (_matches_args(args, pattern) and
+                                        (phase == 'before' or state['after_runner'])):
+                                    state['hits'] += 1
+                                    if state['hits'] == target_occ:
                                         if case == 'not_started':
                                             raise _make_git_error(
                                                 'GIT_INSPECTION_UNAVAILABLE', started=False)
@@ -175,26 +191,21 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
                                 return real_git(repo_root, args, **kwargs)
 
                             def runner(*_args):
-                                seen_before['done'] = True
+                                state['after_runner'] = True
                                 return 0, b'output', b''
 
                             with mock.patch.object(
-                                route_base.task_completion,
-                                'collect_git_snapshot',
-                                return_value=git_snap,
+                                route_base.task_completion, '_git', side_effect=failing_git
                             ):
-                                with mock.patch.object(
-                                    route_base.task_completion, '_git', side_effect=failing_git
-                                ):
-                                    with self.assertRaises(RouteError) as caught:
-                                        route_base.run_route(
-                                            self.route,
-                                            request,
-                                            gate=lambda: True,
-                                            runner=runner,
-                                            boundary=FakeBoundary(),
-                                            snapshot=route_base.capture_snapshot,
-                                        )
+                                with self.assertRaises(RouteError) as caught:
+                                    route_base.run_route(
+                                        self.route,
+                                        request,
+                                        gate=lambda: True,
+                                        runner=runner,
+                                        boundary=FakeBoundary(),
+                                        snapshot=route_base.capture_snapshot,
+                                    )
 
                             exc = caught.exception
                             self.assertEqual(exc.code, expected_code)
@@ -230,16 +241,18 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
                                 self.assertNotIn(forbidden, rendered)
 
     def test_malformed_status_after_git_ran_records_status_subcommand(self):
-        with mock.patch.object(route_base.task_completion, '_git', return_value=b'??x\0'):
-            with self.assertRaises(RouteError) as caught:
-                route_base._git_status_paths('/tmp/ignored')
-        self.assertEqual(caught.exception.code, 'ROUTE_GIT_STATUS_INVALID')
-        self.assertEqual(caught.exception.facts, {
-            'snapshot_step': 'status',
-            'git_subcommand': 'status',
-            'git_exit_status': 0,
-            'inner_code': 'ROUTE_GIT_STATUS_INVALID',
-        })
+        for raw in (b'??x\0', b'?? out.txt', b'R  new.txt\0old.txt'):
+            with self.subTest(raw=raw):
+                with mock.patch.object(route_base.task_completion, '_git', return_value=raw):
+                    with self.assertRaises(RouteError) as caught:
+                        route_base._git_status_paths('/tmp/ignored')
+                self.assertEqual(caught.exception.code, 'ROUTE_GIT_STATUS_INVALID')
+                self.assertEqual(caught.exception.facts, {
+                    'snapshot_step': 'status',
+                    'git_subcommand': 'status',
+                    'git_exit_status': 0,
+                    'inner_code': 'ROUTE_GIT_STATUS_INVALID',
+                })
 
     def test_non_llmtool_exception_records_generic_inner_code_and_no_text(self):
         with tempfile.TemporaryDirectory() as temp:
