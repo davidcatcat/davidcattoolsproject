@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import signal
 import stat
 import sys
 import time
@@ -331,6 +332,83 @@ def _resolve_test_target(root, path, kind):
     return start_dir, filename, target_stat is not None
 
 
+# #3483: the whole end-of-module cleanup (scan, stop, kill, wait) is bounded.
+_KILL_WAIT_SECONDS = 5.0
+_FREEZE_ROUNDS = 5
+
+
+def _descendant_pids(root_pid, limit):
+    """Pids below ``root_pid`` by parent links, whatever session or group they
+    are in. Best effort: an unreadable process table gives an empty list."""
+    try:
+        done = _m.subprocess.run(
+            ['ps', '-axo', 'pid=,ppid='], stdin=_m.subprocess.DEVNULL,
+            stdout=_m.subprocess.PIPE, stderr=_m.subprocess.DEVNULL,
+            env={'PATH': '/bin:/usr/bin:/usr/local/bin', 'LC_ALL': 'C'},
+            shell=False, close_fds=True, check=False,
+            timeout=max(.1, limit))
+    except (OSError, _m.subprocess.SubprocessError):
+        return []
+    children = {}
+    for line in done.stdout.decode('ascii', 'replace').splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not all(p.isdigit() for p in parts):
+            continue
+        children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found, queue = [], [root_pid]
+    seen = {root_pid}
+    while queue:
+        for pid in children.get(queue.pop(), ()):
+            if pid not in seen:
+                seen.add(pid)
+                found.append(pid)
+                queue.append(pid)
+    return found
+
+
+def _signal_pid(pid, sig):
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+
+def _end_test_process(process):
+    """End a test process and everything it started, within a fixed bound.
+
+    A child in its own session is outside the process group, so the group kill
+    alone misses it. Freeze the tree (so nothing forks away), kill the group and
+    every tree member, then wait for the process with a bound. Never raises
+    for a process that will not die; the caller records the timeout."""
+    deadline = time.monotonic() + _KILL_WAIT_SECONDS
+    members = set()
+    if process.poll() is None:
+        _signal_pid(process.pid, signal.SIGSTOP)
+    for _ in range(_FREEZE_ROUNDS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        fresh = set(_descendant_pids(process.pid, remaining)) - members
+        if not fresh:
+            break
+        members |= fresh
+        for pid in fresh:
+            _signal_pid(pid, signal.SIGSTOP)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            process.kill()
+        except OSError:
+            pass
+    for pid in members:
+        _signal_pid(pid, signal.SIGKILL)
+    try:
+        process.wait(timeout=max(.1, deadline - time.monotonic()))
+    except _m.subprocess.TimeoutExpired:
+        pass
+
+
 def _run_registered_tests(root, source_sha, eligible, *, home, pycache=None):
     per_module_timeout, total_timeout = _m._local_test_timeouts()
     evidence = []
@@ -365,6 +443,7 @@ def _run_registered_tests(root, source_sha, eligible, *, home, pycache=None):
         deadline = min(time.monotonic() + per_module_timeout, run_deadline)
         selector = selectors.DefaultSelector()
         started = time.monotonic()
+        finished = False
         try:
             os.set_blocking(process.stdout.fileno(), False)
             selector.register(process.stdout, selectors.EVENT_READ)
@@ -381,16 +460,15 @@ def _run_registered_tests(root, source_sha, eligible, *, home, pycache=None):
                             _stop('TEST_OUTPUT_TOO_LARGE')
                         output.extend(chunk)
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
+            finished = True
         except _m.subprocess.TimeoutExpired:
             _stop('TEST_RUNNER_TIMEOUT')
         finally:
             selector.close()
-            if process.poll() is None:
-                try:
-                    os.killpg(process.pid, 9)
-                except OSError:
-                    process.kill()
-                process.wait()
+            # Any early exit ends the whole tree, also when the process itself
+            # is gone but a child still holds the pipe (#3483).
+            if not finished or process.poll() is None:
+                _end_test_process(process)
             process.stdout.close()
         item = {
             'path': path, 'source_sha': source_sha, 'exit_code': code,
