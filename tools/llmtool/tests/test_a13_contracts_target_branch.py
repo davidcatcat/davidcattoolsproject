@@ -39,7 +39,6 @@ network is used, no real home directory and no filesystem access happen
 beyond reading the module sources.
 """
 
-import importlib.machinery
 import importlib.util
 import os
 import sys
@@ -81,19 +80,15 @@ def _import_a13_modules():
         if dotted in sys.modules:
             loaded[source_name] = sys.modules[dotted]
             continue
-        with open(
-            os.path.join(_PACKAGE_DIR, source_name), "r", encoding="utf-8"
-        ) as source_file:
+        file_path = os.path.join(_PACKAGE_DIR, source_name)
+        with open(file_path, "r", encoding="utf-8") as source_file:
             source_code = source_file.read()
         module = importlib.util.module_from_spec(
-            importlib.util.spec_from_loader(
-                dotted,
-                loader=importlib.machinery.SourceFileLoader(dotted, None),
-            )
+            importlib.util.spec_from_file_location(dotted, file_path)
         )
         sys.modules[dotted] = module
         try:
-            code = compile(source_code, source_name, "exec")
+            code = compile(source_code, file_path, "exec")
             module.__package__ = _PKG_NAME
             exec(code, module.__dict__)
         except BaseException:
