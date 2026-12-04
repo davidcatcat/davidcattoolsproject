@@ -142,6 +142,7 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
             root.mkdir()
             request = _init_repo(root)
             real_git = task_completion._git
+            git_snap = route_base.task_completion.collect_git_snapshot(root)
 
             for phase in ('before', 'after'):
                 expected_label = 'PRE_SPAWN_SNAPSHOT' if phase == 'before' else 'SNAPSHOT'
@@ -178,17 +179,22 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
                                 return 0, b'output', b''
 
                             with mock.patch.object(
-                                route_base.task_completion, '_git', side_effect=failing_git
+                                route_base.task_completion,
+                                'collect_git_snapshot',
+                                return_value=git_snap,
                             ):
-                                with self.assertRaises(RouteError) as caught:
-                                    route_base.run_route(
-                                        self.route,
-                                        request,
-                                        gate=lambda: True,
-                                        runner=runner,
-                                        boundary=FakeBoundary(),
-                                        snapshot=route_base.capture_snapshot,
-                                    )
+                                with mock.patch.object(
+                                    route_base.task_completion, '_git', side_effect=failing_git
+                                ):
+                                    with self.assertRaises(RouteError) as caught:
+                                        route_base.run_route(
+                                            self.route,
+                                            request,
+                                            gate=lambda: True,
+                                            runner=runner,
+                                            boundary=FakeBoundary(),
+                                            snapshot=route_base.capture_snapshot,
+                                        )
 
                             exc = caught.exception
                             self.assertEqual(exc.code, expected_code)
