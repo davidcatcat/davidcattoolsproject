@@ -188,7 +188,8 @@ class UnknownClaimsBuildNoResultTests(unittest.TestCase):
                 self.assertFalse(
                     review_classify.classify_item_kind(item) in
                     (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)
-                    and type(review_classify.classify_item_version(item)) is int)
+                    and review_classify.classify_item_version(item)
+                    != review_classify.UNKNOWN)
 
     def test_unknown_item_alone_shows_no_claim(self):
         # Before: an unknown item without a purpose key was shown, e.g.
@@ -214,6 +215,14 @@ class UnknownClaimsBuildNoResultTests(unittest.TestCase):
                 state, evidence, ctx = classify([dispatched], pid=4242)
                 self.assertEqual((state, evidence), ('FINISH', [GENERIC_IDLE]))
                 self.assertEqual(ctx.live_calls, [])
+
+    def test_classifier_unknown_version_alone_decides_eligibility(self):
+        # The reader adds no shape check of its own: when review_classify
+        # answers unknown for the version of an otherwise valid formal claim,
+        # that answer alone skips the claim.
+        with mock.patch.object(review_classify, 'classify_item_version',
+                               lambda item: review_classify.UNKNOWN):
+            self.assertEqual(classify([formal(2)])[:2], ('FINISH', [GENERIC_IDLE]))
 
 
 if __name__ == '__main__':

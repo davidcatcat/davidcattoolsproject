@@ -324,7 +324,7 @@ def _classify_task(ctx, row, task_id, gates, rows_by_id):
         for item in matching:
             kind = review_classify.classify_item_kind(item)
             version = review_classify.classify_item_version(item)
-            if kind in _VERDICT_CLAIM_KINDS and type(version) is int:
+            if kind in _VERDICT_CLAIM_KINDS and version != review_classify.UNKNOWN:
                 candidates.append((version, item))
         if candidates or not matching:
             version, claim = max(candidates, key=lambda pair: pair[0])
