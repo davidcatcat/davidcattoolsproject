@@ -256,36 +256,6 @@
   }
   layoutBtn.addEventListener("click", function () { setGrid(!grid); });
 
-  // ---- 主頁 | 辦公室 | 任務白板 | 終端機 in one page: the other pages are shown in frames, so
-  // switching never leaves this page and never ends a terminal -------------
-  var views = {
-    home: { link: document.getElementById("go-home"), frame: document.getElementById("home-frame"), src: "./" },
-    office: { link: document.getElementById("go-office"), frame: document.getElementById("office-frame"), src: "office" },
-    board: { link: document.getElementById("go-board"), frame: document.getElementById("board-frame"), src: "board" },
-    term: { link: document.getElementById("go-term"), frame: null }
-  };
-  function view(which) {
-    Object.keys(views).forEach(function (key) {
-      var v = views[key], on = key === which;
-      if (v.frame) {
-        if (on && !v.frame.getAttribute("src")) v.frame.setAttribute("src", v.src);
-        v.frame.hidden = !on;
-      }
-      v.link.classList.toggle("on", on);
-      if (on) v.link.setAttribute("aria-current", "page"); else v.link.removeAttribute("aria-current");
-    });
-    document.body.classList.toggle("view-board", which !== "term");
-    if (which === "term") {
-      requestAnimationFrame(function () {
-        refit();
-        if (active && tabs[active]) tabs[active].term.focus();
-      });
-    }
-  }
-  Object.keys(views).forEach(function (key) {
-    views[key].link.addEventListener("click", function (e) { e.preventDefault(); view(key); });
-  });
-
   document.getElementById("new-tab").addEventListener("click", newTab);
   window.addEventListener("resize", relayout);
   if (window.ResizeObserver) new ResizeObserver(refit).observe(panesEl);

@@ -10,17 +10,13 @@
 </head>
 <body class="term-page">
 <header class="bar">
-  <div class="brand"><span class="logo"></span><h1>llmtool</h1></div>
-  <nav class="pages"><a href="./" id="go-home">主頁</a><a href="office" id="go-office">辦公室</a><a href="board" id="go-board">任務白板</a><a href="terminal" id="go-term" class="on" aria-current="page">終端機</a></nav>
+  <div class="brand"><span class="logo"></span><h1>llmtool 終端機</h1></div>
   <div class="tabs" id="tabs" role="tablist"></div>
   <button id="layout" type="button" class="new-tab layout" title="切換：一次看一個（分頁）或全部並排">並排</button>
   <button id="new-tab" type="button" class="new-tab" title="開新終端（在這台 Mac 上執行）">＋</button>
   <div class="status"><span id="term-status">載入中…</span></div>
 </header>
 <main id="panes" class="panes"></main>
-<iframe id="home-frame" class="board-frame" title="主頁" allowfullscreen hidden></iframe>
-<iframe id="office-frame" class="board-frame" title="辦公室" allowfullscreen hidden></iframe>
-<iframe id="board-frame" class="board-frame" title="任務白板" hidden></iframe>
 <div id="empty" class="term-empty" hidden>
   <p>還沒有終端。按右上的 ＋ 開一個。</p>
   <p class="hint">終端在這台 Mac 上以你的帳號執行，跟 macOS Terminal 視窗一樣：關掉或重新整理這個網頁，裡面的程式就會結束。</p>
