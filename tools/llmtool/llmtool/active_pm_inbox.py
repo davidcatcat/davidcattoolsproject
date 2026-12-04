@@ -56,7 +56,7 @@ import stat
 import time
 from pathlib import Path
 
-from . import idle_route_notes, idle_route_reminder
+from . import idle_route_notes, idle_route_reminder, review_classify
 from .errors import LLMToolError
 from .store_fingerprint import fingerprint_directory
 from .task_index import TaskStatusIndex, record_key
@@ -431,8 +431,14 @@ def _developer_session(record):
 
 
 def _review_digest(record, claim):
+    """The identity of a review claim's UNKNOWN terminal event.
+
+    The version comes from review_classify (#2680): a claim it does not
+    recognise contributes the constant ``unknown``, never its own version, so
+    its event still reaches the PM but nothing is built from that version.
+    """
     return _identity(_REVIEW_UNKNOWN_DOMAIN, record['task_id'], claim.get('pr'),
-                     claim.get('version'), claim.get('head_sha'),
+                     review_classify.classify_item_version(claim), claim.get('head_sha'),
                      claim.get('reviewer_task') or '')
 
 
@@ -444,14 +450,24 @@ def _closed(record):
 
 
 def _higher_formal_claim(record, claim):
-    """True when a formal claim with a higher version exists on this PR and head."""
-    version = claim.get('version')
-    return type(version) is int and any(
-        'purpose' not in other and other.get('review_kind', 'formal') == 'formal' and
-        other.get('pr') == claim.get('pr') and
-        other.get('head_sha') == claim.get('head_sha') and
-        type(other.get('version')) is int and other['version'] > version
-        for other in _review_claims(record))
+    """True when a formal claim with a higher version exists on this PR and head.
+
+    Kind and version come from review_classify (#2680). A claim whose version it
+    answers ``unknown`` for has no higher claim; another claim counts only when
+    it classifies formal with a known version.
+    """
+    version = review_classify.classify_item_version(claim)
+    if version == review_classify.UNKNOWN:
+        return False
+    for other in _review_claims(record):
+        if (review_classify.classify_item_kind(other) != review_classify.KIND_FORMAL or
+                other.get('pr') != claim.get('pr') or
+                other.get('head_sha') != claim.get('head_sha')):
+            continue
+        other_version = review_classify.classify_item_version(other)
+        if other_version != review_classify.UNKNOWN and other_version > version:
+            return True
+    return False
 
 
 def _terminal_kind(event):
