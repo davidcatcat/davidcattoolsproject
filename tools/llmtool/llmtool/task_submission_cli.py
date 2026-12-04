@@ -10789,12 +10789,17 @@ def _claimed_repair_task_ids(records):
 
 
 def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids):
-    """True only when ``record`` is an established PM_SPEC_CORRECTION original.
+    """True only when ``record`` is an established PM_SPEC_CORRECTION original (#3277).
 
-    Fails closed (False, counted as a repair) on any missing, malformed, or
-    contradictory evidence: a PSC original must be a ``continues`` continuation,
-    must not be named by any review/EC2 repair claim or carry ``repair_packet``,
-    and must carry a JSON ``response`` with ``decision == 'PM_SPEC_CORRECTION'``.
+    Judged from fields a real ``task record-pm --continues`` record carries,
+    never from a decision field (the record-pm response schema has none). Fails
+    closed (False, counted as a repair) on any missing, malformed, or
+    contradictory evidence. A PSC original must be a ``continues`` continuation
+    (the predecessor may be on any D6), must not be named by any review or EC2
+    repair claim, must not carry ``repair_packet``, and must carry a ``response``
+    that record-pm itself accepts as a Developer assignment (``_pm_assignment``:
+    exactly schema_version, summary and developer_assignment, with a valid
+    assignment object).
     """
     if claimed_repair_ids is None or type(record) is not dict:
         return False
@@ -10809,10 +10814,9 @@ def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids):
     if type(response) is not str:
         return False
     try:
-        parsed = json.loads(response)
+        return _pm_assignment(response) is not None
     except Exception:
         return False
-    return type(parsed) is dict and parsed.get('decision') == 'PM_SPEC_CORRECTION'
 
 
 def _count_psc_originals(records_by_id, task_ids, ec2_ids, all_records):
@@ -11127,7 +11131,9 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
         return
     # Review rounds: every counted run except new EC2 repair runs; a
     # legacy EC2 run still counts here. The first run is the ROOT original
-    # Developer run, and any established PM_SPEC_CORRECTION continuation is
+    # Developer run, and any established PM_SPEC_CORRECTION continuation (a
+    # record-pm --continues Task in the real response shape, not named by a
+    # repair claim and without a repair packet; see _is_psc_original) is
     # another original run, so only repair runs count toward repair_max.
     review_runs = [task_id for task_id in counted if task_id not in new_ec2_ids]
     count = len(review_runs)
