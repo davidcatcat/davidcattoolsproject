@@ -108,10 +108,42 @@ A source search of main at `8077b12f3e250c0b4aa81562d807ef21da2bf764`
 found five production importers of
 `tools/llmtool/llmtool/project_context.py`: the three read modules named
 above, plus `tools/llmtool/llmtool/d6_tooling_override.py` and
-`tools/llmtool/llmtool/d6_project_context.py`. The last two are named
-only; this entry does not describe them. No module under
+`tools/llmtool/llmtool/d6_project_context.py`. The last two are described
+below from their source at the pin. No module under
 `tools/llmtool/llmtool`, `tools/llmtool/scripts` or `scripts` imports any
 of the five.
+
+### The two other importers under `tools/llmtool/llmtool`
+
+Each of the two importers named in the source search above is described
+here from its source at the pin — what it imports from
+`tools/llmtool/llmtool/project_context.py` and what it uses it for:
+
+- [d6_tooling_override.py](../../tools/llmtool/llmtool/d6_tooling_override.py)
+  imports `ProjectContext` (relatively, as `.project_context`). It uses
+  the import to type the `project_context` parameter of
+  `d6_tooling_override_allowed` and to branch on it in the fail-closed
+  gate decision: a selection that is not `None` but is not a
+  `ProjectContext` is refused with `D6ToolingOverrideError` carrying
+  `D6_PROJECT_CONTEXT_INVALID`; a selected `ProjectContext` is refused
+  with `D6ToolingOverrideError` carrying `ENV_BOOTSTRAP_SOURCE_UNTRUSTED`
+  when either `approved_tooling_override` or `task_object_store_script`
+  is not boolean `False`, and allowed only when both are `False`; and a
+  `None` selection is refused with `D6_PROJECT_CONTEXT_INVALID` unless
+  `legacy_entry` is `True`, in which case both flags must be booleans or
+  the refusal is `ENV_BOOTSTRAP_SOURCE_UNTRUSTED`.
+- [d6_project_context.py](../../tools/llmtool/llmtool/d6_project_context.py)
+  imports `ProjectContext` (absolutely, as `llmtool.project_context`). It
+  uses the import in `require_d6_project_context` to type-check the
+  `projects` argument, which must be a non-empty `Mapping` of non-empty
+  string keys to `ProjectContext` instances whose `project_id` equals
+  their key. It also uses the selected project's `canonical_root` and
+  `workspace_root`: the `path` argument must be a resolved, normalized
+  absolute path inside or equal to one of the two, and must not be
+  inside or equal to the `canonical_root`, `workspace_root` or
+  `tasks_root` of any other project in the mapping. Every refusal raises
+  `D6ProjectContextError` with `D6_PROJECT_CONTEXT_INVALID` and no
+  offending value.
 
 ### Consequence
 
