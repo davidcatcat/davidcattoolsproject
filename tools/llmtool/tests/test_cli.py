@@ -134,6 +134,20 @@ class CLITests(unittest.TestCase):
         }
         self.assertEqual(parsed_actions - set(TASK_ACTIONS), unchanged_actions)
 
+    def test_supersede_closure_is_a_local_dry_run_action_without_fresh_source(self):
+        # #3364 B: it only reads GitHub and writes Task records, so no fresh source.
+        self.assertEqual(TASK_ACTIONS['supersede-closure'],
+                         ('run_task_supersede_closure', False))
+        parser = parser_for_cli()
+        task_parser = parser._subparsers._group_actions[0].choices['task']
+        supersede = task_parser._subparsers._group_actions[0].choices['supersede-closure']
+        pm_session = 'pm-supersede-cli-3364'
+        default = supersede.parse_args(['--pm-session', pm_session])
+        self.assertEqual((default.execute, default.max_tasks), (False, None))
+        chosen = supersede.parse_args(['--pm-session', pm_session, '--execute',
+                                       '--max-tasks', '3'])
+        self.assertEqual((chosen.execute, chosen.max_tasks), (True, 3))
+
     def test_claude_bind_cli_dispatches_to_handler(self):
         from llmtool.cli import main
         from unittest.mock import patch
