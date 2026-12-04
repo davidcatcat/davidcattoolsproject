@@ -12,7 +12,7 @@
   var OTHER = "#b9aec0";
   var ZONE = { issues: "inbox", queued: "pm", developing: "dev", testing: "test", reviewing: "review",
     repairing: "repair", merging: "ship", done: "done", blocked: "blocked" };
-  var CAP = { inbox: 5, pm: 4, desk: 2, test: 8, reviewer: 6, loose: 4, repair: 6, ship: 4, blocked: 5 };
+  var CAP = { inbox: 3, pm: 4, desk: 2, test: 8, reviewer: 6, loose: 4, repair: 6, ship: 4, blocked: 5 };
   var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   // ---- helpers -----------------------------------------------------------
