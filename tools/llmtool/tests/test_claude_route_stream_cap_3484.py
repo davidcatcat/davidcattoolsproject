@@ -312,6 +312,11 @@ class ClaudeRouteStreamCap3484Tests(unittest.TestCase):
             model="gpt-5", backend="EPHEMERAL_SINGLE_CALL",
             request_sha=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
         )
+        record["pm_route_binding"] = {
+            "type": "openai-compatible",
+            "model": "gpt-5",
+            "base_url": None,
+        }
         record["response"] = json.dumps({
             "schema_version": 1,
             "summary": "ok",
