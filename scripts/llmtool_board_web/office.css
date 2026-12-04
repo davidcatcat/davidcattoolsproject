@@ -69,7 +69,7 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 
 /* tickets */
 .tks { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; justify-content: center; min-height: 20px; }
-.z-inbox .tks, .z-repair .tks { flex-direction: column; align-items: flex-start; flex-wrap: nowrap; }
+.z-inbox .tks { flex-direction: column; align-items: flex-start; flex-wrap: nowrap; }
 .tk { display: inline-flex; align-items: stretch; background: #fff; color: var(--ink); border: 3px solid var(--ink); border-radius: 0;
   padding: 0; font: inherit; font-size: 11px; line-height: 1.45; white-space: nowrap; cursor: pointer; flex: none; }
 .tk:hover { background: #fff9c9; }
@@ -131,12 +131,14 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .seat.rv .tks { max-width: 230px; }
 .seat.loose { gap: 4px; }
 .team { display: flex; align-items: flex-end; justify-content: center; gap: 3px; }
-.crew { display: flex; align-items: flex-end; gap: 10px; min-height: 30px; }
-.tool { display: flex; align-items: flex-end; gap: 6px; margin-left: 14px; }
+.benches { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px 10px; align-items: end; align-content: center; justify-items: center; }
+.benchrow { display: flex; align-items: flex-end; gap: 4px; }
+.z-repair .desk { width: 64px; height: 22px; }
+.z-repair .trayrow { align-items: center; flex-wrap: wrap; }
+.tool { display: flex; align-items: flex-end; gap: 2px; }
 .tool .spark { color: #e8a12d; visibility: hidden; }
 .tool.on .spr { transform-origin: 50% 95%; animation: swing .6s steps(2, jump-none) infinite; }
 .tool.on .spark { visibility: visible; animation: blink .6s steps(2, jump-none) infinite; }
-.bench { width: 120px; height: 10px; flex: none; background: #c9955e; border: 4px solid var(--ink); box-shadow: 4px 4px 0 rgba(59,47,58,.25); }
 .shiplist { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 4px; justify-content: center; }
 .shiprow { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .shiprow .note { overflow: hidden; text-overflow: ellipsis; }

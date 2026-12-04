@@ -12,7 +12,7 @@
   var OTHER = "#b9aec0";
   var ZONE = { issues: "inbox", queued: "pm", developing: "dev", testing: "test", reviewing: "review",
     repairing: "repair", merging: "ship", done: "done", blocked: "blocked" };
-  var CAP = { inbox: 3, pm: 4, desk: 3, crew: 4, test: 8, reviewer: 6, loose: 4, repair: 6, ship: 4, blocked: 5 };
+  var CAP = { inbox: 3, pm: 4, desk: 3, crew: 4, test: 8, reviewer: 6, loose: 4, repair: 3, ship: 4, blocked: 5 };
   var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   // ---- helpers -----------------------------------------------------------
@@ -386,20 +386,30 @@
   function drawRepair(m, devs) {
     var hold = m.repair.filter(function (c) { return c.column === "external"; }).length;
     zones.repair.count.textContent = "修復中 " + (m.repair.length - hold) + (hold ? "＋⏳" + hold : "");
-    // whoever runs a repair stands at the bench, one figure per running repair,
-    // also when the same Developer has other work at its desk
+    // Four repair desks (2x2), each with a small hammer. Every running repair
+    // takes one desk: its Developer's figure, its ticket, and the hammer strikes.
+    // The same Developer may also have other work at its own desk.
     var here = [];
-    devs.forEach(function (v) { v.fixing.forEach(function () { here.push(v); }); });
-    var busy = anyRun(m.repair);
-    fill("repair", sig(m.repair) + "/" + here.map(function (v) { return v.route; }).join(","), function (b) {
-      var crew = el("div", "crew");
-      here.slice(0, CAP.crew).forEach(function (v) {
-        crew.appendChild(el("div", "sleeper", null, blob(v.color, "busy", here.length > 2 ? 3 : 4), el("span", "nm", v.title)));
-      });
-      if (here.length > CAP.crew) crew.appendChild(el("span", "more", "還有 " + (here.length - CAP.crew) + " 個"));
-      crew.appendChild(el("div", "tool" + (busy ? " on" : ""), null, art("hammer", 4), el("span", "spark", "✦")));
-      b.appendChild(el("div", "mid stack", null, crew, el("div", "bench"), tickets(m.repair, CAP.repair)));
-      b.appendChild(el("div", "cap", !m.repair.length ? "沒有單子要修" : busy ? "正在修" : "審查沒過，等下一步來修"));
+    devs.forEach(function (v) { v.fixing.forEach(function (c) { here.push({ v: v, c: c }); }); });
+    var waiting = m.repair.filter(function (c) { return !c.running; });
+    fill("repair", sig(m.repair) + "/" + here.map(function (x) { return x.v.route; }).join(","), function (b) {
+      var grid = el("div", "benches");
+      for (var i = 0; i < CAP.crew; i++) {
+        var x = here[i];
+        var top = el("div", "tks");
+        if (x) top.appendChild(ticket(x.c));
+        grid.appendChild(el("div", "seat", null, top,
+          el("div", "benchrow", null, el("div", "desk"),
+            el("div", "tool" + (x ? " on" : ""), null, art("hammer", 3), el("span", "spark", "✦"))),
+          x ? blob(x.v.color, "busy", 3) : art("chair", 3),
+          x ? name(x.v.title, x.v.color) : el("span", "note", "空桌")));
+      }
+      b.appendChild(grid);
+      var rest = el("div", "trayrow");
+      if (here.length > CAP.crew) rest.appendChild(el("span", "more", "還有 " + (here.length - CAP.crew) + " 個在修"));
+      if (waiting.length) { rest.appendChild(el("span", "note", "等修：")); rest.appendChild(tickets(waiting, CAP.repair)); }
+      b.appendChild(rest);
+      b.appendChild(el("div", "cap", !m.repair.length ? "沒有單子要修" : here.length ? "正在修 " + here.length + " 張" : "審查沒過，等下一步來修"));
     });
   }
   function drawShip(m, d) {
