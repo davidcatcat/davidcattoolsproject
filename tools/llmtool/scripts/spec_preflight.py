@@ -8,6 +8,13 @@ spec does not list tools/llmtool/llmtool/cli.py in its write paths, preflight
 fails with the single label new_task_cli_action_write_missing. The rule is
 deterministic text matching on the spec's goal and acceptance fields only; it
 never reads repository code to decide.
+
+#3404 publish-time value rule: when the goal or an acceptance item asks the
+Developer to compute, update, refresh, or write the guidance-drift.json hash or
+any hash or digest (including sha256) of AGENTS.md or CLAUDE.md, preflight fails
+with the single label publish_time_value_requested. The rule is deterministic
+text matching on the spec's goal and acceptance fields only; limits text and
+write paths are not scanned, and it never reads repository code to decide.
 """
 
 from __future__ import annotations
@@ -159,6 +166,7 @@ def check(spec: dict[str, Any]) -> list[str]:
     except LLMToolError:
         failures.append("response")
     failures.extend(check_new_task_cli_action(spec))
+    failures.extend(check_publish_time_value_requested(spec))
     return failures
 
 
@@ -277,6 +285,43 @@ def check_new_task_cli_action(spec: dict[str, Any]) -> list[str]:
     fields.extend(spec.get("acceptance") or [])
     if any(isinstance(value, str) and _NEW_TASK_CLI_ACTION.search(value) for value in fields):
         return [NEW_TASK_CLI_ACTION_LABEL]
+    return []
+
+
+# #3404: guidance-drift.json hashes are refreshed at publish by task_advance.
+PUBLISH_TIME_VALUE_REQUESTED_LABEL = "publish_time_value_requested"
+
+_PUBLISH_VALUE_VERB = (
+    r"(?:compute|computes|computing|update|updates|updating"
+    r"|refresh|refreshes|refreshing|write|writes|writing)"
+)
+_GUIDANCE_HASH_TARGET = r"(?:guidance-drift\.json|AGENTS\.md|CLAUDE\.md)"
+_HASH_VALUE_NOUN = r"(?:hash(?:es)?|digest(?:s)?|sha[-_]?256)"
+_CLAUSE_GAP = r"(?:(?!\.\s).){0,80}?"
+
+_PUBLISH_TIME_VALUE_PATTERN = re.compile(
+    r"\b" + _PUBLISH_VALUE_VERB + r"\b" + _CLAUSE_GAP + r"(?:"
+    r"\b" + _GUIDANCE_HASH_TARGET + r"\b" + _CLAUSE_GAP + r"\b" + _HASH_VALUE_NOUN + r"\b"
+    r"|"
+    r"\b" + _HASH_VALUE_NOUN + r"\b" + _CLAUSE_GAP + r"\b" + _GUIDANCE_HASH_TARGET + r"\b"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def check_publish_time_value_requested(spec: dict[str, Any]) -> list[str]:
+    """#3404: refuse specs asking the Developer for publish-time guidance hashes.
+
+    Only the goal and acceptance fields are scanned; limits text and write
+    paths are ignored, and no repository code is read.
+    """
+    fields = [spec.get("goal")]
+    fields.extend(spec.get("acceptance") or [])
+    if any(
+        isinstance(value, str) and _PUBLISH_TIME_VALUE_PATTERN.search(value)
+        for value in fields
+    ):
+        return [PUBLISH_TIME_VALUE_REQUESTED_LABEL]
     return []
 
 
