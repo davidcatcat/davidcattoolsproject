@@ -64,7 +64,7 @@ A Task's stored `developer` D is a **start failure** only when every check passe
 **Never a start failure:** any `DEVELOPER_*` state. Also the codes `CLAUDE_RESULT_UNKNOWN`, `CLAUDE_NO_CHANGES`,
 `CLAUDE_WRITE_SCOPE_VIOLATION`, `CLAUDE_OUTPUT_TOO_LARGE`, `CLAUDE_OUTPUT_INVALID`, `CLAUDE_STATUS_FAILED`,
 `CLAUDE_QUOTA_EXHAUSTED` and `CLAUDE_D6_BINDING_CHANGED` (`:5993`, raised after a run too). An Owner denial
-(`CLAUDE_DISPATCH_DENIED`, `OWNER_DISPATCH_DENIED`) and a non-Claude route are never one either.
+(`CLAUDE_DISPATCH_DENIED`, `OWNER_DISPATCH_DENIED`) and `gw-agent` (or any non-admitted route) are never one either.
 `CLAUDE_QUOTA_EXHAUSTED` and `CLAUDE_STATUS_FAILED` remain in `NEVER_START_FAILURE_CODES` for `record_checks`
 (`tools/llmtool/llmtool/start_failure.py`), so `task advance` and the repair count still never treat them as a start
 failure.
@@ -73,8 +73,7 @@ delegated again. That case is not a start failure.
 
 **Admitted by `retry_checks` (`task retry-start` only):** `tools/llmtool/llmtool/start_failure.py` `classify` runs
 `retry_checks` for checks 1–5 and then the live D6 check 6 (`d6_unchanged`). `retry_checks` admits three run shapes
-(each requiring check 1 from `record_checks`: `D.provider_profile == 'claude'`,
-`D.backend_session_semantics == 'CLI_REPORTED_SESSION_ID'`, `D.state == 'BLOCKED'`):
+(each requiring check 1 from `record_checks`, with shapes 2 and 3 additionally requiring `D.provider_profile == 'claude'`):
 
 1. **Start failure (`record_checks`):** checks 1–5 above pass, with `_nothing_later_started` ignoring `#3012`
    `DIRECT_D6_DEVELOPER` / `developer-ended:` terminal events in `completion_events` and also checking

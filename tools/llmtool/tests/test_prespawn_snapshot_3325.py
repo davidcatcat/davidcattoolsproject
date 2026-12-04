@@ -185,7 +185,7 @@ class PreSpawnSnapshotTests(unittest.TestCase):
             start_failure.Verdict(False, 2),
         )
 
-    def test_agy_and_opencode_routes_get_prefixed_codes_and_are_not_admitted(self):
+    def test_agy_and_opencode_routes_get_prefixed_codes_and_are_admitted(self):
         def fail_runner(*args, **kwargs):
             raise AssertionError('the provider process must not start')
 
@@ -206,6 +206,7 @@ class PreSpawnSnapshotTests(unittest.TestCase):
                 self.assertEqual(exc.code, expected_code)
                 self.assertIsNotNone(ROUTE_CODE_PATTERN.fullmatch(exc.code))
                 self.assertNotIn(exc.code, start_failure.START_FAILURE_CODES)
+                self.assertIn(exc.code, start_failure.ROUTE_START_FAILURE_CODES[route_name])
 
                 claude_record = start_failure_fixture.start_failure_record(error_code=exc.code)
                 self.assertEqual(
@@ -221,10 +222,20 @@ class PreSpawnSnapshotTests(unittest.TestCase):
                     provider_profile=route_name,
                     error_code=exc.code,
                 )
+                probe = start_failure_fixture.Probe()
                 self.assertEqual(
-                    start_failure.classify(own_record, start_failure_fixture.Probe()),
-                    start_failure.Verdict(False, 1),
+                    start_failure.record_checks(own_record),
+                    start_failure.Verdict(True, None),
                 )
+                self.assertEqual(
+                    start_failure.retry_checks(own_record),
+                    start_failure.Verdict(True, None),
+                )
+                self.assertEqual(
+                    start_failure.classify(own_record, probe),
+                    start_failure.Verdict(True, None),
+                )
+                self.assertEqual(probe.calls, [(SOURCE, ['src.py'])])
 
 
 if __name__ == '__main__':
