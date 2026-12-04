@@ -9,8 +9,12 @@ import http.client
 import io
 import json
 import os
+import re
+import shlex
 import shutil
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -26,6 +30,85 @@ import llmtool_board_term as bt  # noqa: E402
 import llmtool_term as term  # noqa: E402
 
 SH = shutil.which("sh") or "/bin/sh"
+
+HELPER = """\
+import os, signal, sys, time
+mode, pidfile = sys.argv[1], sys.argv[2]
+if mode in ("pgroup", "pgroup-nohup"):
+    os.setpgid(0, 0)
+elif mode == "session":
+    os.setsid()
+if mode == "pgroup-nohup":
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+with open(pidfile, "w") as fh:
+    fh.write(f"{os.getpid()} {os.getppid()}")
+    fh.flush()
+while True:
+    time.sleep(1)
+"""
+
+
+def wait_for_pid(path, timeout: float = 10.0) -> tuple[int, int]:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            with open(path) as fh:
+                parts = fh.read().split()
+            if len(parts) == 2:
+                return int(parts[0]), int(parts[1])
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.05)
+    raise AssertionError(f"no pid in {path}")
+
+
+def wait_gone(pid: int, timeout: float = 10.0) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def kill_quietly(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def env_value(environment: str, name: str) -> str:
+    for entry in re.split(r"[\0\s]+", environment):
+        if entry.startswith(name + "="):
+            return entry[len(name) + 1:]
+    return ""
+
+
+def process_env(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        pass
+    try:
+        output = subprocess.run(["ps", "eww", "-p", str(pid), "-o", "command="],
+                                capture_output=True, text=True, errors="replace", timeout=5.0)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return output.stdout
+
+
+def host_pids(state: str) -> list[int]:
+    pattern = re.escape(f"llmtool_term.py serve --state-dir {state}") + "$"
+    try:
+        output = subprocess.run(["pgrep", "-f", pattern],
+                                capture_output=True, text=True, timeout=5.0)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [int(value) for value in output.stdout.split() if value.isdigit()]
 
 
 def short_tmp(test) -> str:
@@ -88,6 +171,10 @@ class WebSocketFrameTests(unittest.TestCase):
 class HostTests(unittest.TestCase):
     def setUp(self):
         self.host = term.Host()
+        self.dir = short_tmp(self)
+        self.helper = os.path.join(self.dir, "helper.py")
+        with open(self.helper, "w") as fh:
+            fh.write(HELPER)
         self.addCleanup(self.cleanup)
 
     def cleanup(self):
@@ -100,6 +187,17 @@ class HostTests(unittest.TestCase):
     def new(self, title=None):
         return self.host.new(title, 80, 24, argv=[SH], env={"PATH": "/usr/bin:/bin", "PS1": "$ "},
                              cwd="/")
+
+    def start_from_terminal(self, session, mode="pgroup", orphan=False):
+        pidfile = os.path.join(self.dir, f"pid-{time.time_ns()}")
+        command = (f"{shlex.quote(sys.executable)} {shlex.quote(self.helper)} "
+                   f"{mode} {shlex.quote(pidfile)}")
+        if orphan:
+            command = f"{shlex.quote(SH)} -c {shlex.quote(command + ' &')}"
+        else:
+            command += " &"
+        session.write((command + "\n").encode())
+        return wait_for_pid(pidfile)
 
     def attach(self, session, host=None):
         a, b = socket.socketpair()
@@ -171,14 +269,121 @@ class HostTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.new()
 
+    @unittest.skipUnless(hasattr(os, "getpgid") and hasattr(os, "getsid"),
+                         "needs POSIX process groups")
+    def test_close_ends_a_process_in_another_process_group(self):
+        session = self.new()
+        pid, _ = self.start_from_terminal(session, "pgroup")
+        self.addCleanup(kill_quietly, pid)
+        self.assertNotEqual(os.getpgid(pid), session.pid)
+        self.host.close(session.id)
+        self.assertTrue(wait_gone(pid), "a process in another group survived the close")
+
+    @unittest.skipUnless(hasattr(os, "getpgid") and hasattr(os, "getsid"),
+                         "needs POSIX sessions")
+    def test_close_ends_an_orphaned_process_in_its_own_session(self):
+        session = self.new()
+        pid, parent = self.start_from_terminal(session, "session", orphan=True)
+        self.addCleanup(kill_quietly, pid)
+        self.assertNotEqual(os.getsid(pid), os.getsid(session.pid))
+        self.assertTrue(wait_gone(parent, timeout=5.0), "the parent did not end before the close")
+        self.host.close(session.id)
+        self.assertTrue(wait_gone(pid), "an orphaned session process survived the close")
+
+    @unittest.skipUnless(hasattr(os, "getpgid") and hasattr(os, "getsid"),
+                         "needs POSIX process groups")
+    def test_later_kill_step_never_signals_a_reused_pid(self):
+        session = self.new()
+        pid, _ = self.start_from_terminal(session, "pgroup-nohup")
+        self.addCleanup(kill_quietly, pid)
+        session._signal(signal.SIGHUP)              # first ending step; this process ignores HUP
+        self.assertFalse(wait_gone(pid, timeout=0.3), "the process died on the first step")
+        unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(unrelated.wait, 5)
+        self.addCleanup(kill_quietly, unrelated.pid)
+        session.pids.add(unrelated.pid)             # as if its pid had been reused
+        session._kill()                             # later ending step
+        self.assertTrue(wait_gone(pid), "the terminal process survived the later step")
+        time.sleep(0.2)
+        self.assertIsNone(unrelated.poll(), "an unrelated process was signalled")
+
     def test_clean_env_passes_nothing_from_the_caller(self):
+        launcher = short_tmp(self)
+        old_tmp = os.environ.get("TMPDIR")
+        os.environ["TMPDIR"] = launcher
+
+        def restore_tmp():
+            if old_tmp is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = old_tmp
+        self.addCleanup(restore_tmp)
         os.environ["LLMTOOL_TERM_LEAK_CHECK"] = "1"
         self.addCleanup(os.environ.pop, "LLMTOOL_TERM_LEAK_CHECK", None)
-        env = term.clean_env()
+        env = term.clean_env(self.dir)
         self.assertNotIn("LLMTOOL_TERM_LEAK_CHECK", env)
+        self.assertNotIn(launcher, env.values())
+        self.assertEqual(env["TMPDIR"], self.dir)
+        self.assertTrue(os.path.isdir(env["TMPDIR"]))
         self.assertEqual(env["TERM"], "xterm-256color")
         self.assertTrue(set(env) <= {"HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "TERM",
                                      "COLORTERM", "TERM_PROGRAM", "TMPDIR"})
+
+
+class PrivateTempTests(unittest.TestCase):
+    def stop_host(self, state: str) -> None:
+        try:
+            for info in term.request({"op": "list"}, state)["sessions"]:
+                term.request({"op": "close", "id": info["id"]}, state)
+        except (OSError, EOFError, ValueError):
+            pass
+        for pid in host_pids(state):
+            kill_quietly(pid)
+
+    @unittest.skipUnless(os.name == "posix", "needs a POSIX pty")
+    def test_launcher_tmpdir_is_absent_from_a_running_host_and_shell(self):
+        state = short_tmp(self)
+        launcher = short_tmp(self)
+        old_tmp = os.environ.get("TMPDIR")
+        os.environ["TMPDIR"] = launcher
+
+        def restore_tmp():
+            if old_tmp is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = old_tmp
+        self.addCleanup(restore_tmp)
+        term.ensure_host(state)
+        self.addCleanup(self.stop_host, state)
+        pids = host_pids(state)
+        self.assertTrue(pids, "the terminal host process was not found")
+        host_env = "\n".join(process_env(pid) for pid in pids)
+        self.assertTrue(host_env, "the host environment is not visible on this platform")
+        self.assertNotIn(launcher, host_env)
+        host_tmp = env_value(host_env, "TMPDIR")
+        self.assertTrue(host_tmp, "the host has no TMPDIR")
+        self.assertNotEqual(host_tmp, launcher)
+        self.assertTrue(os.path.isdir(host_tmp), "the host TMPDIR is not usable")
+        self.assertFalse(os.stat(host_tmp).st_mode & 0o077, "the host TMPDIR is not private")
+
+        session_id = term.request({"op": "new", "title": "env"}, state)["session"]["id"]
+        sock = term.connect(state)
+        self.addCleanup(sock.close)
+        sock.sendall(json.dumps({"op": "attach", "id": session_id, "cols": 80,
+                                 "rows": 24}).encode() + b"\n")
+        self.assertTrue(json.loads(term.read_line(sock)).get("ok"))
+        sock.sendall(term.frame(b"d", b'printf "TMPDIR=<%s>\\n" "$TMPDIR"; '
+                                      b'[ -d "$TMPDIR" ] && echo tmp-ok-$((6*7))\n'))
+        out = read_until(sock, b"tmp-ok-42", timeout=10.0)
+        self.assertIn(b"tmp-ok-42", out)
+        self.assertNotIn(launcher.encode(), out)
+        found = re.findall(rb"TMPDIR=<([^>\r\n]*)>", out)
+        self.assertTrue(found, out)
+        shell_tmp = found[-1].decode()
+        self.assertNotEqual(shell_tmp, launcher)
+        self.assertTrue(os.path.isdir(shell_tmp), "the shell TMPDIR is not usable")
+        self.assertFalse(os.stat(shell_tmp).st_mode & 0o077, "the shell TMPDIR is not private")
 
 
 class ServerTests(unittest.TestCase):

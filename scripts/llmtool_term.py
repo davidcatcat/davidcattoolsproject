@@ -51,6 +51,7 @@ MAX_SESSIONS = 16
 TITLE_MAX = 40
 FRAME_MAX = 4 << 20                  # upper bound for one frame either way
 REQUEST_MAX = 4096
+TERM_MARKER = "LLMTOOL_TERM_SESSION"   # marks every process started from a session
 
 
 # ---------------------------------------------------------------------------
@@ -100,10 +101,23 @@ def login_shell() -> str:
     return shell if os.path.isabs(shell) and os.access(shell, os.X_OK) else "/bin/sh"
 
 
-def clean_env() -> dict:
+def private_tmpdir(base: str | None = None) -> str:
+    """A temporary directory only this user can use; never the caller's TMPDIR."""
+    path = os.path.abspath(base or os.path.join(STATE_DIR, "tmp"))
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.stat(path)
+    if st.st_uid != os.getuid():
+        raise PermissionError("temporary directory is not ours")
+    if st.st_mode & 0o077:
+        os.chmod(path, 0o700)
+    return path
+
+
+def clean_env(tmpdir: str | None = None) -> dict:
     """The environment a fresh macOS Terminal window would start from: the
     login shell's own profile builds the rest. Nothing of the process that
-    started the board (an AI session, a drive) is passed on."""
+    started the board (an AI session, a drive) is passed on, including its
+    TMPDIR; the terminal gets a private one instead."""
     user = pwd.getpwuid(os.getuid())
     env = {
         "HOME": user.pw_dir,
@@ -116,10 +130,46 @@ def clean_env() -> dict:
         "COLORTERM": "truecolor",
         "TERM_PROGRAM": "llmtool-gui",
     }
-    tmp = os.environ.get("TMPDIR")
-    if tmp and os.path.isdir(tmp):
-        env["TMPDIR"] = tmp      # macOS gives each user a private one
+    env["TMPDIR"] = private_tmpdir(tmpdir)
     return env
+
+
+def _has_marker(environment, marker: str) -> bool:
+    needle = f"{TERM_MARKER}={marker}"
+    if isinstance(environment, bytes):
+        return needle.encode() in environment.split(b"\0")
+    return needle in environment.split()
+
+
+def _process_table() -> dict:
+    """Each process's environment by pid, as far as this platform exposes it."""
+    if os.path.isdir("/proc"):
+        table = {}
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/environ", "rb") as fh:
+                    table[int(name)] = fh.read()
+            except OSError:
+                pass
+        return table
+    import subprocess
+    try:
+        if sys.platform == "darwin":
+            command = ["ps", "axeww", "-o", "pid=,command="]
+        else:
+            command = ["ps", "eww", "-ax", "-o", "pid=,command="]
+        output = subprocess.run(command, capture_output=True, text=True, errors="replace",
+                                timeout=5.0)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    table = {}
+    for line in output.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            table[int(parts[0])] = parts[1]
+    return table
 
 
 def _title(value, default: str) -> str:
@@ -130,8 +180,9 @@ def _title(value, default: str) -> str:
 
 class Session:
     def __init__(self, title: str, cols: int = 80, rows: int = 24, argv=None, env=None,
-                 cwd: str | None = None):
+                 cwd: str | None = None, tmpdir: str | None = None):
         self.id = secrets.token_hex(4)
+        self.marker = secrets.token_hex(16)
         self.title = title
         self.created = time.time()
         self.lock = threading.Lock()
@@ -140,10 +191,12 @@ class Session:
         self.attached = False
         self.alive = True
         self.exit_code = None
+        self.pids: set[int] = set()
         shell = login_shell()
         argv = argv or ["-" + os.path.basename(shell)]
         program = shell if argv[0].startswith("-") else argv[0]
-        env = env if env is not None else clean_env()
+        env = dict(env) if env is not None else clean_env(tmpdir)
+        env[TERM_MARKER] = self.marker
         cwd = cwd or env.get("HOME") or "/"
         pid, fd = os.forkpty()
         if pid == 0:     # child: the shell
@@ -227,20 +280,36 @@ class Session:
             self.clients.discard(client)
             return not self.clients
 
-    def close(self) -> None:
-        if self.alive:
+    def _collect_pids(self, table=None) -> set:
+        table = _process_table() if table is None else table
+        return {pid for pid, environment in table.items()
+                if pid != os.getpid() and _has_marker(environment, self.marker)}
+
+    def _signal(self, sig: int) -> None:
+        """Signal only processes that still carry this session's marker.
+
+        The marker survives a new process group or session and an ended parent,
+        while a pid remembered from the first step is checked again before it
+        is signalled, so a reused pid is never touched."""
+        table = _process_table()
+        self.pids |= self._collect_pids(table)
+        for pid in sorted(self.pids):
+            environment = table.get(pid)
+            if environment is None or not _has_marker(environment, self.marker):
+                continue
             try:
-                os.killpg(self.pid, signal.SIGHUP)
+                os.kill(pid, sig)
             except OSError:
                 pass
-            threading.Timer(3.0, self._kill).start()
+
+    def close(self) -> None:
+        self._signal(signal.SIGHUP)
+        timer = threading.Timer(3.0, self._kill)
+        timer.daemon = True
+        timer.start()
 
     def _kill(self) -> None:
-        if self.alive:
-            try:
-                os.killpg(self.pid, signal.SIGKILL)
-            except OSError:
-                pass
+        self._signal(signal.SIGKILL)
 
     def info(self) -> dict:
         return {"id": self.id, "title": self.title, "created": self.created,
@@ -270,7 +339,8 @@ class Client:
 
 
 class Host:
-    def __init__(self):
+    def __init__(self, state_dir: str = STATE_DIR):
+        self.state_dir = state_dir
         self.lock = threading.Lock()
         self.sessions: dict[str, Session] = {}
         self.order: list[str] = []
@@ -287,6 +357,7 @@ class Host:
                 raise ValueError("TOO_MANY_SESSIONS")
             self.counter += 1
             default = f"終端 {self.counter}"
+        kw.setdefault("tmpdir", os.path.join(self.state_dir, "tmp"))
         session = Session(_title(title, default), cols, rows, **kw)
         with self.lock:
             self.sessions[session.id] = session
@@ -427,6 +498,7 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 def serve(state_dir: str = STATE_DIR) -> int:
     _private_dir(state_dir)
+    os.environ["TMPDIR"] = private_tmpdir(os.path.join(state_dir, "tmp"))
     lock = open(os.path.join(state_dir, LOCK_NAME), "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -439,7 +511,7 @@ def serve(state_dir: str = STATE_DIR) -> int:
         pass
     old = os.umask(0o077)
     try:
-        server = _Server(path, Host())
+        server = _Server(path, Host(state_dir))
     finally:
         os.umask(old)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
@@ -484,7 +556,7 @@ def ensure_host(state_dir: str = STATE_DIR, wait: float = 5.0) -> None:
     subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve", "--state-dir", state_dir],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True,
-                     env=clean_env(), cwd="/")
+                     env=clean_env(os.path.join(state_dir, "tmp")), cwd="/")
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         try:
