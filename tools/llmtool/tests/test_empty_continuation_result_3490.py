@@ -50,19 +50,30 @@ def _record(developer, *, continues=PREDECESSOR):
 
 
 class _Store:
-    """A read-only store: any write attribute raises, so a write fails the test."""
+    """A store that keeps every PR-record write, so a test can assert on writes.
+
+    A published Task records its PR (the accepted path); a refused Task must not
+    reach this call at all.
+    """
 
     def __init__(self, record):
         self.record = record
+        self.writes = []
 
     def get(self, _task_id):
         return self.record
 
-    def record_published_pr(self, *_args):
-        raise AssertionError('the refused Task must not be written')
+    def record_published_pr(self, *args):
+        self.writes.append(args)
 
 
 def _advance(record):
+    result, publish, _store = _advance_with_store(record)
+    return result, publish
+
+
+def _advance_with_store(record):
+    store = _Store(record)
     binding = {'root': '/d6', 'common_dir': '/canonical/.git', 'branch': 'feat/task',
                'task_id': '3' * 32, 'result_head': HEAD, 'recorded_result_head': None,
                'dirty': True, 'state': 'DIRTY'}
@@ -71,11 +82,11 @@ def _advance(record):
          patch.object(task_advance, '_publish_task',
                       return_value={'pr': 17, 'head': HEAD}) as publish:
         result = task_advance.advance(
-            task_id=record['task_id'], store=_Store(record),
+            task_id=record['task_id'], store=store,
             publish_git_runner=lambda *_args: None,
             publish_gh_runner=lambda *_args: None,
             record_result_call=lambda **_kwargs: None)
-    return result, publish
+    return result, publish, store
 
 
 class EmptyContinuationResultTests(unittest.TestCase):
@@ -94,7 +105,8 @@ class EmptyContinuationResultTests(unittest.TestCase):
     def test_refusal_writes_no_record(self):
         record = _record(_developer(''))
         before = repr(record)
-        _advance(record)
+        _result, _publish, store = _advance_with_store(record)
+        self.assertEqual(store.writes, [])
         self.assertEqual(repr(record), before)
 
     def test_continuation_that_carried_without_a_run_change_is_refused(self):
@@ -112,9 +124,12 @@ class EmptyContinuationResultTests(unittest.TestCase):
 
 class NotRefusedTests(unittest.TestCase):
     def test_non_empty_continuation_result_is_accepted(self):
-        result, publish = _advance(_record(_developer('diff --git a/x b/x\n')))
+        record = _record(_developer('diff --git a/x b/x\n'))
+        result, publish, store = _advance_with_store(record)
         publish.assert_called_once()
-        self.assertEqual(result, {'task_id': '1' * 32, 'codes': [], 'pr': 17, 'head': HEAD})
+        self.assertEqual(store.writes, [(record['task_id'], 17, HEAD)])
+        self.assertEqual(result, {'task_id': record['task_id'], 'codes': [],
+                                  'pr': 17, 'head': HEAD})
 
     def test_empty_result_of_a_non_continuation_is_unchanged(self):
         record = _record(_developer(''), continues=None)
