@@ -192,9 +192,14 @@ def note(name):
     with open(tmp, "w") as handle:
         handle.write(str(os.getpid()))
     os.rename(tmp, os.path.join(D, name))
+START = time.monotonic()
 def sleep():
-    while True:
-        time.sleep(60)
+    # Ends by itself when the test's directory is removed (the test's cleanup does
+    # that), or after two minutes at the latest: no test needs to signal a process
+    # it cannot prove is its own.
+    while os.path.isdir(D) and time.monotonic() - START < 120:
+        time.sleep(0.1)
+    os._exit(0)
 """
 
 
@@ -216,12 +221,18 @@ class RealProcessTests(unittest.TestCase):
     tempfile.mkdtemp; its path is passed to the children and used as their HOME),
     and the running interpreter (sys.executable, started with -I). Nothing is read
     from the real HOME or the caller's environment, so the tests pass under the
-    completion step's environment (isolated mode, temporary HOME)."""
+    completion step's environment (isolated mode, temporary HOME).
+
+    A failing test leaves nothing behind without any signal to a bare PID (a PID
+    can be reused once its process is reaped): each session is closed through the
+    host, which signals only what it can prove is its own, and then the test
+    directory is removed. Every process the tests start polls that directory and
+    ends by itself when it is gone (or after two minutes), so a process that was
+    never recorded, such as one that began its own session, ends too."""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="ltp")
         self.addCleanup(shutil.rmtree, self.dir, True)
-        self.pids: list[int] = []
         self.sessions: list = []
         self.host = term.Host()
         self.addCleanup(self.cleanup)
@@ -237,11 +248,7 @@ class RealProcessTests(unittest.TestCase):
                 session._finish()
             except Exception:
                 pass
-        for pid in self.pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+        shutil.rmtree(self.dir, True)        # every test process sees this and ends itself
 
     def spawn(self, code: str):
         env = {"PATH": "/usr/bin:/bin", "HOME": self.dir}
@@ -255,9 +262,7 @@ class RealProcessTests(unittest.TestCase):
         while time.monotonic() < end:
             try:
                 with open(path) as handle:
-                    pid = int(handle.read())
-                self.pids.append(pid)
-                return pid
+                    return int(handle.read())
             except (OSError, ValueError):
                 time.sleep(0.05)
         self.fail(f"{name} never started")
@@ -317,7 +322,7 @@ class RealProcessTests(unittest.TestCase):
             "        os.setsid()\n"
             "        note('orphan')\n"
             "        sleep()\n"
-            "    while not os.path.exists(os.path.join(D, 'orphan')):\n"
+            "    while os.path.isdir(D) and not os.path.exists(os.path.join(D, 'orphan')):\n"
             "        time.sleep(0.05)\n"
             "    os._exit(0)\n"
             "note('shell')\n"
