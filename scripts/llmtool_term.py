@@ -12,6 +12,18 @@ connection ends, or when no page attaches within ATTACH_GRACE seconds of its
 creation. The host itself exits after IDLE_EXIT seconds without sessions; the
 board starts it again on demand.
 
+How a session ends (#3447, Owner 2026-12-05): as a real terminal does, by a
+hang-up. The host closes its end of the pseudo-terminal. The system then
+tells the shell, and the program in the foreground, that the terminal is gone;
+an interactive shell passes that on to its background jobs before it leaves.
+A shell that does not leave within HANGUP_WAIT seconds is killed: it is this
+host's own child, not yet collected, so its process id is still its own. The
+host sends no other signal. It never looks a process up by number, so it
+cannot hit a program that has nothing to do with the terminal. Known limits,
+the same as in the system Terminal: a job that was told to ignore hang-ups
+(nohup, disown) and a program that detached itself into its own session may
+keep running after the terminal is closed.
+
 The board server (scripts/llmtool_board.py) is its only client. It talks over a
 Unix socket in a directory only this user can open:
 
@@ -32,6 +44,7 @@ import json
 import os
 import pwd
 import secrets
+import select
 import signal
 import socket
 import socketserver
@@ -47,6 +60,8 @@ LOCK_NAME = "host.lock"
 EARLY_BYTES = 64 << 10              # output before the page attaches (the first prompt)
 ATTACH_GRACE = 30.0                  # a session no page attached to by then is ended
 IDLE_EXIT = 60.0                     # the host exits after this long without sessions
+HANGUP_WAIT = 3.0                    # after the hang-up, how long the shell may take to leave
+KILL_WAIT = 5.0                      # after the kill of a shell that stayed, how long to wait
 MAX_SESSIONS = 16
 TITLE_MAX = 40
 FRAME_MAX = 4 << 20                  # upper bound for one frame either way
@@ -103,7 +118,8 @@ def login_shell() -> str:
 def clean_env() -> dict:
     """The environment a fresh macOS Terminal window would start from: the
     login shell's own profile builds the rest. Nothing of the process that
-    started the board (an AI session, a drive) is passed on."""
+    started the board (an AI session, a drive) is passed on, its temporary
+    directory included."""
     user = pwd.getpwuid(os.getuid())
     env = {
         "HOME": user.pw_dir,
@@ -116,16 +132,40 @@ def clean_env() -> dict:
         "COLORTERM": "truecolor",
         "TERM_PROGRAM": "llmtool-gui",
     }
-    tmp = os.environ.get("TMPDIR")
-    if tmp and os.path.isdir(tmp):
-        env["TMPDIR"] = tmp      # macOS gives each user a private one
+    tmp = user_tmp()
+    if tmp:
+        env["TMPDIR"] = tmp
     return env
+
+
+def user_tmp() -> str | None:
+    """The per-user temporary directory macOS itself names for this user, when
+    it is a directory of this user that nobody else can open. It is asked of
+    the system, never taken from the environment. Elsewhere there is none and
+    programs use the system default, as in a fresh login."""
+    if sys.platform != "darwin":
+        return None
+    name = os.confstr_names.get("CS_DARWIN_USER_TEMP_DIR", 65537)
+    try:
+        path = os.confstr(name)
+        st = os.stat(path) if path else None
+    except (OSError, ValueError):
+        return None
+    if st is None or not os.path.isabs(path):
+        return None
+    import stat
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        return None
+    return path
 
 
 def _title(value, default: str) -> str:
     text = " ".join(str(value).split()) if isinstance(value, str) else ""
     text = "".join(ch for ch in text if ch.isprintable())
     return text[:TITLE_MAX] or default
+
+
+_SPAWN = threading.Lock()            # one shell is started at a time: no terminal end leaks into another shell
 
 
 class Session:
@@ -140,21 +180,28 @@ class Session:
         self.attached = False
         self.alive = True
         self.exit_code = None
+        self.closing = False
+        self.hung_up = False                 # the pump has begun the end
+        self.gone = False                    # the terminal's descriptor number is given back
+        self.io = threading.Lock()           # guards every use of self.fd outside the pump
         shell = login_shell()
         argv = argv or ["-" + os.path.basename(shell)]
         program = shell if argv[0].startswith("-") else argv[0]
         env = env if env is not None else clean_env()
         cwd = cwd or env.get("HOME") or "/"
-        pid, fd = os.forkpty()
-        if pid == 0:     # child: the shell
-            try:
-                os.chdir(cwd)
-            except OSError:
-                pass
-            try:
-                os.execve(program, argv, env)
-            finally:
-                os._exit(127)
+        with _SPAWN:
+            pid, fd = os.forkpty()
+            if pid == 0:     # child: the shell
+                try:
+                    os.chdir(cwd)
+                except OSError:
+                    pass
+                try:
+                    os.execve(program, argv, env)
+                finally:
+                    os._exit(127)
+            os.set_inheritable(fd, False)        # only this host holds the terminal's own end
+            self._wake_r, self._wake_w = os.pipe()   # not inherited: close() wakes the pump with it
         self.pid, self.fd = pid, fd
         self.resize(cols, rows)
         threading.Thread(target=self._pump, name=f"term-{self.id}", daemon=True).start()
@@ -162,24 +209,41 @@ class Session:
     def resize(self, cols: int, rows: int) -> None:
         cols = max(2, min(int(cols), 1000))
         rows = max(2, min(int(rows), 500))
-        try:
-            fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-        except OSError:
-            pass
+        with self.io:
+            if self.gone:
+                return
+            try:
+                fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            except OSError:
+                pass
 
     def write(self, data: bytes) -> None:
         view = memoryview(data)
         while view and self.alive:
-            try:
-                sent = os.write(self.fd, view)
-            except InterruptedError:
-                continue
-            except OSError:
-                return
+            with self.io:
+                if self.gone:
+                    return
+                try:
+                    sent = os.write(self.fd, view)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    return
             view = view[sent:]
 
     def _pump(self) -> None:
+        """The only thread that reads the terminal, closes it and collects the
+        shell. So the shell's process id is used only while it is still this
+        host's uncollected child."""
         while True:
+            try:
+                ready, _, _ = select.select([self.fd, self._wake_r], [], [])
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                break
+            if self._wake_r in ready:
+                break                            # close() asked for the end
             try:
                 data = os.read(self.fd, 65536)
             except InterruptedError:
@@ -187,7 +251,7 @@ class Session:
             except OSError:
                 data = b""
             if not data:
-                break
+                break                            # the shell left, or no program holds the terminal
             with self.lock:
                 if not self.attached:
                     self.buffer += data
@@ -195,20 +259,66 @@ class Session:
                 clients = list(self.clients)
             for client in clients:
                 client.send(frame(b"d", data))
-        try:
-            _, status = os.waitpid(self.pid, 0)
-            self.exit_code = os.waitstatus_to_exitcode(status)
-        except ChildProcessError:
-            pass
+        self._hang_up()
+        with self.io:                            # no write or resize is in progress any more
+            self.gone = True
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
         with self.lock:
             self.alive = False
             clients = list(self.clients)
+            for fd in (self._wake_r, self._wake_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         for client in clients:
             client.send(frame(b"x", str(self.exit_code).encode()))
+
+    def _hang_up(self) -> None:
+        """Close the host's end of the terminal (the hang-up), then collect the shell.
+
+        The descriptor number is kept, pointing at the null device, until every
+        other thread has stopped using it: page input that arrives during the
+        end can then never reach a terminal opened in the meantime."""
+        self.hung_up = True
         try:
-            os.close(self.fd)
+            null = os.open(os.devnull, os.O_RDWR)
+            try:
+                os.dup2(null, self.fd, inheritable=False)    # the terminal's own end is closed here
+            finally:
+                os.close(null)
         except OSError:
             pass
+        if self._collect(HANGUP_WAIT):
+            return
+        try:
+            os.kill(self.pid, signal.SIGKILL)    # our own child, not collected yet: the id is its own
+        except OSError:
+            pass
+        if not self._collect(KILL_WAIT):
+            # Never seen in practice; nothing more is signalled. A thread waits
+            # so that the shell does not stay as a dead entry of this host.
+            threading.Thread(target=self._collect, args=(None,), daemon=True).start()
+
+    def _collect(self, wait: float | None) -> bool:
+        """True when the shell has ended and was collected within `wait` seconds (None: no limit)."""
+        deadline = None if wait is None else time.monotonic() + wait
+        while True:
+            try:
+                pid, status = os.waitpid(self.pid, 0 if deadline is None else os.WNOHANG)
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                return True
+            if pid:
+                self.exit_code = os.waitstatus_to_exitcode(status)
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
 
     def attach(self, client) -> None:
         """Send the output from before the first attach (the prompt), then every new byte."""
@@ -228,19 +338,26 @@ class Session:
             return not self.clients
 
     def close(self) -> None:
-        if self.alive:
+        """Ask for the end and return at once; the pump thread does the hang-up."""
+        with self.lock:
+            if self.closing or not self.alive:
+                return
+            self.closing = True
             try:
-                os.killpg(self.pid, signal.SIGHUP)
+                os.write(self._wake_w, b"x")
             except OSError:
                 pass
-            threading.Timer(3.0, self._kill).start()
+        # A page that stopped reading holds the pump in a send. If the end has
+        # not come by then, the pages are let go so that the pump is free.
+        timer = threading.Timer(HANGUP_WAIT, self._release_pages)
+        timer.daemon = True
+        timer.start()
 
-    def _kill(self) -> None:
-        if self.alive:
-            try:
-                os.killpg(self.pid, signal.SIGKILL)
-            except OSError:
-                pass
+    def _release_pages(self) -> None:
+        with self.lock:
+            clients = list(self.clients) if self.alive and not self.hung_up else []
+        for client in clients:
+            client.drop()
 
     def info(self) -> dict:
         return {"id": self.id, "title": self.title, "created": self.created,
@@ -254,6 +371,14 @@ class Client:
         self.sock = sock
         self.lock = threading.Lock()
         self.dead = False
+
+    def drop(self) -> None:
+        """End the connection without waiting for a send in progress."""
+        self.dead = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def send(self, data: bytes) -> None:
         if self.dead:

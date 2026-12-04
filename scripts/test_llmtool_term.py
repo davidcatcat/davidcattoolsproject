@@ -9,13 +9,16 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
+import signal
 import socket
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -304,6 +307,158 @@ class ServerTests(unittest.TestCase):
                 break
             time.sleep(0.2)
         self.assertEqual(sessions, [])
+
+
+def gone(pid: int, timeout: float = 10.0) -> bool:
+    """True when no running process has this id any more (a dead, uncollected one counts as gone)."""
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            os.kill(pid, 0)                 # a probe: signal 0 is never delivered
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return True
+        try:
+            with open(f"/proc/{pid}/stat") as handle:
+                if handle.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return True
+        except (OSError, IndexError):
+            pass
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.1)
+
+
+class SessionEndTests(unittest.TestCase):
+    """How a terminal ends (#3447): by a hang-up, as a real terminal does. The
+    host signals nothing but its own shell, so no test here needs a process to
+    be found by number; the programs started here end by themselves."""
+
+    BOUND = 4.0     # added to the module's own waits
+
+    def setUp(self):
+        self.host = term.Host()
+        self.addCleanup(self.cleanup)
+
+    def cleanup(self):
+        for info in self.host.list():
+            try:
+                self.host.close(info["id"])
+            except KeyError:
+                pass
+
+    def new(self, argv=None):
+        return self.host.new(None, 80, 24, argv=argv or [SH],
+                             env={"PATH": "/usr/bin:/bin", "PS1": "$ "}, cwd="/")
+
+    def attach(self, session):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        threading.Thread(target=term._attached, args=(session, b, self.host), daemon=True).start()
+        return a
+
+    def number(self, session, name: str, timeout: float = 15.0) -> int:
+        """The number a program printed as name=<digits>; the typed line itself has no digits there."""
+        pattern, end = re.compile(name.encode() + rb"=(\d+)\r?\n"), time.monotonic() + timeout
+        while time.monotonic() < end:
+            with session.lock:
+                found = pattern.search(bytes(session.buffer))
+            if found:
+                return int(found.group(1))
+            time.sleep(0.05)
+        self.fail(f"{name} was not printed")
+
+    def ended(self, session, timeout: float) -> bool:
+        end = time.monotonic() + timeout
+        while session.alive and time.monotonic() < end:
+            time.sleep(0.05)
+        return not session.alive
+
+    def close_at_once(self, session):
+        start = time.monotonic()
+        session.close()
+        self.assertLess(time.monotonic() - start, 1.0)      # the caller never waits for the end
+
+    def test_close_hangs_up_the_shell_and_the_program_in_the_foreground(self):
+        session = self.new()
+        session.write(b"sh -c 'echo fg=$$; exec sleep 60'\n")
+        program = self.number(session, "fg")
+        self.assertFalse(gone(program, 0))
+        self.close_at_once(session)
+        self.assertTrue(self.ended(session, term.HANGUP_WAIT + term.KILL_WAIT + self.BOUND))
+        self.assertTrue(gone(session.pid))
+        self.assertTrue(gone(program))
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_background_jobs_end_when_the_shell_passes_the_hang_up_on(self):
+        session = self.new([shutil.which("bash"), "--noprofile", "--norc", "-i"])
+        session.write(b"sleep 60 &\n")
+        session.write(b"echo bg=$!\n")
+        job = self.number(session, "bg")
+        time.sleep(0.5)                                     # the shell is back at its prompt
+        self.assertFalse(gone(job, 0))
+        self.close_at_once(session)
+        self.assertTrue(self.ended(session, term.HANGUP_WAIT + term.KILL_WAIT + self.BOUND))
+        self.assertTrue(gone(job))
+
+    def test_a_program_told_to_ignore_hang_ups_may_stay_and_does_not_hold_the_close(self):
+        # The stated limit, the same as in the system Terminal. The program
+        # ends by itself after 20 seconds; nothing here signals it.
+        session = self.new()
+        session.write(b"sh -c 'trap \"\" HUP; echo ig=$$; exec sleep 20'\n")
+        program = self.number(session, "ig")
+        self.close_at_once(session)
+        self.assertTrue(self.ended(session, term.HANGUP_WAIT + term.KILL_WAIT + self.BOUND))
+        self.assertTrue(gone(session.pid))
+        time.sleep(0.5)
+        self.assertFalse(gone(program, 0))
+
+    def test_a_shell_that_stays_is_killed_within_the_bound(self):
+        with mock.patch.object(term, "HANGUP_WAIT", 0.5):
+            session = self.new([SH, "-c", "trap '' HUP; echo up=$$; while :; do sleep 1; done"])
+            self.assertEqual(self.number(session, "up"), session.pid)
+            self.close_at_once(session)
+            self.assertTrue(self.ended(session, 0.5 + term.KILL_WAIT + self.BOUND))
+        self.assertEqual(session.exit_code, -signal.SIGKILL)
+        self.assertTrue(gone(session.pid))
+
+    def test_close_twice_and_use_after_the_end_are_harmless(self):
+        session = self.new()
+        session.write(b"exit 3\n")
+        self.assertTrue(self.ended(session, 10))
+        self.assertEqual(session.exit_code, 3)
+        session.close()
+        session.close()
+        session.write(b"echo nobody-reads-this\n")
+        session.resize(100, 30)
+        other = self.new()
+        other.close()
+        other.close()
+        self.assertTrue(self.ended(other, term.HANGUP_WAIT + term.KILL_WAIT + self.BOUND))
+
+    def test_a_page_that_stopped_reading_does_not_hold_the_close(self):
+        session = self.new()
+        page = self.attach(session)
+        page.sendall(term.frame(b"d", b"yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"))
+        time.sleep(2)                                       # the page reads nothing: the pump is held
+        self.host.close(session.id)
+        self.assertTrue(self.ended(session, 2 * term.HANGUP_WAIT + term.KILL_WAIT + self.BOUND))
+        self.assertTrue(gone(session.pid))
+
+
+class TerminalEnvironmentTests(unittest.TestCase):
+    def test_the_temporary_directory_is_never_the_launchers(self):
+        poison = short_tmp(self)
+        with mock.patch.dict(os.environ, {"TMPDIR": poison, "TEMP": poison, "TMP": poison}):
+            env = term.clean_env()
+        self.assertNotIn(poison, env.values())
+        if sys.platform != "darwin":
+            self.assertNotIn("TMPDIR", env)                 # the system default, as in a fresh login
+        elif "TMPDIR" in env:
+            st = os.stat(env["TMPDIR"])
+            self.assertEqual((st.st_uid, st.st_mode & 0o077), (os.getuid(), 0))
 
 
 if __name__ == "__main__":
