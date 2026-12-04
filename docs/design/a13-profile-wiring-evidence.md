@@ -135,13 +135,45 @@ not represent a new test run or live runtime execution.
 
 ## Pending verification
 
-- PR `#2837` wait and rerun: pending verification.
+- PR `#2837` wait and rerun: PR #2837 is closed unmerged and replaced by
+  PR #2950 (merged as `499ca239c30aa3375490005553db8ca422d8e2ca`), recorded
+  in the dated 2026-11-29 follow-up note of
+  [a13-exit-evidence.md](./a13-exit-evidence.md) (corrects the earlier
+  "pending verification" statement).
 - Combined remote R1+R2 verification: pending.
-- Unwired `ProjectContext` consumers: still open (outside this wiring subset).
+- Unwired `ProjectContext` consumers: the explicit deferral of unwired
+  `ProjectContext` consumers is recorded (outside this wiring subset),
+  recorded in the dated 2026-11-28, update follow-up note of
+  [a13-exit-evidence.md](./a13-exit-evidence.md) (corrects the earlier
+  "still open" statement).
 - Remaining A13 slices and unresolved portability items: pending
   verification until covered by a verified record.
 - Historical binding-point inventory and its follow-up phases: separate from
   this index.
+
+## Wiring PRs recorded from the exit evidence note (dated 2026-12-04)
+
+The merged wiring slices below are the wiring PRs recorded in
+[a13-exit-evidence.md](./a13-exit-evidence.md) after the last row (`#2835`)
+of the index table above. Merge SHAs, consumer modules and regression test
+modules are given exactly as that note gives them; where the note states a
+function name or a recorded detail, it is reproduced verbatim in
+parentheses. Each row is recorded from the note and not inspected again. No
+new test run, no runtime validation and no exit closure is claimed; the
+pinned main `7acc2508146285380d0bee1626405c01aa166099` above is unchanged
+(nothing was inspected again).
+
+| PR | Merge SHA | Profile | Consumer modules | Regression test module |
+|---|---|---|---|---|
+| #2950 | `499ca239c30aa3375490005553db8ca422d8e2ca` | CI profile | task advance CI wait, rerun and failure routing slice that reads the CI profile | a new wiring regression test module (name not given in the note) |
+| #2955 | `a2cf0ea3` | Test profile | `read_scope_advice.py` (function `referencing_tests`) | `test_a13_read_scope_profile.py` (function `test_non_default_profile_directory_is_searched`) |
+| #2956 | `b26a297e` | Test profile | `executor_test_evidence.py` (function `expected_remote_modules`) | `test_executor_test_evidence.py` (function `test_remote_paths_come_from_the_default_test_profile`) |
+| #3317 | `ad66d34a` | CI profile | `merge_train_eligibility.py`, `task_completion.py` (default CI check names from the CI profile) | `test_ci_check_names_3313.py` |
+| #3341 | `f1d034d9` | CI profile | `task_advance.py` (default CI check names and default Mac workflow path from the CI profile) | `test_advance_ci_profile_defaults_2793.py` |
+
+Sources in the note: #2950 — dated follow-up note (2026-11-29); #2955 and
+#2956 — dated follow-up note (2026-11-29, update); #3317 and #3341 — dated
+follow-up note (2026-12-04).
 
 ## Gates for this document
 
