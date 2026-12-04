@@ -35,6 +35,7 @@ import secrets
 import signal
 import socket
 import socketserver
+import stat
 import struct
 import sys
 import termios
@@ -241,6 +242,53 @@ def _start_time(pid: int) -> str | None:
     return " ".join(output.stdout.split()) or None
 
 
+def _process_state(pid: int) -> str | None:
+    """``stopped``, ``zombie``, ``running`` or None when this platform cannot say.
+
+    A stopped process cannot exit, so its pid cannot be reused while it is
+    signalled; a zombie can still be reaped, so it must not be signalled."""
+    if os.path.isdir("/proc"):
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as fh:
+                data = fh.read()
+        except OSError:
+            return None
+        try:
+            state = data.rsplit(b")", 1)[1].split()[0]
+        except IndexError:
+            return None
+        if state in (b"T", b"t"):
+            return "stopped"
+        if state == b"Z":
+            return "zombie"
+        return "running"
+    if sys.platform == "darwin":
+        setup = _darwin_pidinfo()
+        if setup is not None:
+            ctypes, proc_pidinfo, ProcBsdInfo = setup
+            info = ProcBsdInfo()
+            filled = proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))
+            if filled == ctypes.sizeof(info):
+                if info.pbi_status == 4:
+                    return "stopped"
+                if info.pbi_status == 5:
+                    return "zombie"
+                return "running"
+    import subprocess
+    try:
+        output = subprocess.run(["ps", "-p", str(pid), "-o", "stat="],
+                                capture_output=True, text=True, errors="replace",
+                                timeout=5.0)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    state = output.stdout.strip()[:1]
+    if state in ("T", "t"):
+        return "stopped"
+    if state == "Z":
+        return "zombie"
+    return "running" if state else None
+
+
 def _process_table() -> dict:
     """Each process's (parent pid, start time, environment) by pid."""
     if os.path.isdir("/proc"):
@@ -285,6 +333,47 @@ def _process_table() -> dict:
     return table
 
 
+def _terminal_device(pid: int, master: int) -> tuple[str | None, int | None]:
+    """The pty slave this session's shell uses: (path, device number), or None.
+
+    The shell and everything it starts inherits this pty. Unlike the marker or
+    parentage, that link survives a new session, a dropped environment and an
+    ended parent, so a process that raced the tracker can still be found."""
+    candidates: list[str] = []
+    if os.path.isdir("/proc"):
+        try:
+            candidates.append(os.readlink(f"/proc/{pid}/fd/0"))
+        except OSError:
+            pass
+    if sys.platform == "darwin":
+        import subprocess
+        try:
+            output = subprocess.run(["ps", "-p", str(pid), "-o", "tty="],
+                                    capture_output=True, text=True, errors="replace",
+                                    timeout=5.0)
+            name = output.stdout.strip()
+            if name and name not in ("??", "-"):
+                candidates.append("/dev/" + name)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        candidates.append(os.ttyname(master))
+    except OSError:
+        pass
+    try:
+        master_dev = os.fstat(master).st_rdev
+    except OSError:
+        master_dev = None
+    for path in candidates:
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        if stat.S_ISCHR(info.st_mode) and info.st_rdev != master_dev:
+            return os.path.realpath(path), info.st_rdev
+    return None, None
+
+
 def _title(value, default: str) -> str:
     text = " ".join(str(value).split()) if isinstance(value, str) else ""
     text = "".join(ch for ch in text if ch.isprintable())
@@ -307,6 +396,7 @@ class Session:
         self.pids: set[int] = set()
         self.identities: dict[int, str] = {}
         self.identity_lock = threading.Lock()
+        self.pty_lock = threading.Lock()
         shell = login_shell()
         argv = argv or ["-" + os.path.basename(shell)]
         program = shell if argv[0].startswith("-") else argv[0]
@@ -324,6 +414,7 @@ class Session:
             finally:
                 os._exit(127)
         self.pid, self.fd = pid, fd
+        self.tty_path, self.tty_dev = _terminal_device(pid, fd)
         start = _start_time(pid)
         if start is not None:
             self.identities[pid] = start
@@ -378,10 +469,12 @@ class Session:
             clients = list(self.clients)
         for client in clients:
             client.send(frame(b"x", str(self.exit_code).encode()))
-        try:
-            os.close(self.fd)
-        except OSError:
-            pass
+        with self.pty_lock:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = -1
 
     def _track(self) -> None:
         """Remember descendants while they are still linked to the shell.
@@ -413,13 +506,61 @@ class Session:
             self.clients.discard(client)
             return not self.clients
 
-    def _collect_pids(self, table=None) -> set:
+    def _tty_pids(self) -> set:
+        """Processes that still hold this session's pty.
+
+        The pty survives a new process group or session, a dropped marker and
+        an ended parent, so it finds a process the sampler missed."""
+        path, device = self.tty_path, self.tty_dev
+        if not path or device is None:
+            return set()
+        # Hold the master fd open across the scan: while it is open the pty
+        # device cannot be freed and reused by another terminal.
+        with self.pty_lock:
+            try:
+                os.fstat(self.fd)
+            except OSError:
+                return set()
+            if os.path.isdir("/proc"):
+                found = set()
+                for name in os.listdir("/proc"):
+                    if not name.isdigit():
+                        continue
+                    pid = int(name)
+                    directory = f"/proc/{pid}/fd"
+                    try:
+                        entries = os.listdir(directory)
+                    except OSError:
+                        continue
+                    for entry in entries:
+                        try:
+                            info = os.stat(os.path.join(directory, entry))
+                        except OSError:
+                            continue
+                        if info.st_rdev == device:
+                            found.add(pid)
+                            break
+                return found
+            if sys.platform == "darwin":
+                import subprocess
+                try:
+                    output = subprocess.run(["lsof", "-n", "-P", "-t", path],
+                                            capture_output=True, text=True, errors="replace",
+                                            timeout=5.0)
+                except (OSError, subprocess.SubprocessError):
+                    return set()
+                return {int(value) for value in output.stdout.split() if value.isdigit()}
+            return set()
+
+    def _collect_pids(self, table=None, include_tty: bool = False) -> set:
         """Processes started from this session: marked ones, and descendants of
         the shell, even those that dropped the marker or changed process group."""
         table = _process_table() if table is None else table
         with self.identity_lock:
             found = {pid for pid, entry in table.items()
                      if pid != os.getpid() and _has_marker(entry[2], self.marker)}
+            if include_tty:
+                found |= self._tty_pids()
             roots = set(found)
             for pid, start in self.identities.items():
                 entry = table.get(pid)
@@ -451,8 +592,9 @@ class Session:
         """Signal one process only while it is still the process we found.
 
         A pid can be reused after the snapshot. A Linux pidfd keeps the found
-        process alive until the signal is sent; elsewhere the identity is read
-        again immediately before the signal, so a reused pid is skipped."""
+        process alive until the signal is sent; elsewhere the process is frozen
+        so its identity cannot change before the signal, and a pid already
+        reused is resumed without being signalled."""
         pidfd_open = getattr(os, "pidfd_open", None)
         pidfd_send = getattr(signal, "pidfd_send_signal", None)
         fd = None
@@ -475,25 +617,48 @@ class Session:
         if _start_time(pid) != start:
             return
         # There is no atomic "signal this exact process" call without a pidfd.
-        # Re-read the identity immediately before the signal as well, so a pid
-        # that was reused after the process table was read is not touched.
+        # Freeze it first: a stopped process cannot exit, so its pid cannot be
+        # reused while the identity is read again and the signal is sent. A
+        # zombie is skipped, since its parent can still reap it and free the
+        # pid; if the pid was already reused, the unrelated process is resumed.
+        if _process_state(pid) == "zombie":
+            return
+        try:
+            os.kill(pid, signal.SIGSTOP)
+        except OSError:
+            return
+        after = _process_state(pid)
         if _start_time(pid) != start:
+            if after == "stopped":
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                except OSError:
+                    pass
+            return
+        if after != "stopped":
             return
         try:
             os.kill(pid, sig)
         except OSError:
             pass
+        finally:
+            if sig not in (signal.SIGKILL, signal.SIGSTOP):
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                except OSError:
+                    pass
 
     def _signal(self, sig: int) -> None:
         """Signal only processes that still are the ones this session started.
 
         The marker survives a new process group or session and an ended parent;
-        descendants are also found by parentage and remembered by the tracker,
-        so a child that dropped the marker and lost its parent is still ended.
-        A pid remembered from an earlier step is checked by its start time
-        before it is signalled, so a reused pid is never touched."""
+        descendants are also found by parentage, by the pty they still hold,
+        and remembered by the tracker, so a child that dropped the marker and
+        lost its parent is still ended. A pid remembered from an earlier step
+        is checked by its start time before it is signalled, so a reused pid is
+        never touched."""
         table = _process_table()
-        self._collect_pids(table)
+        self._collect_pids(table, include_tty=True)
         with self.identity_lock:
             known = list(self.identities.items())
         for pid, start in sorted(known):

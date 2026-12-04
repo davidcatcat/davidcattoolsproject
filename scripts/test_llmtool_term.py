@@ -309,28 +309,22 @@ class HostTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "getpgid") and hasattr(os, "getsid"),
                          "needs POSIX sessions")
-    def test_close_ends_an_unmarked_orphan_in_its_own_session(self):
+    def test_close_ends_a_quick_unmarked_orphan_in_its_own_session(self):
         session = self.new()
         pid, parent = self.start_from_terminal(session, "session", orphan=True,
-                                               unmarked=True, orphan_delay=3.0)
+                                               unmarked=True)
         self.addCleanup(kill_quietly, pid)
         self.assertNotEqual(os.getsid(pid), os.getsid(session.pid))
-        # The tracker records the process while its parent still links it; then
-        # it starts its own session, drops the marker and loses its parent, and
-        # is still known at close.
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline:
-            with session.identity_lock:
-                if pid in session.identities:
-                    break
-            time.sleep(0.05)
-        else:
-            self.fail("the process was not tracked before its parent ended")
         self.assertTrue(wait_gone(parent, timeout=8.0), "the parent did not end before the close")
+        # The process drops the marker and loses its parent between tracker
+        # samples, so neither the marker nor parentage can find it at close.
+        # Forget any identity the sampler happened to record, leaving only the
+        # pty it still holds as the link to the terminal.
         with session.identity_lock:
-            self.assertIn(pid, session.identities)
+            session.identities.pop(pid, None)
+            session.pids.discard(pid)
         self.host.close(session.id)
-        self.assertTrue(wait_gone(pid), "an unmarked orphan in its own session survived the close")
+        self.assertTrue(wait_gone(pid), "a quick unmarked orphan in its own session survived the close")
 
     @unittest.skipUnless(hasattr(os, "getpgid") and hasattr(os, "getsid"),
                          "needs POSIX process groups")
@@ -363,10 +357,12 @@ class HostTests(unittest.TestCase):
 
         with mock.patch.object(term, "_process_table", return_value=first), \
                 mock.patch.object(term, "_start_time", return_value="start-old"), \
+                mock.patch.object(term, "_process_state", side_effect=["running", "stopped"]), \
                 mock.patch.object(term.os, "kill", side_effect=record), \
                 mock.patch.object(term.os, "pidfd_open", None, create=True):
             session._signal(signal.SIGHUP)              # first ending step
-        self.assertEqual(sent, [(100001, signal.SIGHUP)])
+        self.assertEqual(sent, [(100001, signal.SIGSTOP), (100001, signal.SIGHUP),
+                                (100001, signal.SIGCONT)])
         sent.clear()
         with mock.patch.object(term, "_process_table", return_value=later), \
                 mock.patch.object(term, "_start_time", return_value="start-new"), \
@@ -387,10 +383,34 @@ class HostTests(unittest.TestCase):
 
         with mock.patch.object(term, "_process_table", return_value=table), \
                 mock.patch.object(term, "_start_time", side_effect=["start-old", "start-new"]), \
+                mock.patch.object(term, "_process_state", side_effect=["running", "stopped"]), \
                 mock.patch.object(term.os, "kill", side_effect=record), \
                 mock.patch.object(term.os, "pidfd_open", None, create=True):
             session._signal(signal.SIGHUP)
-        self.assertEqual(sent, [], "a pid reused just before the signal was signalled")
+        self.assertEqual(sent, [(100002, signal.SIGSTOP), (100002, signal.SIGCONT)],
+                         "a pid reused after the last identity read was signalled")
+        self.assertEqual([sig for _, sig in sent if sig in (signal.SIGHUP, signal.SIGKILL)], [],
+                         "a reused pid received an ending signal")
+
+    def test_the_process_is_frozen_while_it_is_signalled(self):
+        session = self.new()
+        session.identities = {100004: "start-old"}
+        session.pids = {100004}
+        table = {100004: (1, "start-old", b"OTHER=1")}
+        sent = []
+
+        def record(pid, sig):
+            sent.append((pid, sig))
+
+        with mock.patch.object(term, "_process_table", return_value=table), \
+                mock.patch.object(term, "_start_time", side_effect=["start-old", "start-old"]), \
+                mock.patch.object(term, "_process_state", side_effect=["running", "stopped"]), \
+                mock.patch.object(term.os, "kill", side_effect=record), \
+                mock.patch.object(term.os, "pidfd_open", None, create=True):
+            session._signal(signal.SIGHUP)
+        self.assertEqual(sent, [(100004, signal.SIGSTOP), (100004, signal.SIGHUP),
+                                (100004, signal.SIGCONT)],
+                         "the process was not frozen across the identity check and signal")
 
     def test_clean_env_passes_nothing_from_the_caller(self):
         launcher = short_tmp(self)
