@@ -155,11 +155,82 @@ def _proc_stat(pid: int) -> tuple[int, str] | None:
         return None
 
 
+_DARWIN_PIDINFO = None
+
+
+def _darwin_pidinfo():
+    """Load libproc once; None when this platform cannot report start times."""
+    global _DARWIN_PIDINFO
+    if _DARWIN_PIDINFO is not None:
+        return _DARWIN_PIDINFO or None
+    import ctypes
+
+    class ProcBsdInfo(ctypes.Structure):
+        _fields_ = [
+            ("pbi_flags", ctypes.c_uint32),
+            ("pbi_status", ctypes.c_uint32),
+            ("pbi_xstatus", ctypes.c_uint32),
+            ("pbi_pid", ctypes.c_uint32),
+            ("pbi_ppid", ctypes.c_uint32),
+            ("pbi_uid", ctypes.c_uint32),
+            ("pbi_gid", ctypes.c_uint32),
+            ("pbi_ruid", ctypes.c_uint32),
+            ("pbi_rgid", ctypes.c_uint32),
+            ("pbi_svuid", ctypes.c_uint32),
+            ("pbi_svgid", ctypes.c_uint32),
+            ("rfu_1", ctypes.c_uint32),
+            ("pbi_comm", ctypes.c_char * 16),
+            ("pbi_name", ctypes.c_char * 32),
+            ("pbi_nfiles", ctypes.c_uint32),
+            ("pbi_pgid", ctypes.c_uint32),
+            ("pbi_pjobc", ctypes.c_uint32),
+            ("e_tdev", ctypes.c_uint32),
+            ("e_tpgid", ctypes.c_uint32),
+            ("pbi_nice", ctypes.c_int32),
+            ("pbi_start_tvsec", ctypes.c_uint64),
+            ("pbi_start_tvusec", ctypes.c_uint64),
+        ]
+
+    try:
+        try:
+            libc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        except OSError:
+            libc = ctypes.CDLL(None, use_errno=True)
+        proc_pidinfo = libc.proc_pidinfo
+        proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                 ctypes.c_void_p, ctypes.c_int]
+        proc_pidinfo.restype = ctypes.c_int
+        _DARWIN_PIDINFO = (ctypes, proc_pidinfo, ProcBsdInfo)
+    except (AttributeError, OSError, ValueError):
+        _DARWIN_PIDINFO = False
+    return _DARWIN_PIDINFO or None
+
+
+def _darwin_start_time(pid: int) -> str | None:
+    """A process identity with microsecond start time from libproc.
+
+    ``ps -o lstart`` has only second resolution on macOS, so a process that
+    reused a pid within the same second looked identical to the old one."""
+    setup = _darwin_pidinfo()
+    if setup is None:
+        return None
+    ctypes, proc_pidinfo, ProcBsdInfo = setup
+    info = ProcBsdInfo()
+    filled = proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))
+    if filled != ctypes.sizeof(info):
+        return None
+    return f"{info.pbi_start_tvsec}.{info.pbi_start_tvusec:06d}"
+
+
 def _start_time(pid: int) -> str | None:
     """A process identity that changes when its pid is reused."""
     if os.path.isdir("/proc"):
         stat = _proc_stat(pid)
         return stat[1] if stat is not None else None
+    if sys.platform == "darwin":
+        start = _darwin_start_time(pid)
+        if start is not None:
+            return start
     import subprocess
     try:
         output = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="],
@@ -206,7 +277,11 @@ def _process_table() -> dict:
         rest = parts[2].split(None, 5)
         if len(rest) < 6:
             continue
-        table[int(parts[0])] = (int(parts[1]), " ".join(rest[:5]), rest[5])
+        pid = int(parts[0])
+        start = " ".join(rest[:5])
+        if sys.platform == "darwin":
+            start = _darwin_start_time(pid) or start
+        table[pid] = (int(parts[1]), start, rest[5])
     return table
 
 
@@ -255,6 +330,7 @@ class Session:
             self.pids.add(pid)
         self.resize(cols, rows)
         threading.Thread(target=self._pump, name=f"term-{self.id}", daemon=True).start()
+        threading.Thread(target=self._track, name=f"term-track-{self.id}", daemon=True).start()
 
     def resize(self, cols: int, rows: int) -> None:
         cols = max(2, min(int(cols), 1000))
@@ -306,6 +382,19 @@ class Session:
             os.close(self.fd)
         except OSError:
             pass
+
+    def _track(self) -> None:
+        """Remember descendants while they are still linked to the shell.
+
+        A process can start its own session, lose its parent and drop the
+        marker before the terminal closes; recording its identity while the
+        link or marker still exists keeps it discoverable and endable then."""
+        while self.alive:
+            try:
+                self._collect_pids()
+            except OSError:
+                pass
+            time.sleep(0.5)
 
     def attach(self, client) -> None:
         """Send the output from before the first attach (the prompt), then every new byte."""
@@ -362,8 +451,8 @@ class Session:
         """Signal one process only while it is still the process we found.
 
         A pid can be reused after the snapshot. A Linux pidfd keeps the found
-        process alive until the signal is sent; elsewhere the start time is
-        checked again just before the signal."""
+        process alive until the signal is sent; elsewhere the identity is read
+        again immediately before the signal, so a reused pid is skipped."""
         pidfd_open = getattr(os, "pidfd_open", None)
         pidfd_send = getattr(signal, "pidfd_send_signal", None)
         fd = None
@@ -385,6 +474,11 @@ class Session:
             return
         if _start_time(pid) != start:
             return
+        # There is no atomic "signal this exact process" call without a pidfd.
+        # Re-read the identity immediately before the signal as well, so a pid
+        # that was reused after the process table was read is not touched.
+        if _start_time(pid) != start:
+            return
         try:
             os.kill(pid, sig)
         except OSError:
@@ -394,10 +488,10 @@ class Session:
         """Signal only processes that still are the ones this session started.
 
         The marker survives a new process group or session and an ended parent;
-        descendants are also found by parentage, so a child that dropped the
-        marker is still ended. A pid remembered from an earlier step is checked
-        by its start time before it is signalled, so a reused pid is never
-        touched."""
+        descendants are also found by parentage and remembered by the tracker,
+        so a child that dropped the marker and lost its parent is still ended.
+        A pid remembered from an earlier step is checked by its start time
+        before it is signalled, so a reused pid is never touched."""
         table = _process_table()
         self._collect_pids(table)
         with self.identity_lock:

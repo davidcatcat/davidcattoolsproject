@@ -189,14 +189,18 @@ class HostTests(unittest.TestCase):
         return self.host.new(title, 80, 24, argv=[SH], env={"PATH": "/usr/bin:/bin", "PS1": "$ "},
                              cwd="/")
 
-    def start_from_terminal(self, session, mode="pgroup", orphan=False, unmarked=False):
+    def start_from_terminal(self, session, mode="pgroup", orphan=False, unmarked=False,
+                            orphan_delay=0.0):
         pidfile = os.path.join(self.dir, f"pid-{time.time_ns()}")
         command = (f"{shlex.quote(sys.executable)} {shlex.quote(self.helper)} "
                    f"{mode} {shlex.quote(pidfile)}")
         if unmarked:
             command = f"env -u {term.TERM_MARKER} {command}"
         if orphan:
-            command = f"{shlex.quote(SH)} -c {shlex.quote(command + ' &')}"
+            tail = command + " &"
+            if orphan_delay:
+                tail += f" sleep {orphan_delay:g}"
+            command = f"{shlex.quote(SH)} -c {shlex.quote(tail)}"
         else:
             command += " &"
         session.write((command + "\n").encode())
@@ -304,6 +308,31 @@ class HostTests(unittest.TestCase):
         self.assertTrue(wait_gone(pid), "an orphaned session process survived the close")
 
     @unittest.skipUnless(hasattr(os, "getpgid") and hasattr(os, "getsid"),
+                         "needs POSIX sessions")
+    def test_close_ends_an_unmarked_orphan_in_its_own_session(self):
+        session = self.new()
+        pid, parent = self.start_from_terminal(session, "session", orphan=True,
+                                               unmarked=True, orphan_delay=3.0)
+        self.addCleanup(kill_quietly, pid)
+        self.assertNotEqual(os.getsid(pid), os.getsid(session.pid))
+        # The tracker records the process while its parent still links it; then
+        # it starts its own session, drops the marker and loses its parent, and
+        # is still known at close.
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            with session.identity_lock:
+                if pid in session.identities:
+                    break
+            time.sleep(0.05)
+        else:
+            self.fail("the process was not tracked before its parent ended")
+        self.assertTrue(wait_gone(parent, timeout=8.0), "the parent did not end before the close")
+        with session.identity_lock:
+            self.assertIn(pid, session.identities)
+        self.host.close(session.id)
+        self.assertTrue(wait_gone(pid), "an unmarked orphan in its own session survived the close")
+
+    @unittest.skipUnless(hasattr(os, "getpgid") and hasattr(os, "getsid"),
                          "needs POSIX process groups")
     def test_later_kill_step_never_signals_a_reused_pid(self):
         session = self.new()
@@ -345,6 +374,23 @@ class HostTests(unittest.TestCase):
                 mock.patch.object(term.os, "pidfd_open", None, create=True):
             session._kill()                             # later ending step
         self.assertEqual(sent, [], "a reused pid was signalled")
+
+    def test_a_pid_reused_at_the_signal_step_is_never_signalled(self):
+        session = self.new()
+        session.identities = {100002: "start-old"}
+        session.pids = {100002}
+        table = {100002: (1, "start-old", b"OTHER=1")}
+        sent = []
+
+        def record(pid, sig):
+            sent.append((pid, sig))
+
+        with mock.patch.object(term, "_process_table", return_value=table), \
+                mock.patch.object(term, "_start_time", side_effect=["start-old", "start-new"]), \
+                mock.patch.object(term.os, "kill", side_effect=record), \
+                mock.patch.object(term.os, "pidfd_open", None, create=True):
+            session._signal(signal.SIGHUP)
+        self.assertEqual(sent, [], "a pid reused just before the signal was signalled")
 
     def test_clean_env_passes_nothing_from_the_caller(self):
         launcher = short_tmp(self)
