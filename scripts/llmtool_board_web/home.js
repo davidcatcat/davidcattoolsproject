@@ -202,7 +202,7 @@
       var colEl = el("div", "pcol");
       keys.forEach(function (k) {
         var bar = el("i");
-        bar.style.height = Math.round(r[k] / max * 72) + "px";
+        bar.style.height = Math.round(r[k] / max * 78) + "%";   // of the plot; the rest holds the number
         colEl.appendChild(el("div", "pbar " + k, null, el("span", "", r[k]), bar));
       });
       p.appendChild(colEl);
@@ -291,6 +291,17 @@
     var days = d.stats && d.stats.days ? d.stats.days : [];
     drawWall(d, days); drawFrames(d, days); drawProg(d); drawStats(d, days); drawNotice(d); drawDuty(d);
   }
+
+  // ---- full screen (the whole page, so the button stays in reach) -----------
+  var full = document.getElementById("full");
+  if (!document.fullscreenEnabled || !root.requestFullscreen) full.hidden = true;
+  full.addEventListener("click", function () {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else root.requestFullscreen().catch(function () { /* the browser refused: stay as is */ });
+  });
+  document.addEventListener("fullscreenchange", function () {
+    full.textContent = document.fullscreenElement ? "✕ 離開全螢幕" : "⛶ 全螢幕";
+  });
 
   // ---- polling ---------------------------------------------------------------
   var lastOk = Date.now();
