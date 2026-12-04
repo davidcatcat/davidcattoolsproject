@@ -34,7 +34,7 @@
     }
     return out;
   }
-  function label(c) { return c.pr ? "PR #" + c.pr : c.issue ? "#" + c.issue : c.short || ""; }
+  function label(c) { return c.pr ? "PR #" + c.pr : c.issue ? "#" + c.issue : c.short || UNKNOWN; }
 
   // ---- pixel sprites (a canvas each: the page's CSP has no inline style) ----
   function sprite(rows, pal, px) {
@@ -157,11 +157,11 @@
     var h = d.host || {};
     var known = typeof h.load === "number", cores = h.cores > 0 ? h.cores : 0;
     ui.load.textContent = known ? h.load.toFixed(1) : UNKNOWN;
-    ui.loadSub.textContent = cores ? cores + " 核" : "";
+    ui.loadSub.textContent = cores ? cores + " 核" : UNKNOWN;
     level(ui.load, !known ? "dim" : cores && h.load > cores * 2 ? "" : cores && h.load > cores ? "warn" : "fine");
     known = typeof h.disk === "number";
     ui.disk.textContent = known ? h.disk + "%" : UNKNOWN;
-    ui.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : "";
+    ui.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : UNKNOWN;
     level(ui.disk, !known ? "dim" : h.disk >= 90 ? "" : "fine");
     var now = new Date();
     ui.clock.textContent = two(now.getHours()) + ":" + two(now.getMinutes());
@@ -170,8 +170,8 @@
     var parts = [];
     parts.push(y ? "昨天合併 " + y.merged + " 個 PR、關掉 " + y.closed + " 張 Issue" : "GitHub 每日統計 " + UNKNOWN);
     if (typeof d.issues_open === "number") parts.push("開著的 Issue 剩 " + d.issues_open + " 張");
-    var blocked = d.counts.blocked || 0;
-    var text = parts.join("，") + "；" + (blocked ? "有 " + blocked + " 件阻塞" : "沒有阻塞") + "。";
+    var blocked = typeof d.counts.blocked === "number" ? d.counts.blocked : null;
+    var text = parts.join("，") + "；" + (blocked === null ? "阻塞 " + UNKNOWN : blocked ? "有 " + blocked + " 件阻塞" : "沒有阻塞") + "。";
     if (ui.motto.textContent !== text) ui.motto.textContent = text;
   }
   function drawFrames(d, days) {
@@ -180,8 +180,8 @@
     setBig("issues", d.issues_open, "", y ? "昨天新開 " + y.opened + "、關掉 " + y.closed : "");
     setBig("prs", d.stats ? d.stats.open_prs : null, "", "GitHub 上還沒合併的");
     setBig("done", d.counts.done, "", "最近 " + d.done_hours + " 小時，白板的「已完成」");
-    setBig("blocked", d.counts.blocked || 0, d.counts.blocked ? "bad" : "fine", d.counts.blocked ? "要 PM 處理" : "沒有卡住的工作");
-    setBig("external", d.counts.external || 0, "", "等 CI、EC2 或額度");
+    setBig("blocked", d.counts.blocked, d.counts.blocked ? "bad" : "fine", typeof d.counts.blocked !== "number" ? UNKNOWN : d.counts.blocked ? "要 PM 處理" : "沒有卡住的工作");
+    setBig("external", d.counts.external, "", "等 CI、EC2 或額度");
   }
   // One row per Issue that has Tasks on the board: finished Tasks out of all of
   // them. Finished ones older than the board's done window are not counted.
@@ -258,14 +258,16 @@
       pins.push(["bad", "!", blocked.slice(0, 3).map(label).join("、") + (blocked.length > 3 ? " 等 " + blocked.length + " 張" : "") +
         " 阻塞，最久 " + hours(blocked[0].waiting_seconds)]);
     }
-    var pm = d.pm || { line: "", state: UNKNOWN };
-    if (pm.state === "waiting") pins.push(["bad", "!", "PM " + pm.line + " 在等你回覆"]);
-    else if (pm.state === "away") pins.push(["warn", "▲", "PM " + pm.line + " 不在線，沒有人推單子"]);
+    var pm = d.pm || { line: UNKNOWN, state: UNKNOWN };
+    var pmLine = pm.line || UNKNOWN;
+    if (pm.state === "waiting") pins.push(["bad", "!", "PM " + pmLine + " 在等你回覆"]);
+    else if (pm.state === "away") pins.push(["warn", "▲", "PM " + pmLine + " 不在線，沒有人推單子"]);
     else if (pm.state === UNKNOWN || !PM_SAY[pm.state]) pins.push(["warn", "▲", "PM 狀態不明"]);
     var held = d.cards.filter(function (c) { return c.column === "external" && c.stuck; });
     if (held.length) pins.push(["warn", "▲", held.length + " 張等外部超過 30 分：" + held.slice(0, 3).map(label).join("、")]);
     var h = d.host || {};
-    if (typeof h.disk === "number" && h.disk >= 90) pins.push(["bad", "!", "硬碟已用 " + h.disk + "%，剩 " + h.free_gb + " GB"]);
+    if (typeof h.disk === "number" && h.disk >= 90)
+      pins.push(["bad", "!", "硬碟已用 " + h.disk + "%，" + (typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : "剩 " + UNKNOWN)]);
     if (typeof h.load === "number" && h.cores > 0 && h.load > h.cores * 2) pins.push(["warn", "▲", "Mac 負載 " + h.load.toFixed(1) + "，超過核心數的兩倍"]);
     var ready = d.cards.filter(function (c) { return c.ready; });
     if (ready.length) pins.push(["good", "✓", ready.length + " 張可合併：" + ready.slice(0, 3).map(label).join("、")]);
@@ -286,10 +288,10 @@
   }
   function drawDuty(d) {
     var rows = [];
-    var pm = d.pm || { line: "", state: UNKNOWN };
+    var pm = d.pm || { line: UNKNOWN, state: UNKNOWN };
     var st = PM_SAY[pm.state] ? pm.state : UNKNOWN;
     var here = st !== "away" && st !== UNKNOWN;
-    rows.push([here ? "#f7785a" : "#b9aec0", st === "busy" ? "busy" : here ? "still" : "sleep", "PM " + (pm.line || ""), PM_SAY[st]]);
+    rows.push([here ? "#f7785a" : "#b9aec0", st === "busy" ? "busy" : here ? "still" : "sleep", "PM " + (pm.line || UNKNOWN), PM_SAY[st]]);
     ROUTES.forEach(function (r) {
       var dev = d.cards.filter(function (c) { return c.route === r[0] && c.column === "developing"; });
       var fix = d.cards.filter(function (c) { return c.route === r[0] && c.column === "repairing" && c.running; });
@@ -328,7 +330,22 @@
   });
 
   // ---- polling ---------------------------------------------------------------
-  var lastOk = Date.now();
+  var lastOk = 0;
+  function isObj(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
+  function isNum(v) { return typeof v === "number" && isFinite(v); }
+  function validBoard(d) {
+    if (!isObj(d) || !isNum(d.now) || !isNum(d.done_hours) || !isObj(d.counts) ||
+        !Array.isArray(d.problems) || !Array.isArray(d.cards) || !d.cards.every(isObj)) return false;
+    if (d.pm != null && !isObj(d.pm)) return false;
+    if (d.host != null && !isObj(d.host)) return false;
+    if (d.stats != null) {
+      if (!isObj(d.stats) || (d.stats.open_prs != null && !isNum(d.stats.open_prs)) || !Array.isArray(d.stats.days)) return false;
+      if (!d.stats.days.every(function (r) {
+        return isObj(r) && typeof r.day === "string" && isNum(r.opened) && isNum(r.closed) && isNum(r.merged);
+      })) return false;
+    }
+    return true;
+  }
   function poll() {
     var frameEl = window.frameElement;
     var away = document.hidden || (frameEl && frameEl.hidden);
@@ -336,7 +353,8 @@
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (d) {
-      if (d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
+      if (isObj(d) && d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
+      if (!validBoard(d)) throw new Error("invalid board data");
       lastOk = Date.now();
       render(d);
       var age = Math.max(0, Date.now() / 1000 - d.now);

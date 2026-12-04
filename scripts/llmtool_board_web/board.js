@@ -145,9 +145,9 @@
     node.dataset.col = c.column;
     if (c.kind === "issue") {
       var itop = el("div", "top");
-      itop.appendChild(el("span", "id", "Issue " + c.short));
+      itop.appendChild(el("span", "id", "Issue " + (c.short || "UNKNOWN")));
       node.appendChild(itop);
-      node.appendChild(el("div", "title", c.title));
+      node.appendChild(el("div", "title", c.title || "UNKNOWN"));
       var ichips = el("div", "chips");
       ichips.appendChild(chip("已開 " + dur(c.waiting_seconds)));
       if (c.merged_open) ichips.appendChild(c.merged_part
@@ -166,12 +166,14 @@
     var top = el("div", "top");
     if (c.pr) top.appendChild(el("span", "main", "PR #" + c.pr));
     if (c.issue) top.appendChild(el("span", c.pr ? null : "main", "#" + c.issue));
-    top.appendChild(el("span", "id", c.short));
+    top.appendChild(el("span", "id", c.short || "UNKNOWN"));
     node.appendChild(top);
-    node.appendChild(el("div", "title", c.title));
-    var step = c.step_text;
+    node.appendChild(el("div", "title", c.title || "UNKNOWN"));
+    var stepCode = c.step || "UNKNOWN";
+    var stepText = c.step_text || "UNKNOWN";
+    var step = stepText;
     if (c.wait) step = (c.resend ? "↻ " : "⏳ ") + c.wait + " · 已等 " + dur(c.waiting_seconds);
-    if (c.column === "blocked") step = "⛔ " + c.step_text + "（" + c.step + "）· 已等 " + dur(c.waiting_seconds);
+    if (c.column === "blocked") step = "⛔ " + stepText + "（" + stepCode + "）· 已等 " + dur(c.waiting_seconds);
     node.classList.toggle("dup", !!c.duplicate);
     node.appendChild(el("div", c.ready ? "step ready" : c.wait && c.column !== "blocked" ? "step wait" : "step", step));
     var chips = el("div", "chips");
@@ -181,8 +183,8 @@
       here.title = c.since_known ? "這張卡進到這一區的時間" : "白板啟動前就在這一區：從最後一次活動算起";
       chips.appendChild(here);
     }
-    chips.appendChild(chip(c.route, "route " + c.route));
-    chips.appendChild(chip(c.model));
+    chips.appendChild(chip(c.route || "UNKNOWN", "route " + (c.route || "unknown")));
+    chips.appendChild(chip(c.model || "UNKNOWN"));
     if (c.repairs) chips.appendChild(chip("修復 " + c.repairs, "warn"));
     if (c.verdict) chips.appendChild(chip("審查 " + (c.review_version ? "v" + c.review_version + "·" +
       (c.review_by || "UNKNOWN") + " " : "") + c.verdict, c.verdict === "PASS" ? "ok" : "bad"));
@@ -196,7 +198,7 @@
       dot.title = "執行中：" + c.running;
       node.appendChild(dot);
     }
-    node.title = c.step + " · 最後活動 " + clock(c.last);
+    node.title = stepCode + " · 最後活動 " + clock(c.last);
   }
   function signature(c) {
     return [c.column, c.step, c.wait, c.merged_open, c.merged_part, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
@@ -447,12 +449,12 @@
     var box = document.getElementById("detail");
     box.textContent = "";
     box.className = "detail";
-    box.appendChild(el("h2", null, c.title));
+    box.appendChild(el("h2", null, c.title || "UNKNOWN"));
     var kv = el("div", "kv");
     function row(k, v) { kv.appendChild(el("div", null, k)); kv.appendChild(el("div", null, v)); }
     if (c.kind === "issue") {
       row("欄位", "待建任務");
-      row("Issue", c.short);
+      row("Issue", c.short || "UNKNOWN");
       row("開啟時間", clock(c.started) + "（" + dur(c.waiting_seconds) + " 前）");
       row("狀態", c.merged_open && c.merged_part
         ? "GitHub 上開啟中；部分步驟已合併（最新：" + c.merged_part + "），其餘還沒做"
@@ -460,7 +462,7 @@
         ? "GitHub 上開啟中；已有任務合併到 main，請 PM 確認是否結案"
         : "GitHub 上開啟中；白板上沒有進行中的任務在做它");
       box.appendChild(kv);
-      var link = el("a", null, "在 GitHub 開啟 " + c.short);
+      var link = el("a", null, "在 GitHub 開啟 " + (c.short || "UNKNOWN"));
       link.href = "https://github.com/davidcatcat/davidcattoolsproject/issues/" + c.issue;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
@@ -470,33 +472,33 @@
     var col = c.column === "external" ? "等外部" : (data.columns.filter(function (x) {
       return x.key === c.column; })[0] || { title: "阻塞" }).title;
     row("欄位", col);
-    row("下一步", c.step_text + "（" + c.step + "）");
+    row("下一步", (c.step_text || "UNKNOWN") + "（" + (c.step || "UNKNOWN") + "）");
     if (c.stage) row("階段", STAGE[c.stage] || c.stage);
     if (typeof c.column_seconds === "number")
       row("在此區", (c.since_known ? "" : "約 ") + dur(c.column_seconds) + (c.stuck ? "（超過 30 分鐘）" : ""));
     row("審查者", c.review_version ? "v" + c.review_version + " · " + (c.review_by || "UNKNOWN") : "尚無");
-    row("Debug 次數", String(c.debugs || 0));
-    row("Task", c.lead || c.id);
+    row("Debug 次數", typeof c.debugs === "number" ? String(c.debugs) : "UNKNOWN");
+    row("Task", c.lead || c.id || "UNKNOWN");
     if (c.lead && c.lead !== c.id) row("最早任務", c.id + "（接續或修復自此）");
     row("Issue", c.issue ? "#" + c.issue : "UNKNOWN");
     row("PR", c.pr ? "#" + c.pr : "尚未發布");
-    row("Developer", c.route);
-    row("Model", c.model);
-    row("修復次數", String(c.repairs));
+    row("Developer", c.route || "UNKNOWN");
+    row("Model", c.model || "UNKNOWN");
+    row("修復次數", typeof c.repairs === "number" ? String(c.repairs) : "UNKNOWN");
     row("最新審查", c.verdict || "尚無");
     row("CI", ciText(c.ci));
     row("工作時間", dur(c.work_seconds));
-    row("Developer 執行", c.dev_seconds ? dur(c.dev_seconds) : "UNKNOWN");
+    row("Developer 執行", typeof c.dev_seconds === "number" ? dur(c.dev_seconds) : "UNKNOWN");
     row("最後活動", clock(c.last) + "（" + dur(c.waiting_seconds) + " 前）");
     row("執行中", c.running || "未觀察到");
-    row("專案", c.project);
-    row("派工 PM", c.line === "UNKNOWN" ? c.line : "session " + c.line);
-    row("任務數", String(c.tasks) + "（含修復與接續）");
+    row("專案", c.project || "UNKNOWN");
+    row("派工 PM", !c.line || c.line === "UNKNOWN" ? "UNKNOWN" : "session " + c.line);
+    row("任務數", typeof c.tasks === "number" ? String(c.tasks) + "（含修復與接續）" : "UNKNOWN");
     box.appendChild(kv);
     if (c.goal) { box.appendChild(el("h3", null, "目標")); box.appendChild(el("div", "goal", c.goal)); }
     box.appendChild(el("h3", null, "工作紀錄"));
     var log = el("ul", "log");
-    c.events.slice().reverse().forEach(function (e) {
+    (c.events || []).slice().reverse().forEach(function (e) {
       var li = el("li", "k-" + e.kind);
       li.appendChild(el("time", null, clock(e.at)));
       li.appendChild(document.createTextNode(e.text));
@@ -510,13 +512,30 @@
   var stamp = document.getElementById("stamp");
   var problems = document.getElementById("problems");
   var foot = document.getElementById("foot");
+  function isObj(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
+  function isNum(v) { return typeof v === "number" && isFinite(v); }
+  function validColumns(list) {
+    return Array.isArray(list) && list.length > 0 && list.every(function (c) {
+      return isObj(c) && typeof c.key === "string" && c.key && typeof c.title === "string";
+    });
+  }
+  function validBoard(d) {
+    return isObj(d) && isNum(d.now) && isNum(d.active_hours) && isNum(d.done_hours) &&
+      validColumns(d.columns) && isObj(d.counts) && Array.isArray(d.problems) &&
+      Array.isArray(d.cards) && d.cards.every(isObj);
+  }
   function poll() {
     fetch("board.json", { cache: "no-store" }).then(function (r) {
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (d) {
+      if (isObj(d) && d.loading) {
+        if (!Object.keys(cols).length && validColumns(d.columns)) buildColumns(d.columns);
+        stamp.textContent = "第一次讀取任務紀錄中…";
+        return;
+      }
+      if (!validBoard(d)) throw new Error("invalid board data");
       if (!Object.keys(cols).length) buildColumns(d.columns);
-      if (d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
       data = d;
       lastOk = Date.now();
       options(document.getElementById("f-project"), uniq(d.cards, "project"), filters.project);
@@ -529,13 +548,15 @@
       pulse.classList.remove("tick"); void pulse.offsetWidth; pulse.classList.add("tick");
       problems.hidden = !d.problems.length;
       problems.textContent = d.problems.join("；");
+      var ended = typeof d.counts.ended === "number" ? d.counts.ended : "UNKNOWN";
+      var hiddenOld = typeof d.counts.hidden_old === "number" ? d.counts.hidden_old : "UNKNOWN";
       foot.textContent = "資料來源：llmtool TaskStore 真實紀錄＋本機程序表（唯讀）。顯示 " +
         d.active_hours + " 小時內有活動的工作、" + d.done_hours + " 小時內合併到 main 的工作；" +
-        "結案、放棄或已拆分的 " + (d.counts.ended || 0) + " 件不顯示；" +
+        "結案、放棄或已拆分的 " + ended + " 件不顯示；" +
         (d.counts.stale_queued ? "建立超過 24 小時仍未派工的 " + d.counts.stale_queued + " 件不顯示；" : "") +
         "PR 已關閉、等 llmtool 結案的 " + (d.counts.pr_closed || 0) + " 件不顯示；" +
         (d.counts.issues_unlisted ? "另有 " + d.counts.issues_unlisted + " 張較舊 Issue 未列出；" : "") +
-        "較舊未結案 " + d.counts.hidden_old + " 件未顯示。";
+        "較舊未結案 " + hiddenOld + " 件未顯示。";
     }).catch(function () {
       if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }
     }).then(function () { setTimeout(poll, document.hidden ? POLL_MS * 4 : POLL_MS); });

@@ -131,7 +131,7 @@
 
   // ---- tickets -----------------------------------------------------------
   function label(c) {
-    if (c.kind === "issue") return "#" + c.issue;
+    if (c.kind === "issue") return c.issue ? "#" + c.issue : (c.short || "UNKNOWN");
     if (c.pr) return "PR #" + c.pr;
     if (c.issue) return "#" + c.issue;
     return c.short || "UNKNOWN";
@@ -200,11 +200,11 @@
     h = h || {};
     var known = typeof h.load === "number", cores = h.cores > 0 ? h.cores : 0;
     wall.host.load.textContent = known ? h.load.toFixed(1) : "UNKNOWN";
-    wall.host.loadSub.textContent = cores ? cores + " 核" : "";
+    wall.host.loadSub.textContent = cores ? cores + " 核" : "UNKNOWN";
     level(wall.host.load, !known ? "dim" : cores && h.load > cores * 2 ? "" : cores && h.load > cores ? "warn" : "fine");
     known = typeof h.disk === "number";
     wall.host.disk.textContent = known ? h.disk + "%" : "UNKNOWN";
-    wall.host.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : "";
+    wall.host.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : "UNKNOWN";
     level(wall.host.disk, !known ? "dim" : h.disk >= 90 ? "" : "fine");
   }
 
@@ -445,23 +445,25 @@
   }
   function drawShip(m, d) {
     var hold = m.ship.filter(function (c) { return c.column === "external"; }).length;
+    var doneCount = typeof d.counts.done === "number" ? d.counts.done : "UNKNOWN";
     zones.ship.count.textContent = "等合併 " + (m.ship.length - hold) + (hold ? "＋⏳" + hold : "");
-    fill("ship", sig(m.ship) + "/" + d.counts.done + "/" + d.done_hours, function (b) {
+    fill("ship", sig(m.ship) + "/" + doneCount + "/" + d.done_hours, function (b) {
       var list = el("div", "shiplist");
       m.ship.slice(0, CAP.ship).forEach(function (c) {
         list.appendChild(el("div", "shiprow", null, ticket(c), c.ready ? el("span", "stamp", "PASS") : null,
-          el("span", "note", c.ready ? "可合併" : (c.wait || c.step_text || ""))));
+          el("span", "note", c.ready ? "可合併" : (c.wait || c.step_text || "UNKNOWN"))));
       });
       if (m.ship.length > CAP.ship) list.appendChild(el("span", "more", "還有 " + (m.ship.length - CAP.ship) + " 張"));
       b.appendChild(list);
       b.appendChild(el("div", "dock", null, art("crate", 4, "load"), art("truck", 5, "truck")));
-      b.appendChild(el("div", "shipped", d.done_hours + " 小時內出貨 ", el("b", "", d.counts.done), el("span", "", " 件")));
+      b.appendChild(el("div", "shipped", d.done_hours + " 小時內出貨 ", el("b", "", doneCount), el("span", "", " 件")));
     });
   }
   function drawWall(m, d) {
     var c = d.counts;
-    var text = "今日白板　待建 " + c.issues + "・待派工 " + c.queued + "・開發 " + c.developing + "・測試 " + c.testing +
-      "\n審查 " + c.reviewing + "・修復 " + c.repairing + "・等合併 " + c.merging + "・" + d.done_hours + " 小時完成 " + c.done;
+    function cnt(k) { return typeof c[k] === "number" ? c[k] : "UNKNOWN"; }
+    var text = "今日白板　待建 " + cnt("issues") + "・待派工 " + cnt("queued") + "・開發 " + cnt("developing") + "・測試 " + cnt("testing") +
+      "\n審查 " + cnt("reviewing") + "・修復 " + cnt("repairing") + "・等合併 " + cnt("merging") + "・" + d.done_hours + " 小時完成 " + cnt("done");
     if (wall.sum.textContent !== text) wall.sum.textContent = text;
     var now = new Date();
     wall.clock.textContent = two(now.getHours()) + ":" + two(now.getMinutes());
@@ -586,16 +588,16 @@
     if (!c) return;
     tip.textContent = "";
     tip.appendChild(el("b", "", label(c) + (c.issue && c.pr ? "（Issue #" + c.issue + "）" : "")));
-    tip.appendChild(el("p", "", c.title || ""));
+    tip.appendChild(el("p", "", c.title || "UNKNOWN"));
     function row(k, v) { tip.appendChild(el("div", "kv", null, el("span", "", k), el("span", "", v))); }
     var col = c.column === "external" ? c.stage : c.column;
-    row("位置", (ZNAME[ZONE[col] || "blocked"] || "") + (c.column === "external" ? "・等外部" : ""));
+    row("位置", (ZNAME[ZONE[col] || "blocked"] || "UNKNOWN") + (c.column === "external" ? "・等外部" : ""));
     row("現在", c.wait || c.step_text || "UNKNOWN");
     if (c.kind !== "issue") {
       row("在此區", (c.since_known ? "" : "約 ") + dur(c.column_seconds) + (c.stuck ? "（超過 30 分鐘）" : ""));
-      row("開發 AI", (c.route || "UNKNOWN") + (c.model ? "・" + c.model : ""));
+      row("開發 AI", (c.route || "UNKNOWN") + "・" + (c.model || "UNKNOWN"));
       row("審查", (c.review_version ? "v" + c.review_version + "・" + (c.review_by || "UNKNOWN") + " " : "") + (c.verdict || "尚無"));
-      row("修復次數", String(c.repairs || 0));
+      row("修復次數", typeof c.repairs === "number" ? String(c.repairs) : "UNKNOWN");
       row("執行中", c.running || "未觀察到");
     }
     tip.appendChild(el("div", "hint", "完整紀錄在「任務白板」頁點同一張卡"));
@@ -634,6 +636,15 @@
     drawTest(m); drawReview(m); drawRepair(m, devs); drawShip(m, d);
     motion(m, d, before);
   }
+  function isObj(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
+  function isNum(v) { return typeof v === "number" && isFinite(v); }
+  function validBoard(d) {
+    if (!isObj(d) || !isNum(d.now) || !isNum(d.done_hours) || !isObj(d.counts) ||
+        !Array.isArray(d.problems) || !Array.isArray(d.cards) || !d.cards.every(isObj)) return false;
+    if (d.pm != null && !isObj(d.pm)) return false;
+    if (d.host != null && !isObj(d.host)) return false;
+    return true;
+  }
   function poll() {
     var frame = window.frameElement;
     var away = document.hidden || (frame && frame.hidden);
@@ -641,7 +652,8 @@
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (d) {
-      if (d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
+      if (isObj(d) && d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
+      if (!validBoard(d)) throw new Error("invalid board data");
       data = d;
       lastOk = Date.now();
       render(d);
