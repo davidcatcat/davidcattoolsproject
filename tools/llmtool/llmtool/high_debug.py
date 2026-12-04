@@ -39,6 +39,19 @@ _REFUSAL_CODES = frozenset((
     'HIGH_DEBUG_RUN_FAILED', 'HIGH_DEBUG_WROTE_FILES',
     'HIGH_DEBUG_REPORT_INVALID', 'HIGH_DEBUG_QUOTA_EXHAUSTED',
     'HIGH_DEBUG_MODEL_UNVERIFIED', 'HIGH_DEBUG_AUTH_FAILED', 'ROLE_MODEL_NOT_ALLOWED'))
+# #3467: fixed cause words for a HIGH_DEBUG_RUN_FAILED run that ended without a
+# recorded report. The entry's report reads 'HIGH_DEBUG_RUN_FAILED cause=<WORD>'
+# and the refusal detail reads 'cause=<WORD>'.
+CAUSE_EXIT_FAILED = 'PROVIDER_EXIT_FAILED'          # the provider process ended with a failure status
+CAUSE_RESULT_FAILED = 'PROVIDER_RESULT_FAILED'      # it ended normally but its result is a failure
+CAUSE_OUTPUT_TOO_LARGE = 'PROVIDER_OUTPUT_TOO_LARGE'  # it ended normally; its output is over a limit
+CAUSE_OUTPUT_UNREADABLE = 'PROVIDER_OUTPUT_UNREADABLE'  # it ended normally; reading its output failed
+_RUN_FAILED_CAUSES = (CAUSE_EXIT_FAILED, CAUSE_RESULT_FAILED,
+                      CAUSE_OUTPUT_TOO_LARGE, CAUSE_OUTPUT_UNREADABLE)
+# Only a normal provider end whose report could not be recorded for a size or
+# read cause is not a used Debug of the work.
+_DEBUG_UNRECORDED_CAUSES = (CAUSE_OUTPUT_TOO_LARGE, CAUSE_OUTPUT_UNREADABLE)
+_RUN_FAILED_CODE = 'HIGH_DEBUG_RUN_FAILED'
 _SCREEN_HIT_LIMIT = 32
 _SCREEN_RULES = (
     ('private_key', re.compile(r'-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----', re.I)),
@@ -124,6 +137,9 @@ def _record_body(entry, task_id, refusal_code=None, account=None):
     if entry.get('status') == 'RUN_FAILED':
         code = refusal_code if refusal_code in _REFUSAL_CODES else 'HIGH_DEBUG_RUN_FAILED'
         lines.append(f'Refusal code: {code}')
+        cause = _run_failed_cause(entry)
+        if cause is not None:
+            lines.append(f'Cause: {cause}')
     return '\n'.join(lines)
 
 
@@ -410,9 +426,10 @@ def _session_observed(thread_id, sessions_dir=None, codex_home=None):
 
 
 class _AttemptFailed(Exception):
-    def __init__(self, code):
+    def __init__(self, code, cause=None):
         super().__init__(code)
         self.code = code
+        self.cause = cause
 
 
 def _refuse(code, detail=None):
@@ -1506,11 +1523,33 @@ def _prelaunch_refused(entry, report):
             entry.get('report_sha256') == hashlib.sha256(report.encode('utf-8')).hexdigest())
 
 
+def _run_failed_cause(entry):
+    """#3467: the recorded cause word of a RUN_FAILED entry, else None.
+
+    Only the exact text 'HIGH_DEBUG_RUN_FAILED cause=<WORD>' with a known word
+    and a matching report digest names a cause; anything else names none.
+    """
+    if type(entry) is not dict or entry.get('status') != 'RUN_FAILED':
+        return None
+    report = entry.get('report')
+    if type(report) is not str:
+        return None
+    for cause in _RUN_FAILED_CAUSES:
+        if report == _RUN_FAILED_CODE + ' cause=' + cause:
+            if entry.get('report_sha256') == hashlib.sha256(report.encode('utf-8')).hexdigest():
+                return cause
+            return None
+    return None
+
+
 def _debug_entry_used(entry):
     """True unless entry is a RUN_FAILED confirmed not started; any doubt is used.
 
     RUN_FAILED alone, a missing report, UNKNOWN usage or no output never
-    confirm it: only a recorded not-started code does.
+    confirm it: only a recorded not-started code does. #3467: a provider
+    process that ended normally whose report could not be recorded for a size
+    or read cause (a recorded cause word) is not a used Debug either, whatever
+    usage it read; a failure-status end or any other cause stays used.
     """
     if type(entry) is not dict:
         return True
@@ -1518,6 +1557,8 @@ def _debug_entry_used(entry):
         report = entry.get('report')
         if type(report) is not str:
             return True
+        if _run_failed_cause(entry) in _DEBUG_UNRECORDED_CAUSES:
+            return False
         usage = entry.get('usage')
         if type(usage) is dict and any(type(tokens) is int and tokens > 0
                                        for tokens in usage.values()):
@@ -1976,7 +2017,12 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
     index = _reserve_debug(store, task_id, entries, reservation)
 
     def failed(code, observed='UNKNOWN', effort='UNKNOWN', usage='UNKNOWN', report=None,
-               detail=None, screen_hits=None, post=True):
+               detail=None, screen_hits=None, post=True, cause=None):
+        # #3467: a run that ended without a report names its cause in the
+        # entry's report and in the refusal detail.
+        if cause in _RUN_FAILED_CAUSES and code == _RUN_FAILED_CODE and report is None:
+            report = code + ' cause=' + cause
+            detail = 'cause=' + cause + (' ' + detail if detail else '')
         try:
             recorded_at = store._completion_now()
         except Exception:
@@ -2031,6 +2077,7 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
               'Diagnose only; do not edit files.')
     report = ''; observed = 'UNKNOWN'; effort = 'UNKNOWN'; usage = 'UNKNOWN'
     failure = None
+    failure_cause = None
     output_path = None
     try:
         with tempfile.NamedTemporaryFile(prefix='llmtool-high-debug-', delete=False) as stream:
@@ -2051,18 +2098,30 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
                 # quota exhausted or login failed.
                 if codex_attempt is not None and attempt_code in DEBUG_FALLBACK_CODES:
                     codex_attempt.code = attempt_code
-                raise _AttemptFailed(attempt_code)
+                raise _AttemptFailed(attempt_code, CAUSE_EXIT_FAILED
+                                     if attempt_code == _RUN_FAILED_CODE else None)
+            # From here the provider process ended normally (#3467).
             events_raw = result.stdout
             if len(events_raw) > 1024 * 1024 or len(result.stderr) > 65536:
-                raise _AttemptFailed('HIGH_DEBUG_RUN_FAILED')
-            raw = Path(output_path).read_bytes()
+                raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_OUTPUT_TOO_LARGE)
+            try:
+                raw = Path(output_path).read_bytes()
+            except Exception:
+                raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_OUTPUT_UNREADABLE) from None
             thread_id = _thread_id_from_events(events_raw)
             observed, effort = _session_observed(thread_id, sessions_dir, codex_home=codex_home)
             usage = _usage_from_events(events_raw)
-            report = raw.decode('utf-8')
+            try:
+                report = raw.decode('utf-8')
+            except Exception:
+                raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_OUTPUT_UNREADABLE) from None
         else:
             if len(result.stdout) > 1024 * 1024 or len(result.stderr) > 65536:
-                raise _AttemptFailed('HIGH_DEBUG_RUN_FAILED')
+                # An oversized output of a failing process stays a failure-status
+                # end; only a normal end whose output is too large is uncounted.
+                raise _AttemptFailed(_RUN_FAILED_CODE,
+                                     CAUSE_OUTPUT_TOO_LARGE if result.returncode == 0
+                                     else CAUSE_EXIT_FAILED)
             from .developer_routes.claude import ClaudeRoute
             claude_route = ClaudeRoute({'executable': 'claude', 'config_dir': config_dir})
             try:
@@ -2073,14 +2132,19 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
                 usage = _claude_usage(parsed['raw'].get('usage'))
             if claude_route.quota_exhausted(parsed or {}, result.stderr):
                 raise _AttemptFailed('HIGH_DEBUG_QUOTA_EXHAUSTED')
-            if result.returncode != 0 or parsed is None or parsed.get('status') != 'DONE':
-                raise _AttemptFailed('HIGH_DEBUG_RUN_FAILED')
+            if result.returncode != 0:
+                raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_EXIT_FAILED)
+            # From here the provider process ended normally (#3467).
+            if parsed is None:
+                raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_OUTPUT_UNREADABLE)
+            if parsed.get('status') != 'DONE':
+                raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_RESULT_FAILED)
             raw_obj = parsed.get('raw')
             if type(raw_obj) is not dict:
-                raise _AttemptFailed('HIGH_DEBUG_RUN_FAILED')
+                raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_OUTPUT_UNREADABLE)
             raw_result = raw_obj.get('result')
             if type(raw_result) is not str:
-                raise _AttemptFailed('HIGH_DEBUG_RUN_FAILED')
+                raise _AttemptFailed(_RUN_FAILED_CODE, CAUSE_OUTPUT_UNREADABLE)
             observed_raw = claude_route.verified_model('', debug_model)
             if observed_raw != debug_model:
                 observed = observed_raw if type(observed_raw) is str and _RECORD_TOKEN.fullmatch(observed_raw) else 'UNKNOWN'
@@ -2097,7 +2161,9 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
             check=False, timeout=60)
         if status_result.returncode != 0 or status_result.stdout:
             raise _AttemptFailed('HIGH_DEBUG_WROTE_FILES')
-    except _AttemptFailed as error: failure = error.code
+    except _AttemptFailed as error:
+        failure = error.code
+        failure_cause = error.cause
     except _LaunchRefused as error:
         # A launcher's model refusal, raised before its provider process
         # started, keeps its own code (never a fallback code). #2367: this is
@@ -2111,7 +2177,7 @@ def run_high_debug(*, store, task_id, executor_task, pr_number=None, issue_numbe
     finally:
         try: os.unlink(output_path)
         except Exception: pass
-    if failure is not None: failed(failure, observed, effort, usage)
+    if failure is not None: failed(failure, observed, effort, usage, cause=failure_cause)
     report_bytes = report.encode('utf-8')
     oversized = len(report_bytes) > _REPORT_LIMIT
     sensitive = _emitted_sensitive(report)
