@@ -1917,7 +1917,10 @@ def _outside_write_stems(record, modules):
     write_paths = _task_write_paths(record)
     if stems is None or write_paths is None:
         return None
-    if any(_module_in_write(module, write_paths) for module in modules):
+    # One file named twice (bare name and full path) is judged by the full path:
+    # the bare name must not stand for another directory's file that a write path
+    # happens to share the base name with.
+    if any(_module_in_write(module, write_paths) for module in _distinct_modules(modules)):
         return None
     return stems
 

@@ -48,6 +48,8 @@ WRITE_INSIDE = ['tools/llmtool/llmtool/repair_policy.py', SAME_PATH]
 # Shares only the base name with the failing module, in another directory.
 SAME_BASE_NAME_PATH = f'tools/llmtool/llmtool/{SAME_MODULE}.py'
 WRITE_SAME_BASE_NAME = ['tools/llmtool/llmtool/repair_policy.py', SAME_BASE_NAME_PATH]
+# Shares the base name in another test directory, where a bare name may also live.
+WRITE_SCRIPTS_SAME_NAME = ['tools/llmtool/llmtool/repair_policy.py', SCRIPTS_SAME_NAME_PATH]
 
 # A changed source file whose stem matches test_task_store, so the failure overlaps.
 PR_FILES = [{'filename': 'tools/llmtool/llmtool/task_store.py', 'status': 'modified'}]
@@ -381,6 +383,40 @@ class SameOutOfWriteCiTests(_AdvanceCase):
         result, repair, dispatch = self._real(self._after_ci_repair(), github_get)
         self.assert_same_failure_stop(result, repair, dispatch)
 
+    def test_bare_name_and_full_path_in_one_failure_are_judged_by_the_full_path(self):
+        # Each failure names the module twice: bare, and as a full repository path.
+        # The path is outside write; the write list holds only a file in another test
+        # directory with the same base name, which is a different file.
+        record = self._after_ci_repair(write_paths=WRITE_SCRIPTS_SAME_NAME)
+        github_get = self._runs(previous_path=SAME_PATH, current_path=SAME_PATH)
+        result, repair, dispatch = self._real(record, github_get)
+        self.assert_same_failure_stop(result, repair, dispatch)
+
+    def test_mixed_names_with_the_full_path_in_write_open_counted_repair(self):
+        record = self._after_ci_repair(write_paths=WRITE_INSIDE)
+        github_get = self._runs(previous_path=SAME_PATH, current_path=SAME_PATH)
+        result, repair, _dispatch = self._real(record, github_get)
+        self.assertEqual(result['step'], 'CI_FAILED')
+        self.assertEqual(result['codes'], [])
+        repair.assert_called_once()
+
+    def test_mixed_names_first_failure_opens_counted_repair(self):
+        record = _record(write_paths=WRITE_SCRIPTS_SAME_NAME)
+        github_get = self._runs(previous_module=None, current_path=SAME_PATH)
+        result, repair, _dispatch = self._real(record, github_get)
+        self.assertEqual(result['step'], 'CI_FAILED')
+        self.assertEqual(result['codes'], [])
+        repair.assert_called_once()
+
+    def test_plan_matches_real_run_on_the_stop_with_mixed_names(self):
+        record = self._after_ci_repair(write_paths=WRITE_SCRIPTS_SAME_NAME)
+        github_get = self._runs(previous_path=SAME_PATH, current_path=SAME_PATH)
+        real, repair, dispatch = self._real(record, github_get)
+        self.assert_same_failure_stop(real, repair, dispatch)
+        planned = self._plan(record, github_get)
+        self.assertTrue(planned['plan'])
+        self.assert_plan_matches(planned, real)
+
     def test_same_base_name_in_another_test_directory_is_a_changed_set(self):
         # tools/llmtool/tests/test_x.py failed before, scripts/test_x.py fails now.
         github_get = self._runs(previous_path=SAME_PATH, current_path=SCRIPTS_SAME_NAME_PATH)
@@ -698,6 +734,21 @@ class ModuleInWriteTests(unittest.TestCase):
         self.assertTrue(in_write(SAME_PATH, ['tools/llmtool/tests/']))
         # A bare module name may live in any test directory, so doubt says in write.
         self.assertTrue(in_write(SAME_MODULE, [SCRIPTS_SAME_NAME_PATH]))
+
+
+class OutsideWriteStemsTests(unittest.TestCase):
+    def test_bare_name_beside_its_full_path_is_judged_by_the_path(self):
+        outside = task_advance._outside_write_stems
+        record = _record(write_paths=WRITE_SCRIPTS_SAME_NAME)
+        self.assertEqual(outside(record, [SAME_MODULE, SAME_PATH]), [SAME_MODULE])
+        self.assertEqual(outside(record, [SAME_PATH, SAME_MODULE]), [SAME_MODULE])
+        # A lone bare name may live in scripts/, so doubt still says in write.
+        self.assertIsNone(outside(record, [SAME_MODULE]))
+        # A full path in write is in write, bare name beside it or not.
+        inside = _record(write_paths=WRITE_INSIDE)
+        self.assertIsNone(outside(inside, [SAME_MODULE, SAME_PATH]))
+        scripts = _record(write_paths=WRITE_SCRIPTS_SAME_NAME)
+        self.assertIsNone(outside(scripts, [SAME_MODULE, SCRIPTS_SAME_NAME_PATH]))
 
 
 class ModuleSetMatchTests(unittest.TestCase):
