@@ -133,8 +133,8 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .crew { display: flex; align-items: flex-end; gap: 10px; min-height: 30px; }
 .tool { display: flex; align-items: flex-end; gap: 6px; }
 .tool .spark { color: #e8a12d; visibility: hidden; }
-.tool.on .spr { transform-origin: 50% 90%; animation: swing .8s steps(2, jump-none) infinite; }
-.tool.on .spark { visibility: visible; animation: blink .8s steps(2, jump-none) infinite; }
+.tool.on .spr { transform-origin: 50% 95%; animation: swing .6s steps(2, jump-none) infinite; }
+.tool.on .spark { visibility: visible; animation: blink .6s steps(2, jump-none) infinite; }
 .bench { width: 120px; height: 10px; flex: none; background: #c9955e; border: 4px solid var(--ink); box-shadow: 4px 4px 0 rgba(59,47,58,.25); }
 .shiplist { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 4px; justify-content: center; }
 .shiprow { display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -165,7 +165,7 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 @keyframes jig { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
 @keyframes shake { 0%, 100% { transform: translateX(0); } 50% { transform: translateX(3px); } }
 @keyframes flip { 0%, 100% { transform: scaleX(1); } 50% { transform: scaleX(.2); } }
-@keyframes swing { 0%, 100% { transform: rotate(-20deg); } 50% { transform: rotate(20deg); } }
+@keyframes swing { 0%, 100% { transform: rotate(-35deg); } 50% { transform: rotate(40deg); } }   /* the hammer lifts, then strikes */
 @keyframes pass { 0%, 100% { box-shadow: 0 0 0 0 #2f9e58; } 50% { box-shadow: 0 0 0 4px #2f9e58; } }
 @keyframes fail { 0%, 100% { transform: translateX(0); background: #fff; } 50% { transform: translateX(3px); background: #ffd0d6; } }
 @keyframes alarm { 0%, 100% { background: #fff; } 50% { background: #ffd0d6; } }

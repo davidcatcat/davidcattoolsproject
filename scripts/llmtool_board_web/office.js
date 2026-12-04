@@ -103,7 +103,8 @@
     tray: [["o........o", "o........o", "owwwwwwwwo", "oooooooooo"], { w: "#f1c98f" }],
     truck: [["......oooooo..", "......owwwbbo.", "ooooooowwwbbbo", "occccccwwwwwwo", "occccccwwwwwwo", "oooooooooooooo", ".okko....okko.", "..oo......oo.."],
       { c: "#ffd76b", w: "#ffffff", b: "#8fd3ff", k: "#8b93a6" }],
-    wrench: [["oo...oo", "obo.obo", ".obobo.", "..obo..", "..obo..", "..obo..", "..ooo.."], { b: "#cfd3dc" }]
+    hammer: [[".ooooooo.", "obbbbbbbo", "obbssssso", ".ooohooo.", "...oho...", "...oho...", "...oho...", "...oho...", "...ooo..."],
+      { b: "#cfd3dc", s: "#a4a9b6", h: "#c98f5a" }]
   };
   function art(name, px, cls) { return sprite(ART[name][0], ART[name][1], px || 4, cls); }
   function blob(color, state, px) {
@@ -381,7 +382,7 @@
     fill("repair", sig(m.repair) + "/" + here.map(function (v) { return v.route; }).join(","), function (b) {
       var crew = el("div", "crew");
       here.forEach(function (v) { crew.appendChild(el("div", "sleeper", null, blob(v.color, "busy", 4), el("span", "nm", v.title))); });
-      crew.appendChild(el("div", "tool" + (busy ? " on" : ""), null, art("wrench", 4), el("span", "spark", "✦")));
+      crew.appendChild(el("div", "tool" + (busy ? " on" : ""), null, art("hammer", 4), el("span", "spark", "✦")));
       b.appendChild(el("div", "mid stack", null, crew, el("div", "bench"), tickets(m.repair, CAP.repair)));
       b.appendChild(el("div", "cap", !m.repair.length ? "沒有單子要修" : busy ? "正在修" : "審查沒過，等下一步來修"));
     });
