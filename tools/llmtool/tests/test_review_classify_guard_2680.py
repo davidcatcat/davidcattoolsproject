@@ -251,15 +251,33 @@ MERGE_TIME_BASELINE = frozenset(
 # entry here, and delete its row from section 11 of the inventory, in the same
 # change that migrates the reader. Empty at merge time.
 MIGRATED = frozenset((
+    # active_pm_inbox
     ('active_pm_inbox', '_higher_formal_claim'),
     ('active_pm_inbox', '_review_digest'),
+    # arbiter_recovery
     ('arbiter_recovery', 'recover'),
+    # board_check_part3
+    # chat_tui_events
+    # chat_tui_status
+    # dispute_arbiter
+    # repair_policy
+    # review_dispatch
+    # review_repair
+    # review_result
+    # review_transcript
     ('review_transcript', 'claim_usage'),
     ('review_transcript', 'truncated_fail_repost'),
     ('review_transcript', 'unposted_verdict'),
+    # start_failure
+    # task_advance
+    # task_completion
+    # task_completion_part1
     ('task_completion_part1', '_newer_claim_pending'),
     ('task_completion_part1', 'is_formal_claude_pass'),
+    # task_status
     ('task_status', '_summary'),
+    # task_store
+    # task_submission_cli
 ))
 
 # Merge-time baseline entries reclassified as another vocabulary: they read no
