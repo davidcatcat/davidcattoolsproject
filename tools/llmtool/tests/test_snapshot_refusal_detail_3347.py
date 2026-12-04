@@ -7,24 +7,50 @@ handlers store the detail as one fixed ``developer.error_cause`` code.
 """
 
 import contextlib
+import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from llmtool import task_completion, task_store, task_submission_cli
+from llmtool import task_completion, task_store, task_submission_cli, worker_dispatch
 from llmtool.developer_routes import base as route_base
 from llmtool.developer_routes.base import (
     DeveloperRoute, RouteError, capture_snapshot, run_route, snapshot_failure_facts,
     snapshot_refusal_cause,
 )
 from llmtool.errors import LLMToolError
+from llmtool.task_store import TaskStore
+
+try:
+    import test_agy_route_wiring
+    import test_claude_failure_evidence
+except ImportError:
+    from tests import test_agy_route_wiring
+    from tests import test_claude_failure_evidence
+
+try:
+    import review_trust_fixture
+    import worker_policy_fixture
+except ImportError:
+    from tests import review_trust_fixture
+    from tests import worker_policy_fixture
 
 GIT = '/usr/bin/git'
 COLLECT = 'llmtool.developer_routes.base.task_completion.collect_git_snapshot'
 STATUS_PATHS = 'llmtool.developer_routes.base._git_status_paths'
 PRIVATE = 'private-detail'
+
+
+def setUpModule():
+    review_trust_fixture.start_module()
+    worker_policy_fixture.start_module()
+
+
+def tearDownModule():
+    worker_policy_fixture.stop_module()
+    review_trust_fixture.stop_module()
 
 
 class FakeRoute(DeveloperRoute):
@@ -448,33 +474,6 @@ class DeveloperRecordTests(unittest.TestCase):
         self.assertIsNotNone(task_store._ERROR_CAUSE.fullmatch(developer['error_cause']))
         self.assertEqual(developer['error_code'], 'CLAUDE_GIT_STATE_CHANGED_SNAPSHOT')
 
-    def test_a_real_route_refusal_reaches_the_developer_record(self):
-        for name, code in (('claude', 'CLAUDE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT'),
-                           ('agy', 'AGY_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT')):
-            with self.subTest(route=name):
-                route = FakeRoute({})
-                route.name = name
-                git = task_completion.GitSnapshot('/root', '/git', 'task', 'a' * 40, True)
-                request = {'root': '.', 'model': 'fake-model', 'effort': 'low',
-                           'expected_branch': 'task', 'expected_head': 'a' * 40,
-                           'write_paths': ['out.txt'], 'executable': '/fake/cli',
-                           'log_path': '/nonexistent/fake-log'}
-                failed = task_completion._git_error(
-                    'GIT_INSPECTION_FAILED', ('status', '--porcelain=v1'), 128)
-                with mock.patch(COLLECT, return_value=git):
-                    with mock.patch.object(task_completion, '_git', side_effect=failed):
-                        with self.assertRaises(RouteError) as caught:
-                            run_route(route, request, gate=lambda: True,
-                                      runner=lambda *args: (0, b'ok', b''),
-                                      boundary=FakeBoundary(),
-                                      snapshot=lambda root: {'files': {}, 'git_state': {}})
-                self.assertEqual(caught.exception.code, code)
-                developer = {'state': 'BLOCKED', 'error_code': caught.exception.code}
-                task_submission_cli._attach_snapshot_cause(developer, caught.exception)
-                self.assertEqual(developer['error_cause'],
-                                 'PORCELAIN_STATUS_STATUS_X128_GIT_INSPECTION_FAILED')
-                self.assertNotIn(PRIVATE, repr(developer))
-
     def test_refusals_without_snapshot_detail_leave_the_record_unchanged(self):
         for exc in (RouteError('CLAUDE_QUOTA_EXHAUSTED', facts={'gateway_code': 'X'}),
                     RouteError('CLAUDE_GIT_STATE_CHANGED_HEAD',
@@ -484,6 +483,120 @@ class DeveloperRecordTests(unittest.TestCase):
                 developer = {'state': 'BLOCKED'}
                 task_submission_cli._attach_snapshot_cause(developer, exc)
                 self.assertEqual(developer, {'state': 'BLOCKED'})
+
+
+class DurableTaskRecordTests(unittest.TestCase):
+    """The real AGY and Claude refusal handlers persist the cause on the Task record.
+
+    Both cases run the real delegate and refusal handler against a real
+    TaskStore in a temporary directory, then read the Task back through a new
+    TaskStore on the same directory. Only external launch and configuration
+    boundaries are replaced; no record is built by hand for the store.
+    """
+
+    ROUTE_CODE = {'AGY': 'AGY_GIT_STATE_CHANGED_SNAPSHOT',
+                  'CLAUDE': 'CLAUDE_GIT_STATE_CHANGED_SNAPSHOT'}
+
+    def _status_refusal(self, route_name):
+        """A real run_route refusal: the post-run porcelain status read fails after Git ran."""
+        route = FakeRoute({})
+        route.name = route_name
+        git = task_completion.GitSnapshot('/root', '/git', 'task', 'a' * 40, True)
+        snap = {'files': {'out.txt': (0o600, 'old')}, 'git_state': {'head': 'a' * 40}}
+        request = {'root': '.', 'model': 'fake-model', 'effort': 'low',
+                   'expected_branch': 'task', 'expected_head': 'a' * 40,
+                   'write_paths': ['out.txt'], 'executable': '/fake/cli',
+                   'log_path': '/nonexistent/fake-log'}
+        failed = task_completion._git_error(
+            'GIT_INSPECTION_FAILED', ('status', '--porcelain=v1'), 128)
+        with mock.patch(COLLECT, return_value=git):
+            with mock.patch.object(task_completion, '_git', side_effect=[b'', failed]):
+                with self.assertRaises(RouteError) as caught:
+                    run_route(route, request, gate=lambda: True,
+                              runner=lambda *args: (0, b'ok', b''),
+                              boundary=FakeBoundary(), snapshot=mock.Mock(side_effect=[snap, snap]))
+        return caught.exception
+
+    def _assert_persisted_cause(self, record, code, cause):
+        developer = record['developer']
+        self.assertEqual((developer['state'], developer['error_code']), ('BLOCKED', code))
+        self.assertEqual(developer['error_cause'], cause)
+        self.assertIsNotNone(task_store._ERROR_CAUSE.fullmatch(developer['error_cause']))
+        # Fixed code only: no stderr text and no path or raw Git output in the record.
+        self.assertNotIn('stderr_excerpt', developer)
+        self.assertNotIn(PRIVATE, json.dumps(record))
+
+    def test_agy_refusal_handler_persists_the_cause_on_the_task_record(self):
+        refusal = self._status_refusal('AGY')
+        self.assertEqual(refusal.code, self.ROUTE_CODE['AGY'])
+        case = test_agy_route_wiring.AgyRouteWiringTests(
+            methodName='test_record_pm_accepts_agy_recommendation')
+        decision = worker_dispatch.PolicyDecision(
+            worker_key='agy', allowed=True, reason_code='OWNER_POLICY_ALLOWED',
+            policy_sha256='f' * 64)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve() / 'tasks'
+            with mock.patch.object(task_submission_cli, '_agy_developer_profile',
+                                   return_value=('gemini-test', 'high')):
+                status, _task, events, _prompts = case._run_agy_delegate(
+                    route_error=refusal, store=TaskStore(root), decisions=(decision,) * 4)
+            self.assertEqual(status, 1)
+            self.assertEqual(events, [])
+            # A new store on the same directory: the durable record, not a returned value.
+            persisted = TaskStore(root).get('a' * 32)
+        self._assert_persisted_cause(
+            persisted, self.ROUTE_CODE['AGY'],
+            'PORCELAIN_STATUS_STATUS_X128_GIT_INSPECTION_FAILED')
+
+    def test_claude_refusal_handler_persists_the_cause_on_the_task_record(self):
+        # A real Git D6 and the real run_route: a refs read fails once after the
+        # fake Claude process ran, as a ref or packed-refs rewrite racing the read.
+        case = test_claude_failure_evidence.ClaudeFailureEvidenceTests(
+            methodName='test_subtype_enum_matches_the_store')
+        self.addCleanup(case.doCleanups)
+        inner = test_claude_failure_evidence._process(0, test_claude_failure_evidence._cli())
+        armed = []
+
+        def process(*args):
+            armed.append(True)
+            return inner(*args)
+
+        process.last_cleanup_status = 'CONFIRMED'
+        wrapper = _wrapped_git(lambda args: bool(armed) and _refs_read(args),
+                               _fail_with_exit(128))
+        with mock.patch.object(task_completion, '_git', wrapper):
+            status, store, _printed = case._run(process)
+        self.assertEqual(status, 1)
+        self.assertEqual(len(armed), 1)
+        persisted = TaskStore(store.root).get(test_claude_failure_evidence._TASK_ID)
+        self._assert_persisted_cause(
+            persisted, self.ROUTE_CODE['CLAUDE'],
+            'REFS_FOR_EACH_REF_X128_GIT_INSPECTION_FAILED')
+
+    def test_claude_refusal_handler_persists_a_status_failure_cause(self):
+        # The same handler for a post-run porcelain status read that fails after
+        # Git ran (the collect_git_snapshot status read has no --ignored flag).
+        case = test_claude_failure_evidence.ClaudeFailureEvidenceTests(
+            methodName='test_subtype_enum_matches_the_store')
+        self.addCleanup(case.doCleanups)
+        inner = test_claude_failure_evidence._process(0, test_claude_failure_evidence._cli())
+        armed = []
+
+        def process(*args):
+            armed.append(True)
+            return inner(*args)
+
+        process.last_cleanup_status = 'CONFIRMED'
+        wrapper = _wrapped_git(
+            lambda args: bool(armed) and args[0] == 'status' and '--ignored' in args,
+            _fail_with_exit(128))
+        with mock.patch.object(task_completion, '_git', wrapper):
+            status, store, _printed = case._run(process)
+        self.assertEqual(status, 1)
+        persisted = TaskStore(store.root).get(test_claude_failure_evidence._TASK_ID)
+        self._assert_persisted_cause(
+            persisted, self.ROUTE_CODE['CLAUDE'],
+            'PORCELAIN_STATUS_STATUS_X128_GIT_INSPECTION_FAILED')
 
 
 if __name__ == '__main__':
