@@ -302,6 +302,8 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
                 'llmtool.worker_dispatch.evaluate', return_value=decision))
             stack.enter_context(mock.patch(
                 'llmtool.worker_dispatch.authorize_task_store_change', return_value=None))
+            stack.enter_context(mock.patch(
+                'llmtool.worker_dispatch.authorize_dispatch', return_value=None))
             stack.enter_context(mock.patch.object(
                 task_submission_cli, '_validate_delegate_workflow_grants', return_value=None))
             stack.enter_context(mock.patch.object(
