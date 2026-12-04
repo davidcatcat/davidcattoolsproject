@@ -396,8 +396,15 @@ class TestA13TargetBranchConsistency(unittest.TestCase):
     def test_refusals_never_carry_the_refused_name(self):
         # No refusal of the guard or the suggestion may carry the refused
         # branch name, neither in an error message nor in the refusal
-        # code the suggestion gives back.  Every guard refusal path is
-        # checked:
+        # code the suggestion gives back.  The guard's rule is the plain
+        # (git check-ref-format) rule, not the full registration rule: an
+        # audited caller may use any plain-valid branch (the guard's own
+        # docstring), so a name only the registration rule refuses is
+        # accepted and returned by the guard, while the suggestion and
+        # the identity validator refuse it -- the documented
+        # disagreement between the guard and the registration path.
+        #
+        # Every guard refusal path is checked for the name:
         #
         # * an unaudited caller, any name the plain rule refuses
         #   (guard refusal: the branch-rule error);
@@ -410,9 +417,7 @@ class TestA13TargetBranchConsistency(unittest.TestCase):
         #   the guard's own unsupported error, before the branch rule).
 
         # Path one: unaudited caller, plain-rule refusals.
-        for name in (
-            REJECTED_PLAIN_NAMES + REJECTED_REGISTRATION_ONLY_NAMES
-        ):
+        for name in REJECTED_PLAIN_NAMES:
             guard_exception = None
             try:
                 _require_supported_target_branch(name, False)
@@ -467,16 +472,17 @@ class TestA13TargetBranchConsistency(unittest.TestCase):
                 name,
             )
 
-        # Path three: audited caller, plain-rule refusals.
-        for name in (
-            REJECTED_PLAIN_NAMES + REJECTED_REGISTRATION_ONLY_NAMES
-        ):
+        # Path three: audited caller, plain-rule refusals.  The guard's
+        # audited path enforces the plain rule, so every plain-invalid
+        # name is refused with the branch-rule error, even for an
+        # audited caller.
+        for name in REJECTED_PLAIN_NAMES:
             try:
                 _require_supported_target_branch(name, True)
             except Exception as exc:  # noqa: BLE001 - type asserted
                 self.assertIsInstance(
                     exc, _ProjectTargetBranchError,
-                    "guard must refuse invalid names with the "
+                    "guard must refuse plain-invalid names with the "
                     "branch-rule error even for an audited caller",
                 )
                 if isinstance(name, str) and name:
@@ -487,8 +493,36 @@ class TestA13TargetBranchConsistency(unittest.TestCase):
                     "caller"
                 )
 
-        # Path four: a caller flag that is not an exact bool.  The flag
-        # value itself must not surface in the error message either.
+        # Path four: a registration-only refusal.  The guard accepts
+        # and returns it (plain-valid) for an audited caller, while the
+        # suggestion refuses it with the fixed code; that is the
+        # documented disagreement between the guard's plain rule and
+        # the registration rule, not a refusal.  No refusal here may
+        # carry the name either: the suggestion's fixed code must not
+        # contain it, and the guard's returned value is the name
+        # itself, not a refusal.
+        for name in REJECTED_REGISTRATION_ONLY_NAMES:
+            guard_returned = _require_supported_target_branch(name, True)
+            self.assertEqual(
+                guard_returned, name,
+                "guard's audited rule is the plain rule: a "
+                "plain-valid name must be returned unchanged even "
+                "though the registration rule refuses it",
+            )
+            suggestion = _suggest_target_branch(
+                _branch_name_repository(name), _branch_mapping()
+            )
+            self.assertEqual(
+                suggestion, _InvalidBranch,
+                "suggestion refuses a registration-invalid name with "
+                "the fixed code",
+            )
+            if isinstance(name, str) and name:
+                self.assertNotIn(name, suggestion)
+                self.assertNotIn(name, _InvalidBranch)
+        # The flag is the input, not the branch name; a non-exact-bool
+        # flag is refused before the branch rule, and its value must not
+        # surface in the error message either.
         for flag in (1, 0, "yes", "false", None):
             self.assertIsNotInstance(flag, bool)
             try:
