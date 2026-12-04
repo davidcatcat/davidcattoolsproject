@@ -145,6 +145,7 @@
     t.appendChild(bar);
     t.appendChild(el("span", "t", label(c)));
     if (c.column === "external") t.appendChild(el("span", "hold", "⏳"));
+    else if (c.resend) t.appendChild(el("span", "hold again", "↻"));
     else if (c.stuck) t.appendChild(el("span", "late", "…"));
     if (c.repairs) t.appendChild(el("span", "n", "×" + c.repairs));
     t.title = c.title || "";
@@ -159,7 +160,7 @@
   function sig(list) {
     return list.map(function (c) {
       return [c.id, label(c), c.route, c.repairs, c.stuck ? 1 : 0, c.running, c.verdict, c.ready ? 1 : 0, c.column,
-        c.wait, c.review_by, c.quota ? 1 : 0].join(",");
+        c.wait, c.review_by, c.quota ? 1 : 0, c.resend ? 1 : 0].join(",");
     }).join("|");
   }
 
@@ -323,7 +324,10 @@
       var desk = el("div", "desk wide", null, el("i", "scr pm" + (state === "busy" ? " on" : here ? "" : " off")), art("cup", 3));
       b.appendChild(el("div", "mid stack", null, who, desk,
         name("PM " + (pm.line || "UNKNOWN"), null, state === "waiting" ? "⚠" : "")));
-      b.appendChild(el("div", "trayrow", null, art("tray", 4), tickets(m.pm, CAP.pm)));
+      // the tray under the desk is the 派工籃: it says so, and says when it is empty
+      b.appendChild(el("div", "trayrow" + (m.pm.length ? "" : " empty"), null,
+        el("div", "traybox", null, art("tray", 4), el("span", "note", "派工籃")),
+        m.pm.length ? tickets(m.pm, CAP.pm) : el("span", "note", "空的：沒有等派工的單子")));
     });
   }
   function drawDev(m, devs) {
@@ -334,15 +338,18 @@
         var here = v.at === "desk";
         var scr = el("i", "scr" + (here && v.busy ? " on" : ""));
         if (here) scr.style.background = v.color;
-        // one figure per ticket on the desk, in the tickets' order; it hops while its own run is going
-        var team = el("div", "team");
+        // one figure per ticket, standing right under its own ticket (Owner
+        // 2026-12-04); it hops while its own run is going
         var shown = v.dev.slice(0, CAP.desk), running = v.dev.filter(function (c) { return !!c.running; }).length;
-        shown.forEach(function (c) { team.appendChild(blob(v.color, c.running ? "busy" : "still", shown.length > 2 ? 3 : 4)); });
+        var pairs = el("div", "pairs");
+        shown.forEach(function (c) {
+          pairs.appendChild(el("div", "pair", null, ticket(c), blob(v.color, c.running ? "busy" : "still", shown.length > 2 ? 3 : 4)));
+        });
+        if (v.dev.length > shown.length) pairs.appendChild(el("span", "more", "還有 " + (v.dev.length - shown.length) + " 張"));
         var say = !here ? (v.fixing.length ? "在修復區" : "休息中")
           : v.dev.length === 1 ? (running ? "開發中" : "等下一步")
             : running ? "開發中 " + running + "／" + v.dev.length : "等下一步 ×" + v.dev.length;
-        var d = el("div", "seat", null, here ? tickets(v.dev, CAP.desk) : el("div", "tks"),
-          el("div", "desk", null, scr), here ? team : art("chair", 4),
+        var d = el("div", "seat", null, el("div", "desk", null, scr), here ? pairs : art("chair", 4),
           name(v.title, v.color), el("span", "note", say));
         grid.appendChild(d);
       });

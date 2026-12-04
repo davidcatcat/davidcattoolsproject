@@ -170,7 +170,7 @@
     node.appendChild(top);
     node.appendChild(el("div", "title", c.title));
     var step = c.step_text;
-    if (c.wait) step = "⏳ " + c.wait + " · 已等 " + dur(c.waiting_seconds);
+    if (c.wait) step = (c.resend ? "↻ " : "⏳ ") + c.wait + " · 已等 " + dur(c.waiting_seconds);
     if (c.column === "blocked") step = "⛔ " + c.step_text + "（" + c.step + "）· 已等 " + dur(c.waiting_seconds);
     node.classList.toggle("dup", !!c.duplicate);
     node.appendChild(el("div", c.ready ? "step ready" : c.wait && c.column !== "blocked" ? "step wait" : "step", step));

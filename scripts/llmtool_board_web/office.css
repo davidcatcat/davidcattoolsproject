@@ -133,7 +133,11 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .seat.rv { flex: 1 1 0; }
 .seat.rv .tks { max-width: 230px; }
 .seat.loose { gap: 4px; }
-.team { display: flex; align-items: flex-end; justify-content: center; gap: 3px; }
+.pairs { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: center; gap: 4px; }
+.pair { display: flex; flex-direction: column; align-items: center; gap: 3px; }
+.traybox { display: flex; flex-direction: column; align-items: center; gap: 1px; }
+.trayrow.empty { align-items: center; opacity: .6; }
+.tk .hold.again { color: #c2334d; font-size: 11px; }
 .benches { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px 10px; align-items: end; align-content: center; justify-items: center; }
 .benchrow { display: flex; align-items: flex-end; gap: 4px; }
 .z-repair .desk { width: 64px; height: 22px; }
