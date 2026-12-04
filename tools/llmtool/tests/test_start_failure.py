@@ -180,7 +180,7 @@ class StartFailureClassifyTests(unittest.TestCase):
         cases = {
             'not a record': None,
             'no developer': {'developer': None},
-            'other route': {'provider_profile': 'agy'},
+            'other route': {'provider_profile': 'gw-agent'},
             'record-only claude': {'backend_session_semantics': 'NO_NATIVE_SESSION_ID_EXPOSED'},
         }
         for state in ('DEVELOPER_PENDING', 'DEVELOPER_DISPATCHING', 'DEVELOPER_RESPONDED',

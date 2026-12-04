@@ -41,6 +41,25 @@ START_FAILURE_CODES = frozenset((
     'CLAUDE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT',
 ))
 
+# #3495: per-route pre-spawn codes for routes admitted by check 1.
+# For AGY and OpenCode, only the shared git-state pre-spawn snapshot refusal
+# in developer_routes/base.py is admitted; no other code of those routes is
+# admitted, and gw-agent is not admitted.
+# - AGY_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT: run_route via _git_state_refusal
+#   (developer_routes/base.py:1168, :1399, :1405), raised when snapshot() or
+#   _git_status_paths() fails right after the D6 binding check, before boundary
+#   preparation, on_launch, or execute() (base.py:1516), so no provider process
+#   existed.
+# - OPENCODE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT: run_route via
+#   _git_state_refusal (developer_routes/base.py:1168, :1399, :1405), raised at
+#   the same pre-spawn snapshot/status site before boundary preparation,
+#   on_launch, or execute() (base.py:1516), so no provider process existed.
+ROUTE_START_FAILURE_CODES = {
+    'claude': START_FAILURE_CODES,
+    'agy': frozenset(('AGY_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT',)),
+    'opencode': frozenset(('OPENCODE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT',)),
+}
+
 # Section 2 "Never a start failure": codes raised after a run (or possibly after
 # one), and the Owner denials. Listed for review and tests; record_checks
 # admits only START_FAILURE_CODES, so any other code is refused as well.
@@ -124,15 +143,16 @@ def record_checks(record):
     if type(record) is not dict:
         return _not(1)
     developer = record.get('developer')
-    # Check 1: a Claude CLI developer that ended BLOCKED.
+    # Check 1: an admitted CLI developer route that ended BLOCKED.
+    profile = developer.get('provider_profile') if type(developer) is dict else None
     if not (type(developer) is dict and
-            developer.get('provider_profile') == 'claude' and
+            type(profile) is str and profile in ROUTE_START_FAILURE_CODES and
             developer.get('backend_session_semantics') == 'CLI_REPORTED_SESSION_ID' and
             developer.get('state') == 'BLOCKED'):
         return _not(1)
-    # Check 2: a code raised before the spawn.
+    # Check 2: a code raised before the spawn for that route.
     code = developer.get('error_code')
-    if type(code) is not str or code not in START_FAILURE_CODES:
+    if type(code) is not str or code not in ROUTE_START_FAILURE_CODES[profile]:
         return _not(2)
     # Check 3: no result, progress or diagnosis.
     changed_files_empty = ('changed_files' not in developer or
@@ -317,6 +337,8 @@ def retry_checks(record):
     """
     verdict = record_checks(record)
     if verdict.start_failure or verdict.failed_check != 2:
+        return verdict
+    if record['developer'].get('provider_profile') != 'claude':
         return verdict
     if record['developer'].get('error_code') == STATUS_FAILURE_CODE:
         return _status_failure_retry_checks(record)

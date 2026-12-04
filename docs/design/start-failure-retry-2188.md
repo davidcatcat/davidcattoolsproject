@@ -4,6 +4,8 @@
 
 **Update (2026-12-02, #3009 REPLAN deadlock; 2026-12-03, PR #3248 / `ca67d9a1`):** In `tools/llmtool/llmtool/start_failure.py`, `retry_checks` (called by `classify` for `task retry-start`) admits three run shapes: (1) a start failure (`record_checks` checks 1–5), (2) a Claude quota stop (`CLAUDE_QUOTA_EXHAUSTED`) whose stored #2367 progress proves it changed no file (`_quota_retry_checks` and `quota_stop_no_change`), and (3) a Claude status failure (`CLAUDE_STATUS_FAILED`, PR #3248 for #3232/#3242) whose stored record proves no work (`_status_failure_retry_checks`: `claude_failure_evidence` has `is_error is True` and `0 <= num_turns <= 1`, no result/usage/progress/diagnosis, `execution` is `BLOCKED` with `native_session_id` `None` and `cleanup_status == 'CONFIRMED'`, plus `_check_5`). `record_checks` is unchanged for `task advance` and the repair count. `_nothing_later_started` (check 5) no longer counts the #3012 Developer-ended terminal event (`DIRECT_D6_DEVELOPER` / `developer-ended:`), which `task inbox` records on every BLOCKED Developer and which made every start failure unretryable once the inbox was read.
 
+**Update (2026-12-04, #3495):** Check 1 in `tools/llmtool/llmtool/start_failure.py` (`record_checks`) now admits `provider_profile in {'claude', 'agy', 'opencode'}` with `backend_session_semantics == 'CLI_REPORTED_SESSION_ID'` and `state == 'BLOCKED'`. Check 2 admits only `ROUTE_START_FAILURE_CODES[provider_profile]`: Claude keeps the five `START_FAILURE_CODES`; AGY admits only `AGY_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT`, and OpenCode admits only `OPENCODE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT` (both raised by `run_route` via `_git_state_refusal` in `tools/llmtool/llmtool/developer_routes/base.py:1168`, `:1399`, `:1405` before boundary preparation, `on_launch`, or `execute()` at `base.py:1516`, so no provider process existed). `gw-agent` is not admitted; checks 3–6, quota-stop retry, and status-failure retry are unchanged (the quota-stop and status-failure admissions in `retry_checks` remain Claude-only).
+
 Status: design only (#1502 WP-F unblock). v2 repairs codex-reviewer v1 FAIL (F1 dispatch gate, F2 repair packet,
 F3 PR disposition). Source read: `90b03dde`. Read: `task_submission_cli.py`, `task_store.py`, `task_advance.py`,
 `review_repair.py`, `lineage_counts.py`, `worker_dispatch.py`, `developer_routes/claude.py`. Not read:
@@ -45,9 +47,12 @@ packet encoding and bound, and its §7 tests.
 A Task's stored `developer` D is a **start failure** only when every check passes. Unknown, malformed or failing means
 "not a start failure" (fail closed). Checks 1–5 read the record only. Check 6 reads the live D6.
 
-1. `D.provider_profile == 'claude'`, `D.backend_session_semantics == 'CLI_REPORTED_SESSION_ID'`, `D.state == 'BLOCKED'`.
-2. `D.error_code` is in `START_FAILURE_CODES` (the four codes in §1). PR 1 confirms in `run_route` that each is raised
-   before the spawn. A code that can follow a spawn is dropped (SPEC_MISMATCH if none remain).
+1. `D.provider_profile in {'claude', 'agy', 'opencode'}`, `D.backend_session_semantics == 'CLI_REPORTED_SESSION_ID'`, `D.state == 'BLOCKED'`.
+2. `D.error_code` is in `ROUTE_START_FAILURE_CODES[D.provider_profile]`:
+   - `claude`: the five codes in `START_FAILURE_CODES` (`CLAUDE_PROFILE_INVALID`, `CLAUDE_ENV_INVALID`, `CLAUDE_REQUEST_INVALID`, `CLAUDE_CONFIG_INVALID`, `CLAUDE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT`).
+   - `agy`: `AGY_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT` (`run_route` via `_git_state_refusal` in `tools/llmtool/llmtool/developer_routes/base.py:1168`, `:1399`, `:1405`, raised when `snapshot()` or `_git_status_paths()` fails right after the D6 binding check, before boundary preparation, `on_launch`, or `execute()` at `base.py:1516`, so no provider process existed).
+   - `opencode`: `OPENCODE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT` (`run_route` via `_git_state_refusal` in `tools/llmtool/llmtool/developer_routes/base.py:1168`, `:1399`, `:1405`, raised at the same pre-spawn snapshot/status site before boundary preparation, `on_launch`, or `execute()` at `base.py:1516`, so no provider process existed).
+   A code that can follow a spawn is dropped (SPEC_MISMATCH if none remain).
 3. `D.artifact`, `artifact_sha256` and `usage` are `None`. `progress`, `no_changes_diagnosis` and `blocked_reason` are
    absent, and `changed_files` is absent or `[]`.
 4. `D.execution` is `None`, or it has `native_session_id`, `process_exit_code` and `stdout_sha256` all `None` and
