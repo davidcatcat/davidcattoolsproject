@@ -1,20 +1,20 @@
 # GUI board, office and home pages: boundary record
 
-Issue #3447, part 2. This record describes the browser pages (`home`, `office`, `board`), the shared shape check (`board_check.js` and `board_fields.json` from fix C: PR #3496, PR #3492), and the server side of PR #3481 in `scripts/llmtool_board.py` (`asks` in `board.json`), as they stand on `main` at source SHA `eaad0812` (`eaad08120c1298654fce8b9eef9ed2e94a884f13`).
+Issue #3447, part 2. This record describes the browser pages (`home`, `office`, `board`), the shared shape check (`board_check.js` and `board_fields.json` from fix C: PR #3496, PR #3492), and the server side of PR #3481 in `scripts/llmtool_board.py` (`asks` in `board.json`), as they stand on `main` at source SHA `85cb23a2` (`85cb23a25a0b14f94e7cce438734bbdc7d189062`).
 
 ## 1. Scope and method
 
-- **Code described:** the files of this Task's read list at `eaad08120c1298654fce8b9eef9ed2e94a884f13`:
+- **Code described:** the files of this Task's read list at `85cb23a25a0b14f94e7cce438734bbdc7d189062`:
   - `docs/architecture/gui-monitor-boundary-board.md` (part 1, written at `afd4fc8a`);
   - `scripts/llmtool_board.py`;
+  - `scripts/llmtool_monitor.py` (examined for `StateRequestHandler._check_host`, `StateRequestHandler._send_reply`, `StateRequestHandler.send_error`, `StateRequestHandler.log_message`, `StateRequestHandler.do_PUT`–`do_OPTIONS`, `StateServer.__init__`, `_state_redact`, `OwnerPending`, `owner_pending`, `_ask_text`, `GitHubSource.__init__`, `GitHubSource._ask_titles`);
   - `scripts/llmtool_board_web/home.html`, `home.js`;
   - `scripts/llmtool_board_web/office.html`, `office.js`;
   - `scripts/llmtool_board_web/board.html`, `board.js`;
   - `scripts/llmtool_board_web/board_check.js`, `board_fields.json`;
   - `scripts/test_llmtool_board.py`.
-- **Outside this record, not examined:** `board.css`, `office.css`, `home.css`, `terminal.html`, `terminal.js`, `terminal.css`, `vendor/*`, and `scripts/llmtool_monitor.py` at `eaad0812` (including `GitHubSource.refresh`, `owner_pending`, `ask_titles`, `_ask_text`, and `OwnerPending`, which part 1 did not cover).
+- **Outside this record, not examined:** `board.css`, `office.css`, `home.css`, `terminal.html`, `terminal.js`, `terminal.css`, `vendor/*`, and the remaining functions of `scripts/llmtool_monitor.py` at `85cb23a2` (such as `GitHubSource.refresh` and the TUI/monitor views).
 - **Method:** written by reading the files above. No test was run, no server was started, and no Git command was run. Test names are given as pointers; that they pass is not claimed.
-- **Note on v2 findings on head `637f6b2`:** the text of the three v2 review findings on `637f6b2` is not in this Task's `read_paths` or prompt. Every property of the new code at `eaad0812`—including fix C (`board_check.js` / `board_fields.json`), missing-value handling, PR #3481, DOM/CSP safety, and open shortfalls—is documented below with exact file and function citations, without guessing what the `637f6b2` review text stated.
 
 ## 2. Shared shape check and field table (fix C: PR #3496, PR #3492)
 
@@ -33,16 +33,16 @@ Every page that reads `board.json` (`home`, `office`, `board`) preloads `board_f
 
 ## 3. Server side of PR #3481 in `scripts/llmtool_board.py` (asks in `board.json`)
 
-Part 1 (`docs/architecture/gui-monitor-boundary-board.md`, at `afd4fc8a`) predated Owner asks in `board.json`. At `eaad0812`:
+Part 1 (`docs/architecture/gui-monitor-boundary-board.md`, at `afd4fc8a`) predated Owner asks in `board.json`. At `85cb23a2`:
 
 | Behaviour | File and function |
 |---|---|
 | `_AskSource` subclasses `monitor.GitHubSource` (`DEFAULT_GITHUB_REPO`), overriding `refresh_pr_checks` (sets `self.pr_checks = None`) and `refresh_ci` (returns `None`), so it refreshes only the comment/PR data behind open Owner asks. | `llmtool_board.py` `_AskSource`. |
-| `owner_asks(pending, titles)` takes up to `ASKS_SHOWN` (20) newest items from `pending` (keeping oldest-first order among those 20) and formats each as `{ref, title, text, since, decide, ungated}`. `ref` (16 chars), `title` (120 chars), and `text` (200 chars via `monitor._ask_text`) pass through `_text` (`monitor._state_redact`, whitespace-collapsed, length-bounded). | `llmtool_board.py` `owner_asks`, `_text`, `ASKS_SHOWN`. |
+| `owner_asks(pending, titles)` takes up to `ASKS_SHOWN` (20) newest items from `pending` (keeping oldest-first order among those 20) and formats each as `{ref, title, text, since, decide, ungated}`. `ref` (16 chars), `title` (120 chars), and `text` (200 chars via `monitor._ask_text`) pass through `_text` (`monitor._state_redact`, whitespace-collapsed, length-bounded). | `llmtool_board.py` `owner_asks`, `_text`, `ASKS_SHOWN`; `llmtool_monitor.py` `_ask_text`, `_state_redact`, `OwnerPending`. |
 | `CiSource.__init__` enables `self.read_asks = self._read_asks` only when neither custom `read` nor `read_extra` is passed (unless `read_asks` is explicitly given). `self.asks` starts as `None`. | `llmtool_board.py` `CiSource.__init__`. |
 | `CiSource._read_asks` lazily constructs `_AskSource(monitor.DEFAULT_GITHUB_REPO)`, calls `self.github.refresh(force=True)`, raises `RuntimeError("owner asks")` if `read_failed` or not `successful_read`, and otherwise returns `owner_asks(self.github.pending, self.github.ask_titles)`. | `llmtool_board.py` `CiSource._read_asks`. |
 | `CiSource.refresh` calls `self.read_asks()` when present; on any `Exception`, sets `self.asks = None` (never `[]`) and appends `"GITHUB_ASKS_UNAVAILABLE (<type>)：等你決定的事暫時讀不到"` to `self.problem`. | `llmtool_board.py` `CiSource.refresh`. |
-| `Board.refresh` reads `asks = getattr(self.ci, "asks", None)`, includes `asks` in the `inputs` cache key, and writes `"asks": asks` in `board.json`. With `--no-github` (`ci=None`), `asks` is `None`. `render_text` and `render_tsv` do not read `asks`. | `llmtool_board.py` `Board.refresh`. |
+| `Board.refresh` reads `asks = getattr(self.ci, "asks", None)`, includes `asks` in the `inputs` cache key, and writes `"asks": asks` in `board.json`. With `--no-github` (`ci=None`), `asks` is `None`. `render_text` and `render_tsv` do not read `asks`. | `llmtool_board.py` `Board.refresh`, `render_text`, `render_tsv`. |
 | Tests: `test_open_owner_asks_reach_the_payload_and_a_failed_read_is_unknown` checks `owner_asks`, `CiSource` default isolation, `board.json` `"asks"`, and `None` on failure. | `test_llmtool_board.py` `PmStatusTests`. |
 
 ## 4. What PR #3481 added to the pages
@@ -70,7 +70,7 @@ Part 1 (`docs/architecture/gui-monitor-boundary-board.md`, at `afd4fc8a`) predat
   - Developer figures on the sofa (`drawRest`: `"rest:" + v.route`),
   - Reviewer figures (`drawReview`: `"rev:" + who`),
   - the EC2 and GitHub CI machines (`drawTest`: `"m:ec2"`, `"m:ci"`),
-  - Owner ask pins on the blocked wall (`drawWall`: `"owner:" + a.ref`).
+  - Owner ask pins on the blocked wall (`drawWall`: `"owner:" + a.ref`, with `title` overridden to `"點一下看要你決定什麼"`).
 - The document click listener (`office.js`) opens `showTip(node)` for `.tk[data-id]` (not `.ghost`), `showInfo(who)` for `[data-info]`, and hides `#tip` otherwise (as does `Escape`).
 - `showInfo(node)` reads only from the latest accepted `data` snapshot in memory and writes to `#tip` via `el()` (`textContent`).
 
@@ -100,30 +100,51 @@ Part 1 (`docs/architecture/gui-monitor-boundary-board.md`, at `afd4fc8a`) predat
 ## 6. Code properties
 
 ### P1. Reachable only from this machine; no access value or a foreign Host gets no board data
-**Holds** on the server side (`docs/architecture/gui-monitor-boundary-board.md` §9 P1; `llmtool_board.py` `BoardRequestHandler._route`, `make_board_server`). The three pages make only same-origin relative requests (`board_fields.json`, `board.json`).
+**Holds** on the server side (`docs/architecture/gui-monitor-boundary-board.md` §9 P1; `llmtool_monitor.py` `StateServer.__init__`, `StateRequestHandler._check_host`; `llmtool_board.py` `BoardRequestHandler._route`, `make_board_server`). The three pages make only same-origin relative requests (`board_fields.json`, `board.json`).
 
 ### P2. Read-only towards Task records and GitHub; changes no Task, dispatch, review or merge state
-**Holds for the three pages:** `home.js`, `office.js`, and `board.js` issue only `GET` fetches to `board_fields.json` and `board.json`, have no forms (`form-action 'none'` in `BOARD_CSP`), and send no mutations. Server side: `_AskSource` and `CiSource._read_asks` read GitHub via `monitor.GitHubSource.refresh(force=True)` (outside this record, not examined).
+**Holds for the three pages:** `home.js`, `office.js`, and `board.js` issue only `GET` fetches to `board_fields.json` and `board.json`, have no forms (`form-action 'none'` in `BOARD_CSP`), and send no mutations. Server side: `_AskSource` and `CiSource._read_asks` read GitHub via `monitor.GitHubSource.refresh(force=True)` (`GitHubSource.refresh` itself is outside this record, not examined).
 
 ### P3. A fact the code cannot establish shows as unknown; a bad record does not stop the server or leak into an error page
-**Holds in the main paths via `board_check.js` + `board_fields.json`; open shortfalls and edge cases are S1–S7 below.**
+**Holds in the main paths via `board_check.js` + `board_fields.json`; open shortfalls and edge cases are in Section 8 below.**
 - Every `board.json` response is validated against `board_fields.json` by `BoardCheck.check(d)` before rendering; invalid shapes are rejected and the previous view is kept (`home.js`, `office.js`, `board.js` `poll`).
 - Nullable top-level fields (`stats`, `issues_open`, `asks`, `host.load`, `host.cores`, `host.disk`, `host.free_gb`) and nullable card fields (`started`, `work_seconds`, `dev_seconds`, `last`, `waiting_seconds`) are rendered as `UNKNOWN` (via `BoardCheck.shown`, `dur`, `clock`, `hours`, `setBig`) when `null`.
 - Unreadable `asks` on the server sets `CiSource.asks = None` (never `[]`), and all three pages distinguish `null` from `[]`.
 
 ### P4. A browser on another site cannot read board data or make the server act
-**Holds for the server and page scripts read:** `BOARD_CSP` sets `default-src 'none'; frame-ancestors 'self'; form-action 'none'; script-src 'self'; style-src 'self'; connect-src 'self'`, `Referrer-Policy: no-referrer` prevents leaking the access token when following GitHub links in `board.js`, and none of the three pages has an HTML-injection sink (`innerHTML` etc.) or makes cross-origin requests.
+**Holds for the server and page scripts read:**
+- **Server-side Host check (`scripts/llmtool_monitor.py` `StateRequestHandler._check_host`, called first in `scripts/llmtool_board.py` `BoardRequestHandler._handle_get_or_head` and `BoardRequestHandler.do_POST`, and in `StateRequestHandler.do_PUT`, `do_PATCH`, `do_DELETE`, `do_OPTIONS`):** requires the `Host` header to be `127.0.0.1:<port>` or `localhost:<port>` (stripped and lower-cased), returning `403 Forbidden` otherwise. This stops DNS-rebinding attacks in which a browser on another site resolves an attacker's domain to `127.0.0.1` and sends that domain in `Host`.
+- **Server-side token check (`scripts/llmtool_board.py` `BoardRequestHandler._route`, called after `_check_host` in `_handle_get_or_head` and `do_POST`):** splits the request path on `/` and compares the first path segment against `self.server.token` with `monitor.hmac.compare_digest`, returning `404 Not Found` before any query parsing or route dispatch when the segment is missing or wrong. This stops cross-origin requests from another site that does not know the access token.
+- **Browser-side CSP and sinks (`scripts/llmtool_board.py` `BOARD_CSP`, `_send_page`, `scripts/llmtool_monitor.py` `StateRequestHandler._send_reply`; `home.js`, `office.js`, `board.js`):** `BOARD_CSP` sets `default-src 'none'; frame-ancestors 'self'; form-action 'none'; script-src 'self'; style-src 'self'; connect-src 'self'` (blocking third-party framing and cross-origin connects/forms), `Referrer-Policy: no-referrer` prevents leaking the access token when following GitHub links in `board.js`, and none of the three pages has an HTML-injection sink (`innerHTML` etc.) or makes cross-origin requests.
 
-## 7. Shortfalls and missing-value cases
+## 7. Answers to the v2 verdict findings on head `637f6b2`
 
-Every item below was found by reading the code at `eaad0812` (not by running tests or a browser).
+Each finding from the v2 review verdict on `637f6b2` is answered below against the code at `85cb23a2`:
+
+1. **Finding (1): "The claim that a malformed response leaves the previous DOM intact is false. In `home.js` `render()`, `drawWall()` updates the wall before `drawProg()` accesses `d.cards`; a response missing `cards` therefore leaves a partial update."**
+   - **Holds at `85cb23a2` (fixed).** In `home.js` `poll`, `if (BoardCheck.check(d).length) return;` runs before `render(d)` is called (same in `office.js` `poll` and `board.js` `poll`). In `board_fields.json`, `top_level.cards` has `"shapes": ["array"], "nullable": false` and is not `optional`, so `board_check.js` `check` → `sectionErrors` rejects any response missing `cards` (or with non-array `cards`) before `render(d)` touches the DOM, leaving the previous DOM intact.
+2. **Finding (2): "`drawProg()` does not select the top six open Issues. `home.js` sorts all Issue groups and calls `list.slice(0, 6)` before filtering for open Issues, so a fully completed Issue can occupy one of those six slots."**
+   - **Open at `85cb23a2`.** In `home.js` `drawProg`, `list.sort(...)` orders all Issue groups by `(b.total - b.done) - (a.total - a.done) || b.last - a.last`, counts `open = list.filter(function (g) { return g.done < g.total; }).length`, and then takes `var shown = list.slice(0, 6);` without filtering out completed Issues (`g.done === g.total`) first. When fewer than 6 open Issues exist, completed Issues occupy the remaining slots in `shown` (listed as S8 in Section 8).
+3. **Finding (3): "Section 7 does not list every missing-value shortfall. `office.js` `drawHost()` and `home.js` `drawWall()` render empty strings when `cores` or `free_gb` is unavailable; `home.js` `drawNotice()` can also render an empty PM line."**
+   - **Partially fixed, partially open at `85cb23a2`.**
+     - `office.js` `drawHost()` and `home.js` `drawWall()` now call `BoardCheck.shown(h.cores)` and `BoardCheck.shown(h.free_gb)` when `cores` or `free_gb` is unavailable (`null`/`undefined`), displaying `"UNKNOWN"` rather than `""`. (The remaining `integer <= 0` edge case for `cores` is listed as S2 in Section 8.)
+     - `home.js` `drawNotice()` is **open**: when `pm.line` is `""` and `pm.state` is `"waiting"` or `"away"`, `drawNotice` renders `"PM  在等你回覆"` or `"PM  不在線，沒有人推單子"` with an empty PM line (listed as S3 in Section 8).
+
+## 8. Shortfalls and missing-value cases
+
+Every item below was found by reading the code at `85cb23a2` and searching each page for uses of the payload values (not by running tests or a browser). Where `board_check.js` + `board_fields.json` makes a case impossible, that is noted with the reason.
+
+- **Cases made impossible by `board_check.js` + `board_fields.json`:**
+  - `d.counts.blocked` or `d.counts.external` being `null`/`undefined` when `!d.loading` (`home.js` `drawWall`, `drawFrames`): impossible because `board_fields.json` marks `top_level.counts` `required_when_loaded: true` and `counts.blocked` / `counts.external` as `"shapes": ["integer"], "nullable": false`.
+  - `d.cards` missing or non-array (`home.js`, `office.js`, `board.js` `render`): impossible because `top_level.cards` is required and `"shapes": ["array"], "nullable": false`.
 
 | # | Property | Place | Finding |
 |---|---|---|---|
-| S1 | P3 | `board.js` `render` | When `d.asks` is `null` (`asksUnknown` is true), `asksBox` shows `"★ 等你決定的事：UNKNOWN（讀不到）"` and `#blocked-empty` stays hidden, **but** `cols.blocked.count.textContent` remains the integer count of blocked Task cards (e.g. `0`) rather than showing `UNKNOWN` (unlike `home.js` `drawFrames` and `office.js` `drawWall`). |
-| S2 | P3 | `home.js` `drawWall`; `office.js` `drawHost` | `board_fields.json` allows any `integer` (or `null`) for `host.cores`. Both functions compute `cores = typeof h.cores === "number" && h.cores > 0 ? h.cores : null` and then `cores ? cores + " 核" : BoardCheck.shown(h.cores)`. If `h.cores` were `0`, `BoardCheck.shown(0)` would display `0` rather than `UNKNOWN` (server `os.cpu_count()` returns `None` or `>= 1`). |
-| S3 | P3 | `home.js` `drawDuty` | When `pm.line` is `""`, `office.js` `drawPm` shows `"PM " + (pm.line || "UNKNOWN")`, whereas `home.js` `drawDuty` renders `"PM " + (pm.line || "")` (`"PM "`, without `UNKNOWN`), while its status text shows `PM_SAY[UNKNOWN]` (`"狀態不明"`). |
-| S4 | P3 | `board.js` `fillDetail` | On a non-issue card, `fillDetail` renders `c.line === "UNKNOWN" ? c.line : "session " + c.line`, and `c.dev_seconds ? dur(c.dev_seconds) : "UNKNOWN"`. Because `board_fields.json` allows `""` for `card.line` (`unknown: true`), an empty `c.line` would display `"session "` (mitigated by `llmtool_board.py` `build_cards` setting `line: lead.get("line") or UNKNOWN`). A literal `0` in `c.dev_seconds` displays `"UNKNOWN"`. |
-| S5 | P3 | `office.js` `showInfo` (`owner`) | When `a.title` is `""`, `board.js` `openAsk` displays `"UNKNOWN"`, whereas `office.js` `showInfo` passes `q.title || ""` (empty subtitle), while `q.text` uses `q.text || "UNKNOWN"`. |
+| S1 | P3 | `board.js` `render` | When `d.asks` is `null` (`asksUnknown` is true), `asksBox` shows `"★ 等你決定的事：UNKNOWN（讀不到）"` and `#blocked-empty` stays hidden, **but** `cols.blocked.count.textContent` remains the integer count of blocked Task cards (e.g. `0`) rather than showing `UNKNOWN` (unlike `home.js` `drawFrames` and `office.js` `drawWall`). Also on individual ask cards in `#col-asks`, empty `a.title` or `a.text` is omitted rather than shown as `"UNKNOWN"` (unlike `openAsk`). |
+| S2 | P3 | `home.js` `drawWall`; `office.js` `drawHost` | `board_fields.json` allows any `integer` (or `null`) for `host.cores`. Both functions compute `cores = typeof h.cores === "number" && h.cores > 0 ? h.cores : null` and then `cores ? cores + " 核" : BoardCheck.shown(h.cores)`. When `h.cores` is `null`, `BoardCheck.shown(null)` displays `"UNKNOWN"`; if `h.cores` were `0` or negative, `BoardCheck.shown(h.cores)` would display `0` or the negative number rather than `"UNKNOWN"` (mitigated on the server by `llmtool_board.py` `host_status` using `os.cpu_count()`, which returns `None` or `>= 1`). |
+| S3 | P3 | `home.js` `drawNotice`, `drawDuty` | `board_fields.json` allows `""` for `pm.line` (`"shapes": ["string"], "nullable": false, "unknown": false`). In `home.js` `drawNotice`, when `pm.line` is `""` and `pm.state` is `"waiting"` or `"away"`, it renders `"PM  在等你回覆"` or `"PM  不在線，沒有人推單子"` (empty PM line; mitigated on the server by `llmtool_board.py` `pm_status` returning `state: "UNKNOWN"` whenever `not line`, which hits `drawNotice`'s `"PM 狀態不明"` branch). In `home.js` `drawDuty`, `"PM " + (pm.line || "")` renders `"PM "` (empty PM line) when `pm.line` is `""`, whereas `office.js` `drawPm` and `showInfo("pm")` render `"PM " + (pm.line || "UNKNOWN")`. |
+| S4 | P3 | `board.js` `fillDetail`, `fill`; `office.js` `ticket`, `showTip`, `showInfo`, `drawShip`, `label`; `home.js` `label` | `board_fields.json` allows `""` for string fields (`card.title`, `card.step_text`, `card.route`, `card.model`, `card.project`, `card.line`, `card.short`) because `unknown: true` only permits `"UNKNOWN"` alongside any string. Specifically: (a) `board.js` `fillDetail` renders `c.line === "UNKNOWN" ? c.line : "session " + c.line` (empty `c.line` -> `"session "`, mitigated by `build_cards` setting `line: lead.get("line") or UNKNOWN`) and `c.dev_seconds ? dur(c.dev_seconds) : "UNKNOWN"` (literal `0` displays `"UNKNOWN"`); (b) empty `c.title` or `c.step_text` renders empty text in `board.js` `fill` / `fillDetail` and `office.js` `ticket` / `showTip` / `showInfo` / `drawShip`; (c) `home.js` `label` returns `""` if `c.pr`, `c.issue`, and `c.short` are all falsy; (d) `office.js` `label` returns `"#" + c.issue` (`"#null"`) if `c.kind === "issue"` and `c.issue` is `null` (mitigated on the server by `apply_github` always setting `issue` to an integer for `kind: "issue"`). |
+| S5 | P3 | `office.js` `showInfo` (`owner`); `home.js` `drawNotice` | When `a.title` is `""`, `board.js` `openAsk` displays `"UNKNOWN"`, whereas `office.js` `showInfo` passes `q.title || ""` (no subtitle rendered) and `home.js` `drawNotice` omits the title after `a.ref`. |
 | S6 | P3 | `home.js`, `office.js`, `board.js` `poll` | When `BoardCheck.check(d)` rejects a `board.json` response, `poll` returns early without updating `stamp` and without entering `.catch()`. If the server persistently returns HTTP 200 with a shape that fails `BoardCheck.check`, the page keeps the previous view and never marks `#stamp` stale (`"連不到白板服務"`). |
-| S7 | P1–P4 | `test_llmtool_board.py`; CSS files; `llmtool_monitor.py` | `test_llmtool_board.py` tests HTML serving and script/table order, but runs no JavaScript or browser tests for `board_check.js`, `home.js`, `office.js`, or `board.js`. `board.css`, `office.css`, `home.css`, and `llmtool_monitor.py` at `eaad0812` (`_AskSource` base class and `owner_pending`) are outside this record, not examined. |
+| S7 | P1–P4 | `test_llmtool_board.py`; CSS files; `llmtool_monitor.py` | `test_llmtool_board.py` tests HTML serving and script/table order, but runs no JavaScript or browser tests for `board_check.js`, `home.js`, `office.js`, or `board.js`. `board.css`, `office.css`, `home.css`, and the unexamined parts of `llmtool_monitor.py` at `85cb23a2` (`GitHubSource.refresh` etc.) are outside this record, not examined. |
+| S8 | P3 | `home.js` `drawProg` | `drawProg` sorts all Issue groups and calls `list.slice(0, 6)` before filtering for open Issues (`g.done < g.total`), so when fewer than 6 open Issues exist, completed Issues occupy the remaining slots in those 6. |
