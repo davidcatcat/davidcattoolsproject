@@ -11264,10 +11264,9 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
                          claim_records=None, psc_originals_exempt_from_debug=False):
     """Apply the review and EC2 limits to counted runs, then the root cause.
 
-    ``psc_originals_exempt_from_debug`` (#3471), set only by the per-D6 gate,
-    keeps PM_SPEC_CORRECTION originals out of its root-cause threshold, as
-    they are already out of the repair cap. The chain gate does not set it
-    and counts the Debug threshold as before.
+    ``psc_originals_exempt_from_debug`` (#3471), set by the per-D6 gate and
+    the chain gate, keeps PM_SPEC_CORRECTION originals out of the root-cause
+    threshold, as they are already out of the repair cap.
 
     ``claim_records`` (#3277) is an optional callable returning every record
     that may hold a repair claim, or None in doubt; it defaults to
@@ -11318,8 +11317,9 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
     original_slots = len(psc_ids) + generic_slot
     # #3471: the Debug threshold below counts the runs the repair cap counts.
     # PSC originals are not repairs, so for the per-D6 gate they do not count
-    # toward it (the chain gate keeps counting every run, as on main). debug_count is "real repair runs + 1", which equals ``count``
-    # when no run is a PSC original; real repair runs count as before.
+    # toward it, in the per-D6 gate and in the chain gate. debug_count is
+    # "real repair runs + 1", which equals ``count`` when no run is a PSC
+    # original; real repair runs count as before.
     if psc_originals_exempt_from_debug:
         debug_runs = [task_id for task_id in review_runs if task_id not in psc_ids]
         debug_count = len(debug_runs) + 1 - generic_slot
@@ -11596,7 +11596,8 @@ def _check_chain_repair_count(args, store, d6_binding, policy, view):
     _check_repair_limits(args, store, d6_binding, policy, task_id, counted,
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=stamps,
                          reviewed_heads=_formal_reviewed_heads(other_records),
-                         records_by_id=view['members'], all_records=other_records)
+                         records_by_id=view['members'], all_records=other_records,
+                         psc_originals_exempt_from_debug=True)
 
 
 def _delegate_chain_gate(args, store, d6_binding, claim):

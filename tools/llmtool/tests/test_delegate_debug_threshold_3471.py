@@ -2,8 +2,9 @@
 
 PM_SPEC_CORRECTION (PSC) originals are not repairs: #3441 took them out of the
 repair cap, and they must not count toward the root-cause (High Debug)
-threshold of the per-D6 delegate gate either. Real repair runs count as
-before. The chain gate is not changed. All data is synthetic.
+threshold of the delegate gates either: the per-D6 check and the chain check
+that runs at delegation. Real repair runs count as before. Each case runs
+through both checks. All data is synthetic.
 """
 import unittest
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from unittest import mock
 from llmtool import task_submission_cli
 from llmtool.task_store import LLMToolError
 from test_delegate_cap_psc_original_3277 import (
-    _make_run, _make_store, _pm_response)
+    _chain_view, _make_run, _make_store, _pm_response)
 
 _POLICY = {'repair_max': 5, 'test_fail_max': 5}
 _REQUIRED = 'DELEGATE_HIGH_DEBUG_TASK_REQUIRED'
@@ -38,7 +39,7 @@ def _repairs(first_index, previous, count):
 
 
 class DelegateDebugThresholdPscTests(unittest.TestCase):
-    def _root_cause_required(self, records, task_id='cur'):
+    def _per_d6_root_cause_required(self, records, task_id='cur'):
         """True when the per-D6 gate asks for a root cause; False when it admits the run."""
         store = _make_store(records)
         args = SimpleNamespace(task_id=task_id, executor_task='ex1')
@@ -50,6 +51,25 @@ class DelegateDebugThresholdPscTests(unittest.TestCase):
                 self.assertIn(_REQUIRED, str(error))
                 return True
         return False
+
+    def _chain_root_cause_required(self, records, task_id='cur'):
+        """True when the chain gate asks for a root cause; False when it admits the run."""
+        store = _make_store(records)
+        args = SimpleNamespace(task_id=task_id, executor_task='ex1')
+        try:
+            task_submission_cli._check_chain_repair_count(
+                args, store, None, _POLICY, _chain_view(records))
+        except LLMToolError as error:
+            self.assertIn(_REQUIRED, str(error))
+            return True
+        return False
+
+    def _root_cause_required(self, records, task_id='cur'):
+        """Both delegate gates must agree; return the shared answer."""
+        per_d6 = self._per_d6_root_cause_required(records, task_id)
+        chain = self._chain_root_cause_required(records, task_id)
+        self.assertEqual(per_d6, chain)
+        return per_d6
 
     def test_original_and_several_psc_originals_without_repair_need_no_root_cause(self):
         # The #3471 lineage: the original and three PSC originals, no repair.
