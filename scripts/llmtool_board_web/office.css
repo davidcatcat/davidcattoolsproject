@@ -135,6 +135,7 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .seat.loose { gap: 4px; }
 .pairs { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: center; gap: 4px; }
 .pair { display: flex; flex-direction: column; align-items: center; gap: 3px; }
+[data-info] { cursor: pointer; }
 .traybox { display: flex; flex-direction: column; align-items: center; gap: 1px; }
 .trayrow.empty { align-items: center; opacity: .6; }
 .tk .hold.again { color: #c2334d; font-size: 11px; }
