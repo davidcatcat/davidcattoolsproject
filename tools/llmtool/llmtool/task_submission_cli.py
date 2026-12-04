@@ -5698,18 +5698,20 @@ def _check_developer_screen_disposition(store, task_id, developer):
 
 def _persist_developer_output_rejection(store, task_id, developer, error_code,
                                         usage, value, *, expected_developer=None,
-                                        screened=None, **fields):
+                                        screened=None, capture_output=True, **fields):
     """Persist the rejection even if its optional private diagnostic capture fails.
 
     ``screened`` is the output the screen refused when ``value`` (the text
-    captured for diagnosis) is a different text.
+    captured for diagnosis) is a different text. ``capture_output=False``
+    makes no diagnostic capture at all, so the refused text is stored nowhere.
     """
     if error_code == 'DEVELOPER_OUTPUT_SENSITIVE':
         # Written before the Task record so a failed Task update keeps it.
         _record_developer_screen_refusal(
             store, task_id, value if screened is None else screened)
     try:
-        capture = _capture_rejected_output(store, task_id, value)
+        capture = (_capture_rejected_output(store, task_id, value)
+                   if capture_output else None)
     except Exception:
         capture = None
     developer.pop('rejected_output_capture', None)
@@ -9101,15 +9103,38 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         return 1
     try:
         saved = store.update(task['task_id'], developer=developer, completion=completion)
-    except Exception:
-        developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
-            artifact_sha256=None, error_code='CLAUDE_RESULT_PERSISTENCE_REJECTED',
-            execution={**developer['execution'], 'status': 'UNKNOWN',
-                       'usage_source': 'UNKNOWN'}, usage=None)
-        try:
-            saved = store.update(task['task_id'], developer=developer, completion=completion)
-        except Exception:
-            raise LLMToolError('Claude result was observed but could not be persisted') from None
+    except Exception as exc:
+        saved = None
+        if (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
+                type(developer.get('artifact')) is str):
+            # #3450: the store refused the diff's added lines as sensitive. Record
+            # it as the other routes do: DEVELOPER_OUTPUT_SENSITIVE plus the
+            # text-free screen record (rule, line, digest, D6), so the #981
+            # disposition applies. The refused text is kept nowhere: the record
+            # is written from it in memory, and no diagnostic capture is made.
+            refused = developer['artifact']
+            observed = copy.deepcopy(developer)
+            try:
+                developer.update(artifact=None, artifact_sha256=None)
+                saved = _persist_developer_output_rejection(
+                    store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE',
+                    developer.get('usage'), refused, provider_type='claude-cli',
+                    model=model, capture_output=False)
+            except Exception:
+                # The refusal could not be saved; keep the outcome-unknown record.
+                saved = None
+                developer.clear()
+                developer.update(observed)
+            refused = observed = None
+        if saved is None:
+            developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
+                artifact_sha256=None, error_code='CLAUDE_RESULT_PERSISTENCE_REJECTED',
+                execution={**developer['execution'], 'status': 'UNKNOWN',
+                           'usage_source': 'UNKNOWN'}, usage=None)
+            try:
+                saved = store.update(task['task_id'], developer=developer, completion=completion)
+            except Exception:
+                raise LLMToolError('Claude result was observed but could not be persisted') from None
     if developer['state'] == 'DEVELOPER_RESPONDED':
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     _print(_task_view(saved))
