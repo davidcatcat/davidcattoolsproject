@@ -65,7 +65,7 @@
       },
       "problems": {
         "shapes": ["array"],
-        "items_shapes": ["string"],
+        "section": "problem",
         "nullable": false,
         "unknown": false,
         "optional": true,
@@ -480,6 +480,13 @@
       },
       "issues_unlisted": {
         "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      }
+    },
+    "problem": {
+      "_entry": {
+        "shapes": ["string"],
         "nullable": false,
         "unknown": false
       }

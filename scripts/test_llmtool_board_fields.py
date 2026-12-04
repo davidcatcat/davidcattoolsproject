@@ -18,6 +18,7 @@ if HERE not in sys.path:
 import llmtool_board as board  # noqa: E402
 
 TABLE_PATH = os.path.join(HERE, "llmtool_board_web", "board_fields.json")
+ENTRY_KEY = "_entry"
 NOW = 1_800_000_000.0
 ROOT = "a" * 32
 BLOCKED_ID = "b" * 32
@@ -77,9 +78,11 @@ def validate_section(
     """Judge ``obj`` against section ``section_name`` and, driven only by the
     table, every nested object or list element a field of it holds.
 
-    A field whose value is an object, or a list of objects, must name its
-    section (``section``); a list of plain values must name their shapes
-    (``items_shapes``). A nested value the table does not describe is an error.
+    A field whose value is an object or a list must name its section
+    (``section``); every list element is judged against that section. A
+    section whose only field is ``_entry`` describes a bare value (such as a
+    string) that is itself the list element. A nested value the table does
+    not describe is an error.
     """
     sections = table["sections"]
     unknown_marker = table["unknown_marker"]
@@ -88,6 +91,13 @@ def validate_section(
     section_spec = sections[section_name]
     if visited is not None:
         visited.add(section_name)
+    if set(section_spec) == {ENTRY_KEY}:
+        err = validate_field(obj, section_spec[ENTRY_KEY], unknown_marker)
+        if err:
+            return [f"{path}: {err}"]
+        if type(obj) in (dict, list):
+            return [f"{path}: nested value has no section in board_fields.json"]
+        return []
     errors = []
     if type(obj) is not dict:
         return [f"{path}: expected object, got {type(obj).__name__}"]
@@ -122,15 +132,8 @@ def _validate_nested(value, spec: dict, table: dict, path: str, visited: set | N
             where = f"{path}[{idx}]"
             if spec.get("section"):
                 errors.extend(validate_section(element, spec["section"], table, where, visited=visited))
-            elif spec.get("items_shapes"):
-                item_spec = {"shapes": spec["items_shapes"], "nullable": False, "unknown": False}
-                err = validate_field(element, item_spec, table["unknown_marker"])
-                if err:
-                    errors.append(f"{where}: {err}")
-                elif type(element) in (dict, list):
-                    errors.append(f"{where}: nested value has no section in board_fields.json")
             else:
-                errors.append(f"{where}: list element has no section or items_shapes in board_fields.json")
+                errors.append(f"{where}: list element has no section in board_fields.json")
         return errors
     return []
 
@@ -156,7 +159,7 @@ def table_problems(table: dict) -> list[str]:
                 if target not in sections:
                     problems.append(f"{name}.{field}: section {target!r} does not exist")
                 reached.add(target)
-            if shapes & {"object", "array"} and not target and not spec.get("items_shapes"):
+            if shapes & {"object", "array"} and not target:
                 problems.append(f"{name}.{field}: object or array field names no section")
     for name in sections:
         if name not in reached:
@@ -387,6 +390,8 @@ class BoardFieldsTests(unittest.TestCase):
             lambda p: p["columns"][0].__setitem__("extra_column", 1),
             lambda p: p["counts"].__setitem__("extra_count", 1),
             lambda p: p["problems"].append({"extra": 1}),
+            lambda p: p["problems"].append(5),
+            lambda p: p["problems"].append(None),
             lambda p: p["pm"].__setitem__("extra_pm", "x"),
             lambda p: p["host"].__setitem__("extra_host", 1),
             lambda p: p["stats"].__setitem__("extra_stats", 1),
@@ -415,8 +420,8 @@ class BoardFieldsTests(unittest.TestCase):
             gappy = copy.deepcopy(table)
             spec = gappy["sections"][section_name][field]
             spec.pop("section", None)
-            spec.pop("items_shapes", None)
             self.assertTrue(validate_payload(base, gappy), f"{section_name}.{field}")
+            self.assertTrue(table_problems(gappy), f"{section_name}.{field}")
         unlisted = copy.deepcopy(table)
         unlisted["sections"]["top_level"]["extra_nested"] = {
             "shapes": ["object"], "nullable": False, "unknown": False,
