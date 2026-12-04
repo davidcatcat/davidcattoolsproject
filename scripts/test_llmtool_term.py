@@ -391,6 +391,18 @@ class SessionEndTests(unittest.TestCase):
         self.assertTrue(gone(session.pid))
         self.assertTrue(gone(program))
 
+    def test_the_hang_up_also_ends_programs_when_the_host_itself_ignores_hang_ups(self):
+        # The running host ignores the hang-up signal (serve). A shell must not
+        # inherit that, or no program in a terminal would ever be told to end.
+        before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGHUP, before)
+        session = self.new()
+        session.write(b"sh -c 'echo fg=$$; exec sleep 60'\n")
+        program = self.number(session, "fg")
+        self.close_at_once(session)
+        self.assertTrue(self.ended(session, term.HANGUP_WAIT + term.KILL_WAIT + self.BOUND))
+        self.assertTrue(gone(program))
+
     @unittest.skipUnless(shutil.which("bash"), "needs bash")
     def test_background_jobs_end_when_the_shell_passes_the_hang_up_on(self):
         session = self.new([shutil.which("bash"), "--noprofile", "--norc", "-i"])
