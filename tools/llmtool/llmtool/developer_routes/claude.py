@@ -8,7 +8,13 @@ from pathlib import Path
 import re
 import uuid
 
-from .base import DeveloperRoute, RouteError, resolve_route_max_prompt_bytes, usage_reported
+from .base import (
+    DeveloperRoute,
+    MAX_STDOUT_BYTES,
+    RouteError,
+    resolve_route_max_prompt_bytes,
+    usage_reported,
+)
 from .. import github_identity
 
 # #2302 part 1 (Owner B): the route accepts any well-formed model id; the shared
@@ -173,6 +179,112 @@ def _collect_outside_reads(events, root, read_scope):
     return {'count': count, 'targets': tuple(targets)}
 
 
+_DISCARDABLE_LINE_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"(?:user|system)"\s*[,}]')
+
+
+def _kept_assistant_line(item):
+    """Return a compact JSONL line with only Read/Glob/Grep tool_use blocks, or None."""
+    message = item.get('message')
+    if type(message) is not dict:
+        return None
+    content = message.get('content')
+    if type(content) is not list:
+        return None
+    kept_blocks = []
+    for block in content:
+        if type(block) is not dict or block.get('type') != 'tool_use':
+            continue
+        name = block.get('name')
+        if name not in _OBSERVED_READ_TOOLS:
+            continue
+        tool_input = block.get('input')
+        kept_input = (
+            {key: tool_input[key] for key in ('file_path', 'path') if key in tool_input}
+            if type(tool_input) is dict else None
+        )
+        kept_blocks.append({'type': 'tool_use', 'name': name, 'input': kept_input})
+    if not kept_blocks:
+        return None
+    compact = {'type': 'assistant', 'message': {'content': kept_blocks}}
+    return json.dumps(compact, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
+
+
+class _ClaudeStdoutCollector:
+    """#3484: Keep only the bounded result and read-tool metadata from stream-json."""
+
+    def __init__(self, max_bytes=MAX_STDOUT_BYTES):
+        self.max_bytes = max_bytes
+        self._kept = bytearray()
+        self._line_buf = bytearray()
+        self._discard_until_newline = False
+
+    def _append_kept(self, data):
+        if len(self._kept) + len(data) > self.max_bytes:
+            raise RouteError('ROUTE_OUTPUT_TOO_LARGE')
+        self._kept.extend(data)
+
+    def _process_line(self, raw_line):
+        stripped = raw_line.rstrip(b'\r')
+        if not stripped.strip():
+            return
+        try:
+            text = stripped.decode('utf-8')
+            item = json.loads(text, object_pairs_hook=_unique_pairs,
+                              parse_constant=_reject_constant)
+        except (UnicodeError, ValueError, TypeError, RecursionError):
+            self._append_kept(stripped + b'\n')
+            return
+        if type(item) is not dict:
+            self._append_kept(stripped + b'\n')
+            return
+        event_type = item.get('type')
+        if event_type == 'result':
+            self._append_kept(stripped + b'\n')
+        elif event_type == 'assistant':
+            kept = _kept_assistant_line(item)
+            if kept is not None:
+                self._append_kept(kept)
+
+    def feed(self, chunk):
+        if not chunk:
+            return
+        pos = 0
+        if self._discard_until_newline:
+            nl = chunk.find(b'\n')
+            if nl == -1:
+                return
+            self._discard_until_newline = False
+            pos = nl + 1
+        while pos < len(chunk):
+            nl = chunk.find(b'\n', pos)
+            if nl == -1:
+                tail = chunk[pos:]
+                if len(self._line_buf) + len(tail) > self.max_bytes:
+                    self._line_buf.extend(tail[:self.max_bytes - len(self._line_buf) + 1])
+                    if _DISCARDABLE_LINE_PREFIX.match(self._line_buf):
+                        self._discard_until_newline = True
+                        self._line_buf.clear()
+                        return
+                    raise RouteError('ROUTE_OUTPUT_TOO_LARGE')
+                self._line_buf.extend(tail)
+                return
+            if self._line_buf:
+                self._line_buf.extend(chunk[pos:nl])
+                line = bytes(self._line_buf)
+                self._line_buf.clear()
+            else:
+                line = chunk[pos:nl]
+            self._process_line(line)
+            pos = nl + 1
+
+    def finish(self):
+        if self._line_buf:
+            line = bytes(self._line_buf)
+            self._line_buf.clear()
+            self._process_line(line)
+        return bytes(self._kept)
+
+
 class ClaudeRoute(DeveloperRoute):
     name = 'claude'
     worker_key = 'claude-developer'
@@ -298,6 +410,10 @@ class ClaudeRoute(DeveloperRoute):
     def outside_reads(self, parsed):
         """Metadata-only count and bounded targets of out-of-scope Read/Glob/Grep calls."""
         return self._outside_reads
+
+    def stdout_collector(self):
+        """#3484: Incremental collector that discards verbose tool_result volume."""
+        return _ClaudeStdoutCollector(MAX_STDOUT_BYTES)
 
     @staticmethod
     def _normalized_usage(value):

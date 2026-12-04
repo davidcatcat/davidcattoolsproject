@@ -845,6 +845,19 @@ def _attach_outside_reads(developer, outside_reads):
         pass
 
 
+def _attach_partial_work(developer, exc, error_code):
+    """#3484: record whether the D6 holds partial work on ROUTE_OUTPUT_TOO_LARGE."""
+    if error_code != 'ROUTE_OUTPUT_TOO_LARGE':
+        return
+    facts = getattr(exc, 'observed_facts', None)
+    if not isinstance(facts, dict):
+        facts = getattr(exc, 'facts', None)
+    partial = facts.get('d6_partial_work') if isinstance(facts, dict) else None
+    developer['d6_partial_work'] = (
+        partial if (type(partial) is bool or partial == 'UNKNOWN') else 'UNKNOWN'
+    )
+
+
 def _developer_outside_reads_packet(outside_reads):
     """Fixed runtime-observation label next to developer_reported."""
     return {'label': DEVELOPER_OUTSIDE_READS_LABEL, **outside_reads}
@@ -8243,6 +8256,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None):
                                           'agy', 'BLOCKED'))
             if execution is not None:
                 developer['execution'] = execution
+        _attach_partial_work(developer, exc, error_code)
         store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer)
         _print(_task_view(store.get(task['task_id'])))
@@ -9083,6 +9097,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             developer['blocked_reason'] = exc.blocked_reason
         if exc.progress is not None:
             developer['progress'] = exc.progress
+        _attach_partial_work(developer, exc, error_code)
         store.update(task['task_id'], developer=developer)
         _print(_task_view(store.get(task['task_id'])))
         return 1
@@ -11274,6 +11289,9 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
                          claim_records=None):
     """Apply the review and EC2 limits to counted runs, then the root cause.
 
+    #3471: PM_SPEC_CORRECTION originals stay out of the root-cause threshold,
+    as they are out of the repair cap, in the per-D6 gate and the chain gate.
+
     ``claim_records`` (#3277) is an optional callable returning every record
     that may hold a repair claim, or None in doubt; it defaults to
     ``all_records``. The per-D6 cap passes the whole store, since a claim may
@@ -11319,8 +11337,16 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
     )
     # The generic original slot goes to the first run; when that run is itself
     # a PSC original it holds a PSC slot already, so it is not counted twice.
-    original_slots = len(psc_ids) + (
-        0 if _first_run_is_psc(records_by_id, review_runs, psc_ids, stamps) else 1)
+    generic_slot = 0 if _first_run_is_psc(records_by_id, review_runs, psc_ids, stamps) else 1
+    original_slots = len(psc_ids) + generic_slot
+    # #3471: the Debug threshold below counts the runs the repair cap counts,
+    # in the per-D6 gate and the chain gate alike. PSC originals are not
+    # repairs, so they do not count toward it. debug_count is
+    # "real repair runs + 1", which equals ``count`` when no run is a PSC
+    # original; real repair runs count as before.
+    debug_runs = [task_id for task_id in review_runs if task_id not in psc_ids]
+    debug_count = len(debug_runs) + 1 - generic_slot
+    debug_cover_index = REVIEW_REPAIRS_WITHOUT_DEBUG - (1 - generic_slot)
     if count >= original_slots + policy['repair_max']:
         current_record = None
         if records_by_id is not None and current_task_id in records_by_id:
@@ -11340,7 +11366,7 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
         if not current_is_psc:
             raise _prelaunch_error('DELEGATE_REPAIR_LIMIT_REACHED',
                                    'DELEGATE_REPAIR_LIMIT_REACHED')
-    if count <= REVIEW_REPAIRS_WITHOUT_DEBUG:
+    if debug_count <= REVIEW_REPAIRS_WITHOUT_DEBUG:
         packet = getattr(args, 'repair_packet', None)
         if type(packet) is dict and 'high_debug_report_sha256' in packet:
             _check_repair_packet_rca(packet, store, getattr(args, 'executor_task', None),
@@ -11358,17 +11384,17 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
             _check_repair_packet_rca(packet, store, getattr(args, 'executor_task', None),
                                      current_task_id)
         return
-    if count == REVIEW_REPAIRS_WITHOUT_DEBUG + 1:
+    if debug_count == REVIEW_REPAIRS_WITHOUT_DEBUG + 1:
         _check_repair_rca(args, store, d6_binding, newest_assignment)
         return
     # A run without a known assignment time leaves the cover in doubt: refuse.
-    times = sorted(stamps[task_id] for task_id in review_runs
+    times = sorted(stamps[task_id] for task_id in debug_runs
                    if type(stamps) is dict and task_id in stamps)
-    if len(times) != count:
+    if len(times) != len(debug_runs) or len(times) <= debug_cover_index:
         raise _prelaunch_error(
             f'DELEGATE_REPAIR_COUNT_UNAVAILABLE: Task {current_task_id}',
             'DELEGATE_REPAIR_COUNT_UNAVAILABLE') from None
-    _check_repair_rca(args, store, d6_binding, times[REVIEW_REPAIRS_WITHOUT_DEBUG], covered=True)
+    _check_repair_rca(args, store, d6_binding, times[debug_cover_index], covered=True)
 
 
 def _check_repair_rca(args, store, d6_binding, newest_assignment, *, covered=False):

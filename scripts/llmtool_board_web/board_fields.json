@@ -51,11 +51,13 @@
       },
       "columns": {
         "shapes": ["array"],
+        "section": "column",
         "nullable": false,
         "unknown": false
       },
       "counts": {
         "shapes": ["object"],
+        "section": "counts",
         "nullable": false,
         "unknown": false,
         "optional": true,
@@ -63,6 +65,7 @@
       },
       "problems": {
         "shapes": ["array"],
+        "section": "problem",
         "nullable": false,
         "unknown": false,
         "optional": true,
@@ -70,6 +73,7 @@
       },
       "pm": {
         "shapes": ["object"],
+        "section": "pm",
         "nullable": false,
         "unknown": false,
         "optional": true,
@@ -77,6 +81,7 @@
       },
       "host": {
         "shapes": ["object"],
+        "section": "host",
         "nullable": false,
         "unknown": false,
         "optional": true,
@@ -84,6 +89,7 @@
       },
       "stats": {
         "shapes": ["object"],
+        "section": "stats",
         "nullable": true,
         "unknown": false,
         "optional": true,
@@ -98,6 +104,7 @@
       },
       "asks": {
         "shapes": ["array"],
+        "section": "ask",
         "nullable": true,
         "unknown": false,
         "optional": true,
@@ -105,6 +112,7 @@
       },
       "cards": {
         "shapes": ["array"],
+        "section": "card",
         "nullable": false,
         "unknown": false
       }
@@ -287,6 +295,7 @@
       },
       "events": {
         "shapes": ["array"],
+        "section": "event",
         "nullable": false,
         "unknown": false
       },
@@ -298,6 +307,7 @@
       },
       "ci": {
         "shapes": ["object"],
+        "section": "ci",
         "nullable": false,
         "unknown": false,
         "optional": true
@@ -383,6 +393,149 @@
         "nullable": false,
         "unknown": true,
         "optional": true
+      }
+    },
+    "column": {
+      "key": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "title": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      }
+    },
+    "counts": {
+      "issues": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "queued": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "developing": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "testing": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "reviewing": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "repairing": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "merging": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "done": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "blocked": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "external": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "hidden_old": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "ended": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "stale_queued": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "pr_closed": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "issues_unlisted": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      }
+    },
+    "problem": {
+      "_entry": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      }
+    },
+    "pm": {
+      "line": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "state": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true
+      }
+    },
+    "host": {
+      "load": {
+        "shapes": ["number"],
+        "nullable": true,
+        "unknown": false
+      },
+      "cores": {
+        "shapes": ["integer"],
+        "nullable": true,
+        "unknown": false
+      },
+      "disk": {
+        "shapes": ["integer"],
+        "nullable": true,
+        "unknown": false
+      },
+      "free_gb": {
+        "shapes": ["number"],
+        "nullable": true,
+        "unknown": false
+      }
+    },
+    "stats": {
+      "open_prs": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "days": {
+        "shapes": ["array"],
+        "section": "stats_row",
+        "nullable": false,
+        "unknown": false
       }
     },
     "stats_row": {

@@ -6200,7 +6200,7 @@ class IntegrationDeltaRealGitTests(unittest.TestCase):
             return task_advance._publish_run_git(root, args)
         self.assertFalse(self.verified('f' * 40, merge, runner))
         self.assertEqual([args for args in calls if args[0] == 'fetch'],
-                         [['fetch', 'origin', 'main', 'refs/pull/27/head']])
+                         [['fetch', '--no-auto-gc', 'origin', 'main', 'refs/pull/27/head']])
 
     def test_exact_reviewed_head_and_failures(self):
         def broken(_root, _args):

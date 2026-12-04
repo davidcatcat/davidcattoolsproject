@@ -19,6 +19,7 @@ import stat
 import sys
 import time
 
+from . import local_test_bound as _bound
 from .errors import LLMToolError
 
 _m = sys.modules[__package__ + '.task_completion']
@@ -353,45 +354,54 @@ def _run_registered_tests(root, source_sha, eligible, *, home, pycache=None):
                     '-s', start_dir, '-p', filename]
         else:
             argv = [sys.executable, '-I', '-B', path]
+        mark = os.urandom(8).hex()
+        env[_bound._RUN_MARK_NAME] = mark
+        previous_reaper = _bound._adopt_orphans(True)
+        adopting = previous_reaper is not None
         try:
-            process = _m.subprocess.Popen(
-                argv, cwd=root, env=env,
-                stdin=_m.subprocess.DEVNULL, stdout=_m.subprocess.PIPE,
-                stderr=_m.subprocess.STDOUT, shell=False, close_fds=True,
-                start_new_session=True)
-        except OSError:
-            _stop('TEST_RUNNER_UNAVAILABLE')
-        output = bytearray()
-        deadline = min(time.monotonic() + per_module_timeout, run_deadline)
-        selector = selectors.DefaultSelector()
-        started = time.monotonic()
-        try:
-            os.set_blocking(process.stdout.fileno(), False)
-            selector.register(process.stdout, selectors.EVENT_READ)
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    _stop('TEST_RUNNER_TIMEOUT')
-                for key, _ in selector.select(min(remaining, .1)):
-                    chunk = os.read(key.fileobj.fileno(), 8192)
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                    else:
-                        if len(output) + len(chunk) > _m._TEST_OUTPUT_LIMIT:
-                            _stop('TEST_OUTPUT_TOO_LARGE')
-                        output.extend(chunk)
-            code = process.wait(timeout=max(0, deadline - time.monotonic()))
-        except _m.subprocess.TimeoutExpired:
-            _stop('TEST_RUNNER_TIMEOUT')
+            try:
+                process = _m.subprocess.Popen(
+                    argv, cwd=root, env=env,
+                    stdin=_m.subprocess.DEVNULL, stdout=_m.subprocess.PIPE,
+                    stderr=_m.subprocess.STDOUT, shell=False, close_fds=True,
+                    start_new_session=True)
+            except OSError:
+                _stop('TEST_RUNNER_UNAVAILABLE')
+            output = bytearray()
+            deadline = min(time.monotonic() + per_module_timeout, run_deadline)
+            selector = selectors.DefaultSelector()
+            started = time.monotonic()
+            exit_seen = None
+            try:
+                os.set_blocking(process.stdout.fileno(), False)
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while selector.get_map():
+                    now = time.monotonic()
+                    remaining = deadline - now
+                    if remaining <= 0:
+                        _stop('TEST_RUNNER_TIMEOUT')
+                    if exit_seen is None and _bound._has_exited(process.pid):
+                        exit_seen = now
+                    if (exit_seen is not None and
+                            now - exit_seen >= _bound._EXIT_DRAIN_SECONDS):
+                        # The module is gone but its output is still held open.
+                        _stop('TEST_RUNNER_TIMEOUT')
+                    for key, _ in selector.select(min(remaining, .1)):
+                        chunk = os.read(key.fileobj.fileno(), 8192)
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                        else:
+                            if len(output) + len(chunk) > _m._TEST_OUTPUT_LIMIT:
+                                _stop('TEST_OUTPUT_TOO_LARGE')
+                            output.extend(chunk)
+                code = _bound._wait_for_exit(process, deadline, mark, adopting)
+            finally:
+                selector.close()
+                _bound._end_module_processes(process, mark, adopting)
+                process.stdout.close()
         finally:
-            selector.close()
-            if process.poll() is None:
-                try:
-                    os.killpg(process.pid, 9)
-                except OSError:
-                    process.kill()
-                process.wait()
-            process.stdout.close()
+            if previous_reaper is not None:
+                _bound._adopt_orphans(previous_reaper)
         item = {
             'path': path, 'source_sha': source_sha, 'exit_code': code,
             'output_sha256': hashlib.sha256(output).hexdigest(),
