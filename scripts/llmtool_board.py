@@ -485,8 +485,11 @@ class TaskScan:
         reader = self.step_reader
         if reader is None:
             return UNKNOWN
-        if not isinstance(record.get("developer"), dict):
+        developer = record.get("developer")
+        if developer is None:
             return "QUEUED"
+        if not isinstance(developer, dict):
+            return UNKNOWN
 
         def read_child(task_id):
             if type(task_id) is not str or not HEX32.fullmatch(task_id):

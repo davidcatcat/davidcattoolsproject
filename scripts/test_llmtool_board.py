@@ -81,6 +81,22 @@ class ColumnTests(unittest.TestCase):
         cards, _ = cards_for(summaries(rec), {ROOT: "QUEUED"})
         self.assertEqual(cards[0]["column"], "queued")
 
+    def test_malformed_developer_is_unknown_never_queued(self):
+        reader = mock.Mock(task_step=mock.Mock(return_value="QUEUED"))
+        scan = board.TaskScan(step_reader=reader)
+        for bad in ("bad", ["not-a-dict"], 123, True):
+            rec = record(ROOT, developer=False)
+            rec["developer"] = bad
+            self.assertEqual(scan._step(rec, {}), board.UNKNOWN, bad)
+            cards, _ = board.build_cards(summaries(rec), {}, NOW,
+                                         step_of=lambda tid, r=rec: scan._step(r, {}))
+            self.assertEqual((cards[0]["column"], cards[0]["step"]),
+                             (board.BLOCKED, board.UNKNOWN), bad)
+        reader.task_step.assert_not_called()
+        rec_none = record(ROOT, developer=False)
+        rec_none["developer"] = None
+        self.assertEqual(scan._step(rec_none, {}), "QUEUED")
+
     def test_queued_with_a_live_developer_process_is_developing(self):
         sums = summaries(record(ROOT, developer=False))
         cards, _ = cards_for(sums, {ROOT: "QUEUED"}, live={ROOT: "developer"})
@@ -544,6 +560,30 @@ class ScanTests(unittest.TestCase):
         scan = board.TaskScan(self.dir, step_reader=None)
         cards, _ = board.build_cards(scan.scan(NOW), {}, NOW, step_of=scan.step)
         self.assertEqual((cards[0]["column"], cards[0]["step"]), (board.BLOCKED, "RECORD_UNREADABLE"))
+
+    def test_non_value_parse_error_is_unreadable_and_board_still_builds(self):
+        self.write(ROOT, "{}")
+        self.write(OTHER, record(OTHER, developer=False))
+        scan = board.TaskScan(self.dir, step_reader=mock.Mock(
+            task_step=lambda rec, read_child: "PUBLISH"))
+        real_read = scan._read
+
+        def read_with_error(task_id):
+            if task_id == ROOT:
+                raise RecursionError("synthetic parse error")
+            return real_read(task_id)
+
+        b = board.Board(scan, process_source=lambda: [],
+                        cli_source=lambda processes: {},
+                        host_source=lambda: {"load": 1.0, "cores": 4, "disk": 50, "free_gb": 10.0})
+        with mock.patch.object(scan, "_read", side_effect=read_with_error):
+            payload = json.loads(b.refresh(NOW))
+        self.assertFalse(payload.get("loading", False))
+        by_id = {c["id"]: c for c in payload["cards"]}
+        self.assertEqual((by_id[ROOT]["column"], by_id[ROOT]["step"]),
+                         (board.BLOCKED, "RECORD_UNREADABLE"))
+        self.assertEqual((by_id[OTHER]["column"], by_id[OTHER]["step"]),
+                         ("queued", "QUEUED"))
 
     def test_unchanged_store_is_not_read_again(self):
         self.write(ROOT, record(ROOT))
