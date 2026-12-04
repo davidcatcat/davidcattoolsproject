@@ -53,6 +53,21 @@ def _private():
     return '-----BEGIN ' + 'PRIVATE KEY-----'
 
 
+def _provider_sk():
+    # synthetic-fixture: screen-tool test
+    return 's' + 'k-' + 'q' * 16
+
+
+def _provider_gh():
+    # synthetic-fixture: screen-tool test
+    return 'gh' + 'p_' + 'q' * 24
+
+
+def _provider_xox():
+    # synthetic-fixture: screen-tool test
+    return 'xo' + 'xb-' + 'q' * 24
+
+
 Case = namedtuple('Case', 'name path lines refused')
 
 
@@ -64,6 +79,8 @@ def _cases():
         Case('upper-case name', PY, [f'{KW.upper()} = other'], False),
         Case('attribute value', PY, [f'{KW} = self.other'], False),
         Case('call value', PY, [f'{KW} = load_value(other, 3)'], False),
+        # #3482: a subscript value with no string literal is plain code too.
+        Case('subscript value', PY, [f'{KW} = values[other]'], False),
         Case('attribute target', PY, [f'self.{KW} = other'], False),
         Case('bare annotation', PY, [f'{KW}: str'], False),
         Case('annotation with call', PY, [f'{PW}: Optional[str] = load_value()'], False),
@@ -82,7 +99,6 @@ def _cases():
         Case('literal annotation', PY, [f'{PW}: "{VALUE}"'], True),
         Case('literal default', PY, [f'def run({KW}="{VALUE}"):', '    pass'], True),
         Case('literal keyword argument', PY, [f'call({API}=b"{VALUE}")'], True),
-        Case('subscript value', PY, [f'{KW} = values[other]'], True),
         Case('tuple value', PY, [f'{KW} = other,'], True),
         Case('lambda parameter', PY, [f'handler = lambda {KW}: "{VALUE}"'], True),
         # Refused: keyword text inside a string literal or comment.
@@ -171,6 +187,57 @@ class SharedScreenUnchangedTests(unittest.TestCase):
         def unused(value):
             raise AssertionError('parser must not run without a shared match')
         self.assertFalse(developer_diff_sensitive(_diff(PY, ['x = 1']), 'x = 1', unused))
+
+
+MD = 'docs/notes.md'
+
+
+def _shapes():
+    # #3482: one released line per new shape, as (name, path, line, is_python).
+    return (
+        ('subscript', PY, f'{KW} = values[other]', True),
+        ('f-string', PY, f'{KW} = f"{{first}}_{{second}}"', True),
+        ('label', MD, f'{KW}:', False),
+        ('code span', MD, f'`{KW}=other_name`', False),
+    )
+
+
+def _patterns():
+    return (('private key', _private), ('cloud key', _cloud), ('sk key', _provider_sk),
+            ('gh key', _provider_gh), ('xox key', _provider_xox), ('jwt', _jwt),
+            ('url userinfo', _url), ('auth scheme', _auth))
+
+
+class PatternsInsideNewShapesTests(unittest.TestCase):
+    """Every other shared pattern still refuses next to, or inside, each new shape."""
+
+    def test_each_shape_alone_is_released(self):
+        for name, path, line, _python in _shapes():
+            with self.subTest(name):
+                self.assertTrue(_emitted_sensitive(line))
+                self.assertIsNone(_strict_developer_output_rejection(_diff(path, [line]), [path]))
+
+    def test_pattern_on_a_neighbouring_line_refuses(self):
+        for name, path, line, python in _shapes():
+            for kind, make in _patterns():
+                neighbour = ('# ' if python else '') + make()
+                with self.subTest(shape=name, pattern=kind):
+                    self.assertEqual(_strict_developer_output_rejection(
+                        _diff(path, [line, neighbour]), [path]), CODE)
+
+    def test_pattern_inside_the_shape_refuses(self):
+        for kind, make in _patterns():
+            value = make()
+            rows = (
+                (PY, f'{KW} = values["{value}"]'),
+                (PY, f'{KW} = f"{value}{{first}}"'),
+                (MD, f'{KW}: {value}'),
+                (MD, f'`{KW}={value}`'),
+            )
+            for path, line in rows:
+                with self.subTest(pattern=kind, path=path):
+                    self.assertEqual(_strict_developer_output_rejection(
+                        _diff(path, [line]), [path]), CODE)
 
 
 class RefusalCarriesNoTextTests(unittest.TestCase):
