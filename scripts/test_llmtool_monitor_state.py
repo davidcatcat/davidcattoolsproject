@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import types
 import unittest
 import unittest.mock
 
@@ -765,6 +766,47 @@ class TestMainIncidentMonitor(unittest.TestCase):
             self.assertIsNotNone(resolved)
             self.assertEqual(os.path.realpath(resolved.__file__), expected_store_path)
             self.assertNotEqual(resolved, fake_foreign_store)
+
+    def test_import_source_same_prefix_sibling_and_inside_checkout(self):
+        """Only an llmtool package inside this checkout's package directory is kept; same-prefix siblings are purged."""
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(mon.__file__)))
+        expected_pkg_dir = os.path.realpath(os.path.join(repo_root, "tools", "llmtool", "llmtool"))
+        expected_store_path = os.path.realpath(os.path.join(expected_pkg_dir, "main_incident_store.py"))
+
+        # Same-prefix sibling directory must not be kept and none of its code may run
+        sibling_dir = os.path.join(repo_root, "tools", "llmtool", "llmtool_sibling")
+        sibling_pkg = types.ModuleType("llmtool")
+        sibling_pkg.__file__ = os.path.join(sibling_dir, "__init__.py")
+        sibling_accessed = []
+
+        def _sibling_getattr(name):
+            sibling_accessed.append(name)
+            raise AssertionError(f"sibling package code ran for {name}")
+
+        sibling_pkg.__getattr__ = _sibling_getattr
+        sibling_store = types.ModuleType("llmtool.main_incident_store")
+        sibling_store.__file__ = os.path.join(sibling_dir, "main_incident_store.py")
+
+        with unittest.mock.patch.dict(sys.modules, {"llmtool": sibling_pkg, "llmtool.main_incident_store": sibling_store}):
+            resolved = mon._resolve_main_incident_store()
+            self.assertIsNotNone(resolved)
+            self.assertEqual(os.path.realpath(resolved.__file__), expected_store_path)
+            self.assertIsNot(resolved, sibling_store)
+            self.assertIsNot(sys.modules.get("llmtool"), sibling_pkg)
+            self.assertIsNot(sys.modules.get("llmtool.main_incident_store"), sibling_store)
+            self.assertEqual(sibling_accessed, [])
+
+        # Already-imported llmtool package inside this checkout's expected package directory is kept
+        inside_pkg = types.ModuleType("llmtool")
+        inside_pkg.__file__ = os.path.join(expected_pkg_dir, "__init__.py")
+        inside_store = types.ModuleType("llmtool.main_incident_store")
+        inside_store.__file__ = expected_store_path
+        inside_pkg.main_incident_store = inside_store
+
+        with unittest.mock.patch.dict(sys.modules, {"llmtool": inside_pkg, "llmtool.main_incident_store": inside_store}):
+            resolved = mon._resolve_main_incident_store()
+            self.assertIs(resolved, inside_store)
+            self.assertIs(sys.modules.get("llmtool"), inside_pkg)
 
 
 if __name__ == "__main__":
