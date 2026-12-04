@@ -470,6 +470,19 @@ _DEVELOPER_OUTSIDE_READS_FIELDS = frozenset(('outside_reads',))
 MAX_OUTSIDE_READ_TARGETS = 64
 MAX_OUTSIDE_READ_TARGET_CHARS = 256
 MAX_OUTSIDE_READ_COUNT = 1_000_000
+# #3347: fixed-shape snapshot/Git refusal facts from a direct Developer run's
+# RouteError, bounded to at most these five values and ROUTE_REFUSAL_DETAIL_MAX_BYTES.
+_DEVELOPER_ROUTE_REFUSAL_DETAIL_FIELDS = frozenset(('route_refusal_detail',))
+ROUTE_REFUSAL_DETAIL_KEYS = frozenset((
+    'snapshot_step', 'inner_code', 'git_subcommand', 'git_exit_status',
+    'git_state_label',
+))
+ROUTE_REFUSAL_DETAIL_MAX_BYTES = 512
+_ROUTE_REFUSAL_STEP = re.compile(r'[a-z][a-z0-9_]{0,63}')
+_ROUTE_REFUSAL_CODE = re.compile(r'[A-Z0-9_]{1,64}')
+_ROUTE_REFUSAL_SUBCOMMAND = re.compile(r'[a-z][a-z0-9-]{0,31}')
+_ROUTE_REFUSAL_LABEL = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
+_ROUTE_REFUSAL_EXIT_STATUS_RANGE = (-255, 255)
 _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HANDOFF_HISTORY)) |
                               _DEVELOPER_DATA_CLASS_FIELDS | _DEVELOPER_NO_CHANGES_FIELDS |
                               _DEVELOPER_CLAUDE_FAILURE_EVIDENCE_FIELDS |
@@ -477,7 +490,38 @@ _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HAND
                               _DEVELOPER_MODEL_PROVENANCE_FIELDS |
                               _DEVELOPER_CARD_DELIVERY_FIELDS |
                               _DEVELOPER_QUOTA_BASIS_FIELDS |
-                              _DEVELOPER_OUTSIDE_READS_FIELDS)
+                              _DEVELOPER_OUTSIDE_READS_FIELDS |
+                              _DEVELOPER_ROUTE_REFUSAL_DETAIL_FIELDS)
+
+
+def valid_route_refusal_detail(value):
+    """#3347: strict value of developer.route_refusal_detail.
+
+    A non-empty dict holding a subset of ROUTE_REFUSAL_DETAIL_KEYS with only
+    the five fixed shapes (step word, fixed code, Git subcommand word, bounded
+    integer exit status, state label) and at most ROUTE_REFUSAL_DETAIL_MAX_BYTES.
+    """
+    if (type(value) is not dict or not value or
+            not set(value) <= ROUTE_REFUSAL_DETAIL_KEYS):
+        return False
+    low, high = _ROUTE_REFUSAL_EXIT_STATUS_RANGE
+    for key, item in value.items():
+        if key == 'snapshot_step':
+            ok = type(item) is str and _ROUTE_REFUSAL_STEP.fullmatch(item) is not None
+        elif key == 'inner_code':
+            ok = type(item) is str and _ROUTE_REFUSAL_CODE.fullmatch(item) is not None
+        elif key == 'git_subcommand':
+            ok = type(item) is str and _ROUTE_REFUSAL_SUBCOMMAND.fullmatch(item) is not None
+        elif key == 'git_exit_status':
+            ok = type(item) is int and low <= item <= high
+        else:
+            ok = type(item) is str and _ROUTE_REFUSAL_LABEL.fullmatch(item) is not None
+        if not ok:
+            return False
+    try:
+        return len(_json_bytes(value)) <= ROUTE_REFUSAL_DETAIL_MAX_BYTES
+    except (TypeError, ValueError, UnicodeError):
+        return False
 
 
 def valid_outside_reads(value):
@@ -3669,6 +3713,9 @@ def _validate(record, *, strict=True, repository_pattern=None):
             if ('outside_reads' in developer and
                     not valid_outside_reads(developer['outside_reads'])):
                 _fail('TASK_OUTSIDE_READS_INVALID')
+            if ('route_refusal_detail' in developer and
+                    not valid_route_refusal_detail(developer['route_refusal_detail'])):
+                _fail('TASK_ROUTE_REFUSAL_DETAIL_INVALID')
             if (not _safe_identifier(developer['assignment_id'], TASK_ID) or
                     developer['selection_source'] not in ('PM', 'USER') or
                     developer['state'] not in ('DEVELOPER_PENDING', 'DEVELOPER_DISPATCHING',

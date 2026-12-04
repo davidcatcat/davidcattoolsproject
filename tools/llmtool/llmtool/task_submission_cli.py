@@ -36,7 +36,10 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
                          valid_claude_failure_evidence_record, _valid_reported_text,
                          DEVELOPER_STDERR_EXCERPT_MAX_BYTES, valid_quota_basis,
                          QUOTA_BASIS_OBSERVATION_KEYS, QUOTA_BASIS_UNKNOWN_REASON,
-                         valid_outside_reads)
+                         valid_outside_reads, valid_route_refusal_detail,
+                         _ROUTE_REFUSAL_STEP, _ROUTE_REFUSAL_CODE,
+                         _ROUTE_REFUSAL_SUBCOMMAND, _ROUTE_REFUSAL_LABEL,
+                         _ROUTE_REFUSAL_EXIT_STATUS_RANGE)
 from . import active_pm_inbox
 from . import ci_profile
 from . import remote_test
@@ -6125,6 +6128,49 @@ def _route_failure_execution(exc, condition):
     return base
 
 
+def _route_refusal_detail(exc):
+    """#3347: extract bounded, fixed-shape snapshot/Git refusal facts from a RouteError.
+
+    Only the five fixed-shape keys (snapshot_step, inner_code, git_subcommand,
+    git_exit_status, git_state_label) are kept; any other key or malformed
+    value is dropped. Returns None when no valid fact remains or the detail
+    exceeds the store's size bound. Never raises.
+    """
+    try:
+        raw = getattr(exc, 'facts', None)
+        if type(raw) is not dict or not raw:
+            return None
+        detail = {}
+        step = raw.get('snapshot_step')
+        if type(step) is str and _ROUTE_REFUSAL_STEP.fullmatch(step) is not None:
+            detail['snapshot_step'] = step
+        inner = raw.get('inner_code')
+        if type(inner) is str and _ROUTE_REFUSAL_CODE.fullmatch(inner) is not None:
+            detail['inner_code'] = inner
+        subcommand = raw.get('git_subcommand')
+        if type(subcommand) is str and _ROUTE_REFUSAL_SUBCOMMAND.fullmatch(subcommand) is not None:
+            detail['git_subcommand'] = subcommand
+        exit_status = raw.get('git_exit_status')
+        low, high = _ROUTE_REFUSAL_EXIT_STATUS_RANGE
+        if type(exit_status) is int and low <= exit_status <= high:
+            detail['git_exit_status'] = exit_status
+        label = raw.get('git_state_label')
+        if type(label) is str and _ROUTE_REFUSAL_LABEL.fullmatch(label) is not None:
+            detail['git_state_label'] = label
+        if not detail or not valid_route_refusal_detail(detail):
+            return None
+        return detail
+    except Exception:
+        return None
+
+
+def _attach_route_refusal_detail(developer, exc):
+    """#3347: set developer.route_refusal_detail when exc carries valid facts."""
+    detail = _route_refusal_detail(exc)
+    if detail is not None:
+        developer['route_refusal_detail'] = detail
+
+
 _ERROR_CAUSE_ATTRS = ('task_store_error_code', 'completion_code', 'route_code',
                       'review_dispatch_code', 'remote_test_code')
 _ERROR_CAUSE_CODE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
@@ -8243,6 +8289,8 @@ def run_task_agy_delegate(args, *, store, route_runner=None):
                                           'agy', 'BLOCKED'))
             if execution is not None:
                 developer['execution'] = execution
+        if not owner_gate_denied:
+            _attach_route_refusal_detail(developer, exc)
         store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer)
         _print(_task_view(store.get(task['task_id'])))
@@ -9083,6 +9131,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             developer['blocked_reason'] = exc.blocked_reason
         if exc.progress is not None:
             developer['progress'] = exc.progress
+        if not owner_gate_denied:
+            _attach_route_refusal_detail(developer, exc)
         store.update(task['task_id'], developer=developer)
         _print(_task_view(store.get(task['task_id'])))
         return 1
@@ -9552,7 +9602,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
 
     def persist_failure(error_code, *, state='DEVELOPER_UNAVAILABLE',
                         provider_evidence=None, interrupted=False, stderr=None,
-                        error_cause=None, retry_after=None, usage=None, budget=False):
+                        error_cause=None, retry_after=None, usage=None, budget=False,
+                        route_refusal_detail=None):
         # #2367: file the failure class in the existing availability record
         # before the Developer failure write, so a later admission sees the
         # hold even when that write is what fails (S2). This never raises.
@@ -9567,6 +9618,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
         # one the store gate lets a failure state keep. A claim refused before
         # DISPATCHING therefore stays unbound, with no provider type or model.
         failed = {**expected_developer, 'state': state, 'error_code': error_code[:64]}
+        if route_refusal_detail is not None:
+            failed['route_refusal_detail'] = route_refusal_detail
         if type(error_cause) is str and _ERROR_CAUSE_CODE.fullmatch(error_cause):
             # #2532 follow-up: the fixed code behind a refused result write
             # (e.g. TASK_STORE_ARTIFACT_SENSITIVE); never the refused content.
@@ -9804,7 +9857,9 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
             retry_after=(getattr(exc, 'retry_after', None) or
                          facts.get('retry_after') or facts.get('retry_after_seconds')),
             usage=_gw_agent_refusal_usage(exc, route) if budget else None,
-            budget=budget)
+            budget=budget,
+            route_refusal_detail=(None if owner_gate_denied
+                                  else _route_refusal_detail(exc)))
     except Exception:
         return persist_failure('DEVELOPER_RESULT_UNKNOWN',
                                state='DEVELOPER_OUTCOME_UNKNOWN')
