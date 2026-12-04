@@ -1,0 +1,63 @@
+/* llmtool home page, "the lobby" (#3286). Same pixel look as the office page:
+   it loads office.css and adds only what the lobby needs. */
+.home-page .wall .motto { flex: 1 1 0; min-width: 0; white-space: normal; font-size: 14px; line-height: 1.45; padding: 4px 12px; }
+.motto .tag { background: var(--ink); color: #fff; padding: 0 7px; margin-right: 8px; }
+.home-page .floor { gap: 12px; padding: 12px 18px; }
+.frames { flex: none; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; }
+.frame { background: #fff; border: 4px solid var(--ink); box-shadow: 4px 4px 0 rgba(59,47,58,.25); outline: 4px solid #c9955e;
+  outline-offset: -10px; padding: 12px 10px 10px; display: flex; flex-direction: column; align-items: center; min-width: 0; }
+.frame .lab { font-size: 13px; white-space: nowrap; }
+.frame .big { font-size: 40px; line-height: 1.1; }
+.frame .big.bad { color: #e8425f; } .frame .big.fine { color: #2f9e58; } .frame .big.dim { color: #8c7f86; font-size: 20px; line-height: 2.2; }
+.home-page .row.hmid { flex-grow: 1.5; grid-template-columns: minmax(300px, 1.25fr) minmax(300px, 1.1fr) minmax(240px, .9fr); }
+.home-page .row.hlow { grid-template-columns: minmax(0, 1fr) 330px; }
+.z-prog { background: #d9eeff; } .z-stats { background: #e8dfff; } .z-notice { background: #fff0bd; }
+.z-duty { background: #d6f3e1; } .z-doors { background: #f1ebe4; }
+.fillcol { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; gap: 8px; }
+
+/* progress shelf */
+.prow { display: grid; grid-template-columns: minmax(70px, 1.1fr) minmax(90px, 2fr) 48px 78px; gap: 10px; align-items: center; font-size: 13px; }
+.prow .pname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cells { display: flex; height: 16px; border: 3px solid var(--ink); border-right-width: 1px; background: #fff; }
+.cells i { flex: 1; border-right: 2px solid var(--ink); }
+.cells i.go { background: #5aa9ff; } .cells i.done { background: #55c27a; } .cells i.stop { background: #e8425f; }
+.prow .frac { text-align: right; }
+.chip2 { background: #fff; border: 3px solid var(--ink); padding: 0 5px; font-size: 12px; white-space: nowrap; text-align: center; }
+.chip2 .go { color: #5aa9ff; } .chip2 .done { color: #2f9e58; } .chip2 .stop { color: #e8425f; }
+
+/* statistics corner */
+.chart { display: flex; flex-direction: column; gap: 2px; }
+.ctitle { display: flex; gap: 12px; align-items: center; font-size: 12px; }
+.key::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 4px; border: 2px solid var(--ink); vertical-align: -1px; }
+.key.opened::before { background: #5aa9ff; } .key.closed::before { background: #ff9a5a; }
+.plot { display: flex; align-items: flex-end; height: 92px; border-bottom: 4px solid var(--ink); }
+.pcol { flex: 1; display: flex; gap: 2px; align-items: flex-end; justify-content: center; height: 100%; }
+.pbar { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; }
+.pbar span { font-size: 10px; }
+.pbar i { width: 13px; min-height: 3px; border: 3px solid var(--ink); border-bottom: 0; box-sizing: border-box; }
+.pbar.opened i { background: #5aa9ff; } .pbar.closed i { background: #ff9a5a; }
+.pbar.merged i { background: #5fcf9a; width: 22px; }
+.days { display: flex; }
+.days span { flex: 1; text-align: center; font-size: 10px; color: #8c7f86; }
+
+/* notice board */
+.pin { position: relative; border: 3px solid var(--ink); box-shadow: 3px 3px 0 rgba(59,47,58,.25); padding: 5px 9px; font-size: 12px; line-height: 1.45; background: #fff; }
+.pin::before { content: ""; position: absolute; top: -7px; left: 50%; width: 8px; height: 8px; background: #e8425f; border: 2px solid var(--ink); }
+.pin.bad { background: #ffe1e6; } .pin.good { background: #e3f7e8; }
+.pin b { font-weight: 400; margin-right: 8px; }
+.pin.bad b { color: #e8425f; } .pin.warn b { color: #d9831a; } .pin.good b { color: #2f9e58; }
+
+/* duty roster and doors */
+.duty { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: space-around; gap: 6px; padding-bottom: 2px; }
+.member { display: flex; flex-direction: column; align-items: center; gap: 3px; min-width: 0; }
+.member .nm { font-size: 12px; }
+.doors { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: space-around; }
+.door { display: flex; flex-direction: column; align-items: center; gap: 4px; color: inherit; text-decoration: none; }
+.door .plate { background: #fff; border: 3px solid var(--ink); padding: 0 8px; font-size: 13px; white-space: nowrap; }
+.door .leaf { width: 62px; height: 84px; border: 4px solid var(--ink); border-bottom-width: 6px; box-shadow: 4px 4px 0 rgba(59,47,58,.25); position: relative; }
+.door .leaf::before { content: ""; position: absolute; left: 8px; right: 8px; top: 8px; height: 26px; background: #bfe6ff; border: 3px solid var(--ink); }
+.door .leaf::after { content: ""; position: absolute; right: 7px; top: 48px; width: 7px; height: 7px; background: #ffd76b; border: 2px solid var(--ink); }
+.door.d-office .leaf { background: #f7b07a; } .door.d-board .leaf { background: #8fc0f7; } .door.d-term .leaf { background: #9fdcb4; }
+.door:hover .leaf, .door:focus-visible .leaf { transform: translateY(-3px); }
+.embedded .z-doors { display: none; }
+.embedded .home-page .row.hlow, .embedded .row.hlow { grid-template-columns: minmax(0, 1fr); }

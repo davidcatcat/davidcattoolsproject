@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -793,6 +794,17 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.get(f"/{t}/office", method="POST")[0], 405)
         self.assertEqual(self.get(f"/{t}/office.html")[0], 404)
         self.assertIn(b'href="office"', self.get(f"/{t}/")[2])
+        # The home page (#3286) is one more read-only view of the same data.
+        status, kind, body = self.get(f"/{t}/home")
+        self.assertEqual(status, 200)
+        self.assertIn(b'src="home.js"', body)
+        self.assertNotIn(b"style=", body)
+        self.assertIn("javascript", self.get(f"/{t}/home.js")[1])
+        self.assertIn("css", self.get(f"/{t}/home.css")[1])
+        self.assertEqual(self.get(f"/{t}/home", method="POST")[0], 405)
+        self.assertEqual(self.get(f"/{t}/home.html")[0], 404)
+        self.assertIn(b'href="home"', self.get(f"/{t}/")[2])
+        self.assertIn(b'href="home"', self.get(f"/{t}/office")[2])
         for path in ("/", "/board.json", f"/{t}x/board.json", f"/{t}/../llmtool_board.py",
                      f"/{t}/board.html/x", f"/{t}/llmtool_board.py"):
             self.assertEqual(self.get(path)[0], 404, path)
@@ -845,6 +857,52 @@ class PmStatusTests(unittest.TestCase):
         b = board.Board(board.TaskScan(folder, step_reader=None), process_source=lambda: [],
                         host_source=lambda: {"load": 1.5, "cores": 8, "disk": 42, "free_gb": 9.0})
         self.assertEqual(json.loads(b.refresh(NOW))["host"]["disk"], 42)
+
+    def test_daily_stats_query_and_answer(self):
+        when = time.mktime((2026, 12, 4, 10, 0, 0, 0, 0, -1))
+        query, labels = board.stats_query(when, days=3)
+        self.assertEqual(labels, ["12/02", "12/03", "12/04"])
+        self.assertIn("is:pr merged:2026-12-03T00:00:00", query)
+        self.assertIn("opened0: search(", query)
+        self.assertEqual(query.count("issueCount"), 9)
+        data = {"repository": {"pullRequests": {"totalCount": 4}}}
+        for i in range(3):
+            for n, key in enumerate(("opened", "closed", "merged")):
+                data[f"{key}{i}"] = {"issueCount": i * 10 + n}
+        stats = board.github_stats({"data": data}, labels)
+        self.assertEqual(stats["open_prs"], 4)
+        self.assertEqual(stats["days"][2], {"day": "12/04", "opened": 20, "closed": 21, "merged": 22})
+        del data["merged1"]
+        with self.assertRaises(ValueError):
+            board.github_stats({"data": data}, labels)
+        with self.assertRaises(ValueError):
+            board.github_stats({"errors": [1], "data": data}, labels)
+
+    def test_stats_are_read_only_when_asked_and_a_failed_read_is_unknown(self):
+        quiet = board.CiSource(read=lambda: {}, read_extra=lambda: (set(), [], 0))
+        quiet.refresh()
+        self.assertIsNone(quiet.stats)
+        calls = []
+
+        def read_stats():
+            calls.append(1)
+            if len(calls) > 1:
+                raise OSError("gh")
+            return {"open_prs": 1, "days": []}
+        source = board.CiSource(read=lambda: {}, read_extra=lambda: (set(), [], 0), read_stats=read_stats)
+        source.refresh()
+        source.refresh()            # not due again yet
+        self.assertEqual((len(calls), source.stats), (1, {"open_prs": 1, "days": []}))
+        source.stats_due = 0.0
+        source.refresh()
+        self.assertIsNone(source.stats)
+        self.assertIn("GITHUB_STATS_UNAVAILABLE", source.problem)
+        folder = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, folder, True)
+        source.stats = {"open_prs": 2, "days": []}
+        b = board.Board(board.TaskScan(folder, step_reader=None), process_source=lambda: [], ci=source)
+        payload = json.loads(b.refresh(NOW))
+        self.assertEqual((payload["stats"], payload["issues_open"]), ({"open_prs": 2, "days": []}, 0))
 
     def test_payload_carries_the_pm_and_a_failed_registry_read_is_unknown(self):
         folder = tempfile.mkdtemp()

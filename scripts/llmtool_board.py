@@ -882,7 +882,13 @@ class CiSource:
     """Reads open PRs' checks on its own thread, so the board never waits on
     GitHub. ``badges`` is None until the first read and after a failed one."""
 
-    def __init__(self, read=None, interval: float = CI_REFRESH, read_extra=None):
+    def __init__(self, read=None, interval: float = CI_REFRESH, read_extra=None, read_stats=None):
+        # Daily numbers for the home page are read from GitHub only by the real
+        # source: a source given its own readers reads none unless told to.
+        self.read_stats = read_stats or (self._read_stats if read is None and read_extra is None
+                                         else None)
+        self.stats: dict | None = None
+        self.stats_due = 0.0
         self.read = read or self._read
         self.read_extra = read_extra or self._read_extra
         self.interval = interval
@@ -905,6 +911,10 @@ class CiSource:
     def _read(self):
         return monitor.pr_head_checks(self._graphql(monitor.PR_CHECKS_QUERY))
 
+    def _read_stats(self):
+        query, days = stats_query(time.time())
+        return github_stats(self._graphql(query), days)
+
     def refresh(self) -> None:
         problems = []
         try:
@@ -918,6 +928,13 @@ class CiSource:
             self.closed_prs, self.issues, self.issue_total = None, None, 0
             problems.append(f"GITHUB_ISSUES_UNAVAILABLE ({type(exc).__name__})："
                             "待建任務與已關閉 PR 暫不判斷")
+        if self.read_stats is not None and time.monotonic() >= self.stats_due:
+            self.stats_due = time.monotonic() + STATS_REFRESH
+            try:
+                self.stats = self.read_stats()
+            except Exception as exc:
+                self.stats = None    # the home page then shows UNKNOWN, never old numbers
+                problems.append(f"GITHUB_STATS_UNAVAILABLE ({type(exc).__name__})：主頁的每日統計暫不顯示")
         self.problem = "；".join(problems)
 
     def snapshot(self) -> tuple:
@@ -927,6 +944,56 @@ class CiSource:
         while not stop.is_set():
             self.refresh()
             stop.wait(self.interval)
+
+
+STATS_REFRESH = 600.0   # seconds between reads of the home page's daily numbers (one GraphQL call)
+STATS_DAYS = 7
+STATS_KEYS = (("opened", "is:issue created"), ("closed", "is:issue closed"), ("merged", "is:pr merged"))
+
+
+def stats_query(now: float, days: int = STATS_DAYS) -> tuple[str, list[str]]:
+    """(GraphQL query, day labels oldest first) counting, for each of the last
+    ``days`` local calendar days, Issues opened, Issues closed and PRs merged."""
+    zone = time.strftime("%z", time.localtime(now)) or "+0000"
+    zone = zone[:3] + ":" + zone[3:5]
+    parts, labels = [], []
+    for back in range(days - 1, -1, -1):
+        day = time.localtime(now - back * 86400)
+        date = time.strftime("%Y-%m-%d", day)
+        labels.append(time.strftime("%m/%d", day))
+        index = len(labels) - 1
+        for key, what in STATS_KEYS:
+            span = f"{date}T00:00:00{zone}..{date}T23:59:59{zone}"
+            parts.append(f'  {key}{index}: search(query: "repo:{monitor.DEFAULT_GITHUB_REPO} {what}:{span}", '
+                         "type: ISSUE, first: 1) { issueCount }")
+    query = ("query($owner: String!, $name: String!) {\n"
+             "  repository(owner: $owner, name: $name) { pullRequests(states: OPEN) { totalCount } }\n"
+             + "\n".join(parts) + "\n}")
+    return query, labels
+
+
+def github_stats(payload, labels: list[str]) -> dict:
+    """{"open_prs", "days": [{"day", "opened", "closed", "merged"}]} from one
+    stats_query answer. Raises ValueError unless every count is there."""
+    if type(payload) is not dict or payload.get("errors"):
+        raise ValueError("GraphQL answer")
+    data = payload.get("data")
+    repository = data.get("repository") if type(data) is dict else None
+    pulls = repository.get("pullRequests") if type(repository) is dict else None
+    open_prs = pulls.get("totalCount") if type(pulls) is dict else None
+    if type(open_prs) is not int or isinstance(open_prs, bool):
+        raise ValueError("GraphQL open pull requests")
+    days = []
+    for index, label in enumerate(labels):
+        row = {"day": label}
+        for key, _ in STATS_KEYS:
+            block = data.get(f"{key}{index}")
+            count = block.get("issueCount") if type(block) is dict else None
+            if type(count) is not int or isinstance(count, bool) or count < 0:
+                raise ValueError("GraphQL daily count")
+            row[key] = count
+        days.append(row)
+    return {"open_prs": open_prs, "days": days}
 
 
 GITHUB_EXTRA_QUERY = """
@@ -1232,6 +1299,8 @@ class Board:
             "problems": problems,
             "pm": pm_status(cards, clis),
             "host": self.host_source(),
+            "stats": getattr(self.ci, "stats", None),
+            "issues_open": issue_total if issues is not None else None,
             "cards": cards,
         }
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -1403,6 +1472,8 @@ def write_atomic(path: str, text: str) -> None:
 STATIC = {
     "board.js": "text/javascript; charset=utf-8",
     "board.css": "text/css; charset=utf-8",
+    "home.js": "text/javascript; charset=utf-8",
+    "home.css": "text/css; charset=utf-8",
     "terminal.js": "text/javascript; charset=utf-8",
     "terminal.css": "text/css; charset=utf-8",
     "office.js": "text/javascript; charset=utf-8",
@@ -1501,6 +1572,9 @@ class BoardRequestHandler(monitor.StateRequestHandler):
         elif name == "office":
             # The same read-only data drawn as an office (#3286); it reads board.json.
             self._send_page("office.html", BOARD_CSP, send_body)
+        elif name == "home":
+            # The lobby (#3286): the day's numbers from the same board.json.
+            self._send_page("home.html", BOARD_CSP, send_body)
         elif name == "board.json":
             self._send_reply(200, self.server.get_bytes(), "application/json",
                              send_body=send_body)
