@@ -828,6 +828,24 @@ class PmStatusTests(unittest.TestCase):
         self.assertEqual(board.pm_status(cards, None), {"line": "aaaaaaaa", "state": board.UNKNOWN})
         self.assertEqual(board.pm_status([], {"aaaaaaaa": "busy"}), {"line": "", "state": board.UNKNOWN})
 
+    def test_host_status_reads_load_and_disk_and_payload_carries_it(self):
+        host = board.host_status()
+        self.assertEqual(sorted(host), ["cores", "disk", "free_gb", "load"])
+        self.assertIsInstance(host["load"], float)
+        self.assertTrue(0 <= host["disk"] <= 100)
+        self.assertGreaterEqual(host["free_gb"], 0)
+        with mock.patch.object(board.monitor, "_disk_volume_stats", side_effect=OSError("x")), \
+                mock.patch.object(board.os, "getloadavg", side_effect=OSError("x")):
+            unread = board.host_status()
+        self.assertEqual((unread["load"], unread["disk"], unread["free_gb"]), (None, None, None))
+        with mock.patch.object(board.monitor, "_disk_volume_stats", return_value=(1000, 100, 100, 4096)):
+            self.assertEqual(board.host_status()["disk"], 90)
+        folder = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, folder, True)
+        b = board.Board(board.TaskScan(folder, step_reader=None), process_source=lambda: [],
+                        host_source=lambda: {"load": 1.5, "cores": 8, "disk": 42, "free_gb": 9.0})
+        self.assertEqual(json.loads(b.refresh(NOW))["host"]["disk"], 42)
+
     def test_payload_carries_the_pm_and_a_failed_registry_read_is_unknown(self):
         folder = tempfile.mkdtemp()
         self.addCleanup(__import__("shutil").rmtree, folder, True)

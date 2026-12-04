@@ -24,7 +24,9 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .nb-blocked { flex: 1 1 200px; }
 .ntitle { display: flex; gap: 8px; align-items: baseline; white-space: nowrap; }
 .num { font-size: 16px; color: #e8425f; }
-.nb.clear .num { color: #2f9e58; }
+.nb.clear .num, .num.fine { color: #2f9e58; }
+.num.warn { color: #d9831a; }
+.num.dim { color: #8c7f86; font-size: 12px; }
 .nbody { display: flex; min-width: 0; }
 .note { font-size: 11px; color: #8c7f86; white-space: nowrap; }
 .note.ok, .cap.ok { color: #2f9e58; }
@@ -41,8 +43,8 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 /* floor */
 .floor { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 10px 16px; gap: 4px; }
 .row { flex: 1 1 0; min-height: 0; display: grid; gap: 22px; }
-.row.top { grid-template-columns: minmax(170px, 1fr) minmax(180px, 1fr) minmax(300px, 2.1fr) minmax(230px, 1.5fr); }
-.row.bottom { flex-grow: 1.35; grid-template-columns: minmax(230px, 1.3fr) minmax(360px, 2.5fr) minmax(170px, 1fr) minmax(200px, 1.1fr); }
+.row.top { grid-template-columns: minmax(170px, 1fr) minmax(270px, 1.35fr) minmax(300px, 2fr) minmax(230px, 1.45fr); }
+.row.bottom { flex-grow: 1.35; grid-template-columns: minmax(230px, 1.3fr) minmax(320px, 1.9fr) minmax(230px, 1.6fr) minmax(200px, 1.1fr); }
 .walk { flex: none; height: 24px; position: relative; display: flex; align-items: center; }
 .walk::before { content: ""; position: absolute; left: 0; right: 0; top: 10px; border-top: 4px dashed #cdae7e; }
 .walk span { position: relative; background: #efd9b4; font-size: 11px; color: #a5834f; padding-right: 8px; }
@@ -67,7 +69,7 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 
 /* tickets */
 .tks { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; justify-content: center; min-height: 20px; }
-.z-inbox .tks, .z-repair .tks { flex-direction: column; align-items: flex-start; flex-wrap: nowrap; }
+.z-inbox .tks { flex-direction: column; align-items: flex-start; flex-wrap: nowrap; }
 .tk { display: inline-flex; align-items: stretch; background: #fff; color: var(--ink); border: 3px solid var(--ink); border-radius: 0;
   padding: 0; font: inherit; font-size: 11px; line-height: 1.45; white-space: nowrap; cursor: pointer; flex: none; }
 .tk:hover { background: #fff9c9; }
@@ -104,10 +106,13 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .scr.on { animation: glow .8s steps(2, jump-none) infinite; }
 .paper { width: 16px; height: 20px; background: #fff; border: 3px solid var(--ink); }
 .paper.flip { animation: flip 1.6s steps(3, jump-none) infinite; }
-.walker { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.walker { display: flex; align-items: center; position: relative; }
+/* the PM stays centred over its desk; its words hang to its left, so they cover nothing above */
+.walker .bubble { flex-direction: row; position: absolute; right: 100%; top: 50%; transform: translateY(-50%); }
+.walker .tail { width: 8px; height: 4px; }
 .walker.on { animation: pace 6s steps(12) infinite; }
 .trayrow { flex: none; display: flex; align-items: flex-end; justify-content: center; gap: 8px; min-height: 22px; }
-.desks { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 6px; align-items: center; justify-items: center; }
+.desks { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 6px; align-items: end; align-content: center; justify-items: center; }
 .seat { display: flex; flex-direction: column; align-items: center; gap: 3px; min-width: 0; }
 .sofas { flex: 1; min-height: 0; display: flex; align-items: flex-end; justify-content: center; gap: 12px; padding-bottom: 4px; }
 .sofa, .tea { display: flex; flex-direction: column; align-items: center; }
@@ -125,12 +130,15 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .seat.rv { flex: 1 1 0; }
 .seat.rv .tks { max-width: 230px; }
 .seat.loose { gap: 4px; }
-.crew { display: flex; align-items: flex-end; gap: 10px; min-height: 30px; }
-.tool { display: flex; align-items: flex-end; gap: 6px; }
+.team { display: flex; align-items: flex-end; justify-content: center; gap: 3px; }
+.benches { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px 10px; align-items: end; align-content: center; justify-items: center; }
+.benchrow { display: flex; align-items: flex-end; gap: 4px; }
+.z-repair .desk { width: 64px; height: 22px; }
+.z-repair .trayrow { align-items: center; flex-wrap: wrap; }
+.tool { display: flex; align-items: flex-end; gap: 2px; }
 .tool .spark { color: #e8a12d; visibility: hidden; }
-.tool.on .spr { transform-origin: 50% 90%; animation: swing .8s steps(2, jump-none) infinite; }
-.tool.on .spark { visibility: visible; animation: blink .8s steps(2, jump-none) infinite; }
-.bench { width: 120px; height: 10px; flex: none; background: #c9955e; border: 4px solid var(--ink); box-shadow: 4px 4px 0 rgba(59,47,58,.25); }
+.tool.on .spr { transform-origin: 50% 95%; animation: swing .6s steps(2, jump-none) infinite; }
+.tool.on .spark { visibility: visible; animation: blink .6s steps(2, jump-none) infinite; }
 .shiplist { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 4px; justify-content: center; }
 .shiprow { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .shiprow .note { overflow: hidden; text-overflow: ellipsis; }
@@ -160,7 +168,7 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 @keyframes jig { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
 @keyframes shake { 0%, 100% { transform: translateX(0); } 50% { transform: translateX(3px); } }
 @keyframes flip { 0%, 100% { transform: scaleX(1); } 50% { transform: scaleX(.2); } }
-@keyframes swing { 0%, 100% { transform: rotate(-20deg); } 50% { transform: rotate(20deg); } }
+@keyframes swing { 0%, 100% { transform: rotate(-35deg); } 50% { transform: rotate(40deg); } }   /* the hammer lifts, then strikes */
 @keyframes pass { 0%, 100% { box-shadow: 0 0 0 0 #2f9e58; } 50% { box-shadow: 0 0 0 4px #2f9e58; } }
 @keyframes fail { 0%, 100% { transform: translateX(0); background: #fff; } 50% { transform: translateX(3px); background: #ffd0d6; } }
 @keyframes alarm { 0%, 100% { background: #fff; } 50% { background: #ffd0d6; } }

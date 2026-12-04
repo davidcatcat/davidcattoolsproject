@@ -12,7 +12,7 @@
   var OTHER = "#b9aec0";
   var ZONE = { issues: "inbox", queued: "pm", developing: "dev", testing: "test", reviewing: "review",
     repairing: "repair", merging: "ship", done: "done", blocked: "blocked" };
-  var CAP = { inbox: 5, pm: 4, desk: 2, test: 8, reviewer: 6, loose: 4, repair: 6, ship: 4, blocked: 5 };
+  var CAP = { inbox: 3, pm: 4, desk: 3, crew: 4, test: 8, reviewer: 6, loose: 4, repair: 3, ship: 4, blocked: 5 };
   var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   // ---- helpers -----------------------------------------------------------
@@ -103,7 +103,8 @@
     tray: [["o........o", "o........o", "owwwwwwwwo", "oooooooooo"], { w: "#f1c98f" }],
     truck: [["......oooooo..", "......owwwbbo.", "ooooooowwwbbbo", "occccccwwwwwwo", "occccccwwwwwwo", "oooooooooooooo", ".okko....okko.", "..oo......oo.."],
       { c: "#ffd76b", w: "#ffffff", b: "#8fd3ff", k: "#8b93a6" }],
-    wrench: [["oo...oo", "obo.obo", ".obobo.", "..obo..", "..obo..", "..obo..", "..ooo.."], { b: "#cfd3dc" }]
+    hammer: [[".ooooooo.", "obbbbbbbo", "obbssssso", ".ooohooo.", "...oho...", "...oho...", "...oho...", "...oho...", "...ooo..."],
+      { b: "#cfd3dc", s: "#a4a9b6", h: "#c98f5a" }]
   };
   function art(name, px, cls) { return sprite(ART[name][0], ART[name][1], px || 4, cls); }
   function blob(color, state, px) {
@@ -185,13 +186,33 @@
     wall[key] = { el: n, num: num, body: bodyEl, sig: null };
     return n;
   }
+  function hostNote() {
+    // This Mac: 1-minute load average and how full the home volume is.
+    var load = el("b", "num", "—"), disk = el("b", "num", "—");
+    var loadSub = el("span", "note"), diskSub = el("span", "note");
+    wall.host = { load: load, loadSub: loadSub, disk: disk, diskSub: diskSub };
+    return el("div", "nb nb-host", null, el("div", "ntitle", "Mac 負載", load, loadSub),
+      el("div", "ntitle", "硬碟已用", disk, diskSub));
+  }
+  function level(node, word) { node.className = "num" + (word ? " " + word : ""); }
+  function drawHost(h) {
+    h = h || {};
+    var known = typeof h.load === "number", cores = h.cores > 0 ? h.cores : 0;
+    wall.host.load.textContent = known ? h.load.toFixed(1) : "UNKNOWN";
+    wall.host.loadSub.textContent = cores ? cores + " 核" : "";
+    level(wall.host.load, !known ? "dim" : cores && h.load > cores * 2 ? "" : cores && h.load > cores ? "warn" : "fine");
+    known = typeof h.disk === "number";
+    wall.host.disk.textContent = known ? h.disk + "%" : "UNKNOWN";
+    wall.host.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : "";
+    level(wall.host.disk, !known ? "dim" : h.disk >= 90 ? "" : "fine");
+  }
   function pane() { return el("div", "pane2", null, el("i", "c1"), el("i", "c2")); }
   function build() {
     var sum = el("div", "sum");
     wall.sum = sum;
     wall.clock = el("div", "clock", "--:--");
     var w = el("div", "wall", null, art("books", 5), sum, note("blocked", "阻塞公告板"), note("external", "等外部"),
-      note("late", "同區超過 30 分"), pane(), wall.clock, pane());
+      hostNote(), pane(), wall.clock, pane());
     var top = el("div", "row top", null, zone("inbox", "收件區", "#b9aec0"), zone("pm", "PM 派工台", "#f7785a"),
       zone("dev", "開發區", "#5aa9ff"), zone("rest", "休息區", "#5fcf9a"));
     walk = el("div", "walk", null, el("span", "", "走道：單子換區時從這裡走過去"));
@@ -206,14 +227,13 @@
   // ---- what the board says, sorted into the room ---------------------------
   function sortInto(d) {
     var m = { inbox: [], pm: [], dev: [], test: [], review: [], repair: [], ship: [], blocked: [], external: [],
-      done: [], zoneOf: {}, late: 0, ciRunning: {}, ec2: 0 };
+      done: [], zoneOf: {}, ciRunning: {}, ec2: 0 };
     d.cards.forEach(function (c) {
       var col = c.column === "external" ? c.stage : c.column;
       var z = ZONE[col] || "blocked";
       m.zoneOf[c.id] = z;
       m[z].push(c);
       if (c.column === "external") m.external.push(c);
-      if (c.stuck && z !== "inbox" && z !== "done") m.late++;
       if (c.running === "ec2") m.ec2++;
       if (c.ci && c.pr && z !== "done") Object.keys(c.ci).forEach(function (k) { if (c.ci[k] === "running") m.ciRunning[c.pr] = 1; });
     });
@@ -230,8 +250,9 @@
   }
   function anyRun(list) { return list.some(function (c) { return !!c.running; }); }
 
-  // Where each Developer is: at its desk (it has work in 開發中), at the repair
-  // bench (a repair of its work is running) or on the sofa (nothing running).
+  // Where each Developer is: at its desk (one figure per ticket in 開發中), at
+  // the repair bench (one figure per running repair of its work), or on the
+  // sofa when it has neither.
   function developers(m) {
     var seen = ROUTES.map(function (r) { return r[0]; });
     m.dev.concat(m.repair).forEach(function (c) { if (c.route && seen.indexOf(c.route) < 0) seen.push(c.route); });
@@ -241,8 +262,9 @@
       var title = route;
       ROUTES.forEach(function (r) { if (r[0] === route) title = r[1]; });
       var quota = dev.concat(rep).some(function (c) { return c.quota; });
-      var at = dev.length ? "desk" : anyRun(rep) ? "bench" : "sofa";
-      return { route: route, title: title, color: routeColor(route), dev: dev, rep: rep, at: at, quota: quota,
+      var fixing = rep.filter(function (c) { return !!c.running; });
+      var at = dev.length ? "desk" : fixing.length ? "bench" : "sofa";
+      return { route: route, title: title, color: routeColor(route), dev: dev, rep: rep, fixing: fixing, at: at, quota: quota,
         busy: at === "desk" ? anyRun(dev) : at === "bench" };
     });
   }
@@ -282,15 +304,22 @@
   }
   function drawDev(m, devs) {
     zones.dev.count.textContent = "開發中 " + m.dev.length;
-    fill("dev", devs.map(function (v) { return v.route + ":" + v.at + ":" + v.busy + ":" + sig(v.dev); }).join("/"), function (b) {
+    fill("dev", devs.map(function (v) { return v.route + ":" + v.at + ":" + v.fixing.length + ":" + sig(v.dev); }).join("/"), function (b) {
       var grid = el("div", "desks");
       devs.forEach(function (v) {
         var here = v.at === "desk";
         var scr = el("i", "scr" + (here && v.busy ? " on" : ""));
         if (here) scr.style.background = v.color;
+        // one figure per ticket on the desk, in the tickets' order; it hops while its own run is going
+        var team = el("div", "team");
+        var shown = v.dev.slice(0, CAP.desk), running = v.dev.filter(function (c) { return !!c.running; }).length;
+        shown.forEach(function (c) { team.appendChild(blob(v.color, c.running ? "busy" : "still", shown.length > 2 ? 3 : 4)); });
+        var say = !here ? (v.fixing.length ? "在修復區" : "休息中")
+          : v.dev.length === 1 ? (running ? "開發中" : "等下一步")
+            : running ? "開發中 " + running + "／" + v.dev.length : "等下一步 ×" + v.dev.length;
         var d = el("div", "seat", null, here ? tickets(v.dev, CAP.desk) : el("div", "tks"),
-          el("div", "desk", null, scr), here ? blob(v.color, v.busy ? "busy" : "still", 4) : art("chair", 4),
-          name(v.title, v.color), el("span", "note", here ? (v.busy ? "開發中" : "等下一步") : (v.at === "bench" ? "在修復區" : "休息中")));
+          el("div", "desk", null, scr), here ? team : art("chair", 4),
+          name(v.title, v.color), el("span", "note", say));
         grid.appendChild(d);
       });
       b.appendChild(grid);
@@ -357,14 +386,30 @@
   function drawRepair(m, devs) {
     var hold = m.repair.filter(function (c) { return c.column === "external"; }).length;
     zones.repair.count.textContent = "修復中 " + (m.repair.length - hold) + (hold ? "＋⏳" + hold : "");
-    var here = devs.filter(function (v) { return v.at === "bench"; });
-    var busy = anyRun(m.repair);
-    fill("repair", sig(m.repair) + "/" + here.map(function (v) { return v.route; }).join(","), function (b) {
-      var crew = el("div", "crew");
-      here.forEach(function (v) { crew.appendChild(el("div", "sleeper", null, blob(v.color, "busy", 4), el("span", "nm", v.title))); });
-      crew.appendChild(el("div", "tool" + (busy ? " on" : ""), null, art("wrench", 4), el("span", "spark", "✦")));
-      b.appendChild(el("div", "mid stack", null, crew, el("div", "bench"), tickets(m.repair, CAP.repair)));
-      b.appendChild(el("div", "cap", !m.repair.length ? "沒有單子要修" : busy ? "正在修" : "審查沒過，等下一步來修"));
+    // Four repair desks (2x2), each with a small hammer. Every running repair
+    // takes one desk: its Developer's figure, its ticket, and the hammer strikes.
+    // The same Developer may also have other work at its own desk.
+    var here = [];
+    devs.forEach(function (v) { v.fixing.forEach(function (c) { here.push({ v: v, c: c }); }); });
+    var waiting = m.repair.filter(function (c) { return !c.running; });
+    fill("repair", sig(m.repair) + "/" + here.map(function (x) { return x.v.route; }).join(","), function (b) {
+      var grid = el("div", "benches");
+      for (var i = 0; i < CAP.crew; i++) {
+        var x = here[i];
+        var top = el("div", "tks");
+        if (x) top.appendChild(ticket(x.c));
+        grid.appendChild(el("div", "seat", null, top,
+          el("div", "benchrow", null, el("div", "desk"),
+            el("div", "tool" + (x ? " on" : ""), null, art("hammer", 3), el("span", "spark", "✦"))),
+          x ? blob(x.v.color, "busy", 3) : art("chair", 3),
+          x ? name(x.v.title, x.v.color) : el("span", "note", "空桌")));
+      }
+      b.appendChild(grid);
+      var rest = el("div", "trayrow");
+      if (here.length > CAP.crew) rest.appendChild(el("span", "more", "還有 " + (here.length - CAP.crew) + " 個在修"));
+      if (waiting.length) { rest.appendChild(el("span", "note", "等修：")); rest.appendChild(tickets(waiting, CAP.repair)); }
+      b.appendChild(rest);
+      b.appendChild(el("div", "cap", !m.repair.length ? "沒有單子要修" : here.length ? "正在修 " + here.length + " 張" : "審查沒過，等下一步來修"));
     });
   }
   function drawShip(m, d) {
@@ -410,9 +455,7 @@
     fill("external", parts.join("・"), function (b) {
       b.appendChild(el("span", "note", parts.length ? parts.join("・") + "（單子上有 ⏳）" : "會自己往下走的等待：沒有"));
     });
-    wall.late.num.textContent = m.late;
-    wall.late.el.classList.toggle("clear", !m.late);
-    fill("late", String(m.late > 0), function (b) { b.appendChild(el("span", "note", m.late ? "單子上有 … 記號" : "沒有久留的單子")); });
+    drawHost(d.host);
   }
 
   // ---- motion that follows a real change ----------------------------------
