@@ -63,7 +63,7 @@ class FakeGit:
         if args[:2] == ['cat-file', '-e']:
             sha = args[2].split('^')[0]
             return Proc(0 if sha in self.have else 1)
-        if args == ['fetch', 'origin', 'main']:
+        if args == ['fetch', '--no-auto-gc', 'origin', 'main']:
             if self.fetch_raises:
                 raise OSError('fetch unavailable')
             if not self.fetch_ok:
@@ -128,7 +128,7 @@ class CheckTests(unittest.TestCase):
         result, read = run_check(git)
         self.assertEqual(result['codes'], [merge_import_gate.MAIN_UNAVAILABLE])
         self.assertEqual(len(git.fetches), 1)
-        self.assertEqual(git.fetches[0], ['fetch', 'origin', 'main'])
+        self.assertEqual(git.fetches[0], ['fetch', '--no-auto-gc', 'origin', 'main'])
         read.assert_not_called()
 
     def test_main_missing_then_fetched_proceeds_with_one_fetch(self):
@@ -316,7 +316,7 @@ class WiringTests(unittest.TestCase):
         outcome, _store, _gh, read = merge_once(BEHIND, CLEAN, git)
         self.assertEqual(outcome['step'], 'MERGED')
         self.assertEqual(len(git.fetches), 1)
-        self.assertEqual(git.fetches[0], ['fetch', 'origin', 'main'])
+        self.assertEqual(git.fetches[0], ['fetch', '--no-auto-gc', 'origin', 'main'])
         read.assert_called_once_with(ROOT, MAIN, HEAD)
 
     def test_sources_refusal_is_refused_before_any_claim_or_merge(self):

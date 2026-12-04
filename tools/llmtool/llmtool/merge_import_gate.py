@@ -76,7 +76,7 @@ def _main_refusal(git_runner, root, main_sha):
     """
     if _has_commit(git_runner, root, main_sha):
         return None
-    if _run(git_runner, root, ['fetch', 'origin', 'main']) is None:
+    if _run(git_runner, root, ['fetch', '--no-auto-gc', 'origin', 'main']) is None:
         return _refusal([MAIN_UNAVAILABLE])
     fetched = _run(git_runner, root, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}'])
     if not _hex40(fetched) or not _has_commit(git_runner, root, main_sha):

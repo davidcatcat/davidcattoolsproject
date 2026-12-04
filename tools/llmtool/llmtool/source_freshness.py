@@ -106,7 +106,7 @@ def _fetch_origin_main(repo_root):
     except (ValueError, TypeError):
         return
     env['GIT_TERMINAL_PROMPT'] = '0'
-    argv = ['git', 'fetch', '--quiet', '--no-tags', 'origin', 'main']
+    argv = ['git', 'fetch', '--no-auto-gc', '--quiet', '--no-tags', 'origin', 'main']
     try:
         process = subprocess.Popen(
             argv, cwd=str(repo_root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
