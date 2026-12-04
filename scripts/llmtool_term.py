@@ -21,6 +21,29 @@ Unix socket in a directory only this user can open:
   length, payload. b"d" terminal bytes, b"r" resize ("cols rows", page to
   host), b"x" the shell ended (host to page).
 
+Ending a terminal (#3447). Each shell is the leader of its own session, so
+the processes that belong to a terminal are the processes of that session.
+Closing signals the session's process groups and nothing else:
+
+* the groups it may signal are the shell's own group, and every group seen as
+  the foreground group of the terminal (sampled while the terminal runs and
+  once more when it is closed; a job-controlling shell and the jobs it runs put
+  each job into a group of its own and make it the foreground group). A group
+  is signalled only while it is still in the terminal's session;
+* the shell is the host's own child; the host reaps it itself;
+* nothing scans the process table or the terminal device, and no orphan is
+  adopted. A process that began its own session (setsid) is outside the
+  guarantee: it is neither signalled nor waited for. A process that moved into
+  a group of its own and was never the foreground group is not known to the
+  host either; an interactive shell hangs up its own jobs when it gets SIGHUP;
+* order: SIGHUP and SIGCONT, wait up to TERM_WAIT, then SIGKILL, wait up to
+  KILL_WAIT. Every wait of a close is bounded; a close returns within
+  CLOSE_BOUND whatever the processes do.
+
+The temporary-directory variable is never taken from the process that started
+the host: the host and each shell get a private directory in the state
+directory (mode 0700).
+
 Usage:
     python3 scripts/llmtool_term.py serve     # normally started by the board
     python3 scripts/llmtool_term.py list
@@ -32,6 +55,7 @@ import json
 import os
 import pwd
 import secrets
+import select
 import signal
 import socket
 import socketserver
@@ -51,6 +75,13 @@ MAX_SESSIONS = 16
 TITLE_MAX = 40
 FRAME_MAX = 4 << 20                  # upper bound for one frame either way
 REQUEST_MAX = 4096
+TMP_NAME = "tmp"                     # private temporary directory, inside the state directory
+TERM_WAIT = 2.0                      # seconds to wait after SIGHUP/SIGCONT
+KILL_WAIT = 2.0                      # seconds to wait after SIGKILL
+CLOSE_BOUND = TERM_WAIT + KILL_WAIT + 1.0   # a close returns within this, whatever the processes do
+POLL = 0.02                          # step of every bounded wait
+SAMPLE_EVERY = 0.1                   # how often the foreground group is noted
+PUMP_TICK = 0.25                     # the pump looks at its stop flag at least this often
 
 
 # ---------------------------------------------------------------------------
@@ -100,10 +131,19 @@ def login_shell() -> str:
     return shell if os.path.isabs(shell) and os.access(shell, os.X_OK) else "/bin/sh"
 
 
-def clean_env() -> dict:
+def private_tmp(state_dir: str = STATE_DIR) -> str:
+    """A temporary directory only this user can open, never one of the launcher's."""
+    _private_dir(state_dir)
+    path = os.path.join(state_dir, TMP_NAME)
+    _private_dir(path)
+    return path
+
+
+def clean_env(state_dir: str = STATE_DIR) -> dict:
     """The environment a fresh macOS Terminal window would start from: the
     login shell's own profile builds the rest. Nothing of the process that
-    started the board (an AI session, a drive) is passed on."""
+    started the board (an AI session, a drive) is passed on, the temporary
+    directory included: it is a private one of the state directory."""
     user = pwd.getpwuid(os.getuid())
     env = {
         "HOME": user.pw_dir,
@@ -115,10 +155,8 @@ def clean_env() -> dict:
         "TERM": "xterm-256color",
         "COLORTERM": "truecolor",
         "TERM_PROGRAM": "llmtool-gui",
+        "TMPDIR": private_tmp(state_dir),
     }
-    tmp = os.environ.get("TMPDIR")
-    if tmp and os.path.isdir(tmp):
-        env["TMPDIR"] = tmp      # macOS gives each user a private one
     return env
 
 
@@ -140,6 +178,13 @@ class Session:
         self.attached = False
         self.alive = True
         self.exit_code = None
+        self.stop = False                    # set once the session is over: the pump ends
+        self.closing = False
+        self.ended = threading.Event()       # set when a close has finished
+        self.reaped = False
+        self.reap_lock = threading.Lock()
+        self.fd_lock = threading.Lock()
+        self.group_lock = threading.Lock()
         shell = login_shell()
         argv = argv or ["-" + os.path.basename(shell)]
         program = shell if argv[0].startswith("-") else argv[0]
@@ -147,6 +192,14 @@ class Session:
         cwd = cwd or env.get("HOME") or "/"
         pid, fd = os.forkpty()
         if pid == 0:     # child: the shell
+            # Dispositions the host set (SIGHUP ignored, Python's SIGPIPE) survive
+            # exec; the shell starts with the defaults of a fresh terminal.
+            for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM,
+                        signal.SIGPIPE, signal.SIGXFSZ):
+                try:
+                    signal.signal(sig, signal.SIG_DFL)
+                except (OSError, ValueError):
+                    pass
             try:
                 os.chdir(cwd)
             except OSError:
@@ -156,32 +209,157 @@ class Session:
             finally:
                 os._exit(127)
         self.pid, self.fd = pid, fd
+        self.groups = {pid}                  # process groups of this session that may be signalled
         self.resize(cols, rows)
         threading.Thread(target=self._pump, name=f"term-{self.id}", daemon=True).start()
 
     def resize(self, cols: int, rows: int) -> None:
         cols = max(2, min(int(cols), 1000))
         rows = max(2, min(int(rows), 500))
-        try:
-            fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-        except OSError:
-            pass
+        with self.fd_lock:
+            if self.fd < 0:
+                return
+            try:
+                fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            except OSError:
+                pass
 
     def write(self, data: bytes) -> None:
         view = memoryview(data)
         while view and self.alive:
+            fd = self.fd
+            if fd < 0:
+                return
             try:
-                sent = os.write(self.fd, view)
+                sent = os.write(fd, view)
             except InterruptedError:
                 continue
             except OSError:
                 return
             view = view[sent:]
 
-    def _pump(self) -> None:
-        while True:
+    # -- the session's process groups ------------------------------------
+
+    @staticmethod
+    def _exists(group: int) -> bool:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True        # exists, not ours to signal: still counts as there
+        return True
+
+    def _ours(self, group: int) -> bool:
+        """True while `group` is a process group of this terminal's session.
+
+        A process number is not reused while it names a live group or session,
+        so a group whose leader is gone but which still has members is still
+        the one seen before. A leader that is reaped and whose number is held by
+        another process is a recycled number: never ours."""
+        try:
+            sid = os.getsid(group)
+        except ProcessLookupError:
+            return self._exists(group)
+        except OSError:
+            return False
+        return sid == self.pid and not (group == self.pid and self.reaped)
+
+    def _sample(self) -> int | None:
+        """Note the terminal's foreground group; returns it when it is new."""
+        with self.fd_lock:
+            if self.fd < 0:
+                return None
             try:
-                data = os.read(self.fd, 65536)
+                group = os.tcgetpgrp(self.fd)
+            except OSError:
+                return None
+        with self.group_lock:
+            if group <= 1 or group in self.groups:
+                return None
+        if not self._ours(group):
+            return None
+        with self.group_lock:
+            self.groups.add(group)
+        return group
+
+    def _send(self, group: int, sigs) -> None:
+        if not self._ours(group):
+            with self.group_lock:
+                self.groups.discard(group)
+            return
+        for sig in sigs:
+            try:
+                os.killpg(group, sig)
+            except OSError:
+                pass
+
+    def _reap(self) -> bool:
+        """Collect the shell, the host's own child, without waiting."""
+        with self.reap_lock:
+            if self.reaped:
+                return True
+            try:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+            except ChildProcessError:
+                self.reaped = True
+                return True
+            if pid == 0:
+                return False
+            self.exit_code = os.waitstatus_to_exitcode(status)
+            self.reaped = True
+            return True
+
+    def _wait_gone(self, deadline: float, sigs) -> bool:
+        """Wait, at most until `deadline`, for the session's groups to be gone.
+        A group seen meanwhile gets the same signals. True when none is left."""
+        while True:
+            self._reap()
+            fresh = self._sample()
+            if fresh is not None:
+                self._send(fresh, sigs)
+            with self.group_lock:
+                groups = list(self.groups)
+            live = [g for g in groups if self._ours(g) and self._exists(g)]
+            with self.group_lock:
+                self.groups.difference_update(set(groups) - set(live))
+            if not live:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(POLL)
+
+    def _end_session(self) -> None:
+        self._sample()
+        with self.group_lock:
+            groups = list(self.groups)
+        for group in groups:
+            self._send(group, (signal.SIGHUP,))
+        for group in groups:
+            self._send(group, (signal.SIGCONT,))
+        if self._wait_gone(time.monotonic() + TERM_WAIT, (signal.SIGHUP, signal.SIGCONT)):
+            return
+        with self.group_lock:
+            groups = list(self.groups)
+        for group in groups:
+            self._send(group, (signal.SIGKILL,))
+        self._wait_gone(time.monotonic() + KILL_WAIT, (signal.SIGKILL,))
+
+    def _pump(self) -> None:
+        fd, last = self.fd, 0.0
+        while not self.stop:
+            try:
+                ready, _, _ = select.select([fd], [], [], PUMP_TICK)
+            except (OSError, ValueError):
+                break
+            now = time.monotonic()
+            if now - last >= SAMPLE_EVERY:
+                last = now
+                self._sample()
+            if not ready:
+                continue
+            try:
+                data = os.read(fd, 65536)
             except InterruptedError:
                 continue
             except OSError:
@@ -195,20 +373,21 @@ class Session:
                 clients = list(self.clients)
             for client in clients:
                 client.send(frame(b"d", data))
-        try:
-            _, status = os.waitpid(self.pid, 0)
-            self.exit_code = os.waitstatus_to_exitcode(status)
-        except ChildProcessError:
-            pass
+        # Every slave side is closed, or the session is over: collect the shell
+        # (the host's own child) without ever blocking on it.
+        while not self._reap() and not self.stop:
+            time.sleep(POLL)
         with self.lock:
             self.alive = False
             clients = list(self.clients)
         for client in clients:
             client.send(frame(b"x", str(self.exit_code).encode()))
-        try:
-            os.close(self.fd)
-        except OSError:
-            pass
+        with self.fd_lock:
+            self.fd = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def attach(self, client) -> None:
         """Send the output from before the first attach (the prompt), then every new byte."""
@@ -228,19 +407,19 @@ class Session:
             return not self.clients
 
     def close(self) -> None:
-        if self.alive:
-            try:
-                os.killpg(self.pid, signal.SIGHUP)
-            except OSError:
-                pass
-            threading.Timer(3.0, self._kill).start()
-
-    def _kill(self) -> None:
-        if self.alive:
-            try:
-                os.killpg(self.pid, signal.SIGKILL)
-            except OSError:
-                pass
+        """End the terminal: every process of its session, within CLOSE_BOUND.
+        A second caller waits for the first, also at most CLOSE_BOUND."""
+        with self.group_lock:
+            first = not self.closing
+            self.closing = True
+        if not first:
+            self.ended.wait(CLOSE_BOUND)
+            return
+        try:
+            self._end_session()
+        finally:
+            self.stop = True      # the pump ends even if a process outside the session holds the terminal
+            self.ended.set()
 
     def info(self) -> dict:
         return {"id": self.id, "title": self.title, "created": self.created,
@@ -270,7 +449,8 @@ class Client:
 
 
 class Host:
-    def __init__(self):
+    def __init__(self, state_dir: str = STATE_DIR):
+        self.state_dir = state_dir
         self.lock = threading.Lock()
         self.sessions: dict[str, Session] = {}
         self.order: list[str] = []
@@ -287,6 +467,8 @@ class Host:
                 raise ValueError("TOO_MANY_SESSIONS")
             self.counter += 1
             default = f"終端 {self.counter}"
+        if kw.get("env") is None:
+            kw["env"] = clean_env(self.state_dir)
         session = Session(_title(title, default), cols, rows, **kw)
         with self.lock:
             self.sessions[session.id] = session
@@ -306,12 +488,12 @@ class Host:
 
     def close(self, session_id) -> None:
         session = self.get(session_id)
-        session.close()
         with self.lock:
             self.sessions.pop(session.id, None)
             self.order = [i for i in self.order if i != session.id]
             if not self.sessions:
                 self.empty_since = time.monotonic()
+        session.close()          # bounded by CLOSE_BOUND, outside the host lock
 
     def reap(self, now: float | None = None) -> bool:
         """End sessions no page attached to in time; True when the host may exit."""
@@ -341,6 +523,8 @@ def handle(host: Host, sock: socket.socket) -> None:
         op = request.get("op")
         if op == "list":
             answer = {"ok": True, "sessions": host.list()}
+        elif op == "host":
+            answer = {"ok": True, "pid": os.getpid(), "tmpdir": os.environ.get("TMPDIR")}
         elif op == "new":
             session = host.new(request.get("title"), _int(request.get("cols"), 80),
                                _int(request.get("rows"), 24))
@@ -437,9 +621,13 @@ def serve(state_dir: str = STATE_DIR) -> int:
         os.unlink(path)
     except FileNotFoundError:
         pass
+    # Also a host started by hand: its temporary directory is the private one.
+    os.environ["TMPDIR"] = private_tmp(state_dir)
+    os.environ.pop("TEMP", None)
+    os.environ.pop("TMP", None)
     old = os.umask(0o077)
     try:
-        server = _Server(path, Host())
+        server = _Server(path, Host(state_dir))
     finally:
         os.umask(old)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
@@ -484,7 +672,7 @@ def ensure_host(state_dir: str = STATE_DIR, wait: float = 5.0) -> None:
     subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve", "--state-dir", state_dir],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True,
-                     env=clean_env(), cwd="/")
+                     env=clean_env(state_dir), cwd="/")
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         try:

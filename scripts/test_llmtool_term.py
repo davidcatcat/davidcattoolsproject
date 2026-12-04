@@ -10,12 +10,15 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -172,13 +175,314 @@ class HostTests(unittest.TestCase):
             self.new()
 
     def test_clean_env_passes_nothing_from_the_caller(self):
-        os.environ["LLMTOOL_TERM_LEAK_CHECK"] = "1"
-        self.addCleanup(os.environ.pop, "LLMTOOL_TERM_LEAK_CHECK", None)
-        env = term.clean_env()
+        state, poison = short_tmp(self), short_tmp(self)
+        leak = {"LLMTOOL_TERM_LEAK_CHECK": "1", "TMPDIR": poison, "TEMP": poison, "TMP": poison}
+        with mock.patch.dict(os.environ, leak):
+            env = term.clean_env(state)
         self.assertNotIn("LLMTOOL_TERM_LEAK_CHECK", env)
         self.assertEqual(env["TERM"], "xterm-256color")
+        # The temporary directory is the terminal's own, never the launcher's.
+        self.assertEqual(env["TMPDIR"], os.path.join(state, term.TMP_NAME))
+        self.assertNotEqual(env["TMPDIR"], poison)
         self.assertTrue(set(env) <= {"HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "TERM",
                                      "COLORTERM", "TERM_PROGRAM", "TMPDIR"})
+
+
+# Helper run as the shell of a terminal (and its children). It needs only the
+# interpreter itself: no shell, no PATH, no HOME. Every child reports its pid by
+# writing a file named after its mode into the directory given as argument 1.
+HELPER = r'''
+import os, signal, sys, time
+
+out, modes = sys.argv[1], sys.argv[2:]
+
+
+def note(name):
+    path = os.path.join(out, name)
+    with open(path + ".tmp", "w") as handle:
+        handle.write(str(os.getpid()))
+    os.rename(path + ".tmp", path)
+
+
+def sleep_forever():
+    while True:
+        time.sleep(60)
+
+
+def mark(signum, frame):
+    with open(os.path.join(out, "signalled"), "a") as handle:
+        handle.write(str(signum) + "\n")
+
+
+leader_group = os.getpgrp()
+if "leader-ignore" in modes:
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+for mode in modes:
+    if mode == "leader-ignore" or os.fork() != 0:
+        continue
+    if mode in ("moved", "former"):
+        # what a job-controlling shell does for a job: a group of its own,
+        # made the foreground group of the terminal
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        os.setpgid(0, 0)
+        os.tcsetpgrp(0, os.getpgrp())
+        note(mode)
+        if mode == "former":
+            time.sleep(0.8)
+            os.tcsetpgrp(0, leader_group)
+            note("back")
+    elif mode == "session":
+        os.setsid()
+        for signum in (signal.SIGHUP, signal.SIGTERM, signal.SIGCONT, signal.SIGINT):
+            signal.signal(signum, mark)
+        note(mode)
+    elif mode == "stubborn":
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        note(mode)
+    else:
+        note(mode)
+    sleep_forever()
+note("leader")
+sleep_forever()
+'''
+HELPER_NOTES = ("leader", "plain", "moved", "former", "back", "session", "stubborn")
+
+
+def process_alive(pid: int) -> bool:
+    """True for a running process; a zombie (killed, not yet collected) is gone."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        with open(f"/proc/{pid}/stat") as handle:
+            return handle.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        pass
+    try:
+        done = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
+                              text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    state = done.stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+@unittest.skipUnless(hasattr(os, "forkpty") and hasattr(os, "killpg") and hasattr(os, "tcgetpgrp"),
+                     "needs forkpty, killpg and tcgetpgrp")
+class SessionEndTests(unittest.TestCase):
+    """Real processes: what closing a terminal ends and what it leaves alone (#3447).
+
+    What these tests need from the environment: an interpreter at sys.executable
+    that starts with an empty environment (no PATH, HOME or TMPDIR needed), a
+    writable /tmp (a short path for the helper's pid files), and the ability to
+    open a pseudo-terminal. They need no controlling terminal and no shell. The
+    pid files are written by the helper itself, never by a shell."""
+
+    def setUp(self):
+        self.dir = short_tmp(self)
+        self.script = os.path.join(self.dir, "helper.py")
+        with open(self.script, "w") as handle:
+            handle.write(HELPER)
+        self.sessions = []
+        self.addCleanup(self.cleanup)       # runs before the directory is removed, also on failure
+
+    def cleanup(self):
+        for session in self.sessions:
+            try:
+                session.close()
+            except Exception:       # cleanup must go on
+                pass
+        sessions = {s.pid for s in self.sessions}
+        for name in HELPER_NOTES:
+            try:
+                with open(os.path.join(self.dir, name)) as handle:
+                    pid = int(handle.read())
+            except (OSError, ValueError):
+                continue
+            try:       # only a process this test started: in one of its sessions, or its own
+                if process_alive(pid) and os.getsid(pid) in sessions | {pid}:
+                    os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def spawn(self, *modes):
+        session = term.Session("t", 80, 24, argv=[sys.executable, "-I", self.script, self.dir, *modes],
+                               env={"PATH": "/usr/bin:/bin"}, cwd="/")
+        self.sessions.append(session)
+        for name in ["leader", *[m for m in modes if m != "leader-ignore"]]:
+            self.note(session, name)
+        return session
+
+    def note(self, session, name, timeout=20.0):
+        path = os.path.join(self.dir, name)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                with open(path) as handle:
+                    return int(handle.read())
+            except (OSError, ValueError):
+                time.sleep(0.05)
+        self.fail(f"the helper never reported {name!r}; terminal output "
+                  f"{bytes(session.buffer)[-400:]!r}; alive={session.alive}")
+
+    def timed_close(self, session):
+        """Close with every signal and wait recorded; returns (seconds, calls)."""
+        calls = []
+        real_killpg, real_kill = os.killpg, os.kill
+
+        def killpg(group, sig):
+            calls.append(("killpg", group, sig))
+            return real_killpg(group, sig)
+
+        def kill(pid, sig):
+            calls.append(("kill", pid, sig))
+            return real_kill(pid, sig)
+
+        start = time.monotonic()
+        with mock.patch.object(os, "killpg", killpg), mock.patch.object(os, "kill", kill):
+            session.close()
+        return time.monotonic() - start, calls
+
+    def test_close_ends_the_whole_session_also_a_process_that_moved_group(self):
+        session = self.spawn("plain", "moved")
+        plain, moved = self.note(session, "plain"), self.note(session, "moved")
+        self.assertEqual(os.getpgid(moved), moved)                 # it did move to a group of its own
+        self.assertNotEqual(moved, session.pid)
+        self.assertEqual(os.getsid(moved), session.pid)           # ... inside the terminal's session
+        self.assertEqual(os.tcgetpgrp(session.fd), moved)         # and is the foreground group
+        elapsed, calls = self.timed_close(session)
+        self.assertLess(elapsed, term.CLOSE_BOUND)
+        for pid in (session.pid, plain, moved):
+            self.assertFalse(process_alive(pid), pid)
+        self.assertTrue({c[1] for c in calls} <= {session.pid, moved}, calls)
+        self.assertTrue(any(c[1] == moved for c in calls), calls)
+
+    def test_a_group_seen_as_foreground_earlier_is_still_ended(self):
+        session = self.spawn("former")
+        former = self.note(session, "former")
+        self.note(session, "back")                                 # the foreground group is the shell's again
+        self.assertEqual(os.tcgetpgrp(session.fd), session.pid)
+        self.assertEqual(os.getpgid(former), former)
+        elapsed, _ = self.timed_close(session)
+        self.assertLess(elapsed, term.CLOSE_BOUND)
+        for pid in (session.pid, former):
+            self.assertFalse(process_alive(pid), pid)
+
+    def test_a_process_in_its_own_session_is_neither_signalled_nor_waited_for(self):
+        session = self.spawn("plain", "session")
+        plain, outsider = self.note(session, "plain"), self.note(session, "session")
+        self.assertEqual(os.getsid(outsider), outsider)           # it began its own session
+        elapsed, calls = self.timed_close(session)
+        self.assertLess(elapsed, term.CLOSE_BOUND)
+        self.assertFalse(process_alive(plain))
+        self.assertFalse(process_alive(session.pid))
+        # the only targets are the terminal's own groups; never the outsider, never a bare pid
+        self.assertTrue({c[1] for c in calls} <= {session.pid}, calls)
+        self.assertEqual([c for c in calls if c[0] == "kill"], [])
+        time.sleep(0.5)                                            # a late signal would show now
+        self.assertTrue(process_alive(outsider))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "signalled")))
+        # It still holds the terminal open; the session ends all the same.
+        deadline = time.monotonic() + 5
+        while session.alive and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(session.alive)
+
+    def test_a_process_that_ignores_the_first_signal_does_not_hold_the_close(self):
+        session = self.spawn("stubborn", "leader-ignore")
+        stubborn = self.note(session, "stubborn")
+        elapsed, calls = self.timed_close(session)
+        self.assertLess(elapsed, term.CLOSE_BOUND)
+        self.assertGreaterEqual(elapsed, term.TERM_WAIT * 0.9)     # the hang-up was ignored; the kill ended it
+        self.assertIn(signal.SIGKILL, {c[2] for c in calls})
+        for pid in (session.pid, stubborn):
+            self.assertFalse(process_alive(pid), pid)
+        again = time.monotonic()
+        session.close()                                            # a second close does not start over
+        self.assertLess(time.monotonic() - again, 0.5)
+
+    def test_every_wait_of_a_close_is_bounded(self):
+        session = self.spawn()
+        # A group that never goes away, whatever is sent to it.
+        with mock.patch.object(term, "TERM_WAIT", 0.3), mock.patch.object(term, "KILL_WAIT", 0.3), \
+                mock.patch.object(term.Session, "_exists", staticmethod(lambda group: True)):
+            start = time.monotonic()
+            session.close()
+            elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 0.3 + 0.3 + 0.5)
+        self.assertGreaterEqual(elapsed, 0.5)                      # both waits ran their course
+        self.assertTrue(term.CLOSE_BOUND >= term.TERM_WAIT + term.KILL_WAIT)
+
+
+@unittest.skipUnless(hasattr(os, "forkpty"), "needs forkpty")
+class TerminalTempDirTests(unittest.TestCase):
+    """The host and its shells carry no temporary directory of the launcher's (#3447).
+
+    Needs from the environment: a writable /tmp, a login shell that does not set
+    TMPDIR itself, and a Python that can run the host from sys.executable. No
+    controlling terminal."""
+
+    def setUp(self):
+        self.state = short_tmp(self)
+        self.poison = short_tmp(self)
+        self.addCleanup(self.stop_host)
+
+    def stop_host(self):
+        try:
+            for info in term.request({"op": "list"}, self.state)["sessions"]:
+                term.request({"op": "close", "id": info["id"]}, self.state)
+        except OSError:
+            pass
+        subprocess.run(["pkill", "-f", f"llmtool_term.py serve --state-dir {self.state}"], check=False)
+
+    def private(self, path):
+        info = os.stat(path)
+        self.assertEqual(path, os.path.join(self.state, term.TMP_NAME))
+        self.assertTrue(os.path.isdir(path))
+        self.assertEqual(info.st_uid, os.getuid())
+        self.assertEqual(info.st_mode & 0o077, 0)
+
+    def test_a_running_host_and_its_shell_have_a_private_temporary_directory(self):
+        leak = {"TMPDIR": self.poison, "TEMP": self.poison, "TMP": self.poison}
+        with mock.patch.dict(os.environ, leak):
+            term.ensure_host(self.state)                           # the launcher's environment is the poisoned one
+        answer = term.request({"op": "host"}, self.state)
+        self.assertNotEqual(answer["tmpdir"], self.poison)
+        self.private(answer["tmpdir"])
+        session = term.request({"op": "new", "cols": 80, "rows": 24}, self.state)["session"]
+        sock = term.connect(self.state, 15.0)
+        self.addCleanup(sock.close)
+        sock.sendall(json.dumps({"op": "attach", "id": session["id"], "cols": 80, "rows": 24}).encode() + b"\n")
+        self.assertTrue(json.loads(term.read_line(sock))["ok"])
+        sock.sendall(term.frame(b"d", b"echo ttmp=[$TMPDIR]\n"))
+        expected = f"ttmp=[{os.path.join(self.state, term.TMP_NAME)}]".encode()
+        seen = b""
+        while expected not in seen:                                # the timeout of the socket ends a failure
+            kind, payload = term.read_frame(sock)
+            if kind == b"d":
+                seen += payload
+            elif kind == b"x":
+                break
+        self.assertIn(expected, seen)
+        self.assertNotIn(self.poison.encode(), seen)
+
+    def test_a_shell_of_a_host_without_an_environment_of_its_own_gets_one(self):
+        host = term.Host(self.state)
+        self.addCleanup(lambda: [host.close(i["id"]) for i in host.list()])
+        with mock.patch.dict(os.environ, {"TMPDIR": self.poison}):
+            session = host.new("t", 80, 24, argv=[SH], cwd="/")    # no env given: the host's own
+        page, b = socket.socketpair()
+        self.addCleanup(page.close)
+        self.addCleanup(b.close)
+        threading.Thread(target=term._attached, args=(session, b, host), daemon=True).start()
+        page.sendall(term.frame(b"d", b"echo ttmp=[$TMPDIR]\n"))
+        expected = f"ttmp=[{os.path.join(self.state, term.TMP_NAME)}]".encode()
+        self.assertIn(expected, read_until(page, expected))
 
 
 class ServerTests(unittest.TestCase):
