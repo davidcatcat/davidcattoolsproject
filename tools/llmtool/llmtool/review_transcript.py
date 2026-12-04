@@ -154,6 +154,8 @@ def transcript_usage(session_id, config_dir, reviewer_task):
 
 def claim_usage(claim, *, config_dir=None):
     """Return {'usage': ...} or {'usage_unknown': {'reason': ...}} for a Claude claim, else None."""
+    if type(claim) is not dict:
+        return None
     kind = review_classify.classify_item_kind(claim)
     if (kind == review_classify.UNKNOWN or
             review_classify.classify_item_version(claim) == review_classify.UNKNOWN or

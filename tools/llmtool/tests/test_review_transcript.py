@@ -317,6 +317,10 @@ class _StrSubclass(str):
     pass
 
 
+class _DictSubclass(dict):
+    pass
+
+
 class UnknownClassifiedClaimsTest(unittest.TestCase):
     """#2680 P1-4a: claims review_classify calls unknown are not counted, passed or posted."""
 
@@ -380,6 +384,14 @@ class UnknownClassifiedClaimsTest(unittest.TestCase):
         for label, claim in self._unknown_claims():
             with self.subTest(case=label):
                 self.assertIsNone(review_transcript.claim_usage(claim, config_dir=home))
+
+    def test_claim_usage_ignores_dict_subclass_claim(self):
+        home = self._transcript_dir(verdict())
+        claim = _DictSubclass(
+            version=1, head_sha=HEAD,
+            native_session_id=SESSION, reviewer_task=REVIEWER,
+        )
+        self.assertIsNone(review_transcript.claim_usage(claim, config_dir=home))
 
     def test_unposted_verdict_refuses_unknown_and_ruling_claims_before_reads(self):
         home = self._transcript_dir(verdict())
