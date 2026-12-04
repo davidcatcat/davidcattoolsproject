@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -188,10 +189,12 @@ class HostTests(unittest.TestCase):
         return self.host.new(title, 80, 24, argv=[SH], env={"PATH": "/usr/bin:/bin", "PS1": "$ "},
                              cwd="/")
 
-    def start_from_terminal(self, session, mode="pgroup", orphan=False):
+    def start_from_terminal(self, session, mode="pgroup", orphan=False, unmarked=False):
         pidfile = os.path.join(self.dir, f"pid-{time.time_ns()}")
         command = (f"{shlex.quote(sys.executable)} {shlex.quote(self.helper)} "
                    f"{mode} {shlex.quote(pidfile)}")
+        if unmarked:
+            command = f"env -u {term.TERM_MARKER} {command}"
         if orphan:
             command = f"{shlex.quote(SH)} -c {shlex.quote(command + ' &')}"
         else:
@@ -280,6 +283,16 @@ class HostTests(unittest.TestCase):
         self.assertTrue(wait_gone(pid), "a process in another group survived the close")
 
     @unittest.skipUnless(hasattr(os, "getpgid") and hasattr(os, "getsid"),
+                         "needs POSIX process groups")
+    def test_close_ends_a_process_that_dropped_the_marker(self):
+        session = self.new()
+        pid, _ = self.start_from_terminal(session, "pgroup", unmarked=True)
+        self.addCleanup(kill_quietly, pid)
+        self.assertNotEqual(os.getpgid(pid), session.pid)
+        self.host.close(session.id)
+        self.assertTrue(wait_gone(pid), "a process that dropped the marker survived the close")
+
+    @unittest.skipUnless(hasattr(os, "getpgid") and hasattr(os, "getsid"),
                          "needs POSIX sessions")
     def test_close_ends_an_orphaned_process_in_its_own_session(self):
         session = self.new()
@@ -307,6 +320,31 @@ class HostTests(unittest.TestCase):
         self.assertTrue(wait_gone(pid), "the terminal process survived the later step")
         time.sleep(0.2)
         self.assertIsNone(unrelated.poll(), "an unrelated process was signalled")
+
+    def test_a_pid_reused_between_ending_steps_is_never_signalled(self):
+        session = self.new()
+        session.identities = {100001: "start-old"}
+        session.pids = {100001}
+        first = {100001: (1, "start-old", b"LLMTOOL_TERM_SESSION=" + session.marker.encode())}
+        later = {100001: (1, "start-new", b"OTHER=1")}
+        sent = []
+
+        def record(pid, sig):
+            sent.append((pid, sig))
+
+        with mock.patch.object(term, "_process_table", return_value=first), \
+                mock.patch.object(term, "_start_time", return_value="start-old"), \
+                mock.patch.object(term.os, "kill", side_effect=record), \
+                mock.patch.object(term.os, "pidfd_open", None, create=True):
+            session._signal(signal.SIGHUP)              # first ending step
+        self.assertEqual(sent, [(100001, signal.SIGHUP)])
+        sent.clear()
+        with mock.patch.object(term, "_process_table", return_value=later), \
+                mock.patch.object(term, "_start_time", return_value="start-new"), \
+                mock.patch.object(term.os, "kill", side_effect=record), \
+                mock.patch.object(term.os, "pidfd_open", None, create=True):
+            session._kill()                             # later ending step
+        self.assertEqual(sent, [], "a reused pid was signalled")
 
     def test_clean_env_passes_nothing_from_the_caller(self):
         launcher = short_tmp(self)

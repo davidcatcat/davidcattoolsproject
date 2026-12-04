@@ -141,34 +141,72 @@ def _has_marker(environment, marker: str) -> bool:
     return needle in environment.split()
 
 
+def _proc_stat(pid: int) -> tuple[int, str] | None:
+    """(parent pid, start time) from Linux /proc, or None."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None
+    try:
+        fields = data.rsplit(b")", 1)[1].split()
+        return int(fields[1]), fields[19].decode("ascii", "replace")
+    except (IndexError, ValueError):
+        return None
+
+
+def _start_time(pid: int) -> str | None:
+    """A process identity that changes when its pid is reused."""
+    if os.path.isdir("/proc"):
+        stat = _proc_stat(pid)
+        return stat[1] if stat is not None else None
+    import subprocess
+    try:
+        output = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="],
+                                capture_output=True, text=True, errors="replace",
+                                timeout=5.0)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return " ".join(output.stdout.split()) or None
+
+
 def _process_table() -> dict:
-    """Each process's environment by pid, as far as this platform exposes it."""
+    """Each process's (parent pid, start time, environment) by pid."""
     if os.path.isdir("/proc"):
         table = {}
         for name in os.listdir("/proc"):
             if not name.isdigit():
                 continue
+            pid = int(name)
+            stat = _proc_stat(pid)
+            if stat is None:
+                continue
             try:
-                with open(f"/proc/{name}/environ", "rb") as fh:
-                    table[int(name)] = fh.read()
+                with open(f"/proc/{pid}/environ", "rb") as fh:
+                    environment = fh.read()
             except OSError:
-                pass
+                continue
+            table[pid] = (stat[0], stat[1], environment)
         return table
     import subprocess
     try:
         if sys.platform == "darwin":
-            command = ["ps", "axeww", "-o", "pid=,command="]
+            command = ["ps", "axeww", "-o", "pid=,ppid=,lstart=,command="]
         else:
-            command = ["ps", "eww", "-ax", "-o", "pid=,command="]
+            command = ["ps", "eww", "-ax", "-o", "pid=,ppid=,lstart=,command="]
         output = subprocess.run(command, capture_output=True, text=True, errors="replace",
                                 timeout=5.0)
     except (OSError, subprocess.SubprocessError):
         return {}
     table = {}
     for line in output.stdout.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2 and parts[0].isdigit():
-            table[int(parts[0])] = parts[1]
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        rest = parts[2].split(None, 5)
+        if len(rest) < 6:
+            continue
+        table[int(parts[0])] = (int(parts[1]), " ".join(rest[:5]), rest[5])
     return table
 
 
@@ -192,6 +230,8 @@ class Session:
         self.alive = True
         self.exit_code = None
         self.pids: set[int] = set()
+        self.identities: dict[int, str] = {}
+        self.identity_lock = threading.Lock()
         shell = login_shell()
         argv = argv or ["-" + os.path.basename(shell)]
         program = shell if argv[0].startswith("-") else argv[0]
@@ -209,6 +249,10 @@ class Session:
             finally:
                 os._exit(127)
         self.pid, self.fd = pid, fd
+        start = _start_time(pid)
+        if start is not None:
+            self.identities[pid] = start
+            self.pids.add(pid)
         self.resize(cols, rows)
         threading.Thread(target=self._pump, name=f"term-{self.id}", daemon=True).start()
 
@@ -281,26 +325,88 @@ class Session:
             return not self.clients
 
     def _collect_pids(self, table=None) -> set:
+        """Processes started from this session: marked ones, and descendants of
+        the shell, even those that dropped the marker or changed process group."""
         table = _process_table() if table is None else table
-        return {pid for pid, environment in table.items()
-                if pid != os.getpid() and _has_marker(environment, self.marker)}
+        with self.identity_lock:
+            found = {pid for pid, entry in table.items()
+                     if pid != os.getpid() and _has_marker(entry[2], self.marker)}
+            roots = set(found)
+            for pid, start in self.identities.items():
+                entry = table.get(pid)
+                if entry is not None and entry[1] == start:
+                    roots.add(pid)
+            shell = table.get(self.pid)
+            if shell is not None and self.identities.get(self.pid, shell[1]) == shell[1]:
+                roots.add(self.pid)
+            children: dict = {}
+            for pid, entry in table.items():
+                children.setdefault(entry[0], set()).add(pid)
+            stack = list(roots)
+            seen = set(roots)
+            while stack:
+                parent = stack.pop()
+                for child in children.get(parent, ()):
+                    if child not in seen:
+                        seen.add(child)
+                        stack.append(child)
+            seen.discard(os.getpid())
+            self.pids |= seen
+            for pid in seen:
+                entry = table.get(pid)
+                if entry is not None:
+                    self.identities.setdefault(pid, entry[1])
+            return seen
+
+    def _signal_pid(self, pid: int, start: str, sig: int) -> None:
+        """Signal one process only while it is still the process we found.
+
+        A pid can be reused after the snapshot. A Linux pidfd keeps the found
+        process alive until the signal is sent; elsewhere the start time is
+        checked again just before the signal."""
+        pidfd_open = getattr(os, "pidfd_open", None)
+        pidfd_send = getattr(signal, "pidfd_send_signal", None)
+        fd = None
+        if pidfd_open is not None and pidfd_send is not None:
+            try:
+                fd = pidfd_open(pid)
+            except OSError:
+                fd = None
+        if fd is not None:
+            try:
+                if _start_time(pid) != start:
+                    return
+                try:
+                    pidfd_send(fd, sig)
+                except OSError:
+                    pass
+            finally:
+                os.close(fd)
+            return
+        if _start_time(pid) != start:
+            return
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
 
     def _signal(self, sig: int) -> None:
-        """Signal only processes that still carry this session's marker.
+        """Signal only processes that still are the ones this session started.
 
-        The marker survives a new process group or session and an ended parent,
-        while a pid remembered from the first step is checked again before it
-        is signalled, so a reused pid is never touched."""
+        The marker survives a new process group or session and an ended parent;
+        descendants are also found by parentage, so a child that dropped the
+        marker is still ended. A pid remembered from an earlier step is checked
+        by its start time before it is signalled, so a reused pid is never
+        touched."""
         table = _process_table()
-        self.pids |= self._collect_pids(table)
-        for pid in sorted(self.pids):
-            environment = table.get(pid)
-            if environment is None or not _has_marker(environment, self.marker):
+        self._collect_pids(table)
+        with self.identity_lock:
+            known = list(self.identities.items())
+        for pid, start in sorted(known):
+            entry = table.get(pid)
+            if entry is None or entry[1] != start:
                 continue
-            try:
-                os.kill(pid, sig)
-            except OSError:
-                pass
+            self._signal_pid(pid, start, sig)
 
     def close(self) -> None:
         self._signal(signal.SIGHUP)
