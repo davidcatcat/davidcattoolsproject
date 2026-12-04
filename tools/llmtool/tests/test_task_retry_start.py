@@ -369,6 +369,62 @@ class TaskRetryStartTests(unittest.TestCase):
                 parser.parse_args(['task', 'retry-start', 'a' * 32,
                                    '--executor-task', D6, option, WRITE])
 
+    def test_parser_takes_the_high_debug_binding(self):
+        # #3471: the three arguments of a first delegate's root-cause binding.
+        from llmtool.cli import parser_for_cli
+        ref = 'https://github.com/owner/repo/issues/7#issuecomment-9'
+        args = parser_for_cli().parse_args([
+            'task', 'retry-start', 'a' * 32, '--executor-task', D6,
+            '--high-debug-ref', ref, '--high-debug-task', 'b' * 32,
+            '--high-debug-family', FAMILY])
+        self.assertEqual((args.high_debug_ref, args.high_debug_task, args.high_debug_family),
+                         (ref, 'b' * 32, FAMILY))
+        plain = parser_for_cli().parse_args(
+            ['task', 'retry-start', 'a' * 32, '--executor-task', D6])
+        self.assertEqual((plain.high_debug_ref, plain.high_debug_task,
+                          plain.high_debug_family), (None, None, None))
+
+    def test_retry_hands_the_high_debug_binding_to_the_repair_cap(self):
+        # #3471: a repair Task whose first delegate was admitted through the High
+        # Debug arguments could never be retried: the retry built its delegate
+        # arguments without them, so the cap refused DELEGATE_HIGH_DEBUG_TASK_REQUIRED.
+        ref = 'https://github.com/owner/repo/issues/7#issuecomment-9'
+        for given in ((ref, 'b' * 32, FAMILY), (None, None, None)):
+            with self.subTest(given=given):
+                self.store = GateStore()
+                record = self.started_task()
+                seen = []
+                with patch.object(cli, '_check_delegate_repair_cap',
+                                  side_effect=lambda args, store, *rest: seen.append(args)):
+                    status = cli.run_task_retry_start(
+                        Namespace(task_id=record['task_id'], executor_task=D6,
+                                  pm_session=PM_SESSION, high_debug_ref=given[0],
+                                  high_debug_task=given[1], high_debug_family=given[2]),
+                        store=self.store, route_runner=Route(), d6_unchanged=clean_probe)
+                self.assertEqual(status, 0)
+                self.assertTrue(seen)
+                for args in seen:
+                    self.assertEqual((args.high_debug_ref, args.high_debug_task,
+                                      args.high_debug_family), given)
+                    self.assertEqual(args.task_id, record['task_id'])
+
+    def test_repair_cap_refusal_of_a_retry_writes_nothing(self):
+        # The binding is checked by the unchanged cap: its refusal still stops the retry.
+        record = self.started_task()
+        before = self.store.get(record['task_id'])
+        route = Route()
+        with patch.object(cli, '_check_delegate_repair_cap',
+                          side_effect=LLMToolError('DELEGATE_HIGH_DEBUG_TASK_INVALID')), \
+                self.assertRaises(LLMToolError) as raised:
+            cli.run_task_retry_start(
+                Namespace(task_id=record['task_id'], executor_task=D6, pm_session=PM_SESSION,
+                          high_debug_ref='https://github.com/owner/repo/issues/7#issuecomment-9',
+                          high_debug_task='b' * 32, high_debug_family=FAMILY),
+                store=self.store, route_runner=route, d6_unchanged=clean_probe)
+        self.assertEqual(str(raised.exception), 'DELEGATE_HIGH_DEBUG_TASK_INVALID')
+        self.assertEqual(route.requests, [])
+        self.assertEqual(self.store.get(record['task_id']), before)
+
     def test_cli_requires_fresh_source_then_dispatches_to_handler(self):
         from llmtool.cli import main
         calls = []
