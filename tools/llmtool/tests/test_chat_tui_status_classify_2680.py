@@ -96,8 +96,15 @@ class FormalClaimRecognisedTests(unittest.TestCase):
         self.assertIsNone(chat_tui_status._formal_claim(None))
         self.assertIsNone(chat_tui_status._formal_claim([]))
 
-    def test_non_dict_last_item_gives_no_claim(self):
-        self.assertIsNone(chat_tui_status._formal_claim([_formal(1), 'x']))
+    def test_broken_purpose_claim_is_skipped_as_before(self):
+        """A claim with another purpose (unknown) is skipped, as the old reader
+        skipped every purpose-carrying claim (#2087)."""
+        formal = _formal(1)
+        self.assertIs(chat_tui_status._formal_claim([formal, _broken_ruling(2)]), formal)
+        other = dict(_ruling(2), purpose='dispute_appeal')
+        self.assertIs(chat_tui_status._formal_claim([formal, other]), formal)
+        self.assertIsNone(chat_tui_status._formal_claim(_broken_ruling(2)))
+        self.assertIsNone(chat_tui_status._formal_claim([other]))
 
     def test_reviewer_text_from_recognised_claim(self):
         record = {'review_dispatch_claim': [_formal(1), _ruling(2)]}
@@ -108,56 +115,82 @@ class FormalClaimRecognisedTests(unittest.TestCase):
 
 
 class FormalClaimUnknownTests(unittest.TestCase):
-    """Claims review_classify answers unknown for: no claim is built from them."""
+    """Claims review_classify answers unknown for: skipped, nothing built from them.
 
-    def test_unkinded_claim_at_version_91_gives_no_claim(self):
-        """Old: the version 91 claim was shown. New: no claim."""
-        self.assertIsNone(chat_tui_status._formal_claim([_formal(1), _formal(91)]))
+    The latest recognised formal or security claim before them is the claim;
+    with none, there is no claim.
+    """
+
+    def test_unkinded_claim_at_version_91_is_skipped(self):
+        """Old: the version 91 claim was shown. New: the formal claim before it;
+        alone, no claim."""
+        formal = _formal(1)
+        self.assertIs(chat_tui_status._formal_claim([formal, _formal(91)]), formal)
         self.assertIsNone(chat_tui_status._formal_claim(_formal(91)))
 
-    def test_unrecognised_review_kind_gives_no_claim(self):
-        """Old: the claim with review_kind 'other' was shown. New: no claim."""
-        self.assertIsNone(chat_tui_status._formal_claim(
-            [_formal(1), _formal(2, review_kind='other')]))
+    def test_unrecognised_review_kind_is_skipped(self):
+        """Old: the claim with review_kind 'other' was shown. New: the formal
+        claim before it; alone, no claim."""
+        formal = _formal(1)
+        other = _formal(2, review_kind='other')
+        self.assertIs(chat_tui_status._formal_claim([formal, other]), formal)
+        self.assertIsNone(chat_tui_status._formal_claim([other]))
 
-    def test_missing_or_non_int_version_gives_no_claim(self):
-        """Old: the claim was shown. New: no claim."""
+    def test_missing_or_non_int_version_is_skipped(self):
+        """Old: the claim was shown. New: the formal claim before it."""
+        formal = _formal(1)
         missing = _formal(1)
         del missing['version']
-        self.assertIsNone(chat_tui_status._formal_claim([_formal(1), missing]))
-        self.assertIsNone(chat_tui_status._formal_claim([_formal(1), _formal('2')]))
-        self.assertIsNone(chat_tui_status._formal_claim([_formal(1), _formal(True)]))
+        self.assertIs(chat_tui_status._formal_claim([formal, missing]), formal)
+        self.assertIs(chat_tui_status._formal_claim([formal, _formal('2')]), formal)
+        self.assertIs(chat_tui_status._formal_claim([formal, _formal(True)]), formal)
+        self.assertIsNone(chat_tui_status._formal_claim([missing]))
 
-    def test_formal_kind_with_version_out_of_range_gives_no_claim(self):
-        """Old: the claim was shown. New: no claim (no version is returned)."""
-        self.assertIsNone(chat_tui_status._formal_claim(
-            [_formal(1), _formal(0, review_kind='formal')]))
+    def test_formal_kind_with_version_out_of_range_is_skipped(self):
+        """Old: the claim was shown. New: the formal claim before it (no version
+        is returned for the out-of-range claim)."""
+        formal = _formal(1)
+        self.assertIs(chat_tui_status._formal_claim(
+            [formal, _formal(0, review_kind='formal')]), formal)
 
-    def test_broken_purpose_claim_last_gives_no_claim(self):
-        """Old: the purpose-carrying claim was dropped and the formal claim
-        before it was shown. New: it is unknown, stays last, and no claim is shown."""
-        self.assertIsNone(chat_tui_status._formal_claim([_formal(1), _broken_ruling(2)]))
-        self.assertIsNone(chat_tui_status._formal_claim(_broken_ruling(2)))
+    def test_non_dict_last_item_is_skipped(self):
+        """Old: a non-dict last item gave no claim. New: the formal claim before it."""
+        formal = _formal(1)
+        self.assertIs(chat_tui_status._formal_claim([formal, 'x']), formal)
+        self.assertIsNone(chat_tui_status._formal_claim(['x']))
 
     def test_reviewer_text_for_unknown_last_claim(self):
-        """Old: 'task reviewer-task-91, claim DISPATCHED'. New: NOT_AVAILABLE."""
+        """Old: 'task reviewer-task-91, claim DISPATCHED'.
+        New: 'task reviewer-task-1, claim DISPATCHED' (the formal claim before it);
+        with only the unknown claim, NOT_AVAILABLE."""
         record = {'review_dispatch_claim': [_formal(1), _formal(91)]}
-        self.assertEqual(chat_tui_status.reviewer(record), (NOT_AVAILABLE, NOT_AVAILABLE))
+        self.assertEqual(
+            chat_tui_status.reviewer(record),
+            ('task reviewer-task-1, claim DISPATCHED',
+             NOT_AVAILABLE + ' (no review receipt recorded)'))
+        alone = {'review_dispatch_claim': [_formal(91)]}
+        self.assertEqual(chat_tui_status.reviewer(alone), (NOT_AVAILABLE, NOT_AVAILABLE))
 
     def test_background_started_at(self):
         """WAITING_REVIEW item: started_at comes only from a recognised claim.
 
-        Old for the unknown last claim: its claimed_at. New: None.
+        Old for an unknown last claim: its claimed_at. New: the claimed_at of
+        the formal claim before it; with only the unknown claim, None.
         """
         base = {'task_id': 'task-1', 'updated_at': '2026-12-05T00:00:00Z',
                 'developer': {'state': 'DEVELOPER_RESPONDED'},
                 'completion': {'state': 'WAITING_REVIEW'}}
+        later = _formal(91, claimed_at='2026-12-03T00:00:00Z')
         known = dict(base, review_dispatch_claim=[_formal(1), _ruling(2)])
-        unknown = dict(base, review_dispatch_claim=[_formal(1), _formal(91)])
+        unknown = dict(base, review_dispatch_claim=[_formal(1), later])
+        alone = dict(base, review_dispatch_claim=[later])
         [item] = chat_tui_status.background_items([known])
         self.assertEqual(item['state'], 'WAITING_REVIEW')
         self.assertEqual(item['started_at'], '2026-12-01T00:00:00Z')
         [item] = chat_tui_status.background_items([unknown])
+        self.assertEqual(item['state'], 'WAITING_REVIEW')
+        self.assertEqual(item['started_at'], '2026-12-01T00:00:00Z')
+        [item] = chat_tui_status.background_items([alone])
         self.assertEqual(item['state'], 'WAITING_REVIEW')
         self.assertIsNone(item['started_at'])
 

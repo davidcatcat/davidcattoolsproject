@@ -82,24 +82,22 @@ def _review_version(item):
 
 
 def _formal_claim(claims):
-    """Latest review claim of review_dispatch_claim (ruling claims removed).
+    """Latest formal or security review claim of review_dispatch_claim.
 
-    Kinds come from review_classify (#2680). Ruling claims are dropped; the
-    last remaining item is shown only when review_classify recognises it as a
-    formal or security claim with a version. Any other last item (not a dict,
-    or a claim review_classify answers unknown for) yields no claim at all, as
-    does a list of only ruling claims or a single ruling-claim dict.
+    Kinds and versions come from review_classify (#2680). Only items it
+    recognises as a formal or security claim with a version it returns are
+    kept; every other item (a ruling claim, a claim it answers unknown for,
+    such as one with any other purpose, or a non-dict) is skipped and nothing
+    is built from it. The last kept item is the claim; with none kept (no
+    claim, only ruling claims, a single ruling-claim dict) there is no claim.
     """
     if claims is None:
         return None
     if type(claims) is dict:
         claims = [claims]
     claims = [claim for claim in claims
-              if review_classify.classify_item_kind(claim) != review_classify.KIND_RULING]
-    latest = _latest(claims)
-    if _review_version(latest) == review_classify.UNKNOWN:
-        return None
-    return latest
+              if _review_version(claim) != review_classify.UNKNOWN]
+    return _latest(claims)
 
 
 def _review_handoff(record):
