@@ -242,7 +242,7 @@ These read claims only to show or schedule. They never grant authority.
 | `chat_tui_events._other_events` | A `purpose` key gives a `DISPUTE` row; every other claim gives a `REVIEW` row | none | Treats S and X as formal (shows only) | NOT fail-closed (display) |
 | `task_status._summary` | Classified by `review_classify`: drops `ruling` items; requires `formal` with valid version on the chosen item | Event outcome classified by `review_classify` (`PLACE_EVENT_OUTCOME`); `REVIEW_FAIL` copied; `PASS` only from the completion evidence `formal_review_state` equal to `ACCEPTED` | A non-dict, `security`, or `unknown` last item or invalid version gives UNKNOWN | migrated |
 | `board_check_part2._claims`, `_pr_number` | Every claim, rulings included, last claim's `pr` | none | Skips non-dicts | NOT fail-closed (monitor) |
-| `board_check_part3._classify_task` (the `RECORD_REVIEW_RESULT` branch) and its call of `task_advance._review_outcomes` | Drops claims with a `purpose` key; no kind test; the highest version | Claim state only | S and X are treated as formal | NOT fail-closed (monitor) |
+| `board_check_part3._classify_task` (the `RECORD_REVIEW_RESULT` branch) and its call of `task_advance._review_outcomes` | Classified by `review_classify`: claims at the PR and head that are `formal` or `security` with a version `classify_item_version` returns; `ruling` items are dropped; the highest such version. The call of `task_advance._review_outcomes` is that reader's own row (section 4.3) | Claim state only | A claim `review_classify` answers `unknown` for (kind or version) is skipped and builds no result | migrated |
 | `active_pm_inbox._review_claims`, `_review_digest`, `_terminal_bindings`, `_terminal_event_answered`, `_terminal_summary` | Every claim dict, rulings included; an UNKNOWN claim raises a terminal event unless a higher formal claim exists. `_review_digest` takes the claim version from `review_classify.classify_item_version`; a claim it answers `unknown` for hashes the constant `unknown`, never its own version | Claim state only (UNKNOWN, DISPATCHED, COMPLETED) | A ruling claim, or a claim of `unknown` kind or version, in UNKNOWN also raises the event (fail-closed direction) | migrated |
 | `active_pm_inbox._higher_formal_claim` | Classified by `review_classify`: the claim needs a known version; another claim counts only when it is `formal` with a known version | none | A claim with an `unknown` version has no higher claim; an `unknown` other claim is skipped | migrated |
 | `github_events.poll` | Every claim, rulings included, for `pr` and `head_sha` only | none (Owner comment markers are stored as text) | Treats every kind as a binding | NOT fail-closed (binding only) |
@@ -491,7 +491,6 @@ in section 12.
 
 | Module | Function | Section 4 row |
 | --- | --- | --- |
-| `board_check_part3` | `_classify_task` | 4.7 `board_check_part3._classify_task` |
 | `chat_tui_events` | `_dispute_entry_state` | none (not named in section 4; it reads the claim `version` to find the dispute entry the claim arbitrates) |
 | `chat_tui_events` | `_other_events` | 4.7 `chat_tui_events._other_events` |
 | `chat_tui_status` | `_formal_claim` | 4.7 `chat_tui_status._formal_claim` |
