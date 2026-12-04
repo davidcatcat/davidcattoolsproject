@@ -1,0 +1,404 @@
+{
+  "schema_version": 1,
+  "unknown_marker": "UNKNOWN",
+  "sections": {
+    "top_level": {
+      "schema_version": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "loading": {
+        "shapes": ["boolean"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "generated_at": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
+      "now": {
+        "shapes": ["number"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
+      "interval": {
+        "shapes": ["number"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
+      "active_hours": {
+        "shapes": ["number"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
+      "done_hours": {
+        "shapes": ["number"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
+      "columns": {
+        "shapes": ["array"],
+        "nullable": false,
+        "unknown": false
+      },
+      "counts": {
+        "shapes": ["object"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
+      "problems": {
+        "shapes": ["array"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
+      "pm": {
+        "shapes": ["object"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
+      "host": {
+        "shapes": ["object"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
+      "stats": {
+        "shapes": ["object"],
+        "nullable": true,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
+      "issues_open": {
+        "shapes": ["integer"],
+        "nullable": true,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
+      "cards": {
+        "shapes": ["array"],
+        "nullable": false,
+        "unknown": false
+      }
+    },
+    "card": {
+      "id": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "short": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "root": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "lead": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "kind": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "column": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "stage": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "step": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true
+      },
+      "step_text": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "wait": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "blocked": {
+        "shapes": ["boolean"],
+        "nullable": false,
+        "unknown": false
+      },
+      "title": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true
+      },
+      "goal": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "issue": {
+        "shapes": ["integer"],
+        "nullable": true,
+        "unknown": false
+      },
+      "pr": {
+        "shapes": ["integer"],
+        "nullable": true,
+        "unknown": false
+      },
+      "route": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true
+      },
+      "model": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true
+      },
+      "quota": {
+        "shapes": ["boolean"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "ec2_unsent": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true,
+        "optional": true
+      },
+      "review_by": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true,
+        "optional": true
+      },
+      "review_version": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "debugs": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "repairs": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "verdict": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "project": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true
+      },
+      "line": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true
+      },
+      "started": {
+        "shapes": ["number"],
+        "nullable": true,
+        "unknown": false
+      },
+      "work_seconds": {
+        "shapes": ["number"],
+        "nullable": true,
+        "unknown": false
+      },
+      "dev_seconds": {
+        "shapes": ["integer"],
+        "nullable": true,
+        "unknown": false
+      },
+      "last": {
+        "shapes": ["number"],
+        "nullable": true,
+        "unknown": false
+      },
+      "waiting_seconds": {
+        "shapes": ["number"],
+        "nullable": true,
+        "unknown": false
+      },
+      "running": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "tasks": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "events": {
+        "shapes": ["array"],
+        "nullable": false,
+        "unknown": false
+      },
+      "duplicate": {
+        "shapes": ["boolean"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "ci": {
+        "shapes": ["object"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "resend": {
+        "shapes": ["boolean"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "ready": {
+        "shapes": ["boolean"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "merged_open": {
+        "shapes": ["boolean"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "merged_part": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "column_seconds": {
+        "shapes": ["number"],
+        "nullable": false,
+        "unknown": false
+      },
+      "since_known": {
+        "shapes": ["boolean"],
+        "nullable": false,
+        "unknown": false
+      },
+      "stuck": {
+        "shapes": ["boolean"],
+        "nullable": false,
+        "unknown": false
+      }
+    },
+    "event": {
+      "at": {
+        "shapes": ["number"],
+        "nullable": false,
+        "unknown": false
+      },
+      "kind": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "text": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      }
+    },
+    "ci": {
+      "linux": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "mac": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "docs": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "all": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true,
+        "optional": true
+      }
+    },
+    "stats_row": {
+      "day": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "opened": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "closed": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "merged": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      }
+    }
+  }
+}
