@@ -84,8 +84,13 @@ class LineageDelegateIntegrationTests(unittest.TestCase):
     def record_pm(self, continues=None):
         """Create a Task the way task record-pm does, under the continues lock."""
         task_id = new_id()
-        response = json.dumps({'schema_version': 1, 'summary': 'Fixture response.',
-                               'developer_assignment': ASSIGNMENT})
+        # The real record-pm response: exactly schema_version, summary and a
+        # developer_assignment of exactly route, risk, goal and acceptance. The
+        # stored pm_assignment adds schema_version; the response's does not.
+        response = json.dumps({
+            'schema_version': 1, 'summary': 'Fixture response.',
+            'developer_assignment': {key: value for key, value in ASSIGNMENT.items()
+                                     if key != 'schema_version'}})
 
         def create():
             task_submission_cli._record_pm_create(
