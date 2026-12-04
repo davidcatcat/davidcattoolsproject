@@ -640,8 +640,9 @@
   function isNum(v) { return typeof v === "number" && isFinite(v); }
   function validCard(c) {
     return isObj(c) && typeof c.id === "string" && !!c.id &&
-      typeof c.column === "string" && !!c.column &&
-      (c.column !== "external" || (typeof c.stage === "string" && !!c.stage && !!ZONE[c.stage])) &&
+      typeof c.column === "string" &&
+      (c.column === "external" || Object.prototype.hasOwnProperty.call(ZONE, c.column)) &&
+      (c.column !== "external" || (typeof c.stage === "string" && Object.prototype.hasOwnProperty.call(ZONE, c.stage))) &&
       (c.short == null || typeof c.short === "string") &&
       (c.pr == null || isNum(c.pr)) &&
       (c.issue == null || isNum(c.issue)) &&

@@ -521,14 +521,24 @@
   var foot = document.getElementById("foot");
   function isObj(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
   function isNum(v) { return typeof v === "number" && isFinite(v); }
+  var EXPECTED_COLS = ["issues", "queued", "developing", "testing", "reviewing", "repairing", "merging", "done"];
   function validColumns(list) {
-    return Array.isArray(list) && list.length > 0 && list.every(function (c) {
-      return isObj(c) && typeof c.key === "string" && !!c.key && typeof c.title === "string" && !!c.title;
-    });
+    if (!Array.isArray(list) || list.length !== EXPECTED_COLS.length) return false;
+    var seen = {};
+    if (!list.every(function (c) {
+      if (!isObj(c) || typeof c.key !== "string" || !c.key || typeof c.title !== "string" || !c.title ||
+          Object.prototype.hasOwnProperty.call(seen, c.key)) return false;
+      seen[c.key] = true;
+      return true;
+    })) return false;
+    return EXPECTED_COLS.every(function (k) { return Object.prototype.hasOwnProperty.call(seen, k); });
   }
   function validCard(c) {
     return isObj(c) && typeof c.id === "string" && !!c.id &&
-      typeof c.column === "string" && !!c.column &&
+      typeof c.column === "string" &&
+      (c.column === "blocked" || c.column === "external" || EXPECTED_COLS.indexOf(c.column) >= 0) &&
+      (c.column !== "external" || (typeof c.stage === "string" &&
+        (c.stage === "blocked" || EXPECTED_COLS.indexOf(c.stage) >= 0))) &&
       (c.title == null || typeof c.title === "string") &&
       (c.route == null || typeof c.route === "string") &&
       (c.project == null || typeof c.project === "string") &&

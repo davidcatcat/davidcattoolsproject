@@ -150,7 +150,7 @@
     var known = isNum(value);
     ui[key].big.textContent = known ? value : UNKNOWN;
     ui[key].big.className = "big" + (known ? (cls ? " " + cls : "") : " dim");
-    ui[key].note.textContent = note || "";
+    ui[key].note.textContent = note || UNKNOWN;
   }
   function level(node, word) { node.className = "num" + (word ? " " + word : ""); }
   function drawWall(d, days) {
@@ -169,15 +169,15 @@
     var y = days.length > 1 ? days[days.length - 2] : null;
     var parts = [];
     parts.push(y ? "昨天合併 " + y.merged + " 個 PR、關掉 " + y.closed + " 張 Issue" : "GitHub 每日統計 " + UNKNOWN);
-    if (isNum(d.issues_open)) parts.push("開著的 Issue 剩 " + d.issues_open + " 張");
+    parts.push(isNum(d.issues_open) ? "開著的 Issue 剩 " + d.issues_open + " 張" : "開著的 Issue " + UNKNOWN);
     var blocked = isNum(d.counts.blocked) ? d.counts.blocked : null;
     var text = parts.join("，") + "；" + (blocked === null ? "阻塞 " + UNKNOWN : blocked ? "有 " + blocked + " 件阻塞" : "沒有阻塞") + "。";
     if (ui.motto.textContent !== text) ui.motto.textContent = text;
   }
   function drawFrames(d, days) {
     var n = days.length, y = n > 1 ? days[n - 2] : null, before = n > 2 ? days[n - 3] : null;
-    setBig("merged", y ? y.merged : null, "", before ? "前一天 " + before.merged : "");
-    setBig("issues", d.issues_open, "", y ? "昨天新開 " + y.opened + "、關掉 " + y.closed : "");
+    setBig("merged", y ? y.merged : null, "", before ? "前一天 " + before.merged : "前一天 " + UNKNOWN);
+    setBig("issues", d.issues_open, "", y ? "昨天新開 " + y.opened + "、關掉 " + y.closed : "昨天 " + UNKNOWN);
     setBig("prs", d.stats ? d.stats.open_prs : null, "", "GitHub 上還沒合併的");
     setBig("done", d.counts.done, "", "最近 " + d.done_hours + " 小時，白板的「已完成」");
     setBig("blocked", d.counts.blocked, d.counts.blocked ? "bad" : "fine", !isNum(d.counts.blocked) ? UNKNOWN : d.counts.blocked ? "要 PM 處理" : "沒有卡住的工作");
@@ -333,9 +333,10 @@
   var lastOk = 0;
   function isObj(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
   function isNum(v) { return typeof v === "number" && isFinite(v); }
+  var VALID_COLS = { issues: 1, queued: 1, developing: 1, testing: 1, reviewing: 1, repairing: 1, merging: 1, done: 1, blocked: 1, external: 1 };
   function validCard(c) {
     return isObj(c) && typeof c.id === "string" && !!c.id &&
-      typeof c.column === "string" && !!c.column &&
+      typeof c.column === "string" && Object.prototype.hasOwnProperty.call(VALID_COLS, c.column) &&
       (c.short == null || typeof c.short === "string") &&
       (c.pr == null || isNum(c.pr)) &&
       (c.issue == null || isNum(c.issue)) &&
