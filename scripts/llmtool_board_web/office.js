@@ -206,6 +206,30 @@
     wall.host.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : "";
     level(wall.host.disk, !known ? "dim" : h.disk >= 90 ? "" : "fine");
   }
+
+  // ---- one fixed canvas, scaled to the window ---------------------------------
+  // The room is laid out once at DESIGN_W x DESIGN_H and the whole of it is
+  // scaled to fit, so nothing inside ever reflows or overlaps on another screen.
+  // Below MIN_SCALE it stops shrinking and the page scrolls instead.
+  var DESIGN_W = 1560, DESIGN_H = 860, MIN_SCALE = 0.6, MAX_SCALE = 3;
+  var scale = 1, stage = null, room = null;
+  function fit() {
+    if (!stage) return;
+    var w = office.clientWidth - 28, h = office.clientHeight - 22;
+    if (w <= 0 || h <= 0) return;
+    scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, w / DESIGN_W, h / DESIGN_H));
+    room.style.transform = "scale(" + scale + ")";
+    stage.style.width = Math.floor(DESIGN_W * scale) + "px";
+    stage.style.height = Math.floor(DESIGN_H * scale) + "px";
+  }
+  function mount(node) {
+    room = node;
+    stage = el("div", "stage", null, room);
+    office.appendChild(stage);
+    fit();
+    window.addEventListener("resize", fit);
+    if (window.ResizeObserver) new ResizeObserver(fit).observe(office);
+  }
   function pane() { return el("div", "pane2", null, el("i", "c1"), el("i", "c2")); }
   function build() {
     var sum = el("div", "sum");
@@ -218,7 +242,7 @@
     walk = el("div", "walk", null, el("span", "", "走道：單子換區時從這裡走過去"));
     var bottom = el("div", "row bottom", null, zone("test", "測試機房", "#5bbfb5"), zone("review", "審查區", "#8a6bff"),
       zone("repair", "修復區", "#e8a12d"), zone("ship", "出貨口", "#55c27a"));
-    office.appendChild(el("div", "room", null, w, el("div", "floor", null, top, walk, bottom)));
+    mount(el("div", "room", null, w, el("div", "floor", null, top, walk, bottom)));
     deco("inbox", "plant", "br up"); deco("pm", "cabinet", "bl"); deco("dev", "printer", "tr");
     deco("rest", "cooler", "tr"); deco("rest", "tall", "br"); deco("review", "books", "tr", 4);
     deco("review", "lamp", "bl");
@@ -486,6 +510,8 @@
     if (!to.width) { if (then) then(); return; }
     var ghost = ticket(c, "ghost");
     ghost.style.left = from.left + "px"; ghost.style.top = from.top + "px";
+    ghost.style.transformOrigin = "0 0";
+    var zoom = " scale(" + scale + ")";   // the flying copy is as large as the tickets in the scaled room
     document.body.appendChild(ghost);
     var isTicket = target.classList.contains("tk");
     if (isTicket) target.classList.add("landing");
@@ -493,10 +519,10 @@
     var wy = lane.top + 2 - from.top, dx = to.left - from.left, dy = to.top - from.top;
     flights++;
     var anim = ghost.animate([
-      { transform: "translate(0,0)" },
-      { transform: "translate(0," + wy + "px)", offset: 0.22 },
-      { transform: "translate(" + dx + "px," + wy + "px)", offset: 0.78 },
-      { transform: "translate(" + dx + "px," + dy + "px)" }
+      { transform: "translate(0,0)" + zoom },
+      { transform: "translate(0," + wy + "px)" + zoom, offset: 0.22 },
+      { transform: "translate(" + dx + "px," + wy + "px)" + zoom, offset: 0.78 },
+      { transform: "translate(" + dx + "px," + dy + "px)" + zoom }
     ], { duration: 1800, easing: "steps(30, end)" });
     var landed = false;
     function land() {

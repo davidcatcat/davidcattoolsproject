@@ -88,6 +88,30 @@
     z.body.textContent = "";
     make(z.body);
   }
+
+  // ---- one fixed canvas, scaled to the window ---------------------------------
+  // The room is laid out once at DESIGN_W x DESIGN_H and the whole of it is
+  // scaled to fit, so nothing inside ever reflows or overlaps on another screen.
+  // Below MIN_SCALE it stops shrinking and the page scrolls instead.
+  var DESIGN_W = 1560, DESIGN_H = 860, MIN_SCALE = 0.6, MAX_SCALE = 3;
+  var scale = 1, stage = null, room = null;
+  function fit() {
+    if (!stage) return;
+    var w = home.clientWidth - 28, h = home.clientHeight - 22;
+    if (w <= 0 || h <= 0) return;
+    scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, w / DESIGN_W, h / DESIGN_H));
+    room.style.transform = "scale(" + scale + ")";
+    stage.style.width = Math.floor(DESIGN_W * scale) + "px";
+    stage.style.height = Math.floor(DESIGN_H * scale) + "px";
+  }
+  function mount(node) {
+    room = node;
+    stage = el("div", "stage", null, room);
+    home.appendChild(stage);
+    fit();
+    window.addEventListener("resize", fit);
+    if (window.ResizeObserver) new ResizeObserver(fit).observe(home);
+  }
   function pane() { return el("div", "pane2", null, el("i", "c1"), el("i", "c2")); }
   function frame(key, text) {
     var big = el("span", "big", "—"), note = el("span", "note", "");
@@ -109,7 +133,7 @@
     var mid = el("div", "row hmid", null, zone("prog", "進度架", "#5aa9ff"), zone("stats", "統計角", "#8a6bff"),
       zone("notice", "公告欄", "#e8a12d"));
     var low = el("div", "row hlow", null, zone("duty", "值班表", "#5fcf9a"), zone("doors", "走去別間", "#b9aec0"));
-    home.appendChild(el("div", "room", null, wall, el("div", "floor", null, frames, mid, low)));
+    mount(el("div", "room", null, wall, el("div", "floor", null, frames, mid, low)));
     zones.doors.count.textContent = "3 扇門";
     var doors = el("div", "doors");
     [["office", "辦公室", "d-office", "看誰在做什麼"], ["./", "任務白板", "d-board", "看每張單子"],
@@ -202,7 +226,7 @@
       var colEl = el("div", "pcol");
       keys.forEach(function (k) {
         var bar = el("i");
-        bar.style.height = Math.round(r[k] / max * 78) + "%";   // of the plot; the rest holds the number
+        bar.style.height = Math.round(r[k] / max * 74) + "px";
         colEl.appendChild(el("div", "pbar " + k, null, el("span", "", r[k]), bar));
       });
       p.appendChild(colEl);
