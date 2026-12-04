@@ -798,6 +798,7 @@ class ServerTests(unittest.TestCase):
         status, kind, body = self.get(f"/{t}/home")
         self.assertEqual(status, 200)
         self.assertIn(b'src="home.js"', body)
+        self.assertIn(b'id="full"', body)
         self.assertNotIn(b"style=", body)
         self.assertIn("javascript", self.get(f"/{t}/home.js")[1])
         self.assertIn("css", self.get(f"/{t}/home.css")[1])
