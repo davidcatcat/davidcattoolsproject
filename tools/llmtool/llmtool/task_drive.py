@@ -15,6 +15,17 @@ _WAITING_STEPS = {'WAITING_CI', 'WAITING_EXECUTOR', 'WAITING_REPAIR',
                   # #3273: another poster holds a Codex/AGY verdict post; wait for it
                   # or for its stale takeover instead of handing back to the PM.
                   task_advance.VERDICT_POST_WAIT_STEP}
+# #3490, #3494: completion refusals emitted on WAITING_EXECUTOR that no later
+# poll can change. Each entry names the completion's own code and why polling
+# cannot resolve it.
+_PERMANENT_EXECUTOR_CODES = {
+    'DEVELOPER_ARTIFACT_CHAIN_INVALID': (
+        'the persisted repair artifact chain failed verification; '
+        'no later poll can change the Task or D6 chain'),
+    'TEST_FAILED': (
+        'LOCAL-policy completion tests failed at this head; '
+        'polling only re-runs the same tests on the Mac, so a by-hand advance is the retry'),
+}
 _UNKNOWN = {
     'UNKNOWN', 'OUTCOME_UNKNOWN', 'REVIEW_OUTCOME_UNKNOWN',
     'REPAIR_OUTCOME_UNKNOWN', 'MERGE_OUTCOME_UNKNOWN',
@@ -187,8 +198,12 @@ def drive(*, task_id, store=None, merge=False, max_steps=100, poll_seconds=5,
             pause(next_pause)
             next_pause = min(next_pause * 2, max_pause)
             continue
+        permanent_executor_stop = (
+            step == 'WAITING_EXECUTOR' and
+            any(code in _PERMANENT_EXECUTOR_CODES for code in codes)
+        )
         waiting = (
-            step in _WAITING_STEPS or
+            (step in _WAITING_STEPS and not permanent_executor_stop) or
             (step == 'RECORD_REVIEW_RESULT' and
              type(result.get('result')) is dict and
              result['result'].get('state') == 'NOT_READY')
@@ -204,6 +219,8 @@ def drive(*, task_id, store=None, merge=False, max_steps=100, poll_seconds=5,
             continue
         completed += 1
         next_pause = poll_seconds
+        if permanent_executor_stop:
+            return dict(result, steps=completed)
         if (step in _TERMINAL or step in _PM_STOPS or step in _UNKNOWN or
                 step.endswith('_UNKNOWN')):
             return dict(result, steps=completed)
