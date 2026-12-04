@@ -83,6 +83,16 @@ def wait_dead(pid: int, timeout: float = 15.0) -> bool:
     return not alive(pid)
 
 
+def parent_pid(pid: int) -> int | None:
+    """Parent pid of another process; os.getppid() only reports our own."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            data = handle.read()
+        return int(data[data.rindex(b")") + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def force_kill(pid: int) -> None:
     try:
         os.kill(pid, signal.SIGKILL)
@@ -304,7 +314,7 @@ class HostTests(unittest.TestCase):
         pid = self.spawn(session, script, "session", directory, orphan=True)
         self.assertNotEqual(os.getsid(pid), session.pid)
         # the sh that started it has exited, so the subreaper host adopted it
-        self.assertTrue(wait_for(lambda: os.getppid(pid) == os.getpid()),
+        self.assertTrue(wait_for(lambda: parent_pid(pid) == os.getpid()),
                         "the orphan was not adopted")
         self.host.close(session.id)
         self.assertTrue(wait_dead(pid, timeout=15.0))
