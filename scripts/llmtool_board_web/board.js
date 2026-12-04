@@ -125,7 +125,8 @@
   function ciChips(ci) {
     var box = el("span", "ci");
     Object.keys(ci).forEach(function (k) {
-      var c = chip(CI_LABEL[k] + " " + (CI_MARK[ci[k]] || "?"), "ci-" + ci[k]);
+      // A check that is running says so in words: it is what the office's CI machine shows.
+      var c = chip(ci[k] === "running" ? "CI 執行中：" + (CI_LABEL[k] || k) : CI_LABEL[k] + " " + (CI_MARK[ci[k]] || "?"), "ci-" + ci[k]);
       c.title = (CI_LABEL[k] || k) + " CI：" + (CI_WORD[ci[k]] || ci[k]);
       box.appendChild(c);
     });
@@ -137,6 +138,18 @@
       return (CI_LABEL[k] || k) + " " + (CI_WORD[ci[k]] || ci[k]);
     }).join("、");
   }
+  function ciRunning(c) {
+    return !!c.ci && c.column !== "done" && Object.keys(c.ci).some(function (k) { return c.ci[k] === "running"; });
+  }
+  // The header count of cards whose GitHub CI is running; a click marks them.
+  var ciNow = document.getElementById("ci-now");
+  ciNow.addEventListener("click", function () {
+    var on = !document.body.classList.contains("show-ci");
+    document.body.classList.toggle("show-ci", on);
+    ciNow.setAttribute("aria-pressed", on ? "true" : "false");
+    var first = on ? document.querySelector(".card.ci-run:not(.hidden)") : null;
+    if (first && first.scrollIntoView) first.scrollIntoView({ block: "center", inline: "center" });
+  });
   function ciFailed(ci) {
     return !!ci && Object.keys(ci).some(function (k) { return ci[k] === "fail"; });
   }
@@ -189,6 +202,7 @@
     else if (c.review_version) chips.appendChild(chip("審查 v" + c.review_version + "·" + (c.review_by || "UNKNOWN")));
     if (c.debugs) chips.appendChild(chip("Debug " + c.debugs, "warn"));
     if (c.ci) chips.appendChild(ciChips(c.ci));
+    node.classList.toggle("ci-run", ciRunning(c));
     chips.appendChild(chip("⏱ " + dur(c.work_seconds)));
     node.appendChild(chips);
     if (c.running) {
@@ -312,6 +326,9 @@
       entry.el.classList.toggle("hidden", !show(c));
       (perCol[c.column] || perCol.blocked).push(entry.el);
     });
+    var ciCount = d.cards.filter(ciRunning).length;
+    ciNow.textContent = "CI 執行中 " + ciCount;
+    ciNow.classList.toggle("on", ciCount > 0);
     // Remove cards that left the board.
     Object.keys(cards).forEach(function (id) {
       if (seen[id]) return;

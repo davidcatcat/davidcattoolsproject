@@ -162,3 +162,10 @@ button { cursor: pointer; }
 .pages a.on { background: var(--chip); color: var(--text); }
 /* Inside the Terminal page the outer bar switches pages (#3416). */
 .embedded .pages { display: none; }
+/* Owner 2026-12-04: where GitHub CI is running, seen from the board. */
+.ci-now { border: 1px solid var(--line, #8884); border-radius: 6px; background: transparent; color: var(--muted); padding: 2px 8px; font: inherit; font-size: 12px; line-height: 1.4; cursor: pointer; white-space: nowrap; flex: none; }
+.ci-now.on { color: var(--blue); border-color: var(--blue); font-weight: 600; }
+.ci-now[aria-pressed=true] { background: rgba(47,111,222,.16); }
+.chip.ci-running { font-weight: 600; }
+body.show-ci .card.ci-run { outline: 3px solid var(--blue); outline-offset: 1px; }
+body.show-ci .card:not(.ci-run) { opacity: .45; }
