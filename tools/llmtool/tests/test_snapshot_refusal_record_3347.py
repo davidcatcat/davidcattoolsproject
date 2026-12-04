@@ -117,7 +117,7 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
 
     def test_store_accepts_valid_detail_rejects_invalid_and_reads_existing_unchanged(self):
         with tempfile.TemporaryDirectory() as temp:
-            store = task_store.TaskStore(Path(temp))
+            store = task_store.TaskStore(Path(temp).resolve())
             legacy = _create_pm_task(store, 'agy')
             legacy_dev = {
                 'assignment_id': task_store.new_id(),
@@ -388,7 +388,7 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
 
     def test_every_route_error_place_records_facts_and_preserves_plain_refusals(self):
         with tempfile.TemporaryDirectory() as temp:
-            store = task_store.TaskStore(Path(temp))
+            store = task_store.TaskStore(Path(temp).resolve())
             for place in ROUTE_ERROR_RECORD_PLACES:
                 func_name, _site_index = place
                 is_gw_config = place == ('run_task_gw_agent_delegate', 1)
