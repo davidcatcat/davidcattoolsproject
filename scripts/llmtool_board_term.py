@@ -245,6 +245,7 @@ def websocket(handler, query: dict, state_dir: str = term.STATE_DIR) -> None:
         key_ok = False
     if (not same_origin(handler) or not key_ok
             or "websocket" not in (headers.get("Upgrade") or "").lower()
+            or "upgrade" not in (headers.get("Connection") or "").lower()
             or headers.get("Sec-WebSocket-Version") != "13"):
         handler._send_reply(403, b"Forbidden\n")
         return

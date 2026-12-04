@@ -709,7 +709,9 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
                 column, wait = "repairing", "修復等額度恢復" + (
                     f"（{newest['reset']}）" if newest.get("reset") else "")
         root_row = summaries.get(root, lead)
-        start = min((r.get("created") or now for r in readable), default=None)
+        # Only a creation time that was read counts: with none, the start is
+        # not known and the page shows unknown, not a work time of 0 (#3447).
+        start = min((r["created"] for r in readable if r.get("created")), default=None)
         end = lead.get("finished_at") if column == "done" else None
         events = sorted((e for r in rows for e in (
             [(t, k, ("修復 " if r["id"] in repair_set else "") + x) for t, k, x in r.get("events", ())]

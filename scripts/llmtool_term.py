@@ -608,13 +608,16 @@ def request(payload: dict, state_dir: str = STATE_DIR) -> dict:
 
 
 def ensure_host(state_dir: str = STATE_DIR, wait: float = 5.0) -> None:
-    """Start the host if no one answers on its socket."""
+    """Start the host if no one answers on its socket.
+
+    The directory is checked every time, also when a host answers: a socket in
+    a directory that is not this user's alone is not talked to (#3447)."""
+    _private_dir(state_dir)
     try:
         connect(state_dir, 1.0).close()
         return
     except OSError:
         pass
-    _private_dir(state_dir)
     import subprocess
     subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve", "--state-dir", state_dir],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

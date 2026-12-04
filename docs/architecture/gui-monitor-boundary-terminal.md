@@ -359,3 +359,13 @@ These are things the code does not do, or does in a way a Reviewer should weigh.
 12. **Vendored files are not verified at run time.** No code compares them with the SHA-256 values in `README.txt` (`_static` only reads the file).
 
 Not examined for this record, and so not covered by any statement above: browser behaviour (when a WebSocket is closed on reload or tab close, how `Sec-Fetch-Site` and `Origin` are set), the vendored libraries, the operating system's terminal handling, and the login shell.
+
+## 10. Changes after this record
+
+The record above describes `0119b397`. Changed since, by the review of the independent development line (#3447):
+
+- **Shortfall 7 is fixed.** `llmtool_board_term.py` `websocket` also requires a `Connection` header that names `upgrade` (`test_an_upgrade_without_the_connection_header_is_refused` in `scripts/test_llmtool_term.py`).
+- **Shortfall 11 is fixed.** `llmtool_term.py` `ensure_host` calls `_private_dir` before it probes the socket, every time.
+- **Left as they are, by decision of that review:** 1 (the ten named signals cover what the host and the Python runtime ignore), 2 and 3 (the host trusts its directory, which only this user can open; a caller that passed the board's checks may use any session), 4, 5, 6 and 12 (stated facts, no defect), 8 (a repeated `term-new` leaves at most one unattached session, which ends after `ATTACH_GRACE`), 9 (a short overshoot of `MAX_SESSIONS` while a session ends), 10 (the lock file lives in the private directory).
+- **Checked on the Mac (2026-12-05, after a board restart):** one terminal opened through the running host with the login shell; a background job and a foreground program both ended when the page connection closed.
+
