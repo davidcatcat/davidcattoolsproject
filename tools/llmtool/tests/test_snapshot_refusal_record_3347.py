@@ -2,6 +2,7 @@
 
 import ast
 import contextlib
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -139,6 +140,11 @@ class SnapshotRefusalRecord3347Tests(unittest.TestCase):
             (worktree / 'out.txt').write_text('ok\n', encoding='utf-8')
             config_dir = tmp / 'claude_cfg'
             config_dir.mkdir()
+            pkg_dir = tmp / 'gateway_pkg'
+            gateway_dir = pkg_dir / 'api_agent_gateway'
+            gateway_dir.mkdir(parents=True)
+            pkg_dir.chmod(0o755)
+            gateway_dir.chmod(0o755)
             task_id, _run_id = _make_task_record(store, route_name, worktree)
             args = _make_args(task_id, route_name)
 
@@ -166,7 +172,8 @@ class SnapshotRefusalRecord3347Tests(unittest.TestCase):
                 head=HEAD_SHA,
                 clean=True,
             )
-            route_cfg = task_submission_cli.load_route_config()
+            route_cfg = copy.deepcopy(task_submission_cli.load_route_config())
+            route_cfg['routes']['gw-agent']['package_path'] = str(pkg_dir)
 
             def failing_runner(*_args, **_kwargs):
                 raise exc
