@@ -168,6 +168,55 @@ def _descendants(pid: int) -> list[int]:
     return found
 
 
+def _process_ids() -> list[int] | None:
+    """Every live pid from ``ps``; None where the platform has no ps."""
+    try:
+        result = subprocess.run(["ps", "-A", "-o", "pid="],
+                                capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    pids = []
+    for line in result.stdout.splitlines():
+        text = line.strip()
+        if text.isdigit():
+            pids.append(int(text))
+    return pids
+
+
+def _session_pids(session_id: int) -> list[int]:
+    """Processes still in the shell's session, wherever their process group is.
+
+    ``forkpty`` makes the shell a session leader. A child that calls
+    ``setpgrp()`` leaves the shell's process group but stays in the session,
+    so this finds it even after it was reparented and the parent tree no
+    longer shows it. A plain parent-tree walk misses that case.
+    """
+    pids = _process_ids()
+    if pids is None:
+        return []
+    found = []
+    for pid in pids:
+        try:
+            if os.getsid(pid) == session_id:
+                found.append(pid)
+        except OSError:
+            continue
+    return found
+
+
+def _session_processes(pid: int) -> list[int]:
+    """Everything the shell started: session members plus descendants.
+
+    The shell itself is left out; its process group is signalled separately,
+    and after it is reaped its pid may be reused.
+    """
+    found = set(_session_pids(pid)) | set(_descendants(pid))
+    found.discard(pid)
+    return sorted(found)
+
+
 def _title(value, default: str) -> str:
     text = " ".join(str(value).split()) if isinstance(value, str) else ""
     text = "".join(ch for ch in text if ch.isprintable())
@@ -187,16 +236,15 @@ class Session:
         self.alive = True
         self.exit_code = None
         self.tracked: list[int] = []
-        if env is None or "TMPDIR" in env:
-            root = tmp_root or os.path.join(STATE_DIR, "tmp")
-            _private_dir(root)
-            session_tmp = os.path.join(root, self.id)
-            _private_dir(session_tmp)
-            if env is None:
-                env = clean_env(session_tmp)
-            else:
-                env = dict(env)
-                env["TMPDIR"] = session_tmp
+        root = tmp_root or os.path.join(STATE_DIR, "tmp")
+        _private_dir(root)
+        session_tmp = os.path.join(root, self.id)
+        _private_dir(session_tmp)
+        if env is None:
+            env = clean_env(session_tmp)
+        else:
+            env = dict(env)
+            env["TMPDIR"] = session_tmp
         shell = login_shell()
         argv = argv or ["-" + os.path.basename(shell)]
         program = shell if argv[0].startswith("-") else argv[0]
@@ -284,13 +332,13 @@ class Session:
             return not self.clients
 
     def close(self) -> None:
-        if self.alive:
-            # The shell's own process group is not enough: a child that moved
-            # itself to another group would stay alive, so record every
-            # process the shell started and signal those too.
-            self.tracked = _descendants(self.pid)
-            self._signal(signal.SIGHUP)
-            threading.Timer(3.0, self._kill).start()
+        # The shell's own process group is not enough: a child that moved
+        # itself to another group would stay alive, so record every process
+        # the shell started (session members and descendants). Sweep even when
+        # the shell is already gone, since such a child can outlive it.
+        self.tracked = sorted(set(self.tracked) | set(_session_processes(self.pid)))
+        self._signal(signal.SIGHUP)
+        threading.Timer(3.0, self._kill).start()
 
     def _signal(self, sig: int) -> None:
         if self.alive:
@@ -298,7 +346,7 @@ class Session:
                 os.killpg(self.pid, sig)
             except OSError:
                 pass
-        for pid in set(self.tracked) | set(_descendants(self.pid)):
+        for pid in set(self.tracked) | set(_session_processes(self.pid)):
             try:
                 os.kill(pid, sig)
             except OSError:

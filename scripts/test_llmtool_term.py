@@ -91,7 +91,7 @@ class WebSocketFrameTests(unittest.TestCase):
 
 class HostTests(unittest.TestCase):
     def setUp(self):
-        self.host = term.Host()
+        self.host = term.Host(tmp_root=short_tmp(self))
         self.addCleanup(self.cleanup)
 
     def cleanup(self):
@@ -191,7 +191,7 @@ class HostTests(unittest.TestCase):
         return bool(state) and not state.startswith("Z")
 
     def test_close_ends_a_child_that_moved_to_another_process_group(self):
-        if term._process_children() is None:
+        if term._process_children() is None or term._process_ids() is None:
             self.skipTest("no ps to walk the process tree")
         session = self.new()
         pid = None
@@ -204,17 +204,23 @@ class HostTests(unittest.TestCase):
                     pass
 
         self.addCleanup(force_kill)
-        code = "import os, time; os.setpgrp(); print('moved', flush=True); time.sleep(60)"
-        session.write(f"{sys.executable} -c {shlex.quote(code)} & echo child-$!\n".encode())
+        # The child reports its own pid after moving to a new process group,
+        # so this checks that exact process rather than the shell's $!.
+        code = ("import os, time; os.setpgrp(); "
+                "print('moved', os.getpid(), flush=True); time.sleep(60)")
+        session.write(f"{sys.executable} -c {shlex.quote(code)} &\n".encode())
         deadline, out, pid = time.monotonic() + 10, b"", None
+        marker = b"moved "
         while time.monotonic() < deadline:
             with session.lock:
                 out = bytes(session.buffer)
-            pids = [line[len(b"child-"):] for line in out.splitlines()
-                    if line.startswith(b"child-") and line[len(b"child-"):].isdigit()]
-            if b"moved" in out and pids:
-                pid = int(pids[0])
-                break
+            at = out.find(marker)
+            if at != -1:
+                rest = out[at + len(marker):]
+                end = next((i for i, byte in enumerate(rest) if byte in b"\r\n"), None)
+                if end is not None and rest[:end].strip().isdigit():
+                    pid = int(rest[:end].strip())
+                    break
             time.sleep(0.05)
         self.assertIn(b"moved", out)
         self.assertIsNotNone(pid)
