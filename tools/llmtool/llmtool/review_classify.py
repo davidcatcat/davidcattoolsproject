@@ -45,6 +45,8 @@ folding, no stripping. The derived event outcomes ``REVIEW_PASS``,
 3 lists them: ``RULING`` at ``stored_ruling_result`` and ``UPHELD`` and
 ``WITHDRAWN`` at ``ruling_comment``; each returns its own word. Only the
 ``'PASS'`` category is eligible to pass, so a ruling word can never pass.
+``is_before_security_versions(version)`` is True exactly for an int (not
+bool) version from 1 to 90, the versions before the first security version.
 ``classify_ruling_word(word, place)`` returns only the ruling words (``'unknown'``
 for every verdict category), and ``is_listed_word(word, place)`` is True exactly
 for the words section 3 lists for the place, ruling words included.
@@ -211,6 +213,17 @@ def classify_item_version(item):
     if _is_int(version) and 1 <= version <= _MAX_VERSION:
         return version
     return UNKNOWN
+
+
+def is_before_security_versions(version):
+    """True exactly when version is an int (not bool) from 1 to 90.
+
+    Version 91 is the first security review version. A reader that keeps the
+    old rule "a claim without review_kind counts only below version 91" (for
+    example for a stored ruling claim) asks this instead of comparing the
+    version itself. A bool, non-int, 0 or below, or 91 and above gives False.
+    """
+    return _is_int(version) and 1 <= version < _FIRST_SECURITY_VERSION
 
 
 def _listed_category(word, place):

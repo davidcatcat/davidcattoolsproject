@@ -22,9 +22,11 @@ diagnosis_review_body
   9999 or not an int): old, a candidate; new, skipped.
 - C3: a stored word that is a str subclass equal to FAIL or FIX: old, the text;
   new, None.
-- C4: a stored ruling claim at version 91 or above: old, skipped (the old
-  ``review_kind`` gave None there, while below 91 it gave formal); new, a
-  candidate like a ruling below 91, so a newer one leaves no text.
+
+A stored ruling claim at version 91 or above is recognised and is not a
+change: as before (the old ``review_kind`` gave None there, while below 91 it
+gave formal), it is skipped, so an older formal FAIL is still returned. The
+reader asks review_classify.is_before_security_versions for that boundary.
 
 _comment_result_text
 - C5: a claim of unknown kind without a ``purpose`` key (a ``review_kind``
@@ -178,13 +180,25 @@ class DiagnosisRecognisedTests(unittest.TestCase):
         # A ruling with a non-str time stops the read, as a formal claim does.
         self.assertIsNone(_body(_task(_completed(), _ruling(updated_at=None))))
 
-    def test_c4_ruling_from_version_91_is_a_candidate(self):
-        ruling = _ruling(version=91, updated_at=T2)
-        self.assertEqual(review_classify.classify_item_kind(ruling), 'ruling')
-        self.assertEqual(review_classify.classify_item_version(ruling), 91)
-        # Old: review_kind gave None here, so the older formal FAIL was returned.
-        self.assertIsNone(review_result.review_kind(ruling))
-        self.assertIsNone(_body(_task(_completed(), ruling)))
+    def test_ruling_from_version_91_is_skipped_as_before(self):
+        for version in (91, 92, 9999):
+            with self.subTest(version=version):
+                ruling = _ruling(version=version, updated_at=T2)
+                self.assertEqual(review_classify.classify_item_kind(ruling), 'ruling')
+                self.assertEqual(review_classify.classify_item_version(ruling), version)
+                # The old review_kind gave None here, so the ruling was skipped
+                # and the older formal FAIL was returned; it still is.
+                self.assertIsNone(review_result.review_kind(ruling))
+                self.assertEqual(_body(_task(_completed(), ruling)), FORMAL_TEXT)
+                self.assertEqual(_body(_task(ruling, _completed())), FORMAL_TEXT)
+                self.assertIsNone(_body(_task(ruling)))
+                # Skipped before its time is read, as before.
+                self.assertEqual(_body(_task(_completed(), dict(ruling, updated_at=None))),
+                                 FORMAL_TEXT)
+        # Version 90 is still a candidate, so a newer one leaves no text.
+        ruling_90 = _ruling(version=90, updated_at=T2)
+        self.assertEqual(review_result.review_kind(ruling_90), 'formal')
+        self.assertIsNone(_body(_task(_completed(), ruling_90)))
 
 
 class DiagnosisUnknownTests(unittest.TestCase):

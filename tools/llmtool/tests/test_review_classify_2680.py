@@ -652,6 +652,42 @@ class ResultWordTableTest(unittest.TestCase):
             review_classify.classify_result_word({'verdict': 'PASS'})
 
 
+# is_before_security_versions: (case, version, expected). Written out here, not
+# read from the module under test.
+BEFORE_SECURITY_ROWS = (
+    ('version 1', 1, True),
+    ('version 2', 2, True),
+    ('version 90', 90, True),
+    ('version 91', 91, False),
+    ('version 92', 92, False),
+    ('version 9999', 9999, False),
+    ('version 10000', 10000, False),
+    ('version 0', 0, False),
+    ('version -1', -1, False),
+    ('True', True, False),
+    ('False', False, False),
+    ('str 2', '2', False),
+    ('float 2.0', 2.0, False),
+    ('None', None, False),
+    ('unknown', UNKNOWN, False),
+)
+
+
+class BeforeSecurityVersionsTableTest(unittest.TestCase):
+    def test_every_row(self):
+        for case, version, expected in BEFORE_SECURITY_ROWS:
+            with self.subTest(case=case):
+                self.assertIs(review_classify.is_before_security_versions(version), expected)
+
+    def test_agrees_with_the_unkinded_formal_rule(self):
+        # An unkinded claim with a version from 1 is formal exactly below 91.
+        for version in (1, 2, 90, 91, 92, 9999):
+            with self.subTest(version=version):
+                self.assertEqual(
+                    review_classify.is_before_security_versions(version),
+                    classify_item_kind({'version': version}) == 'formal')
+
+
 class UnknownIsNeverEligibleTest(unittest.TestCase):
     def test_unknown_is_never_eligible_to_pass_or_to_count(self):
         for value in (UNKNOWN, 'UNKNOWN', None, '', 0, True, [], {}, object()):

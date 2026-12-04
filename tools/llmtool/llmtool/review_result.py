@@ -269,8 +269,10 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
     comment that review-result bound to a DISPATCHED Claude claim.
 
     #2680: each claim's kind, version and stored word come from review_classify.
-    Formal and ruling claims are candidates (a ruling claim never holds a FAIL,
-    so a newer ruling leaves no text, as before); a security claim is not. A
+    Formal claims and ruling claims below the first security version (asked of
+    review_classify) are candidates (a ruling claim never holds a FAIL, so a
+    newer ruling leaves no text, as before); a ruling claim from that version
+    on, and a security claim, are not, as before. A
     claim of unknown kind or version is skipped by itself and changes nothing
     about the other claims.
     """
@@ -285,6 +287,11 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
         claim_version = review_classify.classify_item_version(claim)
         if (kind not in (review_classify.KIND_FORMAL, review_classify.KIND_RULING) or
                 claim_version == review_classify.UNKNOWN):
+            continue
+        # A ruling claim was a candidate only below the first security version
+        # (the old review_kind read it as formal there and None from there on).
+        if (kind == review_classify.KIND_RULING and
+                not review_classify.is_before_security_versions(claim_version)):
             continue
         if (claim.get('head_sha') != head or claim.get('executor_task') != executor or
                 (pr is not None and claim.get('pr') != pr) or
