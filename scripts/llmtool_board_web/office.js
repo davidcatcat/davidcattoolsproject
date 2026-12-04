@@ -204,13 +204,13 @@
   function level(node, word) { node.className = "num" + (word ? " " + word : ""); }
   function drawHost(h) {
     h = h || {};
-    var known = typeof h.load === "number", cores = h.cores > 0 ? h.cores : 0;
+    var known = typeof h.load === "number", cores = typeof h.cores === "number" && h.cores > 0 ? h.cores : null;
     wall.host.load.textContent = known ? h.load.toFixed(1) : "UNKNOWN";
-    wall.host.loadSub.textContent = cores ? cores + " 核" : "";
+    wall.host.loadSub.textContent = cores ? cores + " 核" : BoardCheck.shown(h.cores);
     level(wall.host.load, !known ? "dim" : cores && h.load > cores * 2 ? "" : cores && h.load > cores ? "warn" : "fine");
     known = typeof h.disk === "number";
     wall.host.disk.textContent = known ? h.disk + "%" : "UNKNOWN";
-    wall.host.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : "";
+    wall.host.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : BoardCheck.shown(h.free_gb);
     level(wall.host.disk, !known ? "dim" : h.disk >= 90 ? "" : "fine");
   }
 
@@ -474,14 +474,19 @@
     wall.clock.textContent = two(now.getHours()) + ":" + two(now.getMinutes());
     root.classList.toggle("night", now.getHours() < 6 || now.getHours() >= 18);
     // Owner 2026-12-04: a decision waiting for the Owner is pinned here too, first.
-    var asks = Array.isArray(d.asks) ? d.asks : [];
-    wall.blocked.num.textContent = m.blocked.length + asks.length;
-    wall.blocked.el.classList.toggle("clear", !m.blocked.length && !asks.length);
+    var asksKnown = !BoardCheck.unavailable(d.asks);
+    var asks = asksKnown ? d.asks : [];
+    wall.blocked.num.textContent = asksKnown ? m.blocked.length + asks.length : BoardCheck.shown(d.asks);
+    wall.blocked.el.classList.toggle("clear", asksKnown && !m.blocked.length && !asks.length);
     var worst = m.blocked.slice().sort(function (a, b) { return (b.waiting_seconds || 0) - (a.waiting_seconds || 0); });
-    var askSig = asks.map(function (a) { return [a.ref, a.title, a.text].join(","); }).join("|");
+    var askSig = asksKnown
+      ? asks.map(function (a) { return [a.ref, a.title, a.text].join(","); }).join("|")
+      : "UNKNOWN";
     fill("blocked", askSig + "/" + sig(worst), function (b) {
-      if (!worst.length && !asks.length) { b.appendChild(el("span", "note ok", "✓ 沒有卡住的工作")); return; }
-      if (asks.length) {
+      if (!asksKnown) {
+        b.appendChild(el("span", "note", "★ 等你決定的事：" + BoardCheck.shown(d.asks) + "（讀不到）"));
+      }
+      if (asksKnown && asks.length) {
         var pins = el("div", "tks");
         asks.slice().reverse().forEach(function (a) {
           var pin = el("span", "tk hot ask", null, el("span", "t", "★ 等你決定 " + a.ref));
@@ -490,7 +495,10 @@
         });
         b.appendChild(pins);
       }
-      if (!worst.length) return;
+      if (!worst.length) {
+        if (asksKnown && !asks.length) b.appendChild(el("span", "note ok", "✓ 沒有卡住的工作"));
+        return;
+      }
       var box = tickets(worst, CAP.blocked, "hot");
       if (box.firstChild) box.firstChild.classList.add("worst");
       b.appendChild(box);
@@ -652,7 +660,7 @@
     }
     if (kind === "owner") {
       var q = null;
-      (Array.isArray(data.asks) ? data.asks : []).forEach(function (x) { if (x.ref === arg) q = x; });
+      (BoardCheck.unavailable(data.asks) ? [] : data.asks).forEach(function (x) { if (x.ref === arg) q = x; });
       if (!q) return;
       head("★ 等你決定　GitHub " + q.ref, q.title || "");
       row("問的事", q.text || "UNKNOWN");
@@ -746,6 +754,9 @@
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (d) {
+      // Every response, including the first, must match board_fields.json;
+      // on rejection the previous view stays as it was.
+      if (BoardCheck.check(d).length) return;
       if (d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
       data = d;
       lastOk = Date.now();
@@ -763,5 +774,7 @@
     }).then(function () { setTimeout(poll, away ? POLL_MS * 4 : POLL_MS); });
   }
   build();
-  poll();
+  BoardCheck.load().then(poll, function () {
+    stamp.textContent = "讀不到欄位表，辦公室暫不更新";
+  });
 })();

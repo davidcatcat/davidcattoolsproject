@@ -357,32 +357,38 @@
     });
     // Owner 2026-12-04: a decision waiting for the Owner is blocked work too. Each
     // open ask is a card at the front of the lane, whatever the filter, and counts.
-    var asks = Array.isArray(d.asks) ? d.asks : [];
-    var askSig = asks.map(function (a) { return [a.ref, a.title, a.text, a.since, a.ungated].join("\u0001"); }).join("\u0002");
+    var asksUnknown = BoardCheck.unavailable(d.asks);
+    var asks = asksUnknown ? [] : d.asks;
+    var askSig = asksUnknown ? "UNKNOWN" : asks.map(function (a) { return [a.ref, a.title, a.text, a.since, a.ungated].join("\u0001"); }).join("\u0002");
     if (askSig !== asksBox.sig) {
       asksBox.sig = askSig;
       asksBox.textContent = "";
-      asks.slice().reverse().forEach(function (a) {
-        var node = el("article", "card ask");
-        node.title = "點一下看要你決定什麼";
-        node.addEventListener("click", function () { openAsk(a); });
-        node.appendChild(el("div", "top", "★ 等你決定　GitHub " + a.ref));
-        if (a.title) node.appendChild(el("div", "title", a.title));
-        if (a.text) node.appendChild(el("div", "meta", a.text));
-        var wait = el("div", "step", "");
-        wait.setAttribute("data-since", a.since);
-        node.appendChild(wait);
-        node.appendChild(el("div", "meta", (a.ungated ? "未經提問閘門；" : "") + "請在 PM 對話回覆"));
-        asksBox.appendChild(node);
-      });
+      if (asksUnknown) {
+        asksBox.appendChild(el("article", "card ask",
+          "★ 等你決定的事：" + BoardCheck.shown(d.asks) + "（讀不到）"));
+      } else {
+        asks.slice().reverse().forEach(function (a) {
+          var node = el("article", "card ask");
+          node.title = "點一下看要你決定什麼";
+          node.addEventListener("click", function () { openAsk(a); });
+          node.appendChild(el("div", "top", "★ 等你決定　GitHub " + a.ref));
+          if (a.title) node.appendChild(el("div", "title", a.title));
+          if (a.text) node.appendChild(el("div", "meta", a.text));
+          var wait = el("div", "step", "");
+          wait.setAttribute("data-since", a.since);
+          node.appendChild(wait);
+          node.appendChild(el("div", "meta", (a.ungated ? "未經提問閘門；" : "") + "請在 PM 對話回覆"));
+          asksBox.appendChild(node);
+        });
+      }
     }
     Array.prototype.forEach.call(asksBox.querySelectorAll("[data-since]"), function (n) {
       n.textContent = "⛔ 已等 " + dur(Math.max(0, d.now - Number(n.getAttribute("data-since"))));
     });
-    asksBox.hidden = !asks.length;
-    if (asks.length) cols.blocked.count.textContent = Number(cols.blocked.count.textContent) + asks.length;
+    asksBox.hidden = !asksUnknown && !asks.length;
+    if (!asksUnknown && asks.length) cols.blocked.count.textContent = Number(cols.blocked.count.textContent) + asks.length;
     // Owner 2026-12-04: the lane always shows; empty, it says so.
-    var clear = Number(cols.blocked.count.textContent) === 0;
+    var clear = Number(cols.blocked.count.textContent) === 0 && !asksUnknown;
     lane.hidden = false;
     lane.classList.toggle("clear", clear);
     laneEmpty.hidden = !clear;
@@ -585,6 +591,9 @@
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (d) {
+      // Every response, including the first, must match board_fields.json;
+      // on rejection the previous view stays as it was.
+      if (BoardCheck.check(d).length) return;
       if (!Object.keys(cols).length) buildColumns(d.columns);
       if (d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
       data = d;
@@ -610,5 +619,7 @@
       if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }
     }).then(function () { setTimeout(poll, document.hidden ? POLL_MS * 4 : POLL_MS); });
   }
-  poll();
+  BoardCheck.load().then(poll, function () {
+    stamp.textContent = "讀不到欄位表，白板暫不更新";
+  });
 })();

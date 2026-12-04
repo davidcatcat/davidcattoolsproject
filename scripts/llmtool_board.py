@@ -1555,6 +1555,8 @@ def write_atomic(path: str, text: str) -> None:
 # ---------------------------------------------------------------------------
 
 STATIC = {
+    "board_fields.json": "application/json; charset=utf-8",
+    "board_check.js": "text/javascript; charset=utf-8",
     "board.js": "text/javascript; charset=utf-8",
     "board.css": "text/css; charset=utf-8",
     "home.js": "text/javascript; charset=utf-8",
