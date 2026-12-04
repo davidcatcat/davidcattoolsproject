@@ -51,6 +51,12 @@ MAX_SESSIONS = 16
 TITLE_MAX = 40
 FRAME_MAX = 4 << 20                  # upper bound for one frame either way
 REQUEST_MAX = 4096
+KILL_DELAY = 3.0                     # close sends SIGHUP; what is left is killed after this long
+SWEEP_LIMIT = 3.0                    # the final clean-up never takes longer than this
+SESSION_ENV = "LLMTOOL_TERM_SESSION"  # marks every process a session starts (Linux adoption)
+
+_ADOPTING = False                    # this process is a child subreaper (Linux)
+_HAS_WAITID = hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
 
 
 # ---------------------------------------------------------------------------
@@ -122,6 +128,148 @@ def clean_env() -> dict:
     return env
 
 
+# ---------------------------------------------------------------------------
+# Ending a session (#3447 fix A)
+#
+# The host signals only what it can prove is its own:
+#  * its own child, the shell, only while that child is unreaped (a zombie keeps
+#    its pid and process group id reserved, so the id cannot be a stranger);
+#  * the process group the shell leads (the group id is the shell's pid);
+#  * Linux: processes the host adopted. The host is a child subreaper, so a
+#    process whose parent died becomes the host's own child. Those that belong to
+#    the session (same session id, or the session marker in their environment)
+#    are killed and reaped by the host;
+#  * macOS has no subreaper. The shell is the leader of the terminal's session
+#    and stays unreaped until close ends, so the session id cannot be reused;
+#    every process whose session is that one is signalled. A process that began
+#    its own session is outside the guarantee: it is neither signalled nor
+#    waited for.
+# Every wait is bounded.
+# ---------------------------------------------------------------------------
+
+def enable_adoption(on: bool = True) -> bool:
+    """Make this process adopt orphaned descendants (Linux PR_SET_CHILD_SUBREAPER)."""
+    global _ADOPTING
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        ok = libc.prctl(36, 1 if on else 0, 0, 0, 0) == 0     # 36 = PR_SET_CHILD_SUBREAPER
+    except (OSError, AttributeError):
+        return False
+    if ok:
+        _ADOPTING = bool(on)
+    return ok
+
+
+def _proc_stat(pid: int):
+    """(ppid, pgrp, session) of a Linux process, or None."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            data = handle.read()
+        rest = data[data.rindex(b")") + 2:].split()
+        return int(rest[1]), int(rest[2]), int(rest[3])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _environ_marker(pid: int):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    key = (SESSION_ENV + "=").encode()
+    for item in data.split(b"\0"):
+        if item.startswith(key):
+            return item[len(key):].decode("ascii", "replace")
+    return None
+
+
+def _adopted_of(session_id: str, session_pid: int) -> list:
+    """Children of this process, other than the shell, that belong to the session."""
+    me, out = os.getpid(), []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return out
+    for name in names:
+        if not name.isdigit() or int(name) == session_pid:
+            continue
+        pid = int(name)
+        stat = _proc_stat(pid)
+        if stat is None or stat[0] != me:
+            continue
+        if stat[2] == session_pid or _environ_marker(pid) == session_id:
+            out.append(pid)
+    return out
+
+
+def _kill_adopted(pid: int) -> None:
+    """pid is this process's own unreaped child (it was found by its parent id)."""
+    try:
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, signal.SIGKILL)       # a group led by our own child
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _reap_child(pid: int, deadline: float) -> bool:
+    while True:
+        try:
+            done, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if done:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+
+
+def list_pids():
+    """Every process id on macOS (libproc), or None where the call is missing."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        need = lib.proc_listpids(1, 0, None, 0)           # 1 = PROC_ALL_PIDS
+        if need <= 0:
+            return None
+        buf = (ctypes.c_int * (need // 4 + 256))()
+        got = lib.proc_listpids(1, 0, buf, ctypes.sizeof(buf))
+        if got <= 0:
+            return None
+        return [p for p in buf[:got // 4] if p > 0]
+    except (OSError, AttributeError):
+        return None
+
+
+def _session_members(sid: int, skip: int) -> list:
+    me, out = os.getpid(), []
+    for pid in list_pids() or []:
+        if pid in (skip, me):
+            continue
+        try:
+            if os.getsid(pid) == sid:
+                out.append(pid)
+        except OSError:
+            pass
+    return out
+
+
+def _signal_member(pid: int, sig: int, sid: int) -> None:
+    try:
+        if os.getsid(pid) == sid:        # still in the session of our unreaped shell
+            os.kill(pid, sig)
+    except OSError:
+        pass
+
+
 def _title(value, default: str) -> str:
     text = " ".join(str(value).split()) if isinstance(value, str) else ""
     text = "".join(ch for ch in text if ch.isprintable())
@@ -140,10 +288,16 @@ class Session:
         self.attached = False
         self.alive = True
         self.exit_code = None
+        self.plock = threading.Lock()    # guards reaped / closing: a signal needs an unreaped shell
+        self.reaped = False
+        self.closing = False
+        self.finishing = False
+        self._timer = None
         shell = login_shell()
         argv = argv or ["-" + os.path.basename(shell)]
         program = shell if argv[0].startswith("-") else argv[0]
-        env = env if env is not None else clean_env()
+        env = dict(env if env is not None else clean_env())
+        env[SESSION_ENV] = self.id
         cwd = cwd or env.get("HOME") or "/"
         pid, fd = os.forkpty()
         if pid == 0:     # child: the shell
@@ -195,11 +349,9 @@ class Session:
                 clients = list(self.clients)
             for client in clients:
                 client.send(frame(b"d", data))
-        try:
-            _, status = os.waitpid(self.pid, 0)
-            self.exit_code = os.waitstatus_to_exitcode(status)
-        except ChildProcessError:
-            pass
+        code = self._wait_exit()
+        if code is not None and self.exit_code is None:
+            self.exit_code = code
         with self.lock:
             self.alive = False
             clients = list(self.clients)
@@ -227,20 +379,120 @@ class Session:
             self.clients.discard(client)
             return not self.clients
 
-    def close(self) -> None:
-        if self.alive:
+    def _wait_exit(self):
+        """Wait for the shell to end WITHOUT reaping it, so its pid and group id stay
+        ours until close has finished. Returns the exit code, or None."""
+        if _HAS_WAITID:
             try:
-                os.killpg(self.pid, signal.SIGHUP)
-            except OSError:
-                pass
-            threading.Timer(3.0, self._kill).start()
+                info = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)
+            except ChildProcessError:
+                return None
+            if info is None:
+                return None
+            killed = (getattr(os, "CLD_KILLED", -1), getattr(os, "CLD_DUMPED", -1))
+            return -info.si_status if info.si_code in killed else info.si_status
+        while True:                       # no waitid here: the shell is reaped when it ends
+            with self.plock:
+                if self._try_reap():
+                    return self.exit_code
+            time.sleep(0.05)
 
-    def _kill(self) -> None:
-        if self.alive:
+    def _try_reap(self) -> bool:
+        """Reap the shell if it has ended (plock held). True once it is reaped."""
+        if self.reaped:
+            return True
+        try:
+            done, status = os.waitpid(self.pid, os.WNOHANG)
+        except ChildProcessError:
+            self.reaped = True
+            return True
+        if not done:
+            return False
+        self.reaped = True
+        if self.exit_code is None:
+            self.exit_code = os.waitstatus_to_exitcode(status)
+        return True
+
+    def _leader_gone(self) -> bool:
+        """The shell has ended (it may still be unreaped)."""
+        if self.reaped:
+            return True
+        if _HAS_WAITID:
             try:
-                os.killpg(self.pid, signal.SIGKILL)
-            except OSError:
-                pass
+                info = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                return True
+            return info is not None
+        return False
+
+    def _signal_all(self, sig: int) -> None:
+        """Signal the shell's group and, on macOS, every process of its session.
+        Caller holds plock and has checked that the shell is unreaped."""
+        try:
+            os.killpg(self.pid, sig)
+        except OSError:
+            pass
+        if sys.platform == "darwin":
+            for pid in _session_members(self.pid, self.pid):
+                _signal_member(pid, sig, self.pid)
+
+    def close(self) -> None:
+        """End the session. Returns at once: SIGHUP now, the rest after KILL_DELAY."""
+        with self.plock:
+            if self.closing or self.reaped:
+                return
+            self.closing = True
+            self._signal_all(signal.SIGHUP)
+        self._timer = threading.Timer(KILL_DELAY, self._finish)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _finish(self) -> None:
+        """Kill what is left and reap it, within SWEEP_LIMIT."""
+        with self.plock:
+            if self.finishing:
+                return
+            self.finishing = True
+        if self._timer is not None:
+            self._timer.cancel()
+        deadline = time.monotonic() + SWEEP_LIMIT
+        with self.plock:
+            if not self.reaped:
+                self._signal_all(signal.SIGKILL)
+        while not self._leader_gone() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if sys.platform == "darwin":
+            self._sweep_session(deadline)
+        elif _ADOPTING:
+            self._sweep_adopted(deadline)
+        while time.monotonic() < deadline:
+            with self.plock:
+                if self._try_reap():
+                    break
+            time.sleep(0.01)
+
+    def _sweep_session(self, deadline: float) -> None:
+        while time.monotonic() < deadline:
+            with self.plock:
+                if self.reaped:
+                    return
+                members = _session_members(self.pid, self.pid)
+                for pid in members:
+                    _signal_member(pid, signal.SIGKILL, self.pid)
+            if not members:
+                return
+            time.sleep(0.02)
+
+    def _sweep_adopted(self, deadline: float) -> None:
+        while time.monotonic() < deadline:
+            found = _adopted_of(self.id, self.pid)
+            if not found:
+                return
+            for pid in found:
+                _kill_adopted(pid)
+            for pid in found:
+                _reap_child(pid, deadline)
+            time.sleep(0.01)
 
     def info(self) -> dict:
         return {"id": self.id, "title": self.title, "created": self.created,
@@ -443,6 +695,7 @@ def serve(state_dir: str = STATE_DIR) -> int:
     finally:
         os.umask(old)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    enable_adoption()        # Linux: orphaned descendants of a terminal become ours to end
 
     def reaper():
         while not server.host.reap():

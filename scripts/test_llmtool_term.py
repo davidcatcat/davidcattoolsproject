@@ -10,12 +10,15 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -179,6 +182,190 @@ class HostTests(unittest.TestCase):
         self.assertEqual(env["TERM"], "xterm-256color")
         self.assertTrue(set(env) <= {"HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "TERM",
                                      "COLORTERM", "TERM_PROGRAM", "TMPDIR"})
+
+
+PRELUDE = """
+import os, signal, sys, time
+D = sys.argv[1]
+def note(name):
+    tmp = os.path.join(D, name + ".tmp")
+    with open(tmp, "w") as handle:
+        handle.write(str(os.getpid()))
+    os.rename(tmp, os.path.join(D, name))
+def sleep():
+    while True:
+        time.sleep(60)
+"""
+
+
+def pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class RealProcessTests(unittest.TestCase):
+    """Ending a terminal with real processes (#3447 fix A).
+
+    Needs from the environment: the ability to open a pseudo-terminal
+    (os.forkpty), a writable temporary directory (the default one, made with
+    tempfile.mkdtemp; its path is passed to the children and used as their HOME),
+    and the running interpreter (sys.executable, started with -I). Nothing is read
+    from the real HOME or the caller's environment, so the tests pass under the
+    completion step's environment (isolated mode, temporary HOME)."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="ltp")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.pids: list[int] = []
+        self.sessions: list = []
+        self.host = term.Host()
+        self.addCleanup(self.cleanup)
+        patch = mock.patch.object(term, "KILL_DELAY", 0.3)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def cleanup(self):
+        """Whatever the test left running is ended here, so a failing test leaves nothing."""
+        for session in self.sessions:
+            try:
+                session.close()
+                session._finish()
+            except Exception:
+                pass
+        for pid in self.pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def spawn(self, code: str):
+        env = {"PATH": "/usr/bin:/bin", "HOME": self.dir}
+        session = self.host.new("p", 80, 24, argv=[sys.executable, "-I", "-c", PRELUDE + code, self.dir],
+                                env=env, cwd=self.dir)
+        self.sessions.append(session)
+        return session
+
+    def noted(self, name: str, timeout: float = 15.0) -> int:
+        path, end = os.path.join(self.dir, name), time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                with open(path) as handle:
+                    pid = int(handle.read())
+                self.pids.append(pid)
+                return pid
+            except (OSError, ValueError):
+                time.sleep(0.05)
+        self.fail(f"{name} never started")
+
+    def wait_gone(self, pid: int, timeout: float = 15.0) -> bool:
+        end = time.monotonic() + timeout
+        while pid_exists(pid) and time.monotonic() < end:
+            time.sleep(0.05)
+        return not pid_exists(pid)
+
+    def test_close_returns_at_once_and_a_shell_that_ignores_hangup_is_killed(self):
+        session = self.spawn("signal.signal(signal.SIGHUP, signal.SIG_IGN)\nnote('shell')\nsleep()\n")
+        shell = self.noted("shell")
+        started = time.monotonic()
+        self.host.close(session.id)
+        self.assertLess(time.monotonic() - started, 1.0)       # never waits for the shell
+        self.assertTrue(pid_exists(shell))                      # SIGHUP alone did not end it
+        self.assertTrue(self.wait_gone(shell))                  # the later SIGKILL did
+        deadline = time.monotonic() + 10
+        while not session.reaped and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(session.reaped)
+
+    def test_no_signal_is_sent_once_the_shell_is_reaped(self):
+        session = self.spawn("note('shell')\nsys.exit(0)\n")
+        self.noted("shell")
+        deadline = time.monotonic() + 10
+        while session.alive and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(session.alive)
+        self.host.close(session.id)
+        session._finish()
+        self.assertTrue(session.reaped)
+        with mock.patch.object(os, "killpg") as killpg, mock.patch.object(os, "kill") as kill:
+            session.close()
+            session._finish()
+            self.assertEqual((killpg.call_count, kill.call_count), (0, 0))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux adoption")
+    def test_linux_children_in_another_group_or_session_are_gone_after_close(self):
+        if not term.enable_adoption():
+            self.skipTest("this kernel refuses PR_SET_CHILD_SUBREAPER")
+        self.addCleanup(term.enable_adoption, False)
+        stranger = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(300)"],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, cwd=self.dir,
+                                    env={"HOME": self.dir, "PATH": "/usr/bin:/bin"})
+        self.addCleanup(stranger.wait)
+        self.addCleanup(stranger.kill)
+        session = self.spawn(
+            "if os.fork() == 0:\n"                              # moved to another process group
+            "    os.setpgid(0, 0)\n"
+            "    note('moved')\n"
+            "    sleep()\n"
+            "if os.fork() == 0:\n"                              # will begin its own session, then lose its parent
+            "    if os.fork() == 0:\n"
+            "        os.setsid()\n"
+            "        note('orphan')\n"
+            "        sleep()\n"
+            "    while not os.path.exists(os.path.join(D, 'orphan')):\n"
+            "        time.sleep(0.05)\n"
+            "    os._exit(0)\n"
+            "note('shell')\n"
+            "sleep()\n")
+        shell, moved, orphan = self.noted("shell"), self.noted("moved"), self.noted("orphan")
+        end = time.monotonic() + 10                              # the orphan is now this process's own child
+        while (term._proc_stat(orphan) or (None,))[0] != os.getpid() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertEqual(term._proc_stat(orphan)[0], os.getpid())
+        self.assertNotEqual(term._proc_stat(orphan)[2], shell)   # its own session
+        self.assertNotEqual(term._proc_stat(moved)[1], shell)    # its own group
+        self.host.close(session.id)
+        for pid in (shell, moved, orphan):
+            self.assertTrue(self.wait_gone(pid), f"{pid} is still running")
+        self.assertIsNone(stranger.poll())                       # nothing of another origin was touched
+
+    @unittest.skipUnless(sys.platform == "darwin" and term.list_pids() is not None,
+                         "needs macOS libproc")
+    def test_macos_session_members_are_gone_and_a_new_session_is_left_alone(self):
+        session = self.spawn(
+            "if os.fork() == 0:\n"                              # another group, same session
+            "    os.setpgid(0, 0)\n"
+            "    note('group')\n"
+            "    sleep()\n"
+            "if os.fork() == 0:\n"                              # its own session: outside the guarantee
+            "    os.setsid()\n"
+            "    def caught(number, frame):\n"
+            "        with open(os.path.join(D, 'signalled'), 'a') as handle:\n"
+            "            handle.write(str(number))\n"
+            "    for number in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGQUIT):\n"
+            "        signal.signal(number, caught)\n"
+            "    note('session')\n"
+            "    sleep()\n"
+            "note('shell')\n"
+            "sleep()\n")
+        shell, group, other = self.noted("shell"), self.noted("group"), self.noted("session")
+        self.assertEqual(os.getsid(group), shell)
+        self.assertNotEqual(os.getsid(other), shell)
+        with mock.patch.object(term, "KILL_DELAY", 600.0):
+            self.host.close(session.id)                          # the timer is far away
+        started = time.monotonic()
+        session._finish()                                        # ...so finish runs here, timed
+        self.assertLess(time.monotonic() - started, term.SWEEP_LIMIT - 0.5)   # it did not wait for `other`
+        for pid in (shell, group):
+            self.assertTrue(self.wait_gone(pid), f"{pid} is still running")
+        self.assertTrue(pid_exists(other))                       # never killed
+        time.sleep(0.5)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "signalled")))   # never signalled
 
 
 class ServerTests(unittest.TestCase):
