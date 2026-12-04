@@ -1100,5 +1100,47 @@ class PmStatusTests(unittest.TestCase):
         self.assertEqual(payload["cards"], [])
 
 
+class AskSourceLeaseTests(unittest.TestCase):
+    """Issue #3517: the board's asks read must never write the sub-PM leases."""
+
+    def test_a_board_asks_refresh_never_writes_the_subpm_lease_file(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "subpm-leases.json")
+        ran = []
+
+        def save_lease(leases, path=None):
+            with open(path or board.monitor.SUBPM_LEASE_FILE, "w", encoding="utf-8") as handle:
+                handle.write("written by the monitor\n")
+
+        def monitor_refresh(source, *args, **kwargs):
+            # What the monitor's GitHubSource.refresh does: recompute the leases,
+            # then persist them through the module function.
+            ran.append(True)
+            source.leases = {"synthetic": True}
+            board.monitor._save_subpm_leases(source.leases)
+
+        with mock.patch.object(board.monitor, "SUBPM_LEASE_FILE", path), \
+                mock.patch.object(board.monitor, "_save_subpm_leases", save_lease), \
+                mock.patch.object(board.monitor.GitHubSource, "refresh", monitor_refresh):
+            source = board._AskSource(board.monitor.DEFAULT_GITHUB_REPO)
+            source.refresh(force=True)
+            self.assertEqual(len(ran), 1)
+            self.assertFalse(os.path.exists(path))      # creates none
+
+            with open(path, "wb") as handle:
+                handle.write(b"the monitor owns this file\n")
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+            before = os.stat(path)
+            source.refresh(force=True)
+            after = os.stat(path)
+            self.assertEqual(len(ran), 2)
+            self.assertEqual((after.st_mtime_ns, after.st_size),
+                             (before.st_mtime_ns, before.st_size))
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), b"the monitor owns this file\n")
+            self.assertIs(board.monitor._save_subpm_leases, save_lease)
+
+
 if __name__ == "__main__":
     unittest.main()

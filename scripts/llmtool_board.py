@@ -904,10 +904,31 @@ def ci_badges(checks) -> dict:
     return out
 
 
+# Issue #3517: the monitor owns the sub-PM lease file. Its
+# GitHubSource.refresh recomputes the leases and saves them through the module
+# function ``_save_subpm_leases``; the board's asks read must never do that, so
+# that one refresh runs with the save neutralised.
+_LEASE_SAVE_LOCK = threading.Lock()
+
+
+def _skip_subpm_lease_save(leases, path=None) -> None:
+    return None
+
+
 class _AskSource(monitor.GitHubSource):
     """The monitor's GitHub reader, kept to what the board needs from it: the
     comment and PR pages behind the open Owner asks. The board reads PR checks
     and CI by itself."""
+
+    def refresh(self, *args, **kwargs):
+        """Run the monitor's refresh without writing its sub-PM lease file."""
+        with _LEASE_SAVE_LOCK:
+            save = monitor._save_subpm_leases
+            monitor._save_subpm_leases = _skip_subpm_lease_save
+            try:
+                return super().refresh(*args, **kwargs)
+            finally:
+                monitor._save_subpm_leases = save
 
     def refresh_pr_checks(self) -> None:
         self.pr_checks = None
