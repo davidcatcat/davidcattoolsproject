@@ -183,3 +183,11 @@ This section does not claim completeness.
 | S2 | P3 | `home.js`, `office.js`, `board.js` `poll` | When `BoardCheck.check(d)` rejects a `board.json` response, `poll` returns early without updating `stamp` and without entering `.catch()`. If the server persistently returns HTTP 200 with a shape that fails `BoardCheck.check`, the page keeps the previous view and never marks `#stamp` stale (`"連不到白板服務"`). |
 | S3 | P1–P4 | `test_llmtool_board.py`; CSS files; `llmtool_monitor.py` | `test_llmtool_board.py` tests HTML serving and script/table order, but runs no JavaScript or browser tests for `board_check.js`, `home.js`, `office.js`, or `board.js`. `board.css`, `office.css`, `home.css`, and the unexamined parts of `llmtool_monitor.py` at `0119b397` (such as the TUI/monitor views) are outside this record, not examined. |
 | S4 | P3 | `llmtool_board.py` `build_cards`; `board.js` `fill`, `fillDetail` | `build_cards` computes `start = min((r.get("created") or now for r in readable), default=None)`. A readable record whose `created_at` is missing or unparseable (`summarize`, `_ts` returns `None`) counts as `now`; when no readable record of the card has a creation time, `started` is `now` and `work_seconds` is `0`. `board.js` `fill` (`"⏱ " + dur(c.work_seconds)`) and `fillDetail` (`"工作時間"`) then show `"0 秒"`, a number, where the start time is not known. |
+
+## 9. Changes after this record
+
+The record above describes `0119b397`. Changed since, by the review of the independent development line (#3447):
+
+- **S4 is fixed.** `llmtool_board.py` `build_cards` takes the start of a card only from creation times that were read. With none, `started` and `work_seconds` are `null`, and `board.js` `dur` shows the unknown marker (`ColumnTests.test_a_card_whose_creation_time_is_not_readable_has_no_start_and_no_work_time`).
+- **Left as they are, by decision of that review:** S1 (completed Issues fill free rows of the progress list: a display choice, the open count beside it is right), S2 (a response the shape check rejects leaves the last good view without a stale mark: wanted, but no page script test exists to hold a change), S3 (a statement about tests).
+

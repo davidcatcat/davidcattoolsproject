@@ -60,6 +60,16 @@ def cards_for(sums, steps, live=None, **kw):
 
 
 class ColumnTests(unittest.TestCase):
+    def test_a_card_whose_creation_time_is_not_readable_has_no_start_and_no_work_time(self):
+        rec = record(ROOT)
+        rec["created_at"] = "not a time"
+        cards, _ = board.build_cards(summaries(rec), {}, NOW, step_of=lambda tid: board.UNKNOWN)
+        self.assertEqual((cards[0]["started"], cards[0]["work_seconds"]), (None, None))
+        known = record(ROOT, ago=120)
+        cards, _ = board.build_cards(summaries(known), {}, NOW, step_of=lambda tid: board.UNKNOWN)
+        self.assertEqual(cards[0]["started"], NOW - 120)
+        self.assertEqual(cards[0]["work_seconds"], 120)
+
     def test_each_known_step_has_its_column(self):
         for step, column in board.STEP_COLUMN.items():
             cards, _ = cards_for(summaries(record(ROOT)), {ROOT: step})
