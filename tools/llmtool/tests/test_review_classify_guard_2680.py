@@ -254,6 +254,7 @@ MIGRATED = frozenset((
     ('active_pm_inbox', '_higher_formal_claim'),
     ('active_pm_inbox', '_review_digest'),
     ('arbiter_recovery', 'recover'),
+    ('board_check_part3', '_classify_task'),
     ('review_transcript', 'claim_usage'),
     ('review_transcript', 'truncated_fail_repost'),
     ('review_transcript', 'unposted_verdict'),

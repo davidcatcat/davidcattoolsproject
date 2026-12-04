@@ -4,7 +4,11 @@ import re
 import sys
 from datetime import datetime, timezone
 
-from . import task_advance, task_status, worker_dispatch
+from . import review_classify, task_advance, task_status, worker_dispatch
+
+# The review_classify kinds a RECORD_REVIEW_RESULT claim may be read from
+# (#2680). A ruling is not a review verdict claim and is dropped, as before.
+_REVIEW_CLAIM_KINDS = (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)
 
 
 def _bc():
@@ -312,11 +316,22 @@ def _classify_task(ctx, row, task_id, gates, rows_by_id):
     if step == 'RECORD_REVIEW_RESULT':
         matching = [item for item in bc._claims(record)
                     if item.get('pr') == number and item.get('head_sha') == head]
-        formal = [item for item in matching if 'purpose' not in item]
-        claim = (max(formal, key=lambda item: item.get('version', 0))
-                 if formal or not matching else {})
+        # #2680: kind and version come from review_classify only. A claim it
+        # answers unknown for (kind or version) builds no result.
+        known = []
+        for item in matching:
+            if review_classify.classify_item_kind(item) not in _REVIEW_CLAIM_KINDS:
+                continue
+            item_version = review_classify.classify_item_version(item)
+            if item_version == review_classify.UNKNOWN:
+                continue
+            known.append((item_version, item))
+        if known or not matching:
+            version, claim = max(known, key=lambda pair: pair[0])
+        else:
+            version, claim = None, {}
         if claim.get('state') == 'COMPLETED':
-            idle = (f"review claim v{claim.get('version')} COMPLETED: result awaiting "
+            idle = (f'review claim v{version} COMPLETED: result awaiting '
                     f'ingestion, next step {step}')
         elif claim.get('state') == 'DISPATCHED' and claim.get('executor_task') == executor:
             pid = ctx.live_process(ctx.d6_root(record, claim.get('reviewer_task')),
@@ -324,7 +339,7 @@ def _classify_task(ctx, row, task_id, gates, rows_by_id):
                                    {'session': claim.get('native_session_id')})
             if pid is not None:
                 return bc.WAITING_REVIEW, [
-                    f"review claim v{claim.get('version')} on PR #{number} head {head[:12]}; "
+                    f'review claim v{version} on PR #{number} head {head[:12]}; '
                     f'Reviewer process {pid} proven in its D6']
     if step in bc._CI_WAIT_STEPS and type(pull) is dict and head == pull['head']['sha']:
         pending = bc._pending_checks(ctx, head)
