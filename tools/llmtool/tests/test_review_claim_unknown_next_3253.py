@@ -426,7 +426,8 @@ class ExitFactsStoreShapeTests(_ExitFactsBase):
 
     def test_unknown_reason_set_is_unchanged(self):
         self.assertEqual(review_dispatch.UNKNOWN_CLAIM_REASONS, frozenset((
-            'QUOTA_OR_USAGE_LIMIT', 'REVIEWER_NOT_STARTED', 'CAUSE_NOT_ESTABLISHED')))
+            'LOGIN_REFUSED', 'QUOTA_OR_USAGE_LIMIT', 'REVIEWER_NOT_STARTED',
+            'CAUSE_NOT_ESTABLISHED')))
 
 
 if __name__ == '__main__':
