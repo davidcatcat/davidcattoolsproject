@@ -87,12 +87,123 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
         self.assertNotIn('synthetic refs race', repr(error.facts))
 
     def test_non_llmtool_failure_records_one_fixed_generic_inner_code(self):
-        error = self._run((self.before, OSError('private snapshot detail')))
-        self.assertEqual(error.code, 'FAKE_GIT_STATE_CHANGED_SNAPSHOT')
+        class NonFrameworkFailure(Exception):
+            pass
+
+        cases = []
+        for name in ('code', 'completion_code'):
+            failure = NonFrameworkFailure('private snapshot detail')
+            setattr(failure, name, 'FAKE_INNER_CODE')
+            cases.append((name, failure))
+        for facts in ({'inner_code': 'FAKE_NESTED_CODE'},
+                      {'snapshot_step': 'refs', 'git_subcommand': 'status',
+                       'git_exit_status': 128, 'inner_code': 'FAKE_NESTED_CODE'}):
+            failure = NonFrameworkFailure('private snapshot detail')
+            failure.facts = dict(facts)
+            cases.append(('facts_' + '_'.join(sorted(facts)), failure))
+        for label, failure in cases:
+            with self.subTest(case=label):
+                error = self._run((self.before, failure))
+                self.assertEqual(error.code, 'FAKE_GIT_STATE_CHANGED_SNAPSHOT')
+                self.assertEqual(error.facts, {
+                    'git_state_label': 'SNAPSHOT', 'snapshot_step': 'tree_walk',
+                    'inner_code': 'SNAPSHOT_READ_FAILED'})
+                self.assertNotIn('private snapshot detail', repr(error.facts))
+                self.assertNotIn('FAKE_', repr(error.facts))
+
+    def test_non_llmtool_step_marker_keeps_the_generic_inner_code(self):
+        failure = RuntimeError('private snapshot detail')
+        failure.snapshot_step = 'refs'
+        error = self._run((self.before, failure))
         self.assertEqual(error.facts, {
-            'git_state_label': 'SNAPSHOT', 'snapshot_step': 'tree_walk',
+            'git_state_label': 'SNAPSHOT', 'snapshot_step': 'refs',
             'inner_code': 'SNAPSHOT_READ_FAILED'})
         self.assertNotIn('private snapshot detail', repr(error.facts))
+
+    def test_non_llmtool_git_attributes_keep_metadata_but_not_its_code(self):
+        failure = RuntimeError('private snapshot detail')
+        failure.code = 'FAKE_INNER_CODE'
+        failure.git_subcommand = 'rev-parse'
+        failure.git_exit_status = 128
+        error = self._run((self.before, failure))
+        self.assertEqual(error.facts, {
+            'git_state_label': 'SNAPSHOT', 'snapshot_step': 'git_identity',
+            'git_subcommand': 'rev-parse', 'git_exit_status': 128,
+            'inner_code': 'SNAPSHOT_READ_FAILED'})
+        self.assertNotIn('private snapshot detail', repr(error.facts))
+        self.assertNotIn('FAKE_', repr(error.facts))
+
+    def test_llmtool_failure_keeps_bounded_nested_inner_code(self):
+        failure = task_completion.LLMToolError('synthetic framework detail')
+        failure.facts = {'inner_code': 'ROUTE_GIT_INSPECTION_FAILED'}
+        error = self._run((self.before, failure))
+        self.assertEqual(error.facts, {
+            'git_state_label': 'SNAPSHOT', 'snapshot_step': 'tree_walk',
+            'inner_code': 'ROUTE_GIT_INSPECTION_FAILED'})
+        self.assertNotIn('synthetic framework detail', repr(error.facts))
+
+    def test_route_error_keeps_its_bounded_inner_code(self):
+        failure = RouteError('ROUTE_GIT_STATUS_INVALID')
+        error = self._run((self.before, failure))
+        self.assertEqual(error.facts, {
+            'git_state_label': 'SNAPSHOT', 'snapshot_step': 'tree_walk',
+            'inner_code': 'ROUTE_GIT_STATUS_INVALID'})
+
+    def test_pre_run_git_read_failure_keeps_fixed_metadata(self):
+        failure = task_completion.LLMToolError('synthetic identity read race')
+        failure.completion_code = 'GIT_INSPECTION_FAILED'
+        failure.git_subcommand = 'rev-parse'
+        failure.git_exit_status = 128
+        with mock.patch(
+                'llmtool.developer_routes.base.task_completion.collect_git_snapshot',
+                side_effect=failure):
+            with self.assertRaises(RouteError) as caught:
+                run_route(self.route, self.request, gate=lambda: True,
+                          runner=lambda *args: self.fail('runner must not start'),
+                          boundary=SnapshotFakeBoundary(),
+                          snapshot=lambda root: self.before)
+        error = caught.exception
+        self.assertEqual(error.code, 'FAKE_D6_BINDING_INVALID')
+        self.assertEqual(error.facts, {
+            'snapshot_step': 'git_identity', 'git_subcommand': 'rev-parse',
+            'git_exit_status': 128, 'inner_code': 'GIT_INSPECTION_FAILED'})
+        self.assertNotIn('synthetic identity read race', repr(error.facts))
+
+    def test_post_run_git_status_read_failure_keeps_fixed_metadata(self):
+        failure = task_completion.LLMToolError('synthetic status read race')
+        failure.completion_code = 'GIT_INSPECTION_FAILED'
+        failure.git_subcommand = 'status'
+        failure.git_exit_status = 1
+        with mock.patch(
+                'llmtool.developer_routes.base.task_completion.collect_git_snapshot',
+                side_effect=(self.git, failure)):
+            with mock.patch('llmtool.developer_routes.base._git_status_paths',
+                            return_value=()):
+                with self.assertRaises(RouteError) as caught:
+                    run_route(self.route, self.request, gate=lambda: True,
+                              runner=lambda *args: (0, b'output', b''),
+                              boundary=SnapshotFakeBoundary(),
+                              snapshot=mock.Mock(
+                                  side_effect=(self.before, self.after)))
+        error = caught.exception
+        self.assertEqual(error.code, 'FAKE_GIT_STATE_CHANGED_SNAPSHOT')
+        self.assertEqual(error.facts, {
+            'git_state_label': 'SNAPSHOT', 'snapshot_step': 'status',
+            'git_subcommand': 'status', 'git_exit_status': 1,
+            'inner_code': 'GIT_INSPECTION_FAILED'})
+        self.assertNotIn('synthetic status read race', repr(error.facts))
+
+    def test_raw_refs_read_failure_infers_the_refs_step(self):
+        failure = task_completion.LLMToolError('synthetic refs read race')
+        failure.completion_code = 'GIT_INSPECTION_FAILED'
+        failure.git_subcommand = 'for-each-ref'
+        error = self._run((self.before, failure))
+        self.assertEqual(error.code, 'FAKE_GIT_STATE_CHANGED_SNAPSHOT')
+        self.assertEqual(error.facts, {
+            'git_state_label': 'SNAPSHOT', 'snapshot_step': 'refs',
+            'git_subcommand': 'for-each-ref',
+            'inner_code': 'GIT_INSPECTION_FAILED'})
+        self.assertNotIn('synthetic refs read race', repr(error.facts))
 
     def test_refs_read_race_records_refs_step_and_inner_code(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -127,6 +238,8 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
                     phase['failed'] = True
                     failure = task_completion.LLMToolError('synthetic refs race')
                     failure.completion_code = 'GIT_INSPECTION_FAILED'
+                    failure.git_subcommand = 'for-each-ref'
+                    failure.git_exit_status = 128
                     raise failure
                 return real_git(git_root, args, **kwargs)
 
@@ -144,6 +257,8 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
         self.assertEqual(error.code, 'FAKE_GIT_STATE_CHANGED_SNAPSHOT')
         self.assertEqual(error.facts['git_state_label'], 'SNAPSHOT')
         self.assertEqual(error.facts['snapshot_step'], 'refs')
+        self.assertEqual(error.facts['git_subcommand'], 'for-each-ref')
+        self.assertEqual(error.facts['git_exit_status'], 128)
         self.assertEqual(error.facts['inner_code'], 'GIT_INSPECTION_FAILED')
         self.assertNotIn(str(root), repr(error.facts))
         self.assertNotIn('synthetic refs race', repr(error.facts))

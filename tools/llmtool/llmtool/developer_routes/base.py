@@ -1031,6 +1031,8 @@ def _snapshot_step(exc, default_step):
 def _snapshot_default_step(exc, fallback):
     """Infer a fixed step from a Git read when the failure carries no step."""
     subcommand = getattr(exc, 'git_subcommand', None)
+    if subcommand == 'for-each-ref':
+        return SNAPSHOT_STEP_REFS
     if subcommand == 'status':
         return SNAPSHOT_STEP_STATUS
     if subcommand in ('ls-files',):
@@ -1041,19 +1043,27 @@ def _snapshot_default_step(exc, fallback):
 
 
 def _snapshot_inner_code(exc):
-    """Return a bounded inner code; any other exception gets one fixed code."""
-    for name in ('completion_code', 'code'):
-        value = getattr(exc, name, None)
-        if type(value) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', value):
-            return value
+    """Return a bounded inner code; only framework errors keep their own code."""
+    if isinstance(exc, LLMToolError):
+        for name in ('completion_code', 'code'):
+            value = getattr(exc, name, None)
+            if type(value) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', value):
+                return value
     return SNAPSHOT_INNER_CODE
 
 
 def _snapshot_failure_facts(exc, default_step):
-    """Fixed metadata only: step, Git subcommand/status and inner code."""
+    """Fixed metadata only: step, Git subcommand/status and inner code.
+
+    Only ``LLMToolError`` (including ``RouteError``) carries trusted framework
+    facts and codes. Any other exception contributes no facts or code and gets
+    the one fixed generic inner code; only its bounded Git step/subcommand
+    status attributes are kept, because those say whether Git ran.
+    """
     facts = {}
+    framework = isinstance(exc, LLMToolError)
     existing = getattr(exc, 'facts', None)
-    if isinstance(existing, Mapping):
+    if framework and isinstance(existing, Mapping):
         for key in _SNAPSHOT_FACT_KEYS:
             if key in existing:
                 facts[key] = existing[key]
@@ -1071,7 +1081,7 @@ def _snapshot_failure_facts(exc, default_step):
     else:
         facts.pop('git_exit_status', None)
     inner = facts.get('inner_code')
-    facts['inner_code'] = (inner if type(inner) is str and
+    facts['inner_code'] = (inner if framework and type(inner) is str and
                            re.fullmatch(r'[A-Z0-9_]{1,64}', inner) is not None
                            else _snapshot_inner_code(exc))
     return facts
