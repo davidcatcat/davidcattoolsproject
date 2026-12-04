@@ -84,8 +84,13 @@ class LineageDelegateIntegrationTests(unittest.TestCase):
     def record_pm(self, continues=None):
         """Create a Task the way task record-pm does, under the continues lock."""
         task_id = new_id()
-        response = json.dumps({'schema_version': 1, 'summary': 'Fixture response.',
-                               'developer_assignment': ASSIGNMENT})
+        # The real record-pm response: exactly schema_version, summary and a
+        # developer_assignment of exactly route, risk, goal and acceptance. The
+        # stored pm_assignment adds schema_version; the response's does not.
+        response = json.dumps({
+            'schema_version': 1, 'summary': 'Fixture response.',
+            'developer_assignment': {key: value for key, value in ASSIGNMENT.items()
+                                     if key != 'schema_version'}})
 
         def create():
             task_submission_cli._record_pm_create(
@@ -98,6 +103,21 @@ class LineageDelegateIntegrationTests(unittest.TestCase):
                 lineage_counts.check_continues(self.store, task_id, continues)
                 create()
         return task_id
+
+    def claim_repair(self, owner, repair, *, pr, head, executor):
+        """Record `repair` as a review repair Task, the way a repair claim names it (#3277).
+
+        A bare record-pm continuation is a PM_SPEC_CORRECTION original and is not
+        a counted repair; a real repair is named by a review repair claim on the
+        Task it repairs.
+        """
+        claims = list(self.store.get(owner).get('review_repair_claims', []))
+        claims.append({
+            'executor_task': executor, 'pr': pr, 'head_sha': head, 'version': 1,
+            'attempt': 1, 'state': 'CLAIMED', 'comment_id': 1, 'packet_sha256': 'd' * 64,
+            'claimed_at': AT, 'repair_task_id': repair, 'family': f'pr-{pr}'})
+        with codex_dispatch_allowed():
+            self.store.update(owner, review_repair_claims=claims)
 
     def delegate(self, task_id, executor, source, pr):
         """Run the chain gate with a claim that writes the Developer assignment."""
@@ -180,9 +200,11 @@ class LineageDelegateIntegrationTests(unittest.TestCase):
         self.assertEqual(self.delegate(a, 'executor-a', SOURCE, 101), 'CLAIMED')
         self.finish(a, HEAD_A)
         b = self.record_pm(continues=a)
+        self.claim_repair(a, b, pr=101, head=HEAD_A, executor='executor-a')
         self.assertEqual(self.delegate(b, 'executor-b', HEAD_A, 102), 'CLAIMED')
         self.finish(b, HEAD_B)
         c = self.record_pm(continues=b)
+        self.claim_repair(b, c, pr=102, head=HEAD_B, executor='executor-b')
         self.assertEqual(self.store.get(c)['continues'], b)
 
         # The repair count never resets: C's own D6 and PR are new, the chain is full.
@@ -219,14 +241,8 @@ class LineageDelegateIntegrationTests(unittest.TestCase):
         self.assertEqual(self.store.get(b).get('high_debug', []), [])
 
 
-class OwnerPolicyChainTests(LineageDelegateIntegrationTests):
-    """#2367: under the repository policy (5 repairs) the chain is not full at 2 runs."""
-
-    POLICY_OVERRIDE = None
-    test_chain_count_link_and_debug = None
-
-    def test_third_run_of_the_chain_is_repair_two_not_the_limit(self):
-        self.assertEqual(repair_policy.load_policy()['repair_max'], 5)
+    def test_bare_record_pm_continuations_are_psc_originals(self):
+        """#3277: a record-pm continuation named by no repair claim is not a repair."""
         a = self.record_pm()
         self.assertEqual(self.delegate(a, 'executor-a', SOURCE, 101), 'CLAIMED')
         self.finish(a, HEAD_A)
@@ -234,6 +250,30 @@ class OwnerPolicyChainTests(LineageDelegateIntegrationTests):
         self.assertEqual(self.delegate(b, 'executor-b', HEAD_A, 102), 'CLAIMED')
         self.finish(b, HEAD_B)
         c = self.record_pm(continues=b)
+        # Two runs would fill a chain of one repair if B were a repair; B is a
+        # PSC original, so C is admitted.
+        self.assertEqual(self.delegate(c, 'executor-c', HEAD_B, 103), 'CLAIMED')
+        self.assert_released(a)
+
+
+class OwnerPolicyChainTests(LineageDelegateIntegrationTests):
+    """#2367: under the repository policy (5 repairs) the chain is not full at 2 runs."""
+
+    POLICY_OVERRIDE = None
+    test_chain_count_link_and_debug = None
+    test_bare_record_pm_continuations_are_psc_originals = None
+
+    def test_third_run_of_the_chain_is_repair_two_not_the_limit(self):
+        self.assertEqual(repair_policy.load_policy()['repair_max'], 5)
+        a = self.record_pm()
+        self.assertEqual(self.delegate(a, 'executor-a', SOURCE, 101), 'CLAIMED')
+        self.finish(a, HEAD_A)
+        b = self.record_pm(continues=a)
+        self.claim_repair(a, b, pr=101, head=HEAD_A, executor='executor-a')
+        self.assertEqual(self.delegate(b, 'executor-b', HEAD_A, 102), 'CLAIMED')
+        self.finish(b, HEAD_B)
+        c = self.record_pm(continues=b)
+        self.claim_repair(b, c, pr=102, head=HEAD_B, executor='executor-b')
         # A new Task, D6 and PR keep the count. Two previous runs make C
         # repair two, still before the Debug requirement.
         self.assertEqual(self.delegate(c, 'executor-c', HEAD_B, 103), 'CLAIMED')
