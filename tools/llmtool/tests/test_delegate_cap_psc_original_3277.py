@@ -303,24 +303,36 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
         self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
 
     def test_rca_threshold_unchanged_with_psc(self):
-        records = [
-            _make_run('root', created_at='2026-12-01T00:00:00Z'),
-            _make_run(
-                'psc1',
-                continues='root',
-                created_at='2026-12-01T01:00:00Z',
-                response=_pm_response(),
-            ),
-            _make_run('r1', continues='psc1', created_at='2026-12-01T02:00:00Z'),
-            _make_run('r2', continues='r1', created_at='2026-12-01T03:00:00Z'),
-        ]
+        # #3471: a PSC original does not count toward the Debug threshold; the
+        # threshold is reached by real repairs alone, at the same number as
+        # without a PSC original (the original and three repairs).
+        def records(repair_count):
+            runs = [
+                _make_run('root', created_at='2026-12-01T00:00:00Z'),
+                _make_run(
+                    'psc1',
+                    continues='root',
+                    created_at='2026-12-01T01:00:00Z',
+                    response=_pm_response(),
+                ),
+            ]
+            previous = 'psc1'
+            for number in range(repair_count):
+                name = f'r{number + 1}'
+                runs.append(_make_run(name, continues=previous,
+                                      created_at=f'2026-12-01T02:{number:02d}:00Z'))
+                previous = name
+            return runs
+
         policy = {'repair_max': 5, 'test_fail_max': 5}
-        store = _make_store(records)
-        with mock.patch.object(task_submission_cli, '_check_repair_rca') as rca_mock:
-            task_submission_cli._check_chain_repair_count(
-                self._args('r3'), store, None, policy, _chain_view(records),
-            )
-            self.assertEqual(rca_mock.call_count, 1)
+        for repair_count, expected_calls in ((2, 0), (3, 1)):
+            run_records = records(repair_count)
+            with mock.patch.object(task_submission_cli, '_check_repair_rca') as rca_mock:
+                task_submission_cli._check_chain_repair_count(
+                    self._args('cur'), _make_store(run_records), None, policy,
+                    _chain_view(run_records),
+                )
+                self.assertEqual(rca_mock.call_count, expected_calls)
 
     def test_below_limit_does_not_read_current_task(self):
         store = _make_store([])
