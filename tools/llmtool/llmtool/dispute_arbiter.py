@@ -357,14 +357,19 @@ def collect_claude_ruling(store, task, entry, claim, *, run=subprocess.run,
 
     if type(task) is not dict or type(entry) is not dict or type(claim) is not dict:
         return 'DISPUTE_RULING_CLAIM_INVALID'
-    # #2680: the claim kind and version come from review_classify. A claim the
-    # Task store would reject is unknown and is never acted on.
+    # #2680: the claim kind and version come from review_classify, and the
+    # reader adds no shape check of its own. A claim review_classify answers
+    # unknown for (or a kind other than ruling) is refused before anything is
+    # built from it. The reader does not prove the Task store's validation:
+    # the store checks the record again at the one compare-and-update below.
     if review_classify.classify_item_kind(claim) != review_classify.KIND_RULING:
         return 'DISPUTE_RULING_CLAIM_INVALID'
     version = review_classify.classify_item_version(claim)
-    if type(version) is not int:
+    if version == review_classify.UNKNOWN:
         return 'DISPUTE_RULING_CLAIM_INVALID'
     ac = entry.get('arbiter_claim')
+    # A recognised ruling claim has a dispute dict with an int pr and
+    # review_version, a str finding_id and a str head_sha (review_classify).
     dispute = claim.get('dispute')
     reviewer_task = claim.get('reviewer_task')
     session_id = claim.get('native_session_id')
@@ -376,18 +381,14 @@ def collect_claude_ruling(store, task, entry, claim, *, run=subprocess.run,
             type(reviewer_task) is not str or
             review_transcript._REVIEWER.fullmatch(reviewer_task) is None or
             type(session_id) is not str or
-            review_transcript._UUID.fullmatch(session_id) is None or
-            type(dispute) is not dict):
+            review_transcript._UUID.fullmatch(session_id) is None):
         return 'DISPUTE_RULING_CLAIM_INVALID'
 
-    pr = dispute.get('pr')
-    finding_id = dispute.get('finding_id')
-    head = dispute.get('head_sha')
-    review_version = dispute.get('review_version')
-    if (type(pr) is not int or isinstance(pr, bool) or
-            type(review_version) is not int or isinstance(review_version, bool) or
-            type(finding_id) is not str or type(head) is not str or
-            pr != entry.get('pr') or finding_id != entry.get('finding_id') or
+    pr = dispute['pr']
+    finding_id = dispute['finding_id']
+    head = dispute['head_sha']
+    review_version = dispute['review_version']
+    if (pr != entry.get('pr') or finding_id != entry.get('finding_id') or
             head != entry.get('head_sha') or review_version != entry.get('review_version') or
             claim.get('pr') != pr or claim.get('head_sha') != head):
         return 'DISPUTE_RULING_CLAIM_INVALID'

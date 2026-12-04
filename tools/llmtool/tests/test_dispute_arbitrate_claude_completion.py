@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from llmtool import (  # noqa: E402
     dispute_arbiter,
+    review_classify,
     review_transcript,
     role_config,
     task_completion,
@@ -805,22 +806,66 @@ class ClaudeRulingCollectionTests(unittest.TestCase):
         self.assertEqual(stored['review_disputes'][0]['history'][-1]['event'],
                          'ARBITER_COMPLETED')
 
-    def test_claim_the_store_would_reject_is_unknown_and_not_acted_on(self):
+    def test_recognised_ruling_claim_with_an_extra_field_is_collected_as_before(self):
+        # review_classify recognises the claim as a ruling, so the reader
+        # behaves as before; it adds no shape check of its own (the Task store
+        # validates the record at the compare-and-update).
+        self._seed()
+        self._write_transcript(_transcript_bytes([_assistant_entry(_ruling_text())]))
+        rec = self.store.get(TASK)
+        claim = dict(rec['review_dispatch_claim'][self._ruling_claim_index(rec)],
+                     extra_note='synthetic extra field')
+        self.assertEqual(review_classify.classify_item_kind(claim),
+                         review_classify.KIND_RULING)
+        self.assertEqual(review_classify.classify_item_version(claim), ARBITER_VERSION)
+        result = dispute_arbiter.collect_claude_ruling(
+            self.store, rec, rec['review_disputes'][0], claim)
+        self.assertIs(type(result), dict)
+        self.assertEqual(result['state'], 'COMPLETED')
+        self.assertEqual(result['version'], ARBITER_VERSION)
+        self.assertEqual(result['review_result']['verdict'], 'RULING')
+        self.assertEqual(result['review_result']['outcome'], 'UPHELD')
+        self.assertNotIn('extra_note', result)
+        stored = self.store.get(TASK)
+        self.assertEqual(
+            stored['review_dispatch_claim'][self._ruling_claim_index(stored)]['state'],
+            'COMPLETED')
+
+    def test_recognised_non_ruling_kind_is_refused_as_before(self):
+        self._seed()
+        self._write_transcript(_transcript_bytes([_assistant_entry(_ruling_text())]))
+        before = self._record_bytes()
+        rec = self.store.get(TASK)
+        claim = rec['review_dispatch_claim'][self._ruling_claim_index(rec)]
+        without_purpose = dict(claim)
+        del without_purpose['purpose']
+        security = dict(without_purpose, review_kind='security')
+        for name, other_claim, kind in (
+                ('no purpose', without_purpose, review_classify.KIND_FORMAL),
+                ('review_kind security', security, review_classify.KIND_SECURITY)):
+            with self.subTest(case=name):
+                self.assertEqual(review_classify.classify_item_kind(other_claim), kind)
+                self.run_calls.clear()
+                self.assertEqual(
+                    dispute_arbiter.collect_claude_ruling(
+                        self.store, rec, rec['review_disputes'][0], other_claim),
+                    'DISPUTE_RULING_CLAIM_INVALID')
+                self.assertEqual(self.run_calls, [])
+                self.assertEqual(self._record_bytes(), before)
+
+    def test_claim_review_classify_answers_unknown_for_is_not_acted_on(self):
         self._seed()
         self._write_transcript(_transcript_bytes([_assistant_entry(_ruling_text())]))
         before = self._record_bytes()
         rec = self.store.get(TASK)
         claim = rec['review_dispatch_claim'][self._ruling_claim_index(rec)]
         dispute = claim['dispute']
-        without_purpose = dict(claim)
-        del without_purpose['purpose']
         cases = {
             'review_kind formal': dict(claim, review_kind='formal'),
             'review_kind security': dict(claim, review_kind='security'),
             'purpose case variant': dict(claim, purpose='Dispute_Ruling'),
             'purpose other value': dict(claim, purpose='dispute_rulings'),
             'purpose not str': dict(claim, purpose=1),
-            'no purpose': without_purpose,
             'version bool': dict(claim, version=True),
             'version str': dict(claim, version=str(ARBITER_VERSION)),
             'version zero': dict(claim, version=0),
@@ -838,6 +883,10 @@ class ClaudeRulingCollectionTests(unittest.TestCase):
         }
         for name, bad_claim in cases.items():
             with self.subTest(case=name):
+                self.assertEqual(review_classify.classify_item_kind(bad_claim),
+                                 review_classify.UNKNOWN)
+                self.assertEqual(review_classify.classify_item_version(bad_claim),
+                                 review_classify.UNKNOWN)
                 self.run_calls.clear()
                 self.assertEqual(
                     dispute_arbiter.collect_claude_ruling(
@@ -870,7 +919,7 @@ class ClaudeRulingCollectionTests(unittest.TestCase):
                 self.assertEqual(self.run_calls, [])
                 self.assertEqual(self._record_bytes(), before)
 
-    def test_record_item_the_store_would_reject_is_not_matched(self):
+    def test_record_item_review_classify_answers_unknown_for_is_not_matched(self):
         self._seed()
         self._write_transcript(_transcript_bytes([_assistant_entry(_ruling_text())]))
         before = self._record_bytes()
@@ -882,6 +931,8 @@ class ClaudeRulingCollectionTests(unittest.TestCase):
                 ('version bool', dict(claim, version=True)),
                 ('purpose case variant', dict(claim, purpose='DISPUTE_RULING'))):
             with self.subTest(case=name):
+                self.assertEqual(review_classify.classify_item_kind(bad_item),
+                                 review_classify.UNKNOWN)
                 claims = list(rec['review_dispatch_claim'])
                 claims[index] = bad_item
                 self.assertEqual(
