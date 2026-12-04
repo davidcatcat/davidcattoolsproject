@@ -24,7 +24,9 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .nb-blocked { flex: 1 1 200px; }
 .ntitle { display: flex; gap: 8px; align-items: baseline; white-space: nowrap; }
 .num { font-size: 16px; color: #e8425f; }
-.nb.clear .num { color: #2f9e58; }
+.nb.clear .num, .num.fine { color: #2f9e58; }
+.num.warn { color: #d9831a; }
+.num.dim { color: #8c7f86; font-size: 12px; }
 .nbody { display: flex; min-width: 0; }
 .note { font-size: 11px; color: #8c7f86; white-space: nowrap; }
 .note.ok, .cap.ok { color: #2f9e58; }

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -787,6 +788,28 @@ def running_clis(processes) -> dict[str, str] | None:
     return out
 
 
+def host_status() -> dict:
+    """This Mac for the office wall: 1-minute load average, CPU count and how
+    full the home volume is (the monitor's own disk formula). A value that
+    cannot be read is None, never a guess."""
+    out = {"load": None, "cores": os.cpu_count(), "disk": None, "free_gb": None}
+    try:
+        out["load"] = round(os.getloadavg()[0], 2)
+    except (OSError, AttributeError):
+        pass
+    try:
+        blocks, free_blocks, available_blocks, block_size = monitor._disk_volume_stats(
+            os.path.expanduser("~"))
+        used = (blocks - free_blocks) * block_size
+        available = available_blocks * block_size
+        if used + available > 0:
+            out["disk"] = max(0, min(100, math.ceil(used * 100 / (used + available))))
+            out["free_gb"] = round(available / (1024 ** 3), 1)
+    except Exception:
+        pass
+    return out
+
+
 def pm_status(cards: list, clis: dict | None) -> dict:
     """{"line", "state"} for the office page's PM figure.
 
@@ -1129,9 +1152,10 @@ def column_since(cards: list, since: dict, now: float) -> dict:
 class Board:
     def __init__(self, scan: TaskScan, interval: float = 3.0, active_hours: float = 12.0,
                  done_hours: float = 24.0, process_source=None, ci: CiSource | None = None,
-                 snapshot_path: str | None = None, cli_source=None):
+                 snapshot_path: str | None = None, cli_source=None, host_source=None):
         self.scan = scan
         self.cli_source = cli_source or running_clis
+        self.host_source = host_source or host_status
         self.ci = ci
         self.interval = interval
         self.active_hours = active_hours
@@ -1207,6 +1231,7 @@ class Board:
             "counts": counts,
             "problems": problems,
             "pm": pm_status(cards, clis),
+            "host": self.host_source(),
             "cards": cards,
         }
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

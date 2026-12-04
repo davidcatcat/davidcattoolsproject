@@ -185,13 +185,33 @@
     wall[key] = { el: n, num: num, body: bodyEl, sig: null };
     return n;
   }
+  function hostNote() {
+    // This Mac: 1-minute load average and how full the home volume is.
+    var load = el("b", "num", "—"), disk = el("b", "num", "—");
+    var loadSub = el("span", "note"), diskSub = el("span", "note");
+    wall.host = { load: load, loadSub: loadSub, disk: disk, diskSub: diskSub };
+    return el("div", "nb nb-host", null, el("div", "ntitle", "Mac 負載", load, loadSub),
+      el("div", "ntitle", "硬碟已用", disk, diskSub));
+  }
+  function level(node, word) { node.className = "num" + (word ? " " + word : ""); }
+  function drawHost(h) {
+    h = h || {};
+    var known = typeof h.load === "number", cores = h.cores > 0 ? h.cores : 0;
+    wall.host.load.textContent = known ? h.load.toFixed(1) : "UNKNOWN";
+    wall.host.loadSub.textContent = cores ? cores + " 核" : "";
+    level(wall.host.load, !known ? "dim" : cores && h.load > cores * 2 ? "" : cores && h.load > cores ? "warn" : "fine");
+    known = typeof h.disk === "number";
+    wall.host.disk.textContent = known ? h.disk + "%" : "UNKNOWN";
+    wall.host.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : "";
+    level(wall.host.disk, !known ? "dim" : h.disk >= 90 ? "" : "fine");
+  }
   function pane() { return el("div", "pane2", null, el("i", "c1"), el("i", "c2")); }
   function build() {
     var sum = el("div", "sum");
     wall.sum = sum;
     wall.clock = el("div", "clock", "--:--");
     var w = el("div", "wall", null, art("books", 5), sum, note("blocked", "阻塞公告板"), note("external", "等外部"),
-      note("late", "同區超過 30 分"), pane(), wall.clock, pane());
+      hostNote(), pane(), wall.clock, pane());
     var top = el("div", "row top", null, zone("inbox", "收件區", "#b9aec0"), zone("pm", "PM 派工台", "#f7785a"),
       zone("dev", "開發區", "#5aa9ff"), zone("rest", "休息區", "#5fcf9a"));
     walk = el("div", "walk", null, el("span", "", "走道：單子換區時從這裡走過去"));
@@ -206,14 +226,13 @@
   // ---- what the board says, sorted into the room ---------------------------
   function sortInto(d) {
     var m = { inbox: [], pm: [], dev: [], test: [], review: [], repair: [], ship: [], blocked: [], external: [],
-      done: [], zoneOf: {}, late: 0, ciRunning: {}, ec2: 0 };
+      done: [], zoneOf: {}, ciRunning: {}, ec2: 0 };
     d.cards.forEach(function (c) {
       var col = c.column === "external" ? c.stage : c.column;
       var z = ZONE[col] || "blocked";
       m.zoneOf[c.id] = z;
       m[z].push(c);
       if (c.column === "external") m.external.push(c);
-      if (c.stuck && z !== "inbox" && z !== "done") m.late++;
       if (c.running === "ec2") m.ec2++;
       if (c.ci && c.pr && z !== "done") Object.keys(c.ci).forEach(function (k) { if (c.ci[k] === "running") m.ciRunning[c.pr] = 1; });
     });
@@ -410,9 +429,7 @@
     fill("external", parts.join("・"), function (b) {
       b.appendChild(el("span", "note", parts.length ? parts.join("・") + "（單子上有 ⏳）" : "會自己往下走的等待：沒有"));
     });
-    wall.late.num.textContent = m.late;
-    wall.late.el.classList.toggle("clear", !m.late);
-    fill("late", String(m.late > 0), function (b) { b.appendChild(el("span", "note", m.late ? "單子上有 … 記號" : "沒有久留的單子")); });
+    drawHost(d.host);
   }
 
   // ---- motion that follows a real change ----------------------------------
