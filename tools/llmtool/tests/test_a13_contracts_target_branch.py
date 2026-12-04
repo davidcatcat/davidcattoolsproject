@@ -524,7 +524,11 @@ class TestA13TargetBranchConsistency(unittest.TestCase):
         # flag is refused before the branch rule, and its value must not
         # surface in the error message either.
         for flag in (1, 0, "yes", "false", None):
-            self.assertIsNotInstance(flag, bool)
+            # Derived from the flag's own type (the guard checks the
+            # exact type, not just bool-ness); the assertion is
+            # written without assertIsNotInstance for compatibility
+            # with older test runners.
+            self.assertTrue(type(flag) is not bool)
             try:
                 _require_supported_target_branch(
                     _UNAUDITED_ONLY_BRANCH, flag
