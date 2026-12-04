@@ -59,7 +59,7 @@ def _dispute_entry_state(record, claim):
     if review_classify.classify_item_kind(claim) != review_classify.KIND_RULING:
         return UNKNOWN
     version = review_classify.classify_item_version(claim)
-    if type(version) is not int:
+    if version == review_classify.UNKNOWN:
         return UNKNOWN
     disputes = record.get("review_disputes")
     if type(disputes) is not list:
@@ -174,7 +174,7 @@ def _other_events(record):
         # not recognise gets no REVIEW or DISPUTE row and no version.
         claim_kind = review_classify.classify_item_kind(item)
         version = review_classify.classify_item_version(item)
-        if claim_kind == review_classify.UNKNOWN or type(version) is not int:
+        if claim_kind == review_classify.UNKNOWN or version == review_classify.UNKNOWN:
             text = ("review claim of unknown kind PR #" + value(item, "pr") + " "
                     + value(item, "state") + ", reviewer task " + value(item, "reviewer_task")
                     + " (not classified)")
