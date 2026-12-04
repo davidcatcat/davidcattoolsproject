@@ -204,13 +204,13 @@
   function level(node, word) { node.className = "num" + (word ? " " + word : ""); }
   function drawHost(h) {
     h = h || {};
-    var known = typeof h.load === "number", cores = h.cores > 0 ? h.cores : 0;
+    var known = typeof h.load === "number", cores = typeof h.cores === "number" && h.cores > 0 ? h.cores : null;
     wall.host.load.textContent = known ? h.load.toFixed(1) : "UNKNOWN";
-    wall.host.loadSub.textContent = cores ? cores + " 核" : "";
+    wall.host.loadSub.textContent = cores ? cores + " 核" : BoardCheck.shown(h.cores);
     level(wall.host.load, !known ? "dim" : cores && h.load > cores * 2 ? "" : cores && h.load > cores ? "warn" : "fine");
     known = typeof h.disk === "number";
     wall.host.disk.textContent = known ? h.disk + "%" : "UNKNOWN";
-    wall.host.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : "";
+    wall.host.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : BoardCheck.shown(h.free_gb);
     level(wall.host.disk, !known ? "dim" : h.disk >= 90 ? "" : "fine");
   }
 

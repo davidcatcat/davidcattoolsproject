@@ -155,13 +155,13 @@
   function level(node, word) { node.className = "num" + (word ? " " + word : ""); }
   function drawWall(d, days) {
     var h = d.host || {};
-    var known = typeof h.load === "number", cores = h.cores > 0 ? h.cores : 0;
+    var known = typeof h.load === "number", cores = typeof h.cores === "number" && h.cores > 0 ? h.cores : null;
     ui.load.textContent = known ? h.load.toFixed(1) : UNKNOWN;
-    ui.loadSub.textContent = cores ? cores + " 核" : "";
+    ui.loadSub.textContent = cores ? cores + " 核" : BoardCheck.shown(h.cores);
     level(ui.load, !known ? "dim" : cores && h.load > cores * 2 ? "" : cores && h.load > cores ? "warn" : "fine");
     known = typeof h.disk === "number";
     ui.disk.textContent = known ? h.disk + "%" : UNKNOWN;
-    ui.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : "";
+    ui.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : BoardCheck.shown(h.free_gb);
     level(ui.disk, !known ? "dim" : h.disk >= 90 ? "" : "fine");
     var now = new Date();
     ui.clock.textContent = two(now.getHours()) + ":" + two(now.getMinutes());
@@ -297,7 +297,7 @@
     var held = d.cards.filter(function (c) { return c.column === "external" && c.stuck; });
     if (held.length) pins.push(["warn", "▲", held.length + " 張等外部超過 30 分：" + held.slice(0, 3).map(label).join("、")]);
     var h = d.host || {};
-    if (typeof h.disk === "number" && h.disk >= 90) pins.push(["bad", "!", "硬碟已用 " + h.disk + "%，剩 " + h.free_gb + " GB"]);
+    if (typeof h.disk === "number" && h.disk >= 90) pins.push(["bad", "!", "硬碟已用 " + h.disk + "%，剩 " + BoardCheck.shown(h.free_gb) + " GB"]);
     if (typeof h.load === "number" && h.cores > 0 && h.load > h.cores * 2) pins.push(["warn", "▲", "Mac 負載 " + h.load.toFixed(1) + "，超過核心數的兩倍"]);
     var ready = d.cards.filter(function (c) { return c.ready; });
     if (ready.length) pins.push(["good", "✓", ready.length + " 張可合併：" + ready.slice(0, 3).map(label).join("、")]);

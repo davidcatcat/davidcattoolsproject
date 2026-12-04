@@ -4,6 +4,7 @@
 (function (global) {
   "use strict";
   var TABLE_URL = "board_fields.json";
+  var ENTRY_KEY = "_entry";
   var table = null;
   var loading = null;
 
@@ -30,23 +31,60 @@
     for (var i = 0; i < shapes.length; i++) if (matchesShape(value, shapes[i])) return null;
     return "got " + typeof value + ", expected " + shapes.join("|");
   }
-  function sectionErrors(obj, spec, path, isLoading) {
+  // A nested object or list element is judged against the section its field
+  // names, so every section of the table is traversed rather than a fixed set.
+  function nestedErrors(value, spec, path) {
+    if (isObject(value)) {
+      if (!spec.section) return [path + ": nested object has no section in board_fields.json"];
+      return sectionErrors(value, spec.section, path, false);
+    }
+    if (Array.isArray(value)) {
+      var errors = [];
+      value.forEach(function (element, index) {
+        var where = path + "[" + index + "]";
+        if (spec.section) errors = errors.concat(sectionErrors(element, spec.section, where, false));
+        else errors.push(where + ": list element has no section in board_fields.json");
+      });
+      return errors;
+    }
+    return [];
+  }
+  function sectionErrors(value, sectionName, path, isLoading) {
+    var sections = table.sections;
+    if (!Object.prototype.hasOwnProperty.call(sections, sectionName)) {
+      return [path + ": section " + sectionName + " is not in board_fields.json"];
+    }
+    var spec = sections[sectionName];
+    var keys = Object.keys(spec);
+    // A section whose only field is _entry describes a bare list element.
+    if (keys.length === 1 && keys[0] === ENTRY_KEY) {
+      var entryError = fieldError(value, spec[ENTRY_KEY]);
+      if (entryError) return [path + ": " + entryError];
+      if (isObject(value) || Array.isArray(value)) {
+        return [path + ": nested value has no section in board_fields.json"];
+      }
+      return [];
+    }
+    if (!isObject(value)) return [path + ": expected object, got " + typeof value];
     var errors = [];
-    if (!isObject(obj)) return [path + ": expected object, got " + typeof obj];
-    Object.keys(obj).forEach(function (key) {
+    Object.keys(value).forEach(function (key) {
       if (!Object.prototype.hasOwnProperty.call(spec, key)) {
         errors.push(path + "." + key + ": unexpected field not in board_fields.json");
       }
     });
     Object.keys(spec).forEach(function (key) {
       var field = spec[key];
-      if (!Object.prototype.hasOwnProperty.call(obj, key)) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) {
         var required = !field.optional || (!isLoading && field.required_when_loaded);
         if (required) errors.push(path + "." + key + ": missing required field");
         return;
       }
-      var err = fieldError(obj[key], field);
-      if (err) errors.push(path + "." + key + ": " + err);
+      var error = fieldError(value[key], field);
+      if (error) {
+        errors.push(path + "." + key + ": " + error);
+        return;
+      }
+      errors = errors.concat(nestedErrors(value[key], field, path + "." + key));
     });
     return errors;
   }
@@ -54,33 +92,7 @@
   function check(payload) {
     if (!table) throw new Error("board_fields.json is not loaded");
     if (!isObject(payload)) return ["payload: expected object"];
-    var sections = table.sections;
-    var isLoading = payload.loading === true;
-    var errors = sectionErrors(payload, sections.top_level, "top_level", isLoading);
-    var cards = Array.isArray(payload.cards) ? payload.cards : [];
-    cards.forEach(function (card, index) {
-      errors = errors.concat(sectionErrors(card, sections.card, "cards[" + index + "]"));
-      if (!isObject(card)) return;
-      var events = Array.isArray(card.events) ? card.events : [];
-      events.forEach(function (event, eventIndex) {
-        errors = errors.concat(sectionErrors(
-          event, sections.event, "cards[" + index + "].events[" + eventIndex + "]"));
-      });
-      if (isObject(card.ci)) {
-        errors = errors.concat(sectionErrors(card.ci, sections.ci, "cards[" + index + "].ci"));
-      }
-    });
-    if (isObject(payload.stats)) {
-      var days = Array.isArray(payload.stats.days) ? payload.stats.days : [];
-      days.forEach(function (row, index) {
-        errors = errors.concat(sectionErrors(row, sections.stats_row, "stats.days[" + index + "]"));
-      });
-    }
-    var asks = Array.isArray(payload.asks) ? payload.asks : [];
-    asks.forEach(function (ask, index) {
-      errors = errors.concat(sectionErrors(ask, sections.ask, "asks[" + index + "]"));
-    });
-    return errors;
+    return sectionErrors(payload, "top_level", "top_level", payload.loading === true);
   }
   function load() {
     if (table) return Promise.resolve(table);
