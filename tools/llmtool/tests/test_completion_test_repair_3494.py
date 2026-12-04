@@ -20,7 +20,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from llmtool import review_repair, task_advance, task_completion, task_drive, task_submission_cli
+from llmtool import (review_repair, start_failure, task_advance, task_completion, task_drive,
+                     task_submission_cli)
 from llmtool.errors import LLMToolError
 
 import review_trust_fixture
@@ -262,6 +263,35 @@ class SourceObjectTests(unittest.TestCase):
         with self.subTest('explicit local policy'):
             local = {'direct_result_callback': {'evidence': {'test_policy': 'LOCAL'}}}
             self.assertEqual(_source(_task(developer=local)), _expected_source())
+
+    def test_a_failed_status_is_selected_whatever_its_exit_code(self):
+        # No tests found or a missing target: the completion step stores FAILED
+        # with exit code 0; selection is by status, not by exit code.
+        source = _source(_task(_completion(tests=[_failing(exit_code=0), _passing()])))
+        self.assertEqual(source, _expected_source([
+            {'path': FAIL_PATH, 'exit_code': 0, 'output_sha256': OUT1,
+             'command_sha256': CMD, 'excerpt': EXCERPT}]))
+
+    def test_an_entry_of_no_known_status_is_refused_not_guessed(self):
+        for label, entry in {
+                'passed with a non-zero exit': dict(_passing(), exit_code=1),
+                'no status with a non-zero exit': {
+                    key: value for key, value in _failing().items() if key != 'status'},
+                'unknown status': dict(_failing(), status='ERRORED')}.items():
+            with self.subTest(label):
+                with self.assertRaises(LLMToolError) as caught:
+                    _source(_task(_completion(tests=[_failing(OTHER_FAIL_PATH), entry])))
+                self.assertEqual(caught.exception.review_repair_code, INVALID)
+
+    def test_completion_gate_counts_a_failed_status_with_exit_code_zero(self):
+        failed = task_submission_cli.completion_tests_failed
+        self.assertTrue(failed([_passing(), _failing(exit_code=0)]))
+        self.assertTrue(failed([_failing()]))
+        self.assertTrue(failed([{'path': FAIL_PATH, 'exit_code': 1}]))
+        self.assertFalse(failed([_passing()]))
+        self.assertFalse(failed([{'status': 'NOT_APPLICABLE_DOCS_ONLY', 'docs_only': True}]))
+        self.assertFalse(failed([{'status': 'DEFERRED_REMOTE_RECEIPT', 'path': FAIL_PATH,
+                                  'exit_code': None}]))
 
     def test_identity_ignores_order_excerpt_and_exit_code(self):
         pairs = [(FAIL_PATH, OUT1), (OTHER_FAIL_PATH, OUT2)]
@@ -553,6 +583,60 @@ class CompletionRepairTests(unittest.TestCase):
         self.assert_refused('REPAIR_LIMIT_REACHED', remote_test_receipt=_receipt())
         self.assert_refused('REPAIR_LIMIT_REACHED', ci_failure=ci)
         self.assertEqual(len(self.claims()), limit)
+
+    def test_failed_status_with_exit_code_zero_is_repaired(self):
+        self.replace_record(_task(_completion(tests=[_failing(exit_code=0), _passing()])))
+        self.dispatch(completion_test_failure=self.source())
+        claims = self.claims()
+        self.assertEqual([(claim['family'], claim['attempt']) for claim in claims],
+                         [(EC2_FAMILY, 1)])
+        self.assertEqual(claims[0]['packet_sha256'], _identity(HEAD, [(FAIL_PATH, OUT1)]))
+        self.assertIn(f'--- {FAIL_PATH} exit_code=0',
+                      self.calls[0]['packet']['reviewer_text_excerpt_untrusted_data'])
+
+    def test_start_failure_retry_binds_the_completion_packet_to_its_claim(self):
+        self.dispatch(completion_test_failure=self.source())
+        packet, claim, root = self.calls[0]['packet'], self.claims()[0], self.store.get(TASK)
+        stored = start_failure.canonical(packet)
+        self.assertEqual(start_failure.decode_repair_packet(stored), packet)
+        with self.subTest('accept'):
+            self.assertTrue(start_failure.repair_packet_matches(packet, claim, root,
+                                                                self.store))
+        # Without the completion branch the packet's own digest is not the claim's
+        # identity hash, so the plain-digest reading would refuse it.
+        self.assertNotEqual(hashlib.sha256(stored.encode('utf-8')).hexdigest(),
+                            claim['packet_sha256'])
+
+        changed_text = dict(packet, reviewer_text_excerpt_untrusted_data=(
+            packet['reviewer_text_excerpt_untrusted_data'] + '\nextra line'))
+        header, rest = packet['reviewer_text_excerpt_untrusted_data'].split('\n', 1)
+        other_executor_header = dict(packet, reviewer_text_excerpt_untrusted_data=(
+            header.replace(f'executor={EXECUTOR}', 'executor=other-d6') + '\n' + rest))
+        other_task_header = dict(packet, reviewer_text_excerpt_untrusted_data=(
+            header.replace(f'task={TASK}', 'task=' + '9' * 32) + '\n' + rest))
+        changed_output = copy.deepcopy(root)
+        changed_output['completion']['evidence']['tests'][0]['output_sha256'] = OUT2
+        other_gates = copy.deepcopy(root)
+        other_gates['completion']['missing_gates'] = ['REVIEW_NOT_POSTED', 'TEST_FAILED']
+        cases = {
+            'changed packet text': (changed_text, claim, root),
+            'other executor in the header': (other_executor_header, claim, root),
+            'other task in the header': (other_task_header, claim, root),
+            'other failed head': (dict(packet, failed_head=OTHER_HEAD),
+                                  dict(claim, head_sha=OTHER_HEAD), root),
+            'other pr': (dict(packet, pr=PR + 1), dict(claim, pr=PR + 1), root),
+            'claim identity differs': (packet, dict(claim, packet_sha256='0' * 64), root),
+            'claim holds the plain digest': (
+                packet, dict(claim, packet_sha256=hashlib.sha256(
+                    stored.encode('utf-8')).hexdigest()), root),
+            'stored output digest changed': (packet, claim, changed_output),
+            'stored record no longer admitted': (packet, claim, other_gates),
+            'review claim': (packet, dict(claim, comment_id=5), root),
+        }
+        for label, (bad_packet, bad_claim, bad_root) in cases.items():
+            with self.subTest(f'refuse: {label}'):
+                self.assertFalse(start_failure.repair_packet_matches(
+                    bad_packet, bad_claim, bad_root, self.store))
 
     def test_repair_task_acceptance_names_the_local_completion_failure(self):
         task = self.store.get(TASK)

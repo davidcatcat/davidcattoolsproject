@@ -923,7 +923,7 @@ def _completion_test_failure(task, *, executor_task, pr_number, source):
     for entry in entries:
         if (type(entry) is not dict or set(entry) != _COMPLETION_ENTRY_FIELDS or
                 not completion_test_path_ok(entry['path']) or
-                type(entry['exit_code']) is not int or entry['exit_code'] == 0 or
+                type(entry['exit_code']) is not int or
                 type(entry['output_sha256']) is not str or
                 re.fullmatch(r'[0-9a-f]{64}', entry['output_sha256']) is None or
                 type(entry['command_sha256']) is not str or

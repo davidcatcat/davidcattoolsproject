@@ -6227,6 +6227,18 @@ _COMPLETION_EXCERPT_BYTES = 4096
 _COMPLETION_EXCERPT_LINES = 40
 
 
+def completion_tests_failed(tests):
+    """True when the completion step's TEST_FAILED gate holds for these test entries.
+
+    An entry fails when its status is FAILED, whatever its exit code (#3494: no
+    tests found or a missing target exits 0), or when it is not a docs-only or
+    deferred-receipt record and its exit code is not 0, as before.
+    """
+    return any(item.get('status') == 'FAILED' or
+               (item.get('status') not in _COMPLETION_TEST_NOT_RUN and
+                item.get('exit_code') != 0) for item in tests)
+
+
 def _completion_excerpt_text(value):
     """The text of a stored output_excerpt, or ValueError when it has no known shape.
 
@@ -6258,8 +6270,10 @@ def completion_test_failure_source(task, *, executor_task):
     admitted only when the completion is WAITING_EXECUTOR with missing_gates
     exactly ['TEST_FAILED'], completion.executor_task_id is executor_task, the
     Task's test policy is LOCAL, and every failing test entry and the stored
-    result head name one head. Failing entries are those the completion step
-    itself counts (exit code not 0, not a docs-only or deferred-receipt record).
+    result head name one head. Failing entries are selected by status: every
+    entry with status FAILED, whatever its exit code; a PASSED entry with exit
+    code 0 and a docs-only or deferred-receipt record are skipped, and any other
+    entry refuses.
     Anything missing or malformed raises COMPLETION_TEST_FAILURE_INVALID
     (review_repair_code); an excerpt that fails the sensitive screen raises the
     screen's own refusal. Excerpts are bounded and screened.
@@ -6302,9 +6316,15 @@ def completion_test_failure_source(task, *, executor_task):
     for item in tests:
         if type(item) is not dict:
             raise invalid() from None
-        if item.get('status') in _COMPLETION_TEST_NOT_RUN or item.get('exit_code') == 0:
+        status = item.get('status')
+        if status in _COMPLETION_TEST_NOT_RUN or (status == 'PASSED' and
+                                                  item.get('exit_code') == 0):
             continue
-        if (not review_repair.completion_test_path_ok(item.get('path')) or
+        # Selection is by status: a FAILED run is a failure whatever its exit
+        # code (no tests found or a missing target exits 0). Any other entry
+        # the completion gate counts has no known shape and is not repaired.
+        if (status != 'FAILED' or
+                not review_repair.completion_test_path_ok(item.get('path')) or
                 item.get('source_sha') != head or
                 type(item.get('exit_code')) is not int or
                 type(item.get('output_sha256')) is not str or
@@ -13631,9 +13651,7 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
                 write_paths=developer['write_paths'], trusted_base_sha=main_pin['sha'])
         evidence['result'] = git_evidence
         evidence['tests'] = tests
-        if any(item.get('status') not in
-               ('NOT_APPLICABLE_DOCS_ONLY', 'DEFERRED_REMOTE_RECEIPT') and
-               item.get('exit_code') != 0 for item in tests):
+        if completion_tests_failed(tests):
             missing.append('TEST_FAILED')
         elif evidence['execution_mode'] == 'HOST_WORKER' and not task_completion.validate_host_worker_receipt(
                 evidence.get('host_worker_receipt'), task_binding=task['task_binding'],
