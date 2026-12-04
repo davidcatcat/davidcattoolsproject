@@ -5621,16 +5621,27 @@ class TaskStore:
             acked.append(event)
         return acked if changed else None
 
-    def abandon(self, task_id, *, pm_session_id, reason):
-        """Record a PM-only terminal abandonment, idempotent for the same reason."""
+    def abandon(self, task_id, *, pm_session_id, reason, expected_record_sha256=None):
+        """Record a PM-only terminal abandonment, idempotent for the same reason.
+
+        #3364 B: with expected_record_sha256 the write happens only while the stored
+        record is still exactly that version, on every retry too; any other
+        version is refused (TASK_RECORD_CHANGED). Without it nothing changes.
+        """
         if (not _safe_identifier(pm_session_id, SESSION_ID) or type(reason) is not str or
                 not 1 <= len(reason) <= 500 or not reason.strip() or
-                not all(char.isprintable() for char in reason) or _emitted_sensitive(reason)):
+                not all(char.isprintable() for char in reason) or _emitted_sensitive(reason) or
+                (expected_record_sha256 is not None and
+                 (type(expected_record_sha256) is not str or
+                  re.fullmatch(r'[0-9a-f]{64}', expected_record_sha256) is None))):
             _fail('TASK_ABANDONMENT_INVALID')
         for _ in range(5):
             current = self.get(task_id)
             if current.get('pm_session_id') != pm_session_id:
                 _fail('TASK_PM_SESSION_DENIED')
+            if (expected_record_sha256 is not None and
+                    current.get('record_sha256') != expected_record_sha256):
+                _fail('TASK_RECORD_CHANGED')
             saved = current.get('abandonment')
             if saved is not None:
                 if saved['reason'] == reason:

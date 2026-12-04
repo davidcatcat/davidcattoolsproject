@@ -57,6 +57,7 @@ from . import skill_manifest
 from . import source_freshness
 from . import start_failure
 from .task_update_branch import run_task_update_branch  # noqa: F401  (#3215 CLI handler)
+from .supersede_closure import SUPERSEDE_CLOSURE_MAX, SUPERSEDE_CLOSURE_ARGS_INVALID
 from . import trust
 from .developer_routes import (AgyRoute, ClaudeRoute, GwAgentRoute, RouteError, capture_snapshot,
                                UnsupportedBoundary, check_route_model, for_platform,
@@ -1011,6 +1012,18 @@ def add_task_submission_parsers(actions):
     merge_closure.add_argument('--max-tasks', type=int, default=None, metavar='N',
                                help=('with --backfill: lower the number of merged Tasks per run '
                                      f'(1-{MERGE_CLOSURE_BACKFILL_MAX})'))
+    # #3364 B: end Tasks of a PR closed without merge whose work was replaced.
+    supersede = actions.add_parser(
+        'supersede-closure',
+        help=('End the Tasks of a PR closed without merge whose work was replaced '
+              '(dry run unless --execute)'))
+    supersede.add_argument('--pm-session', required=True,
+                           help='native PM session UUID (or stored pm- session ID)')
+    supersede.add_argument('--execute', action='store_true', default=False,
+                           help='end the selected Tasks; without it nothing is written')
+    supersede.add_argument('--max-tasks', type=int, default=None, metavar='N',
+                           help=('lower the number of Tasks per run '
+                                 f'(1-{SUPERSEDE_CLOSURE_MAX})'))
     submit =actions.add_parser('submit', help='Submit a development request to an explicit PM provider profile')
     submit.add_argument('--provider', required=True, help='configured PM provider profile; no implicit default')
     submit.add_argument('--issue', type=int,
@@ -2059,6 +2072,41 @@ def run_task_merge_closure(args, *, store=None, stdout=None):
             _lineage_refuse(MERGE_CLOSURE_FAILED)
         return outcome
     return _lineage_cli(store, stdout, call)
+
+
+def run_task_supersede_closure(args, *, store=None, stdout=None, gh_runner=None,
+                               root=None, repo=None):
+    """PM command (#3364 B): end Tasks whose PR closed without merge and was replaced.
+
+    A dry run unless --execute. GitHub is only read; see supersede_closure. Exit 1
+    when any refusal (read doubt, changed record, failed write) was counted.
+    Refuses SUPERSEDE_CLOSURE_ARGS_INVALID for a --max-tasks outside 1-50.
+    """
+    from . import supersede_closure
+    execute = getattr(args, 'execute', False) is True
+    max_tasks = getattr(args, 'max_tasks', None)
+
+    def call(store):
+        if max_tasks is not None and (type(max_tasks) is not int or
+                                      not 1 <= max_tasks <= SUPERSEDE_CLOSURE_MAX):
+            _lineage_refuse(SUPERSEDE_CLOSURE_ARGS_INVALID)
+        nonlocal gh_runner, root, repo
+        if gh_runner is None:
+            from .task_advance import _publish_run_gh as gh_runner
+        if root is None:
+            root = os.getcwd()
+        if repo is None:
+            try:
+                repo = task_completion._trusted_slug()
+            except Exception:
+                repo = None  # every GitHub read is then a doubt
+        return supersede_closure.supersede_closure(
+            store, active_pm_inbox.pm_session_key(args.pm_session),
+            gh_runner=gh_runner, root=root, repo=repo,
+            limit=SUPERSEDE_CLOSURE_MAX if max_tasks is None else max_tasks,
+            execute=execute)
+    return _lineage_cli(store, stdout, call,
+                        exit_code=lambda summary: 1 if summary['refusals'] else 0)
 
 
 def _lineage_cli(store, stdout, call, *, exit_code=None):
