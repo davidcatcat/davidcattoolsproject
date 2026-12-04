@@ -67,12 +67,27 @@ def validate_field(value, spec: dict, unknown_marker: str = "UNKNOWN") -> str | 
 
 def validate_section(
     obj: dict,
-    section_spec: dict,
-    unknown_marker: str,
+    section_name: str,
+    table: dict,
     path: str,
     *,
     is_loading: bool = False,
+    visited: set | None = None,
 ) -> list[str]:
+    """Judge ``obj`` against section ``section_name`` and, driven only by the
+    table, every nested object or list element a field of it holds.
+
+    A field whose value is an object, or a list of objects, must name its
+    section (``section``); a list of plain values must name their shapes
+    (``items_shapes``). A nested value the table does not describe is an error.
+    """
+    sections = table["sections"]
+    unknown_marker = table["unknown_marker"]
+    if section_name not in sections:
+        return [f"{path}: section {section_name!r} is not in board_fields.json"]
+    section_spec = sections[section_name]
+    if visited is not None:
+        visited.add(section_name)
     errors = []
     if type(obj) is not dict:
         return [f"{path}: expected object, got {type(obj).__name__}"]
@@ -87,39 +102,66 @@ def validate_section(
             if required:
                 errors.append(f"{path}.{key}: missing required field")
             continue
-        err = validate_field(obj[key], spec, unknown_marker)
+        value = obj[key]
+        err = validate_field(value, spec, unknown_marker)
         if err:
             errors.append(f"{path}.{key}: {err}")
+            continue
+        errors.extend(_validate_nested(value, spec, table, f"{path}.{key}", visited))
     return errors
 
 
-def validate_payload(payload: dict, table: dict) -> list[str]:
-    sections = table["sections"]
-    unknown_marker = table["unknown_marker"]
+def _validate_nested(value, spec: dict, table: dict, path: str, visited: set | None) -> list[str]:
+    if type(value) is dict:
+        if not spec.get("section"):
+            return [f"{path}: nested object has no section in board_fields.json"]
+        return validate_section(value, spec["section"], table, path, visited=visited)
+    if type(value) is list:
+        errors = []
+        for idx, element in enumerate(value):
+            where = f"{path}[{idx}]"
+            if spec.get("section"):
+                errors.extend(validate_section(element, spec["section"], table, where, visited=visited))
+            elif spec.get("items_shapes"):
+                item_spec = {"shapes": spec["items_shapes"], "nullable": False, "unknown": False}
+                err = validate_field(element, item_spec, table["unknown_marker"])
+                if err:
+                    errors.append(f"{where}: {err}")
+                elif type(element) in (dict, list):
+                    errors.append(f"{where}: nested value has no section in board_fields.json")
+            else:
+                errors.append(f"{where}: list element has no section or items_shapes in board_fields.json")
+        return errors
+    return []
+
+
+def validate_payload(payload: dict, table: dict, visited: set | None = None) -> list[str]:
     is_loading = type(payload) is dict and payload.get("loading") is True
-    errors = validate_section(
-        payload,
-        sections["top_level"],
-        unknown_marker,
-        "top_level",
-        is_loading=is_loading,
+    return validate_section(
+        payload, "top_level", table, "top_level", is_loading=is_loading, visited=visited
     )
-    for idx, card in enumerate(payload.get("cards") or []):
-        errors.extend(validate_section(card, sections["card"], unknown_marker, f"cards[{idx}]"))
-        if type(card) is dict:
-            for e_idx, event in enumerate(card.get("events") or []):
-                errors.extend(
-                    validate_section(event, sections["event"], unknown_marker, f"cards[{idx}].events[{e_idx}]")
-                )
-            if "ci" in card and card["ci"] is not None:
-                errors.extend(validate_section(card["ci"], sections["ci"], unknown_marker, f"cards[{idx}].ci"))
-    stats = payload.get("stats")
-    if type(stats) is dict:
-        for r_idx, row in enumerate(stats.get("days") or []):
-            errors.extend(validate_section(row, sections["stats_row"], unknown_marker, f"stats.days[{r_idx}]"))
-    for a_idx, ask in enumerate(payload.get("asks") or []):
-        errors.extend(validate_section(ask, sections["ask"], unknown_marker, f"asks[{a_idx}]"))
-    return errors
+
+
+def table_problems(table: dict) -> list[str]:
+    """Faults in the table itself: a structure-holding field without a section,
+    a section that does not exist, or a section nothing reaches."""
+    sections = table["sections"]
+    problems = []
+    reached = {"top_level"}
+    for name, section in sections.items():
+        for field, spec in section.items():
+            shapes = set(spec.get("shapes") or ())
+            target = spec.get("section")
+            if target is not None:
+                if target not in sections:
+                    problems.append(f"{name}.{field}: section {target!r} does not exist")
+                reached.add(target)
+            if shapes & {"object", "array"} and not target and not spec.get("items_shapes"):
+                problems.append(f"{name}.{field}: object or array field names no section")
+    for name in sections:
+        if name not in reached:
+            problems.append(f"{name}: no field names this section")
+    return problems
 
 
 def _wrong_value_for(spec: dict):
@@ -129,7 +171,7 @@ def _wrong_value_for(spec: dict):
     return "wrong-text"
 
 
-def _build_real_payload(tmp_dir: str) -> dict:
+def _build_real_payload(tmp_dir: str, process_source=None) -> dict:
     records = [
         {
             "task_id": ROOT,
@@ -243,7 +285,7 @@ def _build_real_payload(tmp_dir: str) -> dict:
     ci.refresh()
     b = board.Board(
         scan,
-        process_source=lambda: [],
+        process_source=process_source or (lambda: []),
         ci=ci,
         cli_source=lambda procs: {},
         host_source=lambda: {"load": 1.5, "cores": 4, "disk": 42, "free_gb": 100.0},
@@ -292,6 +334,96 @@ class BoardFieldsTests(unittest.TestCase):
             bad = copy.deepcopy(base)
             mutator(bad)
             self.assertTrue(validate_payload(bad, table))
+
+    def test_table_names_a_section_for_every_nested_structure(self):
+        table = _load_table()
+        self.assertEqual(table_problems(table), [])
+        broken = copy.deepcopy(table)
+        del broken["sections"]["card"]["events"]["section"]
+        self.assertTrue(table_problems(broken))
+
+    def test_every_nested_value_of_built_payloads_has_a_section(self):
+        """Payloads come from Board.refresh and the builders it calls; no
+        server is started and no request is made."""
+        table = _load_table()
+        visited: set = set()
+
+        def failing_process_source():
+            raise RuntimeError("synthetic process table failure")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            normal = _build_real_payload(tmp_dir)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with_problems = _build_real_payload(tmp_dir, process_source=failing_process_source)
+        self.assertTrue(normal["columns"])
+        self.assertTrue(normal["asks"])
+        self.assertTrue(normal["stats"]["days"])
+        self.assertTrue(with_problems["problems"])
+        self.assertEqual(with_problems["pm"]["state"], "UNKNOWN")
+        for payload in (normal, with_problems):
+            self.assertEqual(validate_payload(payload, table, visited), [])
+        # The host figure as the server builds it when nothing can be read.
+        with mock.patch.object(board.os, "getloadavg", side_effect=OSError), \
+                mock.patch.object(board.os, "cpu_count", return_value=None), \
+                mock.patch.object(board.monitor, "_disk_volume_stats", side_effect=OSError):
+            unreadable = board.host_status()
+        self.assertEqual(unreadable, {"load": None, "cores": None, "disk": None, "free_gb": None})
+        self.assertEqual(validate_section(unreadable, "host", table, "host", visited=visited), [])
+        # The host figure as the server builds it on this machine.
+        self.assertEqual(validate_section(board.host_status(), "host", table, "host"), [])
+        # Every section of the table is reached from a payload the server built.
+        self.assertEqual(visited, set(table["sections"]))
+
+    def test_nested_extra_field_or_missing_section_is_rejected(self):
+        table = _load_table()
+
+        def failing_process_source():
+            raise RuntimeError("synthetic process table failure")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base = _build_real_payload(tmp_dir, process_source=failing_process_source)
+        self.assertEqual(validate_payload(base, table), [])
+        for mutator in (
+            lambda p: p["columns"][0].__setitem__("extra_column", 1),
+            lambda p: p["counts"].__setitem__("extra_count", 1),
+            lambda p: p["problems"].append({"extra": 1}),
+            lambda p: p["pm"].__setitem__("extra_pm", "x"),
+            lambda p: p["host"].__setitem__("extra_host", 1),
+            lambda p: p["stats"].__setitem__("extra_stats", 1),
+            lambda p: p["stats"]["days"][0].__setitem__("extra_day", 1),
+            lambda p: p["asks"][0].__setitem__("extra_ask", 1),
+            lambda p: p.__setitem__("extra_nested", {"a": 1}),
+            lambda p: p.__setitem__("extra_list", [{"a": 1}]),
+        ):
+            bad = copy.deepcopy(base)
+            mutator(bad)
+            self.assertTrue(validate_payload(bad, table))
+        # A nested value the table gives no section is an error, even where
+        # the table lists the field.
+        for section_name, field in (
+            ("top_level", "columns"),
+            ("top_level", "counts"),
+            ("top_level", "pm"),
+            ("top_level", "host"),
+            ("top_level", "stats"),
+            ("top_level", "asks"),
+            ("top_level", "problems"),
+            ("stats", "days"),
+            ("card", "events"),
+            ("card", "ci"),
+        ):
+            gappy = copy.deepcopy(table)
+            spec = gappy["sections"][section_name][field]
+            spec.pop("section", None)
+            spec.pop("items_shapes", None)
+            self.assertTrue(validate_payload(base, gappy), f"{section_name}.{field}")
+        unlisted = copy.deepcopy(table)
+        unlisted["sections"]["top_level"]["extra_nested"] = {
+            "shapes": ["object"], "nullable": False, "unknown": False,
+        }
+        withheld = copy.deepcopy(base)
+        withheld["extra_nested"] = {"a": 1}
+        self.assertTrue(validate_payload(withheld, unlisted))
 
     def test_wrong_shape_rejected_for_every_field(self):
         table = _load_table()
