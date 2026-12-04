@@ -10786,6 +10786,8 @@ def _check_repair_packet_rca(packet, store, executor_task, repair_task_id):
 
 def _claimed_repair_task_ids(records):
     """Return claimed repair Task IDs across ``records``, or None if malformed."""
+    if type(records) not in (list, tuple):
+        return None
     claimed = set()
     for record in records:
         if type(record) is not dict:
@@ -10946,7 +10948,32 @@ def _check_delegate_repair_cap(args, store, d6_binding=None):
     _check_repair_limits(args, store, d6_binding, policy, current_task_id, counted,
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=stamps,
                          reviewed_heads=_formal_reviewed_heads(d6_records),
-                         records_by_id=records_by_id, all_records=d6_records)
+                         records_by_id=records_by_id, all_records=d6_records,
+                         claim_records=_store_claim_records(store))
+
+
+def _store_claim_records(store):
+    """A memoized reader of every stored Task record, for repair claims (#3277).
+
+    A review or EC2 repair claim is stored on the reviewed Task, which may sit
+    on another D6 than the repair it names, so the per-D6 cap must read claims
+    from the whole store. The scan runs at most once, and only when a PSC
+    original must be judged. It returns None when the scan is in doubt, which
+    the caller treats as "no PSC original" (the run counts as a repair).
+    """
+    from . import lineage_counts
+    cache = []
+
+    def read():
+        if not cache:
+            try:
+                records = lineage_counts.store_records(store)
+            except Exception:
+                records = None
+            cache.append(None if records is None else list(records.values()))
+        return cache[0]
+
+    return read
 
 
 def _formal_reviewed_heads(records):
@@ -11159,8 +11186,14 @@ def _formal_pass_at_repair_head(args, store, d6_binding, current_task_id):
 
 def _check_repair_limits(args, store, d6_binding, policy, current_task_id, counted,
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=None,
-                         reviewed_heads=None, records_by_id=None, all_records=None):
+                         reviewed_heads=None, records_by_id=None, all_records=None,
+                         claim_records=None):
     """Apply the review and EC2 limits to counted runs, then the root cause.
+
+    ``claim_records`` (#3277) is an optional callable returning every record
+    that may hold a repair claim, or None in doubt; it defaults to
+    ``all_records``. The per-D6 cap passes the whole store, since a claim may
+    be stored on a Task on another D6.
 
     #2775: the root cause is required only when at least
     REVIEW_REPAIRS_WITHOUT_DEBUG + 1 heads hold formal review evidence
@@ -11187,9 +11220,18 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
     review_runs = [task_id for task_id in counted if task_id not in new_ec2_ids]
     count = len(review_runs)
     ec2_ids = new_ec2_ids | legacy_ec2_ids
+    if claim_records is None:
+        def claim_records():
+            return all_records
+    # The claim scan runs only when some run has the shape of a continuation.
+    candidates = [
+        task_id for task_id in review_runs
+        if type(records_by_id.get(task_id) if records_by_id is not None else None) is dict
+        and type(records_by_id[task_id].get('continues')) is str
+    ]
     psc_ids = (
-        _psc_original_ids(records_by_id, review_runs, ec2_ids, all_records)
-        if records_by_id is not None and all_records is not None else []
+        _psc_original_ids(records_by_id, review_runs, ec2_ids, claim_records())
+        if records_by_id is not None and all_records is not None and candidates else []
     )
     # The generic original slot goes to the first run; when that run is itself
     # a PSC original it holds a PSC slot already, so it is not counted twice.
@@ -11207,7 +11249,7 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
         current_is_psc = (
             _is_psc_original(
                 current_task_id, current_record,
-                _claimed_repair_task_ids(all_records), ec2_ids,
+                _claimed_repair_task_ids(claim_records()), ec2_ids,
             )
             if current_record is not None and all_records is not None else False
         )

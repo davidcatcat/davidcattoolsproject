@@ -376,6 +376,57 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             review_repair_claims=[{'repair_task_id': 'psc1', 'pr': 3277, 'comment_id': 1}])
         self.assertEqual(self._caps([claimed_root, psc], 'q1', repair_max=1)[0], True)
 
+    def test_claim_stored_on_another_d6_makes_the_named_continuation_a_repair(self):
+        # The claim naming q1 is stored on the ex0 root; psc1 and q1 run on ex1.
+        # The per-D6 cap reads only ex1 records, so it must still see that claim.
+        def runs(claims):
+            root = _make_run('root', executor_task='ex0', created_at='2026-12-01T00:00:00Z',
+                             review_repair_claims=claims)
+            psc = _make_run('psc1', continues='root', created_at='2026-12-01T01:00:00Z',
+                            response=_pm_response())
+            q1 = _make_run('q1', continues='psc1', created_at='2026-12-01T02:00:00Z',
+                           response=_pm_response())
+            return [root, psc, q1]
+
+        claimed = runs([{'repair_task_id': 'q1', 'pr': 3277, 'comment_id': 1}])
+        # psc1 holds the original slot; q1 is a claimed repair and spends the
+        # one repair of repair_max 1, so another repair is refused in both caps.
+        self.assertEqual(self._caps(claimed, 'q2', repair_max=1), (True, True))
+        # Without the claim q1 is a second PSC original and a repair is admitted.
+        self.assertEqual(self._caps(runs(None), 'q2', repair_max=1), (False, False))
+        # A claim on ex0 naming an unrelated Task changes nothing.
+        other = runs([{'repair_task_id': 'elsewhere', 'pr': 3277, 'comment_id': 1}])
+        self.assertEqual(self._caps(other, 'q2', repair_max=1), (False, False))
+        # The current Task is judged with the same cross-D6 claim.
+        def with_current(claims):
+            return [
+                _make_run('root', executor_task='ex0', created_at='2026-12-01T00:00:00Z',
+                          review_repair_claims=claims),
+                _make_run('psc1', continues='root', created_at='2026-12-01T01:00:00Z',
+                          response=_pm_response()),
+                _make_run('q1', created_at='2026-12-01T02:00:00Z'),
+                _make_run('cur', continues='q1', created_at='2026-12-01T03:00:00Z',
+                          response=_pm_response()),
+            ]
+
+        self.assertEqual(self._caps(with_current(
+            [{'repair_task_id': 'cur', 'pr': 3277, 'comment_id': 1}]), 'cur', repair_max=1),
+            (True, True))
+        self.assertEqual(self._caps(with_current(None), 'cur', repair_max=1), (False, False))
+
+    def test_unreadable_store_scan_counts_a_continuation_as_a_repair(self):
+        root = _make_run('root', created_at='2026-12-01T00:00:00Z')
+        records = [root, _make_run('c1', continues='root', created_at='2026-12-01T01:00:00Z',
+                                   response=_pm_response())]
+        store = _make_store(records)
+        store.task_ids = mock.Mock(side_effect=OSError('scan failed'))
+        policy = {'repair_max': 1, 'test_fail_max': 5}
+        with mock.patch.object(task_submission_cli.repair_policy, 'load_policy',
+                               return_value=policy):
+            with self.assertRaises(LLMToolError) as ctx:
+                task_submission_cli._check_delegate_repair_cap(self._args('c2'), store)
+        self.assertIn('DELEGATE_REPAIR_LIMIT_REACHED', str(ctx.exception))
+
     def _chain_3319(self, real_review_repairs, unavailable_root=False):
         """The #3319 chain: root, one continuation, 4 PSCs, 2 EC2 repairs, a CLAIMED repair.
 
