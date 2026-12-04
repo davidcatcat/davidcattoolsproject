@@ -224,7 +224,7 @@ Mark: fail-closed, NOT fail-closed (also listed in section 7), intentional
 | `review_repair._review_gate` | Through `review_result.diagnosis_findings` (F) and `review_result.blocking_findings` on the packet text | Writes the constant `FAIL` for each head it counts; reads no stored word | A text with no blocking finding refuses (`REPAIR_NO_BLOCKING_FINDING`); an UNKNOWN count is read as the limit | intentional (diagnosis words), fail-closed |
 | `review_repair.withdrawn_findings`, `_withdrawal_in_version` | Dispute entries in the state `RULED` (not claim items) | Ruling outcome `WITHDRAWN` for the same head and review version | A version that is not an int withdraws nothing | fail-closed |
 | `start_failure.inherited_rca` | Through `review_result.diagnosis_findings` | `FAIL`, `FIX` | Returns `None` | intentional, fail-closed |
-| `dispute_arbiter.collect_claude_ruling`, `parse_ruling`, `parse_codex_ruling`, `select_ruling` | `purpose` equal to `dispute_ruling` and reviewer `claude-reviewer` | Ruling `UPHELD`, `WITHDRAWN`; writes `RULING` or `BLOCKED` | Returns a fixed refusal code | fail-closed |
+| `dispute_arbiter.collect_claude_ruling`, `parse_ruling`, `parse_codex_ruling`, `select_ruling` | `collect_claude_ruling` classifies the claim and each record item by `review_classify` (`ruling` only, version from `classify_item_version`) and needs reviewer `claude-reviewer`; `unknown`, a claim the Task store would reject, is refused or not matched | Ruling `UPHELD`, `WITHDRAWN`; `collect_claude_ruling` takes the outcome through `review_classify.classify_ruling_word` and writes `RULING` or `BLOCKED` from `review_classify` | Returns a fixed refusal code | migrated (`collect_claude_ruling`); fail-closed |
 | `arbiter_recovery.recover` | Claims whose `purpose` equals `dispute_ruling` and match the pointer; must be UNKNOWN with no native session | none | Refuses (`ARBITER_RECOVERY_CLAIM_INVALID`) | fail-closed |
 | `merge_train_eligibility._review_version`, `_codex_verdict_code` | None of its own; delegates to `task_advance._review_outcomes`, `_claims`, `_merge_pass_claim`, `_completed_codex_pass_claim`, `_verified_posted_verdict_id` | `PASS` only | An exception or a non-int result gives `TRAIN_MEMBER_REVIEW_NOT_PASS`; a Codex `PASS` without a verified posted comment refuses | fail-closed |
 | `repair_policy.review_fail_count` | The `heads` map built by its callers (from repair claims, not from stored verdicts) | `PASS`, `FAIL`, `FAIL_NO_BLOCKING` | Any other value makes the count UNKNOWN | fail-closed |
@@ -487,7 +487,6 @@ another vocabulary, it gets an exception in section 12.
 | `chat_tui_events` | `_other_events` | 4.7 `chat_tui_events._other_events` |
 | `chat_tui_status` | `_formal_claim` | 4.7 `chat_tui_status._formal_claim` |
 | `chat_tui_status` | `_repairing` | 4.7 `chat_tui_status._repairing` |
-| `dispute_arbiter` | `collect_claude_ruling` | 4.6 `dispute_arbiter.collect_claude_ruling` |
 | `repair_policy` | `review_fail_count` | 4.6 `repair_policy.review_fail_count` (the test finds the plain word `FAIL` compared with the derived outcome of each reviewed head) |
 | `review_dispatch` | `_match_posted` | 4.2 `_match_posted`, `_receipt_identity` |
 | `review_dispatch` | `_parse_agy_review` | 4.2 `_parse_agy_review` (the test finds the read of the key `verdict` into `status`) |

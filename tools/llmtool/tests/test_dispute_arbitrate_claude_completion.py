@@ -781,6 +781,116 @@ class ClaudeRulingCollectionTests(unittest.TestCase):
         self.assertEqual(stored['review_disputes'][0]['state'], 'OPEN')
         self.assertEqual(self.comment_poster_calls, [])
 
+    # #2680: collect_claude_ruling classifies the claim through review_classify.
+
+    def _ruling_claim_index(self, rec):
+        return next(i for i, c in enumerate(rec['review_dispatch_claim'])
+                    if c.get('purpose') == 'dispute_ruling')
+
+    def test_stored_shape_claim_is_collected_directly(self):
+        self._seed()
+        self._write_transcript(_transcript_bytes([_assistant_entry(_ruling_text())]))
+        rec = self.store.get(TASK)
+        claim = rec['review_dispatch_claim'][self._ruling_claim_index(rec)]
+        result = dispute_arbiter.collect_claude_ruling(
+            self.store, rec, rec['review_disputes'][0], claim)
+        self.assertIs(type(result), dict)
+        self.assertEqual(result['state'], 'COMPLETED')
+        self.assertEqual(result['version'], ARBITER_VERSION)
+        self.assertEqual(result['review_result']['verdict'], 'RULING')
+        self.assertEqual(result['review_result']['outcome'], 'UPHELD')
+        stored = self.store.get(TASK)
+        stored_claim = stored['review_dispatch_claim'][self._ruling_claim_index(stored)]
+        self.assertEqual(stored_claim['state'], 'COMPLETED')
+        self.assertEqual(stored['review_disputes'][0]['history'][-1]['event'],
+                         'ARBITER_COMPLETED')
+
+    def test_claim_the_store_would_reject_is_unknown_and_not_acted_on(self):
+        self._seed()
+        self._write_transcript(_transcript_bytes([_assistant_entry(_ruling_text())]))
+        before = self._record_bytes()
+        rec = self.store.get(TASK)
+        claim = rec['review_dispatch_claim'][self._ruling_claim_index(rec)]
+        dispute = claim['dispute']
+        without_purpose = dict(claim)
+        del without_purpose['purpose']
+        cases = {
+            'review_kind formal': dict(claim, review_kind='formal'),
+            'review_kind security': dict(claim, review_kind='security'),
+            'purpose case variant': dict(claim, purpose='Dispute_Ruling'),
+            'purpose other value': dict(claim, purpose='dispute_rulings'),
+            'purpose not str': dict(claim, purpose=1),
+            'no purpose': without_purpose,
+            'version bool': dict(claim, version=True),
+            'version str': dict(claim, version=str(ARBITER_VERSION)),
+            'version zero': dict(claim, version=0),
+            'version too high': dict(claim, version=10000),
+            'pr bool': dict(claim, pr=True),
+            'pr zero': dict(claim, pr=0),
+            'head upper case': dict(claim, head_sha=HEAD.upper()),
+            'reviewer unknown': dict(claim, reviewer='other-reviewer'),
+            'dispute key missing': dict(claim, dispute={
+                k: v for k, v in dispute.items() if k != 'dispute_text_sha256'}),
+            'dispute review_version bool': dict(
+                claim, dispute=dict(dispute, review_version=True)),
+            'dispute finding id leading zero': dict(
+                claim, dispute=dict(dispute, finding_id='F01')),
+        }
+        for name, bad_claim in cases.items():
+            with self.subTest(case=name):
+                self.run_calls.clear()
+                self.assertEqual(
+                    dispute_arbiter.collect_claude_ruling(
+                        self.store, rec, rec['review_disputes'][0], bad_claim),
+                    'DISPUTE_RULING_CLAIM_INVALID')
+                self.assertEqual(self.run_calls, [])
+                self.assertEqual(self._record_bytes(), before)
+
+    def test_arbiter_pointer_must_equal_the_claim_reviewer_task_and_version(self):
+        self._seed()
+        self._write_transcript(_transcript_bytes([_assistant_entry(_ruling_text())]))
+        before = self._record_bytes()
+        rec = self.store.get(TASK)
+        claim = rec['review_dispatch_claim'][self._ruling_claim_index(rec)]
+        entry = rec['review_disputes'][0]
+        pointer = entry['arbiter_claim']
+        for name, bad_pointer in (
+                ('other version', dict(pointer, version=ARBITER_VERSION + 1)),
+                ('version str', dict(pointer, version=str(ARBITER_VERSION))),
+                ('other reviewer task', dict(pointer, reviewer_task=OTHER_ARBITER_TASK)),
+                ('extra key', dict(pointer, extra=1)),
+                ('missing version', {'reviewer_task': pointer['reviewer_task']}),
+                ('not a dict', [pointer['reviewer_task'], pointer['version']])):
+            with self.subTest(case=name):
+                self.run_calls.clear()
+                self.assertEqual(
+                    dispute_arbiter.collect_claude_ruling(
+                        self.store, rec, dict(entry, arbiter_claim=bad_pointer), claim),
+                    'DISPUTE_RULING_CLAIM_INVALID')
+                self.assertEqual(self.run_calls, [])
+                self.assertEqual(self._record_bytes(), before)
+
+    def test_record_item_the_store_would_reject_is_not_matched(self):
+        self._seed()
+        self._write_transcript(_transcript_bytes([_assistant_entry(_ruling_text())]))
+        before = self._record_bytes()
+        rec = self.store.get(TASK)
+        index = self._ruling_claim_index(rec)
+        claim = rec['review_dispatch_claim'][index]
+        for name, bad_item in (
+                ('review_kind formal', dict(claim, review_kind='formal')),
+                ('version bool', dict(claim, version=True)),
+                ('purpose case variant', dict(claim, purpose='DISPUTE_RULING'))):
+            with self.subTest(case=name):
+                claims = list(rec['review_dispatch_claim'])
+                claims[index] = bad_item
+                self.assertEqual(
+                    dispute_arbiter.collect_claude_ruling(
+                        self.store, dict(rec, review_dispatch_claim=claims),
+                        rec['review_disputes'][0], claim),
+                    'DISPUTE_RULING_CLAIM_INVALID')
+                self.assertEqual(self._record_bytes(), before)
+
     def test_abandon_between_step2_and_c8_writes_nothing_and_replay_refuses(self):
         self._seed()
         self._write_transcript(_transcript_bytes([_assistant_entry(_ruling_text())]))
