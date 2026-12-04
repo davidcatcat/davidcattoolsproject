@@ -265,8 +265,12 @@ class HighDebugTests(unittest.TestCase):
                 self.assertEqual(observed, code)
                 self.assertEqual(created, ['executor-hd1-aaaaaaa'])
                 entry = store.entries[-1]
+                # #3467: a failure-status end records its cause word in the report.
+                report = code
+                if kwargs.get('returncode') == 1:
+                    report = code + ' cause=' + high_debug.CAUSE_EXIT_FAILED
                 self.assertEqual((entry['status'], entry['report'], entry['d6']),
-                                 ('RUN_FAILED', code, created[0]))
+                                 ('RUN_FAILED', report, created[0]))
                 (root / 'unexpected.txt').unlink(missing_ok=True)
                 store.entries.extend([dict(entry), dict(entry)])
                 self.assertEqual(self._failing_case(store, root),
@@ -504,8 +508,9 @@ class HighDebugTests(unittest.TestCase):
         self.assertEqual(caught, 'HIGH_DEBUG_RUN_FAILED')
         self.assertEqual(len(store.entries), 1)
         self.assertEqual(store.events, [])
+        # #3467: the refusal detail names the cause before the unposted marker.
         self.assertEqual(self._last_failing_exception.high_debug_detail,
-                         'github_record=UNPOSTED')
+                         'cause=' + high_debug.CAUSE_EXIT_FAILED + ' github_record=UNPOSTED')
         record_path = Path(self.unposted_root.name) / 'high-debug-unposted' / \
             (store.entries[0]['d6'] + '.json')
         saved = json.loads(record_path.read_text(encoding='utf-8'))

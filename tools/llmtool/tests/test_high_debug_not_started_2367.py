@@ -250,7 +250,9 @@ class NotStartedRunTests(reservation.ReservationCase):
 
     def test_started_debug_without_a_valid_report_still_counts(self):
         for name, runner, refused, pair in (
-                ('exit 1', reservation.exits(1), RUN, ('RUN_FAILED', RUN)),
+                # #3467: a failure-status end records its cause and stays used.
+                ('exit 1', reservation.exits(1), RUN,
+                 ('RUN_FAILED', RUN + ' cause=' + high_debug.CAUSE_EXIT_FAILED)),
                 ('no output', empty_output, None, None)):
             with self.subTest(case=name):
                 task_id = self.task(True)
