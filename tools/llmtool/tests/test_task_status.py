@@ -575,6 +575,48 @@ class TaskStatusTests(unittest.TestCase):
             self.assertEqual(task_status.derive_state({**agy_saved, 'developer': prose_responded}),
                              'RUNNING')
 
+    def test_rejected_or_non_formal_claims_are_unknown_in_summary(self):
+        formal_ok = {'state': 'COMPLETED', 'head_sha': 'a' * 40, 'version': 1,
+                     'reviewer_task': 'reviewer-v1'}
+        accepted_completion = {'evidence': {'review_pr_ci': {
+            'head_sha': 'a' * 40, 'formal_review_state': 'ACCEPTED',
+            'reviewer_task_id': 'reviewer-v1'}}}
+        rejected_claims = (
+            {'state': 'DISPATCHED', 'head_sha': 'a' * 40, 'version': 91,
+             'reviewer_task': 'reviewer-v1'},
+            {'state': 'DISPATCHED', 'head_sha': 'a' * 40, 'version': 0,
+             'reviewer_task': 'reviewer-v1'},
+            {'state': 'DISPATCHED', 'head_sha': 'a' * 40, 'version': True,
+             'reviewer_task': 'reviewer-v1'},
+            {'state': 'DISPATCHED', 'head_sha': 'a' * 40,
+             'reviewer_task': 'reviewer-v1', 'review_kind': 'formal'},
+            {'state': 'DISPATCHED', 'head_sha': 'a' * 40, 'version': 1,
+             'reviewer_task': 'reviewer-v1', 'review_kind': 'other'},
+            {'state': 'DISPATCHED', 'head_sha': 'a' * 40, 'version': 91,
+             'reviewer_task': 'reviewer-v1', 'review_kind': 'security'},
+            {'state': 'DISPATCHED', 'head_sha': 'a' * 40, 'version': 1,
+             'reviewer_task': 'reviewer-v1', 'purpose': 'future_purpose'},
+            {'state': 'DISPATCHED', 'head_sha': 'a' * 40, 'version': 2,
+             'reviewer_task': 'reviewer-v1', 'purpose': 'dispute_ruling'},
+        )
+        events = [{'source': 'REVIEWER', 'source_sha': 'a' * 40}]
+        for bad_claim in rejected_claims:
+            with self.subTest(bad_claim=bad_claim):
+                single = task_status._summary({
+                    'task_id': '1' * 32,
+                    'review_dispatch_claim': bad_claim,
+                    'completion_events': events,
+                    'completion': accepted_completion,
+                })
+                self.assertEqual(single['review_claim_state'], 'UNKNOWN')
+                trailing = task_status._summary({
+                    'task_id': '1' * 32,
+                    'review_dispatch_claim': [formal_ok, bad_claim],
+                    'completion_events': events,
+                    'completion': accepted_completion,
+                })
+                self.assertEqual(trailing['review_claim_state'], 'UNKNOWN')
+
 
 if __name__ == '__main__':
     unittest.main()

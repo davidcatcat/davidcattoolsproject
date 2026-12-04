@@ -3,6 +3,7 @@
 import json
 import re
 
+from . import review_classify
 from .task_store import PM_NATIVE_SESSION_ID, STATES, TaskStore, valid_merged_into
 from .task_index import TaskStatusIndex
 
@@ -108,19 +109,36 @@ def _summary(record):
     events = events if type(events) is list else []
     latest = events[-1] if events and type(events[-1]) is dict else None
     claim = record.get('review_dispatch_claim')
+    claim_version = review_classify.UNKNOWN
     if type(claim) is list:
-        # A dispute ruling claim (purpose key 'dispute_ruling', #2087) is not a
-        # formal review claim; drop dict items carrying a purpose key before
-        # picking the last claim. Non-dict items stay where they are, so a
-        # malformed last item still yields UNKNOWN.
-        formal = [item for item in claim
-                  if not (type(item) is dict and 'purpose' in item)]
-        claim = formal[-1] if formal and type(formal[-1]) is dict else None
-        claim_state = claim.get('state') if claim is not None else 'UNKNOWN'
+        # A dispute ruling claim (purpose 'dispute_ruling', #2087) is not a
+        # formal review claim; drop ruling claims before picking the last
+        # claim. Non-dict items and unrecognised or invalid claims stay where
+        # they are, so a malformed or rejected last item still yields UNKNOWN.
+        non_ruling = [
+            item for item in claim
+            if review_classify.classify_item_kind(item) != review_classify.KIND_RULING
+        ]
+        candidate = non_ruling[-1] if non_ruling else None
+        if (review_classify.classify_item_kind(candidate) == review_classify.KIND_FORMAL and
+                review_classify.classify_item_version(candidate) != review_classify.UNKNOWN):
+            claim = candidate
+            claim_version = review_classify.classify_item_version(claim)
+            claim_state = claim.get('state')
+        else:
+            claim = None
+            claim_state = 'UNKNOWN'
     elif type(claim) is dict:
-        # A single ruling-claim dict is not a formal claim: UNKNOWN, never
-        # NONE (NONE means no claim was recorded at all).
-        claim_state = 'UNKNOWN' if 'purpose' in claim else claim.get('state', 'UNKNOWN')
+        # A single ruling-claim dict or unrecognised/rejected claim is not a
+        # formal claim: UNKNOWN, never NONE (NONE means no claim was recorded
+        # at all).
+        if (review_classify.classify_item_kind(claim) == review_classify.KIND_FORMAL and
+                review_classify.classify_item_version(claim) != review_classify.UNKNOWN):
+            claim_version = review_classify.classify_item_version(claim)
+            claim_state = claim.get('state', 'UNKNOWN')
+        else:
+            claim = None
+            claim_state = 'UNKNOWN'
     else:
         claim = None
         claim_state = 'NONE'
@@ -143,14 +161,16 @@ def _summary(record):
                     review_evidence.get('formal_review_state') == 'ACCEPTED' and
                     type(claim_reviewer_task) is str and claim_reviewer_task and
                     review_evidence.get('reviewer_task_id') == claim_reviewer_task):
-                claim_state = 'PASS'
-            elif (type(claim.get('version')) is int and
-                  reviewer_event.get('version') == claim['version']):
+                claim_state = review_classify.WORD_PASS
+            elif (claim_version != review_classify.UNKNOWN and
+                  review_classify.classify_item_version(reviewer_event) == claim_version):
                 # Preserve legacy event-derived states when the event carries
                 # the old version/outcome fields. A PASS still requires the
                 # accepted completion evidence checked above.
                 outcome = reviewer_event.get('outcome') or reviewer_event.get('state')
-                if outcome == 'REVIEW_FAIL':
+                if (review_classify.classify_verdict_word(
+                        outcome, review_classify.PLACE_EVENT_OUTCOME) ==
+                        review_classify.WORD_FAIL):
                     claim_state = outcome
     return {
         'task_id': record['task_id'],
