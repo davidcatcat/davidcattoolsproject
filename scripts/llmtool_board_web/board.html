@@ -10,7 +10,7 @@
 <body>
 <header class="bar">
   <div class="brand"><span class="logo"></span><h1>llmtool 任務白板</h1><span class="ro">唯讀</span></div>
-  <nav class="pages"><a href="./">主頁</a><a href="office">辦公室</a><a href="board" class="on" aria-current="page">任務白板</a><a href="terminal">終端機</a></nav>
+  <nav class="pages"><a href="./">主頁</a><a href="office">辦公室</a><a href="board" class="on" aria-current="page">任務白板</a><a href="terminal" title="在終端機自己的分頁開啟">終端機 ↗</a></nav>
   <div class="filters">
     <label>專案<select id="f-project"><option value="">全部</option></select></label>
     <label>Issue<select id="f-issue"><option value="">全部</option></select></label>
@@ -40,6 +40,7 @@
 </aside>
 <div id="scrim" class="scrim"></div>
 <script src="board_check.js"></script>
+<script src="nav.js"></script>
 <script src="board.js"></script>
 </body>
 </html>

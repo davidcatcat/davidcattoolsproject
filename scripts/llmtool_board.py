@@ -1588,10 +1588,18 @@ STATIC = {
     "terminal.css": "text/css; charset=utf-8",
     "office.js": "text/javascript; charset=utf-8",
     "office.css": "text/css; charset=utf-8",
+    "nav.js": "text/javascript; charset=utf-8",
 }
 # The monitor's policy, except that a page of this same server may frame the board.
-BOARD_CSP = ("default-src 'none'; frame-ancestors 'self'; form-action 'none'; "
+BOARD_CSP = ("default-src 'none'; frame-ancestors 'none'; form-action 'none'; "
              "script-src 'self'; style-src 'self'; connect-src 'self'")
+# Owner 2026-12-04: the terminal is apart from the other pages. A server is
+# "both" (one process serves everything, the earlier arrangement), "board"
+# (no terminal route; the 終端機 link is sent to the terminal server) or
+# "terminal" (the terminal page and its routes only), so a board restart ends
+# no terminal.
+TERMINAL_STATIC = ("terminal.js", "terminal.css", "board.css")
+TERMINAL_PORT = 8764
 # xterm.js, vendored unchanged (#3416; see vendor/README.txt).
 VENDOR = {
     "xterm.js": "text/javascript; charset=utf-8",
@@ -1653,7 +1661,7 @@ class BoardRequestHandler(monitor.StateRequestHandler):
         if route is None:
             return
         name = route[0]
-        if name in ("term-new", "term-rename", "term-close"):
+        if name in ("term-new", "term-rename", "term-close") and self.server.mode != "board":
             board_term.post(self, name, self.server.term_state_dir)
         else:
             self._send_reply(405, b"Method Not Allowed\n", extra_headers={"Allow": "GET, HEAD"})
@@ -1665,7 +1673,24 @@ class BoardRequestHandler(monitor.StateRequestHandler):
         if route is None:
             return
         name, query = route
-        if name.startswith("vendor/"):
+        mode = self.server.mode
+        if mode == "board" and name == "terminal":
+            # The terminal lives on its own server; the page's nav script opens
+            # this in the terminal's own browser tab.
+            # The address carries the page access value, so it is given out
+            # only while this user's own terminal server holds its lock: some
+            # other program listening on that port never receives it.
+            if terminal_server_running(self.server.terminal_port, self.server.term_state_dir):
+                self._send_reply(302, b"", extra_headers={"Location": self.server.terminal_url})
+            else:
+                self._send_reply(503, "終端機服務沒有在跑。\n".encode("utf-8"),
+                                 "text/plain; charset=utf-8", send_body=send_body)
+        elif mode == "board" and (name.startswith(("vendor/", "term-")) or name == "terminal.js"):
+            self._send_reply(404, b"Not Found\n", send_body=send_body)
+        elif mode == "terminal" and not (name.startswith(("vendor/", "term-")) or name == "terminal"
+                                         or name in TERMINAL_STATIC):
+            self._send_reply(404, b"Not Found\n", send_body=send_body)
+        elif name.startswith("vendor/"):
             file = name.split("/", 1)[1]
             self._send_reply(200, _static(os.path.join("vendor", file)), VENDOR[file],
                              send_body=send_body)
@@ -1731,12 +1756,100 @@ def board_token(path: str = TOKEN_FILE, renew: bool = False) -> str:
 
 
 def make_board_server(get_bytes, port: int = 0, token: str | None = None,
-                      term_state_dir: str | None = None):
+                      term_state_dir: str | None = None, mode: str = "both",
+                      terminal_port: int = 0):
+    """``mode`` "board" needs ``terminal_port``: where the terminal server listens."""
+    if mode not in ("both", "board", "terminal") or (mode == "board") != bool(terminal_port):
+        raise ValueError("mode")
     token = token or monitor.secrets.token_urlsafe(16)
     server = monitor.StateServer(("127.0.0.1", port), BoardRequestHandler,
                                  get_bytes=get_bytes, token=token)
     server.term_state_dir = term_state_dir or board_term.term.STATE_DIR
+    server.mode = mode
+    server.terminal_port = terminal_port
+    server.terminal_url = f"http://127.0.0.1:{terminal_port}/{token}/terminal" if terminal_port else ""
     return server, f"http://127.0.0.1:{server.server_port}/{token}/"
+
+
+TERMINAL_LOG = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool",
+                            "gui-terminal-server.log")
+
+
+def _terminal_lock_path(port: int, state_dir: str | None = None) -> str:
+    return os.path.join(state_dir or board_term.term.STATE_DIR, f"server-{int(port)}.lock")
+
+
+def _hold_terminal_lock(port: int, state_dir: str | None = None):
+    """The open lock file when this process now holds the terminal server's
+    lock for ``port``, else None (another process holds it)."""
+    import fcntl
+    board_term.term._private_dir(state_dir or board_term.term.STATE_DIR)
+    handle = open(_terminal_lock_path(port, state_dir), "a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def terminal_server_running(port: int, state_dir: str | None = None) -> bool:
+    """True while a terminal server of this user holds the lock for ``port``.
+
+    The lock file is in the terminal's private directory, which only this user
+    can open, and the server takes the lock only after it has bound the port.
+    So "the lock is held" means "the listener on that port is ours"; a port
+    that merely answers is not trusted."""
+    try:
+        handle = _hold_terminal_lock(port, state_dir)
+    except OSError:
+        return False
+    if handle is None:
+        return True
+    handle.close()                       # nobody held it: no terminal server of ours
+    return False
+
+
+def ensure_terminal_server(port: int, log_path: str = TERMINAL_LOG,
+                           state_dir: str | None = None, wait: float = 10.0) -> bool:
+    """Start the terminal server as its own process unless one of this user's
+    already runs on ``port``. It is not a child of this board: it keeps
+    running, and keeps its terminals, when the board stops. True when it runs."""
+    if terminal_server_running(port, state_dir):
+        return True
+    import subprocess
+    os.makedirs(os.path.dirname(log_path), mode=0o700, exist_ok=True)
+    command = [sys.executable, os.path.abspath(__file__), "--terminal-only", "--port", str(port)]
+    with open(log_path, "ab") as log:
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         start_new_session=True, close_fds=True)
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if terminal_server_running(port, state_dir):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def serve_terminal(port: int, state_dir: str | None = None) -> int:
+    """The terminal server alone: no Task record is read. It binds the port
+    first and then takes its lock; without the lock it does not serve."""
+    server, url = make_board_server(lambda: b"{}", port, token=board_token(), mode="terminal",
+                                    term_state_dir=state_dir)
+    lock = _hold_terminal_lock(server.server_port, state_dir)
+    if lock is None:
+        server.server_close()
+        print(f"另一個終端機服務已經在跑（port {server.server_port}）。", file=sys.stderr, flush=True)
+        return 1
+    print(f"llmtool 終端機（只開在本機）：port {server.server_port}", flush=True)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        lock.close()
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1760,7 +1873,17 @@ def main(argv: list[str] | None = None) -> int:
                         help="replace the saved page token (the URL changes)")
     parser.add_argument("--no-snapshot", action="store_true",
                         help="do not write the card list to " + SNAPSHOT_FILE)
+    parser.add_argument("--terminal-port", type=int, default=0,
+                        help="serve the terminal from its own process on this loopback port "
+                             f"(suggested {TERMINAL_PORT}); it is started if not running and "
+                             "outlives this board. Default 0: this process serves it")
+    parser.add_argument("--terminal-only", action="store_true",
+                        help="serve only the terminal page on --port (started by --terminal-port)")
     args = parser.parse_args(argv)
+    if args.terminal_only:
+        if not args.port:
+            parser.error("--terminal-only needs --port")
+        return serve_terminal(args.port)
     if not 2 <= args.interval <= 60:
         parser.error("--interval must be between 2 and 60 seconds")
     window = max(args.active_hours, args.done_hours) * 3600 + 86400
@@ -1777,8 +1900,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.text:
         sys.stdout.write(render_text(json.loads(board.refresh()), with_done=args.all))
         return 0
-    server, url = make_board_server(board.get_bytes, args.port,
-                                    token=board_token(renew=args.new_token))
+    token = board_token(renew=args.new_token)
+    if args.terminal_port and not ensure_terminal_server(args.terminal_port):
+        print(f"終端機服務沒有起來（port {args.terminal_port}）；白板照常，終端機連結暫時打不開。",
+              file=sys.stderr, flush=True)
+    server, url = make_board_server(board.get_bytes, args.port, token=token,
+                                    mode="board" if args.terminal_port else "both",
+                                    terminal_port=args.terminal_port)
     stop = threading.Event()
     threading.Thread(target=board.run_forever, args=(stop,), daemon=True).start()
     if ci is not None:

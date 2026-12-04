@@ -265,18 +265,18 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.http("POST", "/wrong-token/term-new", {})[0], 404)
         self.assertEqual(self.http("POST", f"/{self.token}/board.json", {})[0], 405)
 
-    def test_terminal_page_frames_the_board_and_nothing_else_can(self):
+    def test_no_page_frames_another_and_none_can_be_framed(self):
+        # #3286: the terminal is a page of its own; it no longer shows the
+        # other pages in frames, so no page needs to frame or to be framed.
         _, csp, body = self.http("GET", f"/{self.token}/terminal")
-        self.assertIn("frame-src 'self'", csp)
-        self.assertIn(b'id="board-frame"', body)
-        self.assertIn(b'id="office-frame"', body)
-        self.assertIn(b'id="home-frame"', body)
-        self.assertIn(b'title="\xe8\xbe\xa6\xe5\x85\xac\xe5\xae\xa4" allowfullscreen', body)   # its full-screen button
+        self.assertNotIn("frame-src", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertNotIn(b"<iframe", body)
         _, office_csp, _ = self.http("GET", f"/{self.token}/office")
-        self.assertIn("frame-ancestors 'self'", office_csp)
+        self.assertIn("frame-ancestors 'none'", office_csp)
         self.assertIn("script-src 'self';", office_csp)
         _, board_csp, _ = self.http("GET", f"/{self.token}/")
-        self.assertIn("frame-ancestors 'self'", board_csp)
+        self.assertIn("frame-ancestors 'none'", board_csp)
         self.assertIn("script-src 'self';", board_csp)
         _, json_csp, _ = self.http("GET", f"/{self.token}/board.json")
         self.assertIn("frame-ancestors 'none'", json_csp)
