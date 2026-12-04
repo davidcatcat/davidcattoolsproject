@@ -112,15 +112,21 @@ class HostTests(unittest.TestCase):
         thread.start()
         return a, thread
 
+    @staticmethod
+    def buffered(session) -> bytes:
+        """The session's early output, read under its lock: never between the send and the clear in attach."""
+        with session.lock:
+            return bytes(session.buffer)
+
     def test_early_output_reaches_the_page_and_the_session_ends_with_it(self):
         session = self.new("t")
         session.write(b"echo early-$((1+1))\n")
         deadline = time.monotonic() + 5
-        while b"early-2" not in session.buffer and time.monotonic() < deadline:
+        while b"early-2" not in self.buffered(session) and time.monotonic() < deadline:
             time.sleep(0.05)
         page, thread = self.attach(session, self.host)
         self.assertIn(b"early-2", read_until(page, b"early-2"))
-        self.assertEqual(session.buffer, bytearray())      # nothing kept after the first attach
+        self.assertEqual(self.buffered(session), b"")       # nothing kept after the first attach
         page.sendall(term.frame(b"d", b"echo hi-$((40+2))\n"))
         self.assertIn(b"hi-42", read_until(page, b"hi-42"))
         page.close()                                        # Owner option C: page gone, terminal ends
