@@ -9,9 +9,9 @@
   var laneEmpty = document.getElementById("blocked-empty");
   var extLane = document.getElementById("external-lane");
   var extEmpty = document.getElementById("external-empty");
-  var STAGE = {};      // column key -> title, for 等外部 cards
-  var cols = {};
-  var cards = {};      // id -> {el, data}
+  var STAGE = Object.create(null);      // column key -> title, for 等外部 cards
+  var cols = Object.create(null);
+  var cards = Object.create(null);      // id -> {el, data}
   var first = true;
   var lastOk = 0;
   var openId = null;
@@ -125,10 +125,12 @@
   function ciChips(ci) {
     var box = el("span", "ci");
     Object.keys(ci).forEach(function (k) {
-      var label = CI_LABEL[k] || k;
+      var label = Object.prototype.hasOwnProperty.call(CI_LABEL, k) ? CI_LABEL[k] : k;
       var val = ci[k] || "UNKNOWN";
-      var c = chip(label + " " + (CI_MARK[val] || "?"), "ci-" + val);
-      c.title = label + " CI：" + (CI_WORD[val] || val);
+      var mark = Object.prototype.hasOwnProperty.call(CI_MARK, val) ? CI_MARK[val] : "?";
+      var word = Object.prototype.hasOwnProperty.call(CI_WORD, val) ? CI_WORD[val] : val;
+      var c = chip(label + " " + mark, "ci-" + val);
+      c.title = label + " CI：" + word;
       box.appendChild(c);
     });
     return box;
@@ -136,8 +138,10 @@
   function ciText(ci) {
     if (!ci) return "沒有開啟中的 PR，或尚未讀到";
     return Object.keys(ci).map(function (k) {
+      var label = Object.prototype.hasOwnProperty.call(CI_LABEL, k) ? CI_LABEL[k] : k;
       var val = ci[k] || "UNKNOWN";
-      return (CI_LABEL[k] || k) + " " + (CI_WORD[val] || val);
+      var word = Object.prototype.hasOwnProperty.call(CI_WORD, val) ? CI_WORD[val] : val;
+      return label + " " + word;
     }).join("、");
   }
   function ciFailed(ci) {
@@ -181,7 +185,7 @@
     node.appendChild(el("div", c.ready ? "step ready" : c.wait && c.column !== "blocked" ? "step wait" : "step", step));
     var chips = el("div", "chips");
     if (c.stage && STAGE[c.stage]) chips.appendChild(chip("階段 " + STAGE[c.stage], "stage"));
-    if (typeof c.column_seconds === "number" && c.column !== "done") {
+    if (isNum(c.column_seconds) && c.column !== "done") {
       var here = chip("在此區 " + (c.since_known ? "" : "約 ") + dur(c.column_seconds), c.stuck ? "stuck" : "");
       here.title = c.since_known ? "這張卡進到這一區的時間" : "白板啟動前就在這一區：從最後一次活動算起";
       chips.appendChild(here);
@@ -204,10 +208,16 @@
     node.title = stepCode + " · 最後活動 " + clock(c.last);
   }
   function signature(c) {
-    return [c.column, c.step, c.wait, c.merged_open, c.merged_part, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
+    return JSON.stringify([
+      c.kind, c.short, c.column, c.step, c.step_text, c.wait, c.resend, c.duplicate,
+      c.merged_open, c.merged_part, c.title, c.issue, c.pr, c.route, c.model, c.repairs, c.verdict,
       c.running, c.ready, c.stage, c.stuck, c.since_known, c.review_by, c.review_version, c.debugs,
-      Math.floor((c.column_seconds || 0) / 60), Math.floor((c.work_seconds || 0) / 60), Math.floor((c.waiting_seconds || 0) / 60),
-      JSON.stringify(c.ci || null)].join("|");
+      isNum(c.column_seconds) ? Math.floor(c.column_seconds / 60) : null,
+      isNum(c.work_seconds) ? Math.floor(c.work_seconds / 60) : null,
+      isNum(c.waiting_seconds) ? Math.floor(c.waiting_seconds / 60) : null,
+      clock(c.last),
+      c.ci || null
+    ]);
   }
   function feedback(prev, c) {
     if (!prev) return first ? null : "enter";
@@ -285,7 +295,7 @@
 
   // ---- render with FLIP moves (no full repaint, no flicker) -------------
   function render(d) {
-    var rects = {};
+    var rects = Object.create(null);
     Object.keys(cards).forEach(function (id) {
       var entry = cards[id];
       var n = entry.el;
@@ -297,8 +307,8 @@
         rects[id] = n.getBoundingClientRect();
       }
     });
-    var seen = {};
-    var perCol = {};
+    var seen = Object.create(null);
+    var perCol = Object.create(null);
     Object.keys(cols).forEach(function (k) { perCol[k] = []; });
     d.cards.forEach(function (c) {
       seen[c.id] = true;
@@ -383,7 +393,7 @@
       entry.fx = null;
     });
     first = false;
-    if (openId && cards[openId]) fillDetail(cards[openId].data);
+    if (openId && cards[openId]) fillDetail(cards[openId].data, d);
   }
 
   // ---- filters -----------------------------------------------------------
@@ -403,7 +413,7 @@
   // (blocked included). Newest Issue first, labelled "#N（cards）title".
   // The chosen Issue stays listed after its work ends, so the choice holds.
   function issueOptions(list, current) {
-    var by = {};
+    var by = Object.create(null);
     list.forEach(function (c) {
       if (!isNum(c.issue) || c.kind === "issue" || c.column === "done") return;
       var e = by[c.issue] || (by[c.issue] = { n: 0, title: "" });
@@ -419,7 +429,7 @@
     });
   }
   function uniq(list, key) {
-    var out = {};
+    var out = Object.create(null);
     list.forEach(function (c) { if (c[key]) out[c[key]] = true; });
     return Object.keys(out).sort();
   }
@@ -434,8 +444,9 @@
   var drawer = document.getElementById("drawer");
   var scrim = document.getElementById("scrim");
   function openDetail(id) {
+    if (!cards[id]) return;
     openId = id;
-    fillDetail(cards[id].data);
+    fillDetail(cards[id].data, data);
     drawer.classList.add("open");
     scrim.classList.add("open");
     drawer.setAttribute("aria-hidden", "false");
@@ -450,7 +461,7 @@
   scrim.addEventListener("click", closeDetail);
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeDetail(); });
 
-  function fillDetail(c) {
+  function fillDetail(c, boardData) {
     var box = document.getElementById("detail");
     box.textContent = "";
     box.className = "detail";
@@ -476,31 +487,32 @@
       }
       return;
     }
-    var col = c.column === "external" ? "等外部" : c.column === "blocked" ? "阻塞" : (data.columns.filter(function (x) {
+    var src = boardData || data;
+    var col = c.column === "external" ? "等外部" : c.column === "blocked" ? "阻塞" : (src.columns.filter(function (x) {
       return x.key === c.column; })[0] || { title: "UNKNOWN" }).title;
     row("欄位", col);
     row("下一步", (c.step_text || "UNKNOWN") + "（" + (c.step || "UNKNOWN") + "）");
     if (c.stage) row("階段", STAGE[c.stage] || c.stage);
-    if (typeof c.column_seconds === "number")
+    if (isNum(c.column_seconds))
       row("在此區", (c.since_known ? "" : "約 ") + dur(c.column_seconds) + (c.stuck ? "（超過 30 分鐘）" : ""));
     row("審查者", c.review_version ? "v" + c.review_version + " · " + (c.review_by || "UNKNOWN") : "尚無");
-    row("Debug 次數", typeof c.debugs === "number" ? String(c.debugs) : "UNKNOWN");
+    row("Debug 次數", isNum(c.debugs) ? String(c.debugs) : "UNKNOWN");
     row("Task", c.lead || c.id || "UNKNOWN");
     if (c.lead && c.lead !== c.id) row("最早任務", c.id + "（接續或修復自此）");
     row("Issue", c.issue ? "#" + c.issue : "UNKNOWN");
     row("PR", c.pr ? "#" + c.pr : "尚未發布");
     row("Developer", c.route || "UNKNOWN");
     row("Model", c.model || "UNKNOWN");
-    row("修復次數", typeof c.repairs === "number" ? String(c.repairs) : "UNKNOWN");
+    row("修復次數", isNum(c.repairs) ? String(c.repairs) : "UNKNOWN");
     row("最新審查", c.verdict || "尚無");
     row("CI", ciText(c.ci));
     row("工作時間", dur(c.work_seconds));
-    row("Developer 執行", typeof c.dev_seconds === "number" ? dur(c.dev_seconds) : "UNKNOWN");
+    row("Developer 執行", isNum(c.dev_seconds) ? dur(c.dev_seconds) : "UNKNOWN");
     row("最後活動", clock(c.last) + "（" + dur(c.waiting_seconds) + " 前）");
     row("執行中", c.running || "未觀察到");
     row("專案", c.project || "UNKNOWN");
     row("派工 PM", !c.line || c.line === "UNKNOWN" ? "UNKNOWN" : "session " + c.line);
-    row("任務數", typeof c.tasks === "number" ? String(c.tasks) + "（含修復與接續）" : "UNKNOWN");
+    row("任務數", isNum(c.tasks) ? String(c.tasks) + "（含修復與接續）" : "UNKNOWN");
     box.appendChild(kv);
     if (c.goal) { box.appendChild(el("h3", null, "目標")); box.appendChild(el("div", "goal", c.goal)); }
     box.appendChild(el("h3", null, "工作紀錄"));
@@ -524,7 +536,7 @@
   var EXPECTED_COLS = ["issues", "queued", "developing", "testing", "reviewing", "repairing", "merging", "done"];
   function validColumns(list) {
     if (!Array.isArray(list) || list.length !== EXPECTED_COLS.length) return false;
-    var seen = {};
+    var seen = Object.create(null);
     if (!list.every(function (c) {
       if (!isObj(c) || typeof c.key !== "string" || !c.key || typeof c.title !== "string" || !c.title ||
           Object.prototype.hasOwnProperty.call(seen, c.key)) return false;
@@ -539,13 +551,49 @@
       (c.column === "blocked" || c.column === "external" || EXPECTED_COLS.indexOf(c.column) >= 0) &&
       (c.column !== "external" || (typeof c.stage === "string" &&
         (c.stage === "blocked" || EXPECTED_COLS.indexOf(c.stage) >= 0))) &&
+      (c.kind == null || typeof c.kind === "string") &&
+      (c.short == null || typeof c.short === "string") &&
+      (c.lead == null || typeof c.lead === "string") &&
+      (c.stage == null || typeof c.stage === "string") &&
+      (c.step == null || typeof c.step === "string") &&
+      (c.step_text == null || typeof c.step_text === "string") &&
+      (c.wait == null || typeof c.wait === "string") &&
       (c.title == null || typeof c.title === "string") &&
       (c.route == null || typeof c.route === "string") &&
+      (c.model == null || typeof c.model === "string") &&
+      (c.verdict == null || typeof c.verdict === "string") &&
+      (c.review_by == null || typeof c.review_by === "string") &&
+      (c.running == null || typeof c.running === "string") &&
       (c.project == null || typeof c.project === "string") &&
+      (c.line == null || typeof c.line === "string") &&
+      (c.goal == null || typeof c.goal === "string") &&
+      (c.merged_part == null || typeof c.merged_part === "string") &&
+      (c.merged_open == null || typeof c.merged_open === "boolean") &&
+      (c.resend == null || typeof c.resend === "boolean") &&
+      (c.duplicate == null || typeof c.duplicate === "boolean") &&
+      (c.ready == null || typeof c.ready === "boolean") &&
+      (c.stuck == null || typeof c.stuck === "boolean") &&
+      (c.since_known == null || typeof c.since_known === "boolean") &&
       (c.issue == null || isNum(c.issue)) &&
       (c.pr == null || isNum(c.pr)) &&
-      (c.ci == null || isObj(c.ci)) &&
-      (c.events == null || (Array.isArray(c.events) && c.events.every(isObj)));
+      (c.review_version == null || isNum(c.review_version)) &&
+      (c.repairs == null || isNum(c.repairs)) &&
+      (c.debugs == null || isNum(c.debugs)) &&
+      (c.tasks == null || isNum(c.tasks)) &&
+      (c.column_seconds == null || isNum(c.column_seconds)) &&
+      (c.work_seconds == null || isNum(c.work_seconds)) &&
+      (c.waiting_seconds == null || isNum(c.waiting_seconds)) &&
+      (c.dev_seconds == null || isNum(c.dev_seconds)) &&
+      (c.started == null || isNum(c.started)) &&
+      (c.last == null || isNum(c.last)) &&
+      (c.ci == null || (isObj(c.ci) && Object.keys(c.ci).every(function (k) {
+        return c.ci[k] == null || typeof c.ci[k] === "string";
+      }))) &&
+      (c.events == null || (Array.isArray(c.events) && c.events.every(function (e) {
+        return isObj(e) && (e.at == null || isNum(e.at)) &&
+          (e.kind == null || typeof e.kind === "string") &&
+          (e.text == null || typeof e.text === "string");
+      })));
   }
   function validBoard(d) {
     return isObj(d) && isNum(d.now) && isNum(d.active_hours) && isNum(d.done_hours) &&
@@ -567,13 +615,16 @@
         return;
       }
       if (!validBoard(d)) throw new Error("invalid board data");
+      var nextProject = uniq(d.cards, "project");
+      var nextIssue = issueOptions(d.cards, filters.issue);
+      var nextRoute = uniq(d.cards, "route");
       if (!Object.keys(cols).length) buildColumns(d.columns);
+      options(document.getElementById("f-project"), nextProject, filters.project);
+      options(document.getElementById("f-issue"), nextIssue, filters.issue);
+      options(document.getElementById("f-route"), nextRoute, filters.route);
+      render(d);
       data = d;
       lastOk = Date.now();
-      options(document.getElementById("f-project"), uniq(d.cards, "project"), filters.project);
-      options(document.getElementById("f-issue"), issueOptions(d.cards, filters.issue), filters.issue);
-      options(document.getElementById("f-route"), uniq(d.cards, "route"), filters.route);
-      render(d);
       var age = Math.max(0, Date.now() / 1000 - d.now);
       stamp.textContent = "更新 " + clock(d.now) + (age > 30 ? "（資料已 " + dur(age) + " 未更新）" : "");
       pulse.classList.toggle("stale", age > 30);

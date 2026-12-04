@@ -186,7 +186,7 @@
   // One row per Issue that has Tasks on the board: finished Tasks out of all of
   // them. Finished ones older than the board's done window are not counted.
   function drawProg(d) {
-    var by = {}, list = [];
+    var by = Object.create(null), list = [];
     d.cards.forEach(function (c) {
       if (c.kind === "issue" || !c.issue) return;
       var g = by[c.issue] || (by[c.issue] = { issue: c.issue, total: 0, done: 0, blocked: 0, last: 0 });
@@ -260,9 +260,10 @@
     }
     var pm = d.pm || { line: UNKNOWN, state: UNKNOWN };
     var pmLine = pm.line || UNKNOWN;
+    var pmKnown = Object.prototype.hasOwnProperty.call(PM_SAY, pm.state);
     if (pm.state === "waiting") pins.push(["bad", "!", "PM " + pmLine + " 在等你回覆"]);
     else if (pm.state === "away") pins.push(["warn", "▲", "PM " + pmLine + " 不在線，沒有人推單子"]);
-    else if (pm.state === UNKNOWN || !PM_SAY[pm.state]) pins.push(["warn", "▲", "PM 狀態不明"]);
+    else if (pm.state === UNKNOWN || !pmKnown) pins.push(["warn", "▲", "PM 狀態不明"]);
     var held = d.cards.filter(function (c) { return c.column === "external" && c.stuck; });
     if (held.length) pins.push(["warn", "▲", held.length + " 張等外部超過 30 分：" + held.slice(0, 3).map(label).join("、")]);
     var h = d.host || {};
@@ -289,7 +290,7 @@
   function drawDuty(d) {
     var rows = [];
     var pm = d.pm || { line: UNKNOWN, state: UNKNOWN };
-    var st = PM_SAY[pm.state] ? pm.state : UNKNOWN;
+    var st = Object.prototype.hasOwnProperty.call(PM_SAY, pm.state) ? pm.state : UNKNOWN;
     var here = st !== "away" && st !== UNKNOWN;
     rows.push([here ? "#f7785a" : "#b9aec0", st === "busy" ? "busy" : here ? "still" : "sleep", "PM " + (pm.line || UNKNOWN), PM_SAY[st]]);
     ROUTES.forEach(function (r) {
@@ -337,6 +338,7 @@
   function validCard(c) {
     return isObj(c) && typeof c.id === "string" && !!c.id &&
       typeof c.column === "string" && Object.prototype.hasOwnProperty.call(VALID_COLS, c.column) &&
+      (c.kind == null || typeof c.kind === "string") &&
       (c.short == null || typeof c.short === "string") &&
       (c.pr == null || isNum(c.pr)) &&
       (c.issue == null || isNum(c.issue)) &&
@@ -344,7 +346,10 @@
       (c.waiting_seconds == null || isNum(c.waiting_seconds)) &&
       (c.review_by == null || typeof c.review_by === "string") &&
       (c.wait == null || typeof c.wait === "string") &&
-      (c.route == null || typeof c.route === "string");
+      (c.route == null || typeof c.route === "string") &&
+      (c.running == null || typeof c.running === "string") &&
+      (c.ready == null || typeof c.ready === "boolean") &&
+      (c.stuck == null || typeof c.stuck === "boolean");
   }
   function validBoard(d) {
     if (!isObj(d) || !isNum(d.now) || !isNum(d.done_hours) || !isObj(d.counts) ||
@@ -381,8 +386,8 @@
         return;
       }
       if (!validBoard(d)) throw new Error("invalid board data");
-      lastOk = Date.now();
       render(d);
+      lastOk = Date.now();
       var age = Math.max(0, Date.now() / 1000 - d.now);
       var t = new Date(d.now * 1000);
       stamp.textContent = "更新 " + two(t.getHours()) + ":" + two(t.getMinutes()) + ":" + two(t.getSeconds()) +

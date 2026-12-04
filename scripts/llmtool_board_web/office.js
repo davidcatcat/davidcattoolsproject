@@ -158,10 +158,10 @@
     return box;
   }
   function sig(list) {
-    return list.map(function (c) {
-      return [c.id, label(c), c.route, c.repairs, c.stuck ? 1 : 0, c.running, c.verdict, c.ready ? 1 : 0, c.column,
-        c.wait, c.review_by, c.quota ? 1 : 0, c.resend ? 1 : 0].join(",");
-    }).join("|");
+    return JSON.stringify(list.map(function (c) {
+      return [c.id, c.kind, label(c), c.title, c.route, c.repairs, c.stuck ? 1 : 0, c.running, c.verdict, c.ready ? 1 : 0,
+        c.column, c.wait, c.step_text, c.review_by, c.quota ? 1 : 0, c.resend ? 1 : 0];
+    }));
   }
 
   // ---- the room (built once) ---------------------------------------------
@@ -252,10 +252,10 @@
   // ---- what the board says, sorted into the room ---------------------------
   function sortInto(d) {
     var m = { inbox: [], pm: [], dev: [], test: [], review: [], repair: [], ship: [], blocked: [], external: [],
-      done: [], zoneOf: {}, ciRunning: {}, ec2: 0 };
+      done: [], zoneOf: Object.create(null), ciRunning: Object.create(null), ec2: 0 };
     d.cards.forEach(function (c) {
       var col = c.column === "external" ? c.stage : c.column;
-      var z = ZONE[col] || "blocked";
+      var z = Object.prototype.hasOwnProperty.call(ZONE, col) ? ZONE[col] : "blocked";
       m.zoneOf[c.id] = z;
       m[z].push(c);
       if (c.column === "external") m.external.push(c);
@@ -265,7 +265,7 @@
     return m;
   }
   function byKey(list, key) {
-    var out = {}, order = [];
+    var out = Object.create(null), order = [];
     list.forEach(function (c) {
       var k = c[key] || "";
       if (!out[k]) { out[k] = []; order.push(k); }
@@ -314,7 +314,7 @@
   var PM_SAY = { busy: "工作中", idle: "待命中", waiting: "在等你回覆", running: "在線", away: "不在線", UNKNOWN: "狀態不明" };
   function drawPm(m, d) {
     var pm = d.pm || { line: "", state: "UNKNOWN" };
-    var state = PM_SAY[pm.state] ? pm.state : "UNKNOWN";
+    var state = Object.prototype.hasOwnProperty.call(PM_SAY, pm.state) ? pm.state : "UNKNOWN";
     zones.pm.count.textContent = "待派工 " + m.pm.length;
     fill("pm", sig(m.pm) + "/" + pm.line + "/" + state, function (b) {
       var here = state !== "away" && state !== "UNKNOWN";
@@ -495,7 +495,7 @@
   var prev = null;         // id -> {zone, verdict}
   var flights = 0;
   function rects() {
-    var out = {};
+    var out = Object.create(null);
     Array.prototype.forEach.call(office.querySelectorAll(".tk[data-id]"), function (t) {
       var r = t.getBoundingClientRect();
       if (r.width) out[t.getAttribute("data-id")] = r;
@@ -507,7 +507,11 @@
     var zn = zones[z] || wall[z];
     return zn ? (zn.count || zn.num) : null;
   }
-  function find(id) { return office.querySelector('.tk[data-id="' + id + '"]'); }
+  function find(id) {
+    var nodes = office.querySelectorAll(".tk[data-id]");
+    for (var i = 0; i < nodes.length; i++) if (nodes[i].getAttribute("data-id") === id) return nodes[i];
+    return null;
+  }
   function flash(node, cls, ms) {
     if (!node) return;
     node.classList.remove(cls); void node.offsetWidth; node.classList.add(cls);
@@ -546,7 +550,7 @@
     setTimeout(land, 2600);   // a paused animation must never leave a ticket hidden
   }
   function motion(m, d, before) {
-    var now = {};
+    var now = Object.create(null);
     d.cards.forEach(function (c) { now[c.id] = { zone: m.zoneOf[c.id], verdict: c.verdict, blocked: c.column === "blocked" }; });
     var old = prev;
     prev = now;
@@ -591,7 +595,9 @@
     tip.appendChild(el("p", "", c.title || "UNKNOWN"));
     function row(k, v) { tip.appendChild(el("div", "kv", null, el("span", "", k), el("span", "", v))); }
     var col = c.column === "external" ? c.stage : c.column;
-    row("位置", (ZNAME[ZONE[col] || "blocked"] || "UNKNOWN") + (c.column === "external" ? "・等外部" : ""));
+    var z = Object.prototype.hasOwnProperty.call(ZONE, col) ? ZONE[col] : "blocked";
+    var zname = Object.prototype.hasOwnProperty.call(ZNAME, z) ? ZNAME[z] : "UNKNOWN";
+    row("位置", zname + (c.column === "external" ? "・等外部" : ""));
     row("現在", c.wait || c.step_text || "UNKNOWN");
     if (c.kind !== "issue") {
       row("在此區", (c.since_known ? "" : "約 ") + dur(c.column_seconds) + (c.stuck ? "（超過 30 分鐘）" : ""));
@@ -643,6 +649,7 @@
       typeof c.column === "string" &&
       (c.column === "external" || Object.prototype.hasOwnProperty.call(ZONE, c.column)) &&
       (c.column !== "external" || (typeof c.stage === "string" && Object.prototype.hasOwnProperty.call(ZONE, c.stage))) &&
+      (c.kind == null || typeof c.kind === "string") &&
       (c.short == null || typeof c.short === "string") &&
       (c.pr == null || isNum(c.pr)) &&
       (c.issue == null || isNum(c.issue)) &&
@@ -651,7 +658,21 @@
       (c.review_by == null || typeof c.review_by === "string") &&
       (c.wait == null || typeof c.wait === "string") &&
       (c.route == null || typeof c.route === "string") &&
-      (c.ci == null || isObj(c.ci));
+      (c.model == null || typeof c.model === "string") &&
+      (c.verdict == null || typeof c.verdict === "string") &&
+      (c.running == null || typeof c.running === "string") &&
+      (c.repairs == null || isNum(c.repairs)) &&
+      (c.review_version == null || isNum(c.review_version)) &&
+      (c.column_seconds == null || isNum(c.column_seconds)) &&
+      (c.waiting_seconds == null || isNum(c.waiting_seconds)) &&
+      (c.stuck == null || typeof c.stuck === "boolean") &&
+      (c.ready == null || typeof c.ready === "boolean") &&
+      (c.quota == null || typeof c.quota === "boolean") &&
+      (c.resend == null || typeof c.resend === "boolean") &&
+      (c.since_known == null || typeof c.since_known === "boolean") &&
+      (c.ci == null || (isObj(c.ci) && Object.keys(c.ci).every(function (k) {
+        return c.ci[k] == null || typeof c.ci[k] === "string";
+      })));
   }
   function validBoard(d) {
     if (!isObj(d) || !isNum(d.now) || !isNum(d.done_hours) || !isObj(d.counts) ||
@@ -683,9 +704,9 @@
         return;
       }
       if (!validBoard(d)) throw new Error("invalid board data");
+      render(d);
       data = d;
       lastOk = Date.now();
-      render(d);
       var age = Math.max(0, Date.now() / 1000 - d.now);
       var t = new Date(d.now * 1000);
       stamp.textContent = "更新 " + two(t.getHours()) + ":" + two(t.getMinutes()) + ":" + two(t.getSeconds()) +
