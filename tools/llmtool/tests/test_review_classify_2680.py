@@ -584,6 +584,74 @@ class VerdictWordTableTest(unittest.TestCase):
             classify_verdict_word('PASS')
 
 
+class _Word(str):
+    pass
+
+
+# classify_result_word: (case, result, place, expected). Written out here, not
+# read from the module under test.
+RESULT_WORD_ROWS = (
+    ('comment FAIL', {'verdict': 'FAIL'}, 'comment_result', 'FAIL'),
+    ('comment FIX', {'verdict': 'FIX'}, 'comment_result', 'FIX'),
+    ('comment PASS is not listed', {'verdict': 'PASS'}, 'comment_result', UNKNOWN),
+    ('comment BLOCKED is not listed', {'verdict': 'BLOCKED'}, 'comment_result', UNKNOWN),
+    ('stored formal PASS', {'verdict': 'PASS', 'head': 'x'}, 'stored_formal_result', 'PASS'),
+    ('stored formal FIX', {'verdict': 'FIX'}, 'stored_formal_result', 'FIX'),
+    ('stored formal FAIL', {'verdict': 'FAIL'}, 'stored_formal_result', 'FAIL'),
+    ('stored formal BLOCKED', {'verdict': 'BLOCKED'}, 'stored_formal_result', 'BLOCKED'),
+    ('stored formal RULING is not listed', {'verdict': 'RULING'}, 'stored_formal_result',
+     UNKNOWN),
+    ('stored ruling RULING', {'verdict': 'RULING', 'outcome': 'UPHELD'},
+     'stored_ruling_result', 'RULING'),
+    ('stored ruling BLOCKED', {'verdict': 'BLOCKED'}, 'stored_ruling_result', 'BLOCKED'),
+    ('stored ruling FAIL is not listed', {'verdict': 'FAIL'}, 'stored_ruling_result', UNKNOWN),
+    ('lower-case word', {'verdict': 'fail'}, 'comment_result', UNKNOWN),
+    ('padded word', {'verdict': ' FAIL'}, 'stored_formal_result', UNKNOWN),
+    ('str subclass word', {'verdict': _Word('FAIL')}, 'comment_result', UNKNOWN),
+    ('None word', {'verdict': None}, 'comment_result', UNKNOWN),
+    ('int word', {'verdict': 1}, 'stored_formal_result', UNKNOWN),
+    ('no verdict key', {'head': 'x'}, 'stored_formal_result', UNKNOWN),
+    ('empty dict', {}, 'comment_result', UNKNOWN),
+    ('dict subclass', _FrozenDict({'verdict': 'FIX'}), 'comment_result', 'FIX'),
+    ('None result', None, 'comment_result', UNKNOWN),
+    ('list result', [('verdict', 'FAIL')], 'comment_result', UNKNOWN),
+    ('str result', 'FAIL', 'comment_result', UNKNOWN),
+    ('unknown place', {'verdict': 'FAIL'}, 'nope', UNKNOWN),
+    ('non-str place', {'verdict': 'FAIL'}, None, UNKNOWN),
+)
+
+
+class ResultWordTableTest(unittest.TestCase):
+    def test_every_row(self):
+        for case, result, place, expected in RESULT_WORD_ROWS:
+            with self.subTest(case=case):
+                # _FrozenDict fails the test on any change; plain values are compared.
+                snapshot = dict(result) if isinstance(result, dict) else copy.deepcopy(result)
+                self.assertEqual(review_classify.classify_result_word(result, place), expected)
+                now = dict(result) if isinstance(result, dict) else result
+                self.assertEqual(now, snapshot)
+
+    def test_agrees_with_classify_verdict_word_for_every_listed_word(self):
+        for place, expected in EXPECTED_WORDS.items():
+            for word in list(expected) + ['nope', 'pass']:
+                with self.subTest(place=place, word=word):
+                    self.assertEqual(
+                        review_classify.classify_result_word({'verdict': word}, place),
+                        classify_verdict_word(word, place))
+
+    def test_an_unknown_row_can_never_pass_or_count(self):
+        for case, result, place, expected in RESULT_WORD_ROWS:
+            if expected == UNKNOWN:
+                with self.subTest(case=case):
+                    value = review_classify.classify_result_word(result, place)
+                    self.assertFalse(review_classify.eligible_to_count(value))
+                    self.assertFalse(review_classify.eligible_to_pass(value))
+
+    def test_a_place_is_required_in_the_call(self):
+        with self.assertRaises(TypeError):
+            review_classify.classify_result_word({'verdict': 'PASS'})
+
+
 class UnknownIsNeverEligibleTest(unittest.TestCase):
     def test_unknown_is_never_eligible_to_pass_or_to_count(self):
         for value in (UNKNOWN, 'UNKNOWN', None, '', 0, True, [], {}, object()):

@@ -136,8 +136,9 @@ Mark: fail-closed, NOT fail-closed (also listed in section 7), intentional
 | `_claim_for` | The `kind` argument, compared with `review_kind(claim)`. `purpose` is not tested here (a ruling claim below version 91 matches `formal`); the callers refuse it | none | Zero or several matches refuse (`REVIEW_RESULT_CLAIM_MISSING`); a bad head refuses (`REVIEW_RESULT_CLAIM_INVALID`) | fail-closed |
 | `_completed_claim_result` | The claim passed in (from F only, by its callers) | Stored `PASS`, `FIX`, `FAIL`, `BLOCKED`. Eligibility is only PASS versus not-PASS: the stored word is `PASS` exactly when `_comment_verdict` classifies the stored text `REVIEW_PASS`. When the text classifies `REVIEW_FAIL`, `FIX`, `FAIL` and `BLOCKED` are interchangeable and none is refused for differing from the text's own word | Another word, a missing text, a Task, run, contract digest or head that differs from the Task, a text that `_comment_verdict` skips, or a `PASS` versus not-`PASS` disagreement refuses (`REVIEW_RESULT_INVALID`) | fail-closed |
 | `_settle_candidate`, `_settle_unknown_claim` | Skips a claim with a `purpose` key. No kind test of its own; reached only from F | Accepts only one bound formal `PASS` comment posted after the claim | Anything else leaves the claim UNKNOWN (skips) | fail-closed |
-| `_comment_result_text`, `_claude_fail_result`, `_hold_claude_fail` | DISPATCHED, non-ruling claims chosen by `_claim_for` (F). `task_store` refuses the field on S | `comment_result.verdict` `FAIL`, `FIX`; comment marker `FIX` with `Verdict: FAIL` | Returns `None` or drops the held text; a screen refusal raises (`REVIEW_RESULT_TEXT_REFUSED`) | intentional (diagnosis uses `FAIL`, `FIX`), fail-closed |
-| `diagnosis_review_body`, `diagnosis_findings` | F by `review_kind`; skips nothing by `purpose` but a ruling's word `RULING` never matches | `FAIL`, `FIX` (COMPLETED claim or `comment_result`) | Returns `None` | intentional, fail-closed |
+| `_comment_result_text` | Classified by `review_classify`: `formal` or `security` with a valid version; `ruling`, `unknown` and an invalid version hold no text. `task_store` refuses the field on S | `comment_result.verdict` classified at `PLACE_COMMENT_RESULT` (`FAIL`, `FIX`) through `review_classify.classify_result_word` | Returns `None` | migrated |
+| `_claude_fail_result`, `_hold_claude_fail` | DISPATCHED, non-ruling claims chosen by `_claim_for` (F). `task_store` refuses the field on S | `comment_result.verdict` `FAIL`, `FIX`; comment marker `FIX` with `Verdict: FAIL` | Returns `None` or drops the held text; a screen refusal raises (`REVIEW_RESULT_TEXT_REFUSED`) | intentional (diagnosis uses `FAIL`, `FIX`), fail-closed |
+| `diagnosis_review_body`, `diagnosis_findings` | Classified by `review_classify`: `formal` and `ruling` with a valid version are candidates (a newer ruling leaves no text); `security` is not; `unknown` and an invalid version are skipped by themselves | `FAIL`, `FIX` classified through `review_classify.classify_result_word` (COMPLETED claim at `PLACE_STORED_FORMAL_RESULT`, or `PLACE_STORED_RULING_RESULT` for a ruling, or `comment_result` through `_comment_result_text`) | Returns `None` | migrated |
 | `_record_claude_claim_usage` | Skips any claim with a `purpose` key; kind from the caller (F) | none | Skips | fail-closed |
 | `comment_text_recorded`, `verdict_event_id` | Reads REVIEWER events by `event_id` and `review_text_sha256` | none | Returns `False` | fail-closed |
 
@@ -510,13 +511,11 @@ another vocabulary, it gets an exception in section 12.
 | `review_repair` | `repair_review` | none (not named in section 4; it reads the packet and claim `version` to number a repair claim) |
 | `review_result` | `_claim_for` | 4.1 `_claim_for` |
 | `review_result` | `_claude_fail_result` | 4.1 `_comment_result_text`, `_claude_fail_result`, `_hold_claude_fail` |
-| `review_result` | `_comment_result_text` | 4.1 `_comment_result_text`, `_claude_fail_result`, `_hold_claude_fail` |
 | `review_result` | `_comment_verdict` | 4.1 `_comment_verdict` (the test finds the plain word `PASS` compared with the status word read from the comment status line by a regular expression) |
 | `review_result` | `_completed_claim_result` | 4.1 `_completed_claim_result` |
 | `review_result` | `_hold_claude_fail` | 4.1 `_comment_result_text`, `_claude_fail_result`, `_hold_claude_fail` |
 | `review_result` | `_record_claude_claim_usage` | 4.1 `_record_claude_claim_usage` |
 | `review_result` | `_settle_candidate` | 4.1 `_settle_candidate`, `_settle_unknown_claim` |
-| `review_result` | `diagnosis_review_body` | 4.1 `diagnosis_review_body`, `diagnosis_findings` |
 | `review_result` | `record_review_result` | 4.1 `record_review_result` |
 | `review_result` | `review_kind` | 4.1 `review_kind` |
 | `start_failure` | `_matches` | none (not named in section 4; it compares the packet `version` with the claim `version`) |

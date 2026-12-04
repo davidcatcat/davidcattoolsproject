@@ -48,6 +48,11 @@ folding, no stripping. The derived event outcomes ``REVIEW_PASS``,
 ``classify_ruling_word(word, place)`` returns only the ruling words (``'unknown'``
 for every verdict category), and ``is_listed_word(word, place)`` is True exactly
 for the words section 3 lists for the place, ruling words included.
+``classify_result_word(result, place)`` reads the ``verdict`` value of a stored
+result dict (a claim's ``review_result`` or ``comment_result``) and classifies
+it with ``classify_verdict_word`` at ``place``; a result that is not a dict, or
+has no ``verdict`` key, gives ``'unknown'``. It lets a reader take the stored
+word without reading the key itself.
 
 Differences from ``review_result.review_kind`` (the difference list; the test
 module test_review_classify_2680 asserts both values side by side for each).
@@ -229,6 +234,18 @@ def classify_verdict_word(word, place):
     unknown or non-str place all give 'unknown'.
     """
     return _listed_category(word, place)
+
+
+def classify_result_word(result, place):
+    """Return classify_verdict_word of a stored result's 'verdict' value at place.
+
+    ``result`` is a claim's stored ``review_result`` or ``comment_result``. A
+    value that is not a dict, or a dict without a ``verdict`` key, gives
+    'unknown'. The result is never changed.
+    """
+    if not isinstance(result, dict) or 'verdict' not in result:
+        return UNKNOWN
+    return _listed_category(result['verdict'], place)
 
 
 def classify_ruling_word(word, place):
