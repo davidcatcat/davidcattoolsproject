@@ -57,6 +57,7 @@ from . import skill_manifest
 from . import source_freshness
 from . import start_failure
 from .task_update_branch import run_task_update_branch  # noqa: F401  (#3215 CLI handler)
+from .supersede_closure import SUPERSEDE_CLOSURE_MAX, SUPERSEDE_CLOSURE_ARGS_INVALID
 from . import trust
 from .developer_routes import (AgyRoute, ClaudeRoute, GwAgentRoute, RouteError, capture_snapshot,
                                UnsupportedBoundary, check_route_model, for_platform,
@@ -500,6 +501,23 @@ def _pm_assignment(response):
         return None
 
 
+_RECORD_PM_ROUTES = ('gw-agent', 'opencode', 'codex', 'agy', 'claude')
+
+
+def _record_pm_assignment(response):
+    """The Developer assignment ``task record-pm`` accepts from ``response``, or None.
+
+    One rule for record-pm and for the delegate repair caps (#3277): a valid
+    assignment (``_pm_assignment``) on a supported route with risk LOW. Route
+    ``none`` and risk ``OTHER`` parse but are refused by record-pm.
+    """
+    assignment = _pm_assignment(response)
+    if (assignment is None or assignment['route'] not in _RECORD_PM_ROUTES or
+            assignment['risk'] != 'LOW'):
+        return None
+    return assignment
+
+
 def _pm_assignment_limit_error(response):
     """Return a safe, specific diagnostic for an otherwise shaped PM assignment."""
     try:
@@ -594,9 +612,8 @@ def _read_pm_record_input(stream=None):
         _strict_json_object(response)
     except (ValueError, TypeError):
         raise LLMToolError('PM response must be one strict JSON object') from None
-    assignment = _pm_assignment(response)
-    if (assignment is None or assignment['route'] not in ('gw-agent', 'opencode', 'codex', 'agy', 'claude') or
-            assignment['risk'] != 'LOW'):
+    assignment = _record_pm_assignment(response)
+    if assignment is None:
         limit_error = _pm_assignment_limit_error(response)
         if limit_error is not None:
             raise LLMToolError(limit_error)
@@ -1011,6 +1028,18 @@ def add_task_submission_parsers(actions):
     merge_closure.add_argument('--max-tasks', type=int, default=None, metavar='N',
                                help=('with --backfill: lower the number of merged Tasks per run '
                                      f'(1-{MERGE_CLOSURE_BACKFILL_MAX})'))
+    # #3364 B: end Tasks of a PR closed without merge whose work was replaced.
+    supersede = actions.add_parser(
+        'supersede-closure',
+        help=('End the Tasks of a PR closed without merge whose work was replaced '
+              '(dry run unless --execute)'))
+    supersede.add_argument('--pm-session', required=True,
+                           help='native PM session UUID (or stored pm- session ID)')
+    supersede.add_argument('--execute', action='store_true', default=False,
+                           help='end the selected Tasks; without it nothing is written')
+    supersede.add_argument('--max-tasks', type=int, default=None, metavar='N',
+                           help=('lower the number of Tasks per run '
+                                 f'(1-{SUPERSEDE_CLOSURE_MAX})'))
     submit =actions.add_parser('submit', help='Submit a development request to an explicit PM provider profile')
     submit.add_argument('--provider', required=True, help='configured PM provider profile; no implicit default')
     submit.add_argument('--issue', type=int,
@@ -2059,6 +2088,41 @@ def run_task_merge_closure(args, *, store=None, stdout=None):
             _lineage_refuse(MERGE_CLOSURE_FAILED)
         return outcome
     return _lineage_cli(store, stdout, call)
+
+
+def run_task_supersede_closure(args, *, store=None, stdout=None, gh_runner=None,
+                               root=None, repo=None):
+    """PM command (#3364 B): end Tasks whose PR closed without merge and was replaced.
+
+    A dry run unless --execute. GitHub is only read; see supersede_closure. Exit 1
+    when any refusal (read doubt, changed record, failed write) was counted.
+    Refuses SUPERSEDE_CLOSURE_ARGS_INVALID for a --max-tasks outside 1-50.
+    """
+    from . import supersede_closure
+    execute = getattr(args, 'execute', False) is True
+    max_tasks = getattr(args, 'max_tasks', None)
+
+    def call(store):
+        if max_tasks is not None and (type(max_tasks) is not int or
+                                      not 1 <= max_tasks <= SUPERSEDE_CLOSURE_MAX):
+            _lineage_refuse(SUPERSEDE_CLOSURE_ARGS_INVALID)
+        nonlocal gh_runner, root, repo
+        if gh_runner is None:
+            from .task_advance import _publish_run_gh as gh_runner
+        if root is None:
+            root = os.getcwd()
+        if repo is None:
+            try:
+                repo = task_completion._trusted_slug()
+            except Exception:
+                repo = None  # every GitHub read is then a doubt
+        return supersede_closure.supersede_closure(
+            store, active_pm_inbox.pm_session_key(args.pm_session),
+            gh_runner=gh_runner, root=root, repo=repo,
+            limit=SUPERSEDE_CLOSURE_MAX if max_tasks is None else max_tasks,
+            execute=execute)
+    return _lineage_cli(store, stdout, call,
+                        exit_code=lambda summary: 1 if summary['refusals'] else 0)
 
 
 def _lineage_cli(store, stdout, call, *, exit_code=None):
@@ -5634,18 +5698,20 @@ def _check_developer_screen_disposition(store, task_id, developer):
 
 def _persist_developer_output_rejection(store, task_id, developer, error_code,
                                         usage, value, *, expected_developer=None,
-                                        screened=None, **fields):
+                                        screened=None, capture_output=True, **fields):
     """Persist the rejection even if its optional private diagnostic capture fails.
 
     ``screened`` is the output the screen refused when ``value`` (the text
-    captured for diagnosis) is a different text.
+    captured for diagnosis) is a different text. ``capture_output=False``
+    makes no diagnostic capture at all, so the refused text is stored nowhere.
     """
     if error_code == 'DEVELOPER_OUTPUT_SENSITIVE':
         # Written before the Task record so a failed Task update keeps it.
         _record_developer_screen_refusal(
             store, task_id, value if screened is None else screened)
     try:
-        capture = _capture_rejected_output(store, task_id, value)
+        capture = (_capture_rejected_output(store, task_id, value)
+                   if capture_output else None)
     except Exception:
         capture = None
     developer.pop('rejected_output_capture', None)
@@ -9037,15 +9103,38 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         return 1
     try:
         saved = store.update(task['task_id'], developer=developer, completion=completion)
-    except Exception:
-        developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
-            artifact_sha256=None, error_code='CLAUDE_RESULT_PERSISTENCE_REJECTED',
-            execution={**developer['execution'], 'status': 'UNKNOWN',
-                       'usage_source': 'UNKNOWN'}, usage=None)
-        try:
-            saved = store.update(task['task_id'], developer=developer, completion=completion)
-        except Exception:
-            raise LLMToolError('Claude result was observed but could not be persisted') from None
+    except Exception as exc:
+        saved = None
+        if (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
+                type(developer.get('artifact')) is str):
+            # #3450: the store refused the diff's added lines as sensitive. Record
+            # it as the other routes do: DEVELOPER_OUTPUT_SENSITIVE plus the
+            # text-free screen record (rule, line, digest, D6), so the #981
+            # disposition applies. The refused text is kept nowhere: the record
+            # is written from it in memory, and no diagnostic capture is made.
+            refused = developer['artifact']
+            observed = copy.deepcopy(developer)
+            try:
+                developer.update(artifact=None, artifact_sha256=None)
+                saved = _persist_developer_output_rejection(
+                    store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE',
+                    developer.get('usage'), refused, provider_type='claude-cli',
+                    model=model, capture_output=False)
+            except Exception:
+                # The refusal could not be saved; keep the outcome-unknown record.
+                saved = None
+                developer.clear()
+                developer.update(observed)
+            refused = observed = None
+        if saved is None:
+            developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', artifact=None,
+                artifact_sha256=None, error_code='CLAUDE_RESULT_PERSISTENCE_REJECTED',
+                execution={**developer['execution'], 'status': 'UNKNOWN',
+                           'usage_source': 'UNKNOWN'}, usage=None)
+            try:
+                saved = store.update(task['task_id'], developer=developer, completion=completion)
+            except Exception:
+                raise LLMToolError('Claude result was observed but could not be persisted') from None
     if developer['state'] == 'DEVELOPER_RESPONDED':
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     _print(_task_view(saved))
@@ -10770,6 +10859,8 @@ def _check_repair_packet_rca(packet, store, executor_task, repair_task_id):
 
 def _claimed_repair_task_ids(records):
     """Return claimed repair Task IDs across ``records``, or None if malformed."""
+    if type(records) not in (list, tuple):
+        return None
     claimed = set()
     for record in records:
         if type(record) is not dict:
@@ -10789,12 +10880,18 @@ def _claimed_repair_task_ids(records):
 
 
 def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids):
-    """True only when ``record`` is an established PM_SPEC_CORRECTION original.
+    """True only when ``record`` is an established PM_SPEC_CORRECTION original (#3277).
 
-    Fails closed (False, counted as a repair) on any missing, malformed, or
-    contradictory evidence: a PSC original must be a ``continues`` continuation,
-    must not be named by any review/EC2 repair claim or carry ``repair_packet``,
-    and must carry a JSON ``response`` with ``decision == 'PM_SPEC_CORRECTION'``.
+    Judged from fields a real ``task record-pm --continues`` record carries,
+    never from a decision field (the record-pm response schema has none). Fails
+    closed (False, counted as a repair) on any missing, malformed, or
+    contradictory evidence. A PSC original must be a ``continues`` continuation
+    (the predecessor may be on any D6), must not be named by any review or EC2
+    repair claim, must not carry ``repair_packet``, and must carry a ``response``
+    that record-pm itself accepts as a Developer assignment
+    (``_record_pm_assignment``: exactly schema_version, summary and
+    developer_assignment, with a valid assignment on a supported route and
+    risk LOW).
     """
     if claimed_repair_ids is None or type(record) is not dict:
         return False
@@ -10809,21 +10906,52 @@ def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids):
     if type(response) is not str:
         return False
     try:
-        parsed = json.loads(response)
+        _screen_text(response, RESPONSE_LIMIT)
+        return _record_pm_assignment(response) is not None
     except Exception:
         return False
-    return type(parsed) is dict and parsed.get('decision') == 'PM_SPEC_CORRECTION'
 
 
-def _count_psc_originals(records_by_id, task_ids, ec2_ids, all_records):
-    """Count established PSC originals among ``task_ids``; fail closed to 0."""
+def _psc_original_ids(records_by_id, task_ids, ec2_ids, all_records):
+    """The established PSC originals among ``task_ids``; fail closed to none."""
     claimed_repair_ids = _claimed_repair_task_ids(all_records)
     if claimed_repair_ids is None:
-        return 0
-    return sum(
-        1 for tid in task_ids
+        return []
+    return [
+        tid for tid in task_ids
         if _is_psc_original(tid, records_by_id.get(tid), claimed_repair_ids, ec2_ids)
-    )
+    ]
+
+
+def _first_run_is_psc(records_by_id, task_ids, psc_ids, stamps):
+    """True when the first counted run may itself be a PSC original (#3277).
+
+    The generic original slot of the cap belongs to the first counted run. When
+    that run is a PSC original (a continuation of a Task on another D6, or of
+    an unavailable ROOT), it already holds a PSC slot and must not receive the
+    generic slot as well. The first run is the earliest assignment time; among
+    equal times a PSC original that continues another counted run is later.
+    Any doubt (a missing time, an unresolved tie) returns True, which keeps one
+    fewer slot.
+    """
+    if not task_ids or not psc_ids:
+        return False
+    psc_set = set(psc_ids)
+    if type(stamps) is not dict or any(tid not in stamps for tid in task_ids):
+        return True
+    earliest = min(stamps[tid] for tid in task_ids)
+    tied = [tid for tid in task_ids if stamps[tid] == earliest]
+    counted = set(task_ids)
+    candidates = []
+    for tid in tied:
+        record = records_by_id.get(tid) if type(records_by_id) is dict else None
+        continues = record.get('continues') if type(record) is dict else None
+        if tid in psc_set and continues in counted and continues != tid:
+            continue
+        candidates.append(tid)
+    if not candidates:
+        return True
+    return any(tid in psc_set for tid in candidates)
 
 
 def _check_delegate_repair_cap(args, store, d6_binding=None):
@@ -10893,7 +11021,32 @@ def _check_delegate_repair_cap(args, store, d6_binding=None):
     _check_repair_limits(args, store, d6_binding, policy, current_task_id, counted,
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=stamps,
                          reviewed_heads=_formal_reviewed_heads(d6_records),
-                         records_by_id=records_by_id, all_records=d6_records)
+                         records_by_id=records_by_id, all_records=d6_records,
+                         claim_records=_store_claim_records(store))
+
+
+def _store_claim_records(store):
+    """A memoized reader of every stored Task record, for repair claims (#3277).
+
+    A review or EC2 repair claim is stored on the reviewed Task, which may sit
+    on another D6 than the repair it names, so the per-D6 cap must read claims
+    from the whole store. The scan runs at most once, and only when a PSC
+    original must be judged. It returns None when the scan is in doubt, which
+    the caller treats as "no PSC original" (the run counts as a repair).
+    """
+    from . import lineage_counts
+    cache = []
+
+    def read():
+        if not cache:
+            try:
+                records = lineage_counts.store_records(store)
+            except Exception:
+                records = None
+            cache.append(None if records is None else list(records.values()))
+        return cache[0]
+
+    return read
 
 
 def _formal_reviewed_heads(records):
@@ -11106,8 +11259,14 @@ def _formal_pass_at_repair_head(args, store, d6_binding, current_task_id):
 
 def _check_repair_limits(args, store, d6_binding, policy, current_task_id, counted,
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=None,
-                         reviewed_heads=None, records_by_id=None, all_records=None):
+                         reviewed_heads=None, records_by_id=None, all_records=None,
+                         claim_records=None):
     """Apply the review and EC2 limits to counted runs, then the root cause.
+
+    ``claim_records`` (#3277) is an optional callable returning every record
+    that may hold a repair claim, or None in doubt; it defaults to
+    ``all_records``. The per-D6 cap passes the whole store, since a claim may
+    be stored on a Task on another D6.
 
     #2775: the root cause is required only when at least
     REVIEW_REPAIRS_WITHOUT_DEBUG + 1 heads hold formal review evidence
@@ -11127,16 +11286,31 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
         return
     # Review rounds: every counted run except new EC2 repair runs; a
     # legacy EC2 run still counts here. The first run is the ROOT original
-    # Developer run, and any established PM_SPEC_CORRECTION continuation is
+    # Developer run, and any established PM_SPEC_CORRECTION continuation (a
+    # record-pm --continues Task in the real response shape, not named by a
+    # repair claim and without a repair packet; see _is_psc_original) is
     # another original run, so only repair runs count toward repair_max.
     review_runs = [task_id for task_id in counted if task_id not in new_ec2_ids]
     count = len(review_runs)
     ec2_ids = new_ec2_ids | legacy_ec2_ids
-    psc_originals = (
-        _count_psc_originals(records_by_id, review_runs, ec2_ids, all_records)
-        if records_by_id is not None and all_records is not None else 0
+    if claim_records is None:
+        def claim_records():
+            return all_records
+    # The claim scan runs only when some run has the shape of a continuation.
+    candidates = [
+        task_id for task_id in review_runs
+        if type(records_by_id.get(task_id) if records_by_id is not None else None) is dict
+        and type(records_by_id[task_id].get('continues')) is str
+    ]
+    psc_ids = (
+        _psc_original_ids(records_by_id, review_runs, ec2_ids, claim_records())
+        if records_by_id is not None and all_records is not None and candidates else []
     )
-    if count >= 1 + psc_originals + policy['repair_max']:
+    # The generic original slot goes to the first run; when that run is itself
+    # a PSC original it holds a PSC slot already, so it is not counted twice.
+    original_slots = len(psc_ids) + (
+        0 if _first_run_is_psc(records_by_id, review_runs, psc_ids, stamps) else 1)
+    if count >= original_slots + policy['repair_max']:
         current_record = None
         if records_by_id is not None and current_task_id in records_by_id:
             current_record = records_by_id[current_task_id]
@@ -11148,7 +11322,7 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
         current_is_psc = (
             _is_psc_original(
                 current_task_id, current_record,
-                _claimed_repair_task_ids(all_records), ec2_ids,
+                _claimed_repair_task_ids(claim_records()), ec2_ids,
             )
             if current_record is not None and all_records is not None else False
         )
