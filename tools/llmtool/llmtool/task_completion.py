@@ -136,6 +136,43 @@ def _stop(code):
     raise error from None
 
 
+# #3347: the closed set of Git subcommand words a failed _git read may record.
+# A word is never an argument, path, ref name or output; any other subcommand is OTHER.
+GIT_SUBCOMMAND_WORDS = {
+    'rev-parse': 'REV_PARSE', 'branch': 'BRANCH', 'status': 'STATUS',
+    'for-each-ref': 'FOR_EACH_REF', 'worktree': 'WORKTREE', 'rev-list': 'REV_LIST',
+    'ls-files': 'LS_FILES', 'config': 'CONFIG', 'symbolic-ref': 'SYMBOLIC_REF',
+    'merge-base': 'MERGE_BASE', 'diff': 'DIFF', 'log': 'LOG', 'show': 'SHOW',
+}
+
+
+def git_subcommand_word(args):
+    """Fixed word of the Git subcommand in ``args`` (first non-option item), else OTHER."""
+    try:
+        for item in args:
+            if type(item) is str and not item.startswith('-'):
+                return GIT_SUBCOMMAND_WORDS.get(item, 'OTHER')
+    except TypeError:
+        pass
+    return 'OTHER'
+
+
+def _git_error(code, args=None, returncode=None):
+    """The _stop error of a Git read, plus metadata only (#3347).
+
+    ``args`` is given only once the Git process ran: it adds the fixed
+    subcommand word (``git_subcommand``). ``git_exit_status`` is added only for
+    a known exit status. Neither ever holds stderr text, a path or output.
+    """
+    error = LLMToolError('Executor completion evidence is unavailable; details omitted')
+    error.completion_code = code
+    if args is not None:
+        error.git_subcommand = git_subcommand_word(args)
+        if type(returncode) is int and 0 <= returncode <= 255:
+            error.git_exit_status = returncode
+    return error
+
+
 def _test_profile_snapshot():
     """Return one validated profile from the live provider, or refuse.
 
@@ -364,9 +401,11 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
             cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, shell=False, close_fds=True, start_new_session=True)
     except OSError:
+        # Git did not run: no subcommand word and no exit status.
         _stop('GIT_INSPECTION_UNAVAILABLE')
     selector = selectors.DefaultSelector()
     out, errors = bytearray(), 0
+    returncode = None
     deadline = time.monotonic() + _TIMEOUT
     try:
         for stream, kind in ((process.stdout, 'out'), (process.stderr, 'err')):
@@ -375,28 +414,28 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _stop('GIT_INSPECTION_TIMEOUT')
+                raise _git_error('GIT_INSPECTION_TIMEOUT', args) from None
             for key, _ in selector.select(min(remaining, .1)):
                 chunk = os.read(key.fileobj.fileno(), 65536)
                 if not chunk:
                     selector.unregister(key.fileobj)
                 elif key.data == 'out':
                     if len(out) + len(chunk) > limit:
-                        _stop('GIT_EVIDENCE_TOO_LARGE')
+                        raise _git_error('GIT_EVIDENCE_TOO_LARGE', args) from None
                     out.extend(chunk)
                 else:
                     errors += len(chunk)
                     if errors > 16 * 1024:
-                        _stop('GIT_INSPECTION_FAILED')
+                        raise _git_error('GIT_INSPECTION_FAILED', args) from None
         returncode = process.wait(timeout=max(0, deadline-time.monotonic()))
         if time.monotonic() >= deadline or returncode not in ((0, 1) if allow_exit_1 else (0,)):
-            _stop('GIT_INSPECTION_FAILED')
+            raise _git_error('GIT_INSPECTION_FAILED', args, returncode) from None
         if errors:
-            _stop('GIT_INSPECTION_FAILED')
+            raise _git_error('GIT_INSPECTION_FAILED', args, returncode) from None
         result = bytes(out)
         return (result, returncode) if return_exit_code else result
     except subprocess.TimeoutExpired:
-        _stop('GIT_INSPECTION_TIMEOUT')
+        raise _git_error('GIT_INSPECTION_TIMEOUT', args) from None
     finally:
         selector.close()
         if process.poll() is None:

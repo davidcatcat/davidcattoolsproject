@@ -65,7 +65,7 @@ from .developer_routes import (AgyRoute, ClaudeRoute, GwAgentRoute, RouteError, 
                                resolve_route_max_task_paths,
                                resolve_route_timeout, run_route)
 from .developer_routes.base import (WORKFLOW_GRANT_REFUSED, _git_status_paths,
-                                    validate_workflow_grants)
+                                    snapshot_refusal_cause, validate_workflow_grants)
 from .developer_routes.gw_agent import (_GATEWAY_DATA_CLASS, _normalize_gw_agent_usage,
                                         _normalize_gw_agent_partial_usage,
                                         GATEWAY_SOURCE_DIR, GATEWAY_STALE_CODE,
@@ -8154,6 +8154,8 @@ def run_task_agy_delegate(args, *, store, route_runner=None):
         # #2503: AGY's stderr (soft-deny notices, quota or auth errors) for the PM.
         _attach_stderr_excerpt(developer, getattr(exc, 'stderr_excerpt', None) or
                                getattr(result, 'stderr_excerpt', None))
+        if not owner_gate_denied:
+            _attach_snapshot_cause(developer, exc)
         if owner_gate_denied:
             developer['blocked_reason'] = 'OWNER_DISPATCH_DENIED'
         elif exc.blocked_reason is not None:
@@ -8432,6 +8434,23 @@ def _attach_stderr_excerpt(developer, raw):
         if (type(excerpt) is str and
                 _valid_reported_text(excerpt, DEVELOPER_STDERR_EXCERPT_MAX_BYTES)):
             developer['stderr_excerpt'] = excerpt
+    except Exception:
+        pass
+
+
+def _attach_snapshot_cause(developer, exc):
+    """#3347: keep the fixed, metadata-only detail of a failed Git snapshot read.
+
+    The route refusal facts name the step, the inner fixed code and, when Git
+    ran, the subcommand word and exit status. They are stored as one
+    ``developer.error_cause`` code, which the store validates as a fixed code
+    (never text). Facts that carry no snapshot detail leave the record
+    unchanged; it never raises.
+    """
+    try:
+        cause = snapshot_refusal_cause(getattr(exc, 'facts', None))
+        if cause is not None:
+            developer['error_cause'] = cause
     except Exception:
         pass
 
@@ -8971,6 +8990,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         # #2503: Claude's stderr (auth, quota or CLI errors) for the PM.
         _attach_stderr_excerpt(developer, getattr(exc, 'stderr_excerpt', None) or
                                getattr(result, 'stderr_excerpt', None))
+        if not owner_gate_denied:
+            _attach_snapshot_cause(developer, exc)
         _attach_outside_reads(developer, getattr(result, 'outside_reads', None))
         if result is not None:
             # #2275: a returned route result decides, not the error code.

@@ -7,6 +7,7 @@ never embeds provider paths, account names, hosts, or output content in errors.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import contextlib
 from dataclasses import dataclass
 import hashlib
 import json
@@ -749,66 +750,187 @@ def _snapshot_value(value):
     raise RouteError('ROUTE_SNAPSHOT_INVALID')
 
 
+# #3347: metadata-only detail of a failed Git-state snapshot read. Only fixed
+# words, one small integer and one fixed code are ever kept: never stderr text,
+# a path, a ref name or raw Git output.
+SNAPSHOT_STEPS = ('TREE_WALK', 'GIT_IDENTITY', 'REFS', 'STATUS', 'PORCELAIN_STATUS')
+SNAPSHOT_STEP_UNKNOWN = 'UNKNOWN'
+# Fixed inner codes for an exception that carries none of its own.
+SNAPSHOT_INNER_UNCODED = 'UNCODED_LLMTOOL_ERROR'
+SNAPSHOT_INNER_NON_LLMTOOL = 'NON_LLMTOOL_ERROR'
+SNAPSHOT_INNER_UNCLASSIFIED = 'UNCLASSIFIED'
+_SNAPSHOT_INNER_CODE = re.compile(r'[A-Z][A-Z0-9_]{0,47}')
+_SNAPSHOT_CAUSE_CODE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
+_GIT_SUBCOMMAND_VALUES = frozenset(task_completion.GIT_SUBCOMMAND_WORDS.values()) | {'OTHER'}
+
+
+def _valid_exit_status(value):
+    return type(value) is int and 0 <= value <= 255
+
+
+def _note_snapshot_step(exc, step):
+    """Remember on the exception which snapshot step raised it; the innermost wins."""
+    try:
+        if getattr(exc, 'snapshot_step', None) is None:
+            exc.snapshot_step = step
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def _snapshot_step(step):
+    try:
+        yield
+    except Exception as exc:
+        _note_snapshot_step(exc, step)
+        raise
+
+
+def _carry_git_detail(source, target):
+    """Copy the fixed code, subcommand word and exit status of a Git read failure."""
+    for name, target_name in (('completion_code', 'snapshot_inner_code'),
+                              ('git_subcommand', 'git_subcommand'),
+                              ('git_exit_status', 'git_exit_status')):
+        value = getattr(source, name, None)
+        if value is not None:
+            try:
+                setattr(target, target_name, value)
+            except Exception:
+                pass
+
+
+def _snapshot_inner_code(exc):
+    for name in ('snapshot_inner_code', 'completion_code'):
+        value = getattr(exc, name, None)
+        if type(value) is str and _SNAPSHOT_INNER_CODE.fullmatch(value):
+            return value
+    if isinstance(exc, RouteError):
+        return (exc.code if _SNAPSHOT_INNER_CODE.fullmatch(exc.code)
+                else SNAPSHOT_INNER_UNCLASSIFIED)
+    if isinstance(exc, LLMToolError):
+        return SNAPSHOT_INNER_UNCODED
+    return SNAPSHOT_INNER_NON_LLMTOOL
+
+
+def snapshot_failure_facts(exc, default_step=SNAPSHOT_STEP_UNKNOWN):
+    """Metadata-only facts of one failed snapshot read (#3347).
+
+    ``snapshot_step``: the step that raised (from the exception, else the call
+    site's ``default_step``, else UNKNOWN). ``inner_code``: the inner fixed
+    LLMToolError or RouteError code, or a fixed generic code for any other
+    exception. ``git_subcommand`` and ``git_exit_status`` appear only when Git
+    ran and the exception named them.
+    """
+    step = getattr(exc, 'snapshot_step', None)
+    if type(step) is not str or step not in SNAPSHOT_STEPS:
+        step = default_step if default_step in SNAPSHOT_STEPS else SNAPSHOT_STEP_UNKNOWN
+    facts = {'snapshot_step': step, 'inner_code': _snapshot_inner_code(exc)}
+    subcommand = getattr(exc, 'git_subcommand', None)
+    if type(subcommand) is str and subcommand in _GIT_SUBCOMMAND_VALUES:
+        facts['git_subcommand'] = subcommand
+        status = getattr(exc, 'git_exit_status', None)
+        if _valid_exit_status(status):
+            facts['git_exit_status'] = status
+    return facts
+
+
+def snapshot_refusal_cause(facts):
+    """Compact fixed code (an ``error_cause`` value) for snapshot refusal facts, else None.
+
+    Form STEP_SUBCOMMAND_Xstatus_INNER, for example REFS_FOR_EACH_REF_X128_GIT_INSPECTION_FAILED.
+    NOGIT replaces the subcommand when Git did not run; XNA replaces an unknown
+    exit status. Every part is from a closed vocabulary or a validated code.
+    """
+    if type(facts) is not dict:
+        return None
+    step, inner = facts.get('snapshot_step'), facts.get('inner_code')
+    if (type(step) is not str or step not in SNAPSHOT_STEPS + (SNAPSHOT_STEP_UNKNOWN,) or
+            type(inner) is not str or not _SNAPSHOT_INNER_CODE.fullmatch(inner)):
+        return None
+    subcommand = facts.get('git_subcommand')
+    if type(subcommand) is not str or subcommand not in _GIT_SUBCOMMAND_VALUES:
+        subcommand = 'NOGIT'
+    status = facts.get('git_exit_status')
+    parts = [step, subcommand, 'X%d' % status if _valid_exit_status(status) else 'XNA', inner]
+    code = '_'.join(parts)
+    if len(code) > 64:
+        code = '_'.join(parts[:3] + [SNAPSHOT_INNER_UNCLASSIFIED])
+    return code if _SNAPSHOT_CAUSE_CODE.fullmatch(code) else None
+
+
 def capture_snapshot(root):
-    """Fingerprint worktree files and read-only Git identity/state."""
-    root = Path(root).resolve(strict=True)
+    """Fingerprint worktree files and read-only Git identity/state.
+
+    A failure carries, on the exception, the step that raised it (#3347):
+    TREE_WALK, GIT_IDENTITY, REFS, or STATUS (index, config and ``.git`` pointer).
+    """
+    with _snapshot_step('TREE_WALK'):
+        root = Path(root).resolve(strict=True)
 
     def git(*args, limit):
         try:
             return task_completion._git(root, args, limit=limit)
-        except LLMToolError:
-            raise RouteError('ROUTE_GIT_INSPECTION_FAILED') from None
+        except LLMToolError as exc:
+            error = RouteError('ROUTE_GIT_INSPECTION_FAILED')
+            _carry_git_detail(exc, error)
+            raise error from None
 
     files = {}
-    for base, dirs, names in os.walk(root, topdown=True, followlinks=False):
-        if Path(base) == root:
-            dirs[:] = [name for name in dirs if name != '.git']
-        for name in list(dirs):
-            path = Path(base) / name
-            if path.is_symlink():
-                rel = path.relative_to(root).as_posix()
-                files[rel] = ('symlink', os.readlink(path))
-                dirs.remove(name)
-        for name in names:
-            path = Path(base) / name
-            rel = path.relative_to(root).as_posix()
-            try:
-                info = path.lstat()
-                if stat.S_ISLNK(info.st_mode):
+    with _snapshot_step('TREE_WALK'):
+        for base, dirs, names in os.walk(root, topdown=True, followlinks=False):
+            if Path(base) == root:
+                dirs[:] = [name for name in dirs if name != '.git']
+            for name in list(dirs):
+                path = Path(base) / name
+                if path.is_symlink():
+                    rel = path.relative_to(root).as_posix()
                     files[rel] = ('symlink', os.readlink(path))
-                elif stat.S_ISREG(info.st_mode):
-                    files[rel] = (stat.S_IMODE(info.st_mode),
-                                  hashlib.sha256(path.read_bytes()).hexdigest())
-                else:
-                    files[rel] = ('unsupported', stat.S_IFMT(info.st_mode))
-            except OSError:
-                files[rel] = ('unavailable',)
-    branch = git('branch', '--show-current', limit=4096).decode().strip()
-    branch_ref = (git(
-        'rev-parse', '--verify', f'refs/heads/{branch}', limit=4096).decode().strip()
-                  if branch else '')
-    git_dir = Path(git(
-        'rev-parse', '--path-format=absolute', '--git-dir', limit=4096).decode().strip())
-    common_dir = Path(git(
-        'rev-parse', '--path-format=absolute', '--git-common-dir', limit=4096).decode().strip())
-    refs_raw = git(
-        'for-each-ref',
-        '--format=%(refname) %(objectname) %(*objectname) %(objecttype)',
-        limit=REF_SNAPSHOT_MAX_BYTES)
-    refs = {}
-    for line in refs_raw.decode().splitlines():
-        name, object_id, peeled_id, object_type = line.split(' ', 3)
-        commit_id = peeled_id or (object_id if object_type == 'commit' else '')
-        refs[name] = (object_id, commit_id)
-    # Read after refs: a list older than refs could miss a new worktree's branch.
-    branch_line = b'branch refs/heads/'
-    worktree_branches = frozenset(
-        os.fsdecode(line[len(branch_line):])
-        for line in git('worktree', 'list', '--porcelain', limit=1024 * 1024).split(b'\n')
-        if line.startswith(branch_line)) - {branch}
-    head = git('rev-parse', '--verify', 'HEAD', limit=4096).decode().strip()
-    head_commits = frozenset(git(
-        'rev-list', '--topo-order', 'HEAD', limit=1024 * 1024).decode().splitlines())
+                    dirs.remove(name)
+            for name in names:
+                path = Path(base) / name
+                rel = path.relative_to(root).as_posix()
+                try:
+                    info = path.lstat()
+                    if stat.S_ISLNK(info.st_mode):
+                        files[rel] = ('symlink', os.readlink(path))
+                    elif stat.S_ISREG(info.st_mode):
+                        files[rel] = (stat.S_IMODE(info.st_mode),
+                                      hashlib.sha256(path.read_bytes()).hexdigest())
+                    else:
+                        files[rel] = ('unsupported', stat.S_IFMT(info.st_mode))
+                except OSError:
+                    files[rel] = ('unavailable',)
+    with _snapshot_step('GIT_IDENTITY'):
+        branch = git('branch', '--show-current', limit=4096).decode().strip()
+        branch_ref = (git(
+            'rev-parse', '--verify', f'refs/heads/{branch}', limit=4096).decode().strip()
+                      if branch else '')
+        git_dir = Path(git(
+            'rev-parse', '--path-format=absolute', '--git-dir', limit=4096).decode().strip())
+        common_dir = Path(git(
+            'rev-parse', '--path-format=absolute', '--git-common-dir',
+            limit=4096).decode().strip())
+    with _snapshot_step('REFS'):
+        refs_raw = git(
+            'for-each-ref',
+            '--format=%(refname) %(objectname) %(*objectname) %(objecttype)',
+            limit=REF_SNAPSHOT_MAX_BYTES)
+        refs = {}
+        for line in refs_raw.decode().splitlines():
+            name, object_id, peeled_id, object_type = line.split(' ', 3)
+            commit_id = peeled_id or (object_id if object_type == 'commit' else '')
+            refs[name] = (object_id, commit_id)
+        # Read after refs: a list older than refs could miss a new worktree's branch.
+        branch_line = b'branch refs/heads/'
+        worktree_branches = frozenset(
+            os.fsdecode(line[len(branch_line):])
+            for line in git('worktree', 'list', '--porcelain', limit=1024 * 1024).split(b'\n')
+            if line.startswith(branch_line)) - {branch}
+    with _snapshot_step('GIT_IDENTITY'):
+        head = git('rev-parse', '--verify', 'HEAD', limit=4096).decode().strip()
+    with _snapshot_step('REFS'):
+        head_commits = frozenset(git(
+            'rev-list', '--topo-order', 'HEAD', limit=1024 * 1024).decode().splitlines())
 
     def file_digest(path):
         try:
@@ -859,51 +981,59 @@ def capture_snapshot(root):
 
     # Only tracking values for branches that already exist can be concurrent
     # push -u bookkeeping. Protect conventional and configured default branches.
-    existing_branches = {
-        os.fsencode(name[len('refs/heads/'):]) for name in refs
-        if name.startswith('refs/heads/')
-    }
+    with _snapshot_step('REFS'):
+        existing_branches = {
+            os.fsencode(name[len('refs/heads/'):]) for name in refs
+            if name.startswith('refs/heads/')
+        }
     default_branches = {b'main', b'master', b'default'}
-    try:
-        configured_default = task_completion._git(
-            root, ('config', '--no-includes', '--get', 'init.defaultBranch'),
-            limit=4096).decode().strip()
-        if configured_default:
-            default_branches.add(os.fsencode(configured_default))
-    except LLMToolError:
-        pass
-    try:
-        remote_head = task_completion._git(
-            root, ('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'),
-            limit=4096).decode().strip()
-        if remote_head.startswith('refs/remotes/origin/'):
-            default_branches.add(os.fsencode(remote_head[len('refs/remotes/origin/'):]))
-    except LLMToolError:
-        pass
+    with _snapshot_step('STATUS'):
+        try:
+            configured_default = task_completion._git(
+                root, ('config', '--no-includes', '--get', 'init.defaultBranch'),
+                limit=4096).decode().strip()
+            if configured_default:
+                default_branches.add(os.fsencode(configured_default))
+        except LLMToolError:
+            pass
+        try:
+            remote_head = task_completion._git(
+                root, ('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'),
+                limit=4096).decode().strip()
+            if remote_head.startswith('refs/remotes/origin/'):
+                default_branches.add(os.fsencode(remote_head[len('refs/remotes/origin/'):]))
+        except LLMToolError:
+            pass
 
-    git = {
-        'head': head,
-        'branch': branch,
-        'branch_ref': branch_ref,
-        'git_dir': str(git_dir),
-        'index': git('ls-files', '--stage', '-z', limit=1024 * 1024),
-        'stash': git('for-each-ref', '--format=%(objectname)',
-                     'refs/stash', limit=4096).strip(),
-        'refs': refs,
-        'worktree_branches': worktree_branches,
-        'head_commits': head_commits,
-        'config_worktree': file_digest(git_dir / 'config.worktree'),
-        'config_common': common_config_digest(
-            common_dir / 'config', branch, existing_branches, default_branches),
-    }
-    pointer = root / '.git'
-    if pointer.is_symlink():
-        git['pointer'] = ('symlink', os.readlink(pointer))
-    elif pointer.is_file():
-        git['pointer'] = ('file', pointer.read_bytes())
-    else:
-        git['pointer'] = ('directory',)
-    return {'files': files, 'git_state': git}
+    # The index, stash ref, config and pointer reads keep their original order.
+    with _snapshot_step('STATUS'):
+        index = git('ls-files', '--stage', '-z', limit=1024 * 1024)
+    with _snapshot_step('REFS'):
+        stash = git('for-each-ref', '--format=%(objectname)',
+                    'refs/stash', limit=4096).strip()
+    with _snapshot_step('STATUS'):
+        git_state = {
+            'head': head,
+            'branch': branch,
+            'branch_ref': branch_ref,
+            'git_dir': str(git_dir),
+            'index': index,
+            'stash': stash,
+            'refs': refs,
+            'worktree_branches': worktree_branches,
+            'head_commits': head_commits,
+            'config_worktree': file_digest(git_dir / 'config.worktree'),
+            'config_common': common_config_digest(
+                common_dir / 'config', branch, existing_branches, default_branches),
+        }
+        pointer = root / '.git'
+        if pointer.is_symlink():
+            git_state['pointer'] = ('symlink', os.readlink(pointer))
+        elif pointer.is_file():
+            git_state['pointer'] = ('file', pointer.read_bytes())
+        else:
+            git_state['pointer'] = ('directory',)
+    return {'files': files, 'git_state': git_state}
 
 
 def _changed_files(before: Any, after: Any) -> tuple[str, ...]:
@@ -983,9 +1113,25 @@ def _git_state_changed(before, after):
     return _git_state_difference(before, after) is not None
 
 
-def _git_state_refusal(route, label):
-    return RouteError(_route_code(route, f'GIT_STATE_CHANGED_{label}'),
-                      facts={'git_state_label': label})
+def _git_state_refusal(route, label, cause=None, default_step=SNAPSHOT_STEP_UNKNOWN):
+    """Refusal for a Git-state change; ``cause`` is the exception of a failed read.
+
+    A failed read (#3347) adds metadata only: the step, the inner fixed code,
+    and the Git subcommand word and exit status when Git ran. A difference
+    label carries no read detail.
+    """
+    facts = {'git_state_label': label}
+    if cause is not None:
+        facts.update(snapshot_failure_facts(cause, default_step))
+    return RouteError(_route_code(route, f'GIT_STATE_CHANGED_{label}'), facts=facts)
+
+
+def _git_status_invalid():
+    """The malformed-status error; Git ran and exited 0 before the output was refused."""
+    error = RouteError('ROUTE_GIT_STATUS_INVALID')
+    error.git_subcommand = task_completion.GIT_SUBCOMMAND_WORDS['status']
+    error.git_exit_status = 0
+    return error
 
 
 def _git_status_paths(root):
@@ -1002,13 +1148,13 @@ def _git_status_paths(root):
         if not record:
             continue
         if len(record) < 4 or record[2:3] != b' ':
-            raise RouteError('ROUTE_GIT_STATUS_INVALID')
+            raise _git_status_invalid()
         paths.append(os.fsdecode(record[3:]))
         # Porcelain -z emits the original path in a second NUL record for a
         # rename/copy. Both ends are potentially outside the authorized set.
         if record[:2] in (b'R ', b'C ', b' R', b' C'):
             if index >= len(records) or not records[index]:
-                raise RouteError('ROUTE_GIT_STATUS_INVALID')
+                raise _git_status_invalid()
             paths.append(os.fsdecode(records[index]))
             index += 1
     return tuple(paths)
@@ -1136,19 +1282,21 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         raise RouteError(_route_code(route, 'DISPATCH_DENIED'), blocked_reason='OWNER_DISPATCH_DENIED')
     try:
         before_git = task_completion.collect_git_snapshot(value['root'])
-    except Exception:
-        raise RouteError(_route_code(route, 'D6_BINDING_INVALID')) from None
+    except Exception as exc:
+        raise RouteError(_route_code(route, 'D6_BINDING_INVALID'),
+                         facts=snapshot_failure_facts(exc, 'GIT_IDENTITY')) from None
     if (before_git.branch != value['expected_branch'] or
             before_git.head != value['expected_head'] or not before_git.clean):
         raise RouteError(_route_code(route, 'D6_BINDING_INVALID'))
     try:
         before = snapshot(value['root'])
-    except Exception:
-        raise _git_state_refusal(route, 'PRE_SPAWN_SNAPSHOT') from None
+    except Exception as exc:
+        raise _git_state_refusal(route, 'PRE_SPAWN_SNAPSHOT', exc) from None
     try:
         before_status_paths = set(_git_status_paths(value['root']))
-    except Exception:
-        raise _git_state_refusal(route, 'PRE_SPAWN_SNAPSHOT') from None
+    except Exception as exc:
+        raise _git_state_refusal(route, 'PRE_SPAWN_SNAPSHOT', exc,
+                                 'PORCELAIN_STATUS') from None
     try:
         boundary = route.configure_boundary(boundary)
     except Exception:
@@ -1300,9 +1448,12 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
             raise RouteError(_route_code(route, 'RUNNER_RESULT_INVALID'))
         try:
             after = snapshot(value['root'])
+        except Exception as exc:
+            raise _git_state_refusal(route, 'SNAPSHOT', exc) from None
+        try:
             after_git = task_completion.collect_git_snapshot(value['root'])
-        except Exception:
-            raise _git_state_refusal(route, 'SNAPSHOT') from None
+        except Exception as exc:
+            raise _git_state_refusal(route, 'SNAPSHOT', exc, 'GIT_IDENTITY') from None
         changed_paths = _changed_files(before, after)
         changed = changed_paths[:200]
         # Git identity/state changes must be classified before cleanliness so a
@@ -1316,8 +1467,8 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         allowed = set(value['write_paths'])
         try:
             after_status_paths = set(_git_status_paths(value['root']))
-        except Exception:
-            raise _git_state_refusal(route, 'SNAPSHOT') from None
+        except Exception as exc:
+            raise _git_state_refusal(route, 'SNAPSHOT', exc, 'PORCELAIN_STATUS') from None
         new_status_paths = after_status_paths - before_status_paths
         scope_violation = (any(path not in allowed for path in new_status_paths) or
                            any(path not in allowed for path in changed_paths) or
