@@ -806,10 +806,12 @@ class ServerTests(unittest.TestCase):
         self.port = self.server.server_port
         self.token = self.url.rstrip("/").rsplit("/", 1)[1]
 
-    def get(self, path, method="GET", host=None):
+    def get(self, path, method="GET", host=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         conn.putrequest(method, path, skip_host=True)
         conn.putheader("Host", host or f"127.0.0.1:{self.port}")
+        for key, value in (headers or {}).items():
+            conn.putheader(key, value)
         conn.endheaders()
         response = conn.getresponse()
         body = response.read()
@@ -863,6 +865,37 @@ class ServerTests(unittest.TestCase):
     def test_only_loopback_binds(self):
         with self.assertRaises(ValueError):
             board.monitor.StateServer(("0.0.0.0", 0), board.BoardRequestHandler)
+
+    def test_term_list_refuses_cross_site_and_accepts_same_origin(self):
+        path = f"/{self.token}/term-list"
+        refused_headers = (
+            {},
+            {"Origin": "https://evil.test"},
+            {"Origin": "https://evil.test", "Sec-Fetch-Site": "cross-site"},
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Sec-Fetch-Site": "same-site"},
+            {"Origin": f"http://127.0.0.1:{self.port}", "Sec-Fetch-Site": "cross-site"},
+        )
+        with mock.patch.object(board.board_term.term, "ensure_host") as ensure_host, \
+                mock.patch.object(board.board_term.term, "request",
+                                   return_value={"ok": True, "sessions": []}) as request:
+            for headers in refused_headers:
+                status, _, body = self.get(path, headers=headers)
+                self.assertEqual((status, body), (403, b"Forbidden\n"), headers)
+            ensure_host.assert_not_called()
+            request.assert_not_called()
+
+            accepted_headers = (
+                {"Sec-Fetch-Site": "same-origin"},
+                {"Origin": f"http://127.0.0.1:{self.port}"},
+                {"Origin": f"http://localhost:{self.port}", "Sec-Fetch-Site": "same-origin"},
+            )
+            for headers in accepted_headers:
+                status, kind, body = self.get(path, headers=headers)
+                self.assertEqual((status, kind), (200, "application/json"), headers)
+                self.assertEqual(json.loads(body), {"ok": True, "sessions": []}, headers)
+            self.assertEqual(ensure_host.call_count, len(accepted_headers))
+            self.assertEqual(request.call_count, len(accepted_headers))
 
 
 class PmStatusTests(unittest.TestCase):
