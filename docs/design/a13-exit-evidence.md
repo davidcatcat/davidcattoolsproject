@@ -156,13 +156,13 @@ closure is claimed; closure stays pending on R1 and R2):
   regression test module `test_executor_test_evidence.py`, function
   `test_remote_paths_come_from_the_default_test_profile`.
 
-### Dated follow-up note (2026-11-29, second update)
+### Dated follow-up note (2026-12-04)
 
-Update to the "Real profile wiring and non-default regression" row:
-this note records only the two merged wiring slices below, each as
-supplied, and claims default-profile evidence only: non-default-profile
-evidence, runtime validation and exit closure are not claimed (no test
-run is claimed; closure stays pending):
+Follow-up to the "Real profile wiring and non-default regression" row:
+this note records the two merged wiring slices below, which merged on
+2026-12-03, each as supplied, and claims default-profile evidence only:
+non-default-profile evidence, runtime validation and exit closure are
+not claimed (no test run is claimed; closure stays pending):
 - [PR #3317](https://github.com/davidcatcat/davidcattoolsproject/pull/3317),
   merged as `ad66d34a`: the modules `merge_train_eligibility.py` and
   `task_completion.py` take their default CI check names from the CI
