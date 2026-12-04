@@ -901,10 +901,16 @@ class ServerTests(unittest.TestCase):
         self.assertIn("css", self.get(f"/{t}/home.css")[1])
         self.assertEqual(self.get(f"/{t}/home", method="POST")[0], 405)
         self.assertEqual(self.get(f"/{t}/home.html")[0], 404)
-        for page in ("", "board", "office", "terminal"):
+        for page in ("", "board", "office"):
             links = self.get(f"/{t}/{page}")[2]
             self.assertIn(b'<a href="./"', links, page)
             self.assertIn(b'<a href="board"', links, page)
+            self.assertIn(b'<a href="terminal"', links, page)
+        # #3286: the terminal is a page of its own (on its own server when the
+        # board runs with --terminal-port), so it links to no other page.
+        terminal = self.get(f"/{t}/terminal")[2]
+        self.assertNotIn(b'<a href="./"', terminal)
+        self.assertNotIn(b'<a href="board"', terminal)
         for path in ("/", "/board.json", f"/{t}x/board.json", f"/{t}/../llmtool_board.py",
                      f"/{t}/board.html/x", f"/{t}/llmtool_board.py"):
             self.assertEqual(self.get(path)[0], 404, path)
