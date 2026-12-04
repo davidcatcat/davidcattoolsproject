@@ -88,6 +88,9 @@ class FakeStore:
         self.reads = {}
         self.calls = []
         self.abandon_error = None
+        # Tasks whose record another writer changes after the fresh scan, just before
+        # the abandonment writes (the window the writer's version check closes).
+        self.changed_at_write = set()
 
     def task_ids(self):
         self.scans += 1
@@ -106,13 +109,20 @@ class FakeStore:
             record['record_sha256'] = 'f' * 64
         return record
 
-    def abandon(self, task_id, *, pm_session_id, reason):
-        self.calls.append(('abandon', task_id, pm_session_id, reason))
+    def abandon(self, task_id, *, pm_session_id, reason, expected_record_sha256=None):
+        self.calls.append(('abandon', task_id, pm_session_id, reason, expected_record_sha256))
         if self.abandon_error is not None:
             raise self.abandon_error
         record = self.records[task_id]
         if record.get('pm_session_id') != pm_session_id:
             raise AssertionError('abandon of a foreign Task')
+        if task_id in self.changed_at_write:
+            record['record_sha256'] = 'e' * 64   # another writer got in first
+        if (expected_record_sha256 is not None and
+                record.get('record_sha256') != expected_record_sha256):
+            error = LLMToolError('TASK_RECORD_CHANGED')
+            error.task_store_error_code = 'TASK_RECORD_CHANGED'
+            raise error
         record['abandonment'] = {'reason': reason, 'abandoned_at': STAMP,
                                  'pm_session_id': pm_session_id}
         return copy.deepcopy(record)
@@ -558,6 +568,26 @@ class ReadDoubtTests(SupersedeBase):
             {TASK_A: task(TASK_A)}, FakeGh(issues={ISSUE: 'CLOSED'}),
             changed_after_scan={TASK_A})
         self.assertEqual(report['refusals'], {supersede_closure.TASK_CHANGED: 1})
+
+    def test_abandonment_is_bound_to_the_exact_scanned_record_version(self):
+        store = FakeStore({TASK_A: task(TASK_A)})
+        status, report, _sweep = run(store, FakeGh(issues={ISSUE: 'CLOSED'}), execute=True)
+        self.assertEqual((status, report['ended']), (0, 1))
+        calls = [call for call in store.calls if call[0] == 'abandon']
+        self.assertEqual([call[4] for call in calls],
+                         [hashlib.sha256(TASK_A.encode()).hexdigest()])
+
+    def test_record_changed_between_the_fresh_scan_and_the_write_is_not_ended(self):
+        store = FakeStore({TASK_A: task(TASK_A), TASK_B: task(TASK_B)})
+        store.changed_at_write = {TASK_A}
+        status, report, _sweep = run(store, FakeGh(issues={ISSUE: 'CLOSED'}), execute=True)
+        self.assertEqual(status, 0)
+        # Only the unchanged Task is ended; the changed one is counted by the store's code.
+        self.assertEqual(report['ended'], 1)
+        self.assertEqual(report['task_ids'], [TASK_B])
+        self.assertEqual(report['refusals'], {'TASK_RECORD_CHANGED': 1})
+        self.assertNotIn('abandonment', store.records[TASK_A])
+        self.assertIn('abandonment', store.records[TASK_B])
 
     def test_continuer_created_after_the_scan_stops_the_abandonment(self):
         late = {TASK_B: task(TASK_B, pr=None, issue=None, continues=TASK_A)}

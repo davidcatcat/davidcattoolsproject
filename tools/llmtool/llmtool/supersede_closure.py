@@ -32,7 +32,8 @@ SUPERSEDE_CLOSURE_REPO_UNKNOWN. Per-Task refusals are counted by code in the
 report: SUPERSEDE_CLOSURE_STORE_DOUBT, SUPERSEDE_CLOSURE_PR_AMBIGUOUS,
 SUPERSEDE_CLOSURE_CHAIN_UNREADABLE, SUPERSEDE_CLOSURE_GH_UNREADABLE,
 SUPERSEDE_CLOSURE_TASK_CHANGED and SUPERSEDE_CLOSURE_ABANDON_FAILED (or the
-store's own refusal code, or the continues-lock code when the lock cannot be taken).
+store's own refusal code, such as TASK_RECORD_CHANGED when the record changed between
+the fresh scan and the write, or the continues-lock code when the lock cannot be taken).
 
 Execute takes the store-wide continues lock that ``record-pm --continues`` holds,
 re-scans the whole store under it and re-checks the cross-Task rules (continued,
@@ -311,9 +312,15 @@ def _end_locked(store, task_id, record, pr, caller_key):
             return TASK_CHANGED
         if fresh.bound_pr(task_id)[0] != pr:
             return TASK_CHANGED
+        digest = current.get('record_sha256')
+        if type(digest) is not str or re.fullmatch(r'[0-9a-f]{64}', digest) is None:
+            return TASK_CHANGED
         try:
+            # The writer re-reads the record and refuses (TASK_RECORD_CHANGED) unless
+            # it is still the exact version this fresh scan selected.
             store.abandon(task_id, pm_session_id=caller_key,
-                          reason=REASON_TEMPLATE.format(pr=pr))
+                          reason=REASON_TEMPLATE.format(pr=pr),
+                          expected_record_sha256=digest)
         except Exception as exc:
             return _refusal_code(exc)
         return None
