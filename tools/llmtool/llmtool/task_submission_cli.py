@@ -1144,6 +1144,17 @@ def add_task_submission_parsers(actions):
                              help=('caller PM session (native UUID or pm- ID); must own '
                                    'the Task; default: CLAUDE_CODE_SESSION_ID or '
                                    'CODEX_THREAD_ID'))
+    # #3471: the delegate repair cap may require a confirmed root cause that the
+    # stored repair packet does not carry (the first delegate was admitted through
+    # these arguments). The retry hands them to the same unchanged check.
+    retry_start.add_argument('--high-debug-ref',
+                             help='trusted GitHub Issue comment URL of the confirmed High '
+                                  'Debug diagnosis, when the repair cap requires RCA')
+    retry_start.add_argument('--high-debug-task',
+                             help='32-character Task ID containing the confirmed High Debug '
+                                  'diagnosis')
+    retry_start.add_argument('--high-debug-family',
+                             help='root-cause family matching the confirmed High Debug diagnosis')
     # #3215: no Task argument; the command scans the whole store for live
     # review repair claims of the PR.
     update_branch = actions.add_parser(
@@ -12395,7 +12406,12 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         acceptance=acceptance, egress_basis=failed.get('egress_basis'),
         owner_ref=owner_ref, repair_packet=packet, quota_basis=quota_basis,
         timeout=timeout if type(timeout) is int and not isinstance(timeout, bool) else None,
-        pm_session=getattr(args, 'pm_session', None))
+        pm_session=getattr(args, 'pm_session', None),
+        # #3471: the caller's High Debug binding, checked by the delegate cap
+        # exactly as on a first delegate; absent, the cap decides as before.
+        high_debug_ref=getattr(args, 'high_debug_ref', None),
+        high_debug_task=getattr(args, 'high_debug_task', None),
+        high_debug_family=getattr(args, 'high_debug_family', None))
     _validate_acceptance_scope(acceptance)
     _check_delegate_repair_cap(delegate_args, store)
     return _with_quota_observation(
