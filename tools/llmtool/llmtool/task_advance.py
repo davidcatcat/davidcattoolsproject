@@ -1819,8 +1819,9 @@ def _module_matches(first, second):
 
     Two known paths are the same file only when the full repository paths are
     equal; the same base name in another directory is a different file. A bare
-    name is the same file as a known path only when that path is one of the
-    directories the bare name may live in.
+    name does not say which directory failed, so it never proves it is the same
+    file as a known path (the caller resolves a bare name to its one existing
+    path first, when it can). Two bare names are the same only when equal.
     """
     first_paths = _module_candidate_paths(first)
     second_paths = _module_candidate_paths(second)
@@ -1828,13 +1829,29 @@ def _module_matches(first, second):
         return False
     first_known = type(first) is str and '/' in first
     second_known = type(second) is str and '/' in second
-    if first_known and second_known:
-        return first_paths == second_paths
-    if first_known:
-        return first_paths[0] in second_paths
-    if second_known:
-        return second_paths[0] in first_paths
+    if first_known != second_known:
+        return False
     return first_paths == second_paths
+
+
+def _resolve_bare_modules(modules, d6_root):
+    """Each bare module name as its one existing repository path, when the D6 shows one.
+
+    A bare name stays bare when the D6 root is unavailable or when zero or
+    several candidate files exist, so an uncertain name never becomes a path.
+    """
+    if type(d6_root) is not str or not os.path.isdir(d6_root):
+        return list(modules)
+    resolved = []
+    for module in modules:
+        if type(module) is str and '/' not in module:
+            found = [path for path in _module_candidate_paths(module)
+                     if _admissible_test_module_path(path, d6_root)]
+            if len(found) == 1:
+                resolved.append(found[0])
+                continue
+        resolved.append(module)
+    return resolved
 
 
 def _distinct_modules(modules):
@@ -1860,15 +1877,20 @@ def _distinct_modules(modules):
 _MAX_COMPARED_MODULES = 20
 
 
-def _module_sets_match(first, second):
+def _module_sets_match(first, second, d6_root=None):
     """True when two failing-module lists name the same files, one for one.
 
-    Known repository paths are compared whole, never by base name. Any doubt
-    (a malformed name, a different count, a very long list) says False.
+    Known repository paths are compared whole, never by base name. A bare name
+    that the D6 shows to be one existing file counts as that file; otherwise it
+    never matches a path. Any doubt (a malformed name, a different count, a very
+    long list) says False.
     """
     if type(first) not in (list, tuple) or type(second) not in (list, tuple):
         return False
     first, second = _distinct_modules(first), _distinct_modules(second)
+    if len(first) <= _MAX_COMPARED_MODULES and len(second) <= _MAX_COMPARED_MODULES:
+        first = _resolve_bare_modules(first, d6_root)
+        second = _resolve_bare_modules(second, d6_root)
     if (not first or len(first) != len(second) or len(first) > _MAX_COMPARED_MODULES or
             any(not _module_candidate_paths(item) for item in first + second)):
         return False
@@ -1955,7 +1977,7 @@ def _last_counted_test_repair(related, number, head):
 
 
 def _same_out_of_write_failure(record, related, number, head, current_modules,
-                               previous_failures):
+                               previous_failures, d6_root=None):
     """Return the stop result for a repeated out-of-write failure set, else None.
 
     current_modules are the failing modules of this failure. previous_failures is
@@ -1966,7 +1988,10 @@ def _same_out_of_write_failure(record, related, number, head, current_modules,
     failure the last counted repair answered is compared; a different failure on
     the same head never matches. The stop fires when that failure lists the
     current set. Any doubt, a module inside the write list, or a different set
-    returns None, so the existing routing runs unchanged.
+    returns None, so the existing routing runs unchanged. d6_root lets a bare
+    module name be resolved to its one existing file. Callers run this before
+    the repair-count limit, so a repeated failure gives this stop even on the
+    last counted repair.
     """
     current = _outside_write_stems(record, current_modules)
     if current is None:
@@ -1980,7 +2005,7 @@ def _same_out_of_write_failure(record, related, number, head, current_modules,
         for found in previous_failures(previous_head):
             if (type(found) is tuple and len(found) == 2 and found[0] == answered and
                     _failing_module_stems(found[1]) is not None and
-                    _module_sets_match(found[1], current_modules)):
+                    _module_sets_match(found[1], current_modules, d6_root)):
                 matched = True
                 break
     except Exception:
@@ -2134,7 +2159,8 @@ def _same_out_of_write_remote_failure(record, related, number, executor_task, d6
             record, number, executor_task, d6, previous_head, check_names=check_names,
             linux_check=linux_check, github_get=github_get, job_log_fetch=fetch)
 
-    return _same_out_of_write_failure(record, related, number, head, current, previous)
+    return _same_out_of_write_failure(
+        record, related, number, head, current, previous, d6_root)
 
 
 def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, related,
@@ -2240,11 +2266,11 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                     ),
                 },
             )
-        if _test_family_used_up(record, number, head, store):
-            return 'STOPPED', ['TEST_FAIL_LIMIT_REACHED'], None
         # #3319: the same failing set outside write as after the last counted repair.
         # The earlier failure may be on this check, the other CI check, or an EC2 or
-        # hosted remote-test receipt, so all three are read.
+        # hosted remote-test receipt, so all three are read. It is judged before the
+        # repair-count limit, so the last counted repair's repeat still names the
+        # module set and the PM next step.
         same_failure = _same_out_of_write_failure(
             record, related, number, head, failing_modules,
             lambda previous_head: _previous_failures(
@@ -2252,9 +2278,12 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                 check_names=tuple(dict.fromkeys(
                     (run.get('name'), linux_check, mac_check))),
                 linux_check=linux_check, github_get=github_get,
-                job_log_fetch=cached_job_log_fetch))
+                job_log_fetch=cached_job_log_fetch),
+            d6.get('root') if type(d6) is dict else None)
         if same_failure is not None:
             return 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE], same_failure
+        if _test_family_used_up(record, number, head, store):
+            return 'STOPPED', ['TEST_FAIL_LIMIT_REACHED'], None
     if type(d6.get('root')) is not str:
         return 'REFUSED', ['D6_BINDING_UNAVAILABLE'], None
     profile = (record.get('developer') or {}).get('provider_profile')
@@ -8653,19 +8682,20 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     if repair_claim is None:
                         step, codes = 'REFUSED', ['REPAIR_CLAIM_UNAVAILABLE']
                 remote_status, _, failure_receipt = _remote_test_status(record, d6)
-                if (step == 'REPAIR_REVIEW' and remote_status == 'FAIL' and
-                        _test_family_used_up(record, number, d6['result_head'], store)):
-                    # #1502 WP-D D11: the shared EC2/CI count is used up.
-                    step, codes = 'STOPPED', ['TEST_FAIL_LIMIT_REACHED']
                 if step == 'REPAIR_REVIEW' and remote_status == 'FAIL':
                     # #3319: the same failing set outside write as after the last
-                    # counted repair; no further counted repair is opened.
+                    # counted repair; no further counted repair is opened. It is
+                    # judged before the repair-count limit, so the last counted
+                    # repair's repeat still names the module set and next step.
                     same_failure = _same_out_of_write_remote_failure(
                         record, related, number, executor_task, d6, failure_receipt,
                         profile=ci, github_get=get, job_log_fetch=ci_job_log_fetch)
                     if same_failure is not None:
                         step, codes = 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE]
                         result = same_failure
+                    elif _test_family_used_up(record, number, d6['result_head'], store):
+                        # #1502 WP-D D11: the shared EC2/CI count is used up.
+                        step, codes = 'STOPPED', ['TEST_FAIL_LIMIT_REACHED']
                 if step in ('REPAIR_REVIEW', 'REPAIR_RETRY'):
                     if plan:
                         return _plan_action(record, step, codes)

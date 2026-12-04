@@ -16,10 +16,14 @@ the same base name in another directory is a different file.
 import copy
 import hashlib
 import json
+import os
+import shutil
+import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from llmtool import review_repair, task_advance
+from llmtool import repair_policy, review_repair, task_advance
 from llmtool.task_store import _json_bytes
 
 
@@ -53,6 +57,15 @@ WRITE_SCRIPTS_SAME_NAME = ['tools/llmtool/llmtool/repair_policy.py', SCRIPTS_SAM
 
 # A changed source file whose stem matches test_task_store, so the failure overlaps.
 PR_FILES = [{'filename': 'tools/llmtool/llmtool/task_store.py', 'status': 'modified'}]
+
+
+def _write_files(root, *paths):
+    """Create empty files under a throwaway D6 root."""
+    for path in paths:
+        target = os.path.join(root, path)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, 'w', encoding='utf-8'):
+            pass
 
 
 def _unittest_failure(module, path=None):
@@ -426,13 +439,24 @@ class SameOutOfWriteCiTests(_AdvanceCase):
         repair.assert_called_once()
 
     def test_counted_ec2_repair_then_same_set_on_hosted_ci_stops(self):
+        # The EC2 receipt names the module by its path; the hosted log names it by
+        # name and path, which is judged by the path.
         for hosted in (False, True):
             with self.subTest(hosted=hosted):
                 record = _claimed(_record(hosted=hosted, previous_receipt_module=SAME_MODULE),
                                   'receipt')
                 result, repair, dispatch = self._real(
-                    record, self._runs(previous_module=None))
+                    record, self._runs(previous_module=None, current_path=SAME_PATH))
                 self.assert_same_failure_stop(result, repair, dispatch)
+
+    def test_counted_ec2_repair_then_bare_name_on_hosted_ci_opens_repair(self):
+        # A bare name alone does not say which directory failed, so with no D6 file
+        # to show it, it does not prove the same set as the EC2 path.
+        record = _claimed(_record(previous_receipt_module=SAME_MODULE), 'receipt')
+        result, repair, _dispatch = self._real(record, self._runs(previous_module=None))
+        self.assertEqual(result['step'], 'CI_FAILED')
+        self.assertEqual(result['codes'], [])
+        repair.assert_called_once()
 
     def test_counted_ec2_repair_then_changed_set_on_hosted_ci_opens_repair(self):
         record = _claimed(_record(previous_receipt_module=OTHER_MODULE), 'receipt')
@@ -483,7 +507,7 @@ class SameOutOfWriteCiTests(_AdvanceCase):
 
     def test_plan_matches_real_run_on_the_stop_after_an_ec2_repair(self):
         record = _claimed(_record(previous_receipt_module=SAME_MODULE), 'receipt')
-        github_get = self._runs(previous_module=None)
+        github_get = self._runs(previous_module=None, current_path=SAME_PATH)
         real, repair, dispatch = self._real(record, github_get)
         self.assert_same_failure_stop(real, repair, dispatch)
         planned = self._plan(record, github_get)
@@ -534,10 +558,16 @@ class SameOutOfWriteRemoteTests(_AdvanceCase):
             with self.subTest(hosted=hosted):
                 yield hosted
 
-    def _after_ci_repair(self, hosted, previous_module, **kwargs):
-        """A counted hosted-CI repair on PREV_HEAD, then this head fails on EC2."""
+    def _after_ci_repair(self, hosted, previous_module, previous_path=SAME_PATH, **kwargs):
+        """A counted hosted-CI repair on PREV_HEAD, then this head fails on EC2.
+
+        The hosted log names the failing module by name and by path, which is
+        judged by the path, as the EC2 receipt names it.
+        """
         record = self._record(hosted=hosted, previous_module=None, answered='ci', **kwargs)
-        github_get = _github({PREV_HEAD: _check_run(PREV_HEAD, PREV_CI_RUN, previous_module)})
+        github_get = _github({PREV_HEAD: _check_run(
+            PREV_HEAD, PREV_CI_RUN, previous_module,
+            previous_path if previous_module == SAME_MODULE else None)})
         return record, github_get
 
     def test_identical_out_of_write_set_twice_stops(self):
@@ -713,6 +743,158 @@ class SameOutOfWriteRemoteTests(_AdvanceCase):
             self.assert_plan_is_not_a_stop(planned, real)
 
 
+class BareNameResolutionTests(_AdvanceCase):
+    """A bare module name is a known path only when the D6 shows exactly one file.
+
+    The EC2 receipt names failing modules by path; a hosted-CI log may name only
+    the module. Two files with that name (tests and scripts) leave the bare name
+    unable to say which one failed, in either order of the two failures.
+    """
+
+    def _use_root(self, *paths):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        _write_files(root, *paths)
+        patcher = patch.object(sys.modules[__name__], 'D6_ROOT', root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _ec2_then_bare_ci(self):
+        """A counted EC2 repair on PREV_HEAD, then a bare-name hosted-CI failure."""
+        record = _claimed(_record(previous_receipt_module=SAME_MODULE), 'receipt')
+        github_get = _github({HEAD: _check_run(HEAD, CURRENT_CI_RUN, SAME_MODULE)})
+        return record, github_get
+
+    def _bare_ci_then_ec2(self):
+        """A counted hosted-CI repair on PREV_HEAD, then an EC2 failure by path."""
+        record = _record(remote_failures={HEAD: (SAME_MODULE, None)})
+        record = _claimed(record, 'ci')
+        github_get = _github({PREV_HEAD: _check_run(PREV_HEAD, PREV_CI_RUN, SAME_MODULE)})
+        return record, github_get
+
+    def test_ec2_then_bare_ci_stops_when_the_d6_shows_one_file(self):
+        self._use_root(SAME_PATH)
+        record, github_get = self._ec2_then_bare_ci()
+        real, repair, dispatch = self._real(record, github_get)
+        self.assert_same_failure_stop(real, repair, dispatch)
+        planned = self._plan(record, github_get)
+        self.assert_plan_matches(planned, real)
+
+    def test_ec2_then_bare_ci_opens_repair_when_two_files_share_the_name(self):
+        self._use_root(SAME_PATH, SCRIPTS_SAME_NAME_PATH)
+        record, github_get = self._ec2_then_bare_ci()
+        real, repair, _dispatch = self._real(record, github_get)
+        self.assertEqual(real['step'], 'CI_FAILED')
+        self.assertEqual(real['codes'], [])
+        repair.assert_called_once()
+        planned = self._plan(record, github_get)
+        self.assert_plan_is_not_a_stop(planned, real)
+
+    def test_bare_ci_then_ec2_stops_when_the_d6_shows_one_file(self):
+        self._use_root(SAME_PATH)
+        record, github_get = self._bare_ci_then_ec2()
+        real, repair, dispatch = self._real(record, github_get)
+        self.assert_same_failure_stop(real, repair, dispatch)
+        planned = self._plan(record, github_get)
+        self.assert_plan_matches(planned, real)
+
+    def test_bare_ci_then_ec2_opens_repair_when_two_files_share_the_name(self):
+        # The earlier bare name may have been scripts/ as well as tests/.
+        self._use_root(SAME_PATH, SCRIPTS_SAME_NAME_PATH)
+        record, github_get = self._bare_ci_then_ec2()
+        real, repair, _dispatch = self._real(record, github_get)
+        self.assertEqual(real['step'], 'REPAIR_REVIEW')
+        self.assertEqual(real['codes'], [])
+        repair.assert_called_once()
+        planned = self._plan(record, github_get)
+        self.assert_plan_is_not_a_stop(planned, real)
+
+    def test_bare_ci_then_ec2_opens_repair_without_a_d6_file(self):
+        record, github_get = self._bare_ci_then_ec2()
+        real, repair, _dispatch = self._real(record, github_get)
+        self.assertEqual(real['step'], 'REPAIR_REVIEW')
+        self.assertEqual(real['codes'], [])
+        repair.assert_called_once()
+
+
+class RepeatBeforeLimitTests(_AdvanceCase):
+    """The repeat of an out-of-write failure is judged before the repair-count limit.
+
+    When the last counted repair has been spent and the same out-of-write set
+    fails again, the stop names the code, the modules and the PM next step rather
+    than the plain limit. A changed set still gives the plain limit.
+    """
+
+    def _used_up(self, record, source):
+        """Spend every counted test repair; the newest answered the failure on source."""
+        limit = repair_policy.load_policy()['test_fail_max']
+        spent = [_claim(answered='d' * 64, head=f'{index:x}' * 40, attempt=index)
+                 for index in range(1, limit)]
+        record['review_repair_claims'] = spent + [
+            _claim(answered=_answered_sha(record, source), attempt=limit)]
+        return record
+
+    def _ci(self, previous_module):
+        record = self._used_up(_record(), 'ci')
+        github_get = _github({
+            HEAD: _check_run(HEAD, CURRENT_CI_RUN, SAME_MODULE),
+            PREV_HEAD: _check_run(PREV_HEAD, PREV_CI_RUN, previous_module)})
+        return record, github_get
+
+    def _ec2(self, previous_module, hosted):
+        record = _record(remote_failures={PREV_HEAD: (previous_module, None),
+                                          HEAD: (SAME_MODULE, None)}, hosted=hosted)
+        return self._used_up(record, 'receipt'), _github()
+
+    def test_limit_is_reached_for_a_changed_set_on_hosted_ci(self):
+        record, github_get = self._ci(OTHER_MODULE)
+        real, repair, _dispatch = self._real(record, github_get)
+        self.assertEqual(real['step'], 'STOPPED')
+        self.assertEqual(real['codes'], ['TEST_FAIL_LIMIT_REACHED'])
+        repair.assert_not_called()
+        planned = self._plan(record, github_get)
+        self.assertEqual(planned['step'], real['step'])
+        self.assertEqual(planned['codes'], real['codes'])
+
+    def test_repeat_on_the_last_counted_repair_stops_with_the_named_code_on_hosted_ci(self):
+        record, github_get = self._ci(SAME_MODULE)
+        real, repair, dispatch = self._real(record, github_get)
+        self.assert_same_failure_stop(real, repair, dispatch)
+        planned = self._plan(record, github_get)
+        self.assert_plan_matches(planned, real)
+
+    def test_limit_is_reached_for_a_changed_set_on_ec2(self):
+        for hosted in (False, True):
+            with self.subTest(hosted=hosted):
+                record, github_get = self._ec2(OTHER_MODULE, hosted)
+                real, repair, _dispatch = self._real(record, github_get)
+                self.assertEqual(real['step'], 'STOPPED')
+                self.assertEqual(real['codes'], ['TEST_FAIL_LIMIT_REACHED'])
+                repair.assert_not_called()
+                planned = self._plan(record, github_get)
+                self.assertEqual(planned['step'], real['step'])
+                self.assertEqual(planned['codes'], real['codes'])
+
+    def test_repeat_on_the_last_counted_repair_stops_with_the_named_code_on_ec2(self):
+        for hosted in (False, True):
+            with self.subTest(hosted=hosted):
+                record, github_get = self._ec2(SAME_MODULE, hosted)
+                real, repair, dispatch = self._real(record, github_get)
+                self.assert_same_failure_stop(real, repair, dispatch)
+                planned = self._plan(record, github_get)
+                self.assert_plan_matches(planned, real)
+
+    def test_module_in_write_still_reaches_the_plain_limit(self):
+        record = self._used_up(_record(write_paths=WRITE_INSIDE), 'ci')
+        github_get = _github({
+            HEAD: _check_run(HEAD, CURRENT_CI_RUN, SAME_MODULE),
+            PREV_HEAD: _check_run(PREV_HEAD, PREV_CI_RUN, SAME_MODULE)})
+        real, repair, _dispatch = self._real(record, github_get)
+        self.assertEqual(real['step'], 'STOPPED')
+        self.assertEqual(real['codes'], ['TEST_FAIL_LIMIT_REACHED'])
+        repair.assert_not_called()
+
+
 class ModuleInWriteTests(unittest.TestCase):
     def test_file_directory_and_unclear_entries(self):
         in_write = task_advance._module_in_write
@@ -759,13 +941,34 @@ class ModuleSetMatchTests(unittest.TestCase):
         self.assertFalse(match([SAME_PATH], [SCRIPTS_SAME_NAME_PATH]))
         self.assertFalse(match([SAME_PATH], [OTHER_PATH]))
 
-    def test_bare_name_matches_only_a_path_it_may_stand_for(self):
+    def test_bare_name_never_proves_it_is_a_known_path(self):
         match = task_advance._module_sets_match
         self.assertTrue(match([SAME_MODULE], [SAME_MODULE]))
-        self.assertTrue(match([SAME_MODULE], [SAME_PATH]))
-        self.assertTrue(match([SCRIPTS_SAME_NAME_PATH], [SAME_MODULE]))
+        # A bare name does not say which directory failed.
+        self.assertFalse(match([SAME_MODULE], [SAME_PATH]))
+        self.assertFalse(match([SAME_PATH], [SAME_MODULE]))
+        self.assertFalse(match([SAME_MODULE], [SCRIPTS_SAME_NAME_PATH]))
+        self.assertFalse(match([SCRIPTS_SAME_NAME_PATH], [SAME_MODULE]))
         self.assertFalse(match([SAME_MODULE], [OTHER_PATH]))
         self.assertFalse(match([SAME_MODULE], [OTHER_MODULE]))
+        # Without a D6 root that shows one file, the doubt stays.
+        self.assertFalse(match([SAME_MODULE], [SAME_PATH], D6_ROOT))
+
+    def test_bare_name_is_a_path_only_when_the_d6_shows_one_file(self):
+        match = task_advance._module_sets_match
+        with tempfile.TemporaryDirectory() as root:
+            _write_files(root, SAME_PATH)
+            self.assertTrue(match([SAME_MODULE], [SAME_PATH], root))
+            self.assertTrue(match([SAME_PATH], [SAME_MODULE], root))
+            self.assertFalse(match([SAME_MODULE], [SCRIPTS_SAME_NAME_PATH], root))
+            self.assertFalse(match([SAME_MODULE], [OTHER_PATH], root))
+            # Both directories hold the file: the bare name cannot choose.
+            _write_files(root, SCRIPTS_SAME_NAME_PATH)
+            self.assertFalse(match([SAME_MODULE], [SAME_PATH], root))
+            self.assertFalse(match([SAME_PATH], [SAME_MODULE], root))
+            self.assertFalse(match([SAME_MODULE], [SCRIPTS_SAME_NAME_PATH], root))
+            self.assertTrue(match([SAME_MODULE], [SAME_MODULE], root))
+            self.assertTrue(match([SAME_PATH], [SAME_PATH], root))
 
     def test_a_bare_name_beside_its_own_path_is_one_file(self):
         match = task_advance._module_sets_match
@@ -777,6 +980,7 @@ class ModuleSetMatchTests(unittest.TestCase):
         self.assertTrue(match([SAME_PATH, OTHER_PATH], [OTHER_MODULE, SAME_MODULE]))
         self.assertFalse(match([SAME_PATH, OTHER_PATH], [SAME_PATH]))
         self.assertFalse(match([SAME_MODULE], [SAME_PATH, SCRIPTS_SAME_NAME_PATH]))
+        self.assertFalse(match([SAME_PATH, OTHER_MODULE], [SAME_MODULE, OTHER_MODULE]))
         self.assertFalse(match([SAME_PATH, SCRIPTS_SAME_NAME_PATH], [SAME_PATH, OTHER_PATH]))
 
     def test_doubt_says_no_match(self):
