@@ -44,9 +44,8 @@ _MAX_CHAIN = 64
 _MAX_NUMBER = 999999999
 _MAX_OUTPUT = 1024 * 1024
 _LINEAGE_ENDED = ('CLOSED', 'DROPPED', 'STOPPED', 'FAILED_FINAL')
-_LINEAGE_DEAD = ('DROPPED', 'STOPPED', 'FAILED_FINAL')
 _REPO = re.compile(r'[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}')
-_OK, _SKIP, _DOUBT = 'OK', 'SKIP', 'DOUBT'
+_OK, _SKIP, _DOUBT, _NO_PR = 'OK', 'SKIP', 'DOUBT', 'NO_PR'
 
 
 def supersede_reason(pr):
@@ -142,10 +141,13 @@ def _terminal(record):
 
 
 def _open(record):
-    """True for a Task that is not terminal and not dropped, stopped or finally failed."""
-    line = record.get('lineage')
-    return (not _terminal(record) and
-            not (type(line) is dict and line.get('state') in _LINEAGE_DEAD))
+    """True for a Task that is not terminal.
+
+    The lineage state of a replacer does not matter: a Task whose lineage was
+    dropped, stopped or finally failed but that is not abandoned, merged into
+    another Task or completed is still an open Task, and it still replaces.
+    """
+    return not _terminal(record)
 
 
 class _Index:
@@ -217,7 +219,7 @@ def _local_check(record, index):
     if doubt:
         return _DOUBT, None
     if pr is None:
-        return _SKIP, None
+        return _NO_PR, None
     if index.unreadable:
         # An unreadable record may continue or replace this Task: nothing is certain.
         return _DOUBT, None
@@ -255,7 +257,7 @@ def _select(index, pm_session, reader, limit):
         if record.get('pm_session_id') != pm_session:
             continue
         verdict, pr = _local_check(record, index)
-        if verdict == _SKIP:
+        if verdict in (_SKIP, _NO_PR):
             continue
         if verdict == _DOUBT:
             skipped += 1
@@ -274,10 +276,14 @@ def _select(index, pm_session, reader, limit):
 
 
 def _foreign(index, pm_session):
-    """IDs of other sessions' Tasks that would qualify locally; they are never touched."""
+    """IDs of other sessions' open Tasks that are not excluded locally; never touched.
+
+    This includes a Task without a bound PR and a Task whose local state is a
+    doubt: both are left alone and reported, never silently omitted.
+    """
     return sorted(task_id for task_id, record in index.records.items()
                   if record.get('pm_session_id') != pm_session and
-                  _local_check(record, index)[0] == _OK)
+                  _local_check(record, index)[0] in (_OK, _NO_PR, _DOUBT))
 
 
 def _failure_code(exc):

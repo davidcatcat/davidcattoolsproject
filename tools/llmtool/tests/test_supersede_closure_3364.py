@@ -273,6 +273,45 @@ class SelectionRuleTests(SupersedeBase):
         self.assert_never_ended(task_id)
         self.assert_untouched(replacer)
 
+    def test_task_a_not_terminal_task_replaces_is_never_ended_whatever_its_lineage_state(self):
+        # A replacer whose lineage was dropped, stopped, failed or closed is still an open
+        # Task while it is not abandoned, merged into another Task or completed.
+        for state in ('OPEN', 'CLOSED', 'DROPPED', 'STOPPED', 'FAILED_FINAL'):
+            with self.subTest(state=state):
+                task_id = self.target()
+                replacer = self.mk()['task_id']
+                self.set_lineage(replacer, state, kind='replan', replaces=[task_id])
+                self.assert_never_ended(task_id)
+                self.assert_untouched(replacer)
+                self.assert_never_ended(task_id, execute=False)
+                # Park the target out of the way for the next subtest.
+                self.store.abandon(task_id, pm_session_id=self.session,
+                                   reason='abandoned in test')
+
+    def test_task_whose_only_replacer_is_terminal_is_ended(self):
+        task_id = self.target()
+        replacer = self.mk()['task_id']
+        self.set_lineage(replacer, 'DROPPED', kind='replan', replaces=[task_id])
+        self.store.abandon(replacer, pm_session_id=self.session, reason='abandoned in test')
+        _, out = self.run_cli(execute=True)
+        self.assertEqual(self.ended_ids(out), [task_id])
+
+    def test_foreign_session_task_without_a_bound_pr_is_left_alone_and_reported(self):
+        unbound = self.mk(issue=ISSUE, pm_session_id='pm-someone-else')['task_id']
+        before = self.snapshot()
+        code, out = self.run_cli(execute=True)
+        self.assertEqual((code, out['ended'], out['visited']), (0, 0, 0))
+        self.assertEqual((out['foreign'], out['foreign_tasks']), (1, [unbound]))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.gh.calls, [])
+        self.assert_untouched(unbound)
+
+    def test_terminal_foreign_session_task_is_not_reported(self):
+        done = self.mk(issue=ISSUE, pm_session_id='pm-someone-else')['task_id']
+        self.store.abandon(done, pm_session_id='pm-someone-else', reason='abandoned in test')
+        _, out = self.run_cli(execute=True)
+        self.assertEqual((out['foreign'], out['foreign_tasks']), (0, []))
+
     def test_already_terminal_tasks_are_never_selected(self):
         abandoned = self.target()
         self.store.abandon(abandoned, pm_session_id=self.session, reason='abandoned in test')
