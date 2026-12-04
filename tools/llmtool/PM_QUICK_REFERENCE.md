@@ -26,6 +26,7 @@ An index for the Claude Integrator/PM, not a rule source (#1502 WP-H). Each item
 - **AI Debug:** after the first failed correction in a confirmed family, run `llmtool task high-debug` before the second repair ([High Debug](../../.claude/skills/ai-team-delivery/pm-continuation-reference.md#high-debug)).
 - **Merge:** a code PR merges only through `llmtool task advance --merge` or `llmtool task train`, never `gh pr merge` ([Transition record](../../.claude/skills/ai-team-delivery/pm-continuation.md#transition-record)).
 - **Close-out:** after a merge train, run `llmtool task advance <task> --pr <N> --integration-pr <train>` for each original Task and confirm `step: CLOSED` before retiring D6s ([session close-out](../../.claude/skills/ai-team-delivery/pm-continuation-reference.md#session-close-out)).
+- **Sweep cleanup:** each sweep runs `llmtool task merge-closure --backfill --dry-run` (and without `--dry-run` to execute), `llmtool task supersede-closure`, [reviewer_d6_retire.py](scripts/reviewer_d6_retire.py), [d6_cleanup.py](scripts/d6_cleanup.py) and (for inspection) [d6_inventory.py](scripts/d6_inventory.py) ([Scheduled sweep](../../.claude/skills/ai-team-delivery/pm-continuation.md#scheduled-sweep)).
 
 ## Failure recovery
 
