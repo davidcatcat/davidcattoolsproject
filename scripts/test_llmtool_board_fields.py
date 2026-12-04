@@ -117,6 +117,8 @@ def validate_payload(payload: dict, table: dict) -> list[str]:
     if type(stats) is dict:
         for r_idx, row in enumerate(stats.get("days") or []):
             errors.extend(validate_section(row, sections["stats_row"], unknown_marker, f"stats.days[{r_idx}]"))
+    for a_idx, ask in enumerate(payload.get("asks") or []):
+        errors.extend(validate_section(ask, sections["ask"], unknown_marker, f"asks[{a_idx}]"))
     return errors
 
 
@@ -231,7 +233,13 @@ def _build_real_payload(tmp_dir: str) -> dict:
             }
         }, labels)
 
-    ci = board.CiSource(read=read_checks, read_extra=read_extra, read_stats=read_stats)
+    def read_asks():
+        return board.owner_asks(
+            [board.monitor.OwnerPending(NOW - 900, "#99", "WAITING", "Synthetic ask", "waiting_owner", False)],
+            {"#99": "Synthetic open issue"},
+        )
+
+    ci = board.CiSource(read=read_checks, read_extra=read_extra, read_stats=read_stats, read_asks=read_asks)
     ci.refresh()
     b = board.Board(
         scan,

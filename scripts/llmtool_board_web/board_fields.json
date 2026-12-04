@@ -96,6 +96,13 @@
         "optional": true,
         "required_when_loaded": true
       },
+      "asks": {
+        "shapes": ["array"],
+        "nullable": true,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
       "cards": {
         "shapes": ["array"],
         "nullable": false,
@@ -396,6 +403,38 @@
       },
       "merged": {
         "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      }
+    },
+    "ask": {
+      "ref": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "title": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "text": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "since": {
+        "shapes": ["number"],
+        "nullable": false,
+        "unknown": false
+      },
+      "decide": {
+        "shapes": ["boolean"],
+        "nullable": false,
+        "unknown": false
+      },
+      "ungated": {
+        "shapes": ["boolean"],
         "nullable": false,
         "unknown": false
       }

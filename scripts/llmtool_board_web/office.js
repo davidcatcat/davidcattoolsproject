@@ -114,6 +114,12 @@
     if (state === "sleep") wrap.appendChild(el("span", "zz", "Zz"));
     return wrap;
   }
+  // A figure or machine that can be clicked: the key says whose facts to show.
+  function ask(node, key) {
+    node.setAttribute("data-info", key);
+    node.title = "點一下看它在做什麼";
+    return node;
+  }
   function bubble(text, sub) {
     var b = el("div", "bubble", null, el("div", "say", text));
     if (sub) b.firstChild.appendChild(el("span", "sub", sub));
@@ -318,7 +324,7 @@
     zones.pm.count.textContent = "待派工 " + m.pm.length;
     fill("pm", sig(m.pm) + "/" + pm.line + "/" + state, function (b) {
       var here = state !== "away" && state !== "UNKNOWN";
-      var figure = blob(here ? "#f7785a" : "#b9aec0", state === "busy" ? "busy" : here ? "still" : "sleep");
+      var figure = ask(blob(here ? "#f7785a" : "#b9aec0", state === "busy" ? "busy" : here ? "still" : "sleep"), "pm");
       var who = el("div", "walker" + (state === "busy" && m.pm.length ? " on" : ""), null,
         bubble(PM_SAY[state], m.pm.length ? "派工籃有 " + m.pm.length + " 張" : "派工籃是空的"), figure);
       var desk = el("div", "desk wide", null, el("i", "scr pm" + (state === "busy" ? " on" : here ? "" : " off")), art("cup", 3));
@@ -343,7 +349,8 @@
         var shown = v.dev.slice(0, CAP.desk), running = v.dev.filter(function (c) { return !!c.running; }).length;
         var pairs = el("div", "pairs");
         shown.forEach(function (c) {
-          pairs.appendChild(el("div", "pair", null, ticket(c), blob(v.color, c.running ? "busy" : "still", shown.length > 2 ? 3 : 4)));
+          pairs.appendChild(el("div", "pair", null, ticket(c),
+            ask(blob(v.color, c.running ? "busy" : "still", shown.length > 2 ? 3 : 4), "work:" + c.id)));
         });
         if (v.dev.length > shown.length) pairs.appendChild(el("span", "more", "還有 " + (v.dev.length - shown.length) + " 張"));
         var say = !here ? (v.fixing.length ? "在修復區" : "休息中")
@@ -364,7 +371,7 @@
       for (var i = 0; i < idle.length; i += 2) {
         var seat = el("div", "onsofa");
         idle.slice(i, i + 2).forEach(function (v) {
-          seat.appendChild(el("div", "sleeper", null, el("span", "nm", v.title + (v.quota ? "（等額度）" : "")), blob(v.color, "sleep", 4)));
+          seat.appendChild(el("div", "sleeper", null, el("span", "nm", v.title + (v.quota ? "（等額度）" : "")), ask(blob(v.color, "sleep", 4), "rest:" + v.route)));
         });
         row.appendChild(el("div", "sofa", null, seat, art("sofa", 4)));
         if (i === 0) row.appendChild(el("div", "tea", null, el("span", "steam", "~"), art("cup", 4), art("table", 4)));
@@ -379,11 +386,11 @@
     var hold = m.test.filter(function (c) { return c.column === "external"; }).length;
     zones.test.count.textContent = "測試中 " + (m.test.length - hold) + (hold ? "＋⏳" + hold : "");
     fill("test", sig(m.test) + "/" + m.ec2 + "/" + ci, function (b) {
-      function machine(title, n, unit) {
-        return el("div", "machine" + (n ? " on" : ""), null,
-          sprite(n ? ROBOT_ON : ROBOT_OFF, body(n ? "#5bbfb5" : "#a9b5b3"), 5), name(title), el("span", "note", n ? n + unit : "閒置"));
+      function machine(title, n, unit, key) {
+        return ask(el("div", "machine" + (n ? " on" : ""), null,
+          sprite(n ? ROBOT_ON : ROBOT_OFF, body(n ? "#5bbfb5" : "#a9b5b3"), 5), name(title), el("span", "note", n ? n + unit : "閒置")), key);
       }
-      b.appendChild(el("div", "machines", null, machine("EC2", m.ec2, " 件在跑"), machine("GitHub CI", ci, " 個 PR 在跑")));
+      b.appendChild(el("div", "machines", null, machine("EC2", m.ec2, " 件在跑", "m:ec2"), machine("GitHub CI", ci, " 個 PR 在跑", "m:ci")));
       b.appendChild(el("div", "line", null, tickets(m.test, CAP.test), el("div", "belt" + (m.ec2 ? " on" : ""))));
       b.appendChild(el("div", "cap", m.test.length ? "單子在輸送帶上等測試" : "沒有單子在測試"));
     });
@@ -403,7 +410,7 @@
         var seat = el("div", "seat rv");
         if (now.length) seat.appendChild(bubble(label(now[0]), "審查進行中"));
         seat.appendChild(el("div", "desk wide", null, el("i", "paper" + (now.length ? " flip" : "")), el("i", "paper")));
-        seat.appendChild(blob(color, now.length ? "busy" : list.length ? "still" : "sleep"));
+        seat.appendChild(ask(blob(color, now.length ? "busy" : list.length ? "still" : "sleep"), "rev:" + who));
         seat.appendChild(name("審查員 " + who, color));
         seat.appendChild(tickets(list, CAP.reviewer));
         seat.appendChild(el("span", "note", "桌上 " + list.length + " 份"));
@@ -432,7 +439,7 @@
         grid.appendChild(el("div", "seat", null, top,
           el("div", "benchrow", null, el("div", "desk"),
             el("div", "tool" + (x ? " on" : ""), null, art("hammer", 3), el("span", "spark", "✦"))),
-          x ? blob(x.v.color, "busy", 3) : art("chair", 3),
+          x ? ask(blob(x.v.color, "busy", 3), "work:" + x.c.id) : art("chair", 3),
           x ? name(x.v.title, x.v.color) : el("span", "note", "空桌")));
       }
       b.appendChild(grid);
@@ -466,11 +473,24 @@
     var now = new Date();
     wall.clock.textContent = two(now.getHours()) + ":" + two(now.getMinutes());
     root.classList.toggle("night", now.getHours() < 6 || now.getHours() >= 18);
-    wall.blocked.num.textContent = m.blocked.length;
-    wall.blocked.el.classList.toggle("clear", !m.blocked.length);
+    // Owner 2026-12-04: a decision waiting for the Owner is pinned here too, first.
+    var asks = Array.isArray(d.asks) ? d.asks : [];
+    wall.blocked.num.textContent = m.blocked.length + asks.length;
+    wall.blocked.el.classList.toggle("clear", !m.blocked.length && !asks.length);
     var worst = m.blocked.slice().sort(function (a, b) { return (b.waiting_seconds || 0) - (a.waiting_seconds || 0); });
-    fill("blocked", sig(worst), function (b) {
-      if (!worst.length) { b.appendChild(el("span", "note ok", "✓ 沒有卡住的工作")); return; }
+    var askSig = asks.map(function (a) { return [a.ref, a.title, a.text].join(","); }).join("|");
+    fill("blocked", askSig + "/" + sig(worst), function (b) {
+      if (!worst.length && !asks.length) { b.appendChild(el("span", "note ok", "✓ 沒有卡住的工作")); return; }
+      if (asks.length) {
+        var pins = el("div", "tks");
+        asks.slice().reverse().forEach(function (a) {
+          var pin = el("span", "tk hot ask", null, el("span", "t", "★ 等你決定 " + a.ref));
+          ask(pin, "owner:" + a.ref).title = "點一下看要你決定什麼";
+          pins.appendChild(pin);
+        });
+        b.appendChild(pins);
+      }
+      if (!worst.length) return;
       var box = tickets(worst, CAP.blocked, "hot");
       if (box.firstChild) box.firstChild.classList.add("worst");
       b.appendChild(box);
@@ -599,14 +619,99 @@
       row("執行中", c.running || "未觀察到");
     }
     tip.appendChild(el("div", "hint", "完整紀錄在「任務白板」頁點同一張卡"));
+    place(node);
+  }
+  function place(node) {
     tip.hidden = false;
     var r = node.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
     tip.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left)) + "px";
     tip.style.top = (r.bottom + h + 12 > window.innerHeight ? Math.max(8, r.top - h - 6) : r.bottom + 6) + "px";
   }
+
+  // ---- what one figure or machine is doing (read from the newest data) ------
+  var CI_NAME = { linux: "Linux", mac: "Mac", docs: "Docs", all: "CI" };
+  var RUN_SAY = { developer: "開發程序在跑", drive: "drive 在跑", ec2: "EC2 測試在跑" };
+  function doing(c) { return c.wait || c.step_text || "UNKNOWN"; }
+  function line(c) { return label(c) + "　" + doing(c); }
+  function routeTitle(route) {
+    for (var i = 0; i < ROUTES.length; i++) if (ROUTES[i][0] === route) return ROUTES[i][1];
+    return route || "UNKNOWN";
+  }
+  function showInfo(node) {
+    if (!data) return;
+    var key = node.getAttribute("data-info"), cut = key.indexOf(":");
+    var kind = cut < 0 ? key : key.slice(0, cut), arg = cut < 0 ? "" : key.slice(cut + 1);
+    var m = sortInto(data);
+    tip.textContent = "";
+    function head(text, sub) { tip.appendChild(el("b", "", text)); if (sub) tip.appendChild(el("p", "", sub)); }
+    function row(k, v) { tip.appendChild(el("div", "kv", null, el("span", "", k), el("span", "", v))); }
+    function many(k, list, none) {
+      if (!list.length) { row(k, none); return; }
+      list.slice(0, 6).forEach(function (text, i) { row(i ? "" : k + " " + list.length, text); });
+      if (list.length > 6) row("", "還有 " + (list.length - 6) + " 張");
+    }
+    if (kind === "owner") {
+      var q = null;
+      (Array.isArray(data.asks) ? data.asks : []).forEach(function (x) { if (x.ref === arg) q = x; });
+      if (!q) return;
+      head("★ 等你決定　GitHub " + q.ref, q.title || "");
+      row("問的事", q.text || "UNKNOWN");
+      row("已等", dur(Math.max(0, data.now - q.since)));
+      row("怎麼回", "在 PM 對話回覆，PM 會代為記錄");
+      if (q.ungated) row("注意", "這則提問未經提問閘門");
+    } else if (kind === "work") {
+      var c = null;
+      data.cards.forEach(function (x) { if (x.id === arg) c = x; });
+      if (!c) return;
+      head(routeTitle(c.route) + (c.model && c.model !== "UNKNOWN" ? "・" + c.model : ""), "正在做 " + label(c) + "：" + (c.title || ""));
+      row("現在", doing(c));
+      row("程序", c.running ? (RUN_SAY[c.running] || c.running) : "沒有觀察到程序在跑");
+      row("在此區", (c.since_known ? "" : "約 ") + dur(c.column_seconds) + (c.stuck ? "（超過 30 分鐘）" : ""));
+      row("修復次數", String(c.repairs || 0));
+    } else if (kind === "rest") {
+      var mine = data.cards.filter(function (x) { return x.kind !== "issue" && x.route === arg && x.column !== "done"; });
+      var quota = mine.some(function (x) { return x.quota; });
+      head(routeTitle(arg), quota ? "等額度恢復，沒有程序在跑" : "休息中：沒有開發或修復的程序在跑");
+      many("它的單子", mine.map(line), "目前沒有進行中的單子");
+    } else if (kind === "pm") {
+      var pm = data.pm || { line: "", state: "UNKNOWN" };
+      var state = PM_SAY[pm.state] ? pm.state : "UNKNOWN";
+      head("PM " + (pm.line || "UNKNOWN"), PM_SAY[state]);
+      row("派工籃", m.pm.length ? m.pm.length + " 張等派工" : "空的");
+      row("阻塞", m.blocked.length ? m.blocked.length + " 張要處理" : "沒有");
+      many("等派工", m.pm.map(line), "沒有");
+    } else if (kind === "rev") {
+      var list = m.review.filter(function (x) { return (x.review_by || "") === arg; });
+      var now = list.filter(function (x) { return x.running || (x.wait || "").indexOf("審查進行中") >= 0; });
+      head("審查員 " + arg, now.length ? "正在審 " + now.map(label).join("、") : list.length ? "桌上有單子，沒有審查在跑" : "桌上沒有單子");
+      many("桌上", list.map(line), "沒有");
+    } else if (kind === "m" && arg === "ec2") {
+      var run = m.test.filter(function (x) { return x.running === "ec2"; });
+      var again = m.test.filter(function (x) { return x.resend; });
+      var queue = m.test.filter(function (x) { return x.step === "RUN_REMOTE_TEST" && x.running !== "ec2" && !x.resend; });
+      head("EC2 測試機", run.length ? "正在跑 " + run.length + " 件" : "閒置：沒有測試在跑");
+      many("正在跑", run.map(function (x) { return label(x) + "　" + (x.title || ""); }), "沒有");
+      many("等 EC2", queue.map(line), "沒有");
+      many("等重送", again.map(line), "沒有");
+    } else if (kind === "m" && arg === "ci") {
+      var rows = [];
+      data.cards.forEach(function (x) {
+        if (!x.ci || !x.pr || x.column === "done") return;
+        var names = Object.keys(x.ci).filter(function (k) { return x.ci[k] === "running"; }).map(function (k) { return CI_NAME[k] || k; });
+        if (names.length) rows.push("PR #" + x.pr + "　" + names.join("、") + " 執行中");
+      });
+      head("GitHub CI", rows.length ? rows.length + " 個 PR 的檢查在跑" : "閒置：沒有檢查在跑");
+      many("正在跑", rows, "沒有");
+    } else return;
+    tip.appendChild(el("div", "hint", "資料來自白板；白板沒有的不會顯示"));
+    place(node);
+  }
   document.addEventListener("click", function (e) {
     var node = e.target.closest ? e.target.closest(".tk[data-id]") : null;
-    if (node && !node.classList.contains("ghost")) showTip(node); else tip.hidden = true;
+    var who = !node && e.target.closest ? e.target.closest("[data-info]") : null;
+    if (node && !node.classList.contains("ghost")) showTip(node);
+    else if (who) showInfo(who);
+    else tip.hidden = true;
   });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") tip.hidden = true; });
 

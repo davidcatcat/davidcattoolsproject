@@ -14,6 +14,7 @@
     <label>專案<select id="f-project"><option value="">全部</option></select></label>
     <label>Issue<select id="f-issue"><option value="">全部</option></select></label>
     <label>Agent<select id="f-route"><option value="">全部</option></select></label>
+    <button id="ci-now" type="button" class="ci-now" title="GitHub CI 正在跑的卡片；按一下標出它們，再按一次取消">CI 執行中 0</button>
     <button id="theme" type="button" title="切換深色／淺色">◐</button>
   </div>
   <div class="status"><span id="pulse" class="beat"></span><span id="stamp">載入中…</span></div>
@@ -22,6 +23,7 @@
 <section id="blocked-lane" class="lane">
   <div class="lane-head"><span class="dot red"></span>阻塞<span class="count" id="count-blocked">0</span></div>
   <div class="lane-empty" id="blocked-empty" hidden>✓ 目前沒有阻塞：沒有需要 PM 或 Owner 出手的工作</div>
+  <div class="lane-cards asks-row" id="col-asks" hidden></div>
   <div class="lane-cards" id="col-blocked"></div>
 </section>
 <section id="external-lane" class="lane external">
