@@ -313,15 +313,15 @@ class FullVerdictTest(unittest.TestCase):
                              mock.call('reviewer', cli={'account': 'other'}))
 
 
-class StoreRejectedClaimsTest(unittest.TestCase):
-    """#2680 P1-4a: claims the Task store would reject are unknown to all three readers."""
+class _StrSubclass(str):
+    pass
 
-    def _bad_claims(self):
+
+class UnknownClassifiedClaimsTest(unittest.TestCase):
+    """#2680 P1-4a: claims review_classify calls unknown are not counted, passed or posted."""
+
+    def _unknown_claims(self):
         base = {'native_session_id': SESSION, 'reviewer_task': REVIEWER, 'head_sha': HEAD}
-        no_pr = _claim()
-        no_pr.pop('pr')
-        no_exec = _claim()
-        no_exec.pop('executor_task')
         return (
             ('non_dict', None),
             ('empty_dict', {}),
@@ -334,15 +334,29 @@ class StoreRejectedClaimsTest(unittest.TestCase):
             ('other_purpose', dict(base, version=1, purpose='other')),
             ('broken_ruling', dict(base, version=2, purpose='dispute_ruling',
                                    reviewer='claude-reviewer')),
-            ('missing_store_fields', dict(base, version=1, account_mode='ROLES')),
-            ('missing_pr', no_pr),
-            ('missing_executor_task', no_exec),
-            ('invalid_account_mode', _claim(account_mode='OTHER')),
-            ('completed_without_result', _claim(state='COMPLETED')),
-            ('both_usage_keys', _claim(
-                usage={'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
-                usage_unknown={'reason': 'USAGE_ABSENT'})),
+            ('purpose_with_review_kind_diff_k3', dict(
+                base, version=1, purpose='dispute_ruling', review_kind='formal')),
+            ('str_subclass_kind_diff_k5', dict(
+                base, version=1, review_kind=_StrSubclass('formal'))),
         )
+
+    def _ruling_claim(self, *, reviewer='claude-reviewer'):
+        return {
+            'native_session_id': SESSION,
+            'reviewer_task': REVIEWER,
+            'head_sha': HEAD,
+            'pr': 17,
+            'version': 2,
+            'purpose': 'dispute_ruling',
+            'reviewer': reviewer,
+            'dispute': {
+                'pr': 17,
+                'finding_id': 'F1',
+                'head_sha': HEAD,
+                'review_version': 1,
+                'dispute_text_sha256': '0123456789abcdef' * 4,
+            },
+        }
 
     def _transcript_dir(self, text):
         home = tempfile.mkdtemp()
@@ -361,16 +375,17 @@ class StoreRejectedClaimsTest(unittest.TestCase):
             }) + '\n')
         return home
 
-    def test_claim_usage_ignores_store_rejected_claims(self):
+    def test_claim_usage_ignores_unknown_claims(self):
         home = self._transcript_dir(verdict())
-        for label, claim in self._bad_claims():
+        for label, claim in self._unknown_claims():
             with self.subTest(case=label):
                 self.assertIsNone(review_transcript.claim_usage(claim, config_dir=home))
 
-    def test_unposted_verdict_refuses_store_rejected_claims_before_reads(self):
+    def test_unposted_verdict_refuses_unknown_and_ruling_claims_before_reads(self):
         home = self._transcript_dir(verdict())
         run = mock.Mock(side_effect=AssertionError('session_state should not run'))
-        for label, claim in self._bad_claims():
+        cases = list(self._unknown_claims()) + [('valid_ruling', self._ruling_claim())]
+        for label, claim in cases:
             with self.subTest(case=label):
                 with mock.patch.object(review_transcript.role_config, 'resolve_role',
                                        side_effect=AssertionError('role should not be resolved')):
@@ -380,13 +395,14 @@ class StoreRejectedClaimsTest(unittest.TestCase):
                         ('NOT_APPLICABLE', None, None))
         run.assert_not_called()
 
-    def test_truncated_fail_repost_refuses_store_rejected_claims_before_reads(self):
+    def test_truncated_fail_repost_refuses_unknown_and_ruling_claims_before_reads(self):
         full = fail_verdict('', 'Finding: F1 [High] a.py:1 synthetic.')
         home = self._transcript_dir(full)
         posted = [{'id': 7, 'created_at': '2026-11-22T00:00:00Z',
                    'updated_at': '2026-11-22T00:00:00Z',
                    'body': '\n'.join(full.split('\n')[:3])}]
-        for label, claim in self._bad_claims():
+        cases = list(self._unknown_claims()) + [('valid_ruling', self._ruling_claim())]
+        for label, claim in cases:
             with self.subTest(case=label):
                 with mock.patch.object(review_transcript, 'verdict_blocks',
                                        side_effect=AssertionError('transcript should not be read')):
@@ -394,3 +410,31 @@ class StoreRejectedClaimsTest(unittest.TestCase):
                         review_transcript.truncated_fail_repost(
                             claim, TASK, posted, config_dir=home),
                         ('REPOST_NOT_CLAUDE_REVIEWER', None, None))
+
+    def test_recognised_minimal_formal_and_security_claims_behave_as_on_main(self):
+        home = self._transcript_dir(verdict())
+        minimal_formal = {
+            'version': 1, 'head_sha': HEAD,
+            'native_session_id': SESSION, 'reviewer_task': REVIEWER,
+        }
+        expected_usage = {'usage': {
+            'prompt_tokens': 10, 'completion_tokens': 5,
+            'total_tokens': 15, 'cached_prompt_tokens': 0,
+        }}
+        self.assertEqual(review_transcript.claim_usage(minimal_formal, config_dir=home),
+                         expected_usage)
+        rows = json.dumps([{'sessionId': SESSION, 'state': 'done'}]).encode()
+        run = lambda *_a, **_k: subprocess.CompletedProcess([], 0, rows, b'')
+        self.assertEqual(
+            review_transcript.unposted_verdict(
+                minimal_formal, TASK, config_dir=home, claude='claude', run=run),
+            ('ENDED', None, verdict()))
+        security_v91 = verdict().replace('Version: v1', 'Version: v91')
+        sec_home = self._transcript_dir(security_v91)
+        security_claim = dict(minimal_formal, review_kind='security', version=91)
+        self.assertEqual(review_transcript.claim_usage(security_claim, config_dir=sec_home),
+                         expected_usage)
+        self.assertEqual(
+            review_transcript.unposted_verdict(
+                security_claim, TASK, config_dir=sec_home, claude='claude', run=run),
+            ('ENDED', None, security_v91))

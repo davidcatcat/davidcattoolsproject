@@ -6,153 +6,13 @@ import re
 import shutil
 import subprocess
 
-from . import review_classify, review_result, role_config, task_completion, task_store
+from . import review_classify, review_result, role_config, task_completion
 from .errors import LLMToolError
 
 _UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
 _REVIEWER = re.compile(r'reviewer-[0-9a-f]{20}\Z')
 _MARKER = '<!-- activity: type=review_verdict actor='
 _ACCEPT = 'FORMAL SECURITY/FUNCTIONAL/QA ACCEPT'
-_CLAIM_OPTIONAL_KEYS = frozenset((
-    'failure_reason', 'binding_mismatch_keys', 'rules_sha256',
-    'bind_failure_reason', 'unknown_reason', 'exit_facts', 'review_kind',
-    'purpose', 'dispute', 'reviewer', 'launch_refusal', 'usage',
-    'usage_unknown', 'comment_result',
-))
-_CLAIM_ACCOUNT_MODES = frozenset((
-    'EXPLICIT_CLAUDE_CONFIG_DIR', 'DEFAULT_SECOND_ACCOUNT', 'CODEX_CLI',
-    'ROLES', 'EXPLICIT', 'LEGACY', 'BUILTIN_DEFAULT',
-))
-
-
-def _store_valid_claim(claim, *, task=None):
-    """True when claim has a shape task_store._validate accepts."""
-    if type(claim) is not dict:
-        return False
-    kind = review_classify.classify_item_kind(claim)
-    if (kind == review_classify.UNKNOWN or
-            review_classify.classify_item_version(claim) == review_classify.UNKNOWN):
-        return False
-    if kind != review_classify.KIND_RULING and ('dispute' in claim or 'reviewer' in claim):
-        return False
-    base_keys = set(claim) - _CLAIM_OPTIONAL_KEYS
-    if base_keys not in (
-            task_store._REVIEW_DISPATCH_CLAIM_FIELDS,
-            task_store._REVIEW_DISPATCH_CLAIM_FIELDS | frozenset(('review_result',)),
-            task_store._REVIEW_DISPATCH_CLAIM_ACCOUNT_FIELDS,
-            task_store._REVIEW_DISPATCH_CLAIM_ACCOUNT_FIELDS | frozenset(('review_result',))):
-        return False
-    state = claim.get('state')
-    reviewer_task = claim.get('reviewer_task')
-    native_session_id = claim.get('native_session_id')
-    if ('launch_refusal' in claim and
-            (kind != review_classify.KIND_RULING or
-             state != 'UNKNOWN' or
-             native_session_id is not None or
-             type(claim['launch_refusal']) is not dict or
-             set(claim['launch_refusal']) != {'result', 'reason'} or
-             claim['launch_refusal'].get('result') != 'REJECTED' or
-             claim['launch_refusal'].get('reason') not in
-             ('OWNER_ASSIGNMENT_REQUIRED', 'OWNER_PAUSED'))):
-        return False
-    if (('failure_reason' in claim and
-         not task_store._known_review_failure_reason(claim['failure_reason'])) or
-            ('bind_failure_reason' in claim and
-             (not task_store._known_bind_failure_reason(claim['bind_failure_reason']) or
-              state != 'UNKNOWN' or 'failure_reason' in claim)) or
-            ('unknown_reason' in claim and
-             (not task_store._known_review_unknown_reason(claim['unknown_reason']) or
-              state != 'UNKNOWN' or 'failure_reason' in claim or
-              'bind_failure_reason' in claim)) or
-            ('binding_mismatch_keys' in claim and
-             not task_store._valid_binding_mismatch_keys(claim)) or
-            ('exit_facts' in claim and
-             (not task_store._valid_review_exit_facts(claim['exit_facts']) or
-              state != 'UNKNOWN' or 'unknown_reason' not in claim)) or
-            ('rules_sha256' in claim and
-             (type(claim['rules_sha256']) is not str or
-              re.fullmatch(r'[0-9a-f]{64}', claim['rules_sha256']) is None)) or
-            ('account' in claim and
-             (type(claim['account']) is not str or
-              task_store._NAME.fullmatch(claim['account']) is None)) or
-            type(claim.get('executor_task')) is not str or
-            re.fullmatch(r'[a-z0-9][a-z0-9-]{0,95}', claim['executor_task']) is None or
-            type(claim.get('pr')) is not int or not 1 <= claim['pr'] <= 999999999 or
-            type(claim.get('head_sha')) is not str or
-            re.fullmatch(r'[0-9a-f]{40}', claim['head_sha']) is None or
-            state not in ('CLAIMED', 'DISPATCHED', 'COMPLETED', 'UNKNOWN') or
-            (reviewer_task is not None and
-             (type(reviewer_task) is not str or
-              re.fullmatch(r'[a-z0-9][a-z0-9-]{0,95}', reviewer_task) is None)) or
-            (native_session_id is not None and
-             (type(native_session_id) is not str or
-              not 1 <= len(native_session_id) <= 256 or
-              any(ord(c) < 0x20 or ord(c) == 0x7f for c in native_session_id))) or
-            claim.get('account_mode') not in _CLAIM_ACCOUNT_MODES or
-            type(claim.get('claimed_at')) is not str or
-            type(claim.get('updated_at')) is not str or
-            (state == 'CLAIMED' and
-             (reviewer_task is None or native_session_id is not None)) or
-            (state == 'DISPATCHED' and
-             (reviewer_task is None or native_session_id is None)) or
-            (state == 'COMPLETED' and
-             (reviewer_task is None or native_session_id is None or
-              'review_result' not in claim)) or
-            (state != 'COMPLETED' and 'review_result' in claim)):
-        return False
-    if 'usage' in claim and 'usage_unknown' in claim:
-        return False
-    if 'usage' in claim:
-        try:
-            task_store._validate_usage(claim['usage'])
-        except Exception:
-            return False
-    if 'usage_unknown' in claim:
-        unknown = claim['usage_unknown']
-        if (type(unknown) is not dict or set(unknown) != {'reason'} or
-                unknown['reason'] not in task_store._REVIEW_USAGE_UNKNOWN_REASONS):
-            return False
-    if 'comment_result' in claim:
-        if kind != review_classify.KIND_FORMAL:
-            return False
-        comment_result = claim['comment_result']
-        record = (task if type(task) is dict else
-                  {'task_id': comment_result.get('task_id'),
-                   'run_id': comment_result.get('run_id'),
-                   'task_binding': {'contract_digest': comment_result.get('contract_digest')}}
-                  if type(comment_result) is dict else {})
-        if not task_store._valid_review_comment_result(record, claim):
-            return False
-    if state == 'COMPLETED':
-        result = claim['review_result']
-        if (type(result) is not dict or
-                result.get('head') != claim['head_sha'] or
-                type(result.get('review_text')) is not str or
-                len(result['review_text'].encode('utf-8', 'replace')) > 65536):
-            return False
-        if type(task) is dict:
-            binding = task.get('task_binding')
-            if (result.get('task_id') != task.get('task_id') or
-                    result.get('run_id') != task.get('run_id') or
-                    type(binding) is not dict or
-                    result.get('contract_digest') != binding.get('contract_digest')):
-                return False
-        if kind == review_classify.KIND_RULING:
-            source = result.get('source')
-            expected_kind = ('CODEX_JSONL' if claim['reviewer'] == 'codex-reviewer'
-                             else 'CLAUDE_TRANSCRIPT')
-            if (type(source) is not dict or
-                    set(source) != frozenset(('kind', 'output_sha256')) or
-                    source.get('kind') != expected_kind or
-                    not task_store._hex64(source.get('output_sha256'))):
-                return False
-            if set(result) not in (
-                    task_store._REVIEW_DISPATCH_RESULT_FIELDS | frozenset(('outcome', 'source')),
-                    task_store._REVIEW_DISPATCH_RESULT_FIELDS | frozenset(('source',))):
-                return False
-        elif set(result) != task_store._REVIEW_DISPATCH_RESULT_FIELDS:
-            return False
-    return True
 
 
 def session_state(session_id, config_dir, *, run=subprocess.run, claude=None):
@@ -294,8 +154,6 @@ def transcript_usage(session_id, config_dir, reviewer_task):
 
 def claim_usage(claim, *, config_dir=None):
     """Return {'usage': ...} or {'usage_unknown': {'reason': ...}} for a Claude claim, else None."""
-    if not _store_valid_claim(claim):
-        return None
     kind = review_classify.classify_item_kind(claim)
     if (kind == review_classify.UNKNOWN or
             review_classify.classify_item_version(claim) == review_classify.UNKNOWN or
@@ -440,8 +298,6 @@ def select_verdict(blocks, *, task, head, version):
 
 def unposted_verdict(claim, task, *, config_dir=None, run=subprocess.run, claude=None):
     """Return (state, code, block); the caller posts the block unedited."""
-    if not _store_valid_claim(claim, task=task):
-        return 'NOT_APPLICABLE', None, None
     kind = review_classify.classify_item_kind(claim)
     version = review_classify.classify_item_version(claim)
     if (kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY) or
@@ -506,8 +362,6 @@ def truncated_fail_repost(claim, task, comments, *, config_dir=None):
     formal Reviewer verdict; it is refused first, before any role, account,
     session, transcript or comment read, with nothing to post.
     """
-    if not _store_valid_claim(claim, task=task):
-        return 'REPOST_NOT_CLAUDE_REVIEWER', None, None
     kind = review_classify.classify_item_kind(claim)
     version = review_classify.classify_item_version(claim)
     if (kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY) or
