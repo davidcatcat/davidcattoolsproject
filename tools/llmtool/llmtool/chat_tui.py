@@ -2465,10 +2465,7 @@ class ChatTUI:
             outcome = ([], 0, str(exc))
         except Exception:
             outcome = ([], 0, "task list read failed; details omitted")
-        try:
-            loop.call_soon_threadsafe(self.finish_list, outcome)
-        except RuntimeError:
-            pass
+        self._post(loop, self.finish_list, outcome)
 
     def finish_list(self, outcome):
         """``outcome``: (records, unreadable, error[, status index note])."""
@@ -2935,10 +2932,7 @@ class ChatTUI:
             result["error"] = str(exc)
         except BaseException:
             result["error"] = "task command failed; details omitted"
-        try:
-            loop.call_soon_threadsafe(self.finish_task, result)
-        except RuntimeError:
-            pass
+        self._post(loop, self.finish_task, result)
 
     def _core_task(self, action, first, request, result):
         """Worker thread: the existing Core task submit/show, filling ``result``."""
@@ -3035,10 +3029,8 @@ class ChatTUI:
             outcome = (False, str(exc))
         except BaseException:
             outcome = (False, "chat request failed; history unchanged; retry or select another provider")
-        try:
-            loop.call_soon_threadsafe(self.finish_send, outcome)
-        except RuntimeError:
-            pass  # Loop already closed; state stays in ChatSession only.
+        # Loop missing or already closed: state stays in ChatSession only.
+        self._post(loop, self.finish_send, outcome)
 
     def finish_task(self, result):
         """Event-loop callback for a task command; only Core output reaches the screen."""
@@ -3295,11 +3287,8 @@ class ChatTUI:
                          if extra else chat_tui_status.read_attention(key))
         except Exception:
             attention = None
-        try:
-            loop.call_soon_threadsafe(self.finish_attention, key, attention)
-            loop.call_soon_threadsafe(self.finish_background, key, outcome)
-        except RuntimeError:
-            pass
+        if self._post(loop, self.finish_attention, key, attention):
+            self._post(loop, self.finish_background, key, outcome)
 
     def finish_attention(self, key, value):
         self.attention = value
@@ -4252,11 +4241,13 @@ class ChatTUI:
                          name="llmtool-chat-pm", daemon=True).start()
 
     def _post(self, loop, callback, *args):
+        if loop is None:
+            return False  # No loop (#3468): nothing to hand the result to; drop it.
         try:
             loop.call_soon_threadsafe(callback, *args)
             return True
-        except RuntimeError:
-            return False  # Loop closed: the TUI has exited.
+        except (RuntimeError, AttributeError):
+            return False  # Loop closed or gone: the TUI has exited.
 
     def _pm_read_history(self, session_id, _runtime):
         try:
