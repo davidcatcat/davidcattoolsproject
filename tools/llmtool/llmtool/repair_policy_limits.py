@@ -1,0 +1,238 @@
+"""Policy loading and limit getters split out of repair_policy (#2793).
+
+Holds the old repair_policy section from ``_refuse`` and ``policy_path`` through
+``load_policy`` and every policy.json limit getter up to
+``monitor_ec2_busy_window_seconds``. The schema constants stay in
+``repair_policy``; every function reads them, and every patched name, through the
+``repair_policy`` module object at call time.
+"""
+
+import json
+import os
+import sys
+import sysconfig
+from pathlib import Path
+
+from .errors import LLMToolError
+
+_m = sys.modules[__package__ + '.repair_policy']
+
+
+def _refuse(code):
+    raise LLMToolError(code) from None
+
+
+def policy_path():
+    """The source policy.json, else a packaged or installed copy, in that order."""
+    module = Path(__file__).resolve()
+    candidates = (module.parent.parent / 'policy.json', module.parent / 'policy.json',
+                  Path(sysconfig.get_path('data')) / 'llmtool' / 'policy.json')
+    for candidate in candidates:
+        if os.path.lexists(candidate):
+            return Path(os.path.abspath(candidate))
+    return Path(os.path.abspath(candidates[0]))
+
+
+def _author_route_map_ok(value):
+    """True for a non-empty map of known routes to cross-family Reviewer keys."""
+    return (type(value) is dict and bool(value) and
+            all(route in _m.AUTHOR_ROUTE_NAMES and type(key) is str and
+                key in _m.FORMAL_REVIEWER_KEYS and
+                (route, key) not in _m.SAME_FAMILY_ROUTE_REVIEWERS
+                for route, key in value.items()))
+
+
+def load_policy(path=None):
+    """Read and strictly check policy.json; any doubt refuses POLICY_INVALID."""
+    try:
+        with open(_m.policy_path() if path is None else path, 'rb') as stream:
+            raw = stream.read(_m._MAX_BYTES + 1)
+        if len(raw) > _m._MAX_BYTES:
+            raise ValueError
+        data = json.loads(raw.decode('utf-8'))
+    except (OSError, ValueError, UnicodeError):
+        _m._refuse('POLICY_INVALID')
+    allowed = {'schema_version', *_m.POLICY_KEYS, *_m.OPTIONAL_POLICY_LIMITS,
+               *_m.OPTIONAL_POSITIVE_POLICY_KEYS, *_m.OPTIONAL_WAIT_POLICY_KEYS,
+               *_m.OPTIONAL_DISK_POLICY_KEYS,
+               'formal_reviewer_order', 'formal_reviewer_by_author_route'}
+    if (type(data) is not dict or not {'schema_version', *_m.POLICY_KEYS} <= set(data) <= allowed or
+            any(key in data and (type(data[key]) is not int or not low <= data[key] <= high)
+                for key, (low, high) in _m.OPTIONAL_POLICY_LIMITS.items()) or
+            any(key in data and (type(data[key]) is not int or data[key] < 1)
+                for key in (*_m.OPTIONAL_POSITIVE_POLICY_KEYS, *_m.OPTIONAL_WAIT_POLICY_KEYS,
+                            *_m.OPTIONAL_DISK_POLICY_KEYS)) or
+            ('formal_reviewer_order' in data and
+             (type(data['formal_reviewer_order']) is not list or
+              not data['formal_reviewer_order'] or
+              any(type(key) is not str or key not in _m.FORMAL_REVIEWER_KEYS
+                  for key in data['formal_reviewer_order']) or
+              len(set(data['formal_reviewer_order'])) !=
+              len(data['formal_reviewer_order']))) or
+            ('formal_reviewer_by_author_route' in data and
+             not _m._author_route_map_ok(data['formal_reviewer_by_author_route'])) or
+            type(data['schema_version']) is not int or data['schema_version'] != 1 or
+            any(type(data[key]) is not int or not 0 <= data[key] <= 1000
+                for key in _m.POLICY_KEYS)):
+        _m._refuse('POLICY_INVALID')
+    return dict(data)
+
+
+def formal_reviewer_order(path=None):
+    """#289: the optional formal Reviewer preference order, or None when absent."""
+    policy = _m.load_policy(path)
+    if 'formal_reviewer_order' not in policy:
+        return None
+    return list(policy['formal_reviewer_order'])
+
+
+def formal_reviewer_by_author_route(path=None):
+    """#1019: the optional Developer route to formal Reviewer map."""
+    return dict(_m.load_policy(path).get('formal_reviewer_by_author_route', {}))
+
+
+def repair_attempts_max(path=None):
+    """The most effective repairs (review or test) one work item may use."""
+    try:
+        policy = _m.load_policy(path)
+    except LLMToolError:
+        return 0
+    return max(policy['repair_max'], policy['test_fail_max'])
+
+
+def assignment_wait_seconds(path=None):
+    """#2281 row 18: the Developer assignment wait, in seconds."""
+    policy = _m.load_policy(path)
+    return policy.get('developer_assignment_wait_seconds',
+                      _m.DEVELOPER_ASSIGNMENT_WAIT_SECONDS)
+
+
+def assignment_expiry_seconds(path=None):
+    """#2281 row 18: the Developer assignment expiry, in seconds."""
+    policy = _m.load_policy(path)
+    return policy.get('developer_assignment_expiry_seconds',
+                      _m.DEVELOPER_ASSIGNMENT_EXPIRY_SECONDS)
+
+
+def review_packet_limit_bytes(path=None):
+    """#2281 row 12: the review packet size limit, in bytes."""
+    policy = _m.load_policy(path)
+    return policy.get('review_packet_limit_bytes',
+                      _m.REVIEW_PACKET_LIMIT_BYTES)
+
+
+def claude_review_envelope_limit_bytes(path=None):
+    """#2281 row 12: the Claude review envelope size limit, in bytes."""
+    policy = _m.load_policy(path)
+    return policy.get('claude_review_envelope_limit_bytes',
+                      _m.CLAUDE_REVIEW_ENVELOPE_LIMIT_BYTES)
+
+
+def review_source_limit_bytes(path=None):
+    """#2281 row 12: the review source size limit, in bytes."""
+    policy = _m.load_policy(path)
+    return policy.get('review_source_limit_bytes',
+                      _m.REVIEW_SOURCE_LIMIT_BYTES)
+
+
+def start_failures_max(path=None):
+    """#2281 row 13: the per-Task start-failure limit."""
+    policy = _m.load_policy(path)
+    return policy.get('start_failures_max',
+                      _m.START_FAILURES_MAX)
+
+
+def start_retries_max(path=None):
+    """#2281 row 13: the per-Task start retry limit."""
+    policy = _m.load_policy(path)
+    return policy.get('start_retries_max',
+                      _m.START_RETRIES_MAX)
+
+
+def committed_result_carries_max(path=None):
+    """#2281 row 14: the committed-result carries per Developer assignment."""
+    policy = _m.load_policy(path)
+    return policy.get('committed_result_carries_max',
+                      _m.COMMITTED_RESULT_CARRIES_MAX)
+
+
+def ai_debug_excerpt_max_chars(path=None):
+    """#2281 row 19: the AI Debug excerpt size limit, in characters."""
+    policy = _m.load_policy(path)
+    return policy.get('ai_debug_excerpt_max_chars',
+                      _m.AI_DEBUG_EXCERPT_MAX_CHARS)
+
+
+def gw_agent_max_turns(path=None):
+    """#2537: the per-Task gw-agent turn cap."""
+    policy = _m.load_policy(path)
+    return policy.get('gw_agent_max_turns', _m.GW_AGENT_MAX_TURNS)
+
+
+def route_failure_pause_after(path=None):
+    """#2622: the consecutive route failures after which a Developer route pauses."""
+    policy = _m.load_policy(path)
+    return policy.get('route_failure_pause_after', _m.ROUTE_FAILURE_PAUSE_AFTER)
+
+
+def mac_ci_label_no_run_wait_seconds(path=None):
+    """#3280: the seconds a mac-ci labelled PR waits for its Mac CI run."""
+    policy = _m.load_policy(path)
+    return policy.get('mac_ci_label_no_run_wait_seconds',
+                      _m.MAC_CI_LABEL_NO_RUN_WAIT_SECONDS)
+
+
+def disk_cleanup_used_percent(path=None):
+    """#3364 goal 3: the disk used-percent above which cleanup is due, or None."""
+    return _m.load_policy(path).get('disk_cleanup_used_percent')
+
+
+def disk_cleanup_due(threshold, used_percent):
+    """#3364 goal 3: True when the measured used-percent is above the threshold."""
+    def _number(value):
+        return type(value) in (int, float) and value == value
+
+    if not _number(threshold) or not _number(used_percent):
+        return False
+    if threshold < 1 or not 0 <= used_percent <= 100:
+        return False
+    return used_percent > threshold
+
+
+def local_test_timeout_seconds(path=None, default=_m.LOCAL_TEST_TIMEOUT_SECONDS):
+    """#2281 row 10: the per-module local test timeout, in seconds."""
+    policy = _m.load_policy(path)
+    return policy.get('local_test_timeout_seconds', default)
+
+
+def remote_test_module_timeout_seconds(
+        path=None, default=_m.REMOTE_TEST_MODULE_TIMEOUT_SECONDS):
+    """#2281 row 9: the per-module EC2 remote test timeout, in seconds."""
+    policy = _m.load_policy(path)
+    return policy.get('remote_test_module_timeout_seconds', default)
+
+
+def remote_test_total_timeout_seconds(
+        path=None, default=_m.REMOTE_TEST_TOTAL_TIMEOUT_SECONDS):
+    """#2281 row 9: the whole EC2 remote test run timeout, in seconds."""
+    policy = _m.load_policy(path)
+    return policy.get('remote_test_total_timeout_seconds', default)
+
+
+def reviewer_excerpt_max_chars(path=None, default=_m.REVIEWER_EXCERPT_MAX_CHARS):
+    """#2281 row 19: the reviewer excerpt size limit, in characters."""
+    policy = _m.load_policy(path)
+    return policy.get('reviewer_excerpt_max_chars', default)
+
+
+def ci_excerpt_max_lines(path=None, default=_m.CI_EXCERPT_MAX_LINES):
+    """#2281 row 19: the CI excerpt size limit, in lines."""
+    policy = _m.load_policy(path)
+    return policy.get('ci_excerpt_max_lines', default)
+
+
+def monitor_ec2_busy_window_seconds(
+        path=None, default=_m.MONITOR_EC2_BUSY_WINDOW_SECONDS):
+    """#2281 row 20: the EC2 busy window, in seconds (not a stuck threshold)."""
+    policy = _m.load_policy(path)
+    return policy.get('monitor_ec2_busy_window_seconds', default)

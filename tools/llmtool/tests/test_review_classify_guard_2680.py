@@ -148,7 +148,8 @@ SCANNED_MODULES = frozenset((
     'chat_tui_status', 'dispute_arbiter', 'github_events', 'lineage_counts',
     'merge_train_eligibility', 'opencode_foreground_host',
     'opencode_result_delivery', 'opencode_result_receipt', 'opencode_worker',
-    'repair_policy', 'review_dispatch', 'review_exchange', 'review_handoff',
+    'repair_policy', 'repair_policy_lineage', 'review_dispatch',
+    'review_exchange', 'review_handoff',
     'review_repair', 'review_result', 'review_transcript', 'start_failure',
     'task_advance', 'task_brief', 'task_completion', 'task_completion_part1',
     'task_review', 'task_review_part2', 'task_status', 'task_store',
@@ -175,7 +176,6 @@ EXCEPTIONS = frozenset((
     ('task_submission_cli', '_resume_review_result_return'),
     # Merge-time baseline entries reclassified as another vocabulary
     # (RECLASSIFIED below).
-    ('repair_policy', 'review_fail_count'),
     ('start_failure', '_matches'),
     ('start_failure', 'repair_packet_shape_ok'),
 ))
@@ -189,7 +189,9 @@ _MERGE_TIME_BY_MODULE = {
     'chat_tui_events': ('_dispute_entry_state', '_other_events'),
     'chat_tui_status': ('_formal_claim', '_repairing'),
     'dispute_arbiter': ('collect_claude_ruling',),
-    'repair_policy': ('review_fail_count',),
+    # #2793: the reader moved with its function and keeps a baseline row under
+    # the new module, rather than the old reclassified exception entry.
+    'repair_policy_lineage': ('review_fail_count',),
     'review_dispatch': (
         '_match_posted', '_parse_agy_review', '_parse_codex_review_inner',
         '_preflight', '_receipt_identity', '_refusal_receipt_path',
@@ -264,12 +266,12 @@ MIGRATED = frozenset((
 
 # Merge-time baseline entries reclassified as another vocabulary: they read no
 # stored verdict and no claim's kind. Each is also in EXCEPTIONS with a row in
-# section 12 of the inventory. repair_policy.review_fail_count reads the heads
-# map its callers build (that map's own words); start_failure._matches and
+# section 12 of the inventory. start_failure._matches and
 # repair_packet_shape_ok read the version key of a repair packet.
+# repair_policy_lineage.review_fail_count stays in the baseline after the #2793
+# split: it reads the heads map its callers build (that map's own words).
 # An addition here needs an Advisor ruling recorded on Issue #2680.
 RECLASSIFIED = frozenset((
-    ('repair_policy', 'review_fail_count'),
     ('start_failure', '_matches'),
     ('start_failure', 'repair_packet_shape_ok'),
 ))
@@ -1159,12 +1161,13 @@ class RepositoryGuardTests(unittest.TestCase):
                 self.assertEqual(states.count(True), 1, entry)
 
     def test_reclassified_readers_are_the_ruled_three(self):
-        # Advisor ruling on Issue #2680: exactly these three merge-time
+        # Advisor ruling on Issue #2680: exactly these two merge-time
         # readers read another vocabulary. Any other member fails.
+        # repair_policy_lineage.review_fail_count moved with #2793 and stays
+        # on the baseline, not in this reclassified set.
         self.assertEqual(
             RECLASSIFIED,
-            frozenset((('repair_policy', 'review_fail_count'),
-                       ('start_failure', '_matches'),
+            frozenset((('start_failure', '_matches'),
                        ('start_failure', 'repair_packet_shape_ok'))),
             'RECLASSIFIED differs from the readers the Advisor ruling on '
             'Issue #2680 names. An addition needs an Advisor ruling recorded '
