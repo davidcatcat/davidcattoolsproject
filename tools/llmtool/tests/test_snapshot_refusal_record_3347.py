@@ -187,9 +187,9 @@ class SnapshotRefusalRecord3347Tests(unittest.TestCase):
                     return_value=('', 'c' * 64)))
                 stack.enter_context(mock.patch.object(
                     task_submission_cli.worker_dispatch, 'evaluate',
-                    return_value=SimpleNamespace(
-                        allowed=True, reason_code='OWNER_POLICY_ALLOWED',
-                        policy_sha256=POLICY_SHA)))
+                    side_effect=lambda worker_key, *_args, **_kwargs: (
+                        task_submission_cli.worker_dispatch.PolicyDecision(
+                            worker_key, True, 'OWNER_POLICY_ALLOWED', POLICY_SHA))))
                 stack.enter_context(mock.patch.object(
                     task_submission_cli.worker_dispatch, 'authorize_dispatch',
                     return_value=None))
