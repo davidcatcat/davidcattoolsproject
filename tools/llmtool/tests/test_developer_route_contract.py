@@ -230,10 +230,10 @@ class DeveloperRouteContractTests(unittest.TestCase):
 
     def test_snapshot_and_status_failures_use_snapshot_label(self):
         failure = OSError('private detail')
-        for snapshots, statuses, label in (
-                ((self.before,), (failure,), 'PRE_SPAWN_SNAPSHOT'),
-                ((self.before, failure), ((),), 'SNAPSHOT'),
-                ((self.before, self.after), ((), failure), 'SNAPSHOT')):
+        for snapshots, statuses, label, step in (
+                ((self.before,), (failure,), 'PRE_SPAWN_SNAPSHOT', 'status'),
+                ((self.before, failure), ((),), 'SNAPSHOT', 'snapshot'),
+                ((self.before, self.after), ((), failure), 'SNAPSHOT', 'status')):
             with self.subTest(snapshots=len(snapshots), statuses=len(statuses), label=label):
                 with mock.patch('llmtool.developer_routes.base.task_completion.collect_git_snapshot',
                                 return_value=self.git):
@@ -245,7 +245,11 @@ class DeveloperRouteContractTests(unittest.TestCase):
                                       boundary=FakeBoundary(),
                                       snapshot=mock.Mock(side_effect=snapshots))
                 self.assertEqual(caught.exception.code, f'FAKE_GIT_STATE_CHANGED_{label}')
-                self.assertEqual(caught.exception.facts, {'git_state_label': label})
+                self.assertEqual(caught.exception.facts, {
+                    'git_state_label': label,
+                    'snapshot_step': step,
+                    'inner_code': 'UNEXPECTED_ERROR',
+                })
 
     def test_baseline_snapshot_failure_uses_snapshot_label_and_starts_no_runner(self):
         calls = []
@@ -256,7 +260,11 @@ class DeveloperRouteContractTests(unittest.TestCase):
                           runner=lambda *args: calls.append(args), boundary=FakeBoundary(),
                           snapshot=mock.Mock(side_effect=OSError('private detail')))
         self.assertEqual(caught.exception.code, 'FAKE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT')
-        self.assertEqual(caught.exception.facts, {'git_state_label': 'PRE_SPAWN_SNAPSHOT'})
+        self.assertEqual(caught.exception.facts, {
+            'git_state_label': 'PRE_SPAWN_SNAPSHOT',
+            'snapshot_step': 'snapshot',
+            'inner_code': 'UNEXPECTED_ERROR',
+        })
         self.assertEqual(calls, [])
 
     def test_git_state_difference_returns_fixed_labels(self):

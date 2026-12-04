@@ -749,15 +749,82 @@ def _snapshot_value(value):
     raise RouteError('ROUTE_SNAPSHOT_INVALID')
 
 
+_FIXED_STEP_RE = re.compile(r'[a-z][a-z0-9_]{0,63}')
+_FIXED_CODE_RE = re.compile(r'[A-Z0-9_]{1,64}')
+_GIT_SUBCOMMAND_RE = re.compile(r'[a-z][a-z0-9-]{0,31}')
+
+
+def _snapshot_output_invalid_facts(step, subcommand, *, inner_code='GIT_OUTPUT_INVALID'):
+    return {
+        'snapshot_step': step,
+        'git_subcommand': subcommand,
+        'git_exit_status': 0,
+        'inner_code': inner_code,
+    }
+
+
+def _snapshot_failure_facts(exc, *, default_step):
+    """Return bounded, fixed refusal facts for a snapshot or status failure."""
+    if isinstance(exc, RouteError):
+        raw_facts = exc.facts if isinstance(exc.facts, Mapping) else {}
+        step = raw_facts.get('snapshot_step')
+        if type(step) is not str or _FIXED_STEP_RE.fullmatch(step) is None:
+            step = default_step
+        inner = raw_facts.get('inner_code', exc.code)
+        if type(inner) is not str or _FIXED_CODE_RE.fullmatch(inner) is None:
+            inner = 'ROUTE_GIT_INSPECTION_FAILED'
+        facts = {'snapshot_step': step, 'inner_code': inner}
+        subcommand = raw_facts.get('git_subcommand')
+        if type(subcommand) is str and _GIT_SUBCOMMAND_RE.fullmatch(subcommand) is not None:
+            facts['git_subcommand'] = subcommand
+        exit_status = raw_facts.get('git_exit_status')
+        if type(exit_status) is int:
+            facts['git_exit_status'] = exit_status
+        return facts
+    if isinstance(exc, LLMToolError):
+        step = getattr(exc, 'snapshot_step', None)
+        if type(step) is not str or _FIXED_STEP_RE.fullmatch(step) is None:
+            step = default_step
+        inner = getattr(exc, 'completion_code', None)
+        if type(inner) is not str or _FIXED_CODE_RE.fullmatch(inner) is None:
+            inner = 'GIT_INSPECTION_FAILED'
+        facts = {'snapshot_step': step, 'inner_code': inner}
+        started = getattr(exc, 'git_started', None)
+        subcommand = getattr(exc, 'git_subcommand', None)
+        if started is True and type(subcommand) is str and _GIT_SUBCOMMAND_RE.fullmatch(subcommand) is not None:
+            facts['git_subcommand'] = subcommand
+        exit_status = getattr(exc, 'git_exit_status', None)
+        if type(exit_status) is int:
+            facts['git_exit_status'] = exit_status
+        return facts
+    return {'snapshot_step': default_step, 'inner_code': 'UNEXPECTED_ERROR'}
+
+
+def _snapshot_git(root, step, args, *, limit):
+    subcommand = args[0]
+    try:
+        raw = task_completion._git(root, args, limit=limit)
+    except LLMToolError as exc:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_failure_facts(exc, default_step=step),
+        ) from None
+    except Exception as exc:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_failure_facts(exc, default_step=step),
+        ) from None
+    if type(raw) is not bytes:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts(step, subcommand),
+        )
+    return raw
+
+
 def capture_snapshot(root):
     """Fingerprint worktree files and read-only Git identity/state."""
     root = Path(root).resolve(strict=True)
-
-    def git(*args, limit):
-        try:
-            return task_completion._git(root, args, limit=limit)
-        except LLMToolError:
-            raise RouteError('ROUTE_GIT_INSPECTION_FAILED') from None
 
     files = {}
     for base, dirs, names in os.walk(root, topdown=True, followlinks=False):
@@ -783,32 +850,119 @@ def capture_snapshot(root):
                     files[rel] = ('unsupported', stat.S_IFMT(info.st_mode))
             except OSError:
                 files[rel] = ('unavailable',)
-    branch = git('branch', '--show-current', limit=4096).decode().strip()
-    branch_ref = (git(
-        'rev-parse', '--verify', f'refs/heads/{branch}', limit=4096).decode().strip()
-                  if branch else '')
-    git_dir = Path(git(
-        'rev-parse', '--path-format=absolute', '--git-dir', limit=4096).decode().strip())
-    common_dir = Path(git(
-        'rev-parse', '--path-format=absolute', '--git-common-dir', limit=4096).decode().strip())
-    refs_raw = git(
-        'for-each-ref',
-        '--format=%(refname) %(objectname) %(*objectname) %(objecttype)',
-        limit=REF_SNAPSHOT_MAX_BYTES)
+    branch_raw = _snapshot_git(root, 'branch', ('branch', '--show-current'), limit=4096)
+    try:
+        branch = branch_raw.decode().strip()
+    except UnicodeError:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts('branch', 'branch'),
+        ) from None
+    if branch:
+        branch_ref_raw = _snapshot_git(
+            root, 'branch_ref', ('rev-parse', '--verify', f'refs/heads/{branch}'),
+            limit=4096)
+        try:
+            branch_ref = branch_ref_raw.decode().strip()
+        except UnicodeError:
+            raise RouteError(
+                'ROUTE_GIT_INSPECTION_FAILED',
+                facts=_snapshot_output_invalid_facts('branch_ref', 'rev-parse'),
+            ) from None
+        if not branch_ref:
+            raise RouteError(
+                'ROUTE_GIT_INSPECTION_FAILED',
+                facts=_snapshot_output_invalid_facts('branch_ref', 'rev-parse'),
+            )
+    else:
+        branch_ref = ''
+    git_dir_raw = _snapshot_git(
+        root, 'git_dir', ('rev-parse', '--path-format=absolute', '--git-dir'), limit=4096)
+    try:
+        git_dir_text = git_dir_raw.decode().strip()
+    except UnicodeError:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts('git_dir', 'rev-parse'),
+        ) from None
+    if not git_dir_text:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts('git_dir', 'rev-parse'),
+        )
+    git_dir = Path(git_dir_text)
+    common_dir_raw = _snapshot_git(
+        root, 'common_dir', ('rev-parse', '--path-format=absolute', '--git-common-dir'),
+        limit=4096)
+    try:
+        common_dir_text = common_dir_raw.decode().strip()
+    except UnicodeError:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts('common_dir', 'rev-parse'),
+        ) from None
+    if not common_dir_text:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts('common_dir', 'rev-parse'),
+        )
+    common_dir = Path(common_dir_text)
+    refs_raw = _snapshot_git(
+        root,
+        'refs',
+        ('for-each-ref', '--format=%(refname) %(objectname) %(*objectname) %(objecttype)'),
+        limit=REF_SNAPSHOT_MAX_BYTES,
+    )
     refs = {}
-    for line in refs_raw.decode().splitlines():
-        name, object_id, peeled_id, object_type = line.split(' ', 3)
-        commit_id = peeled_id or (object_id if object_type == 'commit' else '')
-        refs[name] = (object_id, commit_id)
+    try:
+        for line in refs_raw.decode().splitlines():
+            name, object_id, peeled_id, object_type = line.split(' ', 3)
+            if not name or not object_id or not object_type:
+                raise ValueError('empty ref field')
+            commit_id = peeled_id or (object_id if object_type == 'commit' else '')
+            refs[name] = (object_id, commit_id)
+    except (UnicodeError, ValueError):
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts('refs', 'for-each-ref'),
+        ) from None
     # Read after refs: a list older than refs could miss a new worktree's branch.
     branch_line = b'branch refs/heads/'
-    worktree_branches = frozenset(
-        os.fsdecode(line[len(branch_line):])
-        for line in git('worktree', 'list', '--porcelain', limit=1024 * 1024).split(b'\n')
-        if line.startswith(branch_line)) - {branch}
-    head = git('rev-parse', '--verify', 'HEAD', limit=4096).decode().strip()
-    head_commits = frozenset(git(
-        'rev-list', '--topo-order', 'HEAD', limit=1024 * 1024).decode().splitlines())
+    worktree_raw = _snapshot_git(
+        root, 'worktree_branches', ('worktree', 'list', '--porcelain'),
+        limit=1024 * 1024)
+    try:
+        worktree_branches = frozenset(
+            line[len(branch_line):].decode('utf-8', 'strict')
+            for line in worktree_raw.split(b'\n')
+            if line.startswith(branch_line)) - {branch}
+    except UnicodeError:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts('worktree_branches', 'worktree'),
+        ) from None
+    head_raw = _snapshot_git(root, 'head', ('rev-parse', '--verify', 'HEAD'), limit=4096)
+    try:
+        head = head_raw.decode().strip()
+    except UnicodeError:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts('head', 'rev-parse'),
+        ) from None
+    if not head:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts('head', 'rev-parse'),
+        )
+    head_commits_raw = _snapshot_git(
+        root, 'head_commits', ('rev-list', '--topo-order', 'HEAD'), limit=1024 * 1024)
+    try:
+        head_commits = frozenset(head_commits_raw.decode().splitlines())
+    except UnicodeError:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts('head_commits', 'rev-list'),
+        ) from None
 
     def file_digest(path):
         try:
@@ -881,14 +1035,34 @@ def capture_snapshot(root):
     except LLMToolError:
         pass
 
+    index_raw = _snapshot_git(root, 'index', ('ls-files', '--stage', '-z'), limit=1024 * 1024)
+    if index_raw and (not index_raw.endswith(b'\0') or
+                      any(b'\t' not in record for record in index_raw.split(b'\0') if record)):
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts('index', 'ls-files'),
+        )
+    stash_raw = _snapshot_git(
+        root, 'stash', ('for-each-ref', '--format=%(objectname)', 'refs/stash'), limit=4096)
+    try:
+        stash_text = stash_raw.decode('ascii').strip()
+    except UnicodeError:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts('stash', 'for-each-ref'),
+        ) from None
+    if stash_text and re.fullmatch(r'[0-9a-f]{40}', stash_text) is None:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_output_invalid_facts('stash', 'for-each-ref'),
+        )
     git = {
         'head': head,
         'branch': branch,
         'branch_ref': branch_ref,
         'git_dir': str(git_dir),
-        'index': git('ls-files', '--stage', '-z', limit=1024 * 1024),
-        'stash': git('for-each-ref', '--format=%(objectname)',
-                     'refs/stash', limit=4096).strip(),
+        'index': index_raw,
+        'stash': stash_raw.strip(),
         'refs': refs,
         'worktree_branches': worktree_branches,
         'head_commits': head_commits,
@@ -983,16 +1157,42 @@ def _git_state_changed(before, after):
     return _git_state_difference(before, after) is not None
 
 
-def _git_state_refusal(route, label):
+def _git_state_refusal(route, label, *, detail=None):
+    facts = {'git_state_label': label}
+    if detail:
+        facts.update(detail)
     return RouteError(_route_code(route, f'GIT_STATE_CHANGED_{label}'),
-                      facts={'git_state_label': label})
+                      facts=facts)
 
 
 def _git_status_paths(root):
     """Return dirty and ignored paths from porcelain v1."""
-    raw = task_completion._git(
-        root, ('status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored'),
-        limit=1024 * 1024)
+    try:
+        raw = task_completion._git(
+            root, ('status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored'),
+            limit=1024 * 1024)
+    except LLMToolError as exc:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_failure_facts(exc, default_step='status'),
+        ) from None
+    except Exception as exc:
+        raise RouteError(
+            'ROUTE_GIT_INSPECTION_FAILED',
+            facts=_snapshot_failure_facts(exc, default_step='status'),
+        ) from None
+    if type(raw) is not bytes:
+        raise RouteError(
+            'ROUTE_GIT_STATUS_INVALID',
+            facts=_snapshot_output_invalid_facts(
+                'status', 'status', inner_code='ROUTE_GIT_STATUS_INVALID'),
+        )
+    if raw and not raw.endswith(b'\0'):
+        raise RouteError(
+            'ROUTE_GIT_STATUS_INVALID',
+            facts=_snapshot_output_invalid_facts(
+                'status', 'status', inner_code='ROUTE_GIT_STATUS_INVALID'),
+        )
     records = raw.split(b'\0')
     paths = []
     index = 0
@@ -1002,14 +1202,36 @@ def _git_status_paths(root):
         if not record:
             continue
         if len(record) < 4 or record[2:3] != b' ':
-            raise RouteError('ROUTE_GIT_STATUS_INVALID')
-        paths.append(os.fsdecode(record[3:]))
+            raise RouteError(
+                'ROUTE_GIT_STATUS_INVALID',
+                facts=_snapshot_output_invalid_facts(
+                    'status', 'status', inner_code='ROUTE_GIT_STATUS_INVALID'),
+            )
+        try:
+            paths.append(record[3:].decode('utf-8', 'strict'))
+        except UnicodeError:
+            raise RouteError(
+                'ROUTE_GIT_STATUS_INVALID',
+                facts=_snapshot_output_invalid_facts(
+                    'status', 'status', inner_code='ROUTE_GIT_STATUS_INVALID'),
+            ) from None
         # Porcelain -z emits the original path in a second NUL record for a
         # rename/copy. Both ends are potentially outside the authorized set.
         if record[:2] in (b'R ', b'C ', b' R', b' C'):
             if index >= len(records) or not records[index]:
-                raise RouteError('ROUTE_GIT_STATUS_INVALID')
-            paths.append(os.fsdecode(records[index]))
+                raise RouteError(
+                    'ROUTE_GIT_STATUS_INVALID',
+                    facts=_snapshot_output_invalid_facts(
+                        'status', 'status', inner_code='ROUTE_GIT_STATUS_INVALID'),
+                )
+            try:
+                paths.append(records[index].decode('utf-8', 'strict'))
+            except UnicodeError:
+                raise RouteError(
+                    'ROUTE_GIT_STATUS_INVALID',
+                    facts=_snapshot_output_invalid_facts(
+                        'status', 'status', inner_code='ROUTE_GIT_STATUS_INVALID'),
+                ) from None
             index += 1
     return tuple(paths)
 
@@ -1136,19 +1358,26 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         raise RouteError(_route_code(route, 'DISPATCH_DENIED'), blocked_reason='OWNER_DISPATCH_DENIED')
     try:
         before_git = task_completion.collect_git_snapshot(value['root'])
-    except Exception:
-        raise RouteError(_route_code(route, 'D6_BINDING_INVALID')) from None
+    except Exception as exc:
+        raise RouteError(
+            _route_code(route, 'D6_BINDING_INVALID'),
+            facts=_snapshot_failure_facts(exc, default_step='git_snapshot'),
+        ) from None
     if (before_git.branch != value['expected_branch'] or
             before_git.head != value['expected_head'] or not before_git.clean):
         raise RouteError(_route_code(route, 'D6_BINDING_INVALID'))
     try:
         before = snapshot(value['root'])
-    except Exception:
-        raise _git_state_refusal(route, 'PRE_SPAWN_SNAPSHOT') from None
+    except Exception as exc:
+        raise _git_state_refusal(
+            route, 'PRE_SPAWN_SNAPSHOT',
+            detail=_snapshot_failure_facts(exc, default_step='snapshot')) from None
     try:
         before_status_paths = set(_git_status_paths(value['root']))
-    except Exception:
-        raise _git_state_refusal(route, 'PRE_SPAWN_SNAPSHOT') from None
+    except Exception as exc:
+        raise _git_state_refusal(
+            route, 'PRE_SPAWN_SNAPSHOT',
+            detail=_snapshot_failure_facts(exc, default_step='status')) from None
     try:
         boundary = route.configure_boundary(boundary)
     except Exception:
@@ -1300,9 +1529,16 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
             raise RouteError(_route_code(route, 'RUNNER_RESULT_INVALID'))
         try:
             after = snapshot(value['root'])
+        except Exception as exc:
+            raise _git_state_refusal(
+                route, 'SNAPSHOT',
+                detail=_snapshot_failure_facts(exc, default_step='snapshot')) from None
+        try:
             after_git = task_completion.collect_git_snapshot(value['root'])
-        except Exception:
-            raise _git_state_refusal(route, 'SNAPSHOT') from None
+        except Exception as exc:
+            raise _git_state_refusal(
+                route, 'SNAPSHOT',
+                detail=_snapshot_failure_facts(exc, default_step='git_snapshot')) from None
         changed_paths = _changed_files(before, after)
         changed = changed_paths[:200]
         # Git identity/state changes must be classified before cleanliness so a
@@ -1316,8 +1552,10 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         allowed = set(value['write_paths'])
         try:
             after_status_paths = set(_git_status_paths(value['root']))
-        except Exception:
-            raise _git_state_refusal(route, 'SNAPSHOT') from None
+        except Exception as exc:
+            raise _git_state_refusal(
+                route, 'SNAPSHOT',
+                detail=_snapshot_failure_facts(exc, default_step='status')) from None
         new_status_paths = after_status_paths - before_status_paths
         scope_violation = (any(path not in allowed for path in new_status_paths) or
                            any(path not in allowed for path in changed_paths) or

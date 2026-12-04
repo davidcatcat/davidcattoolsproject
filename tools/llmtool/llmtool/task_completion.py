@@ -136,6 +136,20 @@ def _stop(code):
     raise error from None
 
 
+def _stop_git(code, *, subcommand=None, started=False, exit_status=None,
+              snapshot_step=None):
+    error = LLMToolError('Executor completion evidence is unavailable; details omitted')
+    error.completion_code = code
+    error.git_started = started
+    if started and subcommand is not None:
+        error.git_subcommand = subcommand
+    if exit_status is not None:
+        error.git_exit_status = exit_status
+    if snapshot_step is not None:
+        error.snapshot_step = snapshot_step
+    raise error from None
+
+
 def _test_profile_snapshot():
     """Return one validated profile from the live provider, or refuse.
 
@@ -331,12 +345,6 @@ def validate_review_dispatch_intent(intent):
     return intent
 
 
-
-
-
-
-
-
 def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
          return_exit_code=False, env_overrides=None):
     """Run one fixed Git read with bounded output and no inherited Git config."""
@@ -348,11 +356,13 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
         'GIT_TERMINAL_PROMPT': '0', 'GIT_PAGER': 'cat', 'PAGER': 'cat',
         'GIT_LITERAL_PATHSPECS': '1', 'TMPDIR': '/tmp',
     }
+    subcommand = (args[0] if args and type(args[0]) is str and
+                  re.fullmatch(r'[a-z][a-z0-9-]{0,31}', args[0]) is not None else None)
     if env_overrides is not None:
         if (type(env_overrides) is not dict or
                 any(type(key) is not str or type(value) is not str
                     for key, value in env_overrides.items())):
-            _stop('GIT_INSPECTION_FAILED')
+            _stop_git('GIT_INSPECTION_FAILED', started=False)
         env.update(env_overrides)
     safe = ('-c', 'core.useReplaceRefs=false', '-c', 'core.fsmonitor=false',
             '-c', 'core.hooksPath=/dev/null',
@@ -364,41 +374,45 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
             cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, shell=False, close_fds=True, start_new_session=True)
     except OSError:
-        _stop('GIT_INSPECTION_UNAVAILABLE')
-    selector = selectors.DefaultSelector()
+        _stop_git('GIT_INSPECTION_UNAVAILABLE', started=False)
+    selector = None
     out, errors = bytearray(), 0
     deadline = time.monotonic() + _TIMEOUT
     try:
+        selector = selectors.DefaultSelector()
         for stream, kind in ((process.stdout, 'out'), (process.stderr, 'err')):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, kind)
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _stop('GIT_INSPECTION_TIMEOUT')
+                _stop_git('GIT_INSPECTION_TIMEOUT', subcommand=subcommand, started=True)
             for key, _ in selector.select(min(remaining, .1)):
                 chunk = os.read(key.fileobj.fileno(), 65536)
                 if not chunk:
                     selector.unregister(key.fileobj)
                 elif key.data == 'out':
                     if len(out) + len(chunk) > limit:
-                        _stop('GIT_EVIDENCE_TOO_LARGE')
+                        _stop_git('GIT_EVIDENCE_TOO_LARGE', subcommand=subcommand, started=True)
                     out.extend(chunk)
                 else:
                     errors += len(chunk)
                     if errors > 16 * 1024:
-                        _stop('GIT_INSPECTION_FAILED')
+                        _stop_git('GIT_INSPECTION_FAILED', subcommand=subcommand, started=True)
         returncode = process.wait(timeout=max(0, deadline-time.monotonic()))
-        if time.monotonic() >= deadline or returncode not in ((0, 1) if allow_exit_1 else (0,)):
-            _stop('GIT_INSPECTION_FAILED')
-        if errors:
-            _stop('GIT_INSPECTION_FAILED')
+        if (time.monotonic() >= deadline or
+                returncode not in ((0, 1) if allow_exit_1 else (0,)) or errors):
+            _stop_git('GIT_INSPECTION_FAILED', subcommand=subcommand, started=True,
+                      exit_status=returncode)
         result = bytes(out)
         return (result, returncode) if return_exit_code else result
     except subprocess.TimeoutExpired:
-        _stop('GIT_INSPECTION_TIMEOUT')
+        _stop_git('GIT_INSPECTION_TIMEOUT', subcommand=subcommand, started=True)
+    except OSError:
+        _stop_git('GIT_INSPECTION_FAILED', subcommand=subcommand, started=True)
     finally:
-        selector.close()
+        if selector is not None:
+            selector.close()
         if process.poll() is None:
             try:
                 os.killpg(process.pid, 9)
@@ -418,17 +432,76 @@ class GitSnapshot:
     clean: bool
 
 
+def _stop_git_output(step, subcommand):
+    _stop_git('GIT_OUTPUT_INVALID', subcommand=subcommand, started=True,
+              exit_status=0, snapshot_step=step)
+
+
+def _git_snapshot_read(root, step, args, *, limit=4096, decode=False, nonempty=False):
+    subcommand = args[0]
+    try:
+        raw = _git(root, args, limit=limit)
+    except LLMToolError as exc:
+        if getattr(exc, 'snapshot_step', None) is None:
+            exc.snapshot_step = step
+        raise
+    if type(raw) is not bytes:
+        _stop_git_output(step, subcommand)
+    if not decode:
+        return raw
+    try:
+        text = raw.decode('utf-8', 'strict').strip()
+    except UnicodeError:
+        _stop_git_output(step, subcommand)
+    if nonempty and not text:
+        _stop_git_output(step, subcommand)
+    return text
+
+
+def _rev_parse(root, step, *args):
+    return _git_snapshot_read(root, step, ('rev-parse', *args), decode=True, nonempty=True)
+
+
+def _validate_porcelain_z_status(raw, *, step):
+    if not raw:
+        return
+    if not raw.endswith(b'\0'):
+        _stop_git_output(step, 'status')
+    it = iter(raw.split(b'\0'))
+    for record in it:
+        if not record:
+            continue
+        if len(record) < 4 or record[2:3] != b' ':
+            _stop_git_output(step, 'status')
+        try:
+            record[3:].decode('utf-8', 'strict')
+            if record[:2] in (b'R ', b'C ', b' R', b' C'):
+                orig = next(it, b'')
+                if not orig:
+                    _stop_git_output(step, 'status')
+                orig.decode('utf-8', 'strict')
+        except UnicodeError:
+            _stop_git_output(step, 'status')
+
+
 def collect_git_snapshot(root):
     root = os.path.realpath(root)
-    actual_root = _git(root, ('rev-parse', '--show-toplevel'), limit=4096).decode().strip()
-    common = _git(root, ('rev-parse', '--path-format=absolute', '--git-common-dir'),
-                  limit=4096).decode().strip()
+    actual_root = _rev_parse(root, 'git_snapshot_toplevel', '--show-toplevel')
+    common = _rev_parse(
+        root, 'git_snapshot_common_dir', '--path-format=absolute', '--git-common-dir')
     _reject_legacy_grafts(root, common)
-    branch = _git(root, ('branch', '--show-current'), limit=4096).decode().strip()
-    head = _git(root, ('rev-parse', '--verify', 'HEAD'), limit=4096).decode().strip()
-    status = _git(root, ('status', '--porcelain=v1', '-z', '--untracked-files=all'), limit=1024*1024)
-    if (actual_root != root or not branch or _HEX40.fullmatch(head) is None or
-            os.path.realpath(common) != common):
+    branch = _git_snapshot_read(
+        root, 'git_snapshot_branch', ('branch', '--show-current'),
+        decode=True, nonempty=True)
+    head = _rev_parse(root, 'git_snapshot_head', '--verify', 'HEAD')
+    if _HEX40.fullmatch(head) is None:
+        _stop_git_output('git_snapshot_head', 'rev-parse')
+    status = _git_snapshot_read(
+        root, 'git_snapshot_status',
+        ('status', '--porcelain=v1', '-z', '--untracked-files=all'),
+        limit=1024*1024)
+    _validate_porcelain_z_status(status, step='git_snapshot_status')
+    if actual_root != root or os.path.realpath(common) != common:
         _stop('GIT_BINDING_INVALID')
     _reject_legacy_grafts(root, common)
     return GitSnapshot(root, common, branch, head, status == b'')
@@ -436,26 +509,25 @@ def collect_git_snapshot(root):
 
 def _reject_legacy_grafts(root, common_dir=None):
     """Refuse repositories whose legacy graft files can rewrite ancestry."""
+    if common_dir is None:
+        common_dir = _rev_parse(
+            root, 'grafts_common_dir', '--path-format=absolute', '--git-common-dir')
+    git_dir = _rev_parse(
+        root, 'grafts_git_dir', '--path-format=absolute', '--git-dir')
     try:
-        common_dir = common_dir or _git(
-            root, ('rev-parse', '--path-format=absolute', '--git-common-dir'),
-            limit=4096).decode('utf-8', 'strict').strip()
-        git_dir = _git(root, ('rev-parse', '--path-format=absolute', '--git-dir'),
-                       limit=4096).decode('utf-8', 'strict').strip()
-        for info_dir in {Path(common_dir) / 'info', Path(git_dir) / 'info'}:
-            grafts = info_dir / 'grafts'
-            try:
-                grafts.lstat()
-            except FileNotFoundError:
-                continue
-            except OSError:
-                _stop('LEGACY_GRAFTS_UNSUPPORTED')
-            # Any entry is unsupported: this includes symlinks, unreadable files,
-            # directories, and other unexpected file types.
-            _stop('LEGACY_GRAFTS_UNSUPPORTED')
-    except LLMToolError:
-        raise
+        info_dirs = {Path(common_dir) / 'info', Path(git_dir) / 'info'}
     except Exception:
+        _stop('LEGACY_GRAFTS_UNSUPPORTED')
+    for info_dir in info_dirs:
+        grafts = info_dir / 'grafts'
+        try:
+            grafts.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            _stop('LEGACY_GRAFTS_UNSUPPORTED')
+        # Any entry is unsupported: this includes symlinks, unreadable files,
+        # directories, and other unexpected file types.
         _stop('LEGACY_GRAFTS_UNSUPPORTED')
 
 
@@ -620,9 +692,6 @@ def _developer_changed_paths(root, source_sha, result_sha, trusted_base_sha=None
         if len(developer_paths) > 128:
             _stop('RESULT_DIFF_INVALID')
     return tuple(sorted(developer_paths))
-
-
-
 
 
 def collect_claude_result(*, task_id, expected_common_dir, expected_root,
