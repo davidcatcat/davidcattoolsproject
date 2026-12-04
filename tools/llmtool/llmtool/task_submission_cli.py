@@ -38,8 +38,7 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
                          QUOTA_BASIS_OBSERVATION_KEYS, QUOTA_BASIS_UNKNOWN_REASON,
                          valid_outside_reads, valid_route_refusal_detail,
                          _ROUTE_REFUSAL_STEP, _ROUTE_REFUSAL_CODE,
-                         _ROUTE_REFUSAL_SUBCOMMAND, _ROUTE_REFUSAL_LABEL,
-                         _ROUTE_REFUSAL_EXIT_STATUS_RANGE)
+                         _ROUTE_REFUSAL_SUBCOMMAND, _ROUTE_REFUSAL_LABEL)
 from . import active_pm_inbox
 from . import ci_profile
 from . import remote_test
@@ -6151,8 +6150,7 @@ def _route_refusal_detail(exc):
         if type(subcommand) is str and _ROUTE_REFUSAL_SUBCOMMAND.fullmatch(subcommand) is not None:
             detail['git_subcommand'] = subcommand
         exit_status = raw.get('git_exit_status')
-        low, high = _ROUTE_REFUSAL_EXIT_STATUS_RANGE
-        if type(exit_status) is int and low <= exit_status <= high:
+        if type(exit_status) is int:
             detail['git_exit_status'] = exit_status
         label = raw.get('git_state_label')
         if type(label) is str and _ROUTE_REFUSAL_LABEL.fullmatch(label) is not None:
@@ -9734,8 +9732,9 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
         route.validate_profile(model, effort)
     except worker_dispatch.WorkerDispatchDenied as exc:
         return persist_failure('DEVELOPER_' + exc.dispatch_code)
-    except RouteError:
-        return persist_failure('DEVELOPER_GW_AGENT_CONFIG_INVALID')
+    except RouteError as exc:
+        return persist_failure('DEVELOPER_GW_AGENT_CONFIG_INVALID',
+                               route_refusal_detail=_route_refusal_detail(exc))
     except Exception:
         return persist_failure('DEVELOPER_DISPATCH_FAILED')
     except BaseException:

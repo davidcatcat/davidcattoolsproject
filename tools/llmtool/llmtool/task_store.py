@@ -482,7 +482,6 @@ _ROUTE_REFUSAL_STEP = re.compile(r'[a-z][a-z0-9_]{0,63}')
 _ROUTE_REFUSAL_CODE = re.compile(r'[A-Z0-9_]{1,64}')
 _ROUTE_REFUSAL_SUBCOMMAND = re.compile(r'[a-z][a-z0-9-]{0,31}')
 _ROUTE_REFUSAL_LABEL = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
-_ROUTE_REFUSAL_EXIT_STATUS_RANGE = (-255, 255)
 _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HANDOFF_HISTORY)) |
                               _DEVELOPER_DATA_CLASS_FIELDS | _DEVELOPER_NO_CHANGES_FIELDS |
                               _DEVELOPER_CLAUDE_FAILURE_EVIDENCE_FIELDS |
@@ -498,13 +497,12 @@ def valid_route_refusal_detail(value):
     """#3347: strict value of developer.route_refusal_detail.
 
     A non-empty dict holding a subset of ROUTE_REFUSAL_DETAIL_KEYS with only
-    the five fixed shapes (step word, fixed code, Git subcommand word, bounded
-    integer exit status, state label) and at most ROUTE_REFUSAL_DETAIL_MAX_BYTES.
+    the five fixed shapes (step word, fixed code, Git subcommand word, integer
+    exit status, state label) and at most ROUTE_REFUSAL_DETAIL_MAX_BYTES.
     """
     if (type(value) is not dict or not value or
             not set(value) <= ROUTE_REFUSAL_DETAIL_KEYS):
         return False
-    low, high = _ROUTE_REFUSAL_EXIT_STATUS_RANGE
     for key, item in value.items():
         if key == 'snapshot_step':
             ok = type(item) is str and _ROUTE_REFUSAL_STEP.fullmatch(item) is not None
@@ -513,7 +511,7 @@ def valid_route_refusal_detail(value):
         elif key == 'git_subcommand':
             ok = type(item) is str and _ROUTE_REFUSAL_SUBCOMMAND.fullmatch(item) is not None
         elif key == 'git_exit_status':
-            ok = type(item) is int and low <= item <= high
+            ok = type(item) is int
         else:
             ok = type(item) is str and _ROUTE_REFUSAL_LABEL.fullmatch(item) is not None
         if not ok:

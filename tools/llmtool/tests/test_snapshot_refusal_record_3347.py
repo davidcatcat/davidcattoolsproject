@@ -17,9 +17,10 @@ from llmtool.errors import LLMToolError
 
 
 ROUTE_ERROR_RECORD_PLACES = (
-    'run_task_agy_delegate',
-    'run_task_claude_delegate',
-    'run_task_gw_agent_delegate',
+    ('run_task_agy_delegate', 1),
+    ('run_task_claude_delegate', 1),
+    ('run_task_gw_agent_delegate', 1),
+    ('run_task_gw_agent_delegate', 2),
 )
 
 FULL_FACTS = {
@@ -101,11 +102,17 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
         for node in tree.body:
             if not isinstance(node, ast.FunctionDef):
                 continue
-            for inner in ast.walk(node):
-                if (isinstance(inner, ast.ExceptHandler) and
+            handlers = sorted(
+                (
+                    inner for inner in ast.walk(node)
+                    if (isinstance(inner, ast.ExceptHandler) and
                         _catches_route_error(inner) and
-                        _records_developer_outcome(inner)):
-                    discovered.add(node.name)
+                        _records_developer_outcome(inner))
+                ),
+                key=lambda handler: (handler.lineno, handler.col_offset),
+            )
+            for index, _handler in enumerate(handlers, start=1):
+                discovered.add((node.name, index))
         self.assertEqual(discovered, set(ROUTE_ERROR_RECORD_PLACES))
 
     def test_store_accepts_valid_detail_rejects_invalid_and_reads_existing_unchanged(self):
@@ -152,6 +159,19 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
                     FULL_FACTS,
                 )
 
+                for status in (-256, 256, 65535):
+                    with self.subTest(exit_status=status):
+                        wide_detail = dict(FULL_FACTS, git_exit_status=status)
+                        wide_task = _create_pm_task(store, 'agy')
+                        wide_saved = store.update(
+                            wide_task['task_id'],
+                            developer=dict(legacy_dev, route_refusal_detail=wide_detail),
+                        )
+                        self.assertEqual(
+                            wide_saved['developer']['route_refusal_detail'],
+                            wide_detail,
+                        )
+
                 bad_details = (
                     {},
                     'refs',
@@ -160,8 +180,9 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
                     {'inner_code': 'bad-code'},
                     {'git_subcommand': 'status --porcelain'},
                     {'git_exit_status': True},
-                    {'git_exit_status': 256},
-                    {'git_exit_status': -256},
+                    {'git_exit_status': 1.5},
+                    {'git_exit_status': '0'},
+                    {'git_exit_status': 10 ** 600},
                     {'git_state_label': 'bad_label'},
                 )
                 for bad in bad_details:
@@ -196,15 +217,28 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
             task_submission_cli._route_refusal_detail(partial_bad),
             {'snapshot_step': 'refs'},
         )
+        self.assertEqual(
+            task_submission_cli._route_refusal_detail(
+                RouteError('ROUTE_GIT_INSPECTION_FAILED', facts={'git_exit_status': 256}),
+            ),
+            {'git_exit_status': 256},
+        )
+        self.assertEqual(
+            task_submission_cli._route_refusal_detail(
+                RouteError('ROUTE_GIT_INSPECTION_FAILED', facts={'git_exit_status': -256}),
+            ),
+            {'git_exit_status': -256},
+        )
         self.assertIsNone(task_submission_cli._route_refusal_detail(
             RouteError('AGY_RUNNER_FAILED', facts={'exception_type': 'RuntimeError'}),
         ))
 
     def _run_delegate(self, place, store, exc):
+        func_name, site_index = place
         task = _create_pm_task(
             store,
-            'agy' if place == 'run_task_agy_delegate'
-            else 'claude' if place == 'run_task_claude_delegate'
+            'agy' if func_name == 'run_task_agy_delegate'
+            else 'claude' if func_name == 'run_task_claude_delegate'
             else 'gw-agent',
         )
         repo_root = Path(store.root) / 'repo'
@@ -214,8 +248,8 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
         os.chmod(pkg_dir, 0o700)
         os.chmod(pkg_dir / 'api_agent_gateway', 0o700)
         agent_id = (
-            'agy' if place == 'run_task_agy_delegate'
-            else 'claude-developer' if place == 'run_task_claude_delegate'
+            'agy' if func_name == 'run_task_agy_delegate'
+            else 'claude-developer' if func_name == 'run_task_claude_delegate'
             else 'gw-agent'
         )
         registration = SimpleNamespace(
@@ -271,8 +305,8 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
         }
         args = SimpleNamespace(
             task_id=task['task_id'],
-            provider=('agy' if place == 'run_task_agy_delegate'
-                      else 'claude' if place == 'run_task_claude_delegate'
+            provider=('agy' if func_name == 'run_task_agy_delegate'
+                      else 'claude' if func_name == 'run_task_claude_delegate'
                       else 'gw-agent'),
             mode='direct',
             context_stdin=False,
@@ -342,7 +376,11 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(
                 task_submission_cli, 'cleanup_audit_copies', return_value=None))
             stack.enter_context(mock.patch.object(task_submission_cli, '_print'))
-            rc = getattr(task_submission_cli, place)(
+            if func_name == 'run_task_gw_agent_delegate' and site_index == 1:
+                stack.enter_context(mock.patch.object(
+                    task_submission_cli.GwAgentRoute, 'validate_profile',
+                    side_effect=exc))
+            rc = getattr(task_submission_cli, func_name)(
                 args, store=store, route_runner=failing_runner,
             )
         self.assertEqual(rc, 1)
@@ -352,6 +390,8 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             store = task_store.TaskStore(Path(temp))
             for place in ROUTE_ERROR_RECORD_PLACES:
+                func_name, _site_index = place
+                is_gw_config = place == ('run_task_gw_agent_delegate', 1)
                 with self.subTest(place=place):
                     with_facts = self._run_delegate(
                         place,
@@ -364,12 +404,14 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
                     self.assertEqual(with_facts['route_refusal_detail'], FULL_FACTS)
                     expected_state = (
                         'DEVELOPER_UNAVAILABLE'
-                        if place == 'run_task_gw_agent_delegate'
+                        if func_name == 'run_task_gw_agent_delegate'
                         else 'BLOCKED'
                     )
                     expected_code = (
-                        'DEVELOPER_ROUTE_GIT_INSPECTION_FAILED'
-                        if place == 'run_task_gw_agent_delegate'
+                        'DEVELOPER_GW_AGENT_CONFIG_INVALID'
+                        if is_gw_config
+                        else 'DEVELOPER_ROUTE_GIT_INSPECTION_FAILED'
+                        if func_name == 'run_task_gw_agent_delegate'
                         else 'ROUTE_GIT_INSPECTION_FAILED'
                     )
                     self.assertEqual(with_facts['state'], expected_state)
@@ -383,8 +425,10 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
                     self.assertNotIn('route_refusal_detail', without_facts)
                     self.assertEqual(without_facts['state'], expected_state)
                     expected_plain_code = (
-                        'DEVELOPER_ROUTE_RUNNER_FAILED'
-                        if place == 'run_task_gw_agent_delegate'
+                        'DEVELOPER_GW_AGENT_CONFIG_INVALID'
+                        if is_gw_config
+                        else 'DEVELOPER_ROUTE_RUNNER_FAILED'
+                        if func_name == 'run_task_gw_agent_delegate'
                         else 'ROUTE_RUNNER_FAILED'
                     )
                     self.assertEqual(without_facts['error_code'], expected_plain_code)
