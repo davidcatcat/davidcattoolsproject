@@ -38,7 +38,8 @@ Scope: the 34 modules of the Task read list, all under
 `chat_tui_status`, `dispute_arbiter`, `github_events`, `lineage_counts`,
 `merge_train_eligibility`, `opencode_foreground_host`,
 `opencode_result_delivery`, `opencode_result_receipt`, `opencode_worker`,
-`repair_policy`, `review_dispatch`, `review_exchange`, `review_handoff`,
+`repair_policy`, `repair_policy_lineage`, `review_dispatch`, `review_exchange`,
+`review_handoff`,
 `review_repair`, `review_result`, `review_transcript`, `start_failure`,
 `task_advance`, `task_brief`, `task_completion`, `task_completion_part1`,
 `task_review`, `task_review_part2`, `task_status`, `task_store`,
@@ -227,7 +228,7 @@ Mark: fail-closed, NOT fail-closed (also listed in section 7), intentional
 | `dispute_arbiter.collect_claude_ruling`, `parse_ruling`, `parse_codex_ruling`, `select_ruling` | `purpose` equal to `dispute_ruling` and reviewer `claude-reviewer` | Ruling `UPHELD`, `WITHDRAWN`; writes `RULING` or `BLOCKED` | Returns a fixed refusal code | fail-closed |
 | `arbiter_recovery.recover` | Classified by `review_classify` (`ruling` with valid version, matching the pointer); must be UNKNOWN with no native session | none | Refuses (`ARBITER_RECOVERY_CLAIM_INVALID`) | migrated |
 | `merge_train_eligibility._review_version`, `_codex_verdict_code` | None of its own; delegates to `task_advance._review_outcomes`, `_claims`, `_merge_pass_claim`, `_completed_codex_pass_claim`, `_verified_posted_verdict_id` | `PASS` only | An exception or a non-int result gives `TRAIN_MEMBER_REVIEW_NOT_PASS`; a Codex `PASS` without a verified posted comment refuses | fail-closed |
-| `repair_policy.review_fail_count` | The `heads` map built by its callers (from repair claims, not from stored verdicts) | `PASS`, `FAIL`, `FAIL_NO_BLOCKING` | Any other value makes the count UNKNOWN | fail-closed |
+| `repair_policy_lineage.review_fail_count` | The `heads` map built by its callers (from repair claims, not from stored verdicts) | `PASS`, `FAIL`, `FAIL_NO_BLOCKING` | Any other value makes the count UNKNOWN | fail-closed |
 
 ### 4.7 Display and monitoring readers
 
@@ -367,7 +368,7 @@ and refuses another word.
 | `review_exchange.validate_report` and `_decision_projection` | `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`EXCHANGE_VERDICT_INVALID`) |
 | `task_review` (the verdict parser) | `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`REVIEW_VERDICT_INVALID`) |
 | `authorization_ledger.finalize_notification`, `finish_notification_turn` | Column `review_status`: `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`NOT_ALLOWED`) |
-| `repair_policy.review_fail_count` | See section 4.6 (it reads a derived map) | UNKNOWN |
+| `repair_policy_lineage.review_fail_count` | See section 4.6 (it reads a derived map) | UNKNOWN |
 
 ### 9.3 Token hits in reader modules that are not review verdicts
 
@@ -416,8 +417,8 @@ the `\bPASS\b`, `\bFAIL\b` and `\bBLOCKED\b` search of section 2.
 ## 11. Guard baseline: readers not yet migrated
 
 The guard test `tools/llmtool/tests/test_review_classify_guard_2680.py` parses
-every module of this file's scope (all 33 module names listed in section 2;
-that sentence says 34, the list has 33) and finds every function that reads a
+every module of this file's scope (all 34 module names listed in section 2)
+and finds every function that reads a
 claim's purpose, kind or version, or a verdict token, directly. A function
 found that is not in the table below and is not an exception in section 12
 fails the test. A row whose function the test no longer finds fails it too.
@@ -487,7 +488,7 @@ another vocabulary, it gets an exception in section 12.
 | `chat_tui_status` | `_formal_claim` | 4.7 `chat_tui_status._formal_claim` |
 | `chat_tui_status` | `_repairing` | 4.7 `chat_tui_status._repairing` |
 | `dispute_arbiter` | `collect_claude_ruling` | 4.6 `dispute_arbiter.collect_claude_ruling` |
-| `repair_policy` | `review_fail_count` | 4.6 `repair_policy.review_fail_count` (the test finds the plain word `FAIL` compared with the derived outcome of each reviewed head) |
+| `repair_policy_lineage` | `review_fail_count` | 4.6 `repair_policy_lineage.review_fail_count` (the test finds the plain word `FAIL` compared with the derived outcome of each reviewed head) |
 | `review_dispatch` | `_match_posted` | 4.2 `_match_posted`, `_receipt_identity` |
 | `review_dispatch` | `_parse_agy_review` | 4.2 `_parse_agy_review` (the test finds the read of the key `verdict` into `status`) |
 | `review_dispatch` | `_parse_codex_review_inner` | 4.2 `_parse_codex_review_inner`, `_parse_codex_review` |

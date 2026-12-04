@@ -69,8 +69,9 @@ migrated (section 11 of the inventory). It may only shrink.
 To remove a row when a slice migrates a reader onto review_classify: change
 the reader so the detector no longer finds it, add its entry to ``MIGRATED``
 below, and delete its row from section 11 of
-docs/design/review-reader-inventory-2680.md, all in the same change. Never edit
-``MERGE_TIME_BASELINE``, and never add an entry or a row to pass this test.
+docs/design/review-reader-inventory-2680.md, all in the same change. Never add
+an entry or a row to pass this test. #2793 moved the ``review_fail_count``
+entry's module because the reader itself moved; it is not a new reader.
 
 An exception (a function that must keep a raw read) needs a reason, a location,
 a test and a revisit condition in section 12 of the inventory. Put it in
@@ -131,8 +132,9 @@ SCANNED_MODULES = frozenset((
     'chat_tui_status', 'dispute_arbiter', 'github_events', 'lineage_counts',
     'merge_train_eligibility', 'opencode_foreground_host',
     'opencode_result_delivery', 'opencode_result_receipt', 'opencode_worker',
-    'repair_policy', 'review_dispatch', 'review_exchange', 'review_handoff',
-    'review_repair', 'review_result', 'review_transcript', 'start_failure',
+    'repair_policy', 'repair_policy_lineage', 'review_dispatch',
+    'review_exchange', 'review_handoff', 'review_repair', 'review_result',
+    'review_transcript', 'start_failure',
     'task_advance', 'task_brief', 'task_completion', 'task_completion_part1',
     'task_review', 'task_review_part2', 'task_status', 'task_store',
     'task_submission_cli', 'task_verification'))
@@ -159,7 +161,8 @@ EXCEPTIONS = frozenset((
 ))
 
 # The inventory's readers that were not yet migrated when this guard merged:
-# (module, function). The ceiling. Never edit it (see the module docstring).
+# (module, function). The ceiling. Never add a reader or a row to pass a test.
+# #2793 moved the review_fail_count reader's module; the reader is unchanged.
 _MERGE_TIME_BY_MODULE = {
     'active_pm_inbox': ('_higher_formal_claim', '_review_digest'),
     'arbiter_recovery': ('recover',),
@@ -167,7 +170,8 @@ _MERGE_TIME_BY_MODULE = {
     'chat_tui_events': ('_dispute_entry_state', '_other_events'),
     'chat_tui_status': ('_formal_claim', '_repairing'),
     'dispute_arbiter': ('collect_claude_ruling',),
-    'repair_policy': ('review_fail_count',),
+    # #2793: the split moved this same unmigrated reader; it was not migrated.
+    'repair_policy_lineage': ('review_fail_count',),
     'review_dispatch': (
         '_match_posted', '_parse_agy_review', '_parse_codex_review_inner',
         '_preflight', '_receipt_identity', '_refusal_receipt_path',
