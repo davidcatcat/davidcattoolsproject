@@ -937,12 +937,6 @@ def collect_executor_worktree_result(*, task_id, expected_common_dir, expected_r
     }
 
 
-
-
-
-
-
-
 def _docs_only_ci(paths):
     """Classify the exact D6 result paths using Linux CI's `classify` step."""
     # Keep this aligned with the classify step in .github/workflows/llmtool-linux-ci.yml.
@@ -968,9 +962,6 @@ def _docs_only_ci(paths):
             continue
         return False
     return True
-
-
-
 
 
 def _local_test_timeouts():
@@ -1288,9 +1279,6 @@ def _trusted_ci_runner(job, *, mode, runner_names, runner_labels):
     return False
 
 
-
-
-
 def _not_run_checks(docs_only):
     """Display-only NOT_RUN names: ci_trust not_run_checks, plus skipped code checks."""
     ci_trust = _ci_trust()
@@ -1357,18 +1345,14 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
     reviewer_login = reviewer.github_login
     binding_line = _review_binding_line(task_id, run_id, contract_digest, result_sha)
     review = None if reviewer_login is None else latest.get(reviewer_login.casefold(), (None, None))[1]
-    # GitHub refuses APPROVE from a PR's own author, and every agent here posts
-    # as the same account. The Reviewer therefore publishes its exact-HEAD
-    # verdict as a PR conversation comment; its latest bound one is its
-    # current disposition unless a newer PR review supersedes it. A later
-    # verdict that names this HEAD without the binding line still supersedes
-    # an earlier acceptance and then fails the binding gate.
-    # Limitation: under one OS user and one shared GitHub account, nothing
-    # binds a comment (or a PR review) to the Reviewer Session; any agent
-    # with that account could post a bound ACCEPT. This gate is process
-    # discipline, not adversarial independence, like the D6 registry itself.
-    # The control that remains is the D6 Reviewer record (distinct agent,
-    # Session and native Session, worktree at this HEAD) checked below.
+    # GitHub refuses APPROVE from a PR's own author and all agents post as one
+    # account, so the Reviewer posts its exact-HEAD verdict as a PR comment;
+    # its latest bound one is its disposition unless a newer PR review
+    # supersedes it. A later verdict naming this HEAD without the binding line
+    # still supersedes an earlier acceptance, then fails the binding gate.
+    # Limitation: one OS user and one GitHub account bind no comment or review
+    # to the Reviewer Session (any agent could post a bound ACCEPT); this is
+    # process discipline. The D6 Reviewer record checked below remains.
     comments = _github_get(f'issues/{pr_number}/comments?per_page=100')
     if type(comments) is not list or len(comments) >= 100 or any(
             type(comment) is not dict for comment in comments):
@@ -1479,11 +1463,9 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                 except (LLMToolError, KeyError, TypeError, ValueError, IndexError):
                     accepted_structured = False
             if not accepted_structured:
-                # Unbound or otherwise unverified structured PASS stays advisory.
-                # When the only completed claim at the head is security-kind or
-                # unknown to review_classify, no formal claim matches, so
-                # formal review remains unadmitted and completion refuses
-                # FORMAL_REVIEW_MISSING.
+                # An unverified structured PASS stays advisory. A security or
+                # unknown-kind claim matches no formal claim, so completion
+                # refuses FORMAL_REVIEW_MISSING.
                 continue
         # Anything else that claims to be a verdict for this HEAD is a
         # disposition; only the exact standard Claude PASS form accepts.
