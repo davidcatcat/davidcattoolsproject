@@ -79,7 +79,7 @@ def _cases():
         Case('upper-case name', PY, [f'{KW.upper()} = other'], False),
         Case('attribute value', PY, [f'{KW} = self.other'], False),
         Case('call value', PY, [f'{KW} = load_value(other, 3)'], False),
-        # #3482: a subscript value with no string literal is plain code too.
+        # #3482: a subscript value with no string literal (or only one-character ones) is plain code too.
         Case('subscript value', PY, [f'{KW} = values[other]'], False),
         Case('attribute target', PY, [f'self.{KW} = other'], False),
         Case('bare annotation', PY, [f'{KW}: str'], False),
@@ -124,6 +124,8 @@ def _cases():
         Case('config reference', 'conf/app.cfg', [f'{API} = other'], True),
         Case('log line', 'out/run.log', [f'{KW}=other'], True),
         Case('python code in unknown type', 'notes.txt', [f'{KW} = other'], True),
+        Case('label in prose file', 'docs/notes.md', [f'{KW}:'], True),
+        Case('code span in prose file', 'docs/notes.md', [f'`{KW}=other_name`'], True),
         Case('python code in stub file', 'pkg/mod.pyi', [f'{KW}: str'], True),
     )
 
@@ -189,16 +191,11 @@ class SharedScreenUnchangedTests(unittest.TestCase):
         self.assertFalse(developer_diff_sensitive(_diff(PY, ['x = 1']), 'x = 1', unused))
 
 
-MD = 'docs/notes.md'
-
-
 def _shapes():
-    # #3482: one released line per new shape, as (name, path, line, is_python).
+    # #3482: one released line per kept shape, as (name, path, line, is_python).
     return (
         ('subscript', PY, f'{KW} = values[other]', True),
         ('f-string', PY, f'{KW} = f"{{first}}_{{second}}"', True),
-        ('label', MD, f'{KW}:', False),
-        ('code span', MD, f'`{KW}=other_name`', False),
     )
 
 
@@ -209,7 +206,7 @@ def _patterns():
 
 
 class PatternsInsideNewShapesTests(unittest.TestCase):
-    """Every other shared pattern still refuses next to, or inside, each new shape."""
+    """Every other shared pattern still refuses next to, or inside, each kept shape."""
 
     def test_each_shape_alone_is_released(self):
         for name, path, line, _python in _shapes():
@@ -231,8 +228,6 @@ class PatternsInsideNewShapesTests(unittest.TestCase):
             rows = (
                 (PY, f'{KW} = values["{value}"]'),
                 (PY, f'{KW} = f"{value}{{first}}"'),
-                (MD, f'{KW}: {value}'),
-                (MD, f'`{KW}={value}`'),
             )
             for path, line in rows:
                 with self.subTest(pattern=kind, path=path):

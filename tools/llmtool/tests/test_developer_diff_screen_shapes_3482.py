@@ -1,11 +1,15 @@
-"""Developer diff screen: four keyword shapes released by syntax, none by value (#3482).
+"""Developer diff screen: two Python shapes released by syntax, none by value (#3482).
 
-Each shape has released rows and, beside them, the same shape carrying a
-hardcoded value, which still refuses. Keywords and values are assembled at run
-time, and every shared-pattern string (private key, cloud key, JWT, ...) lives in
-the labelled helpers of test_developer_diff_screen. No row here is a credential.
+Shapes one (an assignment from a call or subscript) and two (an f-string) release
+only when every string literal in the value is empty or exactly one character.
+Each released row has a refusing twin with a two-character literal and a refusing
+twin with a longer hardcoded value. A keyword match in a non-Python file refuses
+as on main. Keywords and values are assembled at run time, and every
+shared-pattern string (private key, cloud key, JWT, ...) lives in the labelled
+helpers of test_developer_diff_screen. No row here is a credential.
 """
 
+import inspect
 import sys
 import unittest
 from collections import namedtuple
@@ -22,53 +26,69 @@ from llmtool.test_output_excerpts import _emitted_sensitive
 
 CODE = 'DEVELOPER_OUTPUT_SENSITIVE'
 PY = 'pkg/mod.py'
-MD = 'docs/notes.md'
 
 KW = 'to' + 'ken'
 PW = 'pass' + 'word'
 SC = 'sec' + 'ret'
 API = 'api' + '_key'
 VALUE = 'zq' + 'xv' * 6
-LONG_WORD = 'a_' + 'b' * 13
 
 Case = namedtuple('Case', 'name path lines refused')
 
 
 def _cases():
     return (
-        # Shape 1: an assignment from a call or subscript.
+        # Shape 1: an assignment from a call or subscript; literals of at most one character.
         Case('subscript name', PY, [f'{KW} = values[other]'], False),
         Case('subscript slice', PY, [f'{KW} = values[1:other]'], False),
-        Case('subscript lookup name', PY, [f'{KW} = os.environ["MY_KEY"]'], False),
-        Case('subscript chained', PY, [f'{SC} = self.cache["a_b"][other]'], False),
-        Case('call lookup name', PY, [f'{PW} = config.get("db.name", "")'], False),
+        Case('subscript one character', PY, [f'{KW} = values["k"]'], False),
+        Case('subscript empty string', PY, [f'{KW} = values[""]'], False),
+        Case('subscript chained', PY, [f'{SC} = self.cache["a"][other]'], False),
+        Case('call empty default', PY, [f'{PW} = config.get(name, "")'], False),
         Case('call separator', PY, [f'{API} = load_value(other, "/")'], False),
-        Case('keyword argument subscript', PY, [f'call({KW}=cfg["a_b"])'], False),
-        Case('parameter default subscript', PY, [f'def run({KW}=cfg["a_b"]):', '    pass'], False),
-        Case('annotated subscript', PY, [f'{KW}: str = cfg["a_b"]'], False),
+        Case('call number', PY, [f'{KW} = load_value(other, 3)'], False),
+        Case('keyword argument subscript', PY, [f'call({KW}=cfg["a"])'], False),
+        Case('parameter default subscript', PY, [f'def run({KW}=cfg["a"]):', '    pass'], False),
+        Case('annotated subscript', PY, [f'{KW}: str = cfg["a"]'], False),
+        # Refusing twins of shape 1: a two-character literal.
+        Case('subscript two characters', PY, [f'{KW} = values["ab"]'], True),
+        Case('subscript two separators', PY, [f'{KW} = values["__"]'], True),
+        Case('subscript two spaces', PY, [f'{KW} = values["  "]'], True),
+        Case('call two characters', PY, [f'{PW} = config.get(name, "ab")'], True),
+        Case('keyword argument two characters', PY, [f'call({KW}=cfg["ab"])'], True),
+        Case('parameter default two characters', PY, [f'def run({KW}=cfg["ab"]):', '    pass'], True),
+        Case('annotated two characters', PY, [f'{KW}: str = cfg["ab"]'], True),
+        Case('one character beside two', PY, [f'{KW} = load("a", "ab")'], True),
+        # Refusing twins of shape 1: a longer hardcoded value, and text that looked like a name.
         Case('subscript with value', PY, [f'{KW} = values["{VALUE}"]'], True),
+        Case('subscript lookup name', PY, [f'{KW} = os.environ["MY_KEY"]'], True),
+        Case('subscript word chain', PY, [f'{KW} = values["a_b"]'], True),
         Case('subscript digits', PY, [f'{KW} = values["abc123"]'], True),
         Case('subscript one word', PY, [f'{KW} = values["name"]'], True),
-        Case('subscript five words', PY, [f'{KW} = values["a_b_c_d_e"]'], True),
-        Case('subscript long word', PY, [f'{KW} = values["{LONG_WORD}"]'], True),
-        Case('subscript with space', PY, [f'{KW} = values["a_b c_d"]'], True),
-        Case('subscript with hyphen word', PY, [f'{KW} = values["a-b"]'], True),
-        Case('subscript bytes', PY, [f'{KW} = values[b"a_b"]'], True),
+        Case('subscript bytes', PY, [f'{KW} = values[b"a"]'], True),
         Case('subscript slice value', PY, [f'{KW} = values[other:"{VALUE}"]'], True),
-        Case('call with value', PY, [f'{KW} = load("a_b", "{VALUE}")'], True),
+        Case('call with value', PY, [f'{KW} = load("a", "{VALUE}")'], True),
         Case('call keyword value', PY, [f'{KW} = load(name="{VALUE}")'], True),
-        Case('nested call value', PY, [f'{KW} = a.b(c["x_y"], d(["{VALUE}"]))'], True),
+        Case('nested call value', PY, [f'{KW} = a.b(c["x"], d(["{VALUE}"]))'], True),
         Case('keyword argument value', PY, [f'call({KW}=cfg["{VALUE}"])'], True),
         Case('parameter default value', PY, [f'def run({KW}=cfg["{VALUE}"]):', '    pass'], True),
-        Case('plain string stays refused', PY, [f'{KW} = "a_b"'], True),
+        Case('plain string stays refused', PY, [f'{KW} = "a"'], True),
         Case('subscript in tuple', PY, [f'{KW} = values[other],'], True),
-        # Shape 2: an f-string of safe literal parts and names, attributes, calls.
+        # Shape 2: an f-string whose literal parts are at most one character.
         Case('f-string names', PY, [f'{KW} = f"{{prefix}}_{{name}}"'], False),
         Case('f-string attribute and call', PY, [f'{KW} = f"{{self.prefix}}.{{load(a)}}"'], False),
         Case('f-string separator', PY, [f'{KW} = f"{{a}}/{{b}}"'], False),
         Case('f-string conversion', PY, [f'{KW} = f"{{name!r}}"'], False),
-        Case('f-string call lookup name', PY, [f'''{SC} = f"{{load('a_b')}}"'''], False),
+        Case('f-string call one character', PY, [f'''{SC} = f"{{load('a')}}"'''], False),
         Case('f-string only a name', PY, [f'{PW} = f"{{name}}"'], False),
+        Case('f-string in a call argument', PY, [f'call({API}=f"{{a}}_{{b}}")'], False),
+        # Refusing twins of shape 2: a two-character literal part.
+        Case('f-string two characters', PY, [f'{KW} = f"{{a}}__{{b}}"'], True),
+        Case('f-string two characters after', PY, [f'{KW} = f"{{name}}ab"'], True),
+        Case('f-string two characters before', PY, [f'{KW} = f"ab{{name}}"'], True),
+        Case('f-string call two characters', PY, [f'''{SC} = f"{{load('ab')}}"'''], True),
+        Case('f-string in a call argument two characters', PY, [f'call({API}=f"{{a}}__{{b}}")'], True),
+        # Refusing twins of shape 2: a longer hardcoded value.
         Case('f-string value before', PY, [f'{KW} = f"{VALUE}{{name}}"'], True),
         Case('f-string value after', PY, [f'{KW} = f"{{name}}{VALUE}"'], True),
         Case('f-string one word', PY, [f'{KW} = f"prefix{{name}}"'], True),
@@ -79,49 +99,7 @@ def _cases():
         Case('f-string operator part', PY, [f'{KW} = f"{{name + other}}"'], True),
         Case('f-string subscript part', PY, [f'{KW} = f"{{values[0]}}"'], True),
         Case('f-string debug form', PY, [f'{KW} = f"{{name=}}"'], True),
-        Case('f-string in a call argument', PY, [f'call({API}=f"{{a}}_{{b}}")'], False),
         Case('f-string value in a call argument', PY, [f'call({API}=f"{VALUE}{{b}}")'], True),
-        # Shape 3: the keyword as a label, nothing after it on the line.
-        Case('label', MD, [f'{KW}:'], False),
-        Case('label upper case', MD, [f'{KW.upper()}:'], False),
-        Case('label with words before', MD, [f'Access {KW}:'], False),
-        Case('label in a list', MD, [f'- {SC}:  '], False),
-        Case('label with blank before colon', MD, [f'{PW} :'], False),
-        Case('label in text file', 'docs/notes.txt', [f'{API}:'], False),
-        Case('label in rst file', 'docs/notes.rst', [f'{KW}:'], False),
-        Case('label in markdown file', 'docs/notes.markdown', [f'{KW}:'], False),
-        Case('label with value', MD, [f'{KW}: {VALUE}'], True),
-        Case('label with tight value', MD, [f'{KW}:{VALUE}'], True),
-        Case('label with quoted value', MD, [f'{KW}: "{VALUE}"'], True),
-        Case('label with tab value', MD, [f'{KW}:\t{VALUE}'], True),
-        Case('label with comment', MD, [f'{KW}: # note'], True),
-        Case('label with equals sign', MD, [f'{KW}='], True),
-        Case('label in bold', MD, [f'**{KW}:**'], True),
-        Case('quoted label', MD, [f'"{KW}":'], True),
-        Case('second label has a value', MD, [f'{KW}: {PW}:'], True),
-        Case('label then value on its own line', MD, [f'{KW}: {VALUE}', f'{PW}:'], True),
-        # Shape 4: keyword, equals sign and one bare name as one code span.
-        Case('span', MD, [f'`{KW}=other_name`'], False),
-        Case('span with blanks', MD, [f'`{KW} = self.other`'], False),
-        Case('span inside text', MD, [f'See `{SC}=a.b_c` for details'], False),
-        Case('span with blank before name', MD, [f'`{PW}= load_it`'], False),
-        Case('span in text file', 'docs/notes.txt', [f'`{API}=my_key`'], False),
-        Case('span with value', MD, [f'`{KW}={VALUE}`'], True),
-        Case('span with digits', MD, [f'`{KW}=abc123`'], True),
-        Case('span with quoted value', MD, [f'`{KW}="{VALUE}"`'], True),
-        Case('span with colon', MD, [f'`{KW}: other_name`'], True),
-        Case('span with call', MD, [f'`{KW}=other_name()`'], True),
-        Case('span with hyphen name', MD, [f'`{KW}=other-name`'], True),
-        Case('span with extra word', MD, [f'`{KW}=other_name extra`'], True),
-        Case('span with text before keyword', MD, [f'`x {KW}=other_name`'], True),
-        Case('span unterminated', MD, [f'`{KW}=other_name'], True),
-        Case('span doubled', MD, [f'``{KW}=other_name``'], True),
-        Case('span closed twice', MD, [f'`{KW}=other_name``'], True),
-        Case('no span', MD, [f'{KW}=other_name'], True),
-        Case('span beside a value', MD, [f'`{KW}=other_name` and {PW}={VALUE}'], True),
-        Case('span beside a second span with value', MD,
-             [f'`{KW}=other_name` `{PW}={VALUE}`'], True),
-        Case('span across lines', MD, [f'`{KW}=', 'other_name`'], True),
     )
 
 
@@ -146,14 +124,14 @@ class ShapeTableTests(unittest.TestCase):
                 self.assertTrue(_emitted_sensitive(_added_diff_content(
                     _diff(case.path, case.lines))))
 
-    def test_every_shape_has_a_released_and_a_refused_row(self):
+    def test_every_kept_shape_has_both_refusing_twins(self):
         names = {case.name: case.refused for case in _cases()}
-        for released, refused in (('subscript name', 'subscript with value'),
-                                  ('f-string names', 'f-string value before'),
-                                  ('label', 'label with value'),
-                                  ('span', 'span with value')):
+        for released, short_twin, long_twin in (
+                ('subscript name', 'subscript two characters', 'subscript with value'),
+                ('f-string names', 'f-string two characters', 'f-string value before')):
             self.assertIs(names[released], False)
-            self.assertIs(names[refused], True)
+            self.assertIs(names[short_twin], True)
+            self.assertIs(names[long_twin], True)
 
     def test_shared_screen_result_is_unchanged(self):
         self.assertIs(developer_diff_screen._SENSITIVE, test_output_excerpts._SENSITIVE)
@@ -168,53 +146,65 @@ class ShapeTableTests(unittest.TestCase):
 
 
 class RuleTests(unittest.TestCase):
-    def test_texts_that_cannot_hold_a_credential(self):
-        for text in ('', 'a_b', 'MY_KEY', 'db.name', 'a.b.c.d', 'Ab_Cd', '_', '::', '/',
-                     ' - ', '_' * 8, 'a' * 12 + '_' + 'b' * 12):
+    def test_texts_of_at_most_one_character_pass(self):
+        for text in ('', 'a', 'Z', '_', '/', ' ', '.', 'é'):
             with self.subTest(text=text):
-                self.assertTrue(developer_diff_screen._cannot_hold_credential(text))
+                self.assertTrue(developer_diff_screen._short_literal(text))
 
-    def test_texts_that_can(self):
-        for text in ('name', 'a_b_c_d_e', 'abc123', 'a_1', 'a-b', 'a b', 'a_', '_a', 'a__b',
-                     LONG_WORD, '_' * 9, 'é_b', 'a_b\n', 'a_b ', VALUE, b'a_b', None, 7):
+    def test_longer_and_non_text_values_fail(self):
+        for text in ('ab', 'a_b', 'name', 'MY_KEY', 'db.name', '__', '  ', '\r\n', 'a_b_c_d_e',
+                     'abc123', VALUE, b'', b'a', None, 7):
             with self.subTest(text=text):
-                self.assertFalse(developer_diff_screen._cannot_hold_credential(text))
+                self.assertFalse(developer_diff_screen._short_literal(text))
+
+    def test_the_bound_is_not_configurable(self):
+        self.assertEqual(list(inspect.signature(developer_diff_sensitive).parameters),
+                         ['value', 'added', 'patch_paths', 'sources'])
+        self.assertEqual(list(inspect.signature(
+            developer_diff_screen._short_literal).parameters), ['text'])
+
+    def test_the_prose_and_name_rules_are_gone(self):
+        for name in ('_label_released', '_span_released', '_cannot_hold_credential',
+                     '_NAME_CHAIN', '_SEPARATORS', '_PROSE_SUFFIXES', '_LABEL_TAIL', '_CODE_SPAN'):
+            with self.subTest(name=name):
+                self.assertFalse(hasattr(developer_diff_screen, name))
 
 
-class NonProseTargetTests(unittest.TestCase):
+class NonPythonTargetTests(unittest.TestCase):
+    """A keyword match in a non-Python file refuses, whatever its shape (as on main)."""
+
+    LINES = ([f'{KW}:'], [f'{PW} :'], [f'`{KW}=other_name`'], [f'{KW}=other_name'],
+             [f'{KW} = values[other]'], [f'{KW} = f"{{a}}_{{b}}"'], [f'{KW}: {VALUE}'])
+    PATHS = ('docs/notes.md', 'docs/notes.markdown', 'docs/notes.rst', 'docs/notes.txt',
+             'conf/app.json', 'deploy/app.yaml', 'bin/run.sh', 'conf/app.ini',
+             'out/run.log', 'Makefile', 'pkg/mod.PY', 'pkg/mod.pyi', 'docs/notes.md.bak',
+             'docs/notes.MD', 'docs/notes.rst.txt.sh')
+
     def test_other_file_types_get_exactly_the_shared_result(self):
-        lines_list = [[f'{KW}:'], [f'{PW} :'], [f'`{KW}=other_name`'], [f'{KW}=other_name']]
-        for path in ('conf/app.json', 'deploy/app.yaml', 'bin/run.sh', 'conf/app.ini',
-                     'out/run.log', 'Makefile', 'pkg/mod.PY', 'pkg/mod.pyi', 'docs/notes.md.bak',
-                     'docs/notes.MD', 'docs/notes.rst.txt.sh'):
-            for lines in lines_list:
+        for path in self.PATHS:
+            for lines in self.LINES:
                 value = _diff(path, lines)
                 added = _added_diff_content(value)
                 with self.subTest(path=path, lines=lines):
                     self.assertTrue(_emitted_sensitive(added))
                     self.assertEqual(developer_diff_sensitive(value, added, _patch_paths), True)
+                    self.assertEqual(_strict_developer_output_rejection(value, [path]), CODE)
 
-    def test_prose_shapes_do_not_apply_to_python_files(self):
+    def test_prose_lines_refuse_in_python_files(self):
         for line in (f'{KW}:', f'`{KW}=other_name`'):
             with self.subTest(line=line):
                 self.assertEqual(_strict_developer_output_rejection(_diff(PY, [line]), [PY]), CODE)
 
-    def test_python_shapes_do_not_apply_to_prose_files(self):
-        for line in (f'{KW} = values[other]', f'{KW} = f"{{a}}_{{b}}"', f'{KW} = other'):
-            with self.subTest(line=line):
-                self.assertEqual(_strict_developer_output_rejection(_diff(MD, [line]), [MD]), CODE)
-
 
 class FailClosedTests(unittest.TestCase):
-    ROWS = ((PY, f'{KW} = values[other]'), (PY, f'{KW} = f"{{a}}_{{b}}"'),
-            (MD, f'{KW}:'), (MD, f'`{KW}=other_name`'))
+    ROWS = (f'{KW} = values["k"]', f'{KW} = f"{{a}}_{{b}}"')
 
     def test_malformed_diff_keeps_shared_result(self):
-        for path, line in self.ROWS:
-            value = _diff(path, [line]).replace('@@ -1 +1,1 @@', '@@ -1 +1,3 @@')
-            with self.subTest(path=path, line=line):
-                self.assertEqual(_strict_developer_output_rejection(value, [path]), CODE)
-                self.assertIsNone(_strict_developer_output_rejection(_diff(path, [line]), [path]))
+        for line in self.ROWS:
+            value = _diff(PY, [line]).replace('@@ -1 +1,1 @@', '@@ -1 +1,3 @@')
+            with self.subTest(line=line):
+                self.assertEqual(_strict_developer_output_rejection(value, [PY]), CODE)
+                self.assertIsNone(_strict_developer_output_rejection(_diff(PY, [line]), [PY]))
 
     def test_unparsable_block_keeps_shared_result(self):
         for line in (f'{KW} = values[other', f'{KW} = f"{{a}}_{{b}}', f'{KW} = load(f"{{a}}"'):
@@ -222,10 +212,10 @@ class FailClosedTests(unittest.TestCase):
                 self.assertEqual(_strict_developer_output_rejection(_diff(PY, [line]), [PY]), CODE)
 
     def test_error_keeps_shared_result(self):
-        for path, line in self.ROWS:
-            value = _diff(path, [line])
+        for line in self.ROWS:
+            value = _diff(PY, [line])
             added = _added_diff_content(value)
-            with self.subTest(path=path, line=line):
+            with self.subTest(line=line):
                 self.assertFalse(developer_diff_sensitive(value, added, _patch_paths))
 
                 def broken(text):
@@ -236,25 +226,23 @@ class FailClosedTests(unittest.TestCase):
 
     def test_error_inside_a_shape_check_keeps_shared_result(self):
         checks = (
-            (PY, f'{KW} = values[other]', '_safe_value'),
-            (PY, f'{KW} = f"{{a}}_{{b}}"', '_safe_value'),
-            (PY, f'{KW} = f"{{a}}_{{b}}"', '_cannot_hold_credential'),
-            (MD, f'{KW}:', '_label_released'),
-            (MD, f'`{KW}=other_name`', '_label_released'),
-            (MD, f'`{KW}=other_name`', '_span_released'),
+            (f'{KW} = values["k"]', '_safe_value'),
+            (f'{KW} = values["k"]', '_short_literal'),
+            (f'{KW} = f"{{a}}_{{b}}"', '_safe_value'),
+            (f'{KW} = f"{{a}}_{{b}}"', '_short_literal'),
         )
-        for path, line, name in checks:
-            value = _diff(path, [line])
+        for line, name in checks:
+            value = _diff(PY, [line])
             added = _added_diff_content(value)
-            with self.subTest(path=path, line=line, check=name):
+            with self.subTest(line=line, check=name):
                 self.assertFalse(developer_diff_sensitive(value, added, _patch_paths))
                 with mock.patch.object(developer_diff_screen, name, side_effect=RuntimeError):
                     self.assertTrue(developer_diff_sensitive(value, added, _patch_paths))
 
     def test_added_text_must_match_the_shared_input(self):
-        for path, line in self.ROWS:
-            value = _diff(path, [line])
-            with self.subTest(path=path):
+        for line in self.ROWS:
+            value = _diff(PY, [line])
+            with self.subTest(line=line):
                 self.assertTrue(developer_diff_sensitive(
                     value, _added_diff_content(value) + '\nx = 1', _patch_paths))
 
@@ -278,7 +266,7 @@ def _insert_diff(source, at, added, path=PY):
 
 
 class EarlierStringTests(unittest.TestCase):
-    """The new Python shapes keep the proof that no earlier string covers the block."""
+    """The kept Python shapes keep the proof that no earlier string covers the block."""
 
     LINES = (f'{KW} = values[other]', f'{KW} = f"{{a}}_{{b}}"')
 
@@ -313,7 +301,9 @@ class EarlierStringTests(unittest.TestCase):
 class MixedBlockTests(unittest.TestCase):
     def test_a_release_removes_only_its_own_match(self):
         for first, second in ((f'{KW} = values[other]', f'{PW} = values["{VALUE}"]'),
+                              (f'{KW} = values[other]', f'{PW} = values["ab"]'),
                               (f'{KW} = f"{{a}}_{{b}}"', f'{PW} = f"{VALUE}{{b}}"'),
+                              (f'{KW} = f"{{a}}_{{b}}"', f'{PW} = f"{{a}}__{{b}}"'),
                               (f'{KW} = values[other]', f'{PW} = "{VALUE}"')):
             with self.subTest(first=first, second=second):
                 self.assertEqual(_strict_developer_output_rejection(
@@ -323,13 +313,13 @@ class MixedBlockTests(unittest.TestCase):
 
     def test_files_are_screened_by_their_own_type(self):
         py = _diff(PY, [f'{KW} = values[other]'])
-        md = _diff(MD, [f'{KW}:'])
+        md = _diff('docs/notes.md', [f'{KW}:'])
         yaml = _diff('deploy/app.yaml', [f'{KW}:'])
-        self.assertIsNone(_strict_developer_output_rejection(py + md, [PY, MD]))
-        for value in (py + yaml, yaml + md):
+        paths = [PY, 'docs/notes.md', 'deploy/app.yaml']
+        self.assertIsNone(_strict_developer_output_rejection(py, [PY]))
+        for value in (py + md, py + yaml, yaml + md, md + py):
             with self.subTest(order=value[:30]):
-                self.assertEqual(_strict_developer_output_rejection(
-                    value, [PY, MD, 'deploy/app.yaml']), CODE)
+                self.assertEqual(_strict_developer_output_rejection(value, paths), CODE)
 
 
 if __name__ == '__main__':

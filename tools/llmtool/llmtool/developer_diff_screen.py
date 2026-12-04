@@ -1,11 +1,10 @@
-"""Developer diff screen: the shared output screen plus four releases (#981, #3482).
+"""Developer diff screen: the shared output screen plus two releases (#981, #3482).
 
 Only the Developer diff gate uses this module. It runs the unchanged shared
 screen (test_output_excerpts) over the exact added-line text. When that screen
 refuses, a keyword-assignment match is released only if it is proven to be
-plain code or prose, never a hardcoded value. There are four shapes.
-
-Python (shapes 1 and 2):
+plain Python code, never a hardcoded value. There are two shapes, both only in
+``.py`` target files (a keyword match in any other file refuses, as on main):
 
 * the match lies on an added line of a ``.py`` target file;
 * the new-side lines before its block are known and end outside every string
@@ -13,38 +12,23 @@ Python (shapes 1 and 2):
 * the contiguous new-side block of added lines holding it parses with ``ast``;
 * the keyword is exactly an assignment target, an annotated target, a walrus
   target, a parameter or a keyword argument, and its value is a name,
-  attribute, call, subscript or f-string in which every string literal, and
-  every literal part of an f-string, passes the "cannot hold a credential"
-  rule below. An f-string's other parts must be names, attributes or calls
-  (no format spec). Bytes, t-strings and any other literal refuse. A bare
+  attribute, call or subscript (shape 1), or an f-string (shape 2), in which
+  every string literal, and every literal part of an f-string, is empty or
+  exactly one character. An f-string's other parts must be names, attributes or
+  calls (no format spec). Bytes, t-strings and any other literal refuse. A bare
   annotation has no value; any annotation must itself be literal-free.
 
-Prose (shapes 3 and 4), only in ``.md``, ``.markdown``, ``.rst`` and ``.txt``
-target files, where a line is documentation and not a mapping or a command:
-
-* the keyword is a label: ``:`` follows it and nothing else is left on the
-  line (blanks aside);
-* or the keyword, ``=`` and one bare name are the whole content of one
-  single-backtick code span, and the name passes the rule below.
-
-The rule "cannot hold a credential", stated once. A string, a literal part of
-an f-string, or a bare name in a code span cannot hold a credential when its
-whole text is one of: empty; a lookup name, meaning two to four ASCII-letter
-words of at most 12 letters joined by ``_`` or ``.``; or, for any text, only
-the separators ``_ . : / -`` and space, at most 8 of them. Reason: a credential
-is an opaque value, so it needs digits, mixed runs or more room than a short
-word chain, while code names a thing with a word chain or a bare separator.
-The rule is syntax-only: no entropy or letter-case measure is used. Its only
-length use is the fixed bounds above, which keep a long run from passing as a
-name. A single word, any digit, a quote, a space inside a word chain or any
-other character fails the rule and keeps the refusal.
+The one rule, stated once: a string literal passes only when it is empty or
+exactly one character long; a literal of two or more characters refuses. The
+bound is fixed at one character and is not configurable. Reason: one character
+cannot be a hardcoded value, while any longer text can be one, whatever it
+looks like (a short word, a label or a quoted name included). The rule is
+syntax-only: no entropy, letter-case or word-shape measure is used.
 
 Each release removes only that one proven match. Every other shared pattern
 (private key, cloud key, provider keys, JWT, URL userinfo, auth schemes) and
 every other keyword match still refuses. Keyword text in a string literal,
-f-string or comment has no proving syntax node, so it stays refused. A value
-on the line after a prose label is outside every shape, as it is for the
-shared screen, which sees no keyword there.
+f-string or comment has no proving syntax node, so it stays refused.
 
 Strings opened before the block: a block is parsed on its own, so the release
 also proves that the block does not start inside a string opened earlier in
@@ -63,7 +47,7 @@ match, the match stays refused.
 Fail closed: a malformed diff, an unknown file type, a block that does not
 parse, a prefix that is unknown or does not tokenize, any parser error, or any
 unexpected state keeps the shared result. No decision depends on letter case or
-entropy, and none on a value's length beyond the fixed bounds of the rule.
+entropy, and none on a value's length beyond the one-character bound of the rule.
 """
 
 import ast
@@ -84,14 +68,6 @@ _FOREIGN_BREAKS = frozenset('\x0b\x0c\x1c\x1d\x1e\x85  ')
 _KEYWORDS = (r'api[_-]?key|password|passwd|token|secret|access[_-]?token|'
              r'client[_-]?secret|aws_secret_access_key')
 _KEYWORD_FORM = re.compile(r'(' + _KEYWORDS + r')\s*([:=])', re.IGNORECASE)
-# The "cannot hold a credential" rule (see the module notes); ASCII only.
-_NAME_CHAIN = re.compile(r'[A-Za-z]{1,12}(?:[_.][A-Za-z]{1,12}){1,3}')
-_SEPARATORS = re.compile(r'[_.:/ -]{1,8}')
-# Prose target files, and the two prose shapes.
-_PROSE_SUFFIXES = ('.md', '.markdown', '.rst', '.txt')
-_LABEL_TAIL = re.compile(r'[ \t]*:[ \t]*')
-_CODE_SPAN = re.compile(r'`[ \t]*(?P<key>' + _KEYWORDS + r')[ \t]*=[ \t]*(?P<name>[A-Za-z0-9_.]+)[ \t]*`(?!`)',
-                        re.IGNORECASE)
 _STRING_NODES = frozenset(('JoinedStr', 'TemplateStr', 'Interpolation'))
 _HUNK_RANGE = re.compile(r'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?')
 _OPENERS = {'(': ')', '[': ']', '{': '}'}
@@ -366,9 +342,6 @@ def _released(layout, proofs, added, match, mapping, origins):
     path, block, row = entries[index]
     if path is None:
         return False
-    if path.endswith(_PROSE_SUFFIXES):
-        return (_label_released(lines[index], column, keyword, delimiter)
-                or _span_released(lines[index], column, delimiter))
     if not path.endswith('.py'):
         return False
     if block not in proofs:
@@ -384,26 +357,6 @@ def _released(layout, proofs, added, match, mapping, origins):
         return False
     offset = len(line[indent:column].encode('utf-8'))
     return positions.get((row + 1, offset)) == (keyword, delimiter)
-
-
-def _label_released(line, column, keyword, delimiter):
-    """Shape 3: the keyword, a colon and nothing else on the line."""
-    return (delimiter == ':'
-            and _LABEL_TAIL.fullmatch(line, column + len(keyword)) is not None)
-
-
-def _span_released(line, column, delimiter):
-    """Shape 4: the whole code span is keyword, equals sign and one bare name."""
-    if delimiter != '=':
-        return False
-    opening = column
-    while opening > 0 and line[opening - 1] in ' \t':
-        opening -= 1
-    if opening == 0 or line[opening - 1] != '`' or (opening > 1 and line[opening - 2] == '`'):
-        return False
-    span = _CODE_SPAN.match(line, opening - 1)
-    return (span is not None and span.start('key') == column
-            and _NAME_CHAIN.fullmatch(span.group('name')) is not None)
 
 
 def _block_proofs(lines):
@@ -489,15 +442,13 @@ def _plain(node):
             and _safe_value(node))
 
 
-def _cannot_hold_credential(text):
-    """The one rule of the module notes: may this literal text stay unrefused?"""
-    return (type(text) is str
-            and (text == '' or _NAME_CHAIN.fullmatch(text) is not None
-                 or _SEPARATORS.fullmatch(text) is not None))
+def _short_literal(text):
+    """The one rule of the module notes: empty or exactly one character."""
+    return type(text) is str and len(text) <= 1
 
 
 def _safe_value(node):
-    """True when every literal in ``node`` passes the rule and no other literal is present."""
+    """True when every string literal in ``node`` is empty or one character and no bytes or t-string is present."""
     pending = [node]
     while pending:
         item = pending.pop()
@@ -506,7 +457,7 @@ def _safe_value(node):
         if isinstance(item, ast.JoinedStr):
             for part in item.values:
                 if isinstance(part, ast.Constant):
-                    if not _cannot_hold_credential(part.value):
+                    if not _short_literal(part.value):
                         return False
                 elif (isinstance(part, ast.FormattedValue) and part.format_spec is None
                       and isinstance(part.value, (ast.Name, ast.Attribute, ast.Call))):
@@ -517,7 +468,7 @@ def _safe_value(node):
         if isinstance(item, ast.Constant):
             if isinstance(item.value, bytes):
                 return False
-            if isinstance(item.value, str) and not _cannot_hold_credential(item.value):
+            if isinstance(item.value, str) and not _short_literal(item.value):
                 return False
         pending.extend(ast.iter_child_nodes(item))
     return True
