@@ -304,6 +304,148 @@ class D6CleanupTests(unittest.TestCase):
             canonical_root=self.repo, workspace_root=self.workspace)
         self.assertEqual(summary["would_retire"], 1)
 
+    def _run_with_disk(self, report, *, threshold, measure, execute=False,
+                       limit=cleanup.DEFAULT_LIMIT, lifecycle_call=None):
+        if lifecycle_call is None:
+            lifecycle_call, _calls = _lifecycle_call()
+        with patch.object(cleanup.repair_policy,
+                          "disk_cleanup_used_percent",
+                          return_value=threshold):
+            return cleanup.run(
+                execute=execute, limit=limit, repo_root=self.repo,
+                workspace_root=self.workspace, trust=self.trust,
+                inventory_report=report, lifecycle_call=lifecycle_call,
+                check_disk=True, disk_measure=measure)
+
+    def test_disk_no_threshold_lists_nothing_and_says_why(self):
+        report = _report(_d6("d6-a"))
+        call, calls = _lifecycle_call()
+
+        summary = self._run_with_disk(
+            report, threshold=None, measure=lambda _path: 99.0,
+            lifecycle_call=call)
+
+        self.assertEqual(summary["disk_used_percent"], 99.0)
+        self.assertIsNone(summary["disk_threshold"])
+        self.assertFalse(summary["disk_cleanup_due"])
+        self.assertEqual(summary["disk_cleanup_reason"],
+                         cleanup.DISK_THRESHOLD_NOT_CONFIGURED)
+        self.assertEqual(summary["eligible"], 0)
+        self.assertEqual(summary["retired"], 0)
+        self.assertEqual(calls, [])
+        self.assertNotIn("WOULD_RETIRE",
+                         [item["result"] for item in summary["records"]])
+        self.assertEqual(summary["exit_status"], cleanup.EXIT_NOTHING_TO_DO)
+
+    def test_disk_below_threshold_lists_nothing_and_says_why(self):
+        report = _report(_d6("d6-a"))
+        call, calls = _lifecycle_call()
+
+        summary = self._run_with_disk(
+            report, threshold=80, measure=lambda _path: 50.0,
+            lifecycle_call=call)
+
+        self.assertFalse(summary["disk_cleanup_due"])
+        self.assertEqual(summary["disk_cleanup_reason"],
+                         cleanup.DISK_NOT_ABOVE_THRESHOLD)
+        self.assertEqual(summary["eligible"], 0)
+        self.assertEqual(calls, [])
+        self.assertNotIn("WOULD_RETIRE",
+                         [item["result"] for item in summary["records"]])
+
+    def test_disk_equal_to_threshold_is_not_due(self):
+        report = _report(_d6("d6-a"))
+        call, calls = _lifecycle_call()
+
+        summary = self._run_with_disk(
+            report, threshold=80, measure=lambda _path: 80.0,
+            lifecycle_call=call)
+
+        self.assertEqual(summary["disk_used_percent"], 80.0)
+        self.assertFalse(summary["disk_cleanup_due"])
+        self.assertEqual(summary["disk_cleanup_reason"],
+                         cleanup.DISK_NOT_ABOVE_THRESHOLD)
+        self.assertEqual(summary["eligible"], 0)
+        self.assertEqual(calls, [])
+
+    def test_disk_above_threshold_runs_the_existing_dry_run(self):
+        report = _report(_d6("d6-a", byte_count=7))
+        call, calls = _lifecycle_call()
+
+        summary = self._run_with_disk(
+            report, threshold=80, measure=lambda _path: 80.5,
+            lifecycle_call=call)
+
+        self.assertEqual(summary["mode"], "dry-run")
+        self.assertEqual(summary["disk_used_percent"], 80.5)
+        self.assertEqual(summary["disk_threshold"], 80)
+        self.assertTrue(summary["disk_cleanup_due"])
+        self.assertIsNone(summary["disk_cleanup_reason"])
+        self.assertEqual(summary["eligible"], 1)
+        self.assertEqual(summary["would_retire"], 1)
+        self.assertEqual(calls, [])
+        self.assertEqual(summary["records"][0]["result"], "WOULD_RETIRE")
+
+    def test_disk_above_threshold_execute_keeps_the_per_run_limit(self):
+        report = _report(
+            _d6("d6-a", byte_count=10),
+            _d6("d6-b", byte_count=20),
+        )
+        call, calls = _lifecycle_call({"d6-a": "REMOVED", "d6-b": "REMOVED"})
+
+        summary = self._run_with_disk(
+            report, threshold=80, measure=lambda _path: 95.0,
+            execute=True, limit=1, lifecycle_call=call)
+
+        self.assertEqual(summary["mode"], "execute")
+        self.assertTrue(summary["disk_cleanup_due"])
+        self.assertEqual(summary["eligible"], 1)
+        self.assertEqual(summary["retired"], 1)
+        self.assertTrue(summary["cap_reached"])
+        self.assertEqual(summary["remaining"], 1)
+        self.assertEqual(calls, [(["d6-a"], True)])
+
+    def test_disk_measurement_failure_is_not_due(self):
+        report = _report(_d6("d6-a"))
+
+        def measure(_path):
+            raise RuntimeError("synthetic measurement failure")
+
+        call, calls = _lifecycle_call()
+        summary = self._run_with_disk(
+            report, threshold=80, measure=measure, lifecycle_call=call)
+
+        self.assertIsNone(summary["disk_used_percent"])
+        self.assertEqual(summary["disk_threshold"], 80)
+        self.assertFalse(summary["disk_cleanup_due"])
+        self.assertEqual(summary["disk_cleanup_reason"],
+                         cleanup.DISK_MEASUREMENT_UNAVAILABLE)
+        self.assertEqual(summary["eligible"], 0)
+        self.assertEqual(calls, [])
+
+    def test_report_counts_d6s_skipped_because_task_not_terminal(self):
+        report = _report(
+            _d6("d6-open", task_category="open"),
+            _d6("d6-no-task", task_category="no_task"),
+            _d6("d6-terminal"),
+        )
+        call, calls = _lifecycle_call()
+
+        summary = self._run_with_disk(
+            report, threshold=None, measure=lambda _path: 10.0,
+            lifecycle_call=call)
+
+        self.assertEqual(summary["skipped_task_not_terminal"], 2)
+        self.assertEqual(summary["skipped"][cleanup.SKIP_TASK_NOT_TERMINAL], 2)
+        by_id = {item["task_id"]: item for item in summary["records"]}
+        self.assertEqual(by_id["d6-open"]["reason"],
+                         cleanup.SKIP_TASK_NOT_TERMINAL)
+        self.assertEqual(by_id["d6-no-task"]["reason"],
+                         cleanup.SKIP_TASK_NOT_TERMINAL)
+        self.assertEqual(by_id["d6-terminal"]["reason"],
+                         cleanup.SKIP_DISK_NOT_DUE)
+        self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
