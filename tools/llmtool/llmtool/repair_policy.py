@@ -126,6 +126,12 @@ OPTIONAL_POSITIVE_POLICY_KEYS = ('spec_preflight_large_file_lines', 'merge_train
 #           with MAC_CI_LABEL_NO_RUN; caller default
 #           MAC_CI_LABEL_NO_RUN_WAIT_SECONDS below
 OPTIONAL_WAIT_POLICY_KEYS = ('mac_ci_label_no_run_wait_seconds',)
+# #3364 goal 3 (first half): the optional disk threshold. Same type rule as
+# OPTIONAL_POSITIVE_POLICY_KEYS (an integer >= 1, no upper bound), kept in its
+# own tuple so the existing key-set locks of that tuple stay as they are.
+#   disk_cleanup_used_percent: the disk used-percent above which cleanup is due;
+#           an absent key means no threshold, so cleanup is never due by disk use
+OPTIONAL_DISK_POLICY_KEYS = ('disk_cleanup_used_percent',)
 # #3280: how long (seconds) after the latest mac-ci labeled event a head with no
 # Mac CI run created at or after it keeps waiting. The key above is optional; a
 # policy that omits it keeps this value, and tools/llmtool/policy.json records it.
@@ -253,12 +259,14 @@ def load_policy(path=None):
         _refuse('POLICY_INVALID')
     allowed = {'schema_version', *POLICY_KEYS, *OPTIONAL_POLICY_LIMITS,
                *OPTIONAL_POSITIVE_POLICY_KEYS, *OPTIONAL_WAIT_POLICY_KEYS,
+               *OPTIONAL_DISK_POLICY_KEYS,
                'formal_reviewer_order', 'formal_reviewer_by_author_route'}
     if (type(data) is not dict or not {'schema_version', *POLICY_KEYS} <= set(data) <= allowed or
             any(key in data and (type(data[key]) is not int or not low <= data[key] <= high)
                 for key, (low, high) in OPTIONAL_POLICY_LIMITS.items()) or
             any(key in data and (type(data[key]) is not int or data[key] < 1)
-                for key in (*OPTIONAL_POSITIVE_POLICY_KEYS, *OPTIONAL_WAIT_POLICY_KEYS)) or
+                for key in (*OPTIONAL_POSITIVE_POLICY_KEYS, *OPTIONAL_WAIT_POLICY_KEYS,
+                            *OPTIONAL_DISK_POLICY_KEYS)) or
             ('formal_reviewer_order' in data and
              (type(data['formal_reviewer_order']) is not list or
               not data['formal_reviewer_order'] or
@@ -447,6 +455,33 @@ def mac_ci_label_no_run_wait_seconds(path=None):
     policy = load_policy(path)
     return policy.get('mac_ci_label_no_run_wait_seconds',
                       MAC_CI_LABEL_NO_RUN_WAIT_SECONDS)
+
+
+def disk_cleanup_used_percent(path=None):
+    """#3364 goal 3: the disk used-percent above which cleanup is due, or None.
+
+    The key is optional; an absent key means no threshold (None).
+    """
+    return load_policy(path).get('disk_cleanup_used_percent')
+
+
+def disk_cleanup_due(threshold, used_percent):
+    """#3364 goal 3: True when the measured used-percent is above the threshold.
+
+    Pure: the caller passes the policy threshold (None when the key is absent)
+    and the measured percent. No threshold means cleanup is not due. Equal to
+    the threshold is not above it. A threshold or measurement that is not a
+    real number (a bool, NaN, a string, None) or a measurement outside 0..100
+    is not due: cleanup deletes data, so doubt never starts one.
+    """
+    def _number(value):
+        return type(value) in (int, float) and value == value
+
+    if not _number(threshold) or not _number(used_percent):
+        return False
+    if threshold < 1 or not 0 <= used_percent <= 100:
+        return False
+    return used_percent > threshold
 
 
 def local_test_timeout_seconds(path=None, default=LOCAL_TEST_TIMEOUT_SECONDS):
