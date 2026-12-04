@@ -9,7 +9,9 @@ import http.client
 import io
 import json
 import os
+import shlex
 import shutil
+import signal
 import socket
 import sys
 import tempfile
@@ -47,6 +49,68 @@ def read_until(sock, needle: bytes, timeout: float = 10.0) -> bytes:
             break
         out += chunk
     return out
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def wait_for(condition, timeout: float = 10.0) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return condition()
+
+
+def wait_dead(pid: int, timeout: float = 15.0) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if not alive(pid):
+            return True
+        try:
+            os.waitpid(pid, os.WNOHANG)       # a process this test adopted
+        except (ChildProcessError, OSError):
+            pass
+        time.sleep(0.05)
+    return not alive(pid)
+
+
+def force_kill(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        return
+    end = time.monotonic() + 2.0
+    while time.monotonic() < end:
+        try:
+            done, _status = os.waitpid(pid, os.WNOHANG)
+        except (ChildProcessError, OSError):
+            return
+        if done:
+            return
+        time.sleep(0.02)
+
+
+def wait_for_pid(path: str, timeout: float = 10.0) -> int:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                text = handle.read().strip()
+            if text:
+                return int(text)
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.02)
+    raise AssertionError(f"helper did not report a pid in {path}")
 
 
 class WebSocketFrameTests(unittest.TestCase):
@@ -91,15 +155,66 @@ class HostTests(unittest.TestCase):
         self.addCleanup(self.cleanup)
 
     def cleanup(self):
+        sessions = []
+        for info in self.host.list():
+            try:
+                sessions.append(self.host.get(info["id"]))
+            except KeyError:
+                pass
         for info in self.host.list():
             try:
                 self.host.close(info["id"])
             except KeyError:
                 pass
+        # A failing test must not leave a shell behind: do not rely only on
+        # the bounded close timer.
+        for session in sessions:
+            if not session.alive:
+                continue
+            remaining = term._signal_targets(session.pid, signal.SIGKILL)
+            for _ in range(20):
+                remaining = term._reap(remaining, session.pid)
+                if not remaining:
+                    break
+                time.sleep(0.05)
+        end = time.monotonic() + 10
+        while time.monotonic() < end and any(s.alive for s in sessions):
+            time.sleep(0.05)
 
     def new(self, title=None):
         return self.host.new(title, 80, 24, argv=[SH], env={"PATH": "/usr/bin:/bin", "PS1": "$ "},
                              cwd="/")
+
+    def helper_script(self):
+        """A script the terminal shell can start in another process group or session."""
+        directory = short_tmp(self)
+        script = os.path.join(directory, "spawn_helper.py")
+        with open(script, "w", encoding="utf-8") as handle:
+            handle.write(
+                "import os, sys, time\n"
+                "mode, report = sys.argv[1], sys.argv[2]\n"
+                "if mode == 'pgrp':\n"
+                "    os.setpgid(0, 0)\n"
+                "elif mode == 'session':\n"
+                "    os.setsid()\n"
+                "with open(report, 'w') as out:\n"
+                "    out.write(str(os.getpid()))\n"
+                "    out.flush()\n"
+                "time.sleep(300)\n")
+        return directory, script
+
+    def spawn(self, session, script, mode, directory, orphan=False):
+        report = os.path.join(directory, mode + ".pid")
+        command = " ".join(shlex.quote(part) for part in
+                           (sys.executable, script, mode, report))
+        if orphan:
+            command = shlex.quote(SH) + " -c " + shlex.quote(command + " &")
+        else:
+            command += " &"
+        session.write((command + "\n").encode())
+        pid = wait_for_pid(report)
+        self.addCleanup(force_kill, pid)
+        return pid
 
     def attach(self, session, host=None):
         a, b = socket.socketpair()
@@ -164,6 +279,53 @@ class HostTests(unittest.TestCase):
         self.assertEqual([s["id"] for s in self.host.list()], [b.id])
         with self.assertRaises(KeyError):
             self.host.get(a.id)
+
+    def test_close_is_bounded_and_ends_the_shell(self):
+        session = self.new()
+        started = time.monotonic()
+        self.host.close(session.id)
+        self.assertLess(time.monotonic() - started, term.KILL_GRACE)   # never waits for the tree
+        self.assertTrue(wait_for(lambda: not session.alive, timeout=15.0))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process groups")
+    def test_close_ends_a_child_in_another_process_group(self):
+        session = self.new()
+        directory, script = self.helper_script()
+        pid = self.spawn(session, script, "pgrp", directory)
+        self.assertEqual(os.getsid(pid), session.pid)
+        self.assertNotEqual(os.getpgid(pid), session.pid)
+        self.host.close(session.id)
+        self.assertTrue(wait_dead(pid, timeout=15.0))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux subreaper adoption")
+    def test_close_ends_an_adopted_child_that_began_its_own_session(self):
+        session = self.new()
+        directory, script = self.helper_script()
+        pid = self.spawn(session, script, "session", directory, orphan=True)
+        self.assertNotEqual(os.getsid(pid), session.pid)
+        # the sh that started it has exited, so the subreaper host adopted it
+        self.assertTrue(wait_for(lambda: os.getppid(pid) == os.getpid()),
+                        "the orphan was not adopted")
+        self.host.close(session.id)
+        self.assertTrue(wait_dead(pid, timeout=15.0))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS session process list")
+    def test_close_ends_the_session_but_not_a_session_of_its_own(self):
+        if not hasattr(os, "getsid") or not term._darwin_pids():
+            self.skipTest("no session process list on this platform")
+        session = self.new()
+        directory, script = self.helper_script()
+        pgrp_pid = self.spawn(session, script, "pgrp", directory)
+        own_pid = self.spawn(session, script, "session", directory)
+        self.assertEqual(os.getsid(pgrp_pid), session.pid)
+        self.assertNotEqual(os.getpgid(pgrp_pid), session.pid)
+        self.assertNotEqual(os.getsid(own_pid), session.pid)
+        self.host.close(session.id)
+        self.assertTrue(wait_dead(pgrp_pid, timeout=15.0))
+        time.sleep(term.KILL_GRACE + term.REAP_GRACE + 0.5)
+        self.assertTrue(alive(own_pid))          # outside the guarantee: untouched
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(own_pid, os.WNOHANG)      # and never waited for
 
     def test_session_limit(self):
         for _ in range(term.MAX_SESSIONS):

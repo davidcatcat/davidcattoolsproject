@@ -51,6 +51,8 @@ MAX_SESSIONS = 16
 TITLE_MAX = 40
 FRAME_MAX = 4 << 20                  # upper bound for one frame either way
 REQUEST_MAX = 4096
+KILL_GRACE = 3.0                     # SIGHUP, then SIGKILL for anything left
+REAP_GRACE = 1.0                     # bound on reaping after SIGKILL
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +130,205 @@ def _title(value, default: str) -> str:
     return text[:TITLE_MAX] or default
 
 
+# ---------------------------------------------------------------------------
+# Ending a terminal: signal only what this host can prove is its own
+# ---------------------------------------------------------------------------
+
+_SUBREAPER = False
+_SHELLS: set[int] = set()
+_SHELLS_LOCK = threading.Lock()
+
+
+def _enable_subreaper() -> bool:
+    """Linux: adopt orphaned descendants so close can end them too.
+
+    The forkpty child starts a new session, so a descendant that calls setsid
+    leaves it. With this process as a child subreaper such an orphan is
+    reparented here rather than to init, which makes it a process the host can
+    prove is its own."""
+    global _SUBREAPER
+    if _SUBREAPER:
+        return True
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl = libc.prctl
+        prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+        prctl.restype = ctypes.c_int
+        if prctl(36, 1, 0, 0, 0) != 0:   # PR_SET_CHILD_SUBREAPER
+            return False
+    except Exception:
+        return False
+    _SUBREAPER = True
+    return True
+
+
+def _register_shell(pid: int) -> None:
+    with _SHELLS_LOCK:
+        _SHELLS.add(pid)
+
+
+def _forget_shell(pid: int) -> None:
+    with _SHELLS_LOCK:
+        _SHELLS.discard(pid)
+
+
+def _linux_processes() -> dict[int, tuple[int, int, int]]:
+    """pid -> (ppid, pgrp, session) from /proc; unreadable processes omitted."""
+    out: dict[int, tuple[int, int, int]] = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return out
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as handle:
+                data = handle.read()
+            tail = data[data.rindex(b")") + 2:].split()
+            ppid, pgrp, session = int(tail[1]), int(tail[2]), int(tail[3])
+        except (OSError, ValueError, IndexError):
+            continue
+        out[pid] = (ppid, pgrp, session)
+    return out
+
+
+def _darwin_pids() -> list[int]:
+    """Every process id, from libproc's proc_listallpids()."""
+    try:
+        import ctypes
+        import ctypes.util
+        libproc = ctypes.CDLL(ctypes.util.find_library("proc") or "/usr/lib/libproc.dylib")
+        listpids = libproc.proc_listallpids
+        listpids.restype = ctypes.c_int
+        listpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        count = listpids(None, 0)
+        if count <= 0:
+            return []
+        buffer = (ctypes.c_int * count)()
+        used = listpids(buffer, ctypes.sizeof(buffer))
+        if used <= 0:
+            return []
+        if used > count:            # some SDKs answer in bytes
+            used //= ctypes.sizeof(ctypes.c_int)
+        return [buffer[i] for i in range(min(used, count)) if buffer[i] > 0]
+    except Exception:
+        return []
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _descendants(roots, children: dict[int, list[int]]) -> set[int]:
+    found: set[int] = set()
+    stack = list(roots)
+    while stack:
+        for child in children.get(stack.pop(), ()):
+            if child not in found:
+                found.add(child)
+                stack.append(child)
+    return found
+
+
+def _target_pids(session_pid: int) -> set[int]:
+    """Pids that can be proven to belong to the terminal whose session is
+    ``session_pid``.
+
+    Linux: the session, the shell's descendants (a child that moved to another
+    process group, or began its own session, is still a descendant), and, when
+    the subreaper is on, the orphans this host has adopted. macOS: every
+    process still in the terminal's session; a process that began a session of
+    its own is outside that guarantee and is neither signalled nor waited for.
+    """
+    targets = {session_pid}
+    if sys.platform.startswith("linux"):
+        table = _linux_processes()
+        children: dict[int, list[int]] = {}
+        for pid, (ppid, _pgrp, _sid) in table.items():
+            children.setdefault(ppid, []).append(pid)
+        targets |= {pid for pid, (_ppid, _pgrp, sid) in table.items() if sid == session_pid}
+        targets |= _descendants({session_pid}, children)
+        if _SUBREAPER:
+            with _SHELLS_LOCK:
+                live_shells = set(_SHELLS)
+            adopted = [pid for pid, (ppid, _pgrp, _sid) in table.items()
+                       if ppid == os.getpid() and pid not in live_shells]
+            targets |= set(adopted)
+            targets |= _descendants(adopted, children)
+        targets.discard(os.getpid())
+        targets.discard(1)
+        return {pid for pid in targets
+                if pid in table or (not table and pid == session_pid)}
+    if sys.platform == "darwin":
+        for pid in _darwin_pids():
+            if pid in (1, os.getpid()):
+                continue
+            try:
+                if os.getsid(pid) == session_pid:
+                    targets.add(pid)
+            except (ProcessLookupError, PermissionError, OSError):
+                continue
+        return targets
+    return targets
+
+
+def _signal_pids(pids, sig: int) -> set[int]:
+    """Signal the given pids; return those the signal reached."""
+    signalled: set[int] = set()
+    for pid in pids:
+        if pid in (1, os.getpid()):
+            continue
+        try:
+            os.kill(pid, sig)
+            signalled.add(pid)
+        except OSError:
+            pass
+    return signalled
+
+
+def _signal_targets(session_pid: int, sig: int) -> set[int]:
+    """Signal every process proven to belong to the terminal; return them."""
+    signalled = _signal_pids(_target_pids(session_pid), sig)
+    # The shell's own process group was created by forkpty and its leader is
+    # the session id, so its members are provably ours too.
+    try:
+        os.killpg(session_pid, sig)
+        signalled.add(session_pid)
+    except OSError:
+        pass
+    return signalled
+
+
+def _reap(signalled: set[int], session_pid: int) -> set[int]:
+    """Non-blocking reap of adopted children; return the pids still alive."""
+    alive: set[int] = set()
+    for pid in signalled:
+        if pid in (session_pid, os.getpid()):
+            continue
+        try:
+            done, _status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            done = 0
+        except OSError:
+            continue
+        if done == 0 and _pid_exists(pid):
+            alive.add(pid)
+    return alive
+
+
 class Session:
     def __init__(self, title: str, cols: int = 80, rows: int = 24, argv=None, env=None,
                  cwd: str | None = None):
@@ -139,12 +340,14 @@ class Session:
         self.clients: set = set()
         self.attached = False
         self.alive = True
+        self._closing = False
         self.exit_code = None
         shell = login_shell()
         argv = argv or ["-" + os.path.basename(shell)]
         program = shell if argv[0].startswith("-") else argv[0]
         env = env if env is not None else clean_env()
         cwd = cwd or env.get("HOME") or "/"
+        _enable_subreaper()
         pid, fd = os.forkpty()
         if pid == 0:     # child: the shell
             try:
@@ -156,6 +359,7 @@ class Session:
             finally:
                 os._exit(127)
         self.pid, self.fd = pid, fd
+        _register_shell(pid)
         self.resize(cols, rows)
         threading.Thread(target=self._pump, name=f"term-{self.id}", daemon=True).start()
 
@@ -200,6 +404,7 @@ class Session:
             self.exit_code = os.waitstatus_to_exitcode(status)
         except ChildProcessError:
             pass
+        _forget_shell(self.pid)
         with self.lock:
             self.alive = False
             clients = list(self.clients)
@@ -228,19 +433,49 @@ class Session:
             return not self.clients
 
     def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        # Signal only processes this host can prove are its own. The targets
+        # are fixed now, so a later timer can never reach a process that was
+        # not already part of this terminal. The wait is bounded: SIGHUP now,
+        # SIGKILL from a timer after KILL_GRACE.
+        targets = _target_pids(self.pid)
+        if not self.alive:
+            targets.discard(self.pid)      # a reaped shell's pid may be reused
+        _signal_pids(targets, signal.SIGHUP)
         if self.alive:
             try:
                 os.killpg(self.pid, signal.SIGHUP)
             except OSError:
                 pass
-            threading.Timer(3.0, self._kill).start()
+        timer = threading.Timer(KILL_GRACE, self._kill, args=(targets,))
+        timer.daemon = True
+        timer.start()
 
-    def _kill(self) -> None:
+    def _kill(self, targets=None) -> None:
+        if targets is None:
+            targets = _target_pids(self.pid)
+        # Re-check against the current process table: a target that is no
+        # longer part of this terminal is not signalled, and a reaped shell's
+        # pid (which could now belong to another process) is never reused.
+        try:
+            current = _target_pids(self.pid)
+        except OSError:
+            current = set(targets)
+        if not self.alive:
+            current.discard(self.pid)
+        remaining = _signal_pids(current & set(targets), signal.SIGKILL)
         if self.alive:
             try:
                 os.killpg(self.pid, signal.SIGKILL)
             except OSError:
                 pass
+        deadline = time.monotonic() + REAP_GRACE
+        while remaining and time.monotonic() < deadline:
+            remaining = _reap(remaining, self.pid)
+            if remaining:
+                time.sleep(0.05)
 
     def info(self) -> dict:
         return {"id": self.id, "title": self.title, "created": self.created,
