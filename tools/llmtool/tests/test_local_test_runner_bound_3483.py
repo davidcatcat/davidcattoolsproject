@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from llmtool import task_completion
-from llmtool import task_completion_part5 as part5
+from llmtool import local_test_bound as bound
 from llmtool.errors import LLMToolError
 
 LINUX = sys.platform.startswith('linux')
@@ -98,7 +98,7 @@ class LocalTestRunnerBoundTests(unittest.TestCase):
         started = time.monotonic()
         with patch.object(task_completion, '_TEST_TIMEOUT', timeout), \
                 patch.object(task_completion, '_TEST_TOTAL_TIMEOUT', 10 * timeout), \
-                patch.object(part5, '_EXIT_DRAIN_SECONDS', drain):
+                patch.object(bound,'_EXIT_DRAIN_SECONDS', drain):
             with self.assertRaises(LLMToolError) as caught:
                 task_completion._run_registered_tests(
                     self.root, 'a' * 40, [(name, 'direct')], home=self.home)
@@ -107,7 +107,7 @@ class LocalTestRunnerBoundTests(unittest.TestCase):
 
     def _outer_bound(self, timeout=TIMEOUT):
         # Per-module bound plus the stated cleanup bounds, plus slack.
-        return timeout + part5._CLEANUP_SECONDS + part5._REAP_SECONDS + 2
+        return timeout + bound._CLEANUP_SECONDS + bound._REAP_SECONDS + 2
 
     def test_a_timed_out_module_returns_the_timeout_result_within_the_bound(self):
         elapsed = self._run('running.py')
@@ -164,56 +164,56 @@ class LocalTestRunnerBoundTests(unittest.TestCase):
         self.assertEqual(evidence[0]['exit_code'], 0)
 
     def test_the_runner_restores_the_adoption_flag_it_changed(self):
-        before = part5._adopt_orphans(False)
+        before = bound._adopt_orphans(False)
         if before is None:
             self.skipTest('no child-subreaper flag on this platform')
-        self.addCleanup(part5._adopt_orphans, before)
+        self.addCleanup(bound._adopt_orphans, before)
         with patch.object(task_completion, '_TEST_TIMEOUT', 30), \
                 patch.object(task_completion, '_TEST_TOTAL_TIMEOUT', 60):
             task_completion._run_registered_tests(
                 self.root, 'a' * 40, [('quiet.py', 'direct')], home=self.home)
         # Reading the flag back returns the value now in force: still off.
-        self.assertFalse(part5._adopt_orphans(False))
+        self.assertFalse(bound._adopt_orphans(False))
 
 
 class RunnerHelperTests(unittest.TestCase):
     def test_stat_parsing_counts_from_the_last_closing_parenthesis(self):
         fields = ['S', '45'] + ['0'] * 17 + ['987654']
         data = ('123 (odd ) name) ' + ' '.join(fields) + ' 0 0\n').encode()
-        self.assertEqual(part5._parse_proc_stat(data), (45, 987654, 'S'))
+        self.assertEqual(bound._parse_proc_stat(data), (45, 987654, 'S'))
 
     def test_stat_parsing_refuses_a_malformed_row(self):
         for data in (b'', b'no parenthesis', b'1 (x) S 2'):
             with self.subTest(data=data):
-                self.assertIsNone(part5._parse_proc_stat(data))
+                self.assertIsNone(bound._parse_proc_stat(data))
 
     def test_a_pid_whose_start_time_changed_is_not_signalled(self):
-        with patch.object(part5, '_proc_stat', return_value=(1, 5, 'S')), \
-                patch.object(part5.os, 'kill') as kill:
-            part5._kill_if_same(424242, 6)
+        with patch.object(bound,'_proc_stat', return_value=(1, 5, 'S')), \
+                patch.object(bound.os, 'kill') as kill:
+            bound._kill_if_same(424242, 6)
             kill.assert_not_called()
-            part5._kill_if_same(424242, 5)
+            bound._kill_if_same(424242, 5)
             kill.assert_called_once_with(424242, signal.SIGKILL)
 
     def test_a_gone_pid_is_not_signalled(self):
-        with patch.object(part5, '_proc_stat', return_value=None), \
-                patch.object(part5.os, 'kill') as kill:
-            part5._kill_if_same(424242, 5)
+        with patch.object(bound,'_proc_stat', return_value=None), \
+                patch.object(bound.os, 'kill') as kill:
+            bound._kill_if_same(424242, 5)
             kill.assert_not_called()
 
     def test_the_runner_and_init_are_never_signalled(self):
         for pid in (os.getpid(), 1, 0):
-            with patch.object(part5, '_proc_stat', return_value=(1, 5, 'S')), \
-                    patch.object(part5.os, 'kill') as kill:
-                part5._kill_if_same(pid, 5)
+            with patch.object(bound,'_proc_stat', return_value=(1, 5, 'S')), \
+                    patch.object(bound.os, 'kill') as kill:
+                bound._kill_if_same(pid, 5)
                 kill.assert_not_called()
 
     def test_every_wait_has_a_finite_stated_bound(self):
         for name in ('_EXIT_DRAIN_SECONDS', '_REAP_SECONDS', '_CLEANUP_SECONDS'):
-            value = getattr(part5, name)
+            value = getattr(bound, name)
             self.assertGreater(value, 0, name)
             self.assertLessEqual(value, 60, name)
-        self.assertGreaterEqual(part5._CLEANUP_PASSES, 1)
+        self.assertGreaterEqual(bound._CLEANUP_PASSES, 1)
 
 
 if __name__ == '__main__':
