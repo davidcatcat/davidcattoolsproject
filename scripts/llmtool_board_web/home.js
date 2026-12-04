@@ -155,13 +155,13 @@
   function level(node, word) { node.className = "num" + (word ? " " + word : ""); }
   function drawWall(d, days) {
     var h = d.host || {};
-    var known = typeof h.load === "number", cores = h.cores > 0 ? h.cores : 0;
+    var known = isNum(h.load), cores = isNum(h.cores) && h.cores > 0 ? h.cores : 0;
     ui.load.textContent = known ? h.load.toFixed(1) : UNKNOWN;
     ui.loadSub.textContent = cores ? cores + " 核" : UNKNOWN;
     level(ui.load, !known ? "dim" : cores && h.load > cores * 2 ? "" : cores && h.load > cores ? "warn" : "fine");
-    known = typeof h.disk === "number";
+    known = isNum(h.disk);
     ui.disk.textContent = known ? h.disk + "%" : UNKNOWN;
-    ui.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : UNKNOWN;
+    ui.diskSub.textContent = isNum(h.free_gb) ? "剩 " + h.free_gb + " GB" : UNKNOWN;
     level(ui.disk, !known ? "dim" : h.disk >= 90 ? "" : "fine");
     var now = new Date();
     ui.clock.textContent = two(now.getHours()) + ":" + two(now.getMinutes());
@@ -169,8 +169,8 @@
     var y = days.length > 1 ? days[days.length - 2] : null;
     var parts = [];
     parts.push(y ? "昨天合併 " + y.merged + " 個 PR、關掉 " + y.closed + " 張 Issue" : "GitHub 每日統計 " + UNKNOWN);
-    if (typeof d.issues_open === "number") parts.push("開著的 Issue 剩 " + d.issues_open + " 張");
-    var blocked = typeof d.counts.blocked === "number" ? d.counts.blocked : null;
+    if (isNum(d.issues_open)) parts.push("開著的 Issue 剩 " + d.issues_open + " 張");
+    var blocked = isNum(d.counts.blocked) ? d.counts.blocked : null;
     var text = parts.join("，") + "；" + (blocked === null ? "阻塞 " + UNKNOWN : blocked ? "有 " + blocked + " 件阻塞" : "沒有阻塞") + "。";
     if (ui.motto.textContent !== text) ui.motto.textContent = text;
   }
@@ -180,7 +180,7 @@
     setBig("issues", d.issues_open, "", y ? "昨天新開 " + y.opened + "、關掉 " + y.closed : "");
     setBig("prs", d.stats ? d.stats.open_prs : null, "", "GitHub 上還沒合併的");
     setBig("done", d.counts.done, "", "最近 " + d.done_hours + " 小時，白板的「已完成」");
-    setBig("blocked", d.counts.blocked, d.counts.blocked ? "bad" : "fine", typeof d.counts.blocked !== "number" ? UNKNOWN : d.counts.blocked ? "要 PM 處理" : "沒有卡住的工作");
+    setBig("blocked", d.counts.blocked, d.counts.blocked ? "bad" : "fine", !isNum(d.counts.blocked) ? UNKNOWN : d.counts.blocked ? "要 PM 處理" : "沒有卡住的工作");
     setBig("external", d.counts.external, "", "等 CI、EC2 或額度");
   }
   // One row per Issue that has Tasks on the board: finished Tasks out of all of
@@ -266,9 +266,9 @@
     var held = d.cards.filter(function (c) { return c.column === "external" && c.stuck; });
     if (held.length) pins.push(["warn", "▲", held.length + " 張等外部超過 30 分：" + held.slice(0, 3).map(label).join("、")]);
     var h = d.host || {};
-    if (typeof h.disk === "number" && h.disk >= 90)
-      pins.push(["bad", "!", "硬碟已用 " + h.disk + "%，" + (typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : "剩 " + UNKNOWN)]);
-    if (typeof h.load === "number" && h.cores > 0 && h.load > h.cores * 2) pins.push(["warn", "▲", "Mac 負載 " + h.load.toFixed(1) + "，超過核心數的兩倍"]);
+    if (isNum(h.disk) && h.disk >= 90)
+      pins.push(["bad", "!", "硬碟已用 " + h.disk + "%，" + (isNum(h.free_gb) ? "剩 " + h.free_gb + " GB" : "剩 " + UNKNOWN)]);
+    if (isNum(h.load) && isNum(h.cores) && h.cores > 0 && h.load > h.cores * 2) pins.push(["warn", "▲", "Mac 負載 " + h.load.toFixed(1) + "，超過核心數的兩倍"]);
     var ready = d.cards.filter(function (c) { return c.ready; });
     if (ready.length) pins.push(["good", "✓", ready.length + " 張可合併：" + ready.slice(0, 3).map(label).join("、")]);
     (d.problems || []).slice(0, 2).forEach(function (p) { pins.push(["warn", "▲", p]); });
@@ -336,12 +336,19 @@
   function validCard(c) {
     return isObj(c) && typeof c.id === "string" && !!c.id &&
       typeof c.column === "string" && !!c.column &&
+      (c.short == null || typeof c.short === "string") &&
+      (c.pr == null || isNum(c.pr)) &&
+      (c.issue == null || isNum(c.issue)) &&
+      (c.last == null || isNum(c.last)) &&
+      (c.waiting_seconds == null || isNum(c.waiting_seconds)) &&
       (c.review_by == null || typeof c.review_by === "string") &&
       (c.wait == null || typeof c.wait === "string") &&
       (c.route == null || typeof c.route === "string");
   }
   function validBoard(d) {
     if (!isObj(d) || !isNum(d.now) || !isNum(d.done_hours) || !isObj(d.counts) ||
+        !isNum(d.counts.done) || !isNum(d.counts.blocked) || !isNum(d.counts.external) ||
+        (d.issues_open != null && !isNum(d.issues_open)) ||
         !Array.isArray(d.problems) || !d.problems.every(function (p) { return typeof p === "string"; }) ||
         !Array.isArray(d.cards) || !d.cards.every(validCard)) return false;
     if (d.pm != null && (!isObj(d.pm) ||

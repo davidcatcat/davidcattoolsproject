@@ -136,7 +136,8 @@
   function ciText(ci) {
     if (!ci) return "沒有開啟中的 PR，或尚未讀到";
     return Object.keys(ci).map(function (k) {
-      return (CI_LABEL[k] || k) + " " + (CI_WORD[ci[k]] || ci[k]);
+      var val = ci[k] || "UNKNOWN";
+      return (CI_LABEL[k] || k) + " " + (CI_WORD[val] || val);
     }).join("、");
   }
   function ciFailed(ci) {
@@ -404,14 +405,16 @@
   function issueOptions(list, current) {
     var by = {};
     list.forEach(function (c) {
-      if (typeof c.issue !== "number" || c.kind === "issue" || c.column === "done") return;
+      if (!isNum(c.issue) || c.kind === "issue" || c.column === "done") return;
       var e = by[c.issue] || (by[c.issue] = { n: 0, title: "" });
       e.n += 1;
-      if (!e.title) e.title = (c.title || "").replace(/^#\d+\s*[:：]?\s*/, "");
+      var cleaned = (c.title || "").replace(/^#\d+\s*[:：]?\s*/, "");
+      if (!e.title || e.title === "UNKNOWN") e.title = cleaned || "UNKNOWN";
     });
     if (current && !by[current]) by[current] = { n: 0, title: "（已無進行中的卡）" };
     return Object.keys(by).map(Number).sort(function (a, b) { return b - a; }).map(function (n) {
-      var e = by[n], t = e.title.length > 34 ? e.title.slice(0, 34) + "…" : e.title;
+      var e = by[n], titleText = e.title || "UNKNOWN";
+      var t = titleText.length > 34 ? titleText.slice(0, 34) + "…" : titleText;
       return [String(n), "#" + n + (e.n ? "（" + e.n + " 張）" : "") + " " + t];
     });
   }
@@ -520,7 +523,7 @@
   function isNum(v) { return typeof v === "number" && isFinite(v); }
   function validColumns(list) {
     return Array.isArray(list) && list.length > 0 && list.every(function (c) {
-      return isObj(c) && typeof c.key === "string" && c.key && typeof c.title === "string";
+      return isObj(c) && typeof c.key === "string" && !!c.key && typeof c.title === "string" && !!c.title;
     });
   }
   function validCard(c) {
@@ -529,12 +532,17 @@
       (c.title == null || typeof c.title === "string") &&
       (c.route == null || typeof c.route === "string") &&
       (c.project == null || typeof c.project === "string") &&
+      (c.issue == null || isNum(c.issue)) &&
+      (c.pr == null || isNum(c.pr)) &&
       (c.ci == null || isObj(c.ci)) &&
       (c.events == null || (Array.isArray(c.events) && c.events.every(isObj)));
   }
   function validBoard(d) {
     return isObj(d) && isNum(d.now) && isNum(d.active_hours) && isNum(d.done_hours) &&
       validColumns(d.columns) && isObj(d.counts) &&
+      isNum(d.counts.ended) && isNum(d.counts.hidden_old) && isNum(d.counts.pr_closed) &&
+      (d.counts.stale_queued == null || isNum(d.counts.stale_queued)) &&
+      (d.counts.issues_unlisted == null || isNum(d.counts.issues_unlisted)) &&
       Array.isArray(d.problems) && d.problems.every(function (p) { return typeof p === "string"; }) &&
       Array.isArray(d.cards) && d.cards.every(validCard);
   }
@@ -568,9 +576,9 @@
       foot.textContent = "資料來源：llmtool TaskStore 真實紀錄＋本機程序表（唯讀）。顯示 " +
         d.active_hours + " 小時內有活動的工作、" + d.done_hours + " 小時內合併到 main 的工作；" +
         "結案、放棄或已拆分的 " + ended + " 件不顯示；" +
-        (d.counts.stale_queued ? "建立超過 24 小時仍未派工的 " + d.counts.stale_queued + " 件不顯示；" : "") +
+        (isNum(d.counts.stale_queued) && d.counts.stale_queued > 0 ? "建立超過 24 小時仍未派工的 " + d.counts.stale_queued + " 件不顯示；" : "") +
         "PR 已關閉、等 llmtool 結案的 " + prClosed + " 件不顯示；" +
-        (d.counts.issues_unlisted ? "另有 " + d.counts.issues_unlisted + " 張較舊 Issue 未列出；" : "") +
+        (isNum(d.counts.issues_unlisted) && d.counts.issues_unlisted > 0 ? "另有 " + d.counts.issues_unlisted + " 張較舊 Issue 未列出；" : "") +
         "較舊未結案 " + hiddenOld + " 件未顯示。";
     }).catch(function () {
       if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }
