@@ -65,7 +65,14 @@ def validate_field(value, spec: dict, unknown_marker: str = "UNKNOWN") -> str | 
     return f"got {type(value).__name__}, expected {spec.get('shapes')}"
 
 
-def validate_section(obj: dict, section_spec: dict, unknown_marker: str, path: str) -> list[str]:
+def validate_section(
+    obj: dict,
+    section_spec: dict,
+    unknown_marker: str,
+    path: str,
+    *,
+    is_loading: bool = False,
+) -> list[str]:
     errors = []
     if type(obj) is not dict:
         return [f"{path}: expected object, got {type(obj).__name__}"]
@@ -74,7 +81,10 @@ def validate_section(obj: dict, section_spec: dict, unknown_marker: str, path: s
             errors.append(f"{path}.{key}: unexpected field not in board_fields.json")
     for key, spec in section_spec.items():
         if key not in obj:
-            if not spec.get("optional"):
+            required = not spec.get("optional") or (
+                not is_loading and spec.get("required_when_loaded")
+            )
+            if required:
                 errors.append(f"{path}.{key}: missing required field")
             continue
         err = validate_field(obj[key], spec, unknown_marker)
@@ -86,7 +96,14 @@ def validate_section(obj: dict, section_spec: dict, unknown_marker: str, path: s
 def validate_payload(payload: dict, table: dict) -> list[str]:
     sections = table["sections"]
     unknown_marker = table["unknown_marker"]
-    errors = validate_section(payload, sections["top_level"], unknown_marker, "top_level")
+    is_loading = type(payload) is dict and payload.get("loading") is True
+    errors = validate_section(
+        payload,
+        sections["top_level"],
+        unknown_marker,
+        "top_level",
+        is_loading=is_loading,
+    )
     for idx, card in enumerate(payload.get("cards") or []):
         errors.extend(validate_section(card, sections["card"], unknown_marker, f"cards[{idx}]"))
         if type(card) is dict:
@@ -227,6 +244,18 @@ def _build_real_payload(tmp_dir: str) -> dict:
 
 
 class BoardFieldsTests(unittest.TestCase):
+    def test_loading_payload_matches_table(self):
+        table = _load_table()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            b = board.Board(board.TaskScan(tmp_dir))
+            payload = json.loads(b.get_bytes())
+        self.assertIs(payload.get("loading"), True)
+        self.assertEqual(payload.get("cards"), [])
+        self.assertEqual(validate_payload(payload, table), [])
+        without_loading = copy.deepcopy(payload)
+        without_loading.pop("loading")
+        self.assertTrue(validate_payload(without_loading, table))
+
     def test_server_payload_matches_table(self):
         table = _load_table()
         with tempfile.TemporaryDirectory() as tmp_dir:

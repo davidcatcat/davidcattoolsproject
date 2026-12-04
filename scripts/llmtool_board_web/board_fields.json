@@ -17,27 +17,37 @@
       "generated_at": {
         "shapes": ["string"],
         "nullable": false,
-        "unknown": false
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
       },
       "now": {
         "shapes": ["number"],
         "nullable": false,
-        "unknown": false
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
       },
       "interval": {
         "shapes": ["number"],
         "nullable": false,
-        "unknown": false
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
       },
       "active_hours": {
         "shapes": ["number"],
         "nullable": false,
-        "unknown": false
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
       },
       "done_hours": {
         "shapes": ["number"],
         "nullable": false,
-        "unknown": false
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
       },
       "columns": {
         "shapes": ["array"],
@@ -47,32 +57,44 @@
       "counts": {
         "shapes": ["object"],
         "nullable": false,
-        "unknown": false
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
       },
       "problems": {
         "shapes": ["array"],
         "nullable": false,
-        "unknown": false
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
       },
       "pm": {
         "shapes": ["object"],
         "nullable": false,
-        "unknown": false
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
       },
       "host": {
         "shapes": ["object"],
         "nullable": false,
-        "unknown": false
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
       },
       "stats": {
         "shapes": ["object"],
         "nullable": true,
-        "unknown": false
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
       },
       "issues_open": {
         "shapes": ["integer"],
         "nullable": true,
-        "unknown": false
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
       },
       "cards": {
         "shapes": ["array"],
