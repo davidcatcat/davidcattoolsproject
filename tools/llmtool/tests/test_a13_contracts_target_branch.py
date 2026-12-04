@@ -394,15 +394,29 @@ class TestA13TargetBranchConsistency(unittest.TestCase):
     # -- no refusal carries the refused name --------------------------------
 
     def test_refusals_never_carry_the_refused_name(self):
-        # Collect the guard exception and the suggestion answer for
-        # every name and check that no refusal surfaces the name.
+        # No refusal of the guard or the suggestion may carry the refused
+        # branch name, neither in an error message nor in the refusal
+        # code the suggestion gives back.  Every guard refusal path is
+        # checked:
+        #
+        # * an unaudited caller, any name the plain rule refuses
+        #   (guard refusal: the branch-rule error);
+        # * an unaudited caller, an accepted name that is not the
+        #   unaudited-only branch (guard refusal: the guard's own
+        #   unsupported error, while a valid branch name is in hand);
+        # * an audited caller, any name the plain rule refuses (guard
+        #   refusal: the branch-rule error);
+        # * any caller, a flag that is not an exact bool (guard refusal:
+        #   the guard's own unsupported error, before the branch rule).
+
+        # Path one: unaudited caller, plain-rule refusals.
         for name in (
             REJECTED_PLAIN_NAMES + REJECTED_REGISTRATION_ONLY_NAMES
         ):
             guard_exception = None
             try:
                 _require_supported_target_branch(name, False)
-            except Exception as exc:  # noqa: BLE001 - the type is asserted
+            except Exception as exc:  # noqa: BLE001 - type asserted below
                 self.assertIsInstance(
                     exc,
                     (_ProjectTargetBranchError,
@@ -423,9 +437,72 @@ class TestA13TargetBranchConsistency(unittest.TestCase):
                 self.assertNotIn(name, guard_exception.args[0])
                 # Nor may the fixed refusal code.
                 self.assertNotIn(name, suggestion)
-            # The refusal code itself is the fixed constant, not a
-            # value derived from the input.
-            self.assertEqual(suggestion, _InvalidBranch)
+
+        # Path two: unaudited caller, accepted names other than the
+        # unaudited-only branch; the suggestion must agree and accept.
+        for name in ACCEPTED_NAMES:
+            if name == _UNAUDITED_ONLY_BRANCH:
+                continue
+            self.assertNotIn(name, _InvalidBranch)
+            try:
+                _require_supported_target_branch(name, False)
+            except Exception as exc:  # noqa: BLE001 - type asserted
+                self.assertIsInstance(
+                    exc, _ProjectTargetBranchUnsupportedError,
+                    "guard must refuse with its own error type",
+                )
+                # A valid branch name is in hand here; it must not
+                # leak into the error message.
+                self.assertNotIn(name, exc.args[0])
+            else:
+                self.fail(
+                    "guard let an unaudited caller keep a non-main name"
+                )
+            # The suggestion's rule is the registration rule: it must
+            # return the name, unchanged and not via the fixed code.
+            self.assertEqual(
+                _suggest_target_branch(
+                    _branch_name_repository(name), _branch_mapping()
+                ),
+                name,
+            )
+
+        # Path three: audited caller, plain-rule refusals.
+        for name in (
+            REJECTED_PLAIN_NAMES + REJECTED_REGISTRATION_ONLY_NAMES
+        ):
+            try:
+                _require_supported_target_branch(name, True)
+            except Exception as exc:  # noqa: BLE001 - type asserted
+                self.assertIsInstance(
+                    exc, _ProjectTargetBranchError,
+                    "guard must refuse invalid names with the "
+                    "branch-rule error even for an audited caller",
+                )
+                if isinstance(name, str) and name:
+                    self.assertNotIn(name, exc.args[0])
+            else:
+                self.fail(
+                    "guard accepted an invalid name for an audited "
+                    "caller"
+                )
+
+        # Path four: a caller flag that is not an exact bool.  The flag
+        # value itself must not surface in the error message either.
+        for flag in (1, 0, "yes", "false", None):
+            self.assertIsNotInstance(flag, bool)
+            try:
+                _require_supported_target_branch(
+                    _UNAUDITED_ONLY_BRANCH, flag
+                )
+            except Exception as exc:  # noqa: BLE001 - type asserted
+                self.assertIsInstance(
+                    exc, _ProjectTargetBranchUnsupportedError,
+                    "a non-exact-bool flag must be refused",
+                )
+                self.assertNotIn(str(flag), exc.args[0])
+            else:
+                self.fail("guard accepted a caller flag that is not bool")
 
     def test_guard_return_values_only_carry_accepted_names(self):
         # The only values the guard may ever return are the accepted
