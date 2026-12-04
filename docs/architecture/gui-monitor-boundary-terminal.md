@@ -1,0 +1,361 @@
+# GUI monitor boundary record: Terminal page
+
+Issue #3447. This record describes the GUI Terminal page, its routes in the board server and the terminal host, so that a formal Reviewer can check the code against it. It is a description, not an approval and not a test result.
+
+- **Source commit:** `0119b39760055029d428b4e76aa9d4b450da773a` (merged `main`).
+- **Files described:**
+  - `scripts/llmtool_term.py` (the terminal host);
+  - `scripts/llmtool_board_term.py` (the Terminal routes and the WebSocket bridge);
+  - `scripts/llmtool_board.py` (examined for `STATIC`, `VENDOR`, `_static`, `BoardRequestHandler`, `TOKEN_FILE`, `TOKEN_SHAPE`, `board_token`, `make_board_server`, `main`);
+  - `scripts/llmtool_monitor.py` (examined only for `StateRequestHandler._check_host`, `StateRequestHandler._send_reply`, `StateRequestHandler.do_GET`, `do_HEAD`, `do_PUT`, `do_PATCH`, `do_DELETE`, `do_OPTIONS` and `StateServer.__init__`);
+  - `scripts/llmtool_board_web/terminal.html`, `terminal.js`, `terminal.css`;
+  - `scripts/llmtool_board_web/vendor/README.txt`;
+  - `scripts/test_llmtool_term.py`, `scripts/test_llmtool_board.py` (read for the test names given here).
+- **Method:** written by reading the files; no test was run, no server was started. Test names are pointers to where a behaviour is exercised. That they pass is not claimed.
+- **Outside this record, not examined:** the contents of the four vendored files and `vendor/LICENSES.txt`; `board.css`; the other functions of `scripts/llmtool_monitor.py`; the Python standard library; what the operating system and the login shell do. The board server as a whole is described in [gui-monitor-boundary-board.md](gui-monitor-boundary-board.md); this record repeats only what the Terminal page rests on.
+- This record does not claim to be complete. It states what was read.
+
+## 1. Processes: what starts, as which user, with which environment
+
+### 1.1 Board server
+
+- `llmtool_board.py` `main` builds the HTTP server with `make_board_server`. `make_board_server` calls `monitor.StateServer(("127.0.0.1", port), BoardRequestHandler, ...)`.
+- `StateServer.__init__` raises `ValueError("SERVE_HOST_REFUSED")` for any address other than `127.0.0.1`. Test: `ServerTests.test_only_loopback_binds` in `scripts/test_llmtool_board.py`.
+- The process runs as the user who started it. `llmtool_board.py`, `llmtool_board_term.py` and `llmtool_term.py` contain no call that changes the user (none of `setuid`, `seteuid`, `sudo`, `su` appears in them; searched).
+- The board server keeps its own environment. Section 2 describes what it hands on.
+
+### 1.2 Terminal host
+
+- The host is started by `llmtool_term.py` `ensure_host`. `ensure_host` first tries `connect(state_dir, 1.0)`. If that succeeds it starts nothing.
+- Otherwise `ensure_host` calls `_private_dir(state_dir)` and then `subprocess.Popen([sys.executable, <absolute path of llmtool_term.py>, "serve", "--state-dir", state_dir], ...)` with `stdin`, `stdout` and `stderr` on `subprocess.DEVNULL`, `close_fds=True`, `start_new_session=True`, `env=clean_env()` and `cwd="/"`.
+- So the host runs as the same user as the board server, in its own session, with the environment of section 2.
+- `ensure_host` is reached from `llmtool_board_term.py` `_ask` (used by `list_sessions` and `post`) and from `websocket`. In each of these the route's caller checks of section 4 come first.
+- `serve` takes an exclusive, non-blocking `fcntl.flock` on `host.lock`. If another host holds it, `serve` returns 0. So one state directory has at most one serving host.
+- `serve` sets `signal.signal(signal.SIGHUP, signal.SIG_IGN)` in the host process.
+- `llmtool_term.py` has `Popen` only in `ensure_host`, and `os.forkpty` and `os.execve` only in `Session.__init__` (searched).
+
+### 1.3 Shell of one terminal
+
+`Session.__init__` runs once per terminal:
+
+- `login_shell` returns the account's `pw_shell` from `pwd.getpwuid(os.getuid())` when it is an absolute path that `os.access(..., os.X_OK)` accepts. Otherwise it returns `/bin/sh`.
+- The default `argv` is `["-" + os.path.basename(shell)]`, so the shell starts as a login shell. The program run is `shell`.
+- `env` is `clean_env()` unless the caller gives one. `cwd` is `env["HOME"]`, else `/`.
+- Under the lock `_SPAWN`, `os.forkpty()` makes the child and its pseudo-terminal. The child calls `os.chdir(cwd)` (errors ignored) and `os.execve(program, argv, env)`. If that fails it calls `os._exit(127)`.
+- In the parent, `os.set_inheritable(fd, False)` is called on the host's end of the pseudo-terminal, and `os.pipe()` makes the wake pipe that `Session.close` uses.
+- The shell runs as the same user as the host.
+- `Session.__init__` accepts `argv`, `env` and `cwd`, but no browser route can set them. `handle` calls `host.new(request.get("title"), _int(request.get("cols"), 80), _int(request.get("rows"), 24))` and nothing else. Only tests pass `argv`, `env` and `cwd` (`HostTests.new`, `SessionEndTests.new` in `scripts/test_llmtool_term.py`).
+- `Host.new` refuses more than `MAX_SESSIONS` (16) sessions with `TOO_MANY_SESSIONS`. Test: `HostTests.test_session_limit`.
+- Between `os.forkpty` and `os.execve` the child sets `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM`, `SIGPIPE`, `SIGXFSZ`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU` and `SIGCHLD` back to their defaults (`Session.__init__`; PR #3514). So the shell does not start with the hang-up signal ignored, although the host ignores it (`serve`). Other signal settings and the signal mask are handed on as they are. `SessionEndTests.test_the_hang_up_also_ends_programs_when_the_host_itself_ignores_hang_ups` closes a terminal while the test process ignores `SIGHUP`.
+
+## 2. Environment of the host and of each shell
+
+`llmtool_term.py` `clean_env` builds a new dictionary. It does not copy `os.environ`. `llmtool_term.py` contains no `os.environ` and no `getenv` (searched).
+
+| Variable | Value | Source in the code |
+| --- | --- | --- |
+| `HOME` | the account's `pw_dir` | `pwd.getpwuid(os.getuid())` in `clean_env` |
+| `USER`, `LOGNAME` | the account's `pw_name` | same |
+| `SHELL` | the result of `login_shell` | `clean_env` |
+| `PATH` | `/usr/bin:/bin:/usr/sbin:/sbin` | fixed text in `clean_env` |
+| `LANG` | `en_US.UTF-8` | fixed text |
+| `TERM` | `xterm-256color` | fixed text |
+| `COLORTERM` | `truecolor` | fixed text |
+| `TERM_PROGRAM` | `llmtool-gui` | fixed text |
+| `TMPDIR` | the result of `user_tmp`, only when it is not `None` | `clean_env`, `user_tmp` |
+
+`TMPDIR` is never taken from the environment:
+
+- `user_tmp` returns `None` when `sys.platform` is not `darwin`. `clean_env` then sets no `TMPDIR`.
+- On macOS, `user_tmp` asks the system with `os.confstr`, using the name `CS_DARWIN_USER_TEMP_DIR` from `os.confstr_names` (or the number 65537 when that name is missing).
+- `user_tmp` returns `None` when `os.confstr` or `os.stat` raises `OSError` or `ValueError`, when the path is empty, or when the path is not absolute.
+- `user_tmp` returns the path only when `stat.S_ISDIR` is true, `st_uid` equals `os.getuid()`, and `st_mode & 0o077` is zero. So the owner and the mode are checked.
+- Tests: `TerminalEnvironmentTests.test_the_temporary_directory_is_never_the_launchers` and `HostTests.test_clean_env_passes_nothing_from_the_caller` in `scripts/test_llmtool_term.py`.
+
+Where it is used:
+
+- `ensure_host` passes `env=clean_env()` to the host process.
+- `Session.__init__` uses `clean_env()` for the shell. This call runs in the host process, so `pwd` and `os.confstr` are asked again there.
+
+Three things a new shell gets from its parent that are not environment variables, all from `Session.__init__` and `ensure_host`:
+
+- the working directory (`cwd`, set by the code: `/` for the host, the home directory for the shell);
+- the file-creation mask (the code sets none for the shell; `serve` changes it only around the socket creation and restores it);
+- the signal settings (section 1.3).
+
+What the login shell's own start-up files add to the environment is outside this record, not examined.
+
+## 3. How a browser connection reaches a terminal
+
+### 3.1 Routes
+
+All routes are under the page access value: `/<access value>/<name>` or `/<access value>/vendor/<file>` (`BoardRequestHandler._route`).
+
+| Method | Name | What it does | Code |
+| --- | --- | --- | --- |
+| GET, HEAD | `terminal` | sends `terminal.html` with the policy from `page_csp` | `BoardRequestHandler._send_terminal_page`, `_send_page` |
+| GET, HEAD | `terminal.js`, `terminal.css` | sends the file | `STATIC`, `_static` |
+| GET, HEAD | `vendor/xterm.js`, `vendor/xterm.css`, `vendor/addon-fit.js`, `vendor/addon-unicode11.js` | sends the file | `VENDOR`, `_static` |
+| GET | `term-list` | asks the host for the session list | `llmtool_board_term.list_sessions` |
+| GET | `term-ws?id=&cols=&rows=` | WebSocket upgrade, then a byte bridge to one session | `llmtool_board_term.websocket` |
+| POST | `term-new`, `term-rename`, `term-close` | one host request `new`, `rename` or `close` | `BoardRequestHandler.do_POST`, `llmtool_board_term.post` |
+
+- A HEAD request for `term-list` or `term-ws` gets 404. `BoardRequestHandler._handle_get_or_head` reaches those branches only when `send_body` is true.
+- A POST to any other name gets 405 (`BoardRequestHandler.do_POST`). PUT, PATCH, DELETE and OPTIONS get 405 after the Host check (`StateRequestHandler.do_PUT`, `do_PATCH`, `do_DELETE`, `do_OPTIONS`).
+- `terminal.js` does not call `term-list` or `term-close`. It calls `term-new` (`newTab`), `term-rename` (`rename`) and opens `term-ws` (`connect`). `term-list` and `term-close` exist on the server and are used by tests.
+
+### 3.2 From the page to the shell
+
+1. `terminal.html` loads `vendor/xterm.css`, `board.css`, `terminal.css`, the three vendored scripts and `terminal.js`. All are relative URLs under the access value.
+2. `terminal.js` `newTab` sends `POST term-new` with `{cols, rows}` through `call`. `post` passes only the keys `id`, `title`, `cols`, `rows` to the host through `_ask`.
+3. `_ask` calls `term.ensure_host` and `term.request`. After an `OSError` or `ValueError` it calls both once more. So one POST can send the same host request twice.
+4. `terminal.js` `makeTab` builds the terminal view and calls `connect`. `connect` opens `ws://<location.host><page path>term-ws?id=<id>&cols=<cols>&rows=<rows>`.
+5. `llmtool_board_term.py` `websocket` runs the checks of section 4. It reads `id`, `cols`, `rows` from the query; a non-integer size becomes 80 by 24. It calls `term.ensure_host` and `term.connect`, sends one JSON line `{"op": "attach", "id", "cols", "rows"}` and reads one JSON line.
+6. If the host is unreachable the route answers 503. If the answer is not `ok` the route answers 404 `No such terminal`. Otherwise it sends the 101 answer with `Sec-WebSocket-Accept` from `accept_key`.
+7. After the upgrade, `websocket` copies both ways:
+   - a browser binary message becomes `term.frame(b"d", message)` to the host;
+   - a browser text message is parsed as JSON; only an object with `type` equal to `resize` and `cols` and `rows` of exact type `int` becomes `term.frame(b"r", "<cols> <rows>")`; any other text message is dropped;
+   - a host `b"d"` frame becomes a binary message to the browser (thread `host_to_page`);
+   - a host `b"x"` frame becomes the text message `{"type": "exit", "code": ...}`.
+8. In the host, `handle` with `op == "attach"` finds the session with `Host.get`, calls `Session.resize`, answers `{"ok": true}` and calls `_attached`.
+9. `_attached` wraps the socket in `Client`, calls `Session.attach` and loops on `read_frame`. A `b"d"` frame goes to `Session.write`. A `b"r"` frame goes to `Session.resize`. Other frame kinds are ignored.
+10. `Session._pump` reads the pseudo-terminal and sends `b"d"` frames to every attached `Client`. Output from before the first attach is kept in `Session.buffer`, at most `EARLY_BYTES` (64 KiB), and is sent once by `Session.attach`.
+
+Tests: `ServerTests.test_websocket_round_trip_and_origin`, `HostTests.test_early_output_reaches_the_page_and_the_session_ends_with_it`, and the class `WebSocketFrameTests` in `scripts/test_llmtool_term.py`.
+
+### 3.3 Host socket protocol
+
+- The host listens on a Unix stream socket (`_Server`, a `socketserver.UnixStreamServer` with `ThreadingMixIn`). It does not listen on TCP.
+- One connection carries one JSON line request, read by `read_line` up to `REQUEST_MAX` (4096 bytes), and one JSON line answer (`handle`).
+- The operations are `list`, `new`, `rename`, `close`, `attach`. Anything else gets `{"ok": false, "error": "BAD_REQUEST"}` (`handle`).
+- After a successful `attach` the same connection carries frames: one type byte, a 4-byte big-endian length, the payload (`frame`, `read_frame`). A frame longer than `FRAME_MAX` (4 MiB) raises `ValueError`.
+- `handle` does not check who connects. Access to the host is what the directory and socket modes of section 6 give.
+
+### 3.4 Limits on sizes
+
+- WebSocket: a client frame must be masked; a frame or message over `WS_MESSAGE_MAX` (1 MiB) raises `ValueError`, which ends the bridge (`WebSocket._frame`, `WebSocket.recv`).
+- POST body: `0 <= Content-Length <= BODY_MAX` (4096), else 400 (`post`).
+- Board side of a host answer: `term.request` reads one line up to 1 MiB.
+
+## 4. Caller check on every terminal route
+
+### 4.1 The checks
+
+- **Host header.** `StateRequestHandler._check_host` answers 403 unless the `Host` header, stripped and lower-cased, is `127.0.0.1:<port>` or `localhost:<port>`. `BoardRequestHandler.do_POST` and `BoardRequestHandler._handle_get_or_head` call it first. Test: `ServerTests.test_read_only_and_loopback_host` in `scripts/test_llmtool_board.py`.
+- **Access value.** `BoardRequestHandler._route` answers 404 unless the path has the form above and the second path piece equals `self.server.token` under `monitor.hmac.compare_digest`. For a four-piece path the third piece must be `vendor` and the fourth must be a key of `VENDOR`. Tests: `ServerTests.test_page_vendor_and_token` in `scripts/test_llmtool_term.py`, `ServerTests.test_page_and_files_need_the_token` in `scripts/test_llmtool_board.py`.
+- **Origin, strict form.** `llmtool_board_term.py` `same_origin` is true only when the `Origin` header, stripped and lower-cased, is `http://127.0.0.1:<port>` or `http://localhost:<port>`. A missing `Origin` is false.
+- **Origin, GET form.** `llmtool_board_term.py` `_same_origin_get`:
+  - a non-empty `Sec-Fetch-Site` other than `same-origin` is refused;
+  - if an `Origin` header is present (even empty), `same_origin` must be true;
+  - with no `Origin` header, `Sec-Fetch-Site: same-origin` is required;
+  - so a request with neither header is refused.
+
+The order on every route is: Host check (403), access value (404), then the route's own check (403).
+
+### 4.2 What each route runs
+
+| Route | Host header | Access value | Origin | Other checks | Code |
+| --- | --- | --- | --- | --- | --- |
+| `GET`/`HEAD` `terminal` | yes | yes | **none** | none | `_handle_get_or_head`, `_send_terminal_page` |
+| `GET`/`HEAD` `terminal.js`, `terminal.css` | yes | yes | **none** | name must be a key of `STATIC` | `_handle_get_or_head` |
+| `GET`/`HEAD` `vendor/<file>` | yes | yes | **none** | file must be a key of `VENDOR` | `_route`, `_handle_get_or_head` |
+| `GET` `term-list` | yes | yes | **yes**, `_same_origin_get` | none | `list_sessions` |
+| `GET` `term-ws` | yes | yes | **yes**, `same_origin` | `Sec-WebSocket-Key` decodes to 16 bytes; `Upgrade` contains `websocket`; `Sec-WebSocket-Version` is `13` | `websocket` |
+| `POST` `term-new`, `term-rename`, `term-close` | yes | yes | **yes**, `same_origin` | body size and JSON object | `post` |
+
+### 4.3 `term-list` now has an origin check
+
+- In the code at this commit, `list_sessions` begins with `if not _same_origin_get(handler):` and answers 403 `Forbidden` (`scripts/llmtool_board_term.py`, lines 194 to 197; `_same_origin_get` is at lines 154 to 167).
+- The check runs before `_ask`, so a refused request does not start the host and sends no host request.
+- It is not the same check as on POST and WebSocket. `term-list` also accepts a request with no `Origin` header when `Sec-Fetch-Site` is `same-origin`. The docstring of `_same_origin_get` gives the reason: browsers leave `Origin` out of same-origin GET requests.
+- Test: `ServerTests.test_term_list_refuses_cross_site_and_accepts_same_origin` in `scripts/test_llmtool_board.py`. It lists six refused header sets, including the empty set, and three accepted ones, and asserts that `ensure_host` and `request` are not called for the refused ones.
+
+### 4.4 What these checks do not cover
+
+- The three kinds of GET route with no Origin check (`terminal`, the two static files, the vendored files) return fixed files of the repository. They start no process and send no host request (`_send_page`, `_static`).
+- `Origin` and `Sec-Fetch-Site` are request headers. A program that is not a browser can send any value. So the origin checks protect against another site open in a browser. They do not protect against a local program that already has the access value.
+- The server has no cookie and no login. A caller is known only by the access value. The same statement and its search are in [gui-monitor-boundary-board.md](gui-monitor-boundary-board.md), section 2.
+- A process of the same user can connect to `host.sock` directly and skip every check in this section (section 3.3, `handle`).
+
+### 4.5 Page policy
+
+- `page_csp` gives the Terminal page: `default-src 'none'`, `frame-ancestors 'none'`, `form-action 'none'`, `script-src 'self'`, `style-src 'self' 'unsafe-inline'`, `img-src 'self' data:`, `frame-src 'self'`, and `connect-src 'self' ws://127.0.0.1:<port> ws://localhost:<port>`.
+- `_send_page` also sets `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+- The 101 answer in `websocket` carries none of these headers.
+- Tests: `ServerTests.test_page_vendor_and_token`, `ServerTests.test_terminal_page_frames_the_board_and_nothing_else_can` in `scripts/test_llmtool_term.py`.
+
+## 5. Lifetime of a terminal and of the host
+
+### 5.1 A terminal ends with its page (Owner option C, #3416)
+
+The Owner chose that a terminal lives only as long as its page (module docstring of `llmtool_term.py`; header comment of `terminal.js`). The code that does this:
+
+- `_attached` loops until `read_frame` raises `EOFError`, `OSError` or `ValueError`, or until `Client.dead` is set. Its `finally` calls `Session.detach`. When `detach` returns true (no `Client` is left) and a host was given, it calls `Host.close(session.id)`.
+- `websocket` ends its loop on a close frame, a read error or a protocol error. Its `finally` calls `host.shutdown(socket.SHUT_RDWR)` and `host.close()` on the host connection. That is the end of file `_attached` sees.
+- `terminal.js` `removeTab` closes the WebSocket. `closeTab` calls `removeTab` after a confirmation. So closing a tab ends the terminal by closing its connection, not by `term-close`.
+- `terminal.js` `ws.onclose` marks the tab as ended and does not reconnect.
+- `terminal.js` registers `beforeunload`, which asks before the page is closed or reloaded while `live()` is not zero. The browser then closes the WebSockets; that step is browser behaviour, outside this record, not examined.
+- `terminal.js` `view` shows the home, office and board pages in frames inside the Terminal page. It closes no WebSocket. So switching between these views does not end a terminal.
+- More than one connection can attach to one session (`Session.clients` is a set; `handle` does not refuse a second `attach`). The session ends when the last one leaves (`Session.detach`).
+- If the board server process ends, its host connections close. What `_attached` then does is the same as above.
+
+Tests: `HostTests.test_early_output_reaches_the_page_and_the_session_ends_with_it`, `ServerTests.test_websocket_round_trip_and_origin`.
+
+A page that is slow does not end its terminal. `_attached` sets `sock.settimeout(None)` and `Client.send` uses a blocking `sendall`. A page that stops reading pauses the shell's output. Test: `HostTests.test_a_page_that_stops_reading_is_not_cut_off`.
+
+### 5.2 Sessions no page attached to
+
+- `Host.reap` closes every session whose `attached` is false and whose age is over `ATTACH_GRACE` (30.0 seconds).
+- `Session.attach` sets `attached` to true on the first attach and it is never set back.
+- `serve` runs `Host.reap` in the thread `reaper`, every 5 seconds.
+- Test: `HostTests.test_unattached_sessions_are_reaped_and_idle_host_may_exit`.
+
+### 5.3 The host exits when idle
+
+- `Host.reap` returns true when there are no sessions and `empty_since` is more than `IDLE_EXIT` (60.0 seconds) ago. `Host.close` sets `empty_since` when the last session is removed.
+- `reaper` then calls `server.shutdown()`. `serve` calls `server.server_close()`, removes `host.sock` and returns 0.
+- The host does not exit because the board server stops. It exits only by this rule.
+
+### 5.4 How a session ends now (#3447, PR #3508)
+
+`Host.close` calls `Session.close`, then removes the session from `Host.sessions` and `Host.order` at once. The end itself runs in the session's pump thread.
+
+1. **`Session.close` only asks.** Under `Session.lock`, if `closing` is set or `alive` is false it returns. Otherwise it sets `closing` and writes one byte to the wake pipe (`os.write(self._wake_w, b"x")`). It then starts a `threading.Timer(HANGUP_WAIT, self._release_pages)` and returns. It sends no signal and closes no descriptor.
+2. **The pump wakes.** `Session._pump` waits in `select.select([self.fd, self._wake_r], [], [])`. It leaves its loop when the wake pipe is readable, when a read of the pseudo-terminal returns no data or fails, or when `select` fails.
+3. **The hang-up.** `Session._hang_up` sets `hung_up`, opens the null device (`os.open(os.devnull, os.O_RDWR)`) and calls `os.dup2(null, self.fd, inheritable=False)`. This closes the host's end of the pseudo-terminal while the descriptor number stays in use, pointing at the null device.
+4. **First wait.** `Session._collect(HANGUP_WAIT)` polls `os.waitpid(self.pid, os.WNOHANG)` every 0.05 seconds for up to `HANGUP_WAIT` (3.0 seconds). If the shell has ended, `exit_code` is set and `_hang_up` returns.
+5. **Kill of the shell only.** Otherwise `_hang_up` calls `os.kill(self.pid, signal.SIGKILL)`. `self.pid` is the shell that `os.forkpty` returned. At this point `_collect` has not collected it, so it is still the host's own uncollected child.
+6. **Second wait.** `Session._collect(KILL_WAIT)` waits up to `KILL_WAIT` (5.0 seconds). If the shell is still not collected, a daemon thread runs `_collect(None)` and nothing more is signalled.
+7. **Clean-up.** `Session._pump` then takes `Session.io`, sets `gone`, closes the descriptor, sets `alive` to false, closes the wake pipe and sends a `b"x"` frame with the exit code to every attached `Client`.
+
+Facts about this path:
+
+- `os.kill` appears once in `llmtool_term.py`, in `Session._hang_up`. `killpg`, `getpgid`, `setsid`, `SIGTERM` do not appear in the file. `SIGHUP` appears only in `serve`, where the host ignores it for itself (searched).
+- The host looks no process up by number. The only process ID it uses is `Session.pid`.
+- `Session._pump` is the only caller of `Session._hang_up`, and `Session._collect` is the only place that calls `os.waitpid`. The docstring of `_pump` states the intent: the shell's process ID is used only while it is the host's uncollected child.
+- The same path runs when the shell ends by itself. The pump reads no data, calls `_hang_up`, and `_collect` finds the shell ended.
+- `Session.write` and `Session.resize` take `Session.io` and return when `gone` is set. Between the hang-up and `gone`, the descriptor number points at the null device, so page input in that window goes to the null device (docstring of `_hang_up`).
+- A session whose shell has ended stays in `Host.sessions` with `alive` false until its page connection goes or, if no page ever attached, until `Host.reap` removes it (`Session.info`, `Host.close`, `Host.reap`).
+
+**A page that stopped reading.** The pump can be held inside `Client.send` when a page does not read. `Session._release_pages`, run by the timer `HANGUP_WAIT` seconds after `Session.close`, calls `Client.drop` on every attached client when the session is still `alive` and `hung_up` is false. `Client.drop` sets `dead` and calls `sock.shutdown(socket.SHUT_RDWR)`, which frees a send in progress. Test: `SessionEndTests.test_a_page_that_stopped_reading_does_not_hold_the_close`.
+
+**Time bounds from the code.** From `Session.close` to `alive` false: up to `HANGUP_WAIT` for the release of a held pump, then up to `HANGUP_WAIT` and `KILL_WAIT` in `_hang_up`. The session leaves `Host.list` at once (`Host.close`), before the shell has ended.
+
+Tests in `SessionEndTests` (`scripts/test_llmtool_term.py`): `test_close_hangs_up_the_shell_and_the_program_in_the_foreground`, `test_background_jobs_end_when_the_shell_passes_the_hang_up_on`, `test_a_program_told_to_ignore_hang_ups_may_stay_and_does_not_hold_the_close`, `test_a_shell_that_stays_is_killed_within_the_bound`, `test_close_twice_and_use_after_the_end_are_harmless`. These tests build `term.Host()` inside the test process and do not go through `serve`.
+
+### 5.5 Stated limits: what may keep running
+
+The module docstring of `llmtool_term.py` states two limits, and the code matches them because the host signals only the shell:
+
+- a job that was told to ignore hang-ups (for example with `nohup` or `disown`) may keep running;
+- a program that began its own session may keep running.
+
+`SessionEndTests.test_a_program_told_to_ignore_hang_ups_may_stay_and_does_not_hold_the_close` exercises the first limit.
+
+What the operating system does when the host's end of a pseudo-terminal is closed, and what the login shell does on a hang-up (for example whether it passes it on to its background jobs), is outside this record, not examined. The host code relies on it and does not enforce it.
+
+## 6. Files and sockets the Terminal code creates, and their access
+
+| Object | Path | Made by | Access set by the code |
+| --- | --- | --- | --- |
+| State directory | `~/.local/state/llmtool/gui-term` (`STATE_DIR`) | `_private_dir`, called by `ensure_host` (in the board server, only when the probe connection fails) and by `serve` | `os.makedirs(path, mode=0o700, exist_ok=True)`. A directory not owned by the user raises `PermissionError`. If any group or other bit is set, `os.chmod(path, 0o700)`. Parent directories that `makedirs` creates get no mode from this code. |
+| Host socket | `host.sock` in the state directory (`SOCKET_NAME`, `socket_path`) | `serve`, through `_Server` | `serve` removes an old socket, sets `os.umask(0o077)` around the construction of `_Server` and restores the old mask. The code calls no `chmod` on the socket. So the socket has no group or other bit because of that mask. `serve` removes the socket when it returns. |
+| Lock file | `host.lock` in the state directory (`LOCK_NAME`) | `serve`, `open(..., "w")` | Opened before the `umask(0o077)` block, so its mode comes from the mask the host inherited. It holds no data. It lies inside the `0700` directory. The code never removes it. |
+| Pseudo-terminal | made by the system | `Session.__init__`, `os.forkpty` | The host's end is made non-inheritable with `os.set_inheritable(fd, False)`. The access mode of the terminal device is set by the system: outside this record, not examined. |
+| Wake pipe | none (a pipe) | `Session.__init__`, `os.pipe` | Not a file. Closed in `Session._pump`. |
+| Page access value | `~/.local/state/llmtool/gui-board-token` (`TOKEN_FILE`) | `llmtool_board.py` `board_token` | Written through `tempfile.mkstemp`, `os.fchmod(fd, 0o600)` and `os.replace`. An existing file is reused only when it has no group or other bit, is owned by the user and matches `TOKEN_SHAPE`. Test: `TokenTests.test_token_is_saved_private_and_reused` in `scripts/test_llmtool_board.py`. |
+
+- The Terminal code writes no log and no session record. In `llmtool_term.py` the text `open(` appears twice: the lock file in `serve` and the null device in `Session._hang_up` (`os.open(os.devnull, ...)`). `llmtool_board_term.py` has none (searched).
+- The board server reads the page files and the vendored files through `_static`. The Terminal code does not change them.
+- When the probe connection in `ensure_host` succeeds, the board server does not call `_private_dir`. It then uses the socket without checking the directory's owner or mode in that call.
+- The page uses two display settings in the browser's `localStorage` (`terminal.js`): it reads and writes the layout setting (`setGrid`) and only reads the theme setting. They hold no terminal data.
+- The board's other files (the card snapshot and others) are described in [gui-monitor-boundary-board.md](gui-monitor-boundary-board.md), section 6.
+
+## 7. Vendored page libraries
+
+From `scripts/llmtool_board_web/vendor/README.txt`: the files are "vendored unchanged from the npm registry (2026-12-04, #3416)", under the MIT licence, with `LICENSES.txt` beside them.
+
+| Served file | Package and version (from `README.txt`) | Path inside the package (from `README.txt`) |
+| --- | --- | --- |
+| `vendor/xterm.js` | `@xterm/xterm` 6.0.0 | `lib/xterm.js` |
+| `vendor/xterm.css` | `@xterm/xterm` 6.0.0 | `css/xterm.css` |
+| `vendor/addon-fit.js` | `@xterm/addon-fit` 0.11.0 | not named in `README.txt` |
+| `vendor/addon-unicode11.js` | `@xterm/addon-unicode11` 0.9.0 | not named in `README.txt` |
+
+- `README.txt` also lists one SHA-256 value for each of the four files.
+- The server serves exactly these four names (`VENDOR`). `README.txt` and `LICENSES.txt` are not served; `ServerTests.test_page_vendor_and_token` in `scripts/test_llmtool_term.py` asks for `vendor/README.txt` and expects 404.
+- `terminal.html` loads the four files. `terminal.js` uses `window.Terminal`, `window.FitAddon.FitAddon` and `window.Unicode11Addon.Unicode11Addon` (`makeTab`).
+- Not done for this record: the SHA-256 values were not recomputed, the files were not compared with the npm registry, and their contents were not read. These are outside this record, not examined.
+
+## 8. Result against the code properties
+
+Each result is taken from the code read for this record. No test was run.
+
+### P1. No terminal route works without the page access value, from another machine, or from another site
+
+**Met, with a stated limit.**
+
+- **Access value: met for every route.** `BoardRequestHandler._route` runs before every route in section 3.1 and answers 404 without the value.
+- **Another machine: met.** `StateServer.__init__` accepts only `127.0.0.1`, and `StateRequestHandler._check_host` refuses any other `Host` header. The host listens on a Unix socket only (`_Server`).
+- **Another site, per route:**
+  - `term-new`, `term-rename`, `term-close`: met. `post` requires `same_origin`. Test: `ServerTests.test_posts_need_the_page_origin`.
+  - `term-ws`: met. `websocket` requires `same_origin`. Test: `ServerTests.test_websocket_round_trip_and_origin`.
+  - `term-list`: met. `list_sessions` requires `_same_origin_get` (section 4.3).
+  - `terminal`, `terminal.js`, `terminal.css`, `vendor/<file>`: no Origin check. These GET routes return fixed repository files, start no process and reach no terminal. `page_csp` sets `frame-ancestors 'none'` on the page.
+- **Stated limits:**
+  - The origin checks rest on headers that a browser sets. A local program that has the access value can send them (section 4.4).
+  - A process of the same user can use `host.sock` directly, without the access value (section 3.3). Another user on the same machine can reach the loopback port; only the access value stops that caller.
+
+### P2. A terminal starts with no environment taken from the launcher, and its files and sockets are usable only by this user
+
+**Met, with a stated limit.**
+
+- **Environment: met.** `clean_env` builds every value from `pwd`, fixed text and `user_tmp`. It reads no environment variable. `user_tmp` asks `os.confstr` and checks owner and mode. `ensure_host` and `Session.__init__` both use `clean_env`. No route can pass `env` (section 1.3).
+- **Files and sockets: met for the state directory and the socket.** `_private_dir` sets and checks the directory; `serve` creates the socket under `os.umask(0o077)`. The access value file is `0600` (`board_token`).
+- **Stated limits:**
+  - `host.lock` gets its mode from the inherited mask, not from the code. It is inside the `0700` directory.
+  - Parent directories created by `os.makedirs` get no mode from this code.
+  - The file-creation mask of the host is not an environment variable and is handed on to the shell as it is; the signals named in section 1.3 are set back to their defaults, other signal settings are handed on (sections 1.3 and 2).
+  - "Only this user" means any process of this user (`handle` checks no caller).
+
+### P3. Browser input reaches only the terminal it addresses, and titles, sizes and ids cannot start a program or reach a path
+
+**Met.**
+
+- **Input.** `websocket` opens one host connection per WebSocket and attaches it to the one session named by `id`. `_attached` holds that one `Session` and calls only its `write` and `resize`. During the end of a session, input goes to the null device (`Session._hang_up`, `Session.write`). `_SPAWN` and `os.set_inheritable(fd, False)` keep one terminal's end out of another shell.
+- **Program.** The program is `login_shell()` and the arguments are fixed in `Session.__init__`. `handle` passes only a title and two sizes to `Host.new`.
+- **Titles.** `_title` accepts only a string, joins its whitespace, removes non-printable characters and cuts it to `TITLE_MAX` (40). The title is stored in `Session.title` and returned by `Session.info`. The page puts it in the document with `textContent` (`el`, `rename` in `terminal.js`). Test: `HostTests.test_list_rename_close_and_exit`.
+- **Sizes.** `_int` accepts only an exact `int`, else a default. `Session.resize` limits the values to 2..1000 columns and 2..500 rows and passes them to one `fcntl.ioctl` call. In `websocket`, a resize is passed on only for exact `int` values.
+- **Ids.** A session id is `secrets.token_hex(4)`. `Host.get` requires a string and uses it only as a dictionary key. No id, title or size is joined into a path. The only paths taken from a request are the route name, checked against `STATIC`, and the vendored file name, checked against `VENDOR`.
+- **Note, not a breach of P3.** A session is not tied to the page that made it. Any caller that passes section 4 can list, attach to, rename or close any session (`Host.list`, `handle`). See shortfall 9.3.
+
+### P4. A terminal ends with its page as #3416 option C requires, and what may remain after the end is exactly the stated limits
+
+**Met, with a stated limit.**
+
+- **Ends with its page: met.** `_attached` calls `Host.close` when the last connection of a session goes (section 5.1). A session no page attached to ends after `ATTACH_GRACE` (`Host.reap`). The host exits after `IDLE_EXIT` without sessions (`Host.reap`, `serve`).
+- **The end itself.** The host closes its end of the pseudo-terminal, waits `HANGUP_WAIT`, sends `SIGKILL` to the shell only while it is its own uncollected child, and waits `KILL_WAIT` (`Session._hang_up`, `Session._collect`). A page that stopped reading cannot hold this (`Session._release_pages`, `Client.drop`).
+- **What may remain:** the two limits of section 5.5. The host signals nothing but the shell, so it cannot reach them.
+- **Stated limits of this result:**
+  - That every other program of the terminal ends on the hang-up is done by the operating system and the shell, not by this code. It is outside this record, not examined. The word "exactly" in the property therefore rests on that behaviour and is not shown by the code alone.
+  - The shell is started with default settings for the hang-up signal (section 1.3), so the limits above are the stated ones.
+  - If the shell is not collected within `KILL_WAIT` after the kill, the code signals nothing more and waits in a thread (`Session._hang_up`).
+
+## 9. Shortfalls and review notes
+
+These are things the code does not do, or does in a way a Reviewer should weigh. None is claimed to be a defect by this record.
+
+1. **Only the named signals are reset.** `Session.__init__` sets ten named signals back to their defaults in the child (section 1.3). A signal outside that list that the host process ignored, and the host's signal mask, would be handed on to the shell. `serve` changes only `SIGHUP`; what the Python runtime itself ignores beyond the list was not examined.
+2. **The host checks no caller.** `handle` serves any connection to `host.sock`. The access value, Host and Origin checks exist only in the board server. Protection of the host is the directory and socket modes of section 6.
+3. **No tie between a session and its page.** Any caller that passes section 4 can attach to, rename or close any session, and a second attach to a live session is accepted (`handle`, `Session.attach`). Session ids are returned by `term-list`.
+4. **`term-list` and `term-close` are not used by the page.** `terminal.js` has no call to either. They are reachable routes with the checks of section 4.
+5. **The static GET routes have no Origin check.** `terminal`, `terminal.js`, `terminal.css` and `vendor/<file>` need the access value and the Host header only (section 4.2).
+6. **Origin checks are browser checks.** They rest on request headers (section 4.4).
+7. **`Connection` header.** `websocket` checks `Upgrade`, the key and the version, but not that the `Connection` header names `Upgrade`.
+8. **A request can be sent twice.** `_ask` repeats `ensure_host` and `request` once after an error. For `term-new` this could create two sessions when the first answer was lost; the second one would end after `ATTACH_GRACE` if no page attaches (`Host.reap`).
+9. **The session leaves the list before its shell has ended.** `Host.close` removes it at once; the end can take up to the bounds of section 5.4. A new session can be created in that time, so more than `MAX_SESSIONS` shells can exist for a short time.
+10. **`host.lock` is never removed** and its mode is not set by the code (section 6).
+11. **The directory is not rechecked when the socket answers.** `ensure_host` calls `_private_dir` only when its probe connection fails (section 6).
+12. **Vendored files are not verified at run time.** No code compares them with the SHA-256 values in `README.txt` (`_static` only reads the file).
+
+Not examined for this record, and so not covered by any statement above: browser behaviour (when a WebSocket is closed on reload or tab close, how `Sec-Fetch-Site` and `Origin` are set), the vendored libraries, the operating system's terminal handling, and the login shell.
