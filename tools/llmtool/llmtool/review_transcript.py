@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 
-from . import review_result, role_config, task_completion
+from . import review_classify, review_result, role_config, task_completion
 from .errors import LLMToolError
 
 _UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
@@ -154,11 +154,14 @@ def transcript_usage(session_id, config_dir, reviewer_task):
 
 def claim_usage(claim, *, config_dir=None):
     """Return {'usage': ...} or {'usage_unknown': {'reason': ...}} for a Claude claim, else None."""
-    if type(claim) is not dict or claim.get('account_mode') == 'CODEX_CLI':
+    if type(claim) is not dict:
         return None
-    if 'purpose' in claim and (
-            claim.get('purpose') != 'dispute_ruling' or
-            claim.get('reviewer') != 'claude-reviewer'):
+    kind = review_classify.classify_item_kind(claim)
+    if (kind == review_classify.UNKNOWN or
+            review_classify.classify_item_version(claim) == review_classify.UNKNOWN or
+            claim.get('account_mode') == 'CODEX_CLI'):
+        return None
+    if kind == review_classify.KIND_RULING and claim.get('reviewer') != 'claude-reviewer':
         return None
     session, reviewer = claim.get('native_session_id'), claim.get('reviewer_task')
     if (type(session) is not str or not _UUID.fullmatch(session) or
@@ -261,6 +264,14 @@ def _exact_header(block, binding):
     return binding in header and (_ACCEPT not in lines or _ACCEPT in header)
 
 
+def _status_line_verdict(block):
+    match = review_result._VERDICT_VERSION_HEAD.fullmatch(block.split('\n')[1])
+    if match is None:
+        return review_classify.UNKNOWN
+    return review_classify.classify_verdict_word(
+        match.group(1), review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
+
+
 def select_verdict(blocks, *, task, head, version):
     if not blocks:
         return 'REVIEWER_VERDICT_MISSING', None
@@ -280,7 +291,7 @@ def select_verdict(blocks, *, task, head, version):
                 'REVIEWER_VERDICT_NOT_EXACT' if named else
                 'REVIEWER_VERDICT_BINDING_MISMATCH'), None
     block = bound[0]
-    if (block.split('\n')[1].startswith('Verdict: FAIL') and
+    if (_status_line_verdict(block) == review_classify.WORD_FAIL and
             not any(line.strip().startswith('Finding') for line in block.split('\n'))):
         # #2536: a FAIL without its findings cannot drive a repair; never post one.
         return 'REVIEWER_VERDICT_NO_FINDINGS', None
@@ -289,7 +300,10 @@ def select_verdict(blocks, *, task, head, version):
 
 def unposted_verdict(claim, task, *, config_dir=None, run=subprocess.run, claude=None):
     """Return (state, code, block); the caller posts the block unedited."""
-    if 'purpose' in claim:
+    kind = review_classify.classify_item_kind(claim)
+    version = review_classify.classify_item_version(claim)
+    if (kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY) or
+            version == review_classify.UNKNOWN):
         return 'NOT_APPLICABLE', None, None
     session, reviewer = claim.get('native_session_id'), claim.get('reviewer_task')
     if (type(session) is not str or not _UUID.fullmatch(session) or
@@ -315,7 +329,7 @@ def unposted_verdict(claim, task, *, config_dir=None, run=subprocess.run, claude
     if blocks is None:
         return state, 'REVIEWER_TRANSCRIPT_UNAVAILABLE', None
     code, block = select_verdict(blocks, task=task, head=claim.get('head_sha'),
-                                 version=claim.get('version'))
+                                 version=version)
     if block is not None:
         from .task_submission_cli import _screen_text
         try:
@@ -350,7 +364,10 @@ def truncated_fail_repost(claim, task, comments, *, config_dir=None):
     formal Reviewer verdict; it is refused first, before any role, account,
     session, transcript or comment read, with nothing to post.
     """
-    if type(claim) is dict and 'purpose' in claim:
+    kind = review_classify.classify_item_kind(claim)
+    version = review_classify.classify_item_version(claim)
+    if (kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY) or
+            version == review_classify.UNKNOWN):
         return 'REPOST_NOT_CLAUDE_REVIEWER', None, None
     session, reviewer = claim.get('native_session_id'), claim.get('reviewer_task')
     if (type(session) is not str or not _UUID.fullmatch(session) or
@@ -366,11 +383,11 @@ def truncated_fail_repost(claim, task, comments, *, config_dir=None):
     blocks = verdict_blocks(session, config_dir, reviewer)
     if blocks is None:
         return 'REVIEWER_TRANSCRIPT_UNAVAILABLE', None, None
-    head, version = claim.get('head_sha'), claim.get('version')
+    head = claim.get('head_sha')
     code, block = select_verdict(blocks, task=task, head=head, version=version)
     if code is not None:
         return code, None, None
-    if not block.split('\n')[1].startswith('Verdict: FAIL'):
+    if _status_line_verdict(block) != review_classify.WORD_FAIL:
         return 'REPOST_ONLY_FAIL', None, None
     if type(comments) is not list:
         return 'REVIEW_RESULT_COMMENTS_INVALID', None, None

@@ -93,6 +93,11 @@ version below 91 therefore reads as `formal` there (it is not refused). This is
 not fail-closed and is listed in section 7. Readers that must exclude rulings
 test `purpose` themselves; section 4 says which do.
 
+Item version (`review_classify.classify_item_version`): returns the item's
+`version` only when `review_classify.classify_item_kind` recognises the item's
+kind (`formal`, `security` or `ruling`) and `version` is an int (not bool) from
+1 to 9999; otherwise returns `unknown`.
+
 Verdict words by place:
 
 | Place | Words |
@@ -213,7 +218,7 @@ Mark: fail-closed, NOT fail-closed (also listed in section 7), intentional
 | --- | --- | --- | --- | --- |
 | `task_completion.collect_github_evidence` | Comments of the Reviewer login; the structured Codex and AGY `PASS` is accepted only when exactly one COMPLETED claim has `review_kind(claim) == 'formal'`, the Reviewer Task, the head, version and binding, and verdict `PASS` | Marker `PASS`, `FIX`, `FAIL`; status line `PASS`, `FIX`, `FAIL` | Any word other than an exact, unedited standard `PASS` is a disposition that cannot accept; an unrecognised line is skipped; a kind S or X claim does not match, so completion refuses `FORMAL_REVIEW_MISSING` | fail-closed |
 | `task_completion_part1._newer_claim_pending`, `is_formal_claude_pass` | `_newer_claim_pending` counts every claim at the PR and head, any kind and rulings | `PASS` status line; open states CLAIMED, DISPATCHED, UNKNOWN | A newer open claim of any kind blocks an older `PASS`; a status line that does not parse returns `False` | fail-closed |
-| `review_transcript.unposted_verdict`, `truncated_fail_repost`, `select_verdict`, `claim_usage` | Skips any claim with a `purpose` key (`claim_usage` accepts only a Claude `dispute_ruling` claim) | Status line `PASS`, `FIX`, `FAIL`, `BLOCKED` through `_comment_verdict`; the repost accepts only `Verdict: FAIL` | Refuses with a fixed code (`REPOST_ONLY_FAIL`, `REVIEWER_VERDICT_NOT_EXACT` and others) or returns `None` | fail-closed |
+| `review_transcript.unposted_verdict`, `truncated_fail_repost`, `select_verdict`, `claim_usage` | Classified by `review_classify` (`formal` or `security` for `unposted_verdict` and `truncated_fail_repost`; `formal`, `security` or Claude `dispute_ruling` for `claim_usage`); `unknown` and invalid versions are refused or skipped | Status line `PASS`, `FIX`, `FAIL`, `BLOCKED` through `_comment_verdict`; `select_verdict` and `truncated_fail_repost` classify the status-line word through `review_classify.classify_verdict_word` (`FAIL` only for the repost) | Refuses with a fixed code (`REPOST_ONLY_FAIL`, `REVIEWER_VERDICT_NOT_EXACT` and others) or returns `None` | migrated |
 | `review_repair._failed_event` | REVIEWER events in PENDING; non-ruling claims; no kind test (the event kind is not read) | Outcome `REVIEW_FAIL` through `_comment_verdict` | A claim of kind S or X is treated as formal; a non-FAIL outcome refuses (`REVIEW_FAIL_EVENT_MISSING`) | NOT fail-closed (kind) |
 | `review_repair._no_code_finding` | Non-ruling claims, COMPLETED; no kind test | none | Treats S and X as formal | NOT fail-closed |
 | `review_repair._review_gate` | Through `review_result.diagnosis_findings` (F) and `review_result.blocking_findings` on the packet text | Writes the constant `FAIL` for each head it counts; reads no stored word | A text with no blocking finding refuses (`REPAIR_NO_BLOCKING_FINDING`); an UNKNOWN count is read as the limit | intentional (diagnosis words), fail-closed |
@@ -515,9 +520,6 @@ another vocabulary, it gets an exception in section 12.
 | `review_result` | `diagnosis_review_body` | 4.1 `diagnosis_review_body`, `diagnosis_findings` |
 | `review_result` | `record_review_result` | 4.1 `record_review_result` |
 | `review_result` | `review_kind` | 4.1 `review_kind` |
-| `review_transcript` | `claim_usage` | 4.6 `review_transcript.unposted_verdict`, `truncated_fail_repost`, `select_verdict`, `claim_usage` |
-| `review_transcript` | `truncated_fail_repost` | 4.6 `review_transcript.unposted_verdict`, `truncated_fail_repost`, `select_verdict`, `claim_usage` |
-| `review_transcript` | `unposted_verdict` | 4.6 `review_transcript.unposted_verdict`, `truncated_fail_repost`, `select_verdict`, `claim_usage` |
 | `start_failure` | `_matches` | none (not named in section 4; it compares the packet `version` with the claim `version`) |
 | `start_failure` | `inherited_rca` | 4.6 `start_failure.inherited_rca` |
 | `start_failure` | `repair_packet_shape_ok` | none (not named in section 4; it checks the packet `version` is an int) |

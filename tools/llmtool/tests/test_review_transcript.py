@@ -15,6 +15,19 @@ TASK = {'task_id': '1' * 32, 'run_id': '2' * 32, 'task_binding': {'contract_dige
         'developer': {'provider_profile': 'agy', 'model': 'gemini-3.8-flash-medium'}}
 
 
+STAMP = '2026-11-22T00:00:00Z'
+
+
+def _claim(**changes):
+    item = {
+        'executor_task': 'executor-1', 'pr': 17, 'head_sha': HEAD, 'version': 1,
+        'state': 'DISPATCHED', 'reviewer_task': REVIEWER, 'native_session_id': SESSION,
+        'account_mode': 'ROLES', 'claimed_at': STAMP, 'updated_at': STAMP,
+    }
+    item.update(changes)
+    return item
+
+
 def verdict(task='1' * 32):
     return ('<!-- activity: type=review_verdict actor=Claude target=PM status=PASS -->\n'
             f'Verdict: PASS | Version: v1 | HEAD: {HEAD}\nFORMAL SECURITY/FUNCTIONAL/QA ACCEPT\n'
@@ -33,8 +46,7 @@ class UnpostedVerdictTest(unittest.TestCase):
                     'content': [{'type': 'text', 'text': text}]}}) + '\n')
         rows = json.dumps([{'sessionId': SESSION, 'state': state}]).encode()
         return review_transcript.unposted_verdict(
-            {'native_session_id': SESSION, 'reviewer_task': REVIEWER, 'head_sha': HEAD,
-             'version': 1}, TASK, config_dir=home, claude='claude',
+            _claim(), TASK, config_dir=home, claude='claude',
             run=lambda *_a, **_k: subprocess.CompletedProcess([], 0, rows, b''))
 
     def test_ended_session_returns_block_unedited(self):
@@ -67,8 +79,7 @@ class UnpostedVerdictTest(unittest.TestCase):
 
     def test_unreadable_reviewer_evidence_names_its_code(self):
         # #1281 refusal-code pin: each reason a finished verdict cannot be read has one code.
-        claim = {'native_session_id': SESSION, 'reviewer_task': REVIEWER, 'head_sha': HEAD,
-                 'version': 1}
+        claim = _claim()
         home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, home)
         empty = lambda *_a, **_k: subprocess.CompletedProcess([], 0, b'[]', b'')
@@ -160,8 +171,7 @@ class BlockedBackgroundReviewerTest(unittest.TestCase):
         rows = json.dumps([{'sessionId': SESSION, 'kind': 'background',
                             'state': state, 'status': 'idle'}]).encode()
         return review_transcript.unposted_verdict(
-            {'native_session_id': SESSION, 'reviewer_task': REVIEWER, 'head_sha': HEAD,
-             'version': 1}, TASK, config_dir=home, claude='claude',
+            _claim(), TASK, config_dir=home, claude='claude',
             run=lambda *_a, **_k: subprocess.CompletedProcess([], 0, rows, b''))
 
     def test_finished_turn_with_bound_pass_is_collected(self):
@@ -277,8 +287,7 @@ class FullVerdictTest(unittest.TestCase):
                                SESSION + '.jsonl'), 'w') as handle:
             handle.write(json.dumps({'type': 'assistant', 'message': {
                 'content': [{'type': 'text', 'text': expected}]}}) + '\n')
-        claim = {'native_session_id': SESSION, 'reviewer_task': REVIEWER,
-                 'head_sha': HEAD, 'version': 1}
+        claim = _claim()
         comments = [{'id': 1, 'created_at': '2025-06-01T12:00:00Z', 'body': posted}]
         role = {'account': 'claude2', 'config_dir': x}
         with mock.patch.object(review_transcript.role_config, 'resolve_role',
@@ -302,3 +311,142 @@ class FullVerdictTest(unittest.TestCase):
                 ('ROLE_CONFIG_OVERRIDE_INVALID', None, None))
             self.assertEqual(resolve.call_args,
                              mock.call('reviewer', cli={'account': 'other'}))
+
+
+class _StrSubclass(str):
+    pass
+
+
+class _DictSubclass(dict):
+    pass
+
+
+class UnknownClassifiedClaimsTest(unittest.TestCase):
+    """#2680 P1-4a: claims review_classify calls unknown are not counted, passed or posted."""
+
+    def _unknown_claims(self):
+        base = {'native_session_id': SESSION, 'reviewer_task': REVIEWER, 'head_sha': HEAD}
+        return (
+            ('non_dict', None),
+            ('empty_dict', {}),
+            ('missing_version', dict(base, review_kind='formal')),
+            ('bool_version', dict(base, version=True)),
+            ('zero_version', dict(base, version=0)),
+            ('over_max_version', dict(base, review_kind='formal', version=10000)),
+            ('unkinded_91', dict(base, version=91)),
+            ('invalid_review_kind', dict(base, version=1, review_kind='other')),
+            ('other_purpose', dict(base, version=1, purpose='other')),
+            ('broken_ruling', dict(base, version=2, purpose='dispute_ruling',
+                                   reviewer='claude-reviewer')),
+            ('purpose_with_review_kind_diff_k3', dict(
+                base, version=1, purpose='dispute_ruling', review_kind='formal')),
+            ('str_subclass_kind_diff_k5', dict(
+                base, version=1, review_kind=_StrSubclass('formal'))),
+        )
+
+    def _ruling_claim(self, *, reviewer='claude-reviewer'):
+        return {
+            'native_session_id': SESSION,
+            'reviewer_task': REVIEWER,
+            'head_sha': HEAD,
+            'pr': 17,
+            'version': 2,
+            'purpose': 'dispute_ruling',
+            'reviewer': reviewer,
+            'dispute': {
+                'pr': 17,
+                'finding_id': 'F1',
+                'head_sha': HEAD,
+                'review_version': 1,
+                'dispute_text_sha256': '0123456789abcdef' * 4,
+            },
+        }
+
+    def _transcript_dir(self, text):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        os.makedirs(os.path.join(home, 'projects', '-tasks-' + REVIEWER))
+        with open(os.path.join(home, 'projects', '-tasks-' + REVIEWER,
+                               SESSION + '.jsonl'), 'w', encoding='utf-8') as handle:
+            handle.write(json.dumps({
+                'type': 'assistant',
+                'message': {
+                    'id': 'msg_1',
+                    'stop_reason': 'end_turn',
+                    'content': [{'type': 'text', 'text': text}],
+                    'usage': {'input_tokens': 10, 'output_tokens': 5},
+                },
+            }) + '\n')
+        return home
+
+    def test_claim_usage_ignores_unknown_claims(self):
+        home = self._transcript_dir(verdict())
+        for label, claim in self._unknown_claims():
+            with self.subTest(case=label):
+                self.assertIsNone(review_transcript.claim_usage(claim, config_dir=home))
+
+    def test_claim_usage_ignores_dict_subclass_claim(self):
+        home = self._transcript_dir(verdict())
+        claim = _DictSubclass(
+            version=1, head_sha=HEAD,
+            native_session_id=SESSION, reviewer_task=REVIEWER,
+        )
+        self.assertIsNone(review_transcript.claim_usage(claim, config_dir=home))
+
+    def test_unposted_verdict_refuses_unknown_and_ruling_claims_before_reads(self):
+        home = self._transcript_dir(verdict())
+        run = mock.Mock(side_effect=AssertionError('session_state should not run'))
+        cases = list(self._unknown_claims()) + [('valid_ruling', self._ruling_claim())]
+        for label, claim in cases:
+            with self.subTest(case=label):
+                with mock.patch.object(review_transcript.role_config, 'resolve_role',
+                                       side_effect=AssertionError('role should not be resolved')):
+                    self.assertEqual(
+                        review_transcript.unposted_verdict(
+                            claim, TASK, config_dir=home, claude='claude', run=run),
+                        ('NOT_APPLICABLE', None, None))
+        run.assert_not_called()
+
+    def test_truncated_fail_repost_refuses_unknown_and_ruling_claims_before_reads(self):
+        full = fail_verdict('', 'Finding: F1 [High] a.py:1 synthetic.')
+        home = self._transcript_dir(full)
+        posted = [{'id': 7, 'created_at': '2026-11-22T00:00:00Z',
+                   'updated_at': '2026-11-22T00:00:00Z',
+                   'body': '\n'.join(full.split('\n')[:3])}]
+        cases = list(self._unknown_claims()) + [('valid_ruling', self._ruling_claim())]
+        for label, claim in cases:
+            with self.subTest(case=label):
+                with mock.patch.object(review_transcript, 'verdict_blocks',
+                                       side_effect=AssertionError('transcript should not be read')):
+                    self.assertEqual(
+                        review_transcript.truncated_fail_repost(
+                            claim, TASK, posted, config_dir=home),
+                        ('REPOST_NOT_CLAUDE_REVIEWER', None, None))
+
+    def test_recognised_minimal_formal_and_security_claims_behave_as_on_main(self):
+        home = self._transcript_dir(verdict())
+        minimal_formal = {
+            'version': 1, 'head_sha': HEAD,
+            'native_session_id': SESSION, 'reviewer_task': REVIEWER,
+        }
+        expected_usage = {'usage': {
+            'prompt_tokens': 10, 'completion_tokens': 5,
+            'total_tokens': 15, 'cached_prompt_tokens': 0,
+        }}
+        self.assertEqual(review_transcript.claim_usage(minimal_formal, config_dir=home),
+                         expected_usage)
+        rows = json.dumps([{'sessionId': SESSION, 'state': 'done'}]).encode()
+        run = lambda *_a, **_k: subprocess.CompletedProcess([], 0, rows, b'')
+        self.assertEqual(
+            review_transcript.unposted_verdict(
+                minimal_formal, TASK, config_dir=home, claude='claude', run=run),
+            ('ENDED', None, verdict()))
+        security_v91 = verdict().replace('Version: v1', 'Version: v91')
+        sec_home = self._transcript_dir(security_v91)
+        security_claim = dict(minimal_formal, review_kind='security', version=91)
+        self.assertEqual(review_transcript.claim_usage(security_claim, config_dir=sec_home),
+                         expected_usage)
+        self.assertEqual(
+            review_transcript.unposted_verdict(
+                security_claim, TASK, config_dir=sec_home, claude='claude', run=run),
+            ('ENDED', None, security_v91))

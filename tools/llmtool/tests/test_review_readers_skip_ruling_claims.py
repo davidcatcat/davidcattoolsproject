@@ -476,8 +476,12 @@ class ReviewReadersSkipRulingClaimsTests(unittest.TestCase):
             'task_binding': {'contract_digest': contract_digest},
             'developer': {'provider_profile': 'agy', 'model': 'gemini-3.8-flash-medium'},
         }
-        formal_ref = {'native_session_id': CLAUDE_UUID, 'reviewer_task': FORMAL_REVIEWER,
-                      'head_sha': HEAD, 'version': 1}
+        formal_ref = {
+            'executor_task': EXECUTOR, 'pr': PR, 'head_sha': HEAD, 'version': 1,
+            'state': 'DISPATCHED', 'reviewer_task': FORMAL_REVIEWER,
+            'native_session_id': CLAUDE_UUID, 'account_mode': 'ROLES',
+            'claimed_at': STAMP_1, 'updated_at': STAMP_1,
+        }
         home = tempfile.mkdtemp()
         self.addCleanup(lambda: os.path.isdir(home) and
                         __import__('shutil').rmtree(home))

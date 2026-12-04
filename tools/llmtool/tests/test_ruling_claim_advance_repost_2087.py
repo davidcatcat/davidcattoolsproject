@@ -181,8 +181,12 @@ class RepostRefusesRulingClaimTest(unittest.TestCase):
                         ('REPOST_NOT_CLAUDE_REVIEWER', None, None))
 
     def test_formal_claim_takes_the_same_path_as_before(self):
-        formal = {'native_session_id': CLAUDE_UUID, 'reviewer_task': ARBITER_REVIEWER,
-                  'head_sha': HEAD, 'version': 1, 'executor_task': EXECUTOR, 'pr': PR}
+        formal = {
+            'executor_task': EXECUTOR, 'pr': PR, 'head_sha': HEAD, 'version': 1,
+            'state': 'DISPATCHED', 'reviewer_task': ARBITER_REVIEWER,
+            'native_session_id': CLAUDE_UUID, 'account_mode': 'ROLES',
+            'claimed_at': '2026-11-23T00:00:00Z', 'updated_at': '2026-11-23T00:00:00Z',
+        }
         with patch.object(review_transcript, 'verdict_blocks', return_value=None) as blocks:
             result = review_transcript.truncated_fail_repost(
                 formal, {'task_id': TASK}, [], config_dir='/placeholder-config')

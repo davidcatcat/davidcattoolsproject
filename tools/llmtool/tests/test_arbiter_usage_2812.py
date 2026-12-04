@@ -290,11 +290,25 @@ class ClaudeArbiterUsageTests(tdacc.ClaudeRulingCollectionTests):
             }),
         ]))
         claude_claim = {
+            'executor_task': EXECUTOR,
             'purpose': 'dispute_ruling',
             'reviewer': 'claude-reviewer',
+            'pr': PR,
+            'head_sha': HEAD,
+            'version': ARBITER_VERSION,
+            'state': 'DISPATCHED',
+            'dispute': {
+                'pr': PR,
+                'finding_id': FINDING,
+                'head_sha': HEAD,
+                'review_version': REVIEW_VERSION,
+                'dispute_text_sha256': tdrcr.DISPUTE_TEXT_DIGEST,
+            },
             'account_mode': 'ROLES',
             'native_session_id': CLAUDE_SESSION,
             'reviewer_task': ARBITER_TASK,
+            'claimed_at': STAMP_1,
+            'updated_at': STAMP_1,
         }
         self.assertEqual(
             review_transcript.claim_usage(claude_claim, config_dir=str(self.claude_home)),

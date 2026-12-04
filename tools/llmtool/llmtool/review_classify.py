@@ -198,6 +198,16 @@ def classify_item_kind(item):
     return UNKNOWN
 
 
+def classify_item_version(item):
+    """Return the int version (1..9999) for a claim item of a recognised kind, else 'unknown'."""
+    if classify_item_kind(item) == UNKNOWN:
+        return UNKNOWN
+    version = item.get('version')
+    if _is_int(version) and 1 <= version <= _MAX_VERSION:
+        return version
+    return UNKNOWN
+
+
 def _listed_category(word, place):
     """The section 3 category of an exactly listed word at a place, else 'unknown'."""
     if type(place) is not str or type(word) is not str:
