@@ -4,6 +4,7 @@ import ast
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -208,6 +209,10 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
         )
         repo_root = Path(store.root) / 'repo'
         repo_root.mkdir(exist_ok=True)
+        pkg_dir = Path(store.root) / 'gw_pkg'
+        (pkg_dir / 'api_agent_gateway').mkdir(parents=True, exist_ok=True)
+        os.chmod(pkg_dir, 0o700)
+        os.chmod(pkg_dir / 'api_agent_gateway', 0o700)
         agent_id = (
             'agy' if place == 'run_task_agy_delegate'
             else 'claude-developer' if place == 'run_task_claude_delegate'
@@ -243,7 +248,15 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
                     'default_effort': 'low', 'default_timeout': 120, 'max_timeout': 600,
                 },
                 'gw-agent': {
-                    'profile': {'context_cap_tokens': 8192, 'max_output_tokens': 1024},
+                    'profile_name': 'default',
+                    'authorization_ref': '#120',
+                    'profile': {
+                        'adapter': 'openai-chat-tools',
+                        'auth_env': None,
+                        'allowed_data_classes': ['synthetic'],
+                        'context_cap_tokens': 8192,
+                        'max_output_tokens': 1024,
+                    },
                     'budgets': {
                         'max_turns': 5, 'max_input_tokens': 10000,
                         'max_output_tokens': 2000, 'max_wall_seconds': 120,
@@ -252,7 +265,7 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
                     'allowed_data_classes': ['synthetic'],
                     'default_model': 'm', 'default_effort': 'low',
                     'default_timeout': 120, 'max_timeout': 600,
-                    'package_path': '/fake/pkg',
+                    'package_path': str(pkg_dir),
                 },
             },
         }
@@ -273,7 +286,7 @@ class SnapshotRefusalRecordTests(unittest.TestCase):
             timeout=120,
             reassign_from=None,
             repair_packet=None,
-            data_class='synthetic',
+            data_class='SYNTHETIC',
             high_debug_ref=None,
             high_debug_task=None,
             high_debug_family=None,
