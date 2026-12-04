@@ -95,6 +95,9 @@ REVIEWER_EXCERPT_MAX_CHARS = 2000
 HIGH_DEBUG_EXCERPT_MAX_CHARS = 6000
 # review_repair._ci_failure writes '<CI_PACKET_HEADER> check=...' (section 4).
 _CI_EXCERPT_PREFIX = 'CI_CHECK_FAILURE '
+# #3494: review_repair._completion_test_failure writes
+# '<COMPLETION_TEST_PACKET_HEADER> task=...'; its claim stores an identity hash.
+_COMPLETION_EXCERPT_PREFIX = 'COMPLETION_TEST_FAILURE '
 # #2793 A13.0: a verification call that names no profile uses the default one.
 _PROFILE_UNSET = object()
 
@@ -450,6 +453,41 @@ def _ci_identity_sha256(base, profile=_PROFILE_UNSET):
     return _sha256_text(canonical(identity))
 
 
+def _completion_identity_sha256(base, root):
+    """#3494: the review_repair completion test identity rebuilt for a packet, or None.
+
+    A completion test packet carries no output digests, so the identity is
+    rebuilt from root R's stored completion record, the same record the repair
+    was built from: R's completion must still admit the failure for the
+    packet's executor task and head, and the packet the repair step builds from
+    it now must equal the packet exactly. Any miss, malformed input or error
+    returns None, so the packet never binds.
+    """
+    from . import review_repair, task_submission_cli
+    header = re.compile(re.escape(review_repair.COMPLETION_TEST_PACKET_HEADER) +
+                        r' task=(\S+) executor=(\S+) head=([0-9a-f]{40})')
+    first_line = base['reviewer_text_excerpt_untrusted_data'].split('\n', 1)[0]
+    match = header.fullmatch(first_line)
+    if match is None:
+        return None
+    task_id, executor_task, head = match.groups()
+    if (task_id != base['task'] or task_id != root.get('task_id') or
+            executor_task != base['executor_task'] or head != base['failed_head']):
+        return None
+    try:
+        source = task_submission_cli.completion_test_failure_source(
+            root, executor_task=executor_task)
+        if source['head'] != head:
+            return None
+        packet, identity = review_repair._completion_test_failure(
+            root, executor_task=executor_task, pr_number=base['pr'], source=source)
+    except Exception:
+        return None
+    if packet != base:
+        return None
+    return identity
+
+
 def inherited_rca(store, root, packet, *, source_task_id=None, report_sha256=None):
     """Find a related RCA with matching formal findings and run evidence."""
     from . import high_debug, lineage_counts, review_result, task_submission_cli
@@ -518,9 +556,11 @@ def _matches(packet, claim, root, store, profile=_PROFILE_UNSET):
     # Base digest: B is P without its High Debug fields.
     base = {key: value for key, value in packet.items()
             if key not in _PACKET_HIGH_DEBUG_FIELDS}
-    if (comment_id is None and
-            base['reviewer_text_excerpt_untrusted_data'].startswith(_CI_EXCERPT_PREFIX)):
+    excerpt = base['reviewer_text_excerpt_untrusted_data']
+    if comment_id is None and excerpt.startswith(_CI_EXCERPT_PREFIX):
         digest = _ci_identity_sha256(base, profile)
+    elif comment_id is None and excerpt.startswith(_COMPLETION_EXCERPT_PREFIX):
+        digest = _completion_identity_sha256(base, root)
     else:
         digest = _sha256_text(canonical(base))
     stored_digest = claim.get('packet_sha256')

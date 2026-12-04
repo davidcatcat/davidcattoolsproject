@@ -22,8 +22,11 @@ _PERMANENT_EXECUTOR_CODES = {
     'DEVELOPER_ARTIFACT_CHAIN_INVALID': (
         'the persisted repair artifact chain failed verification; '
         'no later poll can change the Task or D6 chain'),
+    # #3494: advance routes an admitted LOCAL-policy test failure to a repair, so
+    # this code reaches the drive only for a failure the repair binding does not
+    # admit (or whose repair was refused, with the reason as a second code).
     'TEST_FAILED': (
-        'LOCAL-policy completion tests failed at this head; '
+        'completion tests failed at this head and no repair is admitted for the failure; '
         'polling only re-runs the same tests on the Mac, so a by-hand advance is the retry'),
 }
 _UNKNOWN = {
