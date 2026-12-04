@@ -27,10 +27,12 @@ class VerdictRelayTest(unittest.TestCase):
         relay = functools.partial(
             review_transcript.unposted_verdict, config_dir=home, claude='claude',
             run=lambda *_a, **_k: subprocess.CompletedProcess([], 0, rows, b''))
+        stamp = '2026-11-22T00:00:00Z'
         record = base_record(**dict(TASK, developer=dict(
             TASK['developer'], state='DEVELOPER_RESPONDED')), review_dispatch_claim=[{
                 'executor_task': 'executor-1', 'pr': 17, 'head_sha': HEAD, 'version': 1,
-                'state': 'DISPATCHED', 'reviewer_task': REVIEWER, 'native_session_id': SESSION}])
+                'state': 'DISPATCHED', 'reviewer_task': REVIEWER, 'native_session_id': SESSION,
+                'account_mode': 'ROLES', 'claimed_at': stamp, 'updated_at': stamp}])
         self.posted, self.reads = [], []
 
         def review_result(**_kwargs):

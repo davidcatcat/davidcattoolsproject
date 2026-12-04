@@ -13,8 +13,10 @@ from test_review_transcript import (BINDING, HEAD, REVIEWER, SESSION, TASK, fail
                                     verdict)
 import test_review_result as rr
 
-CLAIM = {'native_session_id': SESSION, 'reviewer_task': REVIEWER, 'head_sha': HEAD,
-         'version': 1}
+STAMP = '2026-11-22T00:00:00Z'
+CLAIM = {'executor_task': 'executor-1', 'pr': 17, 'head_sha': HEAD, 'version': 1,
+         'state': 'DISPATCHED', 'reviewer_task': REVIEWER, 'native_session_id': SESSION,
+         'account_mode': 'ROLES', 'claimed_at': STAMP, 'updated_at': STAMP}
 FULL = fail_verdict('', 'Finding: F1 [High] a.py:1 synthetic.', '',
                     'Finding: F2 [Medium] a.py:2 synthetic.', '', 'Disposition: FIX.')
 TRUNCATED = '\n'.join(FULL.split('\n')[:3])
