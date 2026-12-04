@@ -1814,6 +1814,77 @@ def _module_candidate_paths(module):
     return [f'{directory}/{stem}.py' for directory in _TEST_MODULE_SEARCH_DIRS]
 
 
+def _module_matches(first, second):
+    """True when two failing-module names can only be the same file.
+
+    Two known paths are the same file only when the full repository paths are
+    equal; the same base name in another directory is a different file. A bare
+    name is the same file as a known path only when that path is one of the
+    directories the bare name may live in.
+    """
+    first_paths = _module_candidate_paths(first)
+    second_paths = _module_candidate_paths(second)
+    if not first_paths or not second_paths:
+        return False
+    first_known = type(first) is str and '/' in first
+    second_known = type(second) is str and '/' in second
+    if first_known and second_known:
+        return first_paths == second_paths
+    if first_known:
+        return first_paths[0] in second_paths
+    if second_known:
+        return second_paths[0] in first_paths
+    return first_paths == second_paths
+
+
+def _distinct_modules(modules):
+    """The modules without repeats of the same file, in order.
+
+    A bare name is dropped when the same list also holds a known path it may
+    stand for (a log naming both ``test_x`` and ``tools/llmtool/tests/test_x.py``
+    is one failing file).
+    """
+    seen, kept = set(), []
+    for module in modules:
+        key = tuple(_module_candidate_paths(module))
+        if key not in seen:
+            seen.add(key)
+            kept.append(module)
+    known = {_module_candidate_paths(item)[0] for item in kept
+             if type(item) is str and '/' in item and _module_candidate_paths(item)}
+    return [item for item in kept
+            if (type(item) is str and '/' in item) or
+            not any(path in known for path in _module_candidate_paths(item))]
+
+
+_MAX_COMPARED_MODULES = 20
+
+
+def _module_sets_match(first, second):
+    """True when two failing-module lists name the same files, one for one.
+
+    Known repository paths are compared whole, never by base name. Any doubt
+    (a malformed name, a different count, a very long list) says False.
+    """
+    if type(first) not in (list, tuple) or type(second) not in (list, tuple):
+        return False
+    first, second = _distinct_modules(first), _distinct_modules(second)
+    if (not first or len(first) != len(second) or len(first) > _MAX_COMPARED_MODULES or
+            any(not _module_candidate_paths(item) for item in first + second)):
+        return False
+
+    def pair_up(index, used):
+        if index == len(first):
+            return True
+        for other_index, other in enumerate(second):
+            if other_index not in used and _module_matches(first[index], other):
+                if pair_up(index + 1, used | {other_index}):
+                    return True
+        return False
+
+    return pair_up(0, frozenset())
+
+
 def _module_in_write(module, write_paths):
     """True when a write path names the module or holds it. Any doubt says True.
 
@@ -1851,11 +1922,15 @@ def _outside_write_stems(record, modules):
     return stems
 
 
-def _last_counted_test_repair_head(related, number, head):
-    """The failed head the newest counted test repair answered, or None.
+_HEX64 = re.compile(r'[0-9a-f]{64}')
+
+
+def _last_counted_test_repair(related, number, head):
+    """The newest counted test repair claim, or None.
 
     Only the newest live claim of this PR counts, and only when it is a test
-    (EC2 or CI) repair that was dispatched for another head than the current one.
+    (EC2 or CI) repair that was dispatched for another head than the current one
+    and that names the identity of the failure it answered (packet_sha256).
     A replaced (FAILED) claim is skipped.
     """
     claims = related.get('repair_claims', []) if type(related) is dict else []
@@ -1867,35 +1942,44 @@ def _last_counted_test_repair_head(related, number, head):
         return None
     last = live[-1]
     previous_head = last.get('head_sha')
+    answered = last.get('packet_sha256')
     if (review_repair.ec2_claim_kind(last) is None or last.get('state') != 'DISPATCHED' or
             type(previous_head) is not str or _HEX40.fullmatch(previous_head) is None or
-            previous_head == head):
+            previous_head == head or
+            type(answered) is not str or _HEX64.fullmatch(answered) is None):
         return None
-    return previous_head
+    return last
 
 
 def _same_out_of_write_failure(record, related, number, head, current_modules,
-                               previous_modules):
+                               previous_failures):
     """Return the stop result for a repeated out-of-write failure set, else None.
 
-    current_modules are the failing modules of this failure. previous_modules is
-    called with the head of the last counted test repair and returns the failing
-    module lists the failures on that head had, one per path (EC2 or hosted
-    receipt, hosted CI check) that recorded a failure; a list that cannot be
-    established is None. The stop fires when any of them is the current set.
-    Any doubt, a module inside the write list, or a different set returns None,
-    so the existing routing runs unchanged.
+    current_modules are the failing modules of this failure. previous_failures is
+    called with the head of the last counted test repair and returns the failures
+    recorded on that head, one per path (EC2 or hosted receipt, hosted CI check)
+    as an (identity, failing modules) pair, or None for a path that cannot be
+    read. The identity is the packet identity a repair claim stores, so only the
+    failure the last counted repair answered is compared; a different failure on
+    the same head never matches. The stop fires when that failure lists the
+    current set. Any doubt, a module inside the write list, or a different set
+    returns None, so the existing routing runs unchanged.
     """
     current = _outside_write_stems(record, current_modules)
     if current is None:
         return None
-    previous_head = _last_counted_test_repair_head(related, number, head)
-    if previous_head is None:
+    claim = _last_counted_test_repair(related, number, head)
+    if claim is None:
         return None
+    previous_head, answered = claim['head_sha'], claim['packet_sha256']
     try:
-        matched = any(_failing_module_stems(candidate) == current
-                      for candidate in previous_modules(previous_head)
-                      if candidate is not None)
+        matched = False
+        for found in previous_failures(previous_head):
+            if (type(found) is tuple and len(found) == 2 and found[0] == answered and
+                    _failing_module_stems(found[1]) is not None and
+                    _module_sets_match(found[1], current_modules)):
+                matched = True
+                break
     except Exception:
         return None
     if not matched:
@@ -1925,16 +2009,44 @@ def _ci_check_failing_modules(run, head, linux_check, github_get, job_log_fetch)
     return modules
 
 
-def _previous_ci_failing_modules(name, previous_head, linux_check, github_get, job_log_fetch):
-    """Failing modules of the named check at the head the last repair answered, or None."""
+def _claim_packet_sha(packet):
+    """The packet_sha256 a repair claim stores for a remote-test packet."""
+    return hashlib.sha256(json.dumps(
+        packet, ensure_ascii=True, sort_keys=True,
+        separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def _ci_claim_identity_sha(record, number, executor_task, head, check_name, check_run_id):
+    """The packet_sha256 a repair claim stores for one failed CI check run.
+
+    It is the identity review_repair._ci_failure binds: Task, PR, executor, head,
+    check name and check run.
+    """
+    identity = {'kind': 'CI', 'task': record['task_id'], 'pr': number,
+                'executor_task': executor_task, 'head': head, 'check_name': check_name,
+                'check_run_id': check_run_id, 'conclusion': 'failure'}
+    return hashlib.sha256(json.dumps(
+        identity, ensure_ascii=True, sort_keys=True,
+        separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def _previous_ci_failure(record, number, executor_task, name, previous_head, linux_check,
+                         github_get, job_log_fetch):
+    """(claim identity, failing modules) of the named check at previous_head, or None."""
     if type(name) is not str or not callable(github_get):
         return None
     previous_run = _newest_check_run(previous_head, name, github_get)
     if (type(previous_run) is not dict or
             previous_run.get('conclusion') not in ('failure', 'timed_out')):
         return None
-    return _ci_check_failing_modules(
+    run_id = previous_run.get('id')
+    if (type(run_id) is not int or isinstance(run_id, bool) or run_id < 1 or
+            previous_run.get('name') != name):
+        return None
+    modules = _ci_check_failing_modules(
         previous_run, previous_head, linux_check, github_get, job_log_fetch)
+    return (_ci_claim_identity_sha(record, number, executor_task, previous_head, name, run_id),
+            modules)
 
 
 def _receipt_failing_modules(receipt, d6_root):
@@ -1951,37 +2063,51 @@ def _receipt_failing_modules(receipt, d6_root):
     return resolved
 
 
-def _previous_receipt_failing_modules(record, d6, previous_head):
-    """Failing modules of the FAIL receipt on previous_head, or None."""
+def _previous_receipt_failure(record, number, executor_task, d6, previous_head):
+    """(claim identity, failing modules) of the FAIL receipt on previous_head, or None.
+
+    The identity is the packet_sha256 the repair claim for that receipt stores,
+    built by the same review_repair packet builder and details as the repair.
+    """
     status, _, previous_receipt = _remote_test_status(
         record, dict(d6, result_head=previous_head))
     if status != 'FAIL':
         return None
-    return _receipt_failing_modules(previous_receipt, d6.get('root'))
+    modules = _receipt_failing_modules(previous_receipt, d6.get('root'))
+    if modules is None:
+        return None
+    details, _ = _remote_test_failure_details(previous_receipt, executor_task, d6.get('root'))
+    packet = review_repair._remote_test_failure(
+        record, executor_task=executor_task, pr_number=number,
+        receipt=previous_receipt, details=details)
+    return _claim_packet_sha(packet), modules
 
 
-def _previous_failure_module_lists(record, d6, previous_head, *, check_names, linux_check,
-                                   github_get, job_log_fetch):
-    """Yield the failing module lists the last counted repair may have answered.
+def _previous_failures(record, number, executor_task, d6, previous_head, *, check_names,
+                       linux_check, github_get, job_log_fetch):
+    """Yield the failures on previous_head the last counted repair may have answered.
 
     The earlier failure may be an EC2 or hosted remote-test receipt or a failed
     hosted-CI check, whichever path the current failure arrives on, so both are
-    read: the receipt first, then each named check. A source that cannot be read
-    yields None, never a guess.
+    read: the receipt first, then each named check. Each is an (identity, failing
+    modules) pair; the caller keeps only the one whose identity is the failure
+    the repair claim answered. A source that cannot be read yields None, never a
+    guess.
     """
     try:
-        yield _previous_receipt_failing_modules(record, d6, previous_head)
+        yield _previous_receipt_failure(record, number, executor_task, d6, previous_head)
     except Exception:
         yield None
     for name in check_names:
         try:
-            yield _previous_ci_failing_modules(
-                name, previous_head, linux_check, github_get, job_log_fetch)
+            yield _previous_ci_failure(
+                record, number, executor_task, name, previous_head, linux_check,
+                github_get, job_log_fetch)
         except Exception:
             yield None
 
 
-def _same_out_of_write_remote_failure(record, related, number, d6, receipt, *,
+def _same_out_of_write_remote_failure(record, related, number, executor_task, d6, receipt, *,
                                       profile=None, github_get=None, job_log_fetch=None):
     """#3319 for an EC2 or hosted remote-test FAIL receipt on the current head.
 
@@ -2001,9 +2127,9 @@ def _same_out_of_write_remote_failure(record, related, number, d6, receipt, *,
     fetch = _read_ci_job_log if job_log_fetch is None else job_log_fetch
 
     def previous(previous_head):
-        return _previous_failure_module_lists(
-            record, d6, previous_head, check_names=check_names, linux_check=linux_check,
-            github_get=github_get, job_log_fetch=fetch)
+        return _previous_failures(
+            record, number, executor_task, d6, previous_head, check_names=check_names,
+            linux_check=linux_check, github_get=github_get, job_log_fetch=fetch)
 
     return _same_out_of_write_failure(record, related, number, head, current, previous)
 
@@ -2118,8 +2244,8 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         # hosted remote-test receipt, so all three are read.
         same_failure = _same_out_of_write_failure(
             record, related, number, head, failing_modules,
-            lambda previous_head: _previous_failure_module_lists(
-                record, d6, previous_head,
+            lambda previous_head: _previous_failures(
+                record, number, executor_task, d6, previous_head,
                 check_names=tuple(dict.fromkeys(
                     (run.get('name'), linux_check, mac_check))),
                 linux_check=linux_check, github_get=github_get,
@@ -8532,7 +8658,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     # #3319: the same failing set outside write as after the last
                     # counted repair; no further counted repair is opened.
                     same_failure = _same_out_of_write_remote_failure(
-                        record, related, number, d6, failure_receipt,
+                        record, related, number, executor_task, d6, failure_receipt,
                         profile=ci, github_get=get, job_log_fetch=ci_job_log_fetch)
                     if same_failure is not None:
                         step, codes = 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE]
