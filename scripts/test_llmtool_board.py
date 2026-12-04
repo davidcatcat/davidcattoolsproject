@@ -231,6 +231,45 @@ class PmPackTests(unittest.TestCase):
         self.assertEqual((counts["merging"], counts["testing"], counts["developing"],
                           counts[board.EXTERNAL]), (2, 1, 0, 3))
 
+    def test_ec2_attempt_that_did_not_run_and_nobody_resends_waits_for_a_resend(self):
+        # Owner 2026-12-04: such a card does not move by itself, so it is not 等外部.
+        cards = [self._card("testing", "RUN_REMOTE_TEST", ec2_unsent="REMOTE_BUSY"),
+                 self._card("testing", "RUN_REMOTE_TEST", ec2_unsent="REMOTE_BUSY",
+                            running="drive", id="t2"),
+                 self._card("testing", "RUN_REMOTE_TEST", ec2_unsent="", id="t3")]
+        counts = {"testing": 3}
+        board.place_external(cards, counts, True)
+        self.assertEqual([(c["column"], c.get("resend", False)) for c in cards],
+                         [("testing", True), (board.EXTERNAL, False), (board.EXTERNAL, False)])
+        self.assertEqual(cards[0]["wait"], "等重送：EC2 上次沒跑成（REMOTE_BUSY），現在沒有程序在重送")
+        self.assertEqual(cards[0]["step_text"], cards[0]["wait"])
+        self.assertEqual((counts["testing"], counts[board.EXTERNAL]), (1, 2))
+
+    def test_newest_ec2_attempt_decides_whether_it_ran(self):
+        head = "d" * 40
+
+        def unsent(outcomes, receipts=(), head_sha=head):
+            rec = record(ROOT, remote_test_outcomes=list(outcomes),
+                         remote_test_receipts=list(receipts),
+                         published_pr={"pr": 5, "head_sha": head_sha, "recorded_at": stamp(900)})
+            return board.summarize(rec, "RUN_REMOTE_TEST")["ec2_unsent"]
+
+        busy = {"at": stamp(300), "result": "UNAVAILABLE", "code": "REMOTE_BUSY", "sha": head}
+        self.assertEqual(unsent([busy]), "REMOTE_BUSY")
+        # a later run that produced a result, or a later attempt of another kind, clears it
+        self.assertEqual(unsent([busy], [{"ended_at": stamp(100), "result": "PASS"}]), "")
+        self.assertEqual(unsent([busy, {"at": stamp(100), "result": "ADMISSION_DENIED",
+                                        "code": "MODULE_NOT_ADMITTED", "sha": head}]), "")
+        # an older result does not hide the newer attempt that did not run
+        self.assertEqual(unsent([busy], [{"ended_at": stamp(600), "result": "FAIL"}]), "REMOTE_BUSY")
+        # an attempt on another commit is not evidence about this head
+        self.assertEqual(unsent([busy], head_sha="e" * 40), "")
+        self.assertEqual(unsent([]), "")
+        self.assertEqual(unsent([{"at": "not a time", "result": "UNAVAILABLE", "code": "X"}]), "")
+        cards, _ = cards_for(summaries(record(ROOT, remote_test_outcomes=[busy])),
+                             {ROOT: "RUN_REMOTE_TEST"})
+        self.assertEqual(cards[0]["ec2_unsent"], "REMOTE_BUSY")
+
     def test_unknown_ci_moves_nothing(self):
         cards = [self._card("merging", ci=None)]
         counts = {"merging": 1}
@@ -779,7 +818,12 @@ class ServerTests(unittest.TestCase):
 
     def test_page_and_files_need_the_token(self):
         t = self.token
-        self.assertEqual(self.get(f"/{t}/")[0], 200)
+        # Owner 2026-12-04: the bare URL opens the home page; the board is at "board".
+        self.assertEqual(self.get(f"/{t}/")[2], self.get(f"/{t}/home")[2])
+        status, kind, body = self.get(f"/{t}/board")
+        self.assertEqual((status, kind), (200, "text/html; charset=utf-8"))
+        self.assertIn(b'src="board.js"', body)
+        self.assertEqual(self.get(f"/{t}/board", method="POST")[0], 405)
         self.assertEqual(self.get(f"/{t}/board.json")[2], b'{"cards":[]}')
         self.assertIn("javascript", self.get(f"/{t}/board.js")[1])
         self.assertIn("css", self.get(f"/{t}/board.css")[1])
@@ -793,7 +837,7 @@ class ServerTests(unittest.TestCase):
         self.assertIn("css", self.get(f"/{t}/office.css")[1])
         self.assertEqual(self.get(f"/{t}/office", method="POST")[0], 405)
         self.assertEqual(self.get(f"/{t}/office.html")[0], 404)
-        self.assertIn(b'href="office"', self.get(f"/{t}/")[2])
+        self.assertIn(b'href="office"', self.get(f"/{t}/board")[2])
         # The home page (#3286) is one more read-only view of the same data.
         status, kind, body = self.get(f"/{t}/home")
         self.assertEqual(status, 200)
@@ -804,8 +848,10 @@ class ServerTests(unittest.TestCase):
         self.assertIn("css", self.get(f"/{t}/home.css")[1])
         self.assertEqual(self.get(f"/{t}/home", method="POST")[0], 405)
         self.assertEqual(self.get(f"/{t}/home.html")[0], 404)
-        self.assertIn(b'href="home"', self.get(f"/{t}/")[2])
-        self.assertIn(b'href="home"', self.get(f"/{t}/office")[2])
+        for page in ("", "board", "office", "terminal"):
+            links = self.get(f"/{t}/{page}")[2]
+            self.assertIn(b'<a href="./"', links, page)
+            self.assertIn(b'<a href="board"', links, page)
         for path in ("/", "/board.json", f"/{t}x/board.json", f"/{t}/../llmtool_board.py",
                      f"/{t}/board.html/x", f"/{t}/llmtool_board.py"):
             self.assertEqual(self.get(path)[0], 404, path)

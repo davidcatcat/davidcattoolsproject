@@ -325,6 +325,25 @@ def _review_now(record: dict, head) -> str:
     return "UNKNOWN"
 
 
+def _ec2_unsent(record: dict, head) -> str:
+    """The code of the newest EC2 attempt when that attempt did not run
+    (``UNAVAILABLE``: runner busy, unreachable, ...), else "". An attempt on
+    another commit than the published head is not evidence."""
+    newest, code = None, ""
+    for entry in _list(record, "remote_test_outcomes"):
+        at = _ts(entry.get("at"))
+        if at is None or (newest is not None and at < newest):
+            continue
+        same_head = not head or entry.get("sha") == head
+        newest = at
+        code = _code(entry.get("code")) if entry.get("result") == "UNAVAILABLE" and same_head else ""
+    for entry in _list(record, "remote_test_receipts"):
+        at = _ts(entry.get("ended_at"))
+        if at is not None and (newest is None or at >= newest):
+            newest, code = at, ""
+    return code
+
+
 def wait_reason(step: str, lead: dict, running: str):
     """(column, text) for a card that waits on an automatic step, else None."""
     if step == "DEVELOPER_ATTENTION" and QUOTA_CODE.search(lead.get("dev_error") or ""):
@@ -413,6 +432,7 @@ def summarize(record: dict, step: str) -> dict:
         "dev_error": _code(developer.get("error_code")) if developer.get("error_code") else "",
         "reset": _text(reset.group(1).strip(), 40) if reset else "",
         "review_now": _review_now(record, published.get("head_sha")),
+        "ec2_unsent": _ec2_unsent(record, published.get("head_sha")),
         "review_by": _review_by(record)[0],
         "review_version": _review_by(record)[1],
         "debugs": len(_list(record, "high_debug")),
@@ -711,6 +731,7 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
             "route": lead.get("route") or UNKNOWN,
             "model": lead.get("model") or UNKNOWN,
             "quota": wait.startswith(("等額度恢復", "修復等額度恢復")),
+            "ec2_unsent": lead.get("ec2_unsent") or "",
             "review_by": lead.get("review_by") or "",
             "review_version": lead.get("review_version") or 0,
             "debugs": sum(r.get("debugs") or 0 for r in readable),
@@ -1064,13 +1085,20 @@ def place_external(cards: list, counts: dict, badges_known: bool) -> None:
     """Move cards that wait only on CI, the EC2 slot or an AI quota to EXTERNAL.
 
     A 等待合併 card whose CI is all green stays and is marked ``ready``. Unknown
-    CI data moves nothing."""
+    CI data moves nothing. A card whose last EC2 attempt did not run and that
+    no process is sending again stays in 測試中 and is marked ``resend``: it
+    does not move by itself (Owner 2026-12-04)."""
     for card in cards:
         column = card.get("column")
         reason = ""
         if card.get("quota"):
             reason = card.get("wait") or "等額度恢復"
         elif column == "testing" and card.get("step") == "RUN_REMOTE_TEST":
+            if card.get("ec2_unsent") and not card.get("running"):
+                card["resend"] = True
+                card["wait"] = card["step_text"] = (
+                    f"等重送：EC2 上次沒跑成（{card['ec2_unsent']}），現在沒有程序在重送")
+                continue
             reason = "等 EC2 測試"
         elif column == "merging" and badges_known and card.get("pr"):
             ci = card.get("ci")
@@ -1565,15 +1593,16 @@ class BoardRequestHandler(monitor.StateRequestHandler):
             board_term.list_sessions(self, self.server.term_state_dir)
         elif name == "term-ws" and send_body:
             board_term.websocket(self, query, self.server.term_state_dir)
-        elif name == "":
+        elif name == "board":
             # The Terminal page shows the board in a same-origin frame, so
             # switching pages never unloads the terminals (#3416).
             self._send_page("board.html", BOARD_CSP, send_body)
         elif name == "office":
             # The same read-only data drawn as an office (#3286); it reads board.json.
             self._send_page("office.html", BOARD_CSP, send_body)
-        elif name == "home":
+        elif name in ("", "home"):
             # The lobby (#3286): the day's numbers from the same board.json.
+            # It is the page the bare URL opens (Owner 2026-12-04).
             self._send_page("home.html", BOARD_CSP, send_body)
         elif name == "board.json":
             self._send_reply(200, self.server.get_bytes(), "application/json",

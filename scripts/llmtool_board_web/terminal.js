@@ -259,9 +259,9 @@
   // ---- 主頁 | 辦公室 | 任務白板 | 終端機 in one page: the other pages are shown in frames, so
   // switching never leaves this page and never ends a terminal -------------
   var views = {
-    home: { link: document.getElementById("go-home"), frame: document.getElementById("home-frame"), src: "home" },
+    home: { link: document.getElementById("go-home"), frame: document.getElementById("home-frame"), src: "./" },
     office: { link: document.getElementById("go-office"), frame: document.getElementById("office-frame"), src: "office" },
-    board: { link: document.getElementById("go-board"), frame: document.getElementById("board-frame"), src: "./" },
+    board: { link: document.getElementById("go-board"), frame: document.getElementById("board-frame"), src: "board" },
     term: { link: document.getElementById("go-term"), frame: null }
   };
   function view(which) {

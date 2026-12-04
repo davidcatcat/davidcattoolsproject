@@ -136,7 +136,7 @@
     mount(el("div", "room", null, wall, el("div", "floor", null, frames, mid, low)));
     zones.doors.count.textContent = "3 扇門";
     var doors = el("div", "doors");
-    [["office", "辦公室", "d-office", "看誰在做什麼"], ["./", "任務白板", "d-board", "看每張單子"],
+    [["office", "辦公室", "d-office", "看誰在做什麼"], ["board", "任務白板", "d-board", "看每張單子"],
       ["terminal", "終端機", "d-term", "下指令"]].forEach(function (d) {
       var a = el("a", "door " + d[2], null, el("span", "plate", d[1]), el("i", "leaf"), el("span", "note", d[3]));
       a.href = d[0];
