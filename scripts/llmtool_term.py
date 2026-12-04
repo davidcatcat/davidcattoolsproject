@@ -32,6 +32,7 @@ import json
 import os
 import pwd
 import secrets
+import select
 import signal
 import socket
 import socketserver
@@ -53,6 +54,7 @@ FRAME_MAX = 4 << 20                  # upper bound for one frame either way
 REQUEST_MAX = 4096
 KILL_DELAY = 3.0                     # close sends SIGHUP; what is left is killed after this long
 SWEEP_LIMIT = 3.0                    # the final clean-up never takes longer than this
+CLOSE_SCAN_LIMIT = 0.25              # close() looks for session members for at most this long
 SESSION_ENV = "LLMTOOL_TERM_SESSION"  # marks every process a session starts (Linux adoption)
 
 _ADOPTING = False                    # this process is a child subreaper (Linux)
@@ -143,8 +145,14 @@ def clean_env() -> dict:
 #    and stays unreaped until close ends, so the session id cannot be reused;
 #    every process whose session is that one is signalled. A process that began
 #    its own session is outside the guarantee: it is neither signalled nor
-#    waited for.
-# Every wait is bounded.
+#    waited for. A signal is sent to a non-child only through _signal_member,
+#    which holds a kernel watch (kqueue NOTE_EXIT) on that very process while it
+#    checks the session and signals, and sends nothing once the watch has fired.
+#    Between the last watch check and kill(2) the process could in principle
+#    exit, be reaped and its pid be reissued; macOS has no pid handle that closes
+#    this, so that single window (microseconds, against a pid space that must
+#    first wrap) is the one residual the platform leaves.
+# Every wait and every scan is bounded by a deadline.
 # ---------------------------------------------------------------------------
 
 def enable_adoption(on: bool = True) -> bool:
@@ -164,12 +172,12 @@ def enable_adoption(on: bool = True) -> bool:
 
 
 def _proc_stat(pid: int):
-    """(ppid, pgrp, session) of a Linux process, or None."""
+    """(ppid, pgrp, session, state) of a Linux process, or None."""
     try:
         with open(f"/proc/{pid}/stat", "rb") as handle:
             data = handle.read()
         rest = data[data.rindex(b")") + 2:].split()
-        return int(rest[1]), int(rest[2]), int(rest[3])
+        return int(rest[1]), int(rest[2]), int(rest[3]), rest[0].decode("ascii", "replace")
     except (OSError, ValueError, IndexError):
         return None
 
@@ -187,23 +195,33 @@ def _environ_marker(pid: int):
     return None
 
 
-def _adopted_of(session_id: str, session_pid: int) -> list:
-    """Children of this process, other than the shell, that belong to the session."""
-    me, out = os.getpid(), []
+def _session_procs(session_id: str, session_pid: int, deadline: float):
+    """Linux: (mine, pending) for the session, other than the shell.
+
+    mine: children of this process that belong to the session (same session id,
+    or the session marker in the environment): ours to kill and reap.
+    pending: processes that belong to the session but are not our children yet.
+    Their parent is still alive; once it ends they are adopted and become `mine`.
+    The sweep must keep going while any are pending."""
+    me, mine, pending = os.getpid(), [], []
     try:
         names = os.listdir("/proc")
     except OSError:
-        return out
+        return mine, pending
     for name in names:
-        if not name.isdigit() or int(name) == session_pid:
+        if time.monotonic() >= deadline:
+            break
+        if not name.isdigit() or int(name) in (session_pid, me):
             continue
         pid = int(name)
         stat = _proc_stat(pid)
-        if stat is None or stat[0] != me:
+        if stat is None:
             continue
+        if stat[0] != me and stat[3] in ("Z", "X"):
+            continue         # ended, only waiting for its own parent to reap it: nothing to wait for
         if stat[2] == session_pid or _environ_marker(pid) == session_id:
-            out.append(pid)
-    return out
+            (mine if stat[0] == me else pending).append(pid)
+    return mine, pending
 
 
 def _kill_adopted(pid: int) -> None:
@@ -249,9 +267,12 @@ def list_pids():
         return None
 
 
-def _session_members(sid: int, skip: int) -> list:
+def _session_members(sid: int, skip: int, deadline: float) -> list:
+    """macOS: processes in session sid. Stops looking when the deadline passes."""
     me, out = os.getpid(), []
     for pid in list_pids() or []:
+        if time.monotonic() >= deadline:
+            break
         if pid in (skip, me):
             continue
         try:
@@ -262,12 +283,31 @@ def _session_members(sid: int, skip: int) -> list:
     return out
 
 
-def _signal_member(pid: int, sig: int, sid: int) -> None:
+def _signal_member(pid: int, sig: int, sid: int) -> bool:
+    """Signal pid only if it is, now, a live member of session sid. True if signalled.
+
+    A kernel watch (kqueue NOTE_EXIT) is registered on the process first. If the
+    process had already ended, or ends before the check below, the watch reports
+    it and nothing is sent; the session check and the signal are therefore about
+    the process the watch holds, not about a stranger that was issued the same pid."""
     try:
-        if os.getsid(pid) == sid:        # still in the session of our unreaped shell
-            os.kill(pid, sig)
-    except OSError:
-        pass
+        queue = select.kqueue()
+    except (AttributeError, OSError):
+        return False
+    try:
+        watch = select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)
+        if queue.control([watch], 1, 0):         # ended already, or refused: send nothing
+            return False
+        if os.getsid(pid) != sid:                # not in the session of our unreaped shell
+            return False
+        if queue.control(None, 1, 0):            # it ended while we looked
+            return False
+        os.kill(pid, sig)
+        return True
+    except (AttributeError, OSError, ValueError):
+        return False
+    finally:
+        queue.close()
 
 
 def _title(value, default: str) -> str:
@@ -425,15 +465,16 @@ class Session:
             return info is not None
         return False
 
-    def _signal_all(self, sig: int) -> None:
-        """Signal the shell's group and, on macOS, every process of its session.
+    def _signal_all(self, sig: int, deadline: float) -> None:
+        """Signal the shell's group and, on macOS, every process of its session
+        (looking no longer than the deadline).
         Caller holds plock and has checked that the shell is unreaped."""
         try:
             os.killpg(self.pid, sig)
         except OSError:
             pass
         if sys.platform == "darwin":
-            for pid in _session_members(self.pid, self.pid):
+            for pid in _session_members(self.pid, self.pid, deadline):
                 _signal_member(pid, sig, self.pid)
 
     def close(self) -> None:
@@ -442,7 +483,7 @@ class Session:
             if self.closing or self.reaped:
                 return
             self.closing = True
-            self._signal_all(signal.SIGHUP)
+            self._signal_all(signal.SIGHUP, time.monotonic() + CLOSE_SCAN_LIMIT)
         self._timer = threading.Timer(KILL_DELAY, self._finish)
         self._timer.daemon = True
         self._timer.start()
@@ -458,7 +499,7 @@ class Session:
         deadline = time.monotonic() + SWEEP_LIMIT
         with self.plock:
             if not self.reaped:
-                self._signal_all(signal.SIGKILL)
+                self._signal_all(signal.SIGKILL, deadline)
         while not self._leader_gone() and time.monotonic() < deadline:
             time.sleep(0.01)
         if sys.platform == "darwin":
@@ -472,25 +513,30 @@ class Session:
             time.sleep(0.01)
 
     def _sweep_session(self, deadline: float) -> None:
+        """macOS: kill session members until a pass finds none left to signal."""
         while time.monotonic() < deadline:
+            sent = 0
             with self.plock:
                 if self.reaped:
                     return
-                members = _session_members(self.pid, self.pid)
-                for pid in members:
-                    _signal_member(pid, signal.SIGKILL, self.pid)
-            if not members:
+                for pid in _session_members(self.pid, self.pid, deadline):
+                    if _signal_member(pid, signal.SIGKILL, self.pid):
+                        sent += 1
+            if not sent:                 # none left (an ended one waiting to be reaped is not a target)
                 return
             time.sleep(0.02)
 
     def _sweep_adopted(self, deadline: float) -> None:
+        """Linux: kill and reap adopted session processes. Keep going while any
+        session process is still pending adoption (its parent is alive and may yet
+        end and hand it to us), until none is left or the deadline passes."""
         while time.monotonic() < deadline:
-            found = _adopted_of(self.id, self.pid)
-            if not found:
+            mine, pending = _session_procs(self.id, self.pid, deadline)
+            if not mine and not pending:
                 return
-            for pid in found:
+            for pid in mine:
                 _kill_adopted(pid)
-            for pid in found:
+            for pid in mine:
                 _reap_child(pid, deadline)
             time.sleep(0.01)
 

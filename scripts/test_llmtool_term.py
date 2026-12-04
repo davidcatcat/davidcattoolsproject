@@ -368,6 +368,112 @@ class RealProcessTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.dir, "signalled")))   # never signalled
 
 
+class _FakeQueue:
+    """A kqueue stand-in: each control() call returns the next prepared event list."""
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.closed = False
+
+    def control(self, changes, count, timeout):
+        return self.answers.pop(0) if self.answers else []
+
+    def close(self):
+        self.closed = True
+
+
+class SignalTargetTests(unittest.TestCase):
+    """The checks around a signal sent to a process that is not the host's child.
+
+    Needs from the environment: nothing (no terminal, HOME or temporary
+    directory); the kernel calls are replaced, so these run on every platform."""
+
+    def watch(self, answers):
+        queue = _FakeQueue(answers)
+        fake = mock.Mock(kqueue=mock.Mock(return_value=queue), kevent=mock.Mock(return_value=object()),
+                         KQ_FILTER_PROC=-5, KQ_EV_ADD=1, KQ_NOTE_EXIT=0x80000000)
+        patch = mock.patch.object(term, "select", fake)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return queue
+
+    def signal(self, getsid):
+        with mock.patch.object(os, "getsid", return_value=getsid), \
+                mock.patch.object(os, "kill") as kill:
+            sent = term._signal_member(4242, signal.SIGKILL, 77)
+        return sent, kill
+
+    def test_a_signal_is_sent_when_the_watch_is_quiet_and_the_session_matches(self):
+        queue = self.watch([[], []])
+        sent, kill = self.signal(77)
+        self.assertTrue(sent)
+        kill.assert_called_once_with(4242, signal.SIGKILL)
+        self.assertTrue(queue.closed)
+
+    def test_nothing_is_sent_when_the_process_had_already_ended(self):
+        queue = self.watch([[object()]])
+        sent, kill = self.signal(77)
+        self.assertFalse(sent)
+        self.assertEqual(kill.call_count, 0)
+        self.assertTrue(queue.closed)
+
+    def test_nothing_is_sent_when_it_is_in_another_session(self):
+        self.watch([[], []])
+        sent, kill = self.signal(78)
+        self.assertFalse(sent)
+        self.assertEqual(kill.call_count, 0)
+
+    def test_nothing_is_sent_when_it_ended_while_the_session_was_checked(self):
+        self.watch([[], [object()]])
+        sent, kill = self.signal(77)
+        self.assertFalse(sent)
+        self.assertEqual(kill.call_count, 0)
+
+    def test_nothing_is_sent_when_the_session_cannot_be_read(self):
+        self.watch([[], []])
+        with mock.patch.object(os, "getsid", side_effect=ProcessLookupError), \
+                mock.patch.object(os, "kill") as kill:
+            self.assertFalse(term._signal_member(4242, signal.SIGKILL, 77))
+        self.assertEqual(kill.call_count, 0)
+
+    def test_the_session_scan_stops_at_its_deadline(self):
+        with mock.patch.object(term, "list_pids", return_value=list(range(100, 1100))), \
+                mock.patch.object(os, "getsid", return_value=77) as getsid:
+            self.assertEqual(term._session_members(77, 5, time.monotonic() - 1.0), [])
+            self.assertEqual(getsid.call_count, 0)
+            seen = {"n": 0}
+
+            def slow(pid):
+                seen["n"] += 1
+                return 77
+
+            getsid.side_effect = slow
+            ticks = iter([0.0] * 3 + [10.0] * 5000)
+            with mock.patch.object(term.time, "monotonic", lambda: next(ticks)):
+                found = term._session_members(77, 5, 5.0)
+        self.assertEqual(len(found), 3)                  # stopped part-way, not after the whole list
+
+    def test_the_sweep_keeps_going_while_a_session_process_waits_to_be_adopted(self):
+        scans = [([], [901]), ([], [901]), ([902], []), ([], [])]
+        killed, reaped = [], []
+        with mock.patch.object(term, "_session_procs", side_effect=scans) as scan, \
+                mock.patch.object(term, "_kill_adopted", side_effect=killed.append), \
+                mock.patch.object(term, "_reap_child", side_effect=lambda pid, d: reaped.append(pid)):
+            session = term.Session.__new__(term.Session)
+            session.id, session.pid = "abc", 1
+            session._sweep_adopted(time.monotonic() + 5.0)
+        self.assertEqual(scan.call_count, 4)
+        self.assertEqual((killed, reaped), ([902], [902]))
+
+    def test_the_sweep_ends_at_its_deadline_when_a_process_never_arrives(self):
+        with mock.patch.object(term, "_session_procs", return_value=([], [901])):
+            session = term.Session.__new__(term.Session)
+            session.id, session.pid = "abc", 1
+            started = time.monotonic()
+            session._sweep_adopted(started + 0.2)
+        self.assertLess(time.monotonic() - started, 1.0)
+
+
 class ServerTests(unittest.TestCase):
     """The real host process and the board server, end to end."""
 
