@@ -172,6 +172,46 @@ not claimed (no test run is claimed; closure stays pending):
   check names and its default Mac workflow path from the CI profile; the
   regression test module `test_advance_ci_profile_defaults_2793.py`.
 
+### Dated follow-up note (2026-12-04, update)
+
+Follow-up to the "Real profile wiring and non-default regression" row:
+this note records, from the dated follow-up (2026-12-04) of
+`a13-project-context-consumer-handoff.md`, the present state of the
+deferred ProjectContext consumers. That follow-up is pinned to main
+`8077b12f3e250c0b4aa81562d807ef21da2bf764` and records the present
+state of main at the pin named there. All statements below are taken
+from that follow-up and are recorded as supplied (no test run, runtime
+validation, or exit closure is claimed):
+
+- The source search of main at the pin found five production importers
+  of `tools/llmtool/llmtool/project_context.py`:
+  `tools/llmtool/llmtool/d6_origin_binding.py`,
+  `tools/llmtool/llmtool/project_bootstrap_gate.py`,
+  `tools/llmtool/llmtool/project_context_adapter.py`,
+  `tools/llmtool/llmtool/d6_tooling_override.py` and
+  `tools/llmtool/llmtool/d6_project_context.py`, each described in
+  that follow-up from its source at the pin as to what it imports and
+  what it uses it for.
+- No module under `tools/llmtool/llmtool`, `tools/llmtool/scripts` or
+  `scripts` imports any of the five importers, so there is still no
+  wired ProjectContext consumer in production code, and the deferral of
+  unwired ProjectContext consumers recorded in the linked exit evidence
+  and in the phase handoffs of the handoff note therefore stays open.
+  The deferral is unchanged.
+
+The merged facts below are recorded as supplied (no test run, runtime
+validation, or exit closure is claimed):
+- [PR #3464](https://github.com/davidcatcat/davidcattoolsproject/pull/3464),
+  merged as `d9725298`: changed only
+  `a13-project-context-consumer-handoff.md`.
+- [PR #3466](https://github.com/davidcatcat/davidcattoolsproject/pull/3466),
+  merged as `3ef61aef`: changed only
+  `a13-project-context-consumer-handoff.md`.
+- [PR #3469](https://github.com/davidcatcat/davidcattoolsproject/pull/3469),
+  merged as `ebfaa5c4`, titled "the A13 profile wiring index agrees with
+  the exit evidence note": changed only
+  `a13-profile-wiring-evidence.md`.
+
 ## Status
 
 Closure is **pending**. Blocked work stays blocked: nothing here waives a
