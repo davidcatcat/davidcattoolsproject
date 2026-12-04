@@ -6222,6 +6222,113 @@ def _remote_receipt_test_policy(task, *, read_paths=(), config_loader=None):
             else 'LOCAL')
 
 
+_COMPLETION_TEST_NOT_RUN = ('NOT_APPLICABLE_DOCS_ONLY', 'DEFERRED_REMOTE_RECEIPT')
+_COMPLETION_EXCERPT_BYTES = 4096
+_COMPLETION_EXCERPT_LINES = 40
+
+
+def _completion_excerpt_text(value):
+    """The text of a stored output_excerpt, or ValueError when it has no known shape.
+
+    The completion step stores a list of excerpt items, each with a text field
+    (test_output_excerpts); absent, empty or plain text are read too. Only the
+    text fields are used.
+    """
+    if value is None:
+        return ''
+    if type(value) is str:
+        return value
+    if type(value) is list and all(
+            type(item) is dict and type(item.get('text')) is str for item in value):
+        return '\n'.join(item['text'] for item in value)
+    raise ValueError('output excerpt shape is not known')
+
+
+def _bounded_completion_excerpt(text):
+    """A stored test-output excerpt cut to the repair packet bounds, then screened."""
+    text = '\n'.join(text.splitlines()[:_COMPLETION_EXCERPT_LINES])
+    text = text.encode('utf-8')[:_COMPLETION_EXCERPT_BYTES].decode('utf-8', errors='ignore')
+    return _screen_text(text, _COMPLETION_EXCERPT_BYTES + 1024) if text.strip() else ''
+
+
+def completion_test_failure_source(task, *, executor_task):
+    """#3494: the repair source object of a failed LOCAL-policy completion test run.
+
+    Built from the stored completion record only; no test runs here. It is
+    admitted only when the completion is WAITING_EXECUTOR with missing_gates
+    exactly ['TEST_FAILED'], completion.executor_task_id is executor_task, the
+    Task's test policy is LOCAL, and every failing test entry and the stored
+    result head name one head. Failing entries are those the completion step
+    itself counts (exit code not 0, not a docs-only or deferred-receipt record).
+    Anything missing or malformed raises COMPLETION_TEST_FAILURE_INVALID
+    (review_repair_code); an excerpt that fails the sensitive screen raises the
+    screen's own refusal. Excerpts are bounded and screened.
+    """
+    from . import review_repair
+
+    def invalid():
+        error = LLMToolError('completion test failure is not repairable; details omitted')
+        error.review_repair_code = review_repair.COMPLETION_TEST_FAILURE_INVALID
+        return error
+
+    completion = task.get('completion') if type(task) is dict else None
+    developer = task.get('developer') if type(task) is dict else None
+    if (type(completion) is not dict or type(developer) is not dict or
+            type(executor_task) is not str or
+            completion.get('state') != 'WAITING_EXECUTOR' or
+            completion.get('missing_gates') != ['TEST_FAILED'] or
+            completion.get('executor_task_id') != executor_task):
+        raise invalid() from None
+    # The completion step defers to a receipt on the no-native-session Claude route
+    # and when the direct callback records REMOTE_RECEIPT; every other Task is LOCAL.
+    callback = developer.get('direct_result_callback')
+    callback_evidence = callback.get('evidence') if type(callback) is dict else None
+    policy = (callback_evidence.get('test_policy', 'LOCAL')
+              if type(callback_evidence) is dict else 'LOCAL')
+    if (policy != 'LOCAL' or
+            (developer.get('provider_profile') == 'claude' and
+             developer.get('backend_session_semantics') == 'NO_NATIVE_SESSION_ID_EXPOSED')):
+        raise invalid() from None
+    evidence = completion.get('evidence')
+    result = evidence.get('result') if type(evidence) is dict else None
+    head = result.get('result_head') if type(result) is dict else None
+    tests = evidence.get('tests') if type(evidence) is dict else None
+    if (type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None or
+            evidence.get('task_id') != task.get('task_id') or
+            evidence.get('run_id') != task.get('run_id') or
+            type(tests) is not list or not tests):
+        raise invalid() from None
+    failing = []
+    for item in tests:
+        if type(item) is not dict:
+            raise invalid() from None
+        if item.get('status') in _COMPLETION_TEST_NOT_RUN or item.get('exit_code') == 0:
+            continue
+        if (not review_repair.completion_test_path_ok(item.get('path')) or
+                item.get('source_sha') != head or
+                type(item.get('exit_code')) is not int or
+                type(item.get('output_sha256')) is not str or
+                re.fullmatch(r'[0-9a-f]{64}', item['output_sha256']) is None or
+                type(item.get('command_sha256')) is not str or
+                re.fullmatch(r'[0-9a-f]{64}', item['command_sha256']) is None):
+            raise invalid() from None
+        try:
+            bounded = _bounded_completion_excerpt(
+                _completion_excerpt_text(item.get('output_excerpt')))
+        except (UnicodeError, ValueError):
+            raise invalid() from None
+        failing.append({'path': item['path'], 'exit_code': item['exit_code'],
+                        'output_sha256': item['output_sha256'],
+                        'command_sha256': item['command_sha256'], 'excerpt': bounded})
+    paths = [item['path'] for item in failing]
+    if (not failing or len(failing) > review_repair.COMPLETION_TEST_MAX_FAILING or
+            len(set(paths)) != len(paths)):
+        raise invalid() from None
+    return {'task_id': task['task_id'], 'run_id': task['run_id'],
+            'executor_task': executor_task, 'head': head,
+            'failing_tests': sorted(failing, key=lambda item: item['path'])}
+
+
 def _docs_only_completion_tests(pr_number, git_evidence, github_get=None):
     """#2473: the NOT_APPLICABLE_DOCS_ONLY test record for a proven docs-only PR, else None.
 

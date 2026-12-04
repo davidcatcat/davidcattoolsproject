@@ -2111,16 +2111,37 @@ def _previous_receipt_failure(record, number, executor_task, d6, previous_head):
     return _claim_packet_sha(packet), modules
 
 
+def _previous_completion_failure(record, number, executor_task, previous_head):
+    """(claim identity, failing test paths) of the completion failure on previous_head, or None.
+
+    #3494: read from the stored completion record the caller holds, which is
+    rebuilt on every completion call. It answers only while that record still
+    holds the failure of previous_head; any other state gives None, so the
+    existing routing runs unchanged.
+    """
+    source = task_submission_cli.completion_test_failure_source(
+        record, executor_task=executor_task)
+    if source['head'] != previous_head:
+        return None
+    paths = [item['path'] for item in source['failing_tests']]
+    identity = review_repair.completion_test_identity_sha(
+        task_id=record['task_id'], pr_number=number, executor_task=executor_task,
+        head=previous_head,
+        failures=[(item['path'], item['output_sha256']) for item in source['failing_tests']])
+    return identity, paths
+
+
 def _previous_failures(record, number, executor_task, d6, previous_head, *, check_names,
                        linux_check, github_get, job_log_fetch):
     """Yield the failures on previous_head the last counted repair may have answered.
 
-    The earlier failure may be an EC2 or hosted remote-test receipt or a failed
-    hosted-CI check, whichever path the current failure arrives on, so both are
-    read: the receipt first, then each named check. Each is an (identity, failing
-    modules) pair; the caller keeps only the one whose identity is the failure
-    the repair claim answered. A source that cannot be read yields None, never a
-    guess.
+    The earlier failure may be an EC2 or hosted remote-test receipt, a failed
+    hosted-CI check or a failed LOCAL completion test run (#3494), whichever path
+    the current failure arrives on, so all are read: the receipt first, then each
+    named check, then the stored completion failure. Each is an (identity,
+    failing modules) pair; the caller keeps only the one whose identity is the
+    failure the repair claim answered. A source that cannot be read yields None,
+    never a guess.
     """
     try:
         yield _previous_receipt_failure(record, number, executor_task, d6, previous_head)
@@ -2133,6 +2154,10 @@ def _previous_failures(record, number, executor_task, d6, previous_head, *, chec
                 github_get, job_log_fetch)
         except Exception:
             yield None
+    try:
+        yield _previous_completion_failure(record, number, executor_task, previous_head)
+    except Exception:
+        yield None
 
 
 def _same_out_of_write_remote_failure(record, related, number, executor_task, d6, receipt, *,
@@ -2334,6 +2359,129 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         return 'CI_FAILED', [fail_code, code], None
     # No codes: task drive goes on to WAITING_REPAIR like the EC2 repair path.
     return 'CI_FAILED', [], result
+
+
+def _completion_test_source(record, d6, executor_task):
+    """The stored LOCAL completion test failure on the current head, or None.
+
+    #3494: None unless the stored completion record is admitted by
+    task_submission_cli.completion_test_failure_source and names the D6 head.
+    Nothing here runs a test.
+    """
+    head = d6.get('result_head') if type(d6) is dict else None
+    try:
+        source = task_submission_cli.completion_test_failure_source(
+            record, executor_task=executor_task)
+    except Exception:
+        return None
+    return source if source['head'] == head else None
+
+
+def _completion_test_hold(record, d6, executor_task, related):
+    """True when the stored failure already has a repair claim on this head.
+
+    The claim's own state then decides the next step, so the completion step does
+    not run the same local tests again while that repair is open.
+    """
+    if _completion_test_source(record, d6, executor_task) is None:
+        return False
+    return _remote_fail_action(related, d6['result_head']) != 'REPAIR_REVIEW'
+
+
+def _completion_route_refused(routed):
+    """True when a routed completion failure carries the refusal of its repair dispatch."""
+    return routed[0] == 'WAITING_EXECUTOR'
+
+
+def _route_completion_test_failure(*, store, record, fresh, task_id, executor_task, number,
+                                   d6, related, github_get, repair_review_call,
+                                   job_log_fetch=None, profile=None):
+    """#3494: route a stored LOCAL completion test failure to a repair.
+
+    record is the Task as this step began, fresh the Task after the completion
+    step. Return (step, codes, result), or None when fresh holds no admitted
+    failure, in which case the step keeps its WAITING_EXECUTOR / TEST_FAILED stop
+    for the PM. The failure goes back to the original Developer through
+    review_repair on the shared EC2/CI/completion count; no test runs here.
+    """
+    source = _completion_test_source(fresh, d6, executor_task)
+    if source is None:
+        return None
+    head = d6['result_head']
+    action = _remote_fail_action(related, head)
+    if action == 'REPAIR_OUTCOME_UNKNOWN':
+        unknown = _unknown_repair_detail(related, head)
+        if unknown is not None:
+            return action, [action, unknown['reason']], unknown
+        return action, [action], None
+    if action == 'WAITING_REPAIR':
+        return action, [action], None
+    if action == 'DEVELOPER_START_FAILED':
+        return action, [action], _start_failed_repair(related, head)
+    if action == 'DEVELOPER_ATTENTION':
+        return action, ['REPAIR_TASK_RECORD_UNAVAILABLE'], None
+    if action == 'PUBLISH':
+        # The repair answered but the head did not move: nothing to publish.
+        return 'REPAIR_RESULT_NOT_PUBLISHED', ['REPAIR_RESULT_NOT_PUBLISHED'], None
+    if action == TEST_REPAIR_NO_CHANGE_STOP:
+        return action, [action], None
+    retry_claim_id = None
+    if action == 'REPAIR_RETRY':
+        retry = next((item for item in reversed(related.get('repair_claims', []))
+                      if type(item) is dict and item.get('head_sha') == head and
+                      item.get('state') == 'DISPATCHED'), None)
+        retry_claim_id = retry.get('repair_task_id') if type(retry) is dict else None
+        if type(retry_claim_id) is not str:
+            return 'WAITING_EXECUTOR', ['TEST_FAILED', 'REPAIR_CLAIM_UNAVAILABLE'], None
+    else:
+        # #3319: the same failing set outside write as after the last counted
+        # repair; judged before the repair-count limit.
+        if profile is None:
+            check_names, linux_check = (), None
+        else:
+            linux_check = profile.linux_code_check
+            check_names = (linux_check, profile.macos_check)
+        fetch = _read_ci_job_log if job_log_fetch is None else job_log_fetch
+        paths = [item['path'] for item in source['failing_tests']]
+        same_failure = _same_out_of_write_failure(
+            record, related, number, head, paths,
+            lambda previous_head: _previous_failures(
+                record, number, executor_task, d6, previous_head,
+                check_names=check_names, linux_check=linux_check,
+                github_get=github_get, job_log_fetch=fetch),
+            d6.get('root') if type(d6) is dict else None)
+        if same_failure is not None:
+            return 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE], same_failure
+        if _test_family_used_up(fresh, number, head, store):
+            return 'STOPPED', ['TEST_FAIL_LIMIT_REACHED'], None
+    if type(d6.get('root')) is not str:
+        return 'REFUSED', ['D6_BINDING_UNAVAILABLE'], None
+    provider = (fresh.get('developer') or {}).get('provider_profile')
+    if provider in ('codex', 'claude') and shutil.which(provider) is None:
+        return 'RUNTIME_NOT_ON_PATH', ['RUNTIME_NOT_ON_PATH'], None
+    invoke = repair_review_call or review_repair.repair_review
+    try:
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
+            value = invoke(store=store, task_id=task_id, executor_task=executor_task,
+                           pr_number=number, auto_review=False, github_get=github_get,
+                           retry_claim_id=retry_claim_id, completion_test_failure=source,
+                           auto=True)
+        emitted = captured.getvalue().strip()
+        try:
+            result = json.loads(emitted) if emitted else value
+        except (TypeError, ValueError):
+            result = value
+    except Exception as exc:
+        code = _refusal(exc, 'review_repair_code')
+        if code == 'REPAIR_LIMIT_REACHED':
+            return 'STOPPED', ['TEST_FAIL_LIMIT_REACHED'], None
+        if code == 'DIRECT_DISPATCH_LEASE_BUSY':
+            return 'WAITING_REPAIR', [code], None
+        # Any other refusal leaves the stop for the PM as it was, with the reason.
+        return 'WAITING_EXECUTOR', ['TEST_FAILED', code], None
+    # No codes: task drive goes on to WAITING_REPAIR like the EC2 repair path.
+    return 'REPAIR_REVIEW', [], result
 
 
 def _receipt_not_executed(receipt):
@@ -8748,6 +8896,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         claim = next(c for c in reversed(_non_ruling_claims(record)) if type(c) is dict and
                      c.get('pr') == number and c.get('head_sha') == d6['result_head'])
         invoke = run_task_complete_call or task_submission_cli.run_task_complete
+        completion_missing = None
+        if _completion_test_hold(record, d6, executor_task, related):
+            # #3494: the stored LOCAL test failure of this head already has a repair
+            # claim; its state decides the step below, so the same tests are not
+            # run again on the Mac while that repair is open.
+            invoke = lambda _args, *, store: 1
         try:
             args = Namespace(task_id=task_id, executor_task=executor_task,
                              reviewer_task=claim.get('reviewer_task'), pr=number)
@@ -8762,6 +8916,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             fresh = store.get(task_id)
             completion = fresh.get('completion') or {}
             missing = completion.get('missing_gates', [])
+            completion_missing = list(missing) if type(missing) is list else None
             if 'CI' in ' '.join(missing) or any(str(item).startswith(('CI_', 'PR_', 'REQUIRED_CI')) for item in missing):
                 codes.extend(item for item in missing if str(item).startswith(('CI_', 'PR_', 'REQUIRED_CI')))
                 step = 'CI_FAILED' if 'REQUIRED_CI_FAILED' in missing else 'WAITING_CI'
@@ -8806,6 +8961,20 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         except Exception as exc:
             ack_context['failed'] = True
             codes.append(_refusal(exc, 'completion_code'))
+        if (step == 'WAITING_EXECUTOR' and completion_missing == ['TEST_FAILED'] and
+                type(d6) is dict):
+            # #3494: a LOCAL completion test failure that the binding admits goes
+            # back to the original Developer; any other TEST_FAILED stays a stop.
+            completion_routed = _route_completion_test_failure(
+                store=store, record=record, fresh=fresh, task_id=task_id,
+                executor_task=executor_task, number=number, d6=d6, related=related,
+                github_get=get, repair_review_call=repair_review_call,
+                job_log_fetch=ci_job_log_fetch, profile=ci)
+            if completion_routed is not None:
+                if _completion_route_refused(completion_routed):
+                    ack_context['failed'] = True
+                step, codes, result = (completion_routed[0], list(completion_routed[1]),
+                                       completion_routed[2])
         if step == 'CI_FAILED' and ci is None:
             # #2793 A13.0 slice 6: never route under the default names.
             step = 'REFUSED'
