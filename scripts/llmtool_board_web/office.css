@@ -106,8 +106,12 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .scr.on { animation: glow .8s steps(2, jump-none) infinite; }
 .paper { width: 16px; height: 20px; background: #fff; border: 3px solid var(--ink); }
 .paper.flip { animation: flip 1.6s steps(3, jump-none) infinite; }
-.walker { display: flex; align-items: center; }
-.walker .bubble { flex-direction: row; }   /* the PM's words stand to its left, so they cover nothing above */
+.walker { display: flex; align-items: center; position: relative; }
+/* the PM stays centred over its desk; its words hang to its left, so they cover nothing above */
+.walker .bubble { flex-direction: row; position: absolute; right: 100%; top: 50%; transform: translateY(-50%); }
+.z-pm .zbody { container-type: inline-size; }
+.walker .bubble { width: max-content; max-width: calc(50cqw - 24px); }   /* a narrow room wraps the words instead of cutting them */
+.walker .say { white-space: normal; min-width: 0; }
 .walker .tail { width: 8px; height: 4px; }
 .walker.on { animation: pace 6s steps(12) infinite; }
 .trayrow { flex: none; display: flex; align-items: flex-end; justify-content: center; gap: 8px; min-height: 22px; }
