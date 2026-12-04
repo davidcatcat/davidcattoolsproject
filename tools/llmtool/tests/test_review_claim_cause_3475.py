@@ -75,65 +75,63 @@ class ReviewClaimCauseTests(unittest.TestCase):
     """Pin unknown_reason classification for Reviewer endings without a verdict."""
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.store = _real_store(self.temp.name)
         self.executor = SimpleNamespace(root='/repo/executor', common_dir='/repo/.git')
         self.reviewer = SimpleNamespace(root='/repo/reviewer')
 
-    def tearDown(self):
-        self.temp.cleanup()
-
     def _dispatch_with_subprocess(self, *, reviewer_key, proc_result, version=1):
-        preflight = (TASK, self.executor, HEAD, BASE, reviewer_key)
-        gate = SimpleNamespace(allowed=True, reason_code='OWNER_POLICY_ALLOWED')
-        role_map = {
-            'reviewer': {
-                'provider': 'claude',
-                'config_dir': '/private/test-reviewer-account',
-                'model': CLAUDE_MODEL,
-                'source': 'roles',
-            },
-            'codex-reviewer': {
-                'provider': 'codex',
-                'config_dir': None,
-                'model': CODEX_MODEL,
-                'effort': 'high',
-                'source': 'roles',
-            },
-            'agy-reviewer': {
-                'provider': 'agy',
-                'config_dir': None,
-                'model': AGY_MODEL,
-                'effort': 'medium',
-                'source': 'roles',
-            },
-        }
-        with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
-                patch.object(review_dispatch.worker_dispatch, 'evaluate', return_value=gate), \
-                patch.object(review_dispatch, '_resolve_github_login', return_value='reviewer-user'), \
-                patch.object(review_dispatch, '_review_rules',
-                             return_value=(_STUB_RULES_PREFIX, _STUB_RULES_SHA256)), \
-                patch.object(review_dispatch.role_config, 'resolve_role',
-                             side_effect=lambda role: role_map[role]), \
-                patch.object(review_dispatch.task_completion, 'read_d6_registration',
-                             return_value=self.reviewer), \
-                patch.object(review_dispatch.shutil, 'which', return_value='/fake/cli'), \
-                patch.object(review_dispatch.developer_routes, 'role_timeout', return_value=60), \
-                patch.object(review_dispatch.subprocess, 'run', return_value=proc_result):
-            with self.assertRaises(LLMToolError):
-                review_dispatch.dispatch_review(
-                    store=self.store,
-                    task_id=TASK,
-                    executor_task='executor-d6',
-                    pr_number=42,
-                    version=version,
-                    create_d6=lambda **_: None,
-                    bind_session=lambda **_: None,
-                    prompt_renderer=lambda *_: 'bound prompt',
-                )
-        reopened = task_store.TaskStore(Path(self.temp.name).resolve())
-        claims = reopened.get(TASK)['review_dispatch_claim']
-        return claims[-1]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = _real_store(temp_dir)
+            preflight = (TASK, self.executor, HEAD, BASE, reviewer_key)
+            gate = SimpleNamespace(allowed=True, reason_code='OWNER_POLICY_ALLOWED')
+            role_map = {
+                'reviewer': {
+                    'provider': 'claude',
+                    'config_dir': '/private/test-reviewer-account',
+                    'model': CLAUDE_MODEL,
+                    'source': 'roles',
+                },
+                'codex-reviewer': {
+                    'provider': 'codex',
+                    'config_dir': None,
+                    'model': CODEX_MODEL,
+                    'effort': 'high',
+                    'source': 'roles',
+                },
+                'agy-reviewer': {
+                    'provider': 'agy',
+                    'config_dir': None,
+                    'model': AGY_MODEL,
+                    'effort': 'medium',
+                    'source': 'roles',
+                },
+            }
+            with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+                    patch.object(review_dispatch.worker_dispatch, 'evaluate', return_value=gate), \
+                    patch.object(review_dispatch, '_resolve_github_login', return_value='reviewer-user'), \
+                    patch.object(review_dispatch, '_review_rules',
+                                 return_value=(_STUB_RULES_PREFIX, _STUB_RULES_SHA256)), \
+                    patch.object(review_dispatch.role_config, 'resolve_role',
+                                 side_effect=lambda role: role_map[role]), \
+                    patch.object(review_dispatch.task_completion, 'read_d6_registration',
+                                 return_value=self.reviewer), \
+                    patch.object(review_dispatch.shutil, 'which', return_value='/fake/cli'), \
+                    patch.object(review_dispatch.developer_routes, 'role_timeout', return_value=60), \
+                    patch.object(review_dispatch.subprocess, 'run', return_value=proc_result):
+                with self.assertRaises(LLMToolError):
+                    review_dispatch.dispatch_review(
+                        store=store,
+                        task_id=TASK,
+                        executor_task='executor-d6',
+                        pr_number=42,
+                        version=version,
+                        create_d6=lambda **_: None,
+                        bind_session=lambda **_: None,
+                        prompt_renderer=lambda *_: 'bound prompt',
+                    )
+            reopened = task_store.TaskStore(Path(temp_dir).resolve())
+            claims = reopened.get(TASK)['review_dispatch_claim']
+            self.assertEqual(len(claims), 1)
+            return claims[0]
 
     def test_claude_reviewer_causes_and_unknown(self):
         cases = (
