@@ -5168,6 +5168,18 @@ def _agy_blocked_run_ended(developer):
     return type(execution) is dict and execution.get('cleanup_status') == 'CONFIRMED'
 
 
+def _empty_direct_diff(developer):
+    """#2974: True when a Developer's recorded diff is empty (the one definition).
+
+    Used by derive_repair_state (a repair answer), _repair_has_result and the
+    continuation result refusal (#3490), so no second definition of an empty
+    change exists.
+    """
+    return (type(developer) is dict and
+            developer.get('artifact_format') == 'unified_diff' and
+            developer.get('artifact') == '')
+
+
 def derive_repair_state(repair_record):
     """Normalize a repair Task record into the state used by the advance loop.
 
@@ -5202,8 +5214,7 @@ def derive_repair_state(repair_record):
         # #2974: a direct-route answer whose recorded diff is empty changed
         # nothing (for example a SPEC_MISMATCH answer). Publishing it re-reviews
         # the same head forever, so it is a no-change answer like Claude's.
-        if (developer.get('artifact_format') == 'unified_diff' and
-                developer.get('artifact') == ''):
+        if _empty_direct_diff(developer):
             return 'BLOCKED'
         return 'RESPONDED'
     if state == 'DEVELOPER_OUTCOME_UNKNOWN':
@@ -7542,8 +7553,46 @@ def _repair_has_result(developer):
     """
     return (type(developer) is dict and
             developer.get('state') == 'DEVELOPER_RESPONDED' and
-            not (developer.get('artifact_format') == 'unified_diff' and
-                 developer.get('artifact') == ''))
+            not _empty_direct_diff(developer))
+
+
+CONTINUATION_RESULT_EMPTY = 'CONTINUATION_RESULT_EMPTY'
+
+
+def _continuation_result_empty(record):
+    """#3490: True for a continuation Task whose responded result changed nothing.
+
+    A continuation records ``continues``. Its result is empty when the recorded
+    diff is empty by the #2974 classification (_empty_direct_diff), or when the
+    Claude run recorded that it carried the lineage's committed head and made
+    no change of its own (carried_result mode NO_RUN_CHANGES). A Task without
+    ``continues`` is never judged here.
+    """
+    if type(record) is not dict or type(record.get('continues')) is not str:
+        return False
+    developer = record.get('developer')
+    if type(developer) is not dict or developer.get('state') != 'DEVELOPER_RESPONDED':
+        return False
+    if _empty_direct_diff(developer):
+        return True
+    callback = developer.get('direct_result_callback')
+    evidence = callback.get('evidence') if type(callback) is dict else None
+    carried = evidence.get('carried_result') if type(evidence) is dict else None
+    return type(carried) is dict and carried.get('mode') == 'NO_RUN_CHANGES'
+
+
+def _continuation_empty_refusal(task_id):
+    """The refusal for an empty continuation result; it writes no Task record.
+
+    The Task stays as it was, so the PM's legal next commands still work: a
+    new continuation of this Task, or abandoning it.
+    """
+    return {'task_id': task_id, 'step': 'REFUSED',
+            'result': {'reason': 'The continuation Developer changed nothing; no test, '
+                                 'review or publish step is spent on it. The Task is '
+                                 'unchanged: record a new continuation or abandon it.',
+                       'next_commands': ['new continuation', 'abandon']},
+            'next': 'REFUSED', 'codes': [CONTINUATION_RESULT_EMPTY], 'acked': []}
 
 
 def _repair_chain_refusal(record, store, executor_task, d6, *, main_commit_call=None):
@@ -8231,6 +8280,11 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         return consume(
             {'task_id': task_id, 'step': 'D6_BINDING_UNAVAILABLE', 'result': None,
              'next': 'D6_BINDING_UNAVAILABLE', 'codes': [code]}, record, store, None)
+    if _continuation_result_empty(record):
+        # #3490: an empty continuation result is refused here, before any publish,
+        # test, review or repair step is spent on it. Nothing is written.
+        ack_context['failed'] = True
+        return _continuation_empty_refusal(task_id)
     # #1019: completion's chain refusal comes before any publish, EC2, review or
     # repair dispatch. No completion event is acknowledged: the PM keeps them.
     chain_code = _repair_chain_refusal(record, store, executor_task, d6, **chain_kwargs)
