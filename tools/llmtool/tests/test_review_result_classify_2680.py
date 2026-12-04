@@ -27,6 +27,10 @@ A stored ruling claim at version 91 or above is recognised and is not a
 change: as before (the old ``review_kind`` gave None there, while below 91 it
 gave formal), it is skipped, so an older formal FAIL is still returned. The
 reader asks review_classify.is_before_security_versions for that boundary.
+Below 91 a stored ruling claim is a candidate, and its stored word is read as a
+formal word, as before: a stored FAIL or FIX gives its text, RULING gives none.
+An item that is not exactly a dict (a dict subclass, which review_classify
+recognises) is skipped, as before.
 
 _comment_result_text
 - C5: a claim of unknown kind without a ``purpose`` key (a ``review_kind``
@@ -59,6 +63,10 @@ _DROP = object()
 
 
 class _Word(str):
+    pass
+
+
+class _Claim(dict):
     pass
 
 
@@ -173,10 +181,23 @@ class DiagnosisRecognisedTests(unittest.TestCase):
         self.assertIsNone(_body(_task(newer)))
         older = _ruling(version=2, updated_at=T0)
         self.assertEqual(_body(_task(_completed(), older)), FORMAL_TEXT)
-        # A ruling's word is never a FAIL, even if a FAIL word were stored.
-        failing = _ruling(updated_at=T2)
-        failing['review_result']['verdict'] = 'FAIL'
-        self.assertIsNone(_body(_task(_completed(), failing)))
+        # Below version 91 the old reader read a ruling's stored word as a
+        # formal word, so a stored FAIL or FIX still gives the ruling's text.
+        for word in ('FAIL', 'FIX'):
+            with self.subTest(word=word):
+                failing = _ruling(updated_at=T2)
+                failing['review_result']['verdict'] = word
+                self.assertEqual(_body(_task(_completed(), failing)), OTHER_TEXT)
+                self.assertEqual(_body(_task(failing)), OTHER_TEXT)
+        for word in ('PASS', 'BLOCKED', 'RULING'):
+            with self.subTest(word=word):
+                other = _ruling(updated_at=T2)
+                other['review_result']['verdict'] = word
+                self.assertIsNone(_body(_task(_completed(), other)))
+        # From version 91 a ruling holding a FAIL word is still skipped.
+        skipped = _ruling(version=91, updated_at=T2)
+        skipped['review_result']['verdict'] = 'FAIL'
+        self.assertEqual(_body(_task(_completed(), skipped)), FORMAL_TEXT)
         # A ruling with a non-str time stops the read, as a formal claim does.
         self.assertIsNone(_body(_task(_completed(), _ruling(updated_at=None))))
 
@@ -235,6 +256,27 @@ class DiagnosisUnknownTests(unittest.TestCase):
         for item in (None, 'claim', 3, ['claim']):
             with self.subTest(item=item):
                 self.assertEqual(_body(_task(item, _completed())), FORMAL_TEXT)
+
+    def test_dict_subclass_claims_are_skipped_as_before(self):
+        # review_classify recognises a dict subclass, but the reader skipped
+        # every item that is not exactly a dict, and still does.
+        for case, claim in (
+                ('formal', _completed(version=2, updated_at=T2, text=OTHER_TEXT)),
+                ('formal FIX', _completed(version=2, updated_at=T2, text=OTHER_TEXT,
+                                          verdict='FIX')),
+                ('ruling', _ruling(version=2, updated_at=T2)),
+                ('formal, non-str time', _completed(version=2, updated_at=None,
+                                                    text=OTHER_TEXT))):
+            with self.subTest(case=case):
+                subclass = _Claim(claim)
+                self.assertNotEqual(review_classify.classify_item_kind(subclass),
+                                    review_classify.UNKNOWN)
+                self.assertIsNone(_body(_task(subclass)))
+                self.assertEqual(_body(_task(_completed(), subclass)), FORMAL_TEXT)
+                self.assertEqual(_body(_task(subclass, _completed())), FORMAL_TEXT)
+                # The same claim as an exact dict is still a candidate.
+                if case in ('formal', 'formal FIX'):
+                    self.assertEqual(_body(_task(_completed(), dict(claim))), OTHER_TEXT)
 
     def test_c3_str_subclass_word_gives_no_text(self):
         for word in ('FAIL', 'FIX'):

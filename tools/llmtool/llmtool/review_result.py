@@ -270,11 +270,13 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
 
     #2680: each claim's kind, version and stored word come from review_classify.
     Formal claims and ruling claims below the first security version (asked of
-    review_classify) are candidates (a ruling claim never holds a FAIL, so a
-    newer ruling leaves no text, as before); a ruling claim from that version
-    on, and a security claim, are not, as before. A
-    claim of unknown kind or version is skipped by itself and changes nothing
-    about the other claims.
+    review_classify) are candidates; a ruling claim from that version on, and a
+    security claim, are not, as before. A candidate ruling claim's stored word
+    is read as a formal claim's word, as before, so a stored FAIL or FIX still
+    gives its text and a stored RULING gives none. A claim of unknown kind or
+    version is skipped by itself and changes nothing about the other claims.
+    An item that is not exactly a dict (a dict subclass included) is skipped,
+    as before.
     """
     claims = task.get('review_dispatch_claim', [])
     if type(claims) is dict:
@@ -283,6 +285,10 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
         return None
     matching = []
     for claim in claims:
+        # The reader's existing exact-dict skip, kept unchanged: a dict
+        # subclass was never a candidate here (review_classify accepts one).
+        if type(claim) is not dict:
+            continue
         kind = review_classify.classify_item_kind(claim)
         claim_version = review_classify.classify_item_version(claim)
         if (kind not in (review_classify.KIND_FORMAL, review_classify.KIND_RULING) or
@@ -301,10 +307,10 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
         if type(at) is not str:
             return None
         if before is None or at <= before:
-            matching.append((at, claim_version, kind, claim))
+            matching.append((at, claim_version, claim))
     if not matching:
         return None
-    _at, _version, latest_kind, latest = max(matching, key=lambda entry: entry[:2])
+    _at, _version, latest = max(matching, key=lambda entry: entry[:2])
     if 'comment_result' in latest:
         # #2970: the claim keeps its dispatch time, so ``before`` also bounds
         # the time the text was bound to it.
@@ -317,14 +323,13 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
         result = latest.get('review_result') or {}
         # A Codex Reviewer stores its JSON verdict word: FIX is posted as "Verdict: FAIL"
         # and classified REVIEW_FAIL (review_dispatch), so it is a formal FAIL here too.
-        # A ruling claim's word is read at its own place, where FAIL and FIX are
-        # never listed.
-        place = (review_classify.PLACE_STORED_RULING_RESULT
-                 if latest_kind == review_classify.KIND_RULING
-                 else review_classify.PLACE_STORED_FORMAL_RESULT)
+        # A candidate ruling claim (below the first security version) was read
+        # as a formal claim before, so its stored word is read at the formal
+        # place too: a stored FAIL or FIX gives its text, RULING gives none.
         if (latest.get('state') != 'COMPLETED' or
                 result.get('head') != head or result.get('task_id') != task.get('task_id') or
-                review_classify.classify_result_word(result, place) not in
+                review_classify.classify_result_word(
+                    result, review_classify.PLACE_STORED_FORMAL_RESULT) not in
                 (review_classify.WORD_FAIL, review_classify.WORD_FIX)):
             return None
         text = result.get('review_text')
