@@ -845,6 +845,19 @@ def _attach_outside_reads(developer, outside_reads):
         pass
 
 
+def _attach_partial_work(developer, exc, error_code):
+    """#3484: record whether the D6 holds partial work on ROUTE_OUTPUT_TOO_LARGE."""
+    if error_code != 'ROUTE_OUTPUT_TOO_LARGE':
+        return
+    facts = getattr(exc, 'observed_facts', None)
+    if not isinstance(facts, dict):
+        facts = getattr(exc, 'facts', None)
+    partial = facts.get('d6_partial_work') if isinstance(facts, dict) else None
+    developer['d6_partial_work'] = (
+        partial if (type(partial) is bool or partial == 'UNKNOWN') else 'UNKNOWN'
+    )
+
+
 def _developer_outside_reads_packet(outside_reads):
     """Fixed runtime-observation label next to developer_reported."""
     return {'label': DEVELOPER_OUTSIDE_READS_LABEL, **outside_reads}
@@ -8243,6 +8256,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None):
                                           'agy', 'BLOCKED'))
             if execution is not None:
                 developer['execution'] = execution
+        _attach_partial_work(developer, exc, error_code)
         store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer)
         _print(_task_view(store.get(task['task_id'])))
@@ -9083,6 +9097,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             developer['blocked_reason'] = exc.blocked_reason
         if exc.progress is not None:
             developer['progress'] = exc.progress
+        _attach_partial_work(developer, exc, error_code)
         store.update(task['task_id'], developer=developer)
         _print(_task_view(store.get(task['task_id'])))
         return 1

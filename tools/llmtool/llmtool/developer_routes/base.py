@@ -348,6 +348,10 @@ class DeveloperRoute(ABC):
         """Optional hook, default none: metadata of out-of-scope read tool calls."""
         return None
 
+    def stdout_collector(self):
+        """Optional hook, default none: incremental collector for bounded stdout."""
+        return None
+
     def validate_request(self, request: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(request, Mapping):
             raise RouteError(f'{self.name.upper()}_REQUEST_INVALID')
@@ -685,7 +689,7 @@ def resolve_route_max_source_total_bytes(route: Any, *,
     return val
 
 
-def _default_runner(argv, cwd, env, timeout, *, on_child=None):
+def _default_runner(argv, cwd, env, timeout, *, on_child=None, stdout_collector=None):
     started = time.monotonic()
     deadline = started + timeout
     lifecycle = CLIProcessLifecycle('direct-developer-route', deadline=deadline + 5)
@@ -713,6 +717,8 @@ def _default_runner(argv, cwd, env, timeout, *, on_child=None):
                     chunk = os.read(key.fileobj.fileno(), 8192)
                     if not chunk:
                         selector.unregister(key.fileobj)
+                    elif key.data == 'stdout' and stdout_collector is not None:
+                        stdout_collector.feed(chunk)
                     else:
                         target, cap = ((out, MAX_STDOUT_BYTES) if key.data == 'stdout'
                                        else (err, MAX_STDERR_BYTES))
@@ -723,7 +729,9 @@ def _default_runner(argv, cwd, env, timeout, *, on_child=None):
             if remaining <= 0:
                 raise TimeoutError from None
             process.wait(timeout=remaining)
-            return process.returncode, bytes(out), bytes(err)
+            stdout_bytes = (stdout_collector.finish()
+                            if stdout_collector is not None else bytes(out))
+            return process.returncode, stdout_bytes, bytes(err)
         finally:
             selector.close()
             process.stdout.close()
@@ -1313,6 +1321,25 @@ def _fire_delivered(route, on_delivered):
         raise RouteError(_route_code(route, 'DELIVERY_CALLBACK_FAILED')) from None
 
 
+def _partial_work_facts(root, snapshot, before, before_status_paths):
+    """Observe whether the D6 worktree holds partial work after a run refusal."""
+    try:
+        after = snapshot(root)
+        changed_paths = _changed_files(before, after)
+        after_status_paths = set(_git_status_paths(root))
+        new_status_paths = tuple(sorted(after_status_paths - before_status_paths))
+        all_changed = tuple(sorted(set(changed_paths) | set(new_status_paths)))
+        return {
+            'd6_partial_work': bool(all_changed),
+            'changed_files': all_changed[:200],
+        }
+    except Exception:
+        return {
+            'd6_partial_work': 'UNKNOWN',
+            'changed_files': (),
+        }
+
+
 def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
               runner=None, boundary, snapshot, on_launch=None, on_delivered=None,
               on_child=None):
@@ -1478,20 +1505,28 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         shutil.rmtree(private_tmp, ignore_errors=True)
         raise RouteError(_route_code(route, 'REQUEST_INVALID')) from None
     execute = runner or _default_runner
+    stdout_collector = route.stdout_collector()
     try:
         runner_args = (argv, value['root'], env, value['timeout'])
-        if on_child is None:
-            code, stdout, stderr = execute(*runner_args)
-        else:
-            code, stdout, stderr = execute(*runner_args, on_child=on_child)
+        runner_kwargs = {}
+        if on_child is not None:
+            runner_kwargs['on_child'] = on_child
+        if stdout_collector is not None and execute is _default_runner:
+            runner_kwargs['stdout_collector'] = stdout_collector
+        code, stdout, stderr = execute(*runner_args, **runner_kwargs)
     except TimeoutError:
         shutil.rmtree(private_tmp, ignore_errors=True)
         raise RouteError(_route_code(route, 'TIMEOUT')) from None
     except subprocess.TimeoutExpired:
         shutil.rmtree(private_tmp, ignore_errors=True)
         raise RouteError(_route_code(route, 'TIMEOUT')) from None
-    except RouteError:
+    except RouteError as exc:
         shutil.rmtree(private_tmp, ignore_errors=True)
+        if exc.code == 'ROUTE_OUTPUT_TOO_LARGE':
+            exc.observed_facts.update(
+                _partial_work_facts(value['root'], snapshot, before, before_status_paths))
+            if exc.execution_facts is None:
+                exc.execution_facts = _post_run_execution_facts(None, None, started, execute)
         raise
     except Exception as exc:
         shutil.rmtree(private_tmp, ignore_errors=True)
@@ -1524,6 +1559,9 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
             log_text = ''
     shutil.rmtree(private_tmp, ignore_errors=True)
     try:
+        if stdout_collector is not None and execute is not _default_runner and type(stdout) is bytes:
+            stdout_collector.feed(stdout)
+            stdout = stdout_collector.finish()
         if (type(code) is not int or type(stdout) is not bytes or type(stderr) is not bytes or
                 len(stdout) > MAX_STDOUT_BYTES or len(stderr) > MAX_STDERR_BYTES):
             raise RouteError(_route_code(route, 'RUNNER_RESULT_INVALID'))
@@ -1635,6 +1673,9 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         except Exception:
             raise RouteError(_route_code(route, 'OUTPUT_INVALID')) from None
     except RouteError as exc:
+        if exc.code == 'ROUTE_OUTPUT_TOO_LARGE':
+            exc.observed_facts.update(
+                _partial_work_facts(value['root'], snapshot, before, before_status_paths))
         if exc.execution_facts is None:
             exc.execution_facts = _post_run_execution_facts(code, stdout, started, execute)
         if exc.stderr_excerpt is None and type(stderr) is bytes:
