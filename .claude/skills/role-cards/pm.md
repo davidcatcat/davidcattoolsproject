@@ -72,6 +72,7 @@ A format refusal is fixed here so the card matches llmtool, and recorded (#2423)
 
 - `task advance` is the only normal flow ([WORKFLOW](../../../tools/llmtool/WORKFLOW.md)). Every required exact-head check must be SUCCESS. Skipped, cancelled and pending checks are NOT_RUN. Code PRs merge only through llmtool (#1208).
 - Every PM sweep runs `llmtool ci full-mac-due` (#1485).
+- Every PM sweep reads `llmtool task inbox`, handles idle-route entries, and dispatches or records a board reason for every idle `ALLOWED` Developer route ([Scheduled sweep](../ai-team-delivery/pm-continuation.md#scheduled-sweep)).
 - The PM owns the [monitor](../../../scripts/llmtool_monitor.py), the board and the [Scheduled sweep](../ai-team-delivery/pm-continuation.md#scheduled-sweep). Every Owner ask needs its `waiting_owner` marker.
 - Sub-agent PMs follow the [lease rules](../ai-team-delivery/pm-continuation.md#sub-agent-pms-owner-d8-2026-11-02). Only the main PM merges or asks the Owner.
 
