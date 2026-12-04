@@ -16,7 +16,7 @@ import unittest
 
 from llmtool import review_classify, review_result
 from llmtool.review_classify import (
-    UNKNOWN, classify_item_kind, classify_verdict_word)
+    UNKNOWN, classify_item_kind, classify_item_version, classify_verdict_word)
 
 
 MODULE_PATH = Path(review_classify.__file__)
@@ -408,6 +408,93 @@ class ItemKindTableTest(unittest.TestCase):
                 self.assertEqual(classify_item_kind(_FrozenDict(item)), new)
 
 
+def _version_rows():
+    """(case, item, expected): each recognised kind and each broken shape."""
+    rows = []
+
+    def add(case, item, expected):
+        rows.append((case, item, expected))
+
+    # Recognised kinds with valid stored versions (1..9999).
+    for version in (1, 90, 91, 95, 9999):
+        add('formal key, version %d' % version,
+            {'version': version, 'review_kind': 'formal'}, version)
+        add('security key, version %d' % version,
+            {'version': version, 'review_kind': 'security'}, version)
+        add('ruling, version %d' % version, _ruling(version=version), version)
+    for version in (1, 2, 90):
+        add('unkinded formal, version %d' % version, {'version': version}, version)
+
+    # Unrecognised kinds: version is always unknown, even when version is 1..9999.
+    for version in (91, 92, 9999, 10 ** 6):
+        add('unkinded version %d' % version, {'version': version}, UNKNOWN)
+    for value in ('other', 'Formal', 'Security', '', None, True, 1,
+                  _FormalStr('formal'), _FormalStr('security')):
+        add('invalid review_kind %r with version 1' % (value,),
+            {'version': 1, 'review_kind': value}, UNKNOWN)
+    for value in ('other', 'DISPUTE_RULING', '', None, True, 1):
+        add('invalid purpose %r with version 1' % (value,),
+            {'version': 1, 'purpose': value}, UNKNOWN)
+    add('ruling without dispute, version 1', _ruling(dispute=_DROP, version=1), UNKNOWN)
+    add('ruling with extra dispute key, version 1',
+        _ruling(dispute=_dispute(extra=1), version=1), UNKNOWN)
+    add('ruling with review_kind formal, version 1',
+        _ruling(review_kind='formal', version=1), UNKNOWN)
+    add('ruling with review_kind security, version 91',
+        _ruling(review_kind='security', version=91), UNKNOWN)
+    add('ruling with pr 0, version 1',
+        _ruling(pr=0, dispute=_dispute(pr=0), version=1), UNKNOWN)
+    add('ruling with unknown reviewer, version 1',
+        _ruling(reviewer='other-reviewer', version=1), UNKNOWN)
+
+    # Recognised kind with missing, bool, non-int or out-of-range version.
+    for kind in ('formal', 'security'):
+        add('%s key, no version' % kind, {'review_kind': kind}, UNKNOWN)
+        for value in (None, True, False, '1', 1.0, [], {}, (1,), b'1', 0, -1, 10000, 10 ** 6):
+            add('%s key, broken version %r' % (kind, value),
+                {'review_kind': kind, 'version': value}, UNKNOWN)
+    for value in (None, True, False, '1', 1.0, [], {}, (1,), b'1', 0, -1):
+        add('unkinded, broken version %r' % (value,), {'version': value}, UNKNOWN)
+    add('empty dict', {}, UNKNOWN)
+    for value in (_DROP, None, True, False, '1', 1.0, 0, -1, 10000, 10 ** 6):
+        add('ruling, broken version %r' % (value,), _ruling(version=value), UNKNOWN)
+
+    # Non-dict items.
+    for value in (None, [], (), '', '1', 1, True, [{'version': 1}]):
+        add('non-dict %r' % (value,), value, UNKNOWN)
+    return rows
+
+
+VERSION_ROWS = _version_rows()
+
+
+class ItemVersionTableTest(unittest.TestCase):
+    def test_every_kind_and_broken_shape(self):
+        for case, item, expected in VERSION_ROWS:
+            with self.subTest(case=case):
+                before = copy.deepcopy(item)
+                got = classify_item_version(item)
+                self.assertEqual(got, expected)
+                self.assertEqual(copy.deepcopy(item), before)
+                if expected != UNKNOWN:
+                    self.assertNotEqual(classify_item_kind(item), UNKNOWN)
+                if classify_item_kind(item) == UNKNOWN:
+                    self.assertEqual(got, UNKNOWN)
+
+    def test_every_recognised_kind_and_unknown_are_covered(self):
+        kinds = {classify_item_kind(item) for _c, item, expected in VERSION_ROWS
+                 if expected != UNKNOWN}
+        self.assertEqual(kinds, {'formal', 'security', 'ruling'})
+        self.assertIn(UNKNOWN, {expected for _c, _i, expected in VERSION_ROWS})
+
+    def test_a_dict_subclass_is_read_without_change(self):
+        for case, item, expected in VERSION_ROWS:
+            if type(item) is not dict:
+                continue
+            with self.subTest(case=case):
+                self.assertEqual(classify_item_version(_FrozenDict(item)), expected)
+
+
 class VerdictWordTableTest(unittest.TestCase):
     def test_every_place_accepts_exactly_its_words(self):
         self.assertEqual(set(review_classify.PLACES), set(EXPECTED_WORDS))
@@ -553,6 +640,7 @@ class PureModuleTest(unittest.TestCase):
                   review_classify._RULING_REVIEWERS, review_classify._KNOWN)
         for _case, _readers, item, *_rest in KIND_ROWS:
             classify_item_kind(item)
+            classify_item_version(item)
         for _case, _readers, word, place, _expected in WORD_ROWS:
             classify_verdict_word(word, place)
         self.assertEqual(review_classify._PLACE_WORDS, tables[0])

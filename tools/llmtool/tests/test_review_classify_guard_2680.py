@@ -102,6 +102,13 @@ RULE_KIND_WORD = 'KIND_WORD'
 RULE_VERSION = 'VERSION'
 RULE_VERDICT = 'VERDICT'
 
+RULE_REPLACEMENTS = {
+    RULE_KEY: 'classify_item_kind',
+    RULE_KIND_WORD: 'classify_item_kind',
+    RULE_VERSION: 'classify_item_version',
+    RULE_VERDICT: 'classify_verdict_word',
+}
+
 _KEY_NAMES = frozenset(('purpose', 'review_kind'))
 _KIND_WORDS = frozenset(('formal', 'security', 'dispute_ruling'))
 _VERDICT_WORDS = frozenset(('REVIEW_PASS', 'REVIEW_FAIL', 'REVIEW_BLOCKED',
@@ -221,7 +228,11 @@ MERGE_TIME_BASELINE = frozenset(
 # Readers a slice has migrated onto review_classify since the merge. Add an
 # entry here, and delete its row from section 11 of the inventory, in the same
 # change that migrates the reader. Empty at merge time.
-MIGRATED = frozenset()
+MIGRATED = frozenset((
+    ('review_transcript', 'claim_usage'),
+    ('review_transcript', 'truncated_fail_repost'),
+    ('review_transcript', 'unposted_verdict'),
+))
 
 # The readers still not migrated. It may only shrink.
 BASELINE = MERGE_TIME_BASELINE - MIGRATED
@@ -458,6 +469,16 @@ def compare_to_baseline(found, baseline, exceptions):
 def outside_ceiling(entries, ceiling):
     """Return the sorted entries that are not on the ceiling (growth)."""
     return sorted(set(entries) - set(ceiling))
+
+
+def missing_rule_replacements(rules, replacements=RULE_REPLACEMENTS, module=review_classify):
+    """Return sorted rules that have no callable named replacement on module."""
+    missing = []
+    for rule in sorted(set(rules)):
+        name = replacements.get(rule)
+        if not name or not callable(getattr(module, name, None)):
+            missing.append(rule)
+    return missing
 
 
 def format_found(found, keys):
@@ -1012,9 +1033,19 @@ class RepositoryGuardTests(unittest.TestCase):
 
     def test_review_classify_is_the_one_source(self):
         self.assertNotIn('review_classify', SCANNED_MODULES)
-        for name in ('classify_item_kind', 'classify_verdict_word',
-                     'is_known', 'eligible_to_count', 'eligible_to_pass'):
+        for name in ('classify_item_kind', 'classify_item_version',
+                     'classify_verdict_word', 'is_known',
+                     'eligible_to_count', 'eligible_to_pass'):
             self.assertTrue(callable(getattr(review_classify, name)), name)
+        reported_rules = {rule for hits in self.found.values() for rule, _ in hits}
+        all_rules = reported_rules | {RULE_KEY, RULE_KIND_WORD, RULE_VERSION, RULE_VERDICT}
+        self.assertEqual(missing_rule_replacements(all_rules), [])
+
+    def test_missing_rule_replacement_is_rejected(self):
+        self.assertEqual(missing_rule_replacements({RULE_VERSION}, {}), [RULE_VERSION])
+        self.assertEqual(
+            missing_rule_replacements({RULE_VERSION}, {RULE_VERSION: 'no_such_fn'}),
+            [RULE_VERSION])
 
     def test_scanned_modules_are_the_whole_inventory_scope(self):
         self.assertEqual(SCANNED_MODULES, doc_scope_modules(self.doc))

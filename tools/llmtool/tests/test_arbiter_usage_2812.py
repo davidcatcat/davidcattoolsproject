@@ -292,6 +292,16 @@ class ClaudeArbiterUsageTests(tdacc.ClaudeRulingCollectionTests):
         claude_claim = {
             'purpose': 'dispute_ruling',
             'reviewer': 'claude-reviewer',
+            'pr': PR,
+            'head_sha': HEAD,
+            'version': ARBITER_VERSION,
+            'dispute': {
+                'pr': PR,
+                'finding_id': FINDING,
+                'head_sha': HEAD,
+                'review_version': REVIEW_VERSION,
+                'dispute_text_sha256': tdrcr.DISPUTE_TEXT_DIGEST,
+            },
             'account_mode': 'ROLES',
             'native_session_id': CLAUDE_SESSION,
             'reviewer_task': ARBITER_TASK,

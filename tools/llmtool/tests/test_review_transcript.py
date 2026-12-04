@@ -116,6 +116,77 @@ class UnpostedVerdictTest(unittest.TestCase):
                 ('UNKNOWN', 'ROLE_CONFIG_OVERRIDE_INVALID', None))
             self.assertEqual(resolve.call_args,
                              mock.call('reviewer', cli={'account': 'other'}))
+
+
+class StoreRejectedClaimsTest(unittest.TestCase):
+    """#2680 P1-4a: claims the Task store would reject are unknown to all three readers."""
+
+    def _bad_claims(self):
+        base = {'native_session_id': SESSION, 'reviewer_task': REVIEWER, 'head_sha': HEAD}
+        return (
+            ('non_dict', None),
+            ('empty_dict', {}),
+            ('missing_version', dict(base, review_kind='formal')),
+            ('bool_version', dict(base, version=True)),
+            ('zero_version', dict(base, version=0)),
+            ('over_max_version', dict(base, review_kind='formal', version=10000)),
+            ('unkinded_91', dict(base, version=91)),
+            ('invalid_review_kind', dict(base, version=1, review_kind='other')),
+            ('other_purpose', dict(base, version=1, purpose='other')),
+            ('broken_ruling', dict(base, version=2, purpose='dispute_ruling',
+                                   reviewer='claude-reviewer')),
+        )
+
+    def _transcript_dir(self, text):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        os.makedirs(os.path.join(home, 'projects', '-tasks-' + REVIEWER))
+        with open(os.path.join(home, 'projects', '-tasks-' + REVIEWER,
+                               SESSION + '.jsonl'), 'w', encoding='utf-8') as handle:
+            handle.write(json.dumps({
+                'type': 'assistant',
+                'message': {
+                    'id': 'msg_1',
+                    'stop_reason': 'end_turn',
+                    'content': [{'type': 'text', 'text': text}],
+                    'usage': {'input_tokens': 10, 'output_tokens': 5},
+                },
+            }) + '\n')
+        return home
+
+    def test_claim_usage_ignores_store_rejected_claims(self):
+        home = self._transcript_dir(verdict())
+        for label, claim in self._bad_claims():
+            with self.subTest(case=label):
+                self.assertIsNone(review_transcript.claim_usage(claim, config_dir=home))
+
+    def test_unposted_verdict_refuses_store_rejected_claims_before_reads(self):
+        home = self._transcript_dir(verdict())
+        run = mock.Mock(side_effect=AssertionError('session_state should not run'))
+        for label, claim in self._bad_claims():
+            with self.subTest(case=label):
+                with mock.patch.object(review_transcript.role_config, 'resolve_role',
+                                       side_effect=AssertionError('role should not be resolved')):
+                    self.assertEqual(
+                        review_transcript.unposted_verdict(
+                            claim, TASK, config_dir=home, claude='claude', run=run),
+                        ('NOT_APPLICABLE', None, None))
+        run.assert_not_called()
+
+    def test_truncated_fail_repost_refuses_store_rejected_claims_before_reads(self):
+        full = fail_verdict('', 'Finding: F1 [High] a.py:1 synthetic.')
+        home = self._transcript_dir(full)
+        posted = [{'id': 7, 'created_at': '2026-11-22T00:00:00Z',
+                   'updated_at': '2026-11-22T00:00:00Z',
+                   'body': '\n'.join(full.split('\n')[:3])}]
+        for label, claim in self._bad_claims():
+            with self.subTest(case=label):
+                with mock.patch.object(review_transcript, 'verdict_blocks',
+                                       side_effect=AssertionError('transcript should not be read')):
+                    self.assertEqual(
+                        review_transcript.truncated_fail_repost(
+                            claim, TASK, posted, config_dir=home),
+                        ('REPOST_NOT_CLAUDE_REVIEWER', None, None))
         run.assert_not_called()
         with mock.patch.object(review_transcript.role_config, 'resolve_role',
                                side_effect=review_transcript.LLMToolError('synthetic')):
@@ -302,3 +373,74 @@ class FullVerdictTest(unittest.TestCase):
                 ('ROLE_CONFIG_OVERRIDE_INVALID', None, None))
             self.assertEqual(resolve.call_args,
                              mock.call('reviewer', cli={'account': 'other'}))
+
+
+class StoreRejectedClaimsTest(unittest.TestCase):
+    """#2680 P1-4a: claims the Task store would reject are unknown to all three readers."""
+
+    def _bad_claims(self):
+        base = {'native_session_id': SESSION, 'reviewer_task': REVIEWER, 'head_sha': HEAD}
+        return (
+            ('non_dict', None),
+            ('empty_dict', {}),
+            ('missing_version', dict(base, review_kind='formal')),
+            ('bool_version', dict(base, version=True)),
+            ('zero_version', dict(base, version=0)),
+            ('over_max_version', dict(base, review_kind='formal', version=10000)),
+            ('unkinded_91', dict(base, version=91)),
+            ('invalid_review_kind', dict(base, version=1, review_kind='other')),
+            ('other_purpose', dict(base, version=1, purpose='other')),
+            ('broken_ruling', dict(base, version=2, purpose='dispute_ruling',
+                                   reviewer='claude-reviewer')),
+        )
+
+    def _transcript_dir(self, text):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        os.makedirs(os.path.join(home, 'projects', '-tasks-' + REVIEWER))
+        with open(os.path.join(home, 'projects', '-tasks-' + REVIEWER,
+                               SESSION + '.jsonl'), 'w', encoding='utf-8') as handle:
+            handle.write(json.dumps({
+                'type': 'assistant',
+                'message': {
+                    'id': 'msg_1',
+                    'stop_reason': 'end_turn',
+                    'content': [{'type': 'text', 'text': text}],
+                    'usage': {'input_tokens': 10, 'output_tokens': 5},
+                },
+            }) + '\n')
+        return home
+
+    def test_claim_usage_ignores_store_rejected_claims(self):
+        home = self._transcript_dir(verdict())
+        for label, claim in self._bad_claims():
+            with self.subTest(case=label):
+                self.assertIsNone(review_transcript.claim_usage(claim, config_dir=home))
+
+    def test_unposted_verdict_refuses_store_rejected_claims_before_reads(self):
+        home = self._transcript_dir(verdict())
+        run = mock.Mock(side_effect=AssertionError('session_state should not run'))
+        for label, claim in self._bad_claims():
+            with self.subTest(case=label):
+                with mock.patch.object(review_transcript.role_config, 'resolve_role',
+                                       side_effect=AssertionError('role should not be resolved')):
+                    self.assertEqual(
+                        review_transcript.unposted_verdict(
+                            claim, TASK, config_dir=home, claude='claude', run=run),
+                        ('NOT_APPLICABLE', None, None))
+        run.assert_not_called()
+
+    def test_truncated_fail_repost_refuses_store_rejected_claims_before_reads(self):
+        full = fail_verdict('', 'Finding: F1 [High] a.py:1 synthetic.')
+        home = self._transcript_dir(full)
+        posted = [{'id': 7, 'created_at': '2026-11-22T00:00:00Z',
+                   'updated_at': '2026-11-22T00:00:00Z',
+                   'body': '\n'.join(full.split('\n')[:3])}]
+        for label, claim in self._bad_claims():
+            with self.subTest(case=label):
+                with mock.patch.object(review_transcript, 'verdict_blocks',
+                                       side_effect=AssertionError('transcript should not be read')):
+                    self.assertEqual(
+                        review_transcript.truncated_fail_repost(
+                            claim, TASK, posted, config_dir=home),
+                        ('REPOST_NOT_CLAUDE_REVIEWER', None, None))
