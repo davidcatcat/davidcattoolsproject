@@ -467,6 +467,8 @@ QUOTA_BASIS_UNKNOWN_REASON = 'QUOTA_GATE_READ_UNAVAILABLE'
 # #3000: metadata-only outside-read observation of a Claude Developer run,
 # bounded exactly as the Claude route bounds it (developer_routes/claude.py).
 _DEVELOPER_OUTSIDE_READS_FIELDS = frozenset(('outside_reads',))
+# #3484: whether the D6 worktree holds partial work after ROUTE_OUTPUT_TOO_LARGE.
+_DEVELOPER_PARTIAL_WORK_FIELDS = frozenset(('d6_partial_work',))
 MAX_OUTSIDE_READ_TARGETS = 64
 MAX_OUTSIDE_READ_TARGET_CHARS = 256
 MAX_OUTSIDE_READ_COUNT = 1_000_000
@@ -477,7 +479,8 @@ _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HAND
                               _DEVELOPER_MODEL_PROVENANCE_FIELDS |
                               _DEVELOPER_CARD_DELIVERY_FIELDS |
                               _DEVELOPER_QUOTA_BASIS_FIELDS |
-                              _DEVELOPER_OUTSIDE_READS_FIELDS)
+                              _DEVELOPER_OUTSIDE_READS_FIELDS |
+                              _DEVELOPER_PARTIAL_WORK_FIELDS)
 
 
 def valid_outside_reads(value):
@@ -3669,6 +3672,13 @@ def _validate(record, *, strict=True, repository_pattern=None):
             if ('outside_reads' in developer and
                     not valid_outside_reads(developer['outside_reads'])):
                 _fail('TASK_OUTSIDE_READS_INVALID')
+            if 'd6_partial_work' in developer:
+                partial = developer['d6_partial_work']
+                if (developer.get('provider_profile') not in ('claude', 'agy') or
+                        developer.get('state') != 'BLOCKED' or
+                        developer.get('error_code') != 'ROUTE_OUTPUT_TOO_LARGE' or
+                        not (type(partial) is bool or partial == 'UNKNOWN')):
+                    _fail()
             if (not _safe_identifier(developer['assignment_id'], TASK_ID) or
                     developer['selection_source'] not in ('PM', 'USER') or
                     developer['state'] not in ('DEVELOPER_PENDING', 'DEVELOPER_DISPATCHING',

@@ -10,8 +10,11 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from llmtool import task_store
+from llmtool import task_submission_cli
 from llmtool.developer_routes import AgyRoute, ClaudeRoute, RouteError, run_route
 from llmtool.developer_routes.base import MAX_STDOUT_BYTES
+from llmtool.errors import LLMToolError
 
 
 HEAD_SHA = "a" * 40
@@ -264,6 +267,131 @@ class ClaudeRouteStreamCap3484Tests(unittest.TestCase):
                 )
         self.assertEqual(caught.exception.code, "ROUTE_OUTPUT_TOO_LARGE")
         self.assertIs(caught.exception.facts["d6_partial_work"], False)
+
+    def test_attach_partial_work_and_store_validation(self):
+        dev = {}
+        task_submission_cli._attach_partial_work(
+            dev,
+            RouteError("ROUTE_OUTPUT_TOO_LARGE",
+                       facts={"d6_partial_work": True, "changed_files": ("target.py",)}),
+            "ROUTE_OUTPUT_TOO_LARGE",
+        )
+        self.assertIs(dev["d6_partial_work"], True)
+
+        dev_clean = {}
+        task_submission_cli._attach_partial_work(
+            dev_clean,
+            RouteError("ROUTE_OUTPUT_TOO_LARGE",
+                       facts={"d6_partial_work": False, "changed_files": ()}),
+            "ROUTE_OUTPUT_TOO_LARGE",
+        )
+        self.assertIs(dev_clean["d6_partial_work"], False)
+
+        dev_unknown = {}
+        task_submission_cli._attach_partial_work(
+            dev_unknown,
+            RouteError("ROUTE_OUTPUT_TOO_LARGE"),
+            "ROUTE_OUTPUT_TOO_LARGE",
+        )
+        self.assertEqual(dev_unknown["d6_partial_work"], "UNKNOWN")
+
+        dev_other = {}
+        task_submission_cli._attach_partial_work(
+            dev_other,
+            RouteError("CLAUDE_STATUS_FAILED", facts={"d6_partial_work": True}),
+            "CLAUDE_STATUS_FAILED",
+        )
+        self.assertNotIn("d6_partial_work", dev_other)
+
+        task_id = "1" * 32
+        run_id = "2" * 32
+        prompt = "Update target.py"
+        record = task_submission_cli._record(
+            task_id, run_id, "pm-test", "codex", prompt,
+            state="PM_RESPONDED", provider_type="openai-compatible",
+            model="gpt-5", backend="EPHEMERAL_SINGLE_CALL",
+            request_sha=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        )
+        record["response"] = json.dumps({
+            "schema_version": 1,
+            "summary": "ok",
+            "developer_assignment": None,
+        })
+        record["developer"] = {
+            "assignment_id": "3" * 32,
+            "selection_source": "PM",
+            "state": "BLOCKED",
+            "provider_profile": "claude",
+            "provider_type": "claude-cli",
+            "model": MODEL_ID,
+            "backend_session_semantics": "CLI_REPORTED_SESSION_ID",
+            "session_id": "dev-" + ("4" * 32),
+            "source_sha": HEAD_SHA,
+            "source_sha_binding": "D6_REGISTRY_OBSERVED",
+            "read_paths": ["target.py"],
+            "write_paths": ["target.py"],
+            "acceptance": ["Done"],
+            "context_sha256": "5" * 64,
+            "egress_basis": "test",
+            "input_bytes": 100,
+            "max_tokens": None,
+            "artifact_format": "unified_diff",
+            "artifact": None,
+            "artifact_sha256": None,
+            "usage": None,
+            "error_code": "ROUTE_OUTPUT_TOO_LARGE",
+            "execution": None,
+            "created_at": record["created_at"],
+            "owner_assignment_ref": None,
+            "executor_task_id": "d6-test",
+            "direct_result_callback": {
+                "state": "WAITING_EXECUTOR",
+                "executor_task_id": "d6-test",
+                "evidence": {
+                    "task_id": task_id,
+                    "run_id": run_id,
+                    "contract_digest": record["task_binding"]["contract_digest"],
+                    "executor_task_id": "d6-test",
+                    "executor_identity": "claude-developer",
+                    "executor_session_ref": "sess-1",
+                    "executor_native_session_id": None,
+                    "executor_native_session": "UNKNOWN",
+                    "execution_mode": "DIRECT_D6",
+                    "root": str(self.root),
+                    "common_dir": str(self.root / ".git"),
+                    "branch": "task-branch",
+                    "source_sha": HEAD_SHA,
+                    "result_head": None,
+                    "verification_state": "NOT_STARTED",
+                    "test_policy": "LOCAL",
+                },
+                "missing_gates": [],
+                "pm_dispatch": "NOT_STARTED",
+                "pm_response": None,
+                "pm_recommendation": None,
+                "pm_usage": None,
+                "pm_error_code": None,
+            },
+            "d6_partial_work": True,
+        }
+        for valid_value in (True, False, "UNKNOWN"):
+            candidate = json.loads(json.dumps(record))
+            candidate["developer"]["d6_partial_work"] = valid_value
+            candidate["record_sha256"] = task_store._digest(candidate)
+            task_store._validate(candidate)
+
+        for bad_value in (1, "YES", None):
+            candidate = json.loads(json.dumps(record))
+            candidate["developer"]["d6_partial_work"] = bad_value
+            candidate["record_sha256"] = task_store._digest(candidate)
+            with self.assertRaises(LLMToolError):
+                task_store._validate(candidate)
+
+        wrong_code = json.loads(json.dumps(record))
+        wrong_code["developer"]["error_code"] = "CLAUDE_STATUS_FAILED"
+        wrong_code["record_sha256"] = task_store._digest(wrong_code)
+        with self.assertRaises(LLMToolError):
+            task_store._validate(wrong_code)
 
 
 if __name__ == "__main__":
