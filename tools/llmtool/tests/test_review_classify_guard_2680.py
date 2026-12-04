@@ -257,6 +257,7 @@ MIGRATED = frozenset((
     ('review_transcript', 'claim_usage'),
     ('review_transcript', 'truncated_fail_repost'),
     ('review_transcript', 'unposted_verdict'),
+    ('task_completion', 'collect_github_evidence'),
     ('task_completion_part1', '_newer_claim_pending'),
     ('task_completion_part1', 'is_formal_claude_pass'),
     ('task_status', '_summary'),
