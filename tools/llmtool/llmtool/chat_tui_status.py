@@ -12,7 +12,7 @@ import re
 import unicodedata
 from datetime import datetime, timezone
 
-from . import trust
+from . import review_classify, trust
 from .chat_tui_task import NOT_AVAILABLE, PENDING_DISPATCH, UNKNOWN, retry_condition, value
 
 LIST_LIMIT = 200  # Newest Tasks shown; matches the task status upper bound.
@@ -64,21 +64,42 @@ def task_name(record):
     return first if len(first) <= NAME_WIDTH else first[:NAME_WIDTH - 1] + "…"
 
 
-def _formal_claim(claims):
-    """Latest formal claim of review_dispatch_claim (purposed claims removed).
+# Review claim kinds the TUI shows as the review claim (#2680: kinds come from
+# review_classify only; a security claim is shown as before).
+_SHOWN_REVIEW_KINDS = (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)
 
-    Any claim dict carrying a purpose key, whatever its value, is not a formal
-    claim (fail closed for future purposes); a list of only such claims (or a
-    single purposed-claim dict) yields no claim at all.
+
+def _review_version(item):
+    """The version of a formal or security review claim, else review_classify.UNKNOWN.
+
+    Kind and version both come from review_classify (#2680). A ruling claim, a
+    claim review_classify answers unknown for, or one without a version it
+    returns gives UNKNOWN.
+    """
+    if review_classify.classify_item_kind(item) not in _SHOWN_REVIEW_KINDS:
+        return review_classify.UNKNOWN
+    return review_classify.classify_item_version(item)
+
+
+def _formal_claim(claims):
+    """Latest review claim of review_dispatch_claim (ruling claims removed).
+
+    Kinds come from review_classify (#2680). Ruling claims are dropped; the
+    last remaining item is shown only when review_classify recognises it as a
+    formal or security claim with a version. Any other last item (not a dict,
+    or a claim review_classify answers unknown for) yields no claim at all, as
+    does a list of only ruling claims or a single ruling-claim dict.
     """
     if claims is None:
         return None
     if type(claims) is dict:
-        claims = [] if "purpose" in claims else [claims]
-    else:
-        claims = [claim for claim in claims
-                  if type(claim) is not dict or "purpose" not in claim]
-    return _latest(claims)
+        claims = [claims]
+    claims = [claim for claim in claims
+              if review_classify.classify_item_kind(claim) != review_classify.KIND_RULING]
+    latest = _latest(claims)
+    if _review_version(latest) == review_classify.UNKNOWN:
+        return None
+    return latest
 
 
 def _review_handoff(record):
@@ -94,18 +115,27 @@ def _review_ci(record):
 
 
 def _repairing(record):
-    """A dispatched/claimed repair newer than any review claim (by head version)."""
+    """A dispatched/claimed repair newer than any review claim (by head version).
+
+    Versions come from review_classify (#2680). A repair claim whose version
+    review_classify does not return is compared with nothing, so it stays the
+    result. Only formal and security review claims are compared: a ruling claim
+    (#2087) never clears REPAIRING, nor does a claim review_classify answers
+    unknown for.
+    """
     repair = _latest(record.get("review_repair_claims"))
     if repair is None or repair.get("state") not in ("CLAIMED", "DISPATCHED"):
         return None
+    repair_version = review_classify.classify_item_version(repair)
+    if repair_version == review_classify.UNKNOWN:
+        return repair
     reviews = record.get("review_dispatch_claim")
     reviews = [reviews] if type(reviews) is dict else reviews if type(reviews) is list else []
-    # Purpose-carrying claims (e.g. dispute rulings) are not formal reviews: skip them
-    # when comparing versions, else a higher-version ruling would drop REPAIRING.
-    newer = [r for r in reviews if type(r) is dict and "purpose" not in r
-             and type(r.get("version")) is int
-             and type(repair.get("version")) is int and r["version"] > repair["version"]]
-    return None if newer else repair
+    for review in reviews:
+        version = _review_version(review)
+        if version != review_classify.UNKNOWN and version > repair_version:
+            return None
+    return repair
 
 
 def stage(record):

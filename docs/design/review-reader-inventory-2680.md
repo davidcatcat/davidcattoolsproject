@@ -235,8 +235,8 @@ These read claims only to show or schedule. They never grant authority.
 
 | Function | Kinds accepted | Verdict words | Unrecognised kind or word | Mark |
 | --- | --- | --- | --- | --- |
-| `chat_tui_status._formal_claim`, `reviewer`, `background_items`, `_reviewer_evidence` | Drop any dict with a `purpose` key; no kind test; the last item is chosen | none read (the text `PASS` shown comes from the completion evidence field `formal_review_state`, not from a claim) | S and X are shown as a formal claim | NOT fail-closed (display) |
-| `chat_tui_status._repairing` | Non-ruling claims with an int `version` | none | Treats S and X as formal | NOT fail-closed (display) |
+| `chat_tui_status._formal_claim`, `reviewer`, `background_items`, `_reviewer_evidence` | Classified by `review_classify`: drops `ruling` items; the last remaining item is shown only when it is `formal` or `security` with a version `classify_item_version` returns (`_reviewer_evidence` reads only that a last claim exists, no kind) | none read (the text `PASS` shown comes from the completion evidence field `formal_review_state`, not from a claim) | A non-dict or `unknown` last item, or one with no returned version, gives no claim (Reviewer `NOT_AVAILABLE`, no start time) | migrated |
+| `chat_tui_status._repairing` | Classified by `review_classify`: the repair claim version and each review claim version through `classify_item_version`; only `formal` and `security` review claims are compared, `ruling` and `unknown` are not | none | A review claim that is `unknown` or has no returned version clears nothing; a repair claim with no returned version is compared with nothing and stays REPAIRING | migrated |
 | `chat_tui_status._pr_sources`, `detail_extra` | Every claim (reads only `pr`, or dumps the field) | none | Shows all | NOT fail-closed (display) |
 | `chat_tui_events._other_events` | A `purpose` key gives a `DISPUTE` row; every other claim gives a `REVIEW` row | none | Treats S and X as formal (shows only) | NOT fail-closed (display) |
 | `task_status._summary` | Classified by `review_classify`: drops `ruling` items; requires `formal` with valid version on the chosen item | Event outcome classified by `review_classify` (`PLACE_EVENT_OUTCOME`); `REVIEW_FAIL` copied; `PASS` only from the completion evidence `formal_review_state` equal to `ACCEPTED` | A non-dict, `security`, or `unknown` last item or invalid version gives UNKNOWN | migrated |
@@ -484,8 +484,6 @@ another vocabulary, it gets an exception in section 12.
 | `board_check_part3` | `_classify_task` | 4.7 `board_check_part3._classify_task` |
 | `chat_tui_events` | `_dispute_entry_state` | none (not named in section 4; it reads the claim `version` to find the dispute entry the claim arbitrates) |
 | `chat_tui_events` | `_other_events` | 4.7 `chat_tui_events._other_events` |
-| `chat_tui_status` | `_formal_claim` | 4.7 `chat_tui_status._formal_claim` |
-| `chat_tui_status` | `_repairing` | 4.7 `chat_tui_status._repairing` |
 | `dispute_arbiter` | `collect_claude_ruling` | 4.6 `dispute_arbiter.collect_claude_ruling` |
 | `repair_policy` | `review_fail_count` | 4.6 `repair_policy.review_fail_count` (the test finds the plain word `FAIL` compared with the derived outcome of each reviewed head) |
 | `review_dispatch` | `_match_posted` | 4.2 `_match_posted`, `_receipt_identity` |
