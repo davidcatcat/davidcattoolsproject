@@ -36,6 +36,7 @@ import signal
 import socket
 import socketserver
 import struct
+import subprocess
 import sys
 import termios
 import threading
@@ -100,10 +101,18 @@ def login_shell() -> str:
     return shell if os.path.isabs(shell) and os.access(shell, os.X_OK) else "/bin/sh"
 
 
-def clean_env() -> dict:
+def private_temp_dir(state_dir: str | None = None) -> str:
+    """A temporary-directory root only this user can open."""
+    path = os.path.join(STATE_DIR if state_dir is None else state_dir, "tmp")
+    _private_dir(path)
+    return path
+
+
+def clean_env(tmp_dir: str | None = None) -> dict:
     """The environment a fresh macOS Terminal window would start from: the
     login shell's own profile builds the rest. Nothing of the process that
-    started the board (an AI session, a drive) is passed on."""
+    started the board (an AI session, a drive) is passed on, including its
+    temporary directory; the terminal gets a private one instead."""
     user = pwd.getpwuid(os.getuid())
     env = {
         "HOME": user.pw_dir,
@@ -115,11 +124,48 @@ def clean_env() -> dict:
         "TERM": "xterm-256color",
         "COLORTERM": "truecolor",
         "TERM_PROGRAM": "llmtool-gui",
+        "TMPDIR": tmp_dir or private_temp_dir(),
     }
-    tmp = os.environ.get("TMPDIR")
-    if tmp and os.path.isdir(tmp):
-        env["TMPDIR"] = tmp      # macOS gives each user a private one
     return env
+
+
+def _process_children() -> dict[int, list[int]] | None:
+    """The live process tree from ``ps``; None where the platform has no ps."""
+    try:
+        result = subprocess.run(["ps", "-A", "-o", "pid=,ppid="],
+                                capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    children: dict[int, list[int]] = {}
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+    return children
+
+
+def _descendants(pid: int) -> list[int]:
+    """Every live process below ``pid``, including one in another process group."""
+    children = _process_children()
+    if children is None:
+        return []
+    found: list[int] = []
+    seen = {pid}
+    stack = [pid]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            if child not in seen:
+                seen.add(child)
+                found.append(child)
+                stack.append(child)
+    return found
 
 
 def _title(value, default: str) -> str:
@@ -130,7 +176,7 @@ def _title(value, default: str) -> str:
 
 class Session:
     def __init__(self, title: str, cols: int = 80, rows: int = 24, argv=None, env=None,
-                 cwd: str | None = None):
+                 cwd: str | None = None, tmp_root: str | None = None):
         self.id = secrets.token_hex(4)
         self.title = title
         self.created = time.time()
@@ -140,10 +186,20 @@ class Session:
         self.attached = False
         self.alive = True
         self.exit_code = None
+        self.tracked: list[int] = []
+        if env is None or "TMPDIR" in env:
+            root = tmp_root or os.path.join(STATE_DIR, "tmp")
+            _private_dir(root)
+            session_tmp = os.path.join(root, self.id)
+            _private_dir(session_tmp)
+            if env is None:
+                env = clean_env(session_tmp)
+            else:
+                env = dict(env)
+                env["TMPDIR"] = session_tmp
         shell = login_shell()
         argv = argv or ["-" + os.path.basename(shell)]
         program = shell if argv[0].startswith("-") else argv[0]
-        env = env if env is not None else clean_env()
         cwd = cwd or env.get("HOME") or "/"
         pid, fd = os.forkpty()
         if pid == 0:     # child: the shell
@@ -229,18 +285,28 @@ class Session:
 
     def close(self) -> None:
         if self.alive:
-            try:
-                os.killpg(self.pid, signal.SIGHUP)
-            except OSError:
-                pass
+            # The shell's own process group is not enough: a child that moved
+            # itself to another group would stay alive, so record every
+            # process the shell started and signal those too.
+            self.tracked = _descendants(self.pid)
+            self._signal(signal.SIGHUP)
             threading.Timer(3.0, self._kill).start()
 
-    def _kill(self) -> None:
+    def _signal(self, sig: int) -> None:
         if self.alive:
             try:
-                os.killpg(self.pid, signal.SIGKILL)
+                os.killpg(self.pid, sig)
             except OSError:
                 pass
+        for pid in set(self.tracked) | set(_descendants(self.pid)):
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+
+    def _kill(self) -> None:
+        # The shell may already be gone while a child it started still runs.
+        self._signal(signal.SIGKILL)
 
     def info(self) -> dict:
         return {"id": self.id, "title": self.title, "created": self.created,
@@ -270,12 +336,13 @@ class Client:
 
 
 class Host:
-    def __init__(self):
+    def __init__(self, tmp_root: str | None = None):
         self.lock = threading.Lock()
         self.sessions: dict[str, Session] = {}
         self.order: list[str] = []
         self.counter = 0
         self.empty_since = time.monotonic()
+        self.tmp_root = tmp_root
 
     def list(self) -> list:
         with self.lock:
@@ -287,7 +354,7 @@ class Host:
                 raise ValueError("TOO_MANY_SESSIONS")
             self.counter += 1
             default = f"終端 {self.counter}"
-        session = Session(_title(title, default), cols, rows, **kw)
+        session = Session(_title(title, default), cols, rows, tmp_root=self.tmp_root, **kw)
         with self.lock:
             self.sessions[session.id] = session
             self.order.append(session.id)
@@ -427,6 +494,7 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 def serve(state_dir: str = STATE_DIR) -> int:
     _private_dir(state_dir)
+    os.environ["TMPDIR"] = private_temp_dir(state_dir)   # never the launcher's
     lock = open(os.path.join(state_dir, LOCK_NAME), "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -439,7 +507,7 @@ def serve(state_dir: str = STATE_DIR) -> int:
         pass
     old = os.umask(0o077)
     try:
-        server = _Server(path, Host())
+        server = _Server(path, Host(os.path.join(state_dir, "tmp")))
     finally:
         os.umask(old)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
@@ -480,11 +548,11 @@ def ensure_host(state_dir: str = STATE_DIR, wait: float = 5.0) -> None:
     except OSError:
         pass
     _private_dir(state_dir)
-    import subprocess
+    tmp_dir = private_temp_dir(state_dir)
     subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve", "--state-dir", state_dir],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True,
-                     env=clean_env(), cwd="/")
+                     env=clean_env(tmp_dir), cwd="/")
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         try:

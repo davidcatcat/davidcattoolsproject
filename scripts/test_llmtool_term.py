@@ -9,13 +9,17 @@ import http.client
 import io
 import json
 import os
+import shlex
 import shutil
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -179,6 +183,79 @@ class HostTests(unittest.TestCase):
         self.assertEqual(env["TERM"], "xterm-256color")
         self.assertTrue(set(env) <= {"HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "TERM",
                                      "COLORTERM", "TERM_PROGRAM", "TMPDIR"})
+
+    def _running(self, pid: int) -> bool:
+        result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                                capture_output=True, text=True)
+        state = result.stdout.strip()
+        return bool(state) and not state.startswith("Z")
+
+    def test_close_ends_a_child_that_moved_to_another_process_group(self):
+        if term._process_children() is None:
+            self.skipTest("no ps to walk the process tree")
+        session = self.new()
+        pid = None
+
+        def force_kill():
+            if pid is not None:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        self.addCleanup(force_kill)
+        code = "import os, time; os.setpgrp(); print('moved', flush=True); time.sleep(60)"
+        session.write(f"{sys.executable} -c {shlex.quote(code)} & echo child-$!\n".encode())
+        deadline, out, pid = time.monotonic() + 10, b"", None
+        while time.monotonic() < deadline:
+            with session.lock:
+                out = bytes(session.buffer)
+            pids = [line[len(b"child-"):] for line in out.splitlines()
+                    if line.startswith(b"child-") and line[len(b"child-"):].isdigit()]
+            if b"moved" in out and pids:
+                pid = int(pids[0])
+                break
+            time.sleep(0.05)
+        self.assertIn(b"moved", out)
+        self.assertIsNotNone(pid)
+        self.assertNotEqual(os.getpgid(pid), session.pid)   # it left the shell's group
+        self.host.close(session.id)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and self._running(pid):
+            time.sleep(0.05)
+        self.assertFalse(self._running(pid))
+
+    def test_clean_env_and_a_shell_use_a_private_tmpdir_not_the_callers(self):
+        state, caller = short_tmp(self), short_tmp(self)
+        old = os.environ.get("TMPDIR")
+        os.environ["TMPDIR"] = caller
+
+        def restore_tmpdir():
+            if old is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = old
+
+        self.addCleanup(restore_tmpdir)
+        with mock.patch.object(term, "STATE_DIR", state):
+            env = term.clean_env()
+            self.assertNotEqual(os.path.realpath(env["TMPDIR"]), os.path.realpath(caller))
+            self.assertTrue(os.path.isdir(env["TMPDIR"]))
+            self.assertEqual(os.stat(env["TMPDIR"]).st_mode & 0o077, 0)
+            session = term.Session("tmp", argv=[SH, "-c",
+                                                'printf "TMPDIR=%s\\n" "$TMPDIR"'])
+            self.addCleanup(session.close)
+            deadline, out = time.monotonic() + 10, b""
+            while b"TMPDIR=/" not in out and time.monotonic() < deadline:
+                with session.lock:
+                    out = bytes(session.buffer)
+                time.sleep(0.05)
+        self.assertIn(b"TMPDIR=/", out)
+        value = out.split(b"TMPDIR=/", 1)[1].split(b"\n", 1)[0].rstrip(b"\r").decode()
+        value = "/" + value
+        self.assertNotEqual(os.path.realpath(value), os.path.realpath(caller))
+        self.assertTrue(os.path.isdir(value))
+        self.assertEqual(os.stat(value).st_mode & 0o077, 0)
 
 
 class ServerTests(unittest.TestCase):
