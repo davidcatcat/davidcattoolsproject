@@ -977,7 +977,12 @@ class ModuleSetMatchTests(unittest.TestCase):
 
     def test_sets_pair_one_file_for_one_file(self):
         match = task_advance._module_sets_match
-        self.assertTrue(match([SAME_PATH, OTHER_PATH], [OTHER_MODULE, SAME_MODULE]))
+        self.assertTrue(match([SAME_PATH, OTHER_PATH], [OTHER_PATH, SAME_PATH]))
+        # Bare names stand for paths only when the D6 shows one file for each.
+        self.assertFalse(match([SAME_PATH, OTHER_PATH], [OTHER_MODULE, SAME_MODULE]))
+        with tempfile.TemporaryDirectory() as root:
+            _write_files(root, SAME_PATH, OTHER_PATH)
+            self.assertTrue(match([SAME_PATH, OTHER_PATH], [OTHER_MODULE, SAME_MODULE], root))
         self.assertFalse(match([SAME_PATH, OTHER_PATH], [SAME_PATH]))
         self.assertFalse(match([SAME_MODULE], [SAME_PATH, SCRIPTS_SAME_NAME_PATH]))
         self.assertFalse(match([SAME_PATH, OTHER_MODULE], [SAME_MODULE, OTHER_MODULE]))
