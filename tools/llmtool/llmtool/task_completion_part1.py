@@ -11,6 +11,8 @@ import hashlib
 import re
 import sys
 
+from . import review_classify as _rc
+
 # #2281 A2: the parent module is already in sys.modules while it imports this
 # part, so constant reads through it keep a patch on the task_completion path
 # effective here too.
@@ -468,23 +470,28 @@ def _canonical_verdict_body(text):
     return text.replace('\r\n', '\n').replace('\r', '\n').rstrip()
 
 
+def _passes(word, place):
+    return _rc.eligible_to_pass(_rc.classify_verdict_word(word, place))
+
+
 def _newer_claim_pending(record, pr_number, head, body):
     """#1132 item 1: a newer open review claim at the same PR and head blocks an older PASS."""
     # Security v91 F1: read the status line with the acceptance parser's own
     # splitlines() semantics (CR, CRLF and Unicode separators included).
     match = next((found for line in (body if type(body) is str else '').splitlines()
-                  if (found := re.fullmatch(r'Verdict: PASS \| Version: v(\d+) \| HEAD: '
-                                            r'[0-9a-f]{40}', line.strip())) is not None),
-                 None)
+                  if (found := re.fullmatch(r'Verdict: (\w+) \| Version: v(\d+) \| HEAD: '
+                                            r'[0-9a-f]{40}', line.strip())) is not None and
+                  _passes(found.group(1), _rc.PLACE_STATUS_LINE_COMPLETION)), None)
     claims = record.get('review_dispatch_claim') if type(record) is dict else None
     if type(claims) is dict:
         claims = [claims]
     if match is None or type(claims) is not list:
         return False
-    version = int(match.group(1))
+    version = int(match.group(2))
+    # #2680: a claim review_classify does not recognise is skipped.
     return any(type(claim) is dict and claim.get('pr') == pr_number and
-               claim.get('head_sha') == head and type(claim.get('version')) is int and
-               claim['version'] > version and
+               claim.get('head_sha') == head and
+               type(newer := _rc.classify_item_version(claim)) is int and newer > version and
                claim.get('state') in ('CLAIMED', 'DISPATCHED', 'UNKNOWN')
                for claim in claims)
 
@@ -501,12 +508,11 @@ def is_formal_claude_pass(body, *, task_id, run_id, contract_digest, result_sha)
     binding_line = _review_binding_line(task_id, run_id, contract_digest, result_sha)
     lines = [line.strip() for line in raw_lines]
     return (marker is not None and status is not None and
-            marker.group(1) == 'Claude' and marker.group(2) == 'PASS' and
-            status.group(1) == 'PASS' and status.group(2) == result_sha and
+            marker.group(1) == 'Claude' and
+            _passes(marker.group(2), _rc.PLACE_MARKER_STATUS) and
+            _passes(status.group(1), _rc.PLACE_STATUS_LINE_COMPLETION) and
+            status.group(2) == result_sha and
             _m._FORMAL_ACCEPT in lines and binding_line in lines)
-
-
-
 
 
 
