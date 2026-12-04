@@ -1358,8 +1358,11 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         raise RouteError(_route_code(route, 'DISPATCH_DENIED'), blocked_reason='OWNER_DISPATCH_DENIED')
     try:
         before_git = task_completion.collect_git_snapshot(value['root'])
-    except Exception:
-        raise RouteError(_route_code(route, 'D6_BINDING_INVALID')) from None
+    except Exception as exc:
+        raise RouteError(
+            _route_code(route, 'D6_BINDING_INVALID'),
+            facts=_snapshot_failure_facts(exc, default_step='git_snapshot'),
+        ) from None
     if (before_git.branch != value['expected_branch'] or
             before_git.head != value['expected_head'] or not before_git.clean):
         raise RouteError(_route_code(route, 'D6_BINDING_INVALID'))

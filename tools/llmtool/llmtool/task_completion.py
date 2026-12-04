@@ -375,10 +375,11 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
             stderr=subprocess.PIPE, shell=False, close_fds=True, start_new_session=True)
     except OSError:
         _stop_git('GIT_INSPECTION_UNAVAILABLE', started=False)
-    selector = selectors.DefaultSelector()
+    selector = None
     out, errors = bytearray(), 0
     deadline = time.monotonic() + _TIMEOUT
     try:
+        selector = selectors.DefaultSelector()
         for stream, kind in ((process.stdout, 'out'), (process.stderr, 'err')):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, kind)
@@ -407,8 +408,11 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
         return (result, returncode) if return_exit_code else result
     except subprocess.TimeoutExpired:
         _stop_git('GIT_INSPECTION_TIMEOUT', subcommand=subcommand, started=True)
+    except OSError:
+        _stop_git('GIT_INSPECTION_FAILED', subcommand=subcommand, started=True)
     finally:
-        selector.close()
+        if selector is not None:
+            selector.close()
         if process.poll() is None:
             try:
                 os.killpg(process.pid, 9)
@@ -487,15 +491,17 @@ def collect_git_snapshot(root):
         root, 'git_snapshot_common_dir', '--path-format=absolute', '--git-common-dir')
     _reject_legacy_grafts(root, common)
     branch = _git_snapshot_read(
-        root, 'git_snapshot_branch', ('branch', '--show-current'), decode=True)
+        root, 'git_snapshot_branch', ('branch', '--show-current'),
+        decode=True, nonempty=True)
     head = _rev_parse(root, 'git_snapshot_head', '--verify', 'HEAD')
+    if _HEX40.fullmatch(head) is None:
+        _stop_git_output('git_snapshot_head', 'rev-parse')
     status = _git_snapshot_read(
         root, 'git_snapshot_status',
         ('status', '--porcelain=v1', '-z', '--untracked-files=all'),
         limit=1024*1024)
     _validate_porcelain_z_status(status, step='git_snapshot_status')
-    if (actual_root != root or not branch or _HEX40.fullmatch(head) is None or
-            os.path.realpath(common) != common):
+    if actual_root != root or os.path.realpath(common) != common:
         _stop('GIT_BINDING_INVALID')
     _reject_legacy_grafts(root, common)
     return GitSnapshot(root, common, branch, head, status == b'')

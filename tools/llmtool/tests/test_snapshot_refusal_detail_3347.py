@@ -36,15 +36,15 @@ SNAPSHOT_GIT_READS = (
     ('status', 'status',
      ('status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored'),
      b'??x\0', 1, 1),
-    ('git_snapshot_toplevel', 'rev-parse', ('rev-parse', '--show-toplevel'), b'\xff', None, 1),
+    ('git_snapshot_toplevel', 'rev-parse', ('rev-parse', '--show-toplevel'), b'\xff', 1, 1),
     ('git_snapshot_common_dir', 'rev-parse',
-     ('rev-parse', '--path-format=absolute', '--git-common-dir'), b'\xff', None, 2),
+     ('rev-parse', '--path-format=absolute', '--git-common-dir'), b'\xff', 1, 2),
     ('grafts_git_dir', 'rev-parse',
-     ('rev-parse', '--path-format=absolute', '--git-dir'), b'\n', None, 2),
-    ('git_snapshot_branch', 'branch', ('branch', '--show-current'), b'\xff', None, 2),
-    ('git_snapshot_head', 'rev-parse', ('rev-parse', '--verify', 'HEAD'), b'', None, 2),
+     ('rev-parse', '--path-format=absolute', '--git-dir'), b'\n', 1, 2),
+    ('git_snapshot_branch', 'branch', ('branch', '--show-current'), b'\xff', 1, 2),
+    ('git_snapshot_head', 'rev-parse', ('rev-parse', '--verify', 'HEAD'), b'', 1, 2),
     ('git_snapshot_status', 'status',
-     ('status', '--porcelain=v1', '-z', '--untracked-files=all'), b'?? out.txt', None, 1),
+     ('status', '--porcelain=v1', '-z', '--untracked-files=all'), b'?? out.txt', 1, 1),
 )
 
 # Tolerated/fallback reads in capture_snapshot() that do not refuse the snapshot.
@@ -157,11 +157,19 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
 
             for phase in ('before', 'after'):
                 expected_label = 'PRE_SPAWN_SNAPSHOT' if phase == 'before' else 'SNAPSHOT'
-                expected_code = f'FAKE_GIT_STATE_CHANGED_{expected_label}'
                 for target_step, subcommand, pattern, bad_output, before_occ, after_occ in SNAPSHOT_GIT_READS:
                     target_occ = before_occ if phase == 'before' else after_occ
                     if target_occ is None:
                         continue
+                    is_before_binding = (
+                        phase == 'before' and
+                        (target_step.startswith('git_snapshot_') or target_step == 'grafts_git_dir')
+                    )
+                    expected_code = (
+                        'FAKE_D6_BINDING_INVALID'
+                        if is_before_binding
+                        else f'FAKE_GIT_STATE_CHANGED_{expected_label}'
+                    )
                     for case in FAILURE_CASES:
                         with self.subTest(phase=phase, step=target_step, case=case):
                             state = {'after_runner': False, 'hits': 0}
@@ -210,7 +218,10 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
                             exc = caught.exception
                             self.assertEqual(exc.code, expected_code)
                             facts = exc.facts
-                            self.assertEqual(facts['git_state_label'], expected_label)
+                            if is_before_binding:
+                                self.assertNotIn('git_state_label', facts)
+                            else:
+                                self.assertEqual(facts['git_state_label'], expected_label)
                             self.assertEqual(facts['snapshot_step'], target_step)
                             if case == 'not_started':
                                 self.assertNotIn('git_subcommand', facts)
@@ -324,6 +335,98 @@ class SnapshotRefusalDetailTests(unittest.TestCase):
         })
         self.assertNotIn('ref rewrite race', repr(exc.facts))
         self.assertNotIn('ref rewrite race', str(exc))
+
+    def test_collect_git_snapshot_unusable_branch_or_head_retains_facts(self):
+        cases = (
+            ('git_snapshot_branch', 'branch', ('branch', '--show-current'), b'\n', 1, 2),
+            ('git_snapshot_head', 'rev-parse', ('rev-parse', '--verify', 'HEAD'), b'not-a-sha\n', 1, 2),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'repo'
+            root.mkdir()
+            request = _init_repo(root)
+            real_git = task_completion._git
+            for phase in ('before', 'after'):
+                for target_step, subcommand, pattern, bad_output, before_occ, after_occ in cases:
+                    target_occ = before_occ if phase == 'before' else after_occ
+                    with self.subTest(phase=phase, step=target_step):
+                        state = {'after_runner': False, 'hits': 0}
+
+                        def bad_git(repo_root, args, **kwargs):
+                            if (_matches_args(args, pattern) and
+                                    (phase == 'before' or state['after_runner'])):
+                                state['hits'] += 1
+                                if state['hits'] == target_occ:
+                                    return bad_output
+                            return real_git(repo_root, args, **kwargs)
+
+                        def runner(*_args):
+                            state['after_runner'] = True
+                            return 0, b'output', b''
+
+                        with mock.patch.object(
+                            route_base.task_completion, '_git', side_effect=bad_git
+                        ):
+                            with self.assertRaises(RouteError) as caught:
+                                route_base.run_route(
+                                    self.route,
+                                    request,
+                                    gate=lambda: True,
+                                    runner=runner,
+                                    boundary=FakeBoundary(),
+                                    snapshot=route_base.capture_snapshot,
+                                )
+
+                        exc = caught.exception
+                        expected_facts = {
+                            'snapshot_step': target_step,
+                            'git_subcommand': subcommand,
+                            'git_exit_status': 0,
+                            'inner_code': 'GIT_OUTPUT_INVALID',
+                        }
+                        if phase == 'before':
+                            self.assertEqual(exc.code, 'FAKE_D6_BINDING_INVALID')
+                        else:
+                            self.assertEqual(exc.code, 'FAKE_GIT_STATE_CHANGED_SNAPSHOT')
+                            expected_facts['git_state_label'] = 'SNAPSHOT'
+                        self.assertEqual(exc.facts, expected_facts)
+                        self.assertNotIn('not-a-sha', repr(exc.facts))
+
+    def test_git_os_error_after_popen_retains_started_and_subcommand(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'repo'
+            root.mkdir()
+            request = _init_repo(root)
+            with mock.patch.object(
+                task_completion.os,
+                'set_blocking',
+                side_effect=OSError('os-secret /path/to/file'),
+            ):
+                with self.assertRaises(LLMToolError) as git_caught:
+                    task_completion._git(root, ('status', '--porcelain=v1', '-z'))
+                self.assertEqual(git_caught.exception.completion_code, 'GIT_INSPECTION_FAILED')
+                self.assertTrue(git_caught.exception.git_started)
+                self.assertEqual(git_caught.exception.git_subcommand, 'status')
+                self.assertIsNone(getattr(git_caught.exception, 'git_exit_status', None))
+
+                with self.assertRaises(RouteError) as route_caught:
+                    route_base.run_route(
+                        self.route,
+                        request,
+                        gate=lambda: True,
+                        runner=lambda *_args: (0, b'ok', b''),
+                        boundary=FakeBoundary(),
+                        snapshot=route_base.capture_snapshot,
+                    )
+        exc = route_caught.exception
+        self.assertEqual(exc.code, 'FAKE_D6_BINDING_INVALID')
+        self.assertEqual(exc.facts, {
+            'snapshot_step': 'git_snapshot_toplevel',
+            'git_subcommand': 'rev-parse',
+            'inner_code': 'GIT_INSPECTION_FAILED',
+        })
+        self.assertNotIn('os-secret', repr(exc.facts))
+        self.assertNotIn('/path/to/file', repr(exc.facts))
 
 
 if __name__ == '__main__':
