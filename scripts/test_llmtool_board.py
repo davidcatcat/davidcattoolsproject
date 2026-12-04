@@ -878,6 +878,7 @@ class ServerTests(unittest.TestCase):
         self.assertIn("javascript", self.get(f"/{t}/office.js")[1])
         self.assertIn("css", self.get(f"/{t}/office.css")[1])
         self.assertEqual(self.get(f"/{t}/office", method="POST")[0], 405)
+        self.assertIn(b'id="col-asks"', self.get(f"/{t}/board")[2])    # the asks sit in the 阻塞 lane
         self.assertEqual(self.get(f"/{t}/office.html")[0], 404)
         self.assertIn(b'href="office"', self.get(f"/{t}/board")[2])
         # The home page (#3286) is one more read-only view of the same data.
@@ -1023,6 +1024,37 @@ class PmStatusTests(unittest.TestCase):
         b = board.Board(board.TaskScan(folder, step_reader=None), process_source=lambda: [], ci=source)
         payload = json.loads(b.refresh(NOW))
         self.assertEqual((payload["stats"], payload["issues_open"]), ({"open_prs": 2, "days": []}, 0))
+
+    def test_open_owner_asks_reach_the_payload_and_a_failed_read_is_unknown(self):
+        pending = [board.monitor.OwnerPending(NOW - 600, "#3447", "WAITING", "Need a decision",
+                                              "waiting_owner", False),
+                   board.monitor.OwnerPending(NOW - 60, "#12", "BLOCKED", "Other request", "repair_gate",
+                                              False, ungated=True)]
+        asks = board.owner_asks(pending, {"#3447": "Review of the GUI"})
+        self.assertEqual([(a["ref"], a["title"], a["decide"], a["ungated"], a["since"]) for a in asks],
+                         [("#3447", "Review of the GUI", True, False, NOW - 600),
+                          ("#12", "", False, True, NOW - 60)])
+        self.assertEqual(board.owner_asks(None, None), [])
+        quiet = board.CiSource(read=lambda: {}, read_extra=lambda: (set(), [], 0))
+        quiet.refresh()
+        self.assertIsNone(quiet.asks)           # a source with its own readers reads no asks
+        self.assertEqual(quiet.problem, "")
+        answers = [asks, OSError("gh")]
+
+        def read_asks():
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        source = board.CiSource(read=lambda: {}, read_extra=lambda: (set(), [], 0), read_asks=read_asks)
+        source.refresh()
+        folder = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, folder, True)
+        b = board.Board(board.TaskScan(folder, step_reader=None), process_source=lambda: [], ci=source)
+        self.assertEqual([a["ref"] for a in json.loads(b.refresh(NOW))["asks"]], ["#3447", "#12"])
+        source.refresh()
+        self.assertIn("GITHUB_ASKS_UNAVAILABLE", source.problem)
+        self.assertIsNone(json.loads(b.refresh(NOW + 1))["asks"])   # unknown, never "none"
 
     def test_payload_carries_the_pm_and_a_failed_registry_read_is_unknown(self):
         folder = tempfile.mkdtemp()

@@ -7,6 +7,8 @@
   var board = document.getElementById("board");
   var lane = document.getElementById("blocked-lane");
   var laneEmpty = document.getElementById("blocked-empty");
+  var asksBox = document.getElementById("col-asks");
+  asksBox.sig = "";
   var extLane = document.getElementById("external-lane");
   var extEmpty = document.getElementById("external-empty");
   var STAGE = {};      // column key -> title, for 等外部 cards
@@ -353,6 +355,32 @@
       }
       count.textContent = visible;
     });
+    // Owner 2026-12-04: a decision waiting for the Owner is blocked work too. Each
+    // open ask is a card at the front of the lane, whatever the filter, and counts.
+    var asks = Array.isArray(d.asks) ? d.asks : [];
+    var askSig = asks.map(function (a) { return [a.ref, a.title, a.text, a.since, a.ungated].join("\u0001"); }).join("\u0002");
+    if (askSig !== asksBox.sig) {
+      asksBox.sig = askSig;
+      asksBox.textContent = "";
+      asks.slice().reverse().forEach(function (a) {
+        var node = el("article", "card ask");
+        node.title = "點一下看要你決定什麼";
+        node.addEventListener("click", function () { openAsk(a); });
+        node.appendChild(el("div", "top", "★ 等你決定　GitHub " + a.ref));
+        if (a.title) node.appendChild(el("div", "title", a.title));
+        if (a.text) node.appendChild(el("div", "meta", a.text));
+        var wait = el("div", "step", "");
+        wait.setAttribute("data-since", a.since);
+        node.appendChild(wait);
+        node.appendChild(el("div", "meta", (a.ungated ? "未經提問閘門；" : "") + "請在 PM 對話回覆"));
+        asksBox.appendChild(node);
+      });
+    }
+    Array.prototype.forEach.call(asksBox.querySelectorAll("[data-since]"), function (n) {
+      n.textContent = "⛔ 已等 " + dur(Math.max(0, d.now - Number(n.getAttribute("data-since"))));
+    });
+    asksBox.hidden = !asks.length;
+    if (asks.length) cols.blocked.count.textContent = Number(cols.blocked.count.textContent) + asks.length;
     // Owner 2026-12-04: the lane always shows; empty, it says so.
     var clear = Number(cols.blocked.count.textContent) === 0;
     lane.hidden = false;
@@ -446,6 +474,31 @@
   function openDetail(id) {
     openId = id;
     fillDetail(cards[id].data);
+    drawer.classList.add("open");
+    scrim.classList.add("open");
+    drawer.setAttribute("aria-hidden", "false");
+  }
+  // An Owner ask in the 阻塞 lane: what is asked, how long it has waited, where to answer.
+  function openAsk(a) {
+    openId = null;
+    var box = document.getElementById("detail");
+    box.textContent = "";
+    box.className = "detail";
+    box.appendChild(el("h2", null, "★ 等你決定　GitHub " + a.ref));
+    var kv = el("div", "kv");
+    function row(k, v) { kv.appendChild(el("div", null, k)); kv.appendChild(el("div", null, v)); }
+    row("欄位", "阻塞");
+    row("標題", a.title || "UNKNOWN");
+    row("問的事", a.text || "UNKNOWN");
+    row("提問時間", clock(a.since) + "（" + dur(Math.max(0, data.now - a.since)) + " 前）");
+    row("怎麼回", "在 PM 對話回覆，PM 會代為記錄");
+    if (a.ungated) row("注意", "這則提問未經提問閘門");
+    box.appendChild(kv);
+    var link = el("a", null, "在 GitHub 開啟 " + a.ref);
+    link.href = "https://github.com/davidcatcat/davidcattoolsproject/issues/" + String(a.ref).replace(/\D/g, "");
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    box.appendChild(link);
     drawer.classList.add("open");
     scrim.classList.add("open");
     drawer.setAttribute("aria-hidden", "false");

@@ -902,11 +902,49 @@ def ci_badges(checks) -> dict:
     return out
 
 
+class _AskSource(monitor.GitHubSource):
+    """The monitor's GitHub reader, kept to what the board needs from it: the
+    comment and PR pages behind the open Owner asks. The board reads PR checks
+    and CI by itself."""
+
+    def refresh_pr_checks(self) -> None:
+        self.pr_checks = None
+
+    def refresh_ci(self) -> None:
+        return None
+
+
+ASKS_SHOWN = 20
+
+
+def owner_asks(pending, titles) -> list:
+    """Open Owner asks for the pages, oldest first: the monitor's ★ lines
+    (monitor.owner_pending()), as short redacted text."""
+    asks = []
+    for item in list(pending or [])[-ASKS_SHOWN:]:
+        asks.append({
+            "ref": _text(item.reference, 16),
+            "title": _text((titles or {}).get(item.reference) or "", 120),
+            "text": _text(monitor._ask_text(item.summary), 200),
+            "since": item.when,
+            "decide": item.kind == "waiting_owner",
+            "ungated": bool(item.ungated),
+        })
+    return asks
+
+
 class CiSource:
     """Reads open PRs' checks on its own thread, so the board never waits on
     GitHub. ``badges`` is None until the first read and after a failed one."""
 
-    def __init__(self, read=None, interval: float = CI_REFRESH, read_extra=None, read_stats=None):
+    def __init__(self, read=None, interval: float = CI_REFRESH, read_extra=None, read_stats=None,
+                 read_asks=None):
+        # Open Owner asks (Owner 2026-12-04: a decision waiting for the Owner
+        # shows on the pages). Like the daily numbers, only the real source
+        # reads them unless a reader is given.
+        self.read_asks = read_asks or (self._read_asks if read is None and read_extra is None
+                                       else None)
+        self.asks: list | None = None    # None: not read, or the read failed
         # Daily numbers for the home page are read from GitHub only by the real
         # source: a source given its own readers reads none unless told to.
         self.read_stats = read_stats or (self._read_stats if read is None and read_extra is None
@@ -925,7 +963,7 @@ class CiSource:
 
     def _graphql(self, query: str):
         if self.github is None:
-            self.github = monitor.GitHubSource(monitor.DEFAULT_GITHUB_REPO)
+            self.github = _AskSource(monitor.DEFAULT_GITHUB_REPO)
         owner, name = monitor.DEFAULT_GITHUB_REPO.split("/", 1)
         return self.github._graphql(query, owner=owner, name=name)
 
@@ -934,6 +972,14 @@ class CiSource:
 
     def _read(self):
         return monitor.pr_head_checks(self._graphql(monitor.PR_CHECKS_QUERY))
+
+    def _read_asks(self):
+        if self.github is None:
+            self.github = _AskSource(monitor.DEFAULT_GITHUB_REPO)
+        self.github.refresh(force=True)
+        if self.github.read_failed or not self.github.successful_read:
+            raise RuntimeError("owner asks")
+        return owner_asks(self.github.pending, self.github.ask_titles)
 
     def _read_stats(self):
         query, days = stats_query(time.time())
@@ -952,6 +998,12 @@ class CiSource:
             self.closed_prs, self.issues, self.issue_total = None, None, 0
             problems.append(f"GITHUB_ISSUES_UNAVAILABLE ({type(exc).__name__})："
                             "待建任務與已關閉 PR 暫不判斷")
+        if self.read_asks is not None:
+            try:
+                self.asks = self.read_asks()
+            except Exception as exc:
+                self.asks = None     # the pages then say the asks are unknown, never "none"
+                problems.append(f"GITHUB_ASKS_UNAVAILABLE ({type(exc).__name__})：等你決定的事暫時讀不到")
         if self.read_stats is not None and time.monotonic() >= self.stats_due:
             self.stats_due = time.monotonic() + STATS_REFRESH
             try:
@@ -1292,10 +1344,11 @@ class Board:
             self.ci.snapshot() if self.ci is not None else (None, None, None, 0))
         if self.ci is not None and self.ci.problem:
             problems.append(self.ci.problem)
+        asks = getattr(self.ci, "asks", None)
         store_changed = self.scan.changed(now)
         inputs = (tuple(sorted(live.items())), tuple(problems), tuple(sorted((clis or {}).items())),
                   clis is None,
-                  json.dumps([badges, sorted(closed_prs or ()), issues, issue_total],
+                  json.dumps([badges, sorted(closed_prs or ()), issues, issue_total, asks],
                              sort_keys=True, default=str))
         if (not store_changed and inputs == self.inputs and now - self.built_at < 30
                 and self.built_at):
@@ -1331,6 +1384,7 @@ class Board:
             "pm": pm_status(cards, clis),
             "host": self.host_source(),
             "stats": getattr(self.ci, "stats", None),
+            "asks": asks,
             "issues_open": issue_total if issues is not None else None,
             "cards": cards,
         }

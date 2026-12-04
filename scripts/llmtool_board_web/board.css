@@ -169,3 +169,10 @@ button { cursor: pointer; }
 .chip.ci-running { font-weight: 600; }
 body.show-ci .card.ci-run { outline: 3px solid var(--blue); outline-offset: 1px; }
 body.show-ci .card:not(.ci-run) { opacity: .45; }
+
+/* Owner asks: cards at the front of the 阻塞 lane, (the office shows them on its 阻塞公告板). */
+.asks-row { margin-bottom: 6px; max-height: none; }
+.asks-row[hidden] { display: none; }
+.card.ask { border-left-color: var(--red); }
+.card.ask .top { color: var(--red); font-weight: 700; }
+.card.ask .meta { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }

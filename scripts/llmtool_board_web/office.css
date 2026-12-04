@@ -187,3 +187,4 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
   .office *, .tk { animation: none !important; }
 }
 @media (max-width: 1200px) { .office-page .legend { display: none; } }   /* a narrow bar keeps one line */
+.tk.ask { font-weight: 700; color: #c2334d; }
