@@ -345,12 +345,6 @@ def validate_review_dispatch_intent(intent):
     return intent
 
 
-
-
-
-
-
-
 def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
          return_exit_code=False, env_overrides=None):
     """Run one fixed Git read with bounded output and no inherited Git config."""
@@ -405,10 +399,8 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
                     if errors > 16 * 1024:
                         _stop_git('GIT_INSPECTION_FAILED', subcommand=subcommand, started=True)
         returncode = process.wait(timeout=max(0, deadline-time.monotonic()))
-        if time.monotonic() >= deadline or returncode not in ((0, 1) if allow_exit_1 else (0,)):
-            _stop_git('GIT_INSPECTION_FAILED', subcommand=subcommand, started=True,
-                      exit_status=returncode)
-        if errors:
+        if (time.monotonic() >= deadline or
+                returncode not in ((0, 1) if allow_exit_1 else (0,)) or errors):
             _stop_git('GIT_INSPECTION_FAILED', subcommand=subcommand, started=True,
                       exit_status=returncode)
         result = bytes(out)
@@ -436,7 +428,12 @@ class GitSnapshot:
     clean: bool
 
 
-def _git_snapshot_read(root, step, args, *, limit, decode=False):
+def _stop_git_output(step, subcommand):
+    _stop_git('GIT_OUTPUT_INVALID', subcommand=subcommand, started=True,
+              exit_status=0, snapshot_step=step)
+
+
+def _git_snapshot_read(root, step, args, *, limit=4096, decode=False, nonempty=False):
     subcommand = args[0]
     try:
         raw = _git(root, args, limit=limit)
@@ -445,79 +442,57 @@ def _git_snapshot_read(root, step, args, *, limit, decode=False):
             exc.snapshot_step = step
         raise
     if type(raw) is not bytes:
-        _stop_git('GIT_OUTPUT_INVALID', subcommand=subcommand, started=True,
-                  exit_status=0, snapshot_step=step)
+        _stop_git_output(step, subcommand)
     if not decode:
         return raw
     try:
-        return raw.decode('utf-8', 'strict').strip()
+        text = raw.decode('utf-8', 'strict').strip()
     except UnicodeError:
-        _stop_git('GIT_OUTPUT_INVALID', subcommand=subcommand, started=True,
-                  exit_status=0, snapshot_step=step)
+        _stop_git_output(step, subcommand)
+    if nonempty and not text:
+        _stop_git_output(step, subcommand)
+    return text
+
+
+def _rev_parse(root, step, *args):
+    return _git_snapshot_read(root, step, ('rev-parse', *args), decode=True, nonempty=True)
 
 
 def _validate_porcelain_z_status(raw, *, step):
     if not raw:
         return
     if not raw.endswith(b'\0'):
-        _stop_git('GIT_OUTPUT_INVALID', subcommand='status', started=True,
-                  exit_status=0, snapshot_step=step)
-    records = raw.split(b'\0')
-    index = 0
-    while index < len(records):
-        record = records[index]
-        index += 1
+        _stop_git_output(step, 'status')
+    it = iter(raw.split(b'\0'))
+    for record in it:
         if not record:
             continue
         if len(record) < 4 or record[2:3] != b' ':
-            _stop_git('GIT_OUTPUT_INVALID', subcommand='status', started=True,
-                      exit_status=0, snapshot_step=step)
+            _stop_git_output(step, 'status')
         try:
             record[3:].decode('utf-8', 'strict')
+            if record[:2] in (b'R ', b'C ', b' R', b' C'):
+                orig = next(it, b'')
+                if not orig:
+                    _stop_git_output(step, 'status')
+                orig.decode('utf-8', 'strict')
         except UnicodeError:
-            _stop_git('GIT_OUTPUT_INVALID', subcommand='status', started=True,
-                      exit_status=0, snapshot_step=step)
-        if record[:2] in (b'R ', b'C ', b' R', b' C'):
-            if index >= len(records) or not records[index]:
-                _stop_git('GIT_OUTPUT_INVALID', subcommand='status', started=True,
-                          exit_status=0, snapshot_step=step)
-            try:
-                records[index].decode('utf-8', 'strict')
-            except UnicodeError:
-                _stop_git('GIT_OUTPUT_INVALID', subcommand='status', started=True,
-                          exit_status=0, snapshot_step=step)
-            index += 1
+            _stop_git_output(step, 'status')
 
 
 def collect_git_snapshot(root):
     root = os.path.realpath(root)
-    actual_root = _git_snapshot_read(
-        root, 'git_snapshot_toplevel', ('rev-parse', '--show-toplevel'),
-        limit=4096, decode=True)
-    if not actual_root:
-        _stop_git('GIT_OUTPUT_INVALID', subcommand='rev-parse', started=True,
-                  exit_status=0, snapshot_step='git_snapshot_toplevel')
-    common = _git_snapshot_read(
-        root, 'git_snapshot_common_dir',
-        ('rev-parse', '--path-format=absolute', '--git-common-dir'),
-        limit=4096, decode=True)
-    if not common:
-        _stop_git('GIT_OUTPUT_INVALID', subcommand='rev-parse', started=True,
-                  exit_status=0, snapshot_step='git_snapshot_common_dir')
+    actual_root = _rev_parse(root, 'git_snapshot_toplevel', '--show-toplevel')
+    common = _rev_parse(
+        root, 'git_snapshot_common_dir', '--path-format=absolute', '--git-common-dir')
     _reject_legacy_grafts(root, common)
     branch = _git_snapshot_read(
-        root, 'git_snapshot_branch', ('branch', '--show-current'),
-        limit=4096, decode=True)
-    head = _git_snapshot_read(
-        root, 'git_snapshot_head', ('rev-parse', '--verify', 'HEAD'),
-        limit=4096, decode=True)
-    if not head:
-        _stop_git('GIT_OUTPUT_INVALID', subcommand='rev-parse', started=True,
-                  exit_status=0, snapshot_step='git_snapshot_head')
+        root, 'git_snapshot_branch', ('branch', '--show-current'), decode=True)
+    head = _rev_parse(root, 'git_snapshot_head', '--verify', 'HEAD')
     status = _git_snapshot_read(
         root, 'git_snapshot_status',
         ('status', '--porcelain=v1', '-z', '--untracked-files=all'),
-        limit=1024*1024, decode=False)
+        limit=1024*1024)
     _validate_porcelain_z_status(status, step='git_snapshot_status')
     if (actual_root != root or not branch or _HEX40.fullmatch(head) is None or
             os.path.realpath(common) != common):
@@ -529,20 +504,10 @@ def collect_git_snapshot(root):
 def _reject_legacy_grafts(root, common_dir=None):
     """Refuse repositories whose legacy graft files can rewrite ancestry."""
     if common_dir is None:
-        common_dir = _git_snapshot_read(
-            root, 'grafts_common_dir',
-            ('rev-parse', '--path-format=absolute', '--git-common-dir'),
-            limit=4096, decode=True)
-        if not common_dir:
-            _stop_git('GIT_OUTPUT_INVALID', subcommand='rev-parse', started=True,
-                      exit_status=0, snapshot_step='grafts_common_dir')
-    git_dir = _git_snapshot_read(
-        root, 'grafts_git_dir',
-        ('rev-parse', '--path-format=absolute', '--git-dir'),
-        limit=4096, decode=True)
-    if not git_dir:
-        _stop_git('GIT_OUTPUT_INVALID', subcommand='rev-parse', started=True,
-                  exit_status=0, snapshot_step='grafts_git_dir')
+        common_dir = _rev_parse(
+            root, 'grafts_common_dir', '--path-format=absolute', '--git-common-dir')
+    git_dir = _rev_parse(
+        root, 'grafts_git_dir', '--path-format=absolute', '--git-dir')
     try:
         info_dirs = {Path(common_dir) / 'info', Path(git_dir) / 'info'}
     except Exception:
@@ -721,9 +686,6 @@ def _developer_changed_paths(root, source_sha, result_sha, trusted_base_sha=None
         if len(developer_paths) > 128:
             _stop('RESULT_DIFF_INVALID')
     return tuple(sorted(developer_paths))
-
-
-
 
 
 def collect_claude_result(*, task_id, expected_common_dir, expected_root,
