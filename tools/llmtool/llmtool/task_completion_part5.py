@@ -480,9 +480,13 @@ def _adopt_orphans(enable):
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
         current = ctypes.c_int(0)
-        if libc.prctl(_PR_GET_CHILD_SUBREAPER, ctypes.byref(current), 0, 0, 0) != 0:
+        # prctl is variadic and reads unsigned long arguments: pass full-width values.
+        word = ctypes.c_ulong
+        if libc.prctl(word(_PR_GET_CHILD_SUBREAPER), ctypes.byref(current),
+                      word(0), word(0), word(0)) != 0:
             return None
-        if libc.prctl(_PR_SET_CHILD_SUBREAPER, int(bool(enable)), 0, 0, 0) != 0:
+        if libc.prctl(word(_PR_SET_CHILD_SUBREAPER), word(int(bool(enable))),
+                      word(0), word(0), word(0)) != 0:
             return None
         return bool(current.value)
     except (OSError, AttributeError, ImportError):
