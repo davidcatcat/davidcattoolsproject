@@ -241,7 +241,7 @@ These read claims only to show or schedule. They never grant authority.
 | `chat_tui_events._other_events` | A `purpose` key gives a `DISPUTE` row; every other claim gives a `REVIEW` row | none | Treats S and X as formal (shows only) | NOT fail-closed (display) |
 | `task_status._summary` | Classified by `review_classify`: drops `ruling` items; requires `formal` with valid version on the chosen item | Event outcome classified by `review_classify` (`PLACE_EVENT_OUTCOME`); `REVIEW_FAIL` copied; `PASS` only from the completion evidence `formal_review_state` equal to `ACCEPTED` | A non-dict, `security`, or `unknown` last item or invalid version gives UNKNOWN | migrated |
 | `board_check_part2._claims`, `_pr_number` | Every claim, rulings included, last claim's `pr` | none | Skips non-dicts | NOT fail-closed (monitor) |
-| `board_check_part3._classify_task` (the `RECORD_REVIEW_RESULT` branch) and its call of `task_advance._review_outcomes` | Drops claims with a `purpose` key; no kind test; the highest version | Claim state only | S and X are treated as formal | NOT fail-closed (monitor) |
+| `board_check_part3._classify_task` (the `RECORD_REVIEW_RESULT` branch) and its call of `task_advance._review_outcomes` | Classified by `review_classify`: drops `ruling` items; `formal` and `security` items with a valid version are candidates and the highest version is shown (`task_advance._review_outcomes` stays the row in 4.3) | Claim state only | An item that is `unknown` by kind or version is skipped and gives no result; with no recognised item the generic idle text is shown | migrated |
 | `active_pm_inbox._review_claims`, `_review_digest`, `_terminal_bindings`, `_terminal_event_answered`, `_terminal_summary` | Every claim dict, rulings included; an UNKNOWN claim raises a terminal event unless a higher formal claim exists | Claim state only (UNKNOWN, DISPATCHED, COMPLETED) | A ruling claim in UNKNOWN also raises the event (fail-closed direction) | fail-closed |
 | `active_pm_inbox._higher_formal_claim` | No `purpose` key and `review_kind` read as `.get('review_kind', 'formal') == 'formal'` | none | A missing kind at version 91 or above counts as formal; a kind that is not `formal` is skipped | NOT fail-closed (differs from `review_kind`) |
 | `github_events.poll` | Every claim, rulings included, for `pr` and `head_sha` only | none (Owner comment markers are stored as text) | Treats every kind as a binding | NOT fail-closed (binding only) |
@@ -481,7 +481,6 @@ another vocabulary, it gets an exception in section 12.
 | --- | --- | --- |
 | `active_pm_inbox` | `_higher_formal_claim` | 4.7 `active_pm_inbox._higher_formal_claim` |
 | `active_pm_inbox` | `_review_digest` | 4.7 `active_pm_inbox._review_claims`, `_review_digest`, `_terminal_bindings`, `_terminal_event_answered`, `_terminal_summary` |
-| `board_check_part3` | `_classify_task` | 4.7 `board_check_part3._classify_task` |
 | `chat_tui_events` | `_dispute_entry_state` | none (not named in section 4; it reads the claim `version` to find the dispute entry the claim arbitrates) |
 | `chat_tui_events` | `_other_events` | 4.7 `chat_tui_events._other_events` |
 | `chat_tui_status` | `_formal_claim` | 4.7 `chat_tui_status._formal_claim` |
