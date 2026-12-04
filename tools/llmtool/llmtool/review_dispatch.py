@@ -76,7 +76,8 @@ REVIEW_FAILURE_REASONS = _D6_CREATE_FAILURE_REASONS | frozenset((
 # #1019 C2: closed-list reasons when a formal review claim ends UNKNOWN without a
 # failure_reason or bind_failure_reason; never changes advance behaviour.
 UNKNOWN_CLAIM_REASONS = frozenset((
-    'QUOTA_OR_USAGE_LIMIT', 'REVIEWER_NOT_STARTED', 'CAUSE_NOT_ESTABLISHED'))
+    'LOGIN_REFUSED', 'QUOTA_OR_USAGE_LIMIT', 'REVIEWER_NOT_STARTED',
+    'CAUSE_NOT_ESTABLISHED'))
 # #3253: the bound on the stored elapsed seconds of an abnormal Reviewer exit.
 EXIT_FACTS_MAX_SECONDS = 604800
 _PRE_START_DISPATCH_CODES = frozenset((
@@ -91,6 +92,19 @@ _PRE_START_DISPATCH_CODES = frozenset((
 _QUOTA_OR_USAGE_LIMIT_RE = re.compile(
     r'(?:\b(?:rate[ -]?limit|usage[ -]?limit|quota|too many requests|'
     r'resource[_ -]?exhausted)\b|(?:status|code|http|error)\s*[:=]?\s*429\b)',
+    re.IGNORECASE)
+_LOGIN_REFUSAL_RE = re.compile(
+    r'(?:\b(?:not logged in|(?:please|run)\s+/?log ?in|log ?in required|'
+    r'login_required|login refused|login failed|re-?authenticate|'
+    r'unauthori[sz]ed|auth(?:entication)? (?:failed|required|error|refused)|'
+    r'auth_(?:failed|required)|invalid api key|missing api key|'
+    r'invalid credentials?|missing credentials?|expired credentials?)\b|'
+    r'(?:status|code|http|error)\s*[:=]?\s*(?:401|403)\b)',
+    re.IGNORECASE)
+_PROCESS_NOT_STARTED_RE = re.compile(
+    r'\b(?:not started|did not start|failed to start|unable to start|'
+    r'cannot execute|command not found|no such file or directory|'
+    r'exec format error|reviewer_not_started|session_not_started)\b',
     re.IGNORECASE)
 _NONZERO_SCAN_BYTES = 256 * 1024
 # #1909 item 1: fixed codes for a Reviewer session bind that failed after the session started; kept apart from REVIEW_FAILURE_REASONS (nothing-posted reasons).
@@ -1359,17 +1373,34 @@ def _record_codex_quota(raw_stdout):
         pass
 
 
-def _nonzero_exit_claim_reason(stdout, stderr):
-    """Classify a non-zero Reviewer CLI exit without retaining any output text."""
+def _scan_output_texts(stdout, stderr):
+    texts = []
     for raw in (stdout, stderr):
         if type(raw) is bytes:
-            text = raw[:_NONZERO_SCAN_BYTES].decode('utf-8', 'replace')
+            texts.append(raw[:_NONZERO_SCAN_BYTES].decode('utf-8', 'replace'))
         elif type(raw) is str:
-            text = raw[:_NONZERO_SCAN_BYTES]
-        else:
-            continue
-        if _QUOTA_OR_USAGE_LIMIT_RE.search(text):
+            texts.append(raw[:_NONZERO_SCAN_BYTES])
+    return texts
+
+
+def _login_refusal_in_output(stdout, stderr):
+    """True when bounded Reviewer output names a login or authentication refusal."""
+    return any(_LOGIN_REFUSAL_RE.search(text) for text in _scan_output_texts(stdout, stderr))
+
+
+def _nonzero_exit_claim_reason(stdout, stderr, *, returncode=None, session_seen=False):
+    """Classify a non-zero Reviewer CLI exit without retaining any output text."""
+    from .developer_routes.claude import _QUOTA as _CLAUDE_QUOTA
+    texts = _scan_output_texts(stdout, stderr)
+    for text in texts:
+        if _QUOTA_OR_USAGE_LIMIT_RE.search(text) or _CLAUDE_QUOTA.search(text):
             return 'QUOTA_OR_USAGE_LIMIT'
+    for text in texts:
+        if _LOGIN_REFUSAL_RE.search(text):
+            return 'LOGIN_REFUSED'
+    if not session_seen:
+        if returncode in (126, 127) or any(_PROCESS_NOT_STARTED_RE.search(text) for text in texts):
+            return 'REVIEWER_NOT_STARTED'
     return 'CAUSE_NOT_ESTABLISHED'
 
 
@@ -1500,10 +1531,12 @@ def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
             usage_out['usage_unknown'] = {'reason': reason}
     if result.returncode:
         # #1946 (as #1938): fixed words only; stderr text never reaches the message.
+        session_seen = _codex_session_seen(result.stdout)
         _refuse('REVIEW_NOT_POSTED', 'Codex Reviewer exited unsuccessfully; details omitted',
-                claim_reason=_nonzero_exit_claim_reason(result.stdout, result.stderr),
-                exit_facts=_exit_facts(result.returncode, started,
-                                       _codex_session_seen(result.stdout)))
+                claim_reason=_nonzero_exit_claim_reason(
+                    result.stdout, result.stderr,
+                    returncode=result.returncode, session_seen=session_seen),
+                exit_facts=_exit_facts(result.returncode, started, session_seen))
     binding = task.get('task_binding')
     if type(binding) is not dict:
         _refuse('REVIEW_PROMPT_BINDING_MISSING')
@@ -1744,11 +1777,13 @@ def _dispatch_agy(*, reviewer_root, prompt, task, head, version=1,
                 usage_out['usage_unknown'] = {'reason': reason}
         if result.returncode:
             # Fixed words only; stderr text never reaches the message.
+            session_seen = _agy_session_seen(result.stdout)
             _refuse('REVIEW_NOT_POSTED',
                     'AGY Reviewer exited unsuccessfully; details omitted',
-                    claim_reason=_nonzero_exit_claim_reason(result.stdout, result.stderr),
-                    exit_facts=_exit_facts(result.returncode, started,
-                                           _agy_session_seen(result.stdout)))
+                    claim_reason=_nonzero_exit_claim_reason(
+                        result.stdout, result.stderr,
+                        returncode=result.returncode, session_seen=session_seen),
+                    exit_facts=_exit_facts(result.returncode, started, session_seen))
         try:
             with open(log_path, 'rb') as handle:
                 log_text = handle.read(_AGY_REVIEW_MAX_LOG).decode('utf-8', 'replace')
@@ -1779,16 +1814,8 @@ def _dispatch_agy(*, reviewer_root, prompt, task, head, version=1,
 def _claude_launch_quota_refusal(stdout, stderr):
     """True when a pre-session Claude Reviewer launch output names a quota/limit."""
     from .developer_routes.claude import _QUOTA as _CLAUDE_QUOTA
-    for raw in (stdout, stderr):
-        if type(raw) is bytes:
-            text = raw[:_NONZERO_SCAN_BYTES].decode('utf-8', 'replace')
-        elif type(raw) is str:
-            text = raw[:_NONZERO_SCAN_BYTES]
-        else:
-            continue
-        if _CLAUDE_QUOTA.search(text) or _QUOTA_OR_USAGE_LIMIT_RE.search(text):
-            return True
-    return False
+    return any(_CLAUDE_QUOTA.search(text) or _QUOTA_OR_USAGE_LIMIT_RE.search(text)
+               for text in _scan_output_texts(stdout, stderr))
 
 
 def _dispatch(*, task_id, prompt, repo_root, env, model,
@@ -1818,8 +1845,11 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
         receipt = json.loads(result.stdout.decode('utf-8'))
     except (UnicodeDecodeError, json.JSONDecodeError):
         error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
-        if _claude_launch_quota_refusal(result.stdout, result.stderr):
-            error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
+        classified = _nonzero_exit_claim_reason(
+            result.stdout, result.stderr, returncode=result.returncode,
+            session_seen=False)
+        if classified != 'CAUSE_NOT_ESTABLISHED':
+            error.review_claim_reason = classified
         raise error from None
     if (type(receipt) is dict and receipt.get('result') == 'REJECTED' and
             receipt.get('reason') in ('OWNER_ASSIGNMENT_REQUIRED', 'OWNER_PAUSED')):
@@ -1830,10 +1860,15 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
             receipt.get('reason') in ('SESSION_NOT_STARTED', 'PROMPT_NOT_DELIVERED')):
         session_id = receipt.get('actual_session_id')
         has_session = type(session_id) is str and bool(session_id)
-        if not has_session and _claude_launch_quota_refusal(result.stdout, result.stderr):
-            error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
-            error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
-            raise error
+        if not has_session:
+            if _claude_launch_quota_refusal(result.stdout, result.stderr):
+                error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+                error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
+                raise error
+            if _login_refusal_in_output(result.stdout, result.stderr):
+                error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+                error.review_claim_reason = 'LOGIN_REFUSED'
+                raise error
         error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
         error.review_failure_reason = receipt['reason']
         if has_session:
@@ -1843,10 +1878,17 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
         error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
         session_id = receipt.get('actual_session_id') if type(receipt) is dict else None
         has_session = type(session_id) is str and bool(session_id)
-        if not has_session and (
-                (type(receipt) is dict and receipt.get('reason') == 'QUOTA_OR_USAGE_LIMIT') or
-                _claude_launch_quota_refusal(result.stdout, result.stderr)):
-            error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
+        receipt_reason = receipt.get('reason') if type(receipt) is dict else None
+        if receipt_reason in ('QUOTA_OR_USAGE_LIMIT', 'LOGIN_REFUSED'):
+            error.review_claim_reason = receipt_reason
+        elif not has_session and receipt_reason == 'REVIEWER_NOT_STARTED':
+            error.review_claim_reason = 'REVIEWER_NOT_STARTED'
+        else:
+            classified = _nonzero_exit_claim_reason(
+                result.stdout, result.stderr, returncode=result.returncode,
+                session_seen=has_session)
+            if classified != 'CAUSE_NOT_ESTABLISHED':
+                error.review_claim_reason = classified
         raise error
     session_id = receipt.get('actual_session_id')
     if type(session_id) is not str or not session_id:
