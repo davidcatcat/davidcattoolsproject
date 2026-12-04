@@ -19,7 +19,8 @@ an interactive shell passes that on to its background jobs before it leaves.
 A shell that does not leave within HANGUP_WAIT seconds is killed: it is this
 host's own child, not yet collected, so its process id is still its own. The
 host sends no other signal. It never looks a process up by number, so it
-cannot hit a program that has nothing to do with the terminal. Known limits,
+cannot hit a program that has nothing to do with the terminal. A shell starts
+with the default signal settings, whatever this host ignores. Known limits,
 the same as in the system Terminal: a job that was told to ignore hang-ups
 (nohup, disown) and a program that detached itself into its own session may
 keep running after the terminal is closed.
@@ -192,6 +193,15 @@ class Session:
         with _SPAWN:
             pid, fd = os.forkpty()
             if pid == 0:     # child: the shell
+                # A signal this host ignores (the hang-up, see serve) would stay
+                # ignored in the shell and in every program it starts, and the
+                # hang-up that ends the terminal would then end nothing.
+                for name in ("SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM", "SIGPIPE", "SIGXFSZ",
+                             "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGCHLD"):
+                    try:
+                        signal.signal(getattr(signal, name), signal.SIG_DFL)
+                    except (AttributeError, OSError, ValueError):
+                        pass
                 try:
                     os.chdir(cwd)
                 except OSError:
