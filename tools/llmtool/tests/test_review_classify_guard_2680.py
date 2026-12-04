@@ -230,6 +230,8 @@ MERGE_TIME_BASELINE = frozenset(
 # change that migrates the reader. Empty at merge time.
 MIGRATED = frozenset((
     ('arbiter_recovery', 'recover'),
+    ('chat_tui_events', '_dispute_entry_state'),
+    ('chat_tui_events', '_other_events'),
     ('review_transcript', 'claim_usage'),
     ('review_transcript', 'truncated_fail_repost'),
     ('review_transcript', 'unposted_verdict'),

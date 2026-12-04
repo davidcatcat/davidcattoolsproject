@@ -10,7 +10,8 @@ import unittest
 
 import test_dispute_ruling_claim_readers as readers
 
-from llmtool.chat_tui_events import task_events
+from llmtool import review_classify
+from llmtool.chat_tui_events import _dispute_entry_state, task_events
 
 
 def _entry(claim, state):
@@ -106,6 +107,144 @@ class TestDisputeClaimTimeline(unittest.TestCase):
                     sorted([(base + " (claimed)", claim["claimed_at"]),
                             (base + " (updated)", claim["updated_at"])]))
                 self.assertNotIn("DISPUTE", [event["kind"] for event in events])
+
+
+def _claim_events(record):
+    """The "(claimed)" events of the review_dispatch_claim field."""
+    return [event for event in task_events(record)
+            if event["kind"] in ("REVIEW", "DISPUTE", "UNKNOWN")
+            and event["text"].endswith(" (claimed)")]
+
+
+class TestClaimKindFromReviewClassify(unittest.TestCase):
+    """#2680: both readers take a claim's kind and version from review_classify."""
+
+    def test_dispute_entry_state_recognised_ruling_claim(self):
+        for entry_state in ("OPEN", "RULED", "DEFERRED", "WITHDRAWN", "SUPERSEDED"):
+            with self.subTest(entry=entry_state):
+                record, claim = _ruling_record("COMPLETED", entry_state)
+                self.assertEqual(review_classify.classify_item_kind(claim),
+                                 review_classify.KIND_RULING)
+                self.assertEqual(_dispute_entry_state(record, claim), entry_state)
+
+    def test_dispute_entry_state_unknown_claim_is_unknown(self):
+        def other_purpose(claim):
+            claim["purpose"] = "other_purpose"
+
+        def with_kind(claim):
+            claim["review_kind"] = "formal"
+
+        def no_dispute(claim):
+            del claim["dispute"]
+
+        def formal(claim):
+            del claim["purpose"]
+            claim["review_kind"] = "formal"
+
+        for label, change in (("other purpose", other_purpose),
+                              ("purpose with review_kind", with_kind),
+                              ("no dispute block", no_dispute),
+                              ("formal claim", formal)):
+            with self.subTest(label=label):
+                record, claim = _ruling_record("COMPLETED", "RULED")
+                change(claim)
+                # The dispute entry still names this reviewer task and version.
+                self.assertEqual(record["review_disputes"][0]["arbiter_claim"],
+                                 {"reviewer_task": claim["reviewer_task"],
+                                  "version": claim["version"]})
+                self.assertNotEqual(review_classify.classify_item_kind(claim),
+                                    review_classify.KIND_RULING)
+                self.assertEqual(_dispute_entry_state(record, claim), "UNKNOWN")
+
+    def test_recognised_review_claims_unchanged(self):
+        cases = (("formal, no kind, v1", None, 1),
+                 ("formal kind, v2", "formal", 2),
+                 ("security kind, v91", "security", 91),
+                 ("no kind, v90", None, 90))
+        for label, review_kind, version in cases:
+            with self.subTest(label=label):
+                record, digest = readers._base_task_record()
+                claim = readers._formal_claim(digest)
+                claim.pop("review_kind", None)
+                if review_kind is not None:
+                    claim["review_kind"] = review_kind
+                claim["version"] = version
+                record["review_dispatch_claim"] = [claim]
+                self.assertTrue(review_classify.is_known(
+                    review_classify.classify_item_kind(claim)))
+                text = ("review claim PR #" + str(readers.PR) + " v" + str(version)
+                        + " " + claim["state"] + ", reviewer task "
+                        + readers.FORMAL_REVIEWER + " (claimed)")
+                events = _claim_events(record)
+                self.assertEqual([(e["kind"], e["text"]) for e in events],
+                                 [("REVIEW", text)])
+
+    def test_unkinded_claim_at_version_91_is_now_unknown(self):
+        # The one listed visible change: the old reader showed a REVIEW row.
+        for version in (91, 92, 500):
+            with self.subTest(version=version):
+                record, digest = readers._base_task_record()
+                claim = readers._formal_claim(digest)
+                claim.pop("review_kind", None)
+                claim["version"] = version
+                record["review_dispatch_claim"] = [claim]
+                self.assertEqual(review_classify.classify_item_kind(claim),
+                                 review_classify.UNKNOWN)
+                events = _claim_events(record)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["kind"], "UNKNOWN")
+                self.assertEqual(
+                    events[0]["text"],
+                    "review claim of unknown kind PR #" + str(readers.PR) + " "
+                    + claim["state"] + ", reviewer task " + readers.FORMAL_REVIEWER
+                    + " (not classified) (claimed)")
+                self.assertNotIn(" v" + str(version), events[0]["text"])
+
+    def test_unknown_claims_get_no_review_or_dispute_row(self):
+        def ruling_other_purpose(digest):
+            claim = readers._arbiter_claim(digest)
+            claim["purpose"] = "other_purpose"
+            return claim
+
+        def ruling_with_kind(digest):
+            claim = readers._arbiter_claim(digest)
+            claim["review_kind"] = "formal"
+            return claim
+
+        def formal_other_kind(digest):
+            claim = readers._formal_claim(digest)
+            claim["review_kind"] = "other_kind"
+            return claim
+
+        def formal_text_version(digest):
+            claim = readers._formal_claim(digest)
+            claim.pop("review_kind", None)
+            claim["version"] = "1"
+            return claim
+
+        for label, build in (("ruling, other purpose", ruling_other_purpose),
+                             ("ruling with review_kind", ruling_with_kind),
+                             ("unrecognised review_kind", formal_other_kind),
+                             ("version not an int", formal_text_version)):
+            with self.subTest(label=label):
+                record, digest = readers._base_task_record()
+                claim = build(digest)
+                record["review_dispatch_claim"] = [claim]
+                record["review_disputes"] = [_entry(claim, "OPEN")]
+                self.assertEqual(review_classify.classify_item_kind(claim),
+                                 review_classify.UNKNOWN)
+                events = _claim_events(record)
+                self.assertTrue(events)
+                for event in events:
+                    self.assertEqual(event["kind"], "UNKNOWN")
+                    self.assertTrue(event["text"].startswith(
+                        "review claim of unknown kind PR #"))
+                    self.assertNotIn("dispute arbiter", event["text"])
+                    self.assertNotIn("(dispute ", event["text"])
+                    self.assertNotIn(" v" + str(claim["version"]), event["text"])
+                kinds = [event["kind"] for event in task_events(record)]
+                self.assertNotIn("REVIEW", kinds)
+                self.assertNotIn("DISPUTE", kinds)
 
 
 if __name__ == "__main__":
