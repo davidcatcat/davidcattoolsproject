@@ -95,7 +95,16 @@ def _resolve_main_incident_store():
     pkg = sys.modules.get("llmtool")
     if pkg is not None:
         pkg_file = getattr(pkg, "__file__", "") or ""
-        if not os.path.realpath(pkg_file).startswith(expected_dir):
+        resolved_pkg_file = os.path.realpath(pkg_file) if pkg_file else ""
+        try:
+            in_expected = (
+                bool(resolved_pkg_file)
+                and resolved_pkg_file != expected_dir
+                and os.path.commonpath([expected_dir, resolved_pkg_file]) == expected_dir
+            )
+        except ValueError:
+            in_expected = False
+        if not in_expected:
             for name in list(sys.modules):
                 if name == "llmtool" or name.startswith("llmtool."):
                     sys.modules.pop(name, None)
