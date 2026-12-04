@@ -4374,7 +4374,7 @@ def _adopt_remote_main_merge(git_runner, root, d6, changed, local_head, remote_h
             type(remote_head) is not str or _HEX40.fullmatch(remote_head) is None):
         return False
     try:
-        fetched = git_runner(root, ['fetch', '--no-tags', 'origin', remote_head])
+        fetched = git_runner(root, ['fetch', '--no-auto-gc', '--no-tags', 'origin', remote_head])
         if getattr(fetched, 'returncode', 1) != 0:
             return False
         present = git_runner(root, ['cat-file', '-e', f'{remote_head}^{{commit}}'])
@@ -6952,7 +6952,7 @@ def _integration_delta_verified(root, reviewed_head, integration_head, merge_sha
 
         trusted = anchor()
         if trusted is None:
-            _publish_command(run, root, ['fetch', 'origin', 'main',
+            _publish_command(run, root, ['fetch', '--no-auto-gc', 'origin', 'main',
                                          f'refs/pull/{number}/head'])
             trusted = anchor()
             if trusted is None:
@@ -7015,7 +7015,7 @@ def _train_member_merged(train, task_id, number, head, integration, integration_
             return True
 
         if not present():
-            _publish_command(run, root, ['fetch', 'origin', 'main',
+            _publish_command(run, root, ['fetch', '--no-auto-gc', 'origin', 'main',
                                          f'refs/pull/{integration_pr}/head'])
             if not present():
                 return False
@@ -7380,7 +7380,7 @@ def _fast_forward_steps(root, run):
     if len(listed) != 2 or listed[1] != _FF_MAIN_REF or not _HEX40.fullmatch(listed[0]):
         raise _FastForwardRefused('FETCH_FAILED')
     target = listed[0]
-    _ff_git(run, root, ['fetch', '--no-tags', 'origin', _FF_MAIN_REF], 'FETCH_FAILED')
+    _ff_git(run, root, ['fetch', '--no-auto-gc', '--no-tags', 'origin', _FF_MAIN_REF], 'FETCH_FAILED')
     _ff_git(run, root, ['cat-file', '-e', f'{target}^{{commit}}'], 'FETCH_FAILED')
 
     if not _ff_head_on_main(run, root):
