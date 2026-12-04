@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llmtool 主頁</title>
+<link rel="stylesheet" href="board.css">
+<link rel="stylesheet" href="office.css">
+<link rel="stylesheet" href="home.css">
+</head>
+<body class="office-page home-page">
+<header class="bar">
+  <div class="brand"><span class="logo"></span><h1>llmtool 大廳</h1><span class="ro">唯讀</span></div>
+  <nav class="pages"><a href="home" class="on" aria-current="page">主頁</a><a href="office">辦公室</a><a href="./">任務白板</a><a href="terminal">終端機</a></nav>
+  <div class="legend"><span>數字來自白板和 GitHub；讀不到的寫 UNKNOWN</span></div>
+  <div class="status"><span id="pulse" class="beat"></span><span id="stamp">載入中…</span></div>
+</header>
+<div id="problems" class="problems" hidden></div>
+<main id="home" class="office"></main>
+<script src="home.js"></script>
+</body>
+</html>
