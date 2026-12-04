@@ -22,7 +22,7 @@
   }
   function two(n) { return (n < 10 ? "0" : "") + n; }
   function hours(sec) {
-    if (typeof sec !== "number") return UNKNOWN;
+    if (typeof sec !== "number" || !isFinite(sec)) return UNKNOWN;
     return sec < 3600 ? Math.round(sec / 60) + " 分" : (sec / 3600).toFixed(1) + " 小時";
   }
   function shade(hex, f) {
@@ -147,7 +147,7 @@
 
   // ---- drawing ---------------------------------------------------------------
   function setBig(key, value, cls, note) {
-    var known = typeof value === "number";
+    var known = isNum(value);
     ui[key].big.textContent = known ? value : UNKNOWN;
     ui[key].big.className = "big" + (known ? (cls ? " " + cls : "") : " dim");
     ui[key].note.textContent = note || "";
@@ -333,11 +333,25 @@
   var lastOk = 0;
   function isObj(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
   function isNum(v) { return typeof v === "number" && isFinite(v); }
+  function validCard(c) {
+    return isObj(c) && typeof c.id === "string" && !!c.id &&
+      typeof c.column === "string" && !!c.column &&
+      (c.review_by == null || typeof c.review_by === "string") &&
+      (c.wait == null || typeof c.wait === "string") &&
+      (c.route == null || typeof c.route === "string");
+  }
   function validBoard(d) {
     if (!isObj(d) || !isNum(d.now) || !isNum(d.done_hours) || !isObj(d.counts) ||
-        !Array.isArray(d.problems) || !Array.isArray(d.cards) || !d.cards.every(isObj)) return false;
-    if (d.pm != null && !isObj(d.pm)) return false;
-    if (d.host != null && !isObj(d.host)) return false;
+        !Array.isArray(d.problems) || !d.problems.every(function (p) { return typeof p === "string"; }) ||
+        !Array.isArray(d.cards) || !d.cards.every(validCard)) return false;
+    if (d.pm != null && (!isObj(d.pm) ||
+        (d.pm.line != null && typeof d.pm.line !== "string") ||
+        (d.pm.state != null && typeof d.pm.state !== "string"))) return false;
+    if (d.host != null && (!isObj(d.host) ||
+        (d.host.load != null && !isNum(d.host.load)) ||
+        (d.host.cores != null && !isNum(d.host.cores)) ||
+        (d.host.disk != null && !isNum(d.host.disk)) ||
+        (d.host.free_gb != null && !isNum(d.host.free_gb)))) return false;
     if (d.stats != null) {
       if (!isObj(d.stats) || (d.stats.open_prs != null && !isNum(d.stats.open_prs)) || !Array.isArray(d.stats.days)) return false;
       if (!d.stats.days.every(function (r) {
@@ -353,7 +367,11 @@
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (d) {
-      if (isObj(d) && d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
+      if (isObj(d) && d.loading === true) {
+        if (!Array.isArray(d.cards)) throw new Error("invalid loading data");
+        stamp.textContent = "第一次讀取任務紀錄中…";
+        return;
+      }
       if (!validBoard(d)) throw new Error("invalid board data");
       lastOk = Date.now();
       render(d);

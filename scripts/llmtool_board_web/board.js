@@ -38,7 +38,7 @@
     return node;
   }
   function dur(sec) {
-    if (sec === null || sec === undefined) return "UNKNOWN";
+    if (typeof sec !== "number" || !isFinite(sec)) return "UNKNOWN";
     sec = Math.max(0, Math.round(sec));
     if (sec < 60) return sec + " 秒";
     if (sec < 3600) return Math.floor(sec / 60) + " 分";
@@ -46,7 +46,7 @@
     return Math.floor(sec / 86400) + " 天 " + Math.floor(sec % 86400 / 3600) + " 時";
   }
   function clock(t) {
-    if (!t) return "UNKNOWN";
+    if (typeof t !== "number" || !isFinite(t) || t <= 0) return "UNKNOWN";
     var d = new Date(t * 1000);
     function p(n) { return (n < 10 ? "0" : "") + n; }
     return p(d.getMonth() + 1) + "/" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
@@ -125,8 +125,10 @@
   function ciChips(ci) {
     var box = el("span", "ci");
     Object.keys(ci).forEach(function (k) {
-      var c = chip(CI_LABEL[k] + " " + (CI_MARK[ci[k]] || "?"), "ci-" + ci[k]);
-      c.title = (CI_LABEL[k] || k) + " CI：" + (CI_WORD[ci[k]] || ci[k]);
+      var label = CI_LABEL[k] || k;
+      var val = ci[k] || "UNKNOWN";
+      var c = chip(label + " " + (CI_MARK[val] || "?"), "ci-" + val);
+      c.title = label + " CI：" + (CI_WORD[val] || val);
       box.appendChild(c);
     });
     return box;
@@ -462,15 +464,17 @@
         ? "GitHub 上開啟中；已有任務合併到 main，請 PM 確認是否結案"
         : "GitHub 上開啟中；白板上沒有進行中的任務在做它");
       box.appendChild(kv);
-      var link = el("a", null, "在 GitHub 開啟 " + (c.short || "UNKNOWN"));
-      link.href = "https://github.com/davidcatcat/davidcattoolsproject/issues/" + c.issue;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      box.appendChild(link);
+      if (c.issue) {
+        var link = el("a", null, "在 GitHub 開啟 " + (c.short || "UNKNOWN"));
+        link.href = "https://github.com/davidcatcat/davidcattoolsproject/issues/" + c.issue;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        box.appendChild(link);
+      }
       return;
     }
-    var col = c.column === "external" ? "等外部" : (data.columns.filter(function (x) {
-      return x.key === c.column; })[0] || { title: "阻塞" }).title;
+    var col = c.column === "external" ? "等外部" : c.column === "blocked" ? "阻塞" : (data.columns.filter(function (x) {
+      return x.key === c.column; })[0] || { title: "UNKNOWN" }).title;
     row("欄位", col);
     row("下一步", (c.step_text || "UNKNOWN") + "（" + (c.step || "UNKNOWN") + "）");
     if (c.stage) row("階段", STAGE[c.stage] || c.stage);
@@ -499,9 +503,9 @@
     box.appendChild(el("h3", null, "工作紀錄"));
     var log = el("ul", "log");
     (c.events || []).slice().reverse().forEach(function (e) {
-      var li = el("li", "k-" + e.kind);
+      var li = el("li", "k-" + (e.kind || "unknown"));
       li.appendChild(el("time", null, clock(e.at)));
-      li.appendChild(document.createTextNode(e.text));
+      li.appendChild(document.createTextNode(e.text || "UNKNOWN"));
       log.appendChild(li);
     });
     box.appendChild(log);
@@ -519,18 +523,28 @@
       return isObj(c) && typeof c.key === "string" && c.key && typeof c.title === "string";
     });
   }
+  function validCard(c) {
+    return isObj(c) && typeof c.id === "string" && !!c.id &&
+      typeof c.column === "string" && !!c.column &&
+      (c.title == null || typeof c.title === "string") &&
+      (c.route == null || typeof c.route === "string") &&
+      (c.project == null || typeof c.project === "string") &&
+      (c.ci == null || isObj(c.ci)) &&
+      (c.events == null || (Array.isArray(c.events) && c.events.every(isObj)));
+  }
   function validBoard(d) {
     return isObj(d) && isNum(d.now) && isNum(d.active_hours) && isNum(d.done_hours) &&
-      validColumns(d.columns) && isObj(d.counts) && Array.isArray(d.problems) &&
-      Array.isArray(d.cards) && d.cards.every(isObj);
+      validColumns(d.columns) && isObj(d.counts) &&
+      Array.isArray(d.problems) && d.problems.every(function (p) { return typeof p === "string"; }) &&
+      Array.isArray(d.cards) && d.cards.every(validCard);
   }
   function poll() {
     fetch("board.json", { cache: "no-store" }).then(function (r) {
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (d) {
-      if (isObj(d) && d.loading) {
-        if (!Object.keys(cols).length && validColumns(d.columns)) buildColumns(d.columns);
+      if (isObj(d) && d.loading === true) {
+        if (!validColumns(d.columns) || !Array.isArray(d.cards)) throw new Error("invalid loading data");
         stamp.textContent = "第一次讀取任務紀錄中…";
         return;
       }
@@ -548,13 +562,14 @@
       pulse.classList.remove("tick"); void pulse.offsetWidth; pulse.classList.add("tick");
       problems.hidden = !d.problems.length;
       problems.textContent = d.problems.join("；");
-      var ended = typeof d.counts.ended === "number" ? d.counts.ended : "UNKNOWN";
-      var hiddenOld = typeof d.counts.hidden_old === "number" ? d.counts.hidden_old : "UNKNOWN";
+      var ended = isNum(d.counts.ended) ? d.counts.ended : "UNKNOWN";
+      var hiddenOld = isNum(d.counts.hidden_old) ? d.counts.hidden_old : "UNKNOWN";
+      var prClosed = isNum(d.counts.pr_closed) ? d.counts.pr_closed : "UNKNOWN";
       foot.textContent = "資料來源：llmtool TaskStore 真實紀錄＋本機程序表（唯讀）。顯示 " +
         d.active_hours + " 小時內有活動的工作、" + d.done_hours + " 小時內合併到 main 的工作；" +
         "結案、放棄或已拆分的 " + ended + " 件不顯示；" +
         (d.counts.stale_queued ? "建立超過 24 小時仍未派工的 " + d.counts.stale_queued + " 件不顯示；" : "") +
-        "PR 已關閉、等 llmtool 結案的 " + (d.counts.pr_closed || 0) + " 件不顯示；" +
+        "PR 已關閉、等 llmtool 結案的 " + prClosed + " 件不顯示；" +
         (d.counts.issues_unlisted ? "另有 " + d.counts.issues_unlisted + " 張較舊 Issue 未列出；" : "") +
         "較舊未結案 " + hiddenOld + " 件未顯示。";
     }).catch(function () {

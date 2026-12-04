@@ -24,7 +24,7 @@
     return node;
   }
   function dur(sec) {
-    if (sec === null || sec === undefined) return "UNKNOWN";
+    if (typeof sec !== "number" || !isFinite(sec)) return "UNKNOWN";
     sec = Math.max(0, Math.round(sec));
     if (sec < 60) return sec + " 秒";
     if (sec < 3600) return Math.floor(sec / 60) + " 分";
@@ -148,7 +148,7 @@
     else if (c.resend) t.appendChild(el("span", "hold again", "↻"));
     else if (c.stuck) t.appendChild(el("span", "late", "…"));
     if (c.repairs) t.appendChild(el("span", "n", "×" + c.repairs));
-    t.title = c.title || "";
+    t.title = c.title || "UNKNOWN";
     return t;
   }
   function tickets(list, cap, extra) {
@@ -638,11 +638,27 @@
   }
   function isObj(v) { return !!v && typeof v === "object" && !Array.isArray(v); }
   function isNum(v) { return typeof v === "number" && isFinite(v); }
+  function validCard(c) {
+    return isObj(c) && typeof c.id === "string" && !!c.id &&
+      typeof c.column === "string" && !!c.column &&
+      (c.title == null || typeof c.title === "string") &&
+      (c.review_by == null || typeof c.review_by === "string") &&
+      (c.wait == null || typeof c.wait === "string") &&
+      (c.route == null || typeof c.route === "string") &&
+      (c.ci == null || isObj(c.ci));
+  }
   function validBoard(d) {
     if (!isObj(d) || !isNum(d.now) || !isNum(d.done_hours) || !isObj(d.counts) ||
-        !Array.isArray(d.problems) || !Array.isArray(d.cards) || !d.cards.every(isObj)) return false;
-    if (d.pm != null && !isObj(d.pm)) return false;
-    if (d.host != null && !isObj(d.host)) return false;
+        !Array.isArray(d.problems) || !d.problems.every(function (p) { return typeof p === "string"; }) ||
+        !Array.isArray(d.cards) || !d.cards.every(validCard)) return false;
+    if (d.pm != null && (!isObj(d.pm) ||
+        (d.pm.line != null && typeof d.pm.line !== "string") ||
+        (d.pm.state != null && typeof d.pm.state !== "string"))) return false;
+    if (d.host != null && (!isObj(d.host) ||
+        (d.host.load != null && !isNum(d.host.load)) ||
+        (d.host.cores != null && !isNum(d.host.cores)) ||
+        (d.host.disk != null && !isNum(d.host.disk)) ||
+        (d.host.free_gb != null && !isNum(d.host.free_gb)))) return false;
     return true;
   }
   function poll() {
@@ -652,7 +668,11 @@
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (d) {
-      if (isObj(d) && d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
+      if (isObj(d) && d.loading === true) {
+        if (!Array.isArray(d.cards)) throw new Error("invalid loading data");
+        stamp.textContent = "第一次讀取任務紀錄中…";
+        return;
+      }
       if (!validBoard(d)) throw new Error("invalid board data");
       data = d;
       lastOk = Date.now();
