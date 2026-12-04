@@ -11022,8 +11022,7 @@ def _check_delegate_repair_cap(args, store, d6_binding=None):
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=stamps,
                          reviewed_heads=_formal_reviewed_heads(d6_records),
                          records_by_id=records_by_id, all_records=d6_records,
-                         claim_records=_store_claim_records(store),
-                         psc_originals_exempt_from_debug=True)
+                         claim_records=_store_claim_records(store))
 
 
 def _store_claim_records(store):
@@ -11261,13 +11260,11 @@ def _formal_pass_at_repair_head(args, store, d6_binding, current_task_id):
 def _check_repair_limits(args, store, d6_binding, policy, current_task_id, counted,
                          new_ec2_ids, legacy_ec2_ids, newest_assignment, stamps=None,
                          reviewed_heads=None, records_by_id=None, all_records=None,
-                         claim_records=None, psc_originals_exempt_from_debug=False):
+                         claim_records=None):
     """Apply the review and EC2 limits to counted runs, then the root cause.
 
-    ``psc_originals_exempt_from_debug`` (#3471), set by the per-D6 gate only,
-    keeps PM_SPEC_CORRECTION originals out of the root-cause threshold, as
-    they are already out of the repair cap. The chain gate keeps counting
-    every run toward the threshold (test_delegate_cap_psc_original_3277).
+    #3471: PM_SPEC_CORRECTION originals stay out of the root-cause threshold,
+    as they are out of the repair cap, in the per-D6 gate and the chain gate.
 
     ``claim_records`` (#3277) is an optional callable returning every record
     that may hold a repair claim, or None in doubt; it defaults to
@@ -11316,19 +11313,14 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
     # a PSC original it holds a PSC slot already, so it is not counted twice.
     generic_slot = 0 if _first_run_is_psc(records_by_id, review_runs, psc_ids, stamps) else 1
     original_slots = len(psc_ids) + generic_slot
-    # #3471: the Debug threshold below counts the runs the repair cap counts.
-    # PSC originals are not repairs, so for the per-D6 gate they do not count
-    # toward it in the per-D6 gate. debug_count is
+    # #3471: the Debug threshold below counts the runs the repair cap counts,
+    # in the per-D6 gate and the chain gate alike. PSC originals are not
+    # repairs, so they do not count toward it. debug_count is
     # "real repair runs + 1", which equals ``count`` when no run is a PSC
     # original; real repair runs count as before.
-    if psc_originals_exempt_from_debug:
-        debug_runs = [task_id for task_id in review_runs if task_id not in psc_ids]
-        debug_count = len(debug_runs) + 1 - generic_slot
-        debug_cover_index = REVIEW_REPAIRS_WITHOUT_DEBUG - (1 - generic_slot)
-    else:
-        debug_runs = review_runs
-        debug_count = count
-        debug_cover_index = REVIEW_REPAIRS_WITHOUT_DEBUG
+    debug_runs = [task_id for task_id in review_runs if task_id not in psc_ids]
+    debug_count = len(debug_runs) + 1 - generic_slot
+    debug_cover_index = REVIEW_REPAIRS_WITHOUT_DEBUG - (1 - generic_slot)
     if count >= original_slots + policy['repair_max']:
         current_record = None
         if records_by_id is not None and current_task_id in records_by_id:

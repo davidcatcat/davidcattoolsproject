@@ -2,9 +2,9 @@
 
 PM_SPEC_CORRECTION (PSC) originals are not repairs: #3441 took them out of the
 repair cap, and they must not count toward the root-cause (High Debug)
-threshold of the per-D6 delegate gate either. Real repair runs count as
-before. The chain gate is unchanged (test_delegate_cap_psc_original_3277).
-All data is synthetic.
+threshold of the delegate gate either, in the per-D6 path and in the chain
+path. Real repair runs count as before. Each case below is checked in both
+paths over the same records. All data is synthetic.
 """
 import unittest
 from types import SimpleNamespace
@@ -51,8 +51,24 @@ class DelegateDebugThresholdPscTests(unittest.TestCase):
                 return True
         return False
 
+    def _chain_root_cause_required(self, records, task_id='cur'):
+        """The same question for the chain gate, over the same records."""
+        store = _make_store(records)
+        args = SimpleNamespace(task_id=task_id, executor_task='ex1')
+        view = {'keys': ['chain-1'], 'members': {r['task_id']: r for r in records}}
+        try:
+            task_submission_cli._check_chain_repair_count(args, store, None, _POLICY, view)
+        except LLMToolError as error:
+            self.assertIn(_REQUIRED, str(error))
+            return True
+        return False
+
     def _root_cause_required(self, records, task_id='cur'):
-        return self._per_d6_root_cause_required(records, task_id)
+        """Both gates must agree: per-D6 and chain."""
+        per_d6 = self._per_d6_root_cause_required(records, task_id)
+        chain = self._chain_root_cause_required(records, task_id)
+        self.assertEqual(per_d6, chain)
+        return per_d6
 
     def test_original_and_several_psc_originals_without_repair_need_no_root_cause(self):
         # The #3471 lineage: the original and three PSC originals, no repair.
@@ -62,6 +78,17 @@ class DelegateDebugThresholdPscTests(unittest.TestCase):
         # More PSC originals change nothing: none of them is a repair.
         records += [_psc('psc4', 'psc3', 4), _psc('psc5', 'psc4', 5)]
         self.assertFalse(self._root_cause_required(records))
+
+    def test_chain_path_asks_no_root_cause_for_psc_originals_alone(self):
+        records = [_make_run('root', created_at=_minute(0)),
+                   _psc('psc1', 'root', 1), _psc('psc2', 'psc1', 2), _psc('psc3', 'psc2', 3)]
+        self.assertFalse(self._chain_root_cause_required(records))
+
+    def test_chain_path_asks_a_root_cause_for_real_repairs_past_the_threshold(self):
+        records = ([_make_run('root', created_at=_minute(0)), _psc('psc1', 'root', 1)]
+                   + _repairs(2, 'psc1', 3))
+        self.assertTrue(self._chain_root_cause_required(records))
+        self.assertFalse(self._chain_root_cause_required(records[:-1]))
 
     def test_real_repair_runs_reaching_the_threshold_still_need_a_root_cause(self):
         # As on main: the original and three real repairs, the fourth repair needs it.
