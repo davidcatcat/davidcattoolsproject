@@ -28,7 +28,7 @@ def _pm_response(**overrides):
 
 
 def _make_run(task_id, *, executor_task='ex1', continues=None, created_at='2026-12-01T00:00:00Z',
-              response=None, review_repair_claims=None, repair_packet=None):
+              response=None, review_repair_claims=None, repair_packet=None, developer=True):
     record = {
         'task_id': task_id,
         'developer': {
@@ -43,6 +43,9 @@ def _make_run(task_id, *, executor_task='ex1', continues=None, created_at='2026-
         },
         'completion': {'executor_task_id': executor_task},
     }
+    if not developer:
+        # An UNAVAILABLE ROOT never launched a Developer: it is not a counted run.
+        record['developer'] = None
     if continues is not None:
         record['continues'] = continues
     if response is not None:
@@ -358,8 +361,11 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
         q1 = _make_run('q1', created_at='2026-12-01T02:00:00Z')
         q2 = _make_run('q2', created_at='2026-12-01T03:00:00Z')
 
-        # Per-D6 cap (ex1 holds psc1 and the repairs): one PSC plus two repairs of repair_max 1.
-        self.assertEqual(self._caps([psc, q1], 'q2', repair_max=1)[1], False)
+        # Per-D6 cap (ex1 holds psc1 and the repairs): psc1 is the first run on
+        # this D6 and holds the original slot, so it gets no second generic slot.
+        # With repair_max 1 one repair is admitted and the next is refused.
+        self.assertEqual(self._caps([psc], 'q1', repair_max=1)[1], False)
+        self.assertEqual(self._caps([psc, q1], 'q2', repair_max=1)[1], True)
         self.assertEqual(self._caps([psc, q1, q2], 'q3', repair_max=1)[1], True)
         # Chain-wide cap (the view also holds the ex0 root): root, psc1 and the repairs.
         self.assertEqual(self._caps([root, psc], 'q1', repair_max=1)[0], False)
@@ -370,8 +376,12 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             review_repair_claims=[{'repair_task_id': 'psc1', 'pr': 3277, 'comment_id': 1}])
         self.assertEqual(self._caps([claimed_root, psc], 'q1', repair_max=1)[0], True)
 
-    def _chain_3319(self, real_review_repairs):
-        """The #3319 chain: root, one continuation, 4 PSCs, 2 EC2 repairs, a CLAIMED repair."""
+    def _chain_3319(self, real_review_repairs, unavailable_root=False):
+        """The #3319 chain: root, one continuation, 4 PSCs, 2 EC2 repairs, a CLAIMED repair.
+
+        With ``unavailable_root`` the ROOT never launched a Developer, so the
+        first counted run is the continuation.
+        """
         minutes = iter(range(60))
 
         def at():
@@ -383,7 +393,8 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             {'repair_task_id': 'cur', 'pr': 3319, 'comment_id': 99},
         ] + [{'repair_task_id': f'q{index}', 'pr': 3319, 'comment_id': index}
              for index in range(real_review_repairs)]
-        records = [_make_run('root', created_at=at(), review_repair_claims=claims)]
+        records = [_make_run('root', created_at=at(), review_repair_claims=claims,
+                             developer=not unavailable_root)]
         previous = 'root'
         for name in ('cont', 'psc1', 'psc2', 'psc3', 'psc4'):
             records.append(_make_run(name, continues=previous, created_at=at(),
@@ -399,6 +410,16 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
         self.assertEqual(self._caps(self._chain_3319(0), 'cur'), (False, False))
         self.assertEqual(self._caps(self._chain_3319(5), 'cur'), (True, True))
 
+    def test_3319_chain_with_an_unavailable_root_is_admitted_and_still_capped(self):
+        # The first counted run is a PSC original: it holds the original slot
+        # and is not given a second one, so five real repairs are refused.
+        self.assertEqual(
+            self._caps(self._chain_3319(0, unavailable_root=True), 'cur'), (False, False))
+        self.assertEqual(
+            self._caps(self._chain_3319(4, unavailable_root=True), 'cur'), (False, False))
+        self.assertEqual(
+            self._caps(self._chain_3319(5, unavailable_root=True), 'cur'), (True, True))
+
     def test_continuation_with_a_malformed_assignment_counts_as_a_repair(self):
         root = _make_run('root', created_at='2026-12-01T00:00:00Z')
         good = dict(_ASSIGNMENT)
@@ -412,6 +433,11 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
             'extra assignment key': _pm_response(developer_assignment=dict(good, extra=1)),
             'unknown route': _pm_response(developer_assignment=dict(good, route='nowhere')),
             'unknown risk': _pm_response(developer_assignment=dict(good, risk='HIGH')),
+            # Parsed by _pm_assignment but refused by record-pm itself.
+            'route none': _pm_response(developer_assignment=dict(good, route='none')),
+            'risk OTHER': _pm_response(developer_assignment=dict(good, risk='OTHER')),
+            'route none and risk OTHER': _pm_response(
+                developer_assignment=dict(good, route='none', risk='OTHER')),
             'non-string goal': _pm_response(developer_assignment=dict(good, goal=5)),
             'empty acceptance': _pm_response(developer_assignment=dict(good, acceptance=[])),
             'non-list acceptance': _pm_response(
@@ -431,10 +457,23 @@ class DelegateCapPscOriginalTests(unittest.TestCase):
                                            created_at='2026-12-01T01:00:00Z',
                                            response=response)]
                 self.assertEqual(self._caps(records, 'c2', repair_max=1), (True, True))
-        # The same harness admits a well-formed continuation.
-        records = [root, _make_run('c1', continues='root', created_at='2026-12-01T01:00:00Z',
-                                   response=_pm_response())]
-        self.assertEqual(self._caps(records, 'c2', repair_max=1), (False, False))
+        # The same harness admits a well-formed continuation, on every route
+        # record-pm accepts.
+        for route in ('gw-agent', 'opencode', 'codex', 'agy', 'claude'):
+            with self.subTest(route=route):
+                records = [root, _make_run(
+                    'c1', continues='root', created_at='2026-12-01T01:00:00Z',
+                    response=_pm_response(developer_assignment=dict(good, route=route)))]
+                self.assertEqual(self._caps(records, 'c2', repair_max=1), (False, False))
+
+    def test_record_pm_and_the_cap_share_one_assignment_rule(self):
+        good = dict(_ASSIGNMENT)
+        for route, risk in (('none', 'LOW'), ('claude', 'OTHER'), ('none', 'OTHER')):
+            with self.subTest(route=route, risk=risk):
+                response = _pm_response(developer_assignment=dict(good, route=route, risk=risk))
+                self.assertIsNotNone(task_submission_cli._pm_assignment(response))
+                self.assertIsNone(task_submission_cli._record_pm_assignment(response))
+        self.assertIsNotNone(task_submission_cli._record_pm_assignment(_pm_response()))
 
     def test_current_task_is_judged_by_the_same_rule(self):
         base = [

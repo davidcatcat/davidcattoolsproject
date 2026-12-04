@@ -500,6 +500,23 @@ def _pm_assignment(response):
         return None
 
 
+_RECORD_PM_ROUTES = ('gw-agent', 'opencode', 'codex', 'agy', 'claude')
+
+
+def _record_pm_assignment(response):
+    """The Developer assignment ``task record-pm`` accepts from ``response``, or None.
+
+    One rule for record-pm and for the delegate repair caps (#3277): a valid
+    assignment (``_pm_assignment``) on a supported route with risk LOW. Route
+    ``none`` and risk ``OTHER`` parse but are refused by record-pm.
+    """
+    assignment = _pm_assignment(response)
+    if (assignment is None or assignment['route'] not in _RECORD_PM_ROUTES or
+            assignment['risk'] != 'LOW'):
+        return None
+    return assignment
+
+
 def _pm_assignment_limit_error(response):
     """Return a safe, specific diagnostic for an otherwise shaped PM assignment."""
     try:
@@ -594,9 +611,8 @@ def _read_pm_record_input(stream=None):
         _strict_json_object(response)
     except (ValueError, TypeError):
         raise LLMToolError('PM response must be one strict JSON object') from None
-    assignment = _pm_assignment(response)
-    if (assignment is None or assignment['route'] not in ('gw-agent', 'opencode', 'codex', 'agy', 'claude') or
-            assignment['risk'] != 'LOW'):
+    assignment = _record_pm_assignment(response)
+    if assignment is None:
         limit_error = _pm_assignment_limit_error(response)
         if limit_error is not None:
             raise LLMToolError(limit_error)
@@ -10797,9 +10813,10 @@ def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids):
     contradictory evidence. A PSC original must be a ``continues`` continuation
     (the predecessor may be on any D6), must not be named by any review or EC2
     repair claim, must not carry ``repair_packet``, and must carry a ``response``
-    that record-pm itself accepts as a Developer assignment (``_pm_assignment``:
-    exactly schema_version, summary and developer_assignment, with a valid
-    assignment object).
+    that record-pm itself accepts as a Developer assignment
+    (``_record_pm_assignment``: exactly schema_version, summary and
+    developer_assignment, with a valid assignment on a supported route and
+    risk LOW).
     """
     if claimed_repair_ids is None or type(record) is not dict:
         return False
@@ -10814,20 +10831,52 @@ def _is_psc_original(task_id, record, claimed_repair_ids, ec2_ids):
     if type(response) is not str:
         return False
     try:
-        return _pm_assignment(response) is not None
+        _screen_text(response, RESPONSE_LIMIT)
+        return _record_pm_assignment(response) is not None
     except Exception:
         return False
 
 
-def _count_psc_originals(records_by_id, task_ids, ec2_ids, all_records):
-    """Count established PSC originals among ``task_ids``; fail closed to 0."""
+def _psc_original_ids(records_by_id, task_ids, ec2_ids, all_records):
+    """The established PSC originals among ``task_ids``; fail closed to none."""
     claimed_repair_ids = _claimed_repair_task_ids(all_records)
     if claimed_repair_ids is None:
-        return 0
-    return sum(
-        1 for tid in task_ids
+        return []
+    return [
+        tid for tid in task_ids
         if _is_psc_original(tid, records_by_id.get(tid), claimed_repair_ids, ec2_ids)
-    )
+    ]
+
+
+def _first_run_is_psc(records_by_id, task_ids, psc_ids, stamps):
+    """True when the first counted run may itself be a PSC original (#3277).
+
+    The generic original slot of the cap belongs to the first counted run. When
+    that run is a PSC original (a continuation of a Task on another D6, or of
+    an unavailable ROOT), it already holds a PSC slot and must not receive the
+    generic slot as well. The first run is the earliest assignment time; among
+    equal times a PSC original that continues another counted run is later.
+    Any doubt (a missing time, an unresolved tie) returns True, which keeps one
+    fewer slot.
+    """
+    if not task_ids or not psc_ids:
+        return False
+    psc_set = set(psc_ids)
+    if type(stamps) is not dict or any(tid not in stamps for tid in task_ids):
+        return True
+    earliest = min(stamps[tid] for tid in task_ids)
+    tied = [tid for tid in task_ids if stamps[tid] == earliest]
+    counted = set(task_ids)
+    candidates = []
+    for tid in tied:
+        record = records_by_id.get(tid) if type(records_by_id) is dict else None
+        continues = record.get('continues') if type(record) is dict else None
+        if tid in psc_set and continues in counted and continues != tid:
+            continue
+        candidates.append(tid)
+    if not candidates:
+        return True
+    return any(tid in psc_set for tid in candidates)
 
 
 def _check_delegate_repair_cap(args, store, d6_binding=None):
@@ -11138,11 +11187,15 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
     review_runs = [task_id for task_id in counted if task_id not in new_ec2_ids]
     count = len(review_runs)
     ec2_ids = new_ec2_ids | legacy_ec2_ids
-    psc_originals = (
-        _count_psc_originals(records_by_id, review_runs, ec2_ids, all_records)
-        if records_by_id is not None and all_records is not None else 0
+    psc_ids = (
+        _psc_original_ids(records_by_id, review_runs, ec2_ids, all_records)
+        if records_by_id is not None and all_records is not None else []
     )
-    if count >= 1 + psc_originals + policy['repair_max']:
+    # The generic original slot goes to the first run; when that run is itself
+    # a PSC original it holds a PSC slot already, so it is not counted twice.
+    original_slots = len(psc_ids) + (
+        0 if _first_run_is_psc(records_by_id, review_runs, psc_ids, stamps) else 1)
+    if count >= original_slots + policy['repair_max']:
         current_record = None
         if records_by_id is not None and current_task_id in records_by_id:
             current_record = records_by_id[current_task_id]
