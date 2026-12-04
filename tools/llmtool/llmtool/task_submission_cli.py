@@ -14225,6 +14225,14 @@ def run_task_direct_result_event(task_id, executor_task_id, *, store=None,
             developer['execution'].get('process_exit_code') != 0 or
             (task.get('pm_route_binding') is None and not _active_pm_runtime(task))):
         raise LLMToolError('direct Executor result callback is unavailable')
+    from . import task_advance  # task_advance imports this module at load time.
+    if task_advance._continuation_result_empty(task):
+        # #3490: a continuation result that changed nothing is refused where the
+        # result is taken, by the same classification advance uses, before any
+        # claim, test run, PM call or review hand-off. Nothing is written, so the
+        # PM's new continuation or abandon still works on the Task.
+        _print(task_advance._continuation_empty_refusal(task_id))
+        return 1
     skill_gate.check_completion(task)  # #1502 WP-F: card-delivery evidence
     task_completion.validate_task_binding(
         stored_binding=task['task_binding'], task_id=task['task_id'],
