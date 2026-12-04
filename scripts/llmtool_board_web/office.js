@@ -12,7 +12,7 @@
   var OTHER = "#b9aec0";
   var ZONE = { issues: "inbox", queued: "pm", developing: "dev", testing: "test", reviewing: "review",
     repairing: "repair", merging: "ship", done: "done", blocked: "blocked" };
-  var CAP = { inbox: 3, pm: 4, desk: 2, test: 8, reviewer: 6, loose: 4, repair: 6, ship: 4, blocked: 5 };
+  var CAP = { inbox: 3, pm: 4, desk: 3, crew: 4, test: 8, reviewer: 6, loose: 4, repair: 6, ship: 4, blocked: 5 };
   var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   // ---- helpers -----------------------------------------------------------
@@ -250,8 +250,9 @@
   }
   function anyRun(list) { return list.some(function (c) { return !!c.running; }); }
 
-  // Where each Developer is: at its desk (it has work in 開發中), at the repair
-  // bench (a repair of its work is running) or on the sofa (nothing running).
+  // Where each Developer is: at its desk (one figure per ticket in 開發中), at
+  // the repair bench (one figure per running repair of its work), or on the
+  // sofa when it has neither.
   function developers(m) {
     var seen = ROUTES.map(function (r) { return r[0]; });
     m.dev.concat(m.repair).forEach(function (c) { if (c.route && seen.indexOf(c.route) < 0) seen.push(c.route); });
@@ -261,8 +262,9 @@
       var title = route;
       ROUTES.forEach(function (r) { if (r[0] === route) title = r[1]; });
       var quota = dev.concat(rep).some(function (c) { return c.quota; });
-      var at = dev.length ? "desk" : anyRun(rep) ? "bench" : "sofa";
-      return { route: route, title: title, color: routeColor(route), dev: dev, rep: rep, at: at, quota: quota,
+      var fixing = rep.filter(function (c) { return !!c.running; });
+      var at = dev.length ? "desk" : fixing.length ? "bench" : "sofa";
+      return { route: route, title: title, color: routeColor(route), dev: dev, rep: rep, fixing: fixing, at: at, quota: quota,
         busy: at === "desk" ? anyRun(dev) : at === "bench" };
     });
   }
@@ -302,15 +304,22 @@
   }
   function drawDev(m, devs) {
     zones.dev.count.textContent = "開發中 " + m.dev.length;
-    fill("dev", devs.map(function (v) { return v.route + ":" + v.at + ":" + v.busy + ":" + sig(v.dev); }).join("/"), function (b) {
+    fill("dev", devs.map(function (v) { return v.route + ":" + v.at + ":" + v.fixing.length + ":" + sig(v.dev); }).join("/"), function (b) {
       var grid = el("div", "desks");
       devs.forEach(function (v) {
         var here = v.at === "desk";
         var scr = el("i", "scr" + (here && v.busy ? " on" : ""));
         if (here) scr.style.background = v.color;
+        // one figure per ticket on the desk, in the tickets' order; it hops while its own run is going
+        var team = el("div", "team");
+        var shown = v.dev.slice(0, CAP.desk), running = v.dev.filter(function (c) { return !!c.running; }).length;
+        shown.forEach(function (c) { team.appendChild(blob(v.color, c.running ? "busy" : "still", shown.length > 2 ? 3 : 4)); });
+        var say = !here ? (v.fixing.length ? "在修復區" : "休息中")
+          : v.dev.length === 1 ? (running ? "開發中" : "等下一步")
+            : running ? "開發中 " + running + "／" + v.dev.length : "等下一步 ×" + v.dev.length;
         var d = el("div", "seat", null, here ? tickets(v.dev, CAP.desk) : el("div", "tks"),
-          el("div", "desk", null, scr), here ? blob(v.color, v.busy ? "busy" : "still", 4) : art("chair", 4),
-          name(v.title, v.color), el("span", "note", here ? (v.busy ? "開發中" : "等下一步") : (v.at === "bench" ? "在修復區" : "休息中")));
+          el("div", "desk", null, scr), here ? team : art("chair", 4),
+          name(v.title, v.color), el("span", "note", say));
         grid.appendChild(d);
       });
       b.appendChild(grid);
@@ -377,11 +386,17 @@
   function drawRepair(m, devs) {
     var hold = m.repair.filter(function (c) { return c.column === "external"; }).length;
     zones.repair.count.textContent = "修復中 " + (m.repair.length - hold) + (hold ? "＋⏳" + hold : "");
-    var here = devs.filter(function (v) { return v.at === "bench"; });
+    // whoever runs a repair stands at the bench, one figure per running repair,
+    // also when the same Developer has other work at its desk
+    var here = [];
+    devs.forEach(function (v) { v.fixing.forEach(function () { here.push(v); }); });
     var busy = anyRun(m.repair);
     fill("repair", sig(m.repair) + "/" + here.map(function (v) { return v.route; }).join(","), function (b) {
       var crew = el("div", "crew");
-      here.forEach(function (v) { crew.appendChild(el("div", "sleeper", null, blob(v.color, "busy", 4), el("span", "nm", v.title))); });
+      here.slice(0, CAP.crew).forEach(function (v) {
+        crew.appendChild(el("div", "sleeper", null, blob(v.color, "busy", here.length > 2 ? 3 : 4), el("span", "nm", v.title)));
+      });
+      if (here.length > CAP.crew) crew.appendChild(el("span", "more", "還有 " + (here.length - CAP.crew) + " 個"));
       crew.appendChild(el("div", "tool" + (busy ? " on" : ""), null, art("hammer", 4), el("span", "spark", "✦")));
       b.appendChild(el("div", "mid stack", null, crew, el("div", "bench"), tickets(m.repair, CAP.repair)));
       b.appendChild(el("div", "cap", !m.repair.length ? "沒有單子要修" : busy ? "正在修" : "審查沒過，等下一步來修"));

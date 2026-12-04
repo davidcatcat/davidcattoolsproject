@@ -44,7 +44,7 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .floor { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 10px 16px; gap: 4px; }
 .row { flex: 1 1 0; min-height: 0; display: grid; gap: 22px; }
 .row.top { grid-template-columns: minmax(170px, 1fr) minmax(270px, 1.35fr) minmax(300px, 2fr) minmax(230px, 1.45fr); }
-.row.bottom { flex-grow: 1.35; grid-template-columns: minmax(230px, 1.3fr) minmax(360px, 2.5fr) minmax(170px, 1fr) minmax(200px, 1.1fr); }
+.row.bottom { flex-grow: 1.35; grid-template-columns: minmax(230px, 1.3fr) minmax(320px, 1.9fr) minmax(230px, 1.6fr) minmax(200px, 1.1fr); }
 .walk { flex: none; height: 24px; position: relative; display: flex; align-items: center; }
 .walk::before { content: ""; position: absolute; left: 0; right: 0; top: 10px; border-top: 4px dashed #cdae7e; }
 .walk span { position: relative; background: #efd9b4; font-size: 11px; color: #a5834f; padding-right: 8px; }
@@ -112,7 +112,7 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .walker .tail { width: 8px; height: 4px; }
 .walker.on { animation: pace 6s steps(12) infinite; }
 .trayrow { flex: none; display: flex; align-items: flex-end; justify-content: center; gap: 8px; min-height: 22px; }
-.desks { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 6px; align-items: center; justify-items: center; }
+.desks { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 6px; align-items: end; align-content: center; justify-items: center; }
 .seat { display: flex; flex-direction: column; align-items: center; gap: 3px; min-width: 0; }
 .sofas { flex: 1; min-height: 0; display: flex; align-items: flex-end; justify-content: center; gap: 12px; padding-bottom: 4px; }
 .sofa, .tea { display: flex; flex-direction: column; align-items: center; }
@@ -130,8 +130,9 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .seat.rv { flex: 1 1 0; }
 .seat.rv .tks { max-width: 230px; }
 .seat.loose { gap: 4px; }
+.team { display: flex; align-items: flex-end; justify-content: center; gap: 3px; }
 .crew { display: flex; align-items: flex-end; gap: 10px; min-height: 30px; }
-.tool { display: flex; align-items: flex-end; gap: 6px; }
+.tool { display: flex; align-items: flex-end; gap: 6px; margin-left: 14px; }
 .tool .spark { color: #e8a12d; visibility: hidden; }
 .tool.on .spr { transform-origin: 50% 95%; animation: swing .6s steps(2, jump-none) infinite; }
 .tool.on .spark { visibility: visible; animation: blink .6s steps(2, jump-none) infinite; }
