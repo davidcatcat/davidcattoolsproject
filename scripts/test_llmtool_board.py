@@ -901,10 +901,16 @@ class ServerTests(unittest.TestCase):
         self.assertIn("css", self.get(f"/{t}/home.css")[1])
         self.assertEqual(self.get(f"/{t}/home", method="POST")[0], 405)
         self.assertEqual(self.get(f"/{t}/home.html")[0], 404)
-        for page in ("", "board", "office", "terminal"):
+        for page in ("", "board", "office"):
             links = self.get(f"/{t}/{page}")[2]
             self.assertIn(b'<a href="./"', links, page)
             self.assertIn(b'<a href="board"', links, page)
+            self.assertIn(b'<a href="terminal"', links, page)
+        # #3286: the terminal is a page of its own (on its own server when the
+        # board runs with --terminal-port), so it links to no other page.
+        terminal = self.get(f"/{t}/terminal")[2]
+        self.assertNotIn(b'<a href="./"', terminal)
+        self.assertNotIn(b'<a href="board"', terminal)
         for path in ("/", "/board.json", f"/{t}x/board.json", f"/{t}/../llmtool_board.py",
                      f"/{t}/board.html/x", f"/{t}/llmtool_board.py"):
             self.assertEqual(self.get(path)[0], 404, path)
@@ -1140,6 +1146,81 @@ class AskSourceLeaseTests(unittest.TestCase):
             with open(path, "rb") as handle:
                 self.assertEqual(handle.read(), b"the monitor owns this file\n")
             self.assertIs(board.monitor._save_subpm_leases, save_lease)
+
+
+class TerminalServerModeTests(unittest.TestCase):
+    """#3286: the terminal on its own server, so a board restart ends no terminal."""
+
+    def setUp(self):
+        self.state = tempfile.mkdtemp(prefix="lt", dir="/tmp" if os.path.isdir("/tmp") else None)
+        self.addCleanup(__import__("shutil").rmtree, self.state, True)
+
+    def serve(self, **kw):
+        server, url = board.make_board_server(lambda: b'{"cards":[]}', term_state_dir=self.state, **kw)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server, url.rstrip("/").rsplit("/", 1)[1]
+
+    def get(self, server, path, method="GET"):
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        conn.request(method, path, headers={"Origin": f"http://127.0.0.1:{server.server_port}"})
+        response = conn.getresponse()
+        body = response.read()
+        conn.close()
+        return response.status, response.getheader("Location"), body
+
+    def test_mode_and_terminal_port_must_agree(self):
+        for kw in ({"mode": "board"}, {"mode": "both", "terminal_port": 9}, {"mode": "other"},
+                   {"mode": "terminal", "terminal_port": 9}):
+            with self.assertRaises(ValueError, msg=kw):
+                board.make_board_server(lambda: b"{}", term_state_dir=self.state, **kw)
+
+    def test_board_mode_has_no_terminal_route_and_names_the_terminal_only_when_it_is_ours(self):
+        port = 59999                      # nothing needs to listen: the lock decides
+        server, value = self.serve(mode="board", terminal_port=port)
+        for path in ("term-list", "terminal.js", "vendor/xterm.js"):
+            self.assertEqual(self.get(server, f"/{value}/{path}")[0], 404, path)
+        self.assertEqual(self.get(server, f"/{value}/term-new", "POST")[0], 405)
+        self.assertEqual(self.get(server, f"/{value}/board.json")[0], 200)
+        # No terminal server of this user holds the lock: no address is given out.
+        status, location, _ = self.get(server, f"/{value}/terminal")
+        self.assertEqual((status, location), (503, None))
+        self.assertFalse(board.terminal_server_running(port, self.state))
+        held = board._hold_terminal_lock(port, self.state)
+        self.addCleanup(held.close)
+        self.assertTrue(board.terminal_server_running(port, self.state))
+        status, location, _ = self.get(server, f"/{value}/terminal")
+        self.assertEqual(status, 302)
+        self.assertEqual(location, f"http://127.0.0.1:{port}/{value}/terminal")
+        held.close()
+        self.assertEqual(self.get(server, f"/{value}/terminal")[0], 503)
+
+    def test_a_second_holder_of_the_lock_is_refused_and_another_port_is_apart(self):
+        first = board._hold_terminal_lock(59998, self.state)
+        self.addCleanup(first.close)
+        self.assertIsNone(board._hold_terminal_lock(59998, self.state))
+        other = board._hold_terminal_lock(59997, self.state)
+        self.addCleanup(other.close)
+        self.assertIsNotNone(other)
+        self.assertEqual(os.stat(self.state).st_mode & 0o077, 0)
+
+    def test_terminal_mode_serves_the_terminal_page_and_no_board_data(self):
+        server, value = self.serve(mode="terminal")
+        status, _, body = self.get(server, f"/{value}/terminal")
+        self.assertEqual(status, 200)
+        self.assertIn(b"vendor/xterm.js", body)
+        self.assertEqual(self.get(server, f"/{value}/vendor/xterm.js")[0], 200)
+        self.assertEqual(self.get(server, f"/{value}/terminal.js")[0], 200)
+        for path in ("", "home", "office", "board", "board.json", "board.js", "nav.js"):
+            self.assertEqual(self.get(server, f"/{value}/{path}")[0], 404, path)
+        self.assertEqual(self.get(server, "/wrong-value/terminal")[0], 404)
+
+    def test_the_three_pages_load_the_terminal_link_script(self):
+        server, value = self.serve()
+        for path in ("", "office", "board"):
+            self.assertIn(b'<script src="nav.js"></script>', self.get(server, f"/{value}/{path}")[2])
+        self.assertEqual(self.get(server, f"/{value}/nav.js")[0], 200)
 
 
 if __name__ == "__main__":
