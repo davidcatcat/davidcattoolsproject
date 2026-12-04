@@ -229,9 +229,11 @@ MERGE_TIME_BASELINE = frozenset(
 # entry here, and delete its row from section 11 of the inventory, in the same
 # change that migrates the reader. Empty at merge time.
 MIGRATED = frozenset((
+    ('arbiter_recovery', 'recover'),
     ('review_transcript', 'claim_usage'),
     ('review_transcript', 'truncated_fail_repost'),
     ('review_transcript', 'unposted_verdict'),
+    ('task_status', '_summary'),
 ))
 
 # The readers still not migrated. It may only shrink.

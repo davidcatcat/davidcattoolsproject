@@ -5,6 +5,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from . import review_classify
 from .review_repair import dispute_refuse
 from .task_store import _canonical_claim_sha256, review_dispute_ref_parts
 
@@ -68,13 +69,22 @@ def recover(store, task, disputes, index, *, reviewer_task, evidence_ref,
     entry = disputes[index]
     claims = task.get('review_dispatch_claim', [])
     claims = [claims] if type(claims) is dict else claims
-    pointer = entry.get('arbiter_claim') or {}
-    found = [c for c in claims if c.get('purpose') == 'dispute_ruling' and
-             c.get('reviewer_task') == reviewer_task == pointer.get('reviewer_task') and
-             c.get('version') == pointer.get('version')]
+    pointer = entry.get('arbiter_claim')
+    found = []
+    if type(pointer) is dict and type(claims) is list:
+        for c in claims:
+            if review_classify.classify_item_kind(c) != review_classify.KIND_RULING:
+                continue
+            claim_version = review_classify.classify_item_version(c)
+            if (claim_version != review_classify.UNKNOWN and
+                    c.get('reviewer_task') == reviewer_task and
+                    pointer == {'reviewer_task': reviewer_task,
+                                'version': claim_version}):
+                found.append(c)
     if (len(found) != 1 or found[0].get('state') != 'UNKNOWN' or
             found[0].get('native_session_id') is not None):
         dispute_refuse('ARBITER_RECOVERY_CLAIM_INVALID')
+    matched_version = review_classify.classify_item_version(found[0])
     parts = review_dispute_ref_parts(evidence_ref, repository)
     if parts is None:
         dispute_refuse('ARBITER_RECOVERY_EVIDENCE_REQUIRED')
@@ -91,7 +101,7 @@ def recover(store, task, disputes, index, *, reviewer_task, evidence_ref,
     updated['history'] = list(entry.get('history', [])) + [{
         'event': 'ARBITER_RECOVERED', 'at': now,
         'actor': 'pm:' + task['pm_session_id'], 'head_sha': entry['head_sha'],
-        'refs': {'reviewer_task': reviewer_task, 'version': pointer['version'],
+        'refs': {'reviewer_task': reviewer_task, 'version': matched_version,
                  'comment_id': parts[1], 'output_sha256': proof,
                  'claim_sha256': _canonical_claim_sha256(found[0])},
     }]

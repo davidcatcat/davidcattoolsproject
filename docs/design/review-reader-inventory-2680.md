@@ -225,7 +225,7 @@ Mark: fail-closed, NOT fail-closed (also listed in section 7), intentional
 | `review_repair.withdrawn_findings`, `_withdrawal_in_version` | Dispute entries in the state `RULED` (not claim items) | Ruling outcome `WITHDRAWN` for the same head and review version | A version that is not an int withdraws nothing | fail-closed |
 | `start_failure.inherited_rca` | Through `review_result.diagnosis_findings` | `FAIL`, `FIX` | Returns `None` | intentional, fail-closed |
 | `dispute_arbiter.collect_claude_ruling`, `parse_ruling`, `parse_codex_ruling`, `select_ruling` | `purpose` equal to `dispute_ruling` and reviewer `claude-reviewer` | Ruling `UPHELD`, `WITHDRAWN`; writes `RULING` or `BLOCKED` | Returns a fixed refusal code | fail-closed |
-| `arbiter_recovery.recover` | Claims whose `purpose` equals `dispute_ruling` and match the pointer; must be UNKNOWN with no native session | none | Refuses (`ARBITER_RECOVERY_CLAIM_INVALID`) | fail-closed |
+| `arbiter_recovery.recover` | Classified by `review_classify` (`ruling` with valid version, matching the pointer); must be UNKNOWN with no native session | none | Refuses (`ARBITER_RECOVERY_CLAIM_INVALID`) | migrated |
 | `merge_train_eligibility._review_version`, `_codex_verdict_code` | None of its own; delegates to `task_advance._review_outcomes`, `_claims`, `_merge_pass_claim`, `_completed_codex_pass_claim`, `_verified_posted_verdict_id` | `PASS` only | An exception or a non-int result gives `TRAIN_MEMBER_REVIEW_NOT_PASS`; a Codex `PASS` without a verified posted comment refuses | fail-closed |
 | `repair_policy.review_fail_count` | The `heads` map built by its callers (from repair claims, not from stored verdicts) | `PASS`, `FAIL`, `FAIL_NO_BLOCKING` | Any other value makes the count UNKNOWN | fail-closed |
 
@@ -239,7 +239,7 @@ These read claims only to show or schedule. They never grant authority.
 | `chat_tui_status._repairing` | Non-ruling claims with an int `version` | none | Treats S and X as formal | NOT fail-closed (display) |
 | `chat_tui_status._pr_sources`, `detail_extra` | Every claim (reads only `pr`, or dumps the field) | none | Shows all | NOT fail-closed (display) |
 | `chat_tui_events._other_events` | A `purpose` key gives a `DISPUTE` row; every other claim gives a `REVIEW` row | none | Treats S and X as formal (shows only) | NOT fail-closed (display) |
-| `task_status._summary` | Drops dict items with a `purpose` key; a single ruling dict gives state `UNKNOWN`; no kind test | Event outcome `REVIEW_FAIL` copied; `PASS` only from the completion evidence `formal_review_state` equal to `ACCEPTED` | A non-dict last item gives UNKNOWN; S and X are treated as formal | NOT fail-closed (display) |
+| `task_status._summary` | Classified by `review_classify`: drops `ruling` items; requires `formal` with valid version on the chosen item | Event outcome classified by `review_classify` (`PLACE_EVENT_OUTCOME`); `REVIEW_FAIL` copied; `PASS` only from the completion evidence `formal_review_state` equal to `ACCEPTED` | A non-dict, `security`, or `unknown` last item or invalid version gives UNKNOWN | migrated |
 | `board_check_part2._claims`, `_pr_number` | Every claim, rulings included, last claim's `pr` | none | Skips non-dicts | NOT fail-closed (monitor) |
 | `board_check_part3._classify_task` (the `RECORD_REVIEW_RESULT` branch) and its call of `task_advance._review_outcomes` | Drops claims with a `purpose` key; no kind test; the highest version | Claim state only | S and X are treated as formal | NOT fail-closed (monitor) |
 | `active_pm_inbox._review_claims`, `_review_digest`, `_terminal_bindings`, `_terminal_event_answered`, `_terminal_summary` | Every claim dict, rulings included; an UNKNOWN claim raises a terminal event unless a higher formal claim exists | Claim state only (UNKNOWN, DISPATCHED, COMPLETED) | A ruling claim in UNKNOWN also raises the event (fail-closed direction) | fail-closed |
@@ -481,7 +481,6 @@ another vocabulary, it gets an exception in section 12.
 | --- | --- | --- |
 | `active_pm_inbox` | `_higher_formal_claim` | 4.7 `active_pm_inbox._higher_formal_claim` |
 | `active_pm_inbox` | `_review_digest` | 4.7 `active_pm_inbox._review_claims`, `_review_digest`, `_terminal_bindings`, `_terminal_event_answered`, `_terminal_summary` |
-| `arbiter_recovery` | `recover` | 4.6 `arbiter_recovery.recover` |
 | `board_check_part3` | `_classify_task` | 4.7 `board_check_part3._classify_task` |
 | `chat_tui_events` | `_dispute_entry_state` | none (not named in section 4; it reads the claim `version` to find the dispute entry the claim arbitrates) |
 | `chat_tui_events` | `_other_events` | 4.7 `chat_tui_events._other_events` |
@@ -557,7 +556,6 @@ another vocabulary, it gets an exception in section 12.
 | `task_completion` | `collect_github_evidence` | 4.6 `task_completion.collect_github_evidence` |
 | `task_completion_part1` | `_newer_claim_pending` | 4.6 `task_completion_part1._newer_claim_pending`, `is_formal_claude_pass` |
 | `task_completion_part1` | `is_formal_claude_pass` | 4.6 `task_completion_part1._newer_claim_pending`, `is_formal_claude_pass` (the test finds the plain word `PASS` compared with the marker and status words read by a regular expression) |
-| `task_status` | `_summary` | 4.7 `task_status._summary` |
 | `task_store` | `TaskStore._update_record` | 4.4 `_update`, `compare_and_update` (the transition block) |
 | `task_store` | `TaskStore.create` | 4.4 `create` |
 | `task_store` | `TaskStore.record_completion_event` | 4.4 `record_completion_event` |

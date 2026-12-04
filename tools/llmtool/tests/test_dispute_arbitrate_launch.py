@@ -1111,6 +1111,50 @@ class ArbitrateLaunchTests(_ArbitrateLaunchCase):
         self.assertEqual(res['verdict'], 'PASS')
         self.assertEqual(res['state'], 'COMPLETED')
 
+    def test_recovery_refuses_ruling_claim_with_store_rejected_shape(self):
+        from llmtool import arbiter_recovery
+
+        base_claim = tdrcr._arbiter_claim(CONTRACT, state='UNKNOWN')
+        base_claim['native_session_id'] = None
+        base_claim['launch_refusal'] = {'result': 'REJECTED',
+                                        'reason': 'OWNER_ASSIGNMENT_REQUIRED'}
+        bad_claims = (
+            {**base_claim, 'purpose': 'future_purpose'},
+            {**base_claim, 'review_kind': 'formal'},
+            {**base_claim, 'reviewer': 'other-reviewer'},
+            {**base_claim, 'version': 0},
+            {**base_claim, 'version': True},
+            {k: v for k, v in base_claim.items() if k != 'dispute'},
+        )
+        for bad_claim in bad_claims:
+            with self.subTest(bad_claim=bad_claim):
+                dispute = dict(
+                    tdrcr._dispute_entry(),
+                    evidence_ref=EVIDENCE_REF,
+                    arbiter_claim={
+                        'reviewer_task': bad_claim['reviewer_task'],
+                        'version': bad_claim['version'],
+                    },
+                )
+                task = {
+                    'task_id': TASK,
+                    'pm_session_id': PM_SESSION,
+                    'record_sha256': '1' * 64,
+                    'review_dispatch_claim': [_formal_claim(), bad_claim],
+                    'review_disputes': [dispute],
+                }
+                with self.assertRaises(LLMToolError) as caught:
+                    arbiter_recovery.recover(
+                        self.store, task, task['review_disputes'], 0,
+                        reviewer_task=bad_claim['reviewer_task'],
+                        evidence_ref=EVIDENCE_REF,
+                        source_sha=HEAD,
+                        repository=REPOSITORY,
+                        now=tdrcr.STAMP_2,
+                    )
+                self.assertEqual(caught.exception.dispute_code,
+                                 'ARBITER_RECOVERY_CLAIM_INVALID')
+
 
 if __name__ == '__main__':
     unittest.main()
