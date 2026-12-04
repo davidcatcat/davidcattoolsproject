@@ -170,12 +170,25 @@
     var parts = [];
     parts.push(y ? "昨天合併 " + y.merged + " 個 PR、關掉 " + y.closed + " 張 Issue" : "GitHub 每日統計 " + UNKNOWN);
     if (typeof d.issues_open === "number") parts.push("開著的 Issue 剩 " + d.issues_open + " 張");
-    var asks = askList(d).length;
-    var blocked = (d.counts.blocked || 0) + asks;
-    var text = parts.join("，") + "；" + (blocked ? "有 " + blocked + " 件阻塞" + (asks ? "（要你決定 " + asks + " 件）" : "") : "沒有阻塞") + "。";
+    else parts.push("開著的 Issue " + BoardCheck.shown(d.issues_open));
+    var asks = askList(d);
+    var askCount = asks === null ? 0 : asks.length;
+    var blocked = typeof d.counts.blocked === "number" ? d.counts.blocked + askCount : null;
+    var tail;
+    if (asks === null) {
+      tail = "等你決定的事 " + BoardCheck.shown(d.asks) + "（讀不到），阻塞數量不明";
+    } else if (blocked === null) {
+      tail = "阻塞數量 " + BoardCheck.shown(d.counts.blocked);
+    } else if (blocked) {
+      tail = "有 " + blocked + " 件阻塞" + (askCount ? "（要你決定 " + askCount + " 件）" : "");
+    } else {
+      tail = "沒有阻塞";
+    }
+    var text = parts.join("，") + "；" + tail + "。";
     if (ui.motto.textContent !== text) ui.motto.textContent = text;
   }
-  function askList(d) { return Array.isArray(d.asks) ? d.asks : []; }
+  // null means the server reported the ask list as unavailable (not "none").
+  function askList(d) { return BoardCheck.unavailable(d.asks) ? null : d.asks; }
   function drawFrames(d, days) {
     var n = days.length, y = n > 1 ? days[n - 2] : null, before = n > 2 ? days[n - 3] : null;
     setBig("merged", y ? y.merged : null, "", before ? "前一天 " + before.merged : "");
@@ -183,11 +196,16 @@
     setBig("prs", d.stats ? d.stats.open_prs : null, "", "GitHub 上還沒合併的");
     setBig("done", d.counts.done, "", "最近 " + d.done_hours + " 小時，白板的「已完成」");
     // Owner 2026-12-04: a decision waiting for the Owner counts as blocked, and is named.
-    var asks = askList(d).length, stuck = d.counts.blocked || 0;
-    setBig("blocked", stuck + asks, stuck + asks ? "bad" : "fine",
-      asks ? "要你決定 " + asks + " 件" + (stuck ? "，要 PM 處理 " + stuck + " 張" : "")
-        : stuck ? "要 PM 處理" : "沒有卡住的工作");
-    setBig("external", d.counts.external || 0, "", "等 CI、EC2 或額度");
+    var asks = askList(d), stuck = d.counts.blocked;
+    if (asks === null || typeof stuck !== "number") {
+      setBig("blocked", null, "", "有值讀不到，顯示 " + UNKNOWN);
+    } else {
+      setBig("blocked", stuck + asks.length, stuck + asks.length ? "bad" : "fine",
+        asks.length ? "要你決定 " + asks.length + " 件" + (stuck ? "，要 PM 處理 " + stuck + " 張" : "")
+          : stuck ? "要 PM 處理" : "沒有卡住的工作");
+    }
+    setBig("external", typeof d.counts.external === "number" ? d.counts.external : null,
+      "", "等 CI、EC2 或額度");
   }
   // One row per Issue that has Tasks on the board: finished Tasks out of all of
   // them. Finished ones older than the board's done window are not counted.
@@ -259,7 +277,9 @@
   function drawNotice(d) {
     var pins = [];
     var asks = askList(d);
-    if (asks.length) {
+    if (asks === null) {
+      pins.push(["warn", "▲", "等你決定的事 " + UNKNOWN + "（讀不到）"]);
+    } else if (asks.length) {
       pins.push(["bad", "★", "要你決定 " + asks.length + " 件：" + asks.slice().reverse().slice(0, 3).map(function (a) {
         return a.ref + (a.title ? " " + a.title : "");
       }).join("、") + "（請在 PM 對話回覆）"]);
@@ -348,6 +368,9 @@
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (d) {
+      // Every response, including the first, must match board_fields.json;
+      // on rejection the previous view stays as it was.
+      if (BoardCheck.check(d).length) return;
       if (d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
       lastOk = Date.now();
       render(d);
@@ -364,5 +387,7 @@
     }).then(function () { setTimeout(poll, away ? POLL_MS * 4 : POLL_MS); });
   }
   build();
-  poll();
+  BoardCheck.load().then(poll, function () {
+    stamp.textContent = "讀不到欄位表，主頁暫不更新";
+  });
 })();

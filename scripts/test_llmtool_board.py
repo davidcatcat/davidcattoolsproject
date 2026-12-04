@@ -899,6 +899,25 @@ class ServerTests(unittest.TestCase):
                      f"/{t}/board.html/x", f"/{t}/llmtool_board.py"):
             self.assertEqual(self.get(path)[0], 404, path)
 
+    def test_pages_load_the_field_table_and_shared_check_first(self):
+        t = self.token
+        for page, script in (("", "home.js"), ("home", "home.js"),
+                             ("board", "board.js"), ("office", "office.js")):
+            body = self.get(f"/{t}/{page}")[2]
+            fields = body.index(b"board_fields.json")
+            shared = body.index(b"board_check.js")
+            own = body.index(f'src="{script}"'.encode())
+            self.assertLess(fields, shared, page)
+            self.assertLess(shared, own, page)
+        status, kind, body = self.get(f"/{t}/board_fields.json")
+        self.assertEqual(status, 200)
+        self.assertIn("json", kind)
+        self.assertIn(b'"sections"', body)
+        status, kind, body = self.get(f"/{t}/board_check.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", kind)
+        self.assertIn(b"BoardCheck", body)
+
     def test_read_only_and_loopback_host(self):
         self.assertEqual(self.get(f"/{self.token}/board.json", method="POST")[0], 405)
         self.assertEqual(self.get(f"/{self.token}/board.json", host="example.test")[0], 403)
