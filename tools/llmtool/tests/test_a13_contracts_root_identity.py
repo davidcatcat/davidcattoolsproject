@@ -296,10 +296,30 @@ class RootIdentityContract(unittest.TestCase):
     def test_recorded_identity_stale_after_root_replaced(self):
         root = self.make_project("delta")
         recorded = self.observe_and_verify(root)
+        old_root_pair = self.pair(recorded["canonical_root"])
+        # The replacement is built at a sibling path while the old root
+        # still exists, so the test can verify with its own observation
+        # that it is a genuinely new directory: two live directories
+        # always carry different identities.
+        replacement = os.path.join(self.base, "replacement")
+        os.makedirs(os.path.join(replacement, ".git"))
+        new_root_pair = (
+            os.lstat(replacement).st_dev,
+            os.lstat(replacement).st_ino,
+        )
+        self.assertNotEqual(
+            new_root_pair, old_root_pair,
+            "the replacement must be a genuinely new directory",
+        )
+        # Now replace the root directory with the new one at the same
+        # path, and verify that the path carries the new identity.
         shutil.rmtree(root)
-        os.makedirs(os.path.join(root, ".git"))
-        # ... and after the root directory has been replaced by a new
-        # directory at the same path.
+        os.replace(replacement, root)
+        self.assertEqual(
+            (os.lstat(root).st_dev, os.lstat(root).st_ino),
+            new_root_pair,
+            "the same path must now carry the new directory's identity",
+        )
         self.expect_code(
             root_stat.ProjectRootStatError,
             root_stat.PROJECT_ROOT_STALE,
