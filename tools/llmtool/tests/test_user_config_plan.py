@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from llmtool import developer_routes, user_config_plan, worker_dispatch
+from llmtool import developer_routes, policy_template, user_config_plan, worker_dispatch
 from llmtool.developer_routes.base import ROUTE_LIMIT_KEYS, RouteError
 from llmtool.trust import TrustError
 from llmtool.user_config_paths import CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE, UserConfigDirError
@@ -29,6 +29,7 @@ from llmtool.user_config_plan import (
     POLICY_FILENAME,
     ROUTES_FILENAME,
     USER_CONFIG_PLAN_INVALID,
+    USER_CONFIG_PLAN_ROUTES_NONCANONICAL,
     WORKER_POLICY_INVALID,
     UserConfigPlanError,
     build_user_config_plan,
@@ -278,7 +279,9 @@ class ReadOnlyAndScopeTests(UserConfigPlanBase):
 
         existing_routes = copy.deepcopy(doc["developer_routes"])
         existing_routes["routes"]["agy"]["default_model"] = "gemini-2.0-flash"
-        routes_bytes = (json.dumps(existing_routes, sort_keys=True) + "\n").encode("utf-8")
+        routes_bytes = (
+            json.dumps(existing_routes, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
         self.write_private_file(self.config_dir / ROUTES_FILENAME, routes_bytes)
 
         minimal_doc = {
@@ -349,7 +352,7 @@ class ReadOnlyAndScopeTests(UserConfigPlanBase):
         }
         existing_routes["routes"]["agy"]["default_model"] = "gemini-2.0-flash"
         routes_bytes = (
-            json.dumps(existing_routes, sort_keys=True) + "\n"
+            json.dumps(existing_routes, indent=2, sort_keys=True) + "\n"
         ).encode("utf-8")
         self.write_private_file(self.config_dir / ROUTES_FILENAME, routes_bytes)
 
@@ -371,46 +374,71 @@ class ReadOnlyAndScopeTests(UserConfigPlanBase):
             {"keep": True},
         )
 
-    def test_unknown_keys_in_existing_routes_profile_preserved_unchanged_and_on_update(self):
+    def test_unknown_keys_in_existing_routes_profile_preserved_unchanged_for_noncanonical(self):
         doc = _sample_input_doc()
         existing_routes = copy.deepcopy(doc["developer_routes"])
         existing_routes["routes"]["gw-agent"]["profile"]["custom_profile_note"] = {
             "keep": True,
             "nested": [1, 2],
         }
-        unchanged_bytes = (
+        four_space_bytes = (
             json.dumps(existing_routes, indent=4, sort_keys=False) + "\n"
         ).encode("utf-8")
-        self.write_private_file(self.config_dir / ROUTES_FILENAME, unchanged_bytes)
+        canonical_bytes = (
+            json.dumps(existing_routes, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        escaped_bytes = canonical_bytes.replace(b'"keep"', b'"\\u006beep"', 1)
+        self.assertNotEqual(escaped_bytes, canonical_bytes)
 
-        plan_unchanged = build_user_config_plan(
-            self.input_bytes(doc), env={}, home=str(self.home)
-        )
-        routes_unchanged = next(
-            f for f in plan_unchanged.files if f.name == ROUTES_FILENAME
-        )
-        self.assertEqual(routes_unchanged.status, "present_unchanged")
-        self.assertEqual(routes_unchanged.planned_bytes, unchanged_bytes)
+        for label, unchanged_bytes in (
+            ("four_space", four_space_bytes),
+            ("unicode_escape", escaped_bytes),
+        ):
+            with self.subTest(representation=label):
+                self.write_private_file(self.config_dir / ROUTES_FILENAME, unchanged_bytes)
+                plan_unchanged = build_user_config_plan(
+                    self.input_bytes(doc), env={}, home=str(self.home)
+                )
+                routes_unchanged = next(
+                    f for f in plan_unchanged.files if f.name == ROUTES_FILENAME
+                )
+                self.assertEqual(routes_unchanged.status, "present_unchanged")
+                self.assertEqual(routes_unchanged.planned_bytes, unchanged_bytes)
+                self.assertEqual(
+                    routes_unchanged.current_sha256,
+                    hashlib.sha256(unchanged_bytes).hexdigest(),
+                )
+                self.assertEqual(
+                    routes_unchanged.planned_sha256, routes_unchanged.current_sha256
+                )
 
-        updated_doc = _sample_input_doc()
-        updated_doc["developer_routes"]["routes"]["agy"]["default_model"] = (
-            "gemini-2.0-flash"
-        )
+    def test_unknown_keys_in_existing_routes_profile_preserved_byte_for_byte_on_update(self):
+        doc = _sample_input_doc()
+        existing_routes = copy.deepcopy(doc["developer_routes"])
+        existing_routes["routes"]["agy"]["default_effort"] = "high"
+        existing_routes["routes"]["gw-agent"]["profile"]["custom_profile_note"] = {
+            "keep": True,
+            "nested": [1, 2],
+        }
+        original_bytes = (
+            json.dumps(existing_routes, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        self.assertEqual(original_bytes.count(b'"high"'), 1)
+        self.write_private_file(self.config_dir / ROUTES_FILENAME, original_bytes)
+
         plan_updated = build_user_config_plan(
-            self.input_bytes(updated_doc), env={}, home=str(self.home)
+            self.input_bytes(doc), env={}, home=str(self.home)
         )
         routes_updated = next(
             f for f in plan_updated.files if f.name == ROUTES_FILENAME
         )
         self.assertEqual(routes_updated.status, "present_update")
         self.assertEqual(
-            routes_updated.changed_fields, ("routes.agy.default_model",)
+            routes_updated.changed_fields, ("routes.agy.default_effort",)
         )
-        merged = json.loads(routes_updated.planned_bytes.decode("utf-8"))
-        self.assertEqual(
-            merged["routes"]["gw-agent"]["profile"]["custom_profile_note"],
-            {"keep": True, "nested": [1, 2]},
-        )
+        expected_bytes = original_bytes.replace(b'"high"', b'"medium"', 1)
+        self.assertEqual(routes_updated.planned_bytes, expected_bytes)
+
         probe = self.scratch / "routes_profile_unknown_updated.json"
         probe.write_bytes(routes_updated.planned_bytes)
         loaded = developer_routes.load_route_config(probe)
@@ -418,6 +446,46 @@ class ReadOnlyAndScopeTests(UserConfigPlanBase):
             loaded["routes"]["gw-agent"]["profile"]["custom_profile_note"],
             {"keep": True, "nested": [1, 2]},
         )
+
+    def test_noncanonical_existing_routes_refused_on_update(self):
+        doc = _sample_input_doc()
+        existing_routes = copy.deepcopy(doc["developer_routes"])
+        existing_routes["routes"]["agy"]["default_effort"] = "high"
+        existing_routes["routes"]["gw-agent"]["profile"]["custom_profile_note"] = {
+            "keep": True,
+            "nested": [1, 2],
+        }
+        four_space_bytes = (
+            json.dumps(existing_routes, indent=4, sort_keys=False) + "\n"
+        ).encode("utf-8")
+        canonical_bytes = (
+            json.dumps(existing_routes, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        escaped_bytes = canonical_bytes.replace(b'"keep"', b'"\\u006beep"', 1)
+        self.assertNotEqual(escaped_bytes, canonical_bytes)
+
+        for label, noncanonical_bytes in (
+            ("four_space", four_space_bytes),
+            ("unicode_escape", escaped_bytes),
+        ):
+            with self.subTest(representation=label):
+                self.write_private_file(
+                    self.config_dir / ROUTES_FILENAME, noncanonical_bytes
+                )
+                before = _snapshot(self.home)
+                with mock.patch.object(
+                    user_config_plan,
+                    "_make_plan",
+                    side_effect=AssertionError("_make_plan must not be called"),
+                ):
+                    with self.assertRaises(UserConfigPlanError) as ctx:
+                        build_user_config_plan(
+                            self.input_bytes(doc), env={}, home=str(self.home)
+                        )
+                self.assertEqual(
+                    ctx.exception.code, USER_CONFIG_PLAN_ROUTES_NONCANONICAL
+                )
+                self.assertEqual(_snapshot(self.home), before)
 
     def test_extra_keys_rejected_by_load_route_config_are_refused_in_existing_routes(self):
         doc = _sample_input_doc()
@@ -567,6 +635,42 @@ class DigestDeterminismTests(UserConfigPlanBase):
             (json.dumps(doc["developer_routes"], sort_keys=True) + "\n").encode("utf-8"),
         )
         p2 = build_user_config_plan(raw, env={}, home=str(self.home))
+        self.assertNotEqual(p1.plan_digest, p2.plan_digest)
+
+    def test_digest_changes_when_command_name_changes(self):
+        raw = self.input_bytes()
+        p1 = build_user_config_plan(raw, env={}, home=str(self.home))
+        with mock.patch.object(user_config_plan, "COMMAND_NAME", "other-user-config-plan"):
+            p2 = build_user_config_plan(raw, env={}, home=str(self.home))
+        self.assertNotEqual(p1.plan_digest, p2.plan_digest)
+
+    def test_digest_changes_when_format_version_changes(self):
+        raw = self.input_bytes()
+        p1 = build_user_config_plan(raw, env={}, home=str(self.home))
+        with mock.patch.object(
+            user_config_plan, "PLAN_FORMAT_VERSION", PLAN_FORMAT_VERSION + 1
+        ):
+            p2 = build_user_config_plan(raw, env={}, home=str(self.home))
+        self.assertNotEqual(p1.plan_digest, p2.plan_digest)
+
+    def test_digest_changes_when_planned_file_name_changes(self):
+        raw = self.input_bytes()
+        p1 = build_user_config_plan(raw, env={}, home=str(self.home))
+        with mock.patch.object(
+            user_config_plan, "POLICY_FILENAME", "alt-worker-dispatch.json"
+        ):
+            p2 = build_user_config_plan(raw, env={}, home=str(self.home))
+        self.assertNotEqual(p1.plan_digest, p2.plan_digest)
+
+    def test_digest_changes_when_planned_bytes_change(self):
+        raw = self.input_bytes()
+        p1 = build_user_config_plan(raw, env={}, home=str(self.home))
+        with mock.patch.object(policy_template, "_REASON", "alternate pause reason"):
+            p2 = build_user_config_plan(raw, env={}, home=str(self.home))
+        f1 = next(f for f in p1.files if f.name == POLICY_FILENAME)
+        f2 = next(f for f in p2.files if f.name == POLICY_FILENAME)
+        self.assertEqual(f1.current_sha256, f2.current_sha256)
+        self.assertNotEqual(f1.planned_bytes, f2.planned_bytes)
         self.assertNotEqual(p1.plan_digest, p2.plan_digest)
 
 

@@ -44,6 +44,7 @@ from .user_config_paths import UserConfigDirError, XDG_CONFIG_HOME_ENV, user_con
 COMMAND_NAME = "user-config-plan"
 PLAN_FORMAT_VERSION = 1
 USER_CONFIG_PLAN_INVALID = "USER_CONFIG_PLAN_INVALID"
+USER_CONFIG_PLAN_ROUTES_NONCANONICAL = "USER_CONFIG_PLAN_ROUTES_NONCANONICAL"
 WORKER_POLICY_INVALID = "WORKER_POLICY_INVALID"
 
 MAX_INPUT_BYTES = 64 * 1024
@@ -820,6 +821,8 @@ def _plan_routes_file(config_dir: str, validated: dict[str, Any]) -> PlannedFile
                 planned_sha256=current_sha,
                 planned_bytes=raw,
             )
+        if raw != _canonical_json_bytes(existing):
+            raise UserConfigPlanError(USER_CONFIG_PLAN_ROUTES_NONCANONICAL)
         planned_bytes = _canonical_json_bytes(merged)
         return PlannedFile(
             name=ROUTES_FILENAME,
@@ -930,6 +933,7 @@ __all__ = [
     "PlannedFile",
     "ROUTES_FILENAME",
     "USER_CONFIG_PLAN_INVALID",
+    "USER_CONFIG_PLAN_ROUTES_NONCANONICAL",
     "UserConfigPlan",
     "UserConfigPlanError",
     "WORKER_POLICY_INVALID",
