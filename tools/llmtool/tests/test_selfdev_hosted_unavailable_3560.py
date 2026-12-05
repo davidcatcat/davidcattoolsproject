@@ -99,7 +99,7 @@ def _github(head=HEAD):
     return get
 
 
-def _outcome(code=None, *, sha=HEAD, result='UNAVAILABLE', executor_task=EXECUTOR_TASK):
+def _outcome(code=None, *, sha=HEAD, result='UNAVAILABLE', executor_task=EXECUTOR_TASK, **extra):
     value = {
         'executor_task': executor_task,
         'sha': sha,
@@ -107,6 +107,7 @@ def _outcome(code=None, *, sha=HEAD, result='UNAVAILABLE', executor_task=EXECUTO
     }
     if code is not None:
         value['code'] = code
+    value.update(extra)
     return value
 
 
@@ -424,7 +425,7 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
             self.assertEqual(res_ec2_fail['step'], 'RUN_REMOTE_TEST')
             self.assertEqual(res_ec2_fail['result']['backend'], 'EC2')
 
-            # Issue #3560: EC2 PASS run preserves the existing result shape without backend.
+            # Issue #3560: EC2 PASS run names EC2 on the step result.
             store_ec2_pass = _FakeStore(_base_record())
 
             def fake_ec2_pass(args, *, store):
@@ -441,9 +442,9 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
                 res_ec2_pass = _run_advance(store_ec2_pass, config_path=ec2_cfg)
             self.assertEqual(res_ec2_pass['step'], 'RUN_REMOTE_TEST')
             self.assertEqual(res_ec2_pass['result']['remote_test']['result'], 'PASS')
-            self.assertNotIn('backend', res_ec2_pass['result'])
+            self.assertEqual(res_ec2_pass['result']['backend'], 'EC2')
 
-            # Issue #3560: GitHub-hosted PASS run preserves the existing result shape without backend.
+            # Issue #3560: GitHub-hosted PASS run names GitHub-hosted on the step result.
             hosted_cfg = Path(tmp) / 'hosted.json'
             _write_backend(hosted_cfg, 'github-hosted')
             store_hosted_pass = _FakeStore(_base_record())
@@ -462,7 +463,7 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
                 res_hosted_pass = _run_advance(store_hosted_pass, config_path=hosted_cfg)
             self.assertEqual(res_hosted_pass['step'], 'RUN_REMOTE_TEST')
             self.assertEqual(res_hosted_pass['result']['remote_test']['result'], 'PASS')
-            self.assertNotIn('backend', res_hosted_pass['result'])
+            self.assertEqual(res_hosted_pass['result']['backend'], 'GitHub-hosted')
 
     def test_switching_backend_after_twice_unavailable_starts_selected_backend(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -530,7 +531,7 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
             self.assertEqual(hosted_calls, [True])
             self.assertEqual(res_hosted['step'], 'RUN_REMOTE_TEST')
             self.assertEqual(res_hosted['result']['remote_test']['result'], 'PASS')
-            self.assertNotIn('backend', res_hosted['result'])
+            self.assertEqual(res_hosted['result']['backend'], 'GitHub-hosted')
 
     def test_hosted_timeout_receipt_then_hosted_unavailable_reruns_then_stops_with_ec2_instruction(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -687,6 +688,84 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
             self.assertEqual(waiting_ec2['result']['backend'], 'EC2')
             self.assertEqual(waiting_ec2['result']['owner_notice']['backend'], 'EC2')
             _assert_no_instruction(self, waiting_ec2)
+
+    def test_newer_unknown_or_mismatch_stops_prior_hosted_unavailable_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / 'selfdev-test-backend.json'
+            _write_backend(cfg_path, 'github-hosted')
+
+            barrier_cases = [
+                ('HOSTED_RUN_UNKNOWN', 'UNKNOWN', {}),
+                ('HOSTED_RUNNER_UNTRUSTED', 'UNKNOWN', {}),
+                ('HOSTED_RUN_AMBIGUOUS', 'UNKNOWN', {}),
+                ('RECEIPT_INVALID', 'UNKNOWN', {}),
+                ('RECEIPT_CONFLICT', 'UNKNOWN', {}),
+                ('RECEIPT_HEAD_MISMATCH', 'ADMISSION_DENIED', {}),
+                ('RECEIPT_HEAD_MISMATCH', 'ADMISSION_DENIED', {'backend': 'github-hosted'}),
+            ]
+            for code, result_kind, extra in barrier_cases:
+                with self.subTest(code=code, extra=extra):
+                    record = _base_record(remote_test_outcomes=[
+                        _outcome('HOSTED_PENDING', at='2026-12-05T12:00:00Z'),
+                        _outcome('HOSTED_PENDING', at='2026-12-05T12:01:00Z'),
+                        _outcome(code, result=result_kind, at='2026-12-05T12:02:00Z', **extra),
+                    ])
+                    store = _FakeStore(record)
+
+                    # Newer UNKNOWN or head-mismatch must prevent WAITING_OWNER from the
+                    # two older HOSTED_PENDING outcomes and allow a fresh RUN_REMOTE_TEST.
+                    planned = _run_advance(store, config_path=cfg_path, plan=True)
+                    self.assertEqual(planned['step'], 'RUN_REMOTE_TEST')
+
+                    calls = []
+
+                    def fake_pending(args, *, store):
+                        calls.append(bool(getattr(args, 'hosted', False)))
+                        store.append_remote_test_outcome(
+                            args.task_id,
+                            _outcome('HOSTED_PENDING', sha=args.sha,
+                                     at=f'2026-12-05T12:0{len(calls) + 2}:00Z'),
+                        )
+                        return {'result': 'UNAVAILABLE', 'code': 'HOSTED_PENDING'}
+
+                    with patch.object(task_submission_cli, 'run_task_remote_test',
+                                      side_effect=fake_pending):
+                        first = _run_advance(store, config_path=cfg_path)
+                        self.assertEqual(first['step'], 'RUN_REMOTE_TEST')
+                        self.assertEqual(first['codes'], ['HOSTED_PENDING'])
+                        self.assertEqual(first['result']['backend'], 'GitHub-hosted')
+                        _assert_has_ec2_instruction(self, first, cfg_path)
+
+                        # Trailing unavailable count after the barrier is 1, so it reruns once.
+                        planned_rerun = _run_advance(store, config_path=cfg_path, plan=True)
+                        self.assertEqual(planned_rerun['step'], 'RUN_REMOTE_TEST')
+
+                        second = _run_advance(store, config_path=cfg_path)
+                        self.assertEqual(second['step'], 'RUN_REMOTE_TEST')
+                        self.assertEqual(second['codes'], ['HOSTED_PENDING'])
+                        self.assertEqual(second['result']['backend'], 'GitHub-hosted')
+                        _assert_has_ec2_instruction(self, second, cfg_path)
+
+                    self.assertEqual(calls, [True, True])
+                    waiting = _run_advance(store, config_path=cfg_path)
+                    self.assertEqual(waiting['step'], 'WAITING_OWNER')
+                    self.assertEqual(waiting['codes'], ['REMOTE_TEST_UNREACHABLE', 'OWNER_NOTICE'])
+                    self.assertEqual(waiting['result']['backend'], 'GitHub-hosted')
+                    _assert_has_ec2_instruction(self, waiting, cfg_path)
+
+            # A newer UNKNOWN also supersedes an older TIMEOUT receipt.
+            store_timeout_then_unknown = _FakeStore(_base_record(
+                remote_test_receipts=[
+                    _receipt('TIMEOUT', hosted_run_id=105, ended_at='2026-12-05T12:00:00Z'),
+                ],
+                remote_test_outcomes=[
+                    _outcome('HOSTED_PENDING', at='2026-12-05T12:01:00Z'),
+                    _outcome('HOSTED_RUN_UNKNOWN', result='UNKNOWN', at='2026-12-05T12:02:00Z'),
+                ],
+            ))
+            planned_after_timeout = _run_advance(
+                store_timeout_then_unknown, config_path=cfg_path, plan=True)
+            self.assertEqual(planned_after_timeout['step'], 'RUN_REMOTE_TEST')
 
 
 if __name__ == '__main__':

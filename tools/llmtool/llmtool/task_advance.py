@@ -5357,29 +5357,27 @@ def _remote_test_status(record, d6, extra_modules=(), *, backend=None):
             continue
         if _attempt_backend_label(outcome) != selected_label:
             break
+        latest_outcome = outcome
         if outcome.get('result') == 'TIMEOUT':
-            latest_outcome = outcome
             outcome_status = ('TIMEOUT', None, None)
-            break
-        if (outcome.get('result') == 'UNAVAILABLE' and
+        elif (outcome.get('result') == 'UNAVAILABLE' and
                 outcome.get('code') in unreachable_codes):
-            latest_outcome = outcome
             outcome_status = ('UNREACHABLE', None, None)
-            break
-        if (outcome.get('result') == 'ADMISSION_DENIED' and
+        elif (outcome.get('result') == 'ADMISSION_DENIED' and
                 outcome.get('code') == 'MODULE_NOT_ADMITTED' and
                 outcome.get('modules') == [] and required_modules == ()):
-            latest_outcome = outcome
             outcome_status = ('ADMISSION_DENIED', None, None)
-            break
-    if timeout_receipt is not None and outcome_status is not None:
+        break
+    if timeout_receipt is not None and latest_outcome is not None:
         receipt_ts = _remote_test_utc(
             timeout_receipt.get('ended_at') or timeout_receipt.get('started_at'))
         outcome_ts = _remote_test_utc(latest_outcome.get('at'))
         if receipt_ts is not None and outcome_ts is not None:
             if receipt_ts > outcome_ts:
                 return 'TIMEOUT', None, timeout_receipt
-            return outcome_status
+            return outcome_status if outcome_status is not None else (None, None, None)
+        if outcome_status is None:
+            return None, None, None
         if outcome_status[0] != 'TIMEOUT':
             return outcome_status
         return 'TIMEOUT', None, timeout_receipt
@@ -5459,6 +5457,7 @@ def _remote_test_attempt_backend(record, d6, *, backend=None):
                 (outcome.get('result') == 'ADMISSION_DENIED' and
                  outcome.get('code') == 'MODULE_NOT_ADMITTED')):
             return _attempt_backend_label(outcome)
+        break
     return selfdev_test_backend.BACKEND_LABEL_EC2
 
 
@@ -5505,7 +5504,7 @@ def _remote_test_busy_stop_result(task_id, number, head, busy_count, busy_limit)
 
 
 def _remote_test_unreachable_count(record, d6, *, backend=None):
-    """Count exact-head outcomes where the selected runner could not be reached or stayed pending."""
+    """Count trailing consecutive exact-head outcomes where the selected runner could not be reached or stayed pending."""
     head = d6.get('result_head') if type(d6) is dict else None
     completion = record.get('completion') if type(record) is dict else None
     executor_task = completion.get('executor_task_id') if type(completion) is dict else None
@@ -5529,6 +5528,8 @@ def _remote_test_unreachable_count(record, d6, *, backend=None):
         if (outcome.get('result') == 'UNAVAILABLE' and
                 outcome.get('code') in unreachable_codes):
             count += 1
+            continue
+        break
     return count
 
 
@@ -9176,8 +9177,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                            _remote_test_receipt_summary(fresh_record, d6['result_head']))
                 if summary is not None:
                     result['remote_test'] = summary
-                    if summary.get('result') != 'PASS':
-                        result['backend'] = selfdev_test_backend.backend_label(backend)
+                    result['backend'] = selfdev_test_backend.backend_label(backend)
                     if number is not None:
                         try:
                             _post_remote_test_comment(
