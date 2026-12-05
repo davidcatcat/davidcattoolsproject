@@ -1731,7 +1731,63 @@ def _ci_log_failed_step(text):
     return step, lines[start:end + 1]
 
 
-def _ci_step_failure_excerpt(job_name, job_id, step, step_lines):
+# #3549 review v2 F1: review_repair._ci_failure keeps only the first
+# MAX_EXCERPT_CHARS characters of the packet text (its header lines, then the
+# excerpt) and trims the text's end while the ASCII-escaped packet JSON exceeds
+# 8192 bytes. A step excerpt is therefore also bounded to what is left of both,
+# so neither cut reaches the step's last error line. The bound only shortens
+# the step tail; the screen and the 4096-byte and 40-line bound are unchanged.
+_CI_STEP_PACKET_JSON_MAX_BYTES = 8192
+# Room for the packet's other JSON fields (task, pr, executor_task, failed_head,
+# version, verdict_comment_id, findings_count and the key names).
+_CI_STEP_PACKET_FIELDS_RESERVE_BYTES = 1024
+# Width reserved for each integer id in the packet header lines.
+_CI_STEP_PACKET_ID_WIDTH = 20
+_CI_STEP_NO_LIMIT = 1 << 30
+
+
+def _ci_json_len(text):
+    """Bytes of text inside an ASCII-escaped JSON string, without the quotes."""
+    return len(json.dumps(text, ensure_ascii=True)) - 2
+
+
+def _ci_step_packet_budget(check_name, failing_modules):
+    """(chars, json_bytes) left for a step excerpt in the CI repair packet text.
+
+    The prefix mirrors the header lines review_repair._ci_failure puts before
+    the excerpt, with each id at its widest reserved width.
+    """
+    width = '9' * _CI_STEP_PACKET_ID_WIDTH
+    modules = (f"failing_modules={', '.join(failing_modules)}" if failing_modules
+               else 'failing_modules=unavailable')
+    prefix = '\n'.join([
+        f'{review_repair.CI_PACKET_HEADER} check={check_name} run={width} '
+        f'conclusion=failure head={"0" * 40}',
+        f'workflow_run={width} job={width}',
+        'failing_tests=unavailable',
+        modules,
+    ]) + '\n'
+    chars = review_repair.MAX_EXCERPT_CHARS - len(prefix)
+    json_bytes = (_CI_STEP_PACKET_JSON_MAX_BYTES - _CI_STEP_PACKET_FIELDS_RESERVE_BYTES -
+                  _ci_json_len(prefix))
+    return max(chars, 0), max(json_bytes, 0)
+
+
+def _ci_fit_line(line, byte_budget, char_budget, json_budget):
+    """The longest start of line, on a character boundary, within every budget."""
+    end = min(len(line), char_budget)
+    while end > 0:
+        part = line[:end]
+        size_bytes = len(part.encode('utf-8', errors='replace'))
+        size_json = _ci_json_len(part)
+        if size_bytes <= byte_budget and size_json <= json_budget:
+            return part
+        end = min(end - 1, end * byte_budget // size_bytes, end * json_budget // size_json)
+    return ''
+
+
+def _ci_step_failure_excerpt(job_name, job_id, step, step_lines,
+                             max_chars=None, max_json_bytes=None):
     """#3549: the bounded excerpt that names a failed non-test step.
 
     The first line names the job and the failed step; the rest is the tail of
@@ -1740,28 +1796,39 @@ def _ci_step_failure_excerpt(job_name, job_id, step, step_lines):
     so the bound never drops the naming line.
 
     The tail keeps whole lines only. The step's last line is its last error
-    line; when that line alone is longer than the byte budget, a bounded start
-    of it is kept instead, so the failure message is never dropped.
+    line; when that line alone is longer than the budget, a bounded start of
+    it is kept instead, so the failure message is never dropped.
+
+    max_chars and max_json_bytes (#3549 review v2 F1) are the characters and
+    ASCII-escaped JSON bytes the repair packet has left for this excerpt, so
+    the packet's own cuts never drop the error line.
     """
     max_lines = min(repair_policy.ci_excerpt_max_lines(),
                     review_repair.CI_EXCERPT_MAX_LINES)
     header = (f'CI step failure: job={_ci_one_line(job_name) or "unknown"} '
               f'job_id={job_id} failed_step={step}')
     body = step_lines[-max(max_lines - 1, 0):] if max_lines > 1 else []
-    budget = review_repair.CI_EXCERPT_MAX_BYTES - len(header.encode('utf-8')) - 1
+    char_limit = _CI_STEP_NO_LIMIT if max_chars is None else max_chars
+    json_limit = _CI_STEP_NO_LIMIT if max_json_bytes is None else max_json_bytes
+    # Each budget is what is left after the header and its line break.
+    budgets = (review_repair.CI_EXCERPT_MAX_BYTES - len(header.encode('utf-8')) - 1,
+               char_limit - len(header) - 1,
+               json_limit - _ci_json_len(header) - 2)
     kept = []
-    used = 0
+    used = [0, 0, 0]
     for line in reversed(body):
-        size = len(line.encode('utf-8', errors='replace')) + (1 if kept else 0)
-        if used + size > budget:
+        separator = 1 if kept else 0
+        cost = (len(line.encode('utf-8', errors='replace')) + separator,
+                len(line) + separator,
+                _ci_json_len(line) + 2 * separator)
+        if any(spent + size > budget for spent, size, budget in zip(used, cost, budgets)):
             break
         kept.append(line)
-        used += size
+        used = [spent + size for spent, size in zip(used, cost)]
     kept.reverse()
-    if not kept and body and budget > 0:
+    if not kept and body and min(budgets) > 0:
         # #3549 F1: the error line alone exceeds the budget; keep its bounded start.
-        raw = body[-1].encode('utf-8', errors='replace')[:budget]
-        kept = [raw.decode('utf-8', errors='ignore')]
+        kept = [_ci_fit_line(body[-1], *budgets)]
     body_text = '\n'.join(kept)
     text = header if not body_text.strip() else f'{header}\n{body_text}'
     return _ci_log_excerpt(text)
@@ -1844,7 +1911,10 @@ def _ci_failure_details(run, d6_root, job_log_fetch=None, log_fetch=None, shard_
                 step_failure = (check_name, job_id) + step
     if not failing_tests and step_failure is not None:
         step_job_name, step_job_id, step, step_lines = step_failure
-        excerpt = _ci_step_failure_excerpt(step_job_name, step_job_id, step, step_lines)
+        packet_chars, packet_json_bytes = _ci_step_packet_budget(check_name, failing_modules)
+        excerpt = _ci_step_failure_excerpt(step_job_name, step_job_id, step, step_lines,
+                                           max_chars=packet_chars,
+                                           max_json_bytes=packet_json_bytes)
         job_id = step_job_id
     details_unavailable = not excerpt.strip() and not failing_tests
     return excerpt, failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable

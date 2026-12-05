@@ -205,7 +205,11 @@ class CiStepFailureDetails3549Tests(unittest.TestCase):
             '##[error]The working tree is not clean after the build; '
             'changed file tools/llmtool/README.md.'))
         self.assertTrue(f'##[error]{message}'.startswith(lines[1]))
-        self.assertEqual(len(excerpt.encode('utf-8')), review_repair.CI_EXCERPT_MAX_BYTES)
+        self.assertLessEqual(len(excerpt.encode('utf-8')), review_repair.CI_EXCERPT_MAX_BYTES)
+        # #3549 review v2 F1: the cut fills exactly what the repair packet text
+        # has left after its own header lines.
+        self.assertEqual(len(excerpt),
+                         task_advance._ci_step_packet_budget('check (Linux 3.14)', [])[0])
         self.assertEqual(failing_tests, [])
         self.assertEqual((run_id, job_id), (RUN_ID, JOB_ID))
         self.assertFalse(unavailable)
@@ -297,6 +301,53 @@ class CiStepFailureDetails3549Tests(unittest.TestCase):
                  'family': 'pr-41-ec2', 'repair_task_id': '2' * 32}
         self.assertTrue(start_failure.repair_packet_matches(
             packet, claim, {'task_id': ROOT_TASK}))
+
+    def _packet_text(self, log):
+        run = _run(name=review_repair.CI_REPAIR_CHECKS[0])
+        details = self._details(log, run=run)
+        failure = _ci_failure_dict(run, details)
+        packet, _identity = review_repair._ci_failure(
+            {'task_id': ROOT_TASK}, executor_task=D6, pr_number=41, ci_failure=failure)
+        self.assertLessEqual(len(start_failure.canonical(packet).encode('utf-8')), 8192)
+        return details[0], packet['reviewer_text_excerpt_untrusted_data']
+
+    def test_error_line_after_many_short_step_lines_reaches_the_repair_packet(self):
+        # #3549 review v2 F1: about 40 short step lines make a near-4096-byte
+        # step tail; the packet keeps only its first 2000 characters, so the
+        # step excerpt is bounded to fit and the error line is still delivered.
+        extra = [f'2026-12-01T10:00:10.8000000Z +generated line {index} ' + 'x' * 80
+                 for index in range(40)]
+        excerpt, text = self._packet_text(_clean_tree_log(extra))
+        error = '##[error]Process completed with exit code 1.'
+        self.assertTrue(excerpt.endswith(error))
+        self.assertLess(len(text), review_repair.MAX_EXCERPT_CHARS + 1)
+        self.assertTrue(text.endswith(error))
+        self.assertIn(f'CI step failure: job={review_repair.CI_REPAIR_CHECKS[0]} '
+                      f'job_id={JOB_ID} failed_step={STEP}', text.splitlines())
+        # The whole excerpt reaches the packet uncut.
+        self.assertTrue(text.endswith('\n' + excerpt))
+
+    def test_non_ascii_step_lines_keep_the_error_line_in_the_packet_json(self):
+        # #3549 review v2 F1: escaped non-ASCII text makes the packet JSON
+        # larger than its characters; the step excerpt is bounded so the
+        # packet's 8192-byte trim never cuts the error line.
+        extra = [f'2026-12-01T10:00:10.8000000Z +Prüfung {index} ' + 'ü' * 80
+                 for index in range(40)]
+        excerpt, text = self._packet_text(_clean_tree_log(extra))
+        error = '##[error]Process completed with exit code 1.'
+        self.assertTrue(excerpt.endswith(error))
+        self.assertTrue(text.endswith('\n' + excerpt))
+
+    def test_a_long_error_line_reaches_the_repair_packet(self):
+        message = ('The working tree is not clean after the build; '
+                   'changed file tools/llmtool/README.md. ' * 120)
+        log = '\n'.join([f'##[group]Run {STEP}', '##[endgroup]',
+                         ' M tools/llmtool/README.md', f'##[error]{message}'])
+        excerpt, text = self._packet_text(log)
+        last = excerpt.splitlines()[-1]
+        self.assertTrue(last.startswith('##[error]The working tree is not clean'))
+        self.assertTrue(f'##[error]{message}'.startswith(last))
+        self.assertTrue(text.endswith('\n' + excerpt))
 
 
 if __name__ == '__main__':
