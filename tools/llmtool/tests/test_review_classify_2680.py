@@ -592,6 +592,181 @@ class StoredVerdictTableTest(unittest.TestCase):
                     review_classify.classify_stored_verdict(_FrozenDict(item)), expected)
 
 
+def _held_verdict_rows():
+    """(case, item, field, place, expected) for classify_held_verdict (#2680 P1-4 J2)."""
+    rows = []
+
+    def add(case, item, field, place, expected):
+        rows.append((case, item, field, place, expected))
+
+    known_items = (('unkinded v1', {'version': 1}),
+                   ('formal key v95', {'version': 95, 'review_kind': 'formal'}),
+                   ('security key v91', {'version': 91, 'review_kind': 'security'}),
+                   ('ruling v1', _ruling()),
+                   ('ruling v95', _ruling(version=95)))
+    for name, item in known_items:
+        for field in ('review_result', 'comment_result'):
+            # The caller's place decides, not the item's kind: a ruling item
+            # read at the stored formal place gives its FAIL or FIX word.
+            for word in ('PASS', 'FIX', 'FAIL', 'BLOCKED'):
+                add('%s, %s %s at stored_formal_result' % (name, field, word),
+                    dict(item, **{field: {'verdict': word}}), field,
+                    'stored_formal_result', word)
+            for word in ('FAIL', 'FIX'):
+                add('%s, %s %s at comment_result' % (name, field, word),
+                    dict(item, **{field: {'verdict': word}}), field, 'comment_result', word)
+            for word in ('PASS', 'BLOCKED', 'RULING', 'fail', ' FAIL', _FormalStr('FAIL'),
+                         None, 1, ['FAIL']):
+                add('%s, %s %r at comment_result' % (name, field, word),
+                    dict(item, **{field: {'verdict': word}}), field, 'comment_result',
+                    UNKNOWN)
+            add('%s, %s RULING at stored_ruling_result' % (name, field),
+                dict(item, **{field: {'verdict': 'RULING'}}), field,
+                'stored_ruling_result', 'RULING')
+            add('%s, %s FAIL at an unknown place' % (name, field),
+                dict(item, **{field: {'verdict': 'FAIL'}}), field, 'nope', UNKNOWN)
+            add('%s, %s without a verdict key' % (name, field),
+                dict(item, **{field: {}}), field, 'stored_formal_result', UNKNOWN)
+            # A dict subclass is read, as the item itself may be one.
+            add('%s, %s dict subclass' % (name, field),
+                dict(item, **{field: _DictSubclass(verdict='FAIL')}), field,
+                'stored_formal_result', 'FAIL')
+            for held in (None, 'FAIL', ['FAIL'], ({'verdict': 'FAIL'},)):
+                add('%s, %s %r' % (name, field, held), dict(item, **{field: held}), field,
+                    'stored_formal_result', UNKNOWN)
+            add('%s, no %s' % (name, field), dict(item), field, 'stored_formal_result',
+                UNKNOWN)
+        # Only the two held-result fields are read.
+        for field in ('review_text', 'dispute', 'verdict', '', None, 1, _FormalStr('review_result'),
+                      ('review_result',)):
+            add('%s, field %r' % (name, field),
+                dict(item, review_result={'verdict': 'FAIL'}, **(
+                    {field: {'verdict': 'FAIL'}} if type(field) is str and field else {})),
+                field, 'stored_formal_result', UNKNOWN)
+
+    # An item of unknown kind never gives a word, even a listed one.
+    unknown_items = (('unkinded v91', {'version': 91}),
+                     ('unkinded no version', {}),
+                     ('other purpose', {'version': 1, 'purpose': 'other'}),
+                     ('ruling with review_kind', _ruling(review_kind='formal')),
+                     ('str subclass kind', {'version': 1, 'review_kind': _FormalStr('formal')}))
+    for name, item in unknown_items:
+        for field in ('review_result', 'comment_result'):
+            for word in ('FAIL', 'FIX', 'PASS'):
+                add('%s, %s %s' % (name, field, word),
+                    dict(item, **{field: {'verdict': word}}), field,
+                    'stored_formal_result', UNKNOWN)
+    for value in (None, [], 'FAIL', 1, [{'version': 1, 'review_result': {'verdict': 'FAIL'}}]):
+        add('non-dict %r' % (value,), value, 'review_result', 'stored_formal_result', UNKNOWN)
+    return rows
+
+
+HELD_VERDICT_ROWS = _held_verdict_rows()
+
+
+class HeldVerdictTableTest(unittest.TestCase):
+    def test_every_row(self):
+        self.assertEqual(review_classify.HELD_RESULT_FIELDS,
+                         ('review_result', 'comment_result'))
+        for case, item, field, place, expected in HELD_VERDICT_ROWS:
+            with self.subTest(case=case):
+                before = copy.deepcopy(item)
+                got = review_classify.classify_held_verdict(item, field, place)
+                self.assertEqual(got, expected)
+                self.assertEqual(copy.deepcopy(item), before)
+                if classify_item_kind(item) == UNKNOWN:
+                    self.assertEqual(got, UNKNOWN)
+
+    def test_rows_cover_every_kind_and_result(self):
+        kinds = {classify_item_kind(item) for _c, item, _f, _p, _e in HELD_VERDICT_ROWS}
+        self.assertEqual(kinds, {'formal', 'security', 'ruling', UNKNOWN})
+        self.assertEqual({expected for *_rest, expected in HELD_VERDICT_ROWS},
+                         {'PASS', 'FIX', 'FAIL', 'BLOCKED', 'RULING', UNKNOWN})
+
+    def test_a_dict_subclass_item_is_read_without_change(self):
+        for case, item, field, place, expected in HELD_VERDICT_ROWS:
+            if type(item) is not dict:
+                continue
+            with self.subTest(case=case):
+                self.assertEqual(review_classify.classify_held_verdict(
+                    _FrozenDict(item), field, place), expected)
+
+    def test_only_a_held_pass_may_pass(self):
+        for case, item, field, place, expected in HELD_VERDICT_ROWS:
+            with self.subTest(case=case):
+                got = review_classify.classify_held_verdict(item, field, place)
+                self.assertEqual(review_classify.eligible_to_pass(got), expected == 'PASS')
+
+
+def _version_space_rows():
+    """(case, item, expected) for classify_version_space (#2680 P1-4 J2)."""
+    rows = []
+
+    def add(case, item, expected):
+        rows.append((case, item, expected))
+
+    for version in (1, 2, 90):
+        add('unkinded v%d' % version, {'version': version}, 'formal')
+        add('formal key v%d' % version, {'version': version, 'review_kind': 'formal'}, 'formal')
+        add('security key v%d' % version, {'version': version, 'review_kind': 'security'},
+            'formal')
+        add('ruling v%d' % version, _ruling(version=version), 'formal')
+    for version in (91, 92, 9999):
+        add('formal key v%d' % version, {'version': version, 'review_kind': 'formal'},
+            'security')
+        add('security key v%d' % version, {'version': version, 'review_kind': 'security'},
+            'security')
+        add('ruling v%d' % version, _ruling(version=version), 'security')
+        # An unkinded item at 91 or above has an unknown kind, so no space.
+        add('unkinded v%d' % version, {'version': version}, UNKNOWN)
+    # A version classify_item_version does not return.
+    for value in (_DROP, None, True, False, '1', 1.0, 0, -1, 10000, 10 ** 6):
+        for kind in ('formal', 'security'):
+            item = {'review_kind': kind}
+            if value is not _DROP:
+                item['version'] = value
+            add('%s key, version %r' % (kind, value), item, UNKNOWN)
+        add('ruling, version %r' % (value,), _ruling(version=value), UNKNOWN)
+    # An item of unknown kind.
+    for name, item in (('other purpose v1', {'version': 1, 'purpose': 'other'}),
+                       ('ruling with review_kind v1', _ruling(review_kind='formal')),
+                       ('str subclass kind v1',
+                        {'version': 1, 'review_kind': _FormalStr('formal')}),
+                       ('unknown review_kind v1', {'version': 1, 'review_kind': 'other'})):
+        add(name, item, UNKNOWN)
+    for value in (None, [], 'formal', 1, [{'version': 1}]):
+        add('non-dict %r' % (value,), value, UNKNOWN)
+    return rows
+
+
+VERSION_SPACE_ROWS = _version_space_rows()
+
+
+class VersionSpaceTableTest(unittest.TestCase):
+    def test_every_row(self):
+        for case, item, expected in VERSION_SPACE_ROWS:
+            with self.subTest(case=case):
+                before = copy.deepcopy(item)
+                self.assertEqual(review_classify.classify_version_space(item), expected)
+                self.assertEqual(copy.deepcopy(item), before)
+                if classify_item_version(item) == UNKNOWN:
+                    self.assertEqual(expected, UNKNOWN)
+
+    def test_rows_cover_every_kind_and_space(self):
+        self.assertEqual({classify_item_kind(item) for _c, item, _e in VERSION_SPACE_ROWS},
+                         {'formal', 'security', 'ruling', UNKNOWN})
+        self.assertEqual({expected for _c, _i, expected in VERSION_SPACE_ROWS},
+                         {'formal', 'security', UNKNOWN})
+
+    def test_a_dict_subclass_item_is_read_without_change(self):
+        for case, item, expected in VERSION_SPACE_ROWS:
+            if type(item) is not dict:
+                continue
+            with self.subTest(case=case):
+                self.assertEqual(
+                    review_classify.classify_version_space(_FrozenDict(item)), expected)
+
+
 class VerdictWordTableTest(unittest.TestCase):
     def test_every_place_accepts_exactly_its_words(self):
         self.assertEqual(set(review_classify.PLACES), set(EXPECTED_WORDS))
