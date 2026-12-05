@@ -232,7 +232,7 @@ Mark: fail-closed, NOT fail-closed (also listed in section 7), intentional
 | `dispute_arbiter.collect_claude_ruling`, `parse_ruling`, `parse_codex_ruling`, `select_ruling` | Classified by `review_classify`: `collect_claude_ruling` accepts only a claim that `classify_item_kind` answers `ruling` for, with the version `classify_item_version` returns, and reviewer `claude-reviewer`; the stored claim item it updates is matched the same way. It adds no shape check of its own | Ruling `UPHELD`, `WITHDRAWN` from the ruling text (`parse_ruling`, the words section 3 lists for the ruling comment); writes `RULING` or `BLOCKED`; compares no stored verdict word | A claim `review_classify` answers `unknown` for (kind or version) returns `DISPUTE_RULING_CLAIM_INVALID` before any account, session, transcript or store access; an `unknown` stored item is not matched, which also returns `DISPUTE_RULING_CLAIM_INVALID` and writes nothing | migrated |
 | `arbiter_recovery.recover` | Classified by `review_classify` (`ruling` with valid version, matching the pointer); must be UNKNOWN with no native session | none | Refuses (`ARBITER_RECOVERY_CLAIM_INVALID`) | migrated |
 | `merge_train_eligibility._review_version`, `_codex_verdict_code` | None of its own; delegates to `task_advance._review_outcomes`, `_claims`, `_merge_pass_claim`, `_completed_codex_pass_claim`, `_verified_posted_verdict_id` | `PASS` only | An exception or a non-int result gives `TRAIN_MEMBER_REVIEW_NOT_PASS`; a Codex `PASS` without a verified posted comment refuses | fail-closed |
-| `repair_policy_lineage.review_fail_count` | The `heads` map built by its callers (from repair claims, not from stored verdicts) | `PASS`, `FAIL`, `FAIL_NO_BLOCKING` | Any other value makes the count UNKNOWN | baseline, section 11 |
+| `repair_policy_lineage.review_fail_count` | The `heads` map built by its callers (from repair claims, not from stored verdicts); each outcome word is classified by `review_classify.classify_fail_count_outcome`, so the reader compares no word itself | `PASS`, `FAIL`, `FAIL_NO_BLOCKING` as `review_classify` classifies them | A value `review_classify` answers `unknown` for makes the count UNKNOWN | migrated. Visible change: a `heads` map that is a dictionary subclass was rejected by the old `type(heads) is not dict` shape check (result UNKNOWN) and now reads as the same content in a plain dictionary. The map is built in process, not decoded from a stored record, so the case is reachable only from in-process callers and tests |
 | `start_failure.repair_packet_shape_ok`, `_matches` | A repair packet (not a claim item): the shape check tests that the packet `version` is an int; the match compares the packet `version` with the repair claim's `version` (0 for a test claim) | none | A malformed packet or a mismatch returns `False` | exception, section 12 |
 
 ### 4.7 Display and monitoring readers
@@ -373,7 +373,7 @@ and refuses another word.
 | `review_exchange.validate_report` and `_decision_projection` | `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`EXCHANGE_VERDICT_INVALID`) |
 | `task_review` (the verdict parser) | `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`REVIEW_VERDICT_INVALID`) |
 | `authorization_ledger.finalize_notification`, `finish_notification_turn` | Column `review_status`: `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`NOT_ALLOWED`) |
-| `repair_policy_lineage.review_fail_count` | See section 4.6 (it reads a derived map; baseline, section 11) | UNKNOWN |
+| `repair_policy_lineage.review_fail_count` | See section 4.6 (it reads a derived map; migrated) | UNKNOWN |
 
 ### 9.3 Token hits in reader modules that are not review verdicts
 
@@ -496,7 +496,6 @@ in section 12.
 
 | Module | Function | Section 4 row |
 | --- | --- | --- |
-| `repair_policy_lineage` | `review_fail_count` | 4.6 `repair_policy_lineage.review_fail_count` |
 | `review_dispatch` | `_parse_agy_review` | 4.2 `_parse_agy_review` (the test finds the read of the key `verdict` into `status`) |
 | `review_dispatch` | `_parse_codex_review_inner` | 4.2 `_parse_codex_review_inner`, `_parse_codex_review` |
 | `review_dispatch` | `_preflight` | 4.2 `_preflight` |

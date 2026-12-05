@@ -553,6 +553,45 @@ class RepairPacketVersionTableTest(unittest.TestCase):
                     expected)
 
 
+def _fail_count_outcome_rows():
+    """(case, value, expected) for classify_fail_count_outcome (#2680)."""
+    rows = [
+        ('counted FAIL', 'FAIL', review_classify.WORD_FAIL),
+        ('PASS is not counted', 'PASS', review_classify.FAIL_COUNT_NOT_COUNTED),
+        ('FAIL_NO_BLOCKING is not counted', 'FAIL_NO_BLOCKING',
+         review_classify.FAIL_COUNT_NOT_COUNTED),
+    ]
+    for value in ('FAILED', 'FAIL_NO_BLOCK', 'fail', ' FAIL', 'FAIL ', 'REVIEW_FAIL',
+                  '', None, True, False, 1, 1.0, ['FAIL'], ('FAIL',), b'FAIL'):
+        rows.append(('unknown outcome %r' % (value,), value, UNKNOWN))
+    return rows
+
+
+FAIL_COUNT_OUTCOME_ROWS = _fail_count_outcome_rows()
+
+
+class FailCountOutcomeTableTest(unittest.TestCase):
+    def test_every_row(self):
+        for case, value, expected in FAIL_COUNT_OUTCOME_ROWS:
+            with self.subTest(case=case):
+                self.assertEqual(
+                    review_classify.classify_fail_count_outcome(value), expected)
+
+    def test_only_fail_is_counted(self):
+        counted = {expected for _c, _v, expected in FAIL_COUNT_OUTCOME_ROWS
+                   if expected != UNKNOWN}
+        self.assertEqual(counted, {review_classify.WORD_FAIL,
+                                   review_classify.FAIL_COUNT_NOT_COUNTED})
+        self.assertNotEqual(review_classify.FAIL_COUNT_NOT_COUNTED,
+                            review_classify.WORD_FAIL)
+
+    def test_unknown_is_never_counted_or_eligible_to_pass(self):
+        for _case, _value, expected in FAIL_COUNT_OUTCOME_ROWS:
+            if expected == UNKNOWN:
+                self.assertFalse(review_classify.eligible_to_count(expected))
+                self.assertFalse(review_classify.eligible_to_pass(expected))
+
+
 class _DictSubclass(dict):
     """A stored review_result that is not exactly a dict."""
 

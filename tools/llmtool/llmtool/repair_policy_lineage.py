@@ -4,10 +4,13 @@ Holds the old repair_policy section from ``KINDS`` and ``review_fail_count``
 through ``waiting_notice_due``: review FAIL counting, repair/Debug admission,
 split and REPLAN admission, terminal outcomes and the waiting notice. It reads
 the schema constants and helpers, including ``UNKNOWN`` and ``_refuse``, through
-the ``repair_policy`` module object at call time.
+the ``repair_policy`` module object at call time, and the review outcome words
+through ``review_classify``.
 """
 
 import sys
+
+from . import review_classify
 
 _m = sys.modules[__package__ + '.repair_policy']
 
@@ -23,13 +26,24 @@ def _used(value, limit):
 
 
 def review_fail_count(heads):
-    """Count valid review FAILs, at most one per reviewed HEAD (spec section 3-3)."""
-    if type(heads) is not dict:
+    """Count valid review FAILs, at most one per reviewed HEAD (spec section 3-3).
+
+    #2680: each outcome word is interpreted by
+    ``review_classify.classify_fail_count_outcome``. The reader compares no
+    verdict word itself; a word it answers unknown for makes the count UNKNOWN,
+    as any other value did before.
+    """
+    if not isinstance(heads, dict):
         return _m.UNKNOWN
-    if any(type(head) is not str or outcome not in _m._FAIL_OUTCOMES
-           for head, outcome in heads.items()):
-        return _m.UNKNOWN
-    return sum(outcome == 'FAIL' for outcome in heads.values())
+    outcomes = []
+    for head, outcome in heads.items():
+        if type(head) is not str:
+            return _m.UNKNOWN
+        outcome = review_classify.classify_fail_count_outcome(outcome)
+        if outcome == review_classify.UNKNOWN:
+            return _m.UNKNOWN
+        outcomes.append(outcome)
+    return sum(outcome == review_classify.WORD_FAIL for outcome in outcomes)
 
 
 REVIEW_REPAIRS_WITHOUT_DEBUG = 3
