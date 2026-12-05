@@ -607,8 +607,9 @@ reclassified as another vocabulary by an Advisor ruling recorded on #2680
 third state; an addition to it needs an Advisor ruling recorded on #2680.
 `start_failure.inherited_rca` is not reclassified: it stays in the baseline and
 moves with the `review_result` work. `repair_policy_lineage.review_fail_count`
-(#2793 moved it from `repair_policy`) stays in the baseline with its section 11
-row; it is not an exception.
+(#2793 moved it from `repair_policy`) is migrated: it classifies through
+`review_classify`, its section 11 row is deleted, and it is listed in `MIGRATED`
+in the test; it is not an exception.
 
 | Module | Function | Reason | Location | Test | Revisit when |
 | --- | --- | --- | --- | --- | --- |
