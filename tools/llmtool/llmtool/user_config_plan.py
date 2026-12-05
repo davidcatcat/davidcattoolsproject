@@ -36,6 +36,7 @@ from .trust import TrustError
 from .user_config_paths import (
     CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE,
     XDG_CONFIG_HOME_ENV,
+    UserConfigDirError,
     user_config_dir,
 )
 
@@ -54,9 +55,192 @@ WORKER_POLICY_INVALID = "WORKER_POLICY_INVALID"
 WORKER_REPOSITORY_CONFIG_INVALID = "WORKER_REPOSITORY_CONFIG_INVALID"
 ROUTE_CONFIG_INVALID = "ROUTE_CONFIG_INVALID"
 
-_REQUIRED_INPUT_FIELDS = frozenset({"repository", "evidence_ref", "developer_routes"})
-_OPTIONAL_INPUT_FIELDS = frozenset({"decided_at"})
-_INPUT_FIELDS = _REQUIRED_INPUT_FIELDS | _OPTIONAL_INPUT_FIELDS
+
+@dataclass(frozen=True)
+class _InputKeySpec:
+    """Declaration of one accepted input key and its expected JSON type."""
+
+    required: bool
+    types: tuple[type, ...]
+    children: dict[str, _InputKeySpec] | None = None
+    element_types: tuple[type, ...] | None = None
+    allow_extra_keys: bool = False
+
+
+_ROUTE_LIMIT_SPECS = {
+    key: _InputKeySpec(required=False, types=(int,))
+    for key in sorted(ROUTE_LIMIT_KEYS)
+}
+
+_STATE_DIRS_SPEC = _InputKeySpec(
+    required=True,
+    types=(dict,),
+    children={
+        "policy": _InputKeySpec(required=True, types=(str,)),
+    },
+)
+
+_ROLE_ENTRY_SPEC = _InputKeySpec(
+    required=True,
+    types=(dict,),
+    children={
+        "default_model": _InputKeySpec(required=False, types=(str,)),
+        "allowed_models": _InputKeySpec(
+            required=False, types=(list,), element_types=(str,)
+        ),
+        "timeout": _InputKeySpec(required=False, types=(int,)),
+    },
+)
+
+_CLI_ROUTE_BASE_SPECS = {
+    "executable": _InputKeySpec(required=True, types=(str,)),
+    "default_model": _InputKeySpec(required=True, types=(str,)),
+    "default_effort": _InputKeySpec(required=True, types=(str,)),
+    "allowed_models": _InputKeySpec(
+        required=False, types=(list,), element_types=(str,)
+    ),
+    **_ROUTE_LIMIT_SPECS,
+}
+
+_INPUT_SCHEMA = {
+    "repository": _InputKeySpec(
+        required=True,
+        types=(dict,),
+        children={
+            "slug": _InputKeySpec(required=True, types=(str,)),
+            "dispatch_issue": _InputKeySpec(required=True, types=(int,)),
+            "dispatch_evidence_pr": _InputKeySpec(required=True, types=(int,)),
+        },
+    ),
+    "evidence_ref": _InputKeySpec(required=True, types=(str,)),
+    "decided_at": _InputKeySpec(required=False, types=(str,)),
+    "developer_routes": _InputKeySpec(
+        required=True,
+        types=(dict,),
+        children={
+            "schema_version": _InputKeySpec(required=True, types=(int,)),
+            "remote_test_timeout": _InputKeySpec(required=False, types=(int,)),
+            "routes": _InputKeySpec(
+                required=True,
+                types=(dict,),
+                children={
+                    "agy": _InputKeySpec(
+                        required=True,
+                        types=(dict,),
+                        children={
+                            **_CLI_ROUTE_BASE_SPECS,
+                            "denied_dirs": _InputKeySpec(
+                                required=True, types=(list,), element_types=(str,)
+                            ),
+                            "state_dirs": _STATE_DIRS_SPEC,
+                        },
+                    ),
+                    "claude": _InputKeySpec(
+                        required=False,
+                        types=(dict,),
+                        children={
+                            **_CLI_ROUTE_BASE_SPECS,
+                            "denied_dirs": _InputKeySpec(
+                                required=True, types=(list,), element_types=(str,)
+                            ),
+                            "state_dirs": _STATE_DIRS_SPEC,
+                        },
+                    ),
+                    "gw-agent": _InputKeySpec(
+                        required=False,
+                        types=(dict,),
+                        children={
+                            "package_path": _InputKeySpec(required=True, types=(str,)),
+                            "default_model": _InputKeySpec(required=True, types=(str,)),
+                            "allowed_models": _InputKeySpec(
+                                required=True, types=(list,), element_types=(str,)
+                            ),
+                            "default_effort": _InputKeySpec(
+                                required=True, types=(str,)
+                            ),
+                            "profile_name": _InputKeySpec(required=True, types=(str,)),
+                            "profile": _InputKeySpec(
+                                required=True,
+                                types=(dict,),
+                                allow_extra_keys=True,
+                                children={
+                                    "auth_env": _InputKeySpec(
+                                        required=True, types=(str, type(None))
+                                    ),
+                                    "model": _InputKeySpec(required=True, types=(str,)),
+                                    "context_cap_tokens": _InputKeySpec(
+                                        required=False, types=(int,)
+                                    ),
+                                    "max_output_tokens": _InputKeySpec(
+                                        required=False, types=(int,)
+                                    ),
+                                },
+                            ),
+                            "authorization_ref": _InputKeySpec(
+                                required=True, types=(str,)
+                            ),
+                            "allowed_data_classes": _InputKeySpec(
+                                required=True, types=(list,), element_types=(str,)
+                            ),
+                            "budgets": _InputKeySpec(
+                                required=True,
+                                types=(dict,),
+                                children={
+                                    "max_turns": _InputKeySpec(
+                                        required=True, types=(int,)
+                                    ),
+                                    "max_wall_seconds": _InputKeySpec(
+                                        required=True, types=(int,)
+                                    ),
+                                    "max_tool_result_bytes": _InputKeySpec(
+                                        required=True, types=(int,)
+                                    ),
+                                    "max_sent_bytes": _InputKeySpec(
+                                        required=True, types=(int,)
+                                    ),
+                                    "max_input_tokens": _InputKeySpec(
+                                        required=False, types=(int,)
+                                    ),
+                                    "max_output_tokens": _InputKeySpec(
+                                        required=False, types=(int,)
+                                    ),
+                                    "max_input_tokens_multiplier": _InputKeySpec(
+                                        required=False, types=(int,)
+                                    ),
+                                    "max_output_tokens_multiplier": _InputKeySpec(
+                                        required=False, types=(int,)
+                                    ),
+                                },
+                            ),
+                            **_ROUTE_LIMIT_SPECS,
+                        },
+                    ),
+                    "opencode": _InputKeySpec(
+                        required=False,
+                        types=(dict,),
+                        children=dict(_CLI_ROUTE_BASE_SPECS),
+                    ),
+                },
+            ),
+            "roles": _InputKeySpec(
+                required=False,
+                types=(dict,),
+                children={
+                    role: _ROLE_ENTRY_SPEC
+                    for role in sorted(developer_routes.REGISTRY_ROLES)
+                },
+            ),
+        },
+    ),
+}
+
+_REQUIRED_INPUT_FIELDS = frozenset(
+    key for key, spec in _INPUT_SCHEMA.items() if spec.required
+)
+_OPTIONAL_INPUT_FIELDS = frozenset(
+    key for key, spec in _INPUT_SCHEMA.items() if not spec.required
+)
+_INPUT_FIELDS = frozenset(_INPUT_SCHEMA)
 
 _SAFE_FIELD_PATH_RE = re.compile(r"[A-Za-z0-9_-]{1,64}(?:\.[A-Za-z0-9_-]{1,64})*")
 _GW_PROFILE_PREFIX = "routes.gw-agent.profile."
@@ -169,14 +353,35 @@ def _validate_repository_config(repository):
         raise _config_invalid()
 
 
+def _validate_input_dict(value, schema, *, allow_extra_keys=False):
+    """Validate ``value`` against the single ``_INPUT_SCHEMA`` declaration."""
+    if type(value) is not dict:
+        raise _config_invalid()
+    if not allow_extra_keys and not set(value) <= set(schema):
+        raise _config_invalid()
+    for key, spec in schema.items():
+        if key not in value:
+            if spec.required:
+                raise _config_invalid()
+            continue
+        child = value[key]
+        if type(child) not in spec.types:
+            raise _config_invalid()
+        if type(child) is dict and spec.children is not None:
+            _validate_input_dict(
+                child, spec.children, allow_extra_keys=spec.allow_extra_keys
+            )
+        elif type(child) is list and spec.element_types is not None:
+            if any(type(item) not in spec.element_types for item in child):
+                raise _config_invalid()
+
+
 def _parse_input_config(raw):
     """Parse and validate the entire input config at the public entry."""
     if type(raw) is not bytes or not 1 <= len(raw) <= trust.MAX_TRUST_BYTES:
         raise _config_invalid()
     value = _parse_strict_json(raw, PLAN_CONFIG_INVALID)
-    if (type(value) is not dict or
-            not _REQUIRED_INPUT_FIELDS <= set(value) <= _INPUT_FIELDS):
-        raise _config_invalid()
+    _validate_input_dict(value, _INPUT_SCHEMA)
 
     repository = value["repository"]
     _validate_repository_config(repository)
@@ -561,6 +766,14 @@ def _render(config_dir_env, files, digest):
     return "\n".join(lines)
 
 
+_PASSTHROUGH_ERRORS = (
+    UserConfigPlanError,
+    UserConfigDirError,
+    RouteError,
+    TrustError,
+)
+
+
 def build_user_config_plan(config_path, *, env=None, home=None):
     """Build a read-only plan for the per-user worker and route config files.
 
@@ -569,34 +782,41 @@ def build_user_config_plan(config_path, *, env=None, home=None):
     ``env`` and ``home`` resolve the per-user configuration directory via
     ``user_config_paths.user_config_dir``.  Nothing is written.
     """
-    resolved_env = os.environ if env is None else env
-    resolved_home = (resolved_env.get("HOME") or os.path.expanduser("~")
-                     if home is None else home)
-    resolved_home = project_files_read._home_text(resolved_home)
-    config_dir_env = (XDG_CONFIG_HOME_ENV
-                      if XDG_CONFIG_HOME_ENV in resolved_env else "HOME")
-    config_dir = user_config_dir(resolved_env, resolved_home)
-    if (type(config_dir) is not str or not os.path.isabs(config_dir) or
-            "\x00" in config_dir):
-        raise UserConfigPlanError(CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE)
+    try:
+        resolved_env = os.environ if env is None else env
+        resolved_home = (resolved_env.get("HOME") or os.path.expanduser("~")
+                         if home is None else home)
+        resolved_home = project_files_read._home_text(resolved_home)
+        config_dir_env = (XDG_CONFIG_HOME_ENV
+                          if XDG_CONFIG_HOME_ENV in resolved_env else "HOME")
+        config_dir = user_config_dir(resolved_env, resolved_home)
+        if (type(config_dir) is not str or not os.path.isabs(config_dir) or
+                "\x00" in config_dir):
+            raise UserConfigPlanError(CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE)
 
-    config_raw = _read_config_bytes(config_path)
-    input_config = _parse_input_config(config_raw)
+        config_raw = _read_config_bytes(config_path)
+        input_config = _parse_input_config(config_raw)
 
-    policy_plan = _plan_worker_policy(config_dir, input_config)
-    routes_plan = _plan_developer_routes(config_dir, input_config)
-    files = (policy_plan, routes_plan)
+        policy_plan = _plan_worker_policy(config_dir, input_config)
+        routes_plan = _plan_developer_routes(config_dir, input_config)
+        files = (policy_plan, routes_plan)
 
-    digest = _digest(config_raw, config_dir, files)
-    return UserConfigPlan(
-        command=PLAN_COMMAND,
-        plan_format_version=PLAN_FORMAT_VERSION,
-        config_dir=config_dir,
-        config_dir_env=config_dir_env,
-        files=files,
-        plan_digest=digest,
-        text=_render(config_dir_env, files, digest),
-    )
+        digest = _digest(config_raw, config_dir, files)
+        return UserConfigPlan(
+            command=PLAN_COMMAND,
+            plan_format_version=PLAN_FORMAT_VERSION,
+            config_dir=config_dir,
+            config_dir_env=config_dir_env,
+            files=files,
+            plan_digest=digest,
+            text=_render(config_dir_env, files, digest),
+        )
+    except _PASSTHROUGH_ERRORS as exc:
+        if type(getattr(exc, "code", None)) is str and exc.code:
+            raise
+        raise _config_invalid() from None
+    except Exception:
+        raise _config_invalid() from None
 
 
 __all__ = [
