@@ -29,6 +29,10 @@ OTHER_HEAD = 'c' * 40
 TEXT_HASH = '0123456789abcdef' * 4
 
 
+class _DictSubclass(dict):
+    """A claim that is a dict subclass, not exactly a dict (#3566 F1)."""
+
+
 def _ruling(**changes):
     item = {'purpose': 'dispute_ruling', 'pr': 7, 'head_sha': HEAD,
             'reviewer': 'claude-reviewer', 'version': 1,
@@ -136,6 +140,20 @@ class NoCodeFindingTest(unittest.TestCase):
         del packet['version']
         self.assertFalse(review_repair._no_code_finding(self._task(_completed()), packet))
 
+    def test_a_dict_subclass_claim_in_a_list_behaves_as_before(self):
+        # Review finding F1 of PR #3566: a recognised claim that is a dict
+        # subclass inside a list is read exactly as a plain dict claim, with no
+        # shape check added by the reader.
+        for claim in (_completed(), _DictSubclass(_completed())):
+            with self.subTest(type=type(claim).__name__):
+                self.assertTrue(review_repair._no_code_finding(
+                    self._task(claim), _packet()))
+        for claim in (_completed(state='DISPATCHED'),
+                      _DictSubclass(_completed(state='DISPATCHED'))):
+            with self.subTest(type=type(claim).__name__, state='DISPATCHED'):
+                self.assertFalse(review_repair._no_code_finding(
+                    self._task(claim), _packet()))
+
 
 # ----------------------------------------------------- _stale_retry_head_claim
 
@@ -211,6 +229,18 @@ class StaleRetryHeadClaimTest(unittest.TestCase):
                 self.assertIsNone(self._call([unknown, _live(version=2)])[0])
                 self.assertIsNone(self._call(
                     [unknown, _live(), _live(repair_task_id='4' * 32)])[0])
+
+    def test_a_dict_subclass_claim_in_a_list_behaves_as_before(self):
+        # Review finding F1 of PR #3566: a recognised claim that is a dict
+        # subclass inside a list is returned exactly as a plain dict claim,
+        # with no shape check added by the reader.
+        for claim in (_live(), _DictSubclass(_live())):
+            with self.subTest(type=type(claim).__name__):
+                result, retry = self._call([claim])
+                self.assertIs(result, claim)
+                retry.assert_called_once()
+                self.assertIs(retry.call_args[0][1], claim)
+        self.assertIsNone(self._call([_DictSubclass(_live(state='CLAIMED'))])[0])
 
 
 # --------------------------------------------------------- _claim_bound_packet
