@@ -242,7 +242,7 @@ These read claims only to show or schedule. They never grant authority.
 | `chat_tui_status._formal_claim`, `reviewer`, `background_items`, `_reviewer_evidence` | Drop any dict with a `purpose` key; no kind test; the last item is chosen | none read (the text `PASS` shown comes from the completion evidence field `formal_review_state`, not from a claim) | S and X are shown as a formal claim | NOT fail-closed (display) |
 | `chat_tui_status._repairing` | Non-ruling claims with an int `version` | none | Treats S and X as formal | NOT fail-closed (display) |
 | `chat_tui_status._pr_sources`, `detail_extra` | Every claim (reads only `pr`, or dumps the field) | none | Shows all | NOT fail-closed (display) |
-| `chat_tui_events._other_events` | A `purpose` key gives a `DISPUTE` row; every other claim gives a `REVIEW` row | none | Treats S and X as formal (shows only) | NOT fail-closed (display) |
+| `chat_tui_events._other_events` | Classified by `review_classify`: `ruling` with the version `classify_item_version` returns gives a `DISPUTE` row (its dispute entry is found with that version by `_dispute_entry_state`); `formal` or `security` with such a version gives a `REVIEW` row. It adds no shape check of its own | none | A claim `review_classify` answers `unknown` for (kind or version) gets an `UNKNOWN` row that shows no kind or version; a claim without a kind at version 91 or above, shown before as a `REVIEW` row, is now `UNKNOWN` | migrated |
 | `task_status._summary` | Classified by `review_classify`: drops `ruling` items; requires `formal` with valid version on the chosen item | Event outcome classified by `review_classify` (`PLACE_EVENT_OUTCOME`); `REVIEW_FAIL` copied; `PASS` only from the completion evidence `formal_review_state` equal to `ACCEPTED` | A non-dict, `security`, or `unknown` last item or invalid version gives UNKNOWN | migrated |
 | `board_check_part2._claims`, `_pr_number` | Every claim, rulings included, last claim's `pr` | none | Skips non-dicts | NOT fail-closed (monitor) |
 | `board_check_part3._classify_task` (the `RECORD_REVIEW_RESULT` branch) and its call of `task_advance._review_outcomes` | Classified by `review_classify`: claims at the PR and head that are `formal` or `security` with a version `classify_item_version` returns; `ruling` items are dropped; the highest such version. The call of `task_advance._review_outcomes` is that reader's own row (section 4.3) | Claim state only | A claim `review_classify` answers `unknown` for (kind or version) is skipped and builds no result | migrated |
@@ -494,8 +494,6 @@ in section 12.
 
 | Module | Function | Section 4 row |
 | --- | --- | --- |
-| `chat_tui_events` | `_dispute_entry_state` | none (not named in section 4; it reads the claim `version` to find the dispute entry the claim arbitrates) |
-| `chat_tui_events` | `_other_events` | 4.7 `chat_tui_events._other_events` |
 | `chat_tui_status` | `_formal_claim` | 4.7 `chat_tui_status._formal_claim` |
 | `chat_tui_status` | `_repairing` | 4.7 `chat_tui_status._repairing` |
 | `repair_policy_lineage` | `review_fail_count` | 4.6 `repair_policy_lineage.review_fail_count` |

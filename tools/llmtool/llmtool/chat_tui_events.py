@@ -11,6 +11,7 @@ has not yet stored is shown as NOT YET RECORDED and is never presented as stored
 from datetime import datetime, timezone
 import re
 
+from . import review_classify
 from .chat_tui_task import UNKNOWN, value
 from .worker_dispatch import stored_worker_id
 
@@ -49,7 +50,17 @@ def _event(when, kind, text, recorded=True):
 
 
 def _dispute_entry_state(record, claim):
-    """Entry state of the dispute entry this claim arbitrates; nothing else."""
+    """Entry state of the dispute entry this claim arbitrates; nothing else.
+
+    #2680: the claim must be one review_classify answers ``ruling`` for, and the
+    version that finds the entry is the one review_classify returns; any other
+    claim, or an unknown version, gives UNKNOWN.
+    """
+    if review_classify.classify_item_kind(claim) != review_classify.KIND_RULING:
+        return UNKNOWN
+    version = review_classify.classify_item_version(claim)
+    if version == review_classify.UNKNOWN:
+        return UNKNOWN
     disputes = record.get("review_disputes")
     if type(disputes) is not list:
         return UNKNOWN
@@ -57,7 +68,7 @@ def _dispute_entry_state(record, claim):
                if type(entry) is dict
                and entry.get("arbiter_claim")
                == {"reviewer_task": claim.get("reviewer_task"),
-                   "version": claim.get("version")}]
+                   "version": version}]
     if len(matches) != 1:
         return UNKNOWN
     state = matches[0].get("state")
@@ -159,17 +170,26 @@ def _other_events(record):
                              + ", run " + run
                              + ", sha " + value(item, "sha")[:12]))
     for item in _items(record.get("review_dispatch_claim")):
-        if "purpose" in item:
+        # #2680: the claim kind and version come from review_classify only. A claim
+        # it answers unknown for (kind or version) gets no REVIEW or DISPUTE row.
+        claim_kind = review_classify.classify_item_kind(item)
+        version = review_classify.classify_item_version(item)
+        if claim_kind == review_classify.UNKNOWN or version == review_classify.UNKNOWN:
+            text = ("review claim of unknown kind or version PR #" + value(item, "pr") + " "
+                    + value(item, "state") + ", reviewer task " + value(item, "reviewer_task")
+                    + " (not shown as a review or dispute)")
+            kind = UNKNOWN
+        elif claim_kind == review_classify.KIND_RULING:
             dispute = item.get("dispute") if type(item.get("dispute")) is dict else None
             text = ("dispute arbiter claim PR #" + value(item, "pr") + " finding "
                     + (value(dispute, "finding_id") if dispute is not None else UNKNOWN)
-                    + " v" + value(item, "version") + " "
+                    + " v" + str(version) + " "
                     + value(item, "state") + ", reviewer task " + value(item, "reviewer_task")
                     + " (dispute " + _dispute_entry_state(record, item)
                     + "; not a formal review)")
             kind = "DISPUTE"
         else:
-            text = ("review claim PR #" + value(item, "pr") + " v" + value(item, "version") + " "
+            text = ("review claim PR #" + value(item, "pr") + " v" + str(version) + " "
                     + value(item, "state") + ", reviewer task " + value(item, "reviewer_task"))
             kind = "REVIEW"
         events.append(_event(_time(item, "claimed_at"), kind, text + " (claimed)"))
