@@ -4,6 +4,7 @@ All fixtures use temporary directories and synthetic values only.  No test
 writes to the user's real home, starts a subprocess, or uses the network.
 """
 
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -15,7 +16,12 @@ import tempfile
 import unittest
 from unittest import mock
 
-from llmtool import developer_routes, policy_template, worker_dispatch
+from llmtool import (
+    developer_routes,
+    policy_template,
+    user_config_plan,
+    worker_dispatch,
+)
 from llmtool.developer_routes.base import RouteError
 from llmtool.trust import TrustError
 from llmtool.user_config_paths import (
@@ -381,6 +387,32 @@ class UserConfigPlanTests(unittest.TestCase):
         )
         self.assertEqual(first, second)
 
+    def test_digest_changes_when_command_changes(self):
+        self._write_input_config()
+        base = build_user_config_plan(
+            str(self.config_path), env={}, home=str(self.home)
+        )
+        with mock.patch.object(
+            user_config_plan, "PLAN_COMMAND", "other-user-config-plan"
+        ):
+            changed = build_user_config_plan(
+                str(self.config_path), env={}, home=str(self.home)
+            )
+        self.assertNotEqual(base.plan_digest, changed.plan_digest)
+
+    def test_digest_changes_when_plan_format_version_changes(self):
+        self._write_input_config()
+        base = build_user_config_plan(
+            str(self.config_path), env={}, home=str(self.home)
+        )
+        with mock.patch.object(
+            user_config_plan, "PLAN_FORMAT_VERSION", PLAN_FORMAT_VERSION + 1
+        ):
+            changed = build_user_config_plan(
+                str(self.config_path), env={}, home=str(self.home)
+            )
+        self.assertNotEqual(base.plan_digest, changed.plan_digest)
+
     def test_digest_changes_when_input_config_changes(self):
         self._write_input_config(default_model="gemini-2.5-pro")
         base = build_user_config_plan(
@@ -390,6 +422,22 @@ class UserConfigPlanTests(unittest.TestCase):
         changed = build_user_config_plan(
             str(self.config_path), env={}, home=str(self.home)
         )
+        self.assertNotEqual(base.plan_digest, changed.plan_digest)
+
+    def test_digest_changes_when_input_config_bytes_change(self):
+        raw = self._write_input_config()
+        base = build_user_config_plan(
+            str(self.config_path), env={}, home=str(self.home)
+        )
+        compact_raw = json.dumps(
+            json.loads(raw.decode("utf-8")), separators=(",", ":")
+        ).encode("utf-8")
+        self.config_path.write_bytes(compact_raw)
+        self.config_path.chmod(0o600)
+        changed = build_user_config_plan(
+            str(self.config_path), env={}, home=str(self.home)
+        )
+        self.assertEqual(base.files, changed.files)
         self.assertNotEqual(base.plan_digest, changed.plan_digest)
 
     def test_digest_changes_when_xdg_config_home_changes(self):
@@ -431,6 +479,48 @@ class UserConfigPlanTests(unittest.TestCase):
         )
         self.assertNotEqual(base.plan_digest, changed.plan_digest)
 
+    def test_digest_changes_when_worker_policy_name_changes(self):
+        raw = self._write_input_config()
+        base = build_user_config_plan(
+            str(self.config_path), env={}, home=str(self.home)
+        )
+        modified_files = (
+            replace(base.files[0], name="other-worker-dispatch.json"),
+            base.files[1],
+        )
+        self.assertNotEqual(
+            base.plan_digest,
+            user_config_plan._digest(raw, base.config_dir, modified_files),
+        )
+
+    def test_digest_changes_when_worker_policy_current_sha256_changes(self):
+        raw = self._write_input_config()
+        base = build_user_config_plan(
+            str(self.config_path), env={}, home=str(self.home)
+        )
+        modified_files = (
+            replace(base.files[0], current_sha256="a" * 64),
+            base.files[1],
+        )
+        self.assertNotEqual(
+            base.plan_digest,
+            user_config_plan._digest(raw, base.config_dir, modified_files),
+        )
+
+    def test_digest_changes_when_worker_policy_planned_sha256_changes(self):
+        raw = self._write_input_config()
+        base = build_user_config_plan(
+            str(self.config_path), env={}, home=str(self.home)
+        )
+        modified_files = (
+            replace(base.files[0], planned_sha256="b" * 64),
+            base.files[1],
+        )
+        self.assertNotEqual(
+            base.plan_digest,
+            user_config_plan._digest(raw, base.config_dir, modified_files),
+        )
+
     def test_digest_changes_when_existing_developer_routes_changes(self):
         self._write_input_config()
         base = build_user_config_plan(
@@ -445,6 +535,34 @@ class UserConfigPlanTests(unittest.TestCase):
             str(self.config_path), env={}, home=str(self.home)
         )
         self.assertNotEqual(base.plan_digest, changed.plan_digest)
+
+    def test_digest_changes_when_developer_routes_name_changes(self):
+        raw = self._write_input_config()
+        base = build_user_config_plan(
+            str(self.config_path), env={}, home=str(self.home)
+        )
+        modified_files = (
+            base.files[0],
+            replace(base.files[1], name="other-developer-routes.json"),
+        )
+        self.assertNotEqual(
+            base.plan_digest,
+            user_config_plan._digest(raw, base.config_dir, modified_files),
+        )
+
+    def test_digest_changes_when_developer_routes_planned_sha256_changes(self):
+        raw = self._write_input_config()
+        base = build_user_config_plan(
+            str(self.config_path), env={}, home=str(self.home)
+        )
+        modified_files = (
+            base.files[0],
+            replace(base.files[1], planned_sha256="c" * 64),
+        )
+        self.assertNotEqual(
+            base.plan_digest,
+            user_config_plan._digest(raw, base.config_dir, modified_files),
+        )
 
     def test_printed_plan_contains_env_names_only_and_no_external_paths(self):
         self._write_input_config()
