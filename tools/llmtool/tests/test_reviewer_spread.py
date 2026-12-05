@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from llmtool import repair_policy as rp
-from llmtool import review_dispatch, task_completion
+from llmtool import review_dispatch, task_completion, worker_availability
 from llmtool.errors import LLMToolError
 
 ORDER = ['codex-reviewer', 'claude-reviewer']
@@ -43,15 +43,23 @@ def _task(developer, pr=None):
 
 
 class _SelectionCase(unittest.TestCase):
-    def _select(self, task, requested=None, *, denied=(), order=ORDER, mapping=MAPPING):
+    def _select(self, task, requested=None, *, denied=(), quota_blocked=(),
+                order=ORDER, mapping=MAPPING):
         def policy(_task_record, reviewer_key):
             return SimpleNamespace(allowed=reviewer_key not in denied,
                                    reason_code='PAUSED')
+
+        def quota_fail(_store, reviewer_key):
+            return reviewer_key in quota_blocked
+
+        store = object() if quota_blocked else None
         with patch.object(rp, 'formal_reviewer_order', return_value=order), \
                 patch.object(rp, 'formal_reviewer_by_author_route',
                              return_value=dict(mapping)), \
-                patch.object(review_dispatch, '_policy', side_effect=policy):
-            return review_dispatch._select_reviewer(task, requested)
+                patch.object(review_dispatch, '_policy', side_effect=policy), \
+                patch.object(worker_availability, 'fresh_quota_fail',
+                             side_effect=quota_fail):
+            return review_dispatch._select_reviewer(task, requested, store=store)
 
     def _refused(self, code, task, requested=None, **options):
         with self.assertRaises(LLMToolError) as caught:
@@ -68,13 +76,13 @@ class SpreadTests(_SelectionCase):
                                      'codex-reviewer')
 
     def test_non_claude_author_alternates_by_pr_number_parity(self):
+        # #3572: implicit selection no longer spreads by PR number parity;
+        # every PR number gets codex-reviewer whenever it is eligible.
         for developer in NON_CLAUDE_AUTHORS:
-            for pr, expected in ((EVEN_PR, 'codex-reviewer'),
-                                 (ODD_PR, 'claude-reviewer'),
-                                 (EVEN_PR + 2, 'codex-reviewer'),
-                                 (ODD_PR + 2, 'claude-reviewer')):
+            for pr in (EVEN_PR, ODD_PR, EVEN_PR + 2, ODD_PR + 2):
                 with self.subTest(developer=developer, pr=pr):
-                    self.assertEqual(self._select(_task(developer, pr)), expected)
+                    self.assertEqual(self._select(_task(developer, pr)),
+                                     'codex-reviewer')
 
     def test_the_same_pr_keeps_one_lane_across_re_reviews(self):
         task = _task(NON_CLAUDE_AUTHORS[0], ODD_PR)
@@ -83,12 +91,14 @@ class SpreadTests(_SelectionCase):
         self.assertEqual(self._select(task), first)
 
     def test_the_index_follows_the_policy_order(self):
+        # #3572: implicit selection picks the first eligible key in the order
+        # regardless of PR number parity.
         order = ['claude-reviewer', 'codex-reviewer']
         task = NON_CLAUDE_AUTHORS[0]
         self.assertEqual(self._select(_task(task, EVEN_PR), order=order),
                          'claude-reviewer')
         self.assertEqual(self._select(_task(task, ODD_PR), order=order),
-                         'codex-reviewer')
+                         'claude-reviewer')
 
     def test_a_lane_that_is_not_allowed_gives_the_other(self):
         for denied, expected in (('codex-reviewer', 'claude-reviewer'),
@@ -143,12 +153,14 @@ class SpreadTests(_SelectionCase):
                                                 'agy-reviewer')
 
     def test_agy_reviewer_in_the_order_leaves_the_spread_over_the_other_keys(self):
+        # #3572: implicit selection no longer spreads by PR number parity;
+        # agy-reviewer is skipped and codex-reviewer is chosen for every PR.
         order = ['agy-reviewer', 'codex-reviewer', 'claude-reviewer']
-        for pr, expected in ((EVEN_PR, 'codex-reviewer'), (ODD_PR, 'claude-reviewer')):
+        for pr in (EVEN_PR, ODD_PR):
             with self.subTest(pr=pr):
                 self.assertEqual(
                     self._select(_task(NON_CLAUDE_AUTHORS[0], pr), order=order),
-                    expected)
+                    'codex-reviewer')
         self.assertEqual(
             self._select(_task(NON_CLAUDE_AUTHORS[0]), order=order), 'codex-reviewer')
 
@@ -179,11 +191,13 @@ class AuthorRouteMappingTests(_SelectionCase):
                         'claude-reviewer')
 
     def test_repository_policy_maps_gw_agent_to_claude_reviewer(self):
-        self.assertEqual(rp.formal_reviewer_by_author_route(), MAPPING)
+        # #3572: the shipped policy no longer maps gw-agent to claude-reviewer,
+        # so gw-agent selects codex-reviewer implicitly.
+        self.assertEqual(rp.formal_reviewer_by_author_route(), {})
         allowed = SimpleNamespace(allowed=True, reason_code='ALLOWED')
         with patch.object(review_dispatch, '_policy', return_value=allowed):
             self.assertEqual(review_dispatch._select_reviewer(
-                _task({'provider_profile': 'gw-agent'}, EVEN_PR)), 'claude-reviewer')
+                _task({'provider_profile': 'gw-agent'}, EVEN_PR)), 'codex-reviewer')
 
     def test_mapped_lane_not_allowed_falls_back_to_the_spread(self):
         for pr in (None, EVEN_PR, ODD_PR):
@@ -262,6 +276,78 @@ class AuthorRouteMappingPolicyTests(unittest.TestCase):
             for key in rp.FORMAL_REVIEWER_KEYS
             if review_dispatch._reviewer_family(key) == route}
         self.assertEqual(rp.SAME_FAMILY_ROUTE_REVIEWERS, expected)
+
+
+class CodexFirstSelectionTests(_SelectionCase):
+    """#3572: non-Claude routes select codex-reviewer first, with claude-reviewer fallback."""
+
+    ROUTES = (
+        {'provider_profile': 'agy', 'model': 'gemini-2.5-pro'},
+        {'provider_profile': 'opencode'},
+        {'provider_profile': 'gw-agent'},
+    )
+
+    def test_eligible_codex_reviewer_is_selected_for_every_pr_and_no_pr(self):
+        for developer in self.ROUTES:
+            for pr in (None, 1, 2, EVEN_PR, ODD_PR, 999):
+                with self.subTest(developer=developer, pr=pr):
+                    self.assertEqual(
+                        self._select(_task(developer, pr), mapping={}),
+                        'codex-reviewer')
+
+    def test_ineligible_codex_falls_back_to_claude_and_both_ineligible_refuses(self):
+        for developer in self.ROUTES:
+            for pr in (None, EVEN_PR, ODD_PR):
+                with self.subTest(developer=developer, pr=pr):
+                    self.assertEqual(
+                        self._select(_task(developer, pr),
+                                     denied=('codex-reviewer',), mapping={}),
+                        'claude-reviewer')
+                    self.assertEqual(
+                        self._select(_task(developer, pr),
+                                     quota_blocked=('codex-reviewer',), mapping={}),
+                        'claude-reviewer')
+                    self._refused(
+                        'REVIEWER_NOT_ALLOWED', _task(developer, pr),
+                        denied=('codex-reviewer', 'claude-reviewer'), mapping={})
+                    self._refused(
+                        worker_availability.REFUSAL_CODE, _task(developer, pr),
+                        quota_blocked=('codex-reviewer', 'claude-reviewer'),
+                        mapping={})
+                    self._refused(
+                        worker_availability.REFUSAL_CODE, _task(developer, pr),
+                        denied=('codex-reviewer',),
+                        quota_blocked=('claude-reviewer',), mapping={})
+
+    def test_claude_author_explicit_request_and_agy_implicit_exclusion(self):
+        for developer in CLAUDE_AUTHORS:
+            for pr in (None, EVEN_PR, ODD_PR):
+                with self.subTest(claude_author=developer, pr=pr):
+                    self.assertEqual(
+                        self._select(_task(developer, pr), mapping={}),
+                        'codex-reviewer')
+        for developer in self.ROUTES:
+            for pr in (None, EVEN_PR, ODD_PR):
+                for requested in ('claude-reviewer', 'codex-reviewer', 'agy-reviewer'):
+                    with self.subTest(developer=developer, pr=pr, requested=requested):
+                        self.assertEqual(
+                            self._select(_task(developer, pr), requested, mapping={}),
+                            requested)
+                        self._refused(
+                            'REVIEWER_NOT_ALLOWED', _task(developer, pr),
+                            requested, denied=(requested,), mapping={})
+                        self._refused(
+                            worker_availability.REFUSAL_CODE, _task(developer, pr),
+                            requested, quota_blocked=(requested,), mapping={})
+                with self.subTest(developer=developer, pr=pr, implicit='no_agy'):
+                    self.assertNotEqual(
+                        self._select(_task(developer, pr),
+                                     order=['agy-reviewer', 'codex-reviewer', 'claude-reviewer'],
+                                     mapping={}),
+                        'agy-reviewer')
+                    self._refused(
+                        'REVIEWER_NOT_ALLOWED', _task(developer, pr),
+                        order=['agy-reviewer'], mapping={})
 
 
 if __name__ == '__main__':

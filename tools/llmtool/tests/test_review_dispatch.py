@@ -171,12 +171,10 @@ class ReviewDispatchTests(unittest.TestCase):
                         read_d6.assert_not_called()
 
             with self.subTest(family=family, reviewer='default'):
-                # #289: the shipped order prefers codex-reviewer; a codex-family
-                # author skips it and gets claude-reviewer instead. #1019: the
-                # shipped policy maps the gw-agent route to claude-reviewer.
-                expected = ('claude-reviewer'
-                            if family in ('codex', 'gw-agent', 'company-gw-agent')
-                            else 'codex-reviewer')
+                # #289, #3572: the shipped order prefers codex-reviewer; a
+                # codex-family author skips it and gets claude-reviewer instead.
+                # #3572 removed the shipped gw-agent -> claude-reviewer mapping.
+                expected = 'claude-reviewer' if family == 'codex' else 'codex-reviewer'
                 with patch.object(
                         review_dispatch.worker_dispatch, 'evaluate',
                         return_value=SimpleNamespace(allowed=True)):
