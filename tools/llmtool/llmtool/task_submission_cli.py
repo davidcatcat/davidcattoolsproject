@@ -9680,7 +9680,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     packet_text = None
     if repair_packet is not None:
         validated_packet = _validate_repair_packet(repair_packet)
-        packet_text = start_failure.canonical(validated_packet)
+        if start_failure.repair_packet_shape_ok(validated_packet):
+            packet_text = start_failure.canonical(validated_packet)
     if retry and packet_text != task.get('repair_packet'):
         raise LLMToolError('START_RETRY_REPAIR_PACKET_MISMATCH')
     test_policy = _remote_receipt_test_policy(task, read_paths=read_paths)
@@ -9739,7 +9740,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                                'write; nothing was written') from None
         raise _prelaunch_error('developer assignment already exists; duplicate dispatch refused',
                                'DEVELOPER_ALREADY_ASSIGNED') from None
-    expected_developer = copy.deepcopy(claimed['developer'])
+    expected_developer = copy.deepcopy(
+        claimed['developer'] if type(claimed) is dict and 'developer' in claimed else developer)
 
     def persist_failure(error_code, *, state='DEVELOPER_UNAVAILABLE',
                         provider_evidence=None, interrupted=False, stderr=None,
