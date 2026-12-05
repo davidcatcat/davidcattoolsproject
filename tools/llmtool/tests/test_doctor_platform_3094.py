@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -32,6 +32,43 @@ class DoctorPlatformComponentTests(unittest.TestCase):
         self.assertNotIn('verified', serialized)
         self.assertNotIn('certified', serialized)
 
+    @staticmethod
+    def patch_platform(stack, system, machine):
+        stack.enter_context(patch.object(doctor.sys, 'platform', system))
+        stack.enter_context(patch.object(
+            doctor.os, 'uname', return_value=SimpleNamespace(machine=machine),
+            create=True))
+        stack.enter_context(patch.object(doctor.platform, 'machine', return_value=machine))
+
+    def patch_other_checks(self, stack):
+        components = {
+            '_check_runtime': doctor._component('runtime', 'RUNTIME_OK', 'PASS'),
+            '_check_install_mode': doctor._component(
+                'install_mode', 'INSTALL_MODE_SOURCE', 'PASS'),
+            '_check_git': doctor._component('git', 'GIT_AVAILABLE', 'PASS'),
+            '_check_gh': doctor._component('gh', 'GH_CLI_MISSING', 'SKIPPED'),
+            '_check_agent_clis': doctor._component(
+                'agent_clis', 'AGENT_CLIS_ALL_AVAILABLE', 'PASS'),
+            '_check_developer_routes': doctor._component(
+                'developer_routes', 'DEVELOPER_ROUTES_OK', 'PASS'),
+            '_check_dispatch_policy': doctor._component(
+                'dispatch_policy', 'DISPATCH_POLICY_OK', 'PASS'),
+            '_check_provider_probe': doctor._component(
+                'provider_probe', 'PROVIDER_PROBE_NOT_RUN', 'NOT_RUN'),
+            '_check_project_registry': doctor._component(
+                'project_registry', 'PROJECT_REGISTRY_ABSENT', 'SKIPPED'),
+        }
+        for name, component in components.items():
+            stack.enter_context(patch.object(doctor, name, return_value=component))
+
+    def json_report(self, system, machine):
+        with ExitStack() as stack:
+            self.patch_platform(stack, system, machine)
+            self.patch_other_checks(stack)
+            stack.enter_context(patch.object(
+                doctor, 'doctor_output', return_value=('', False, 'ready')))
+            return doctor._doctor_json_report()
+
     def test_macos_is_a_targeted_platform(self):
         self.assert_targeted(self.check('darwin', 'arm64'), 'macOS', 'arm64')
 
@@ -53,38 +90,37 @@ class DoctorPlatformComponentTests(unittest.TestCase):
         self.assertNotIn('certified', json.dumps(result))
 
     def test_json_report_carries_platform_and_counts(self):
-        targeted = self.check('darwin', 'arm64')
-        unsupported = self.check('win32', 'AMD64')
-        passing = [
-            doctor._component('runtime', 'RUNTIME_OK', 'PASS'),
-            targeted,
-            doctor._component('gh', 'GH_CLI_MISSING', 'SKIPPED'),
-        ]
-        with patch.object(doctor, 'doctor_output', return_value=('', False, 'ready')), \
-                patch.object(doctor, 'collect_doctor_components', return_value=passing):
-            text, degraded, overall, any_fail, store_error = doctor._doctor_json_report()
+        targeted = {
+            'name': 'platform',
+            'code': 'PLATFORM_TARGETED',
+            'status': 'PASS',
+            'details': {'os_family': 'macOS', 'architecture': 'arm64'},
+        }
+        text, degraded, overall, any_fail, store_error = self.json_report('darwin', 'arm64')
         payload = json.loads(text)
         by_name = {item['name']: item for item in payload['components']}
+        self.assertEqual(len(payload['components']), 10)
         self.assertEqual(by_name['platform'], targeted)
         self.assertEqual(payload['summary'],
-                         {'pass': 2, 'fail': 0, 'not_run': 0, 'skipped': 1})
+                         {'pass': 7, 'fail': 0, 'not_run': 1, 'skipped': 2})
         self.assertEqual(payload['overall'], 'ready')
         self.assertFalse(degraded)
         self.assertFalse(any_fail)
         self.assertFalse(store_error)
 
-        failing = [
-            doctor._component('runtime', 'RUNTIME_OK', 'PASS'),
-            unsupported,
-        ]
-        with patch.object(doctor, 'doctor_output', return_value=('', False, 'ready')), \
-                patch.object(doctor, 'collect_doctor_components', return_value=failing):
-            text, degraded, overall, any_fail, store_error = doctor._doctor_json_report()
+        unsupported = {
+            'name': 'platform',
+            'code': 'PLATFORM_UNSUPPORTED',
+            'status': 'FAIL',
+            'details': {'os_family': 'Windows', 'architecture': 'AMD64'},
+        }
+        text, degraded, overall, any_fail, store_error = self.json_report('win32', 'AMD64')
         payload = json.loads(text)
         by_name = {item['name']: item for item in payload['components']}
+        self.assertEqual(len(payload['components']), 10)
         self.assertEqual(by_name['platform'], unsupported)
         self.assertEqual(payload['summary'],
-                         {'pass': 1, 'fail': 1, 'not_run': 0, 'skipped': 0})
+                         {'pass': 6, 'fail': 1, 'not_run': 1, 'skipped': 2})
         self.assertEqual(payload['overall'], 'not-ready')
         self.assertFalse(degraded)
         self.assertTrue(any_fail)
@@ -113,24 +149,27 @@ class DoctorPlatformComponentTests(unittest.TestCase):
             config_path.write_text(
                 'providers:\n  default:\n    type: codex-cli\n', encoding='utf-8')
             before = self.tree(base)
-            components = [
-                doctor._component('runtime', 'RUNTIME_OK', 'PASS'),
-                self.check('linux', 'x86_64'),
-            ]
             out = io.StringIO()
             err = io.StringIO()
-            with patch('llmtool.config.Path.home', return_value=user), \
-                    patch('llmtool.config.Path.cwd', return_value=project), \
-                    patch('llmtool.doctor.Path.home', return_value=user), \
-                    patch.dict(os.environ, {'LLMTOOL_HOME': str(state)}, clear=True), \
-                    patch.object(doctor, 'collect_doctor_components',
-                                 return_value=components), \
-                    redirect_stdout(out), redirect_stderr(err):
+            with ExitStack() as stack:
+                stack.enter_context(patch('llmtool.config.Path.home', return_value=user))
+                stack.enter_context(patch('llmtool.config.Path.cwd', return_value=project))
+                stack.enter_context(patch('llmtool.doctor.Path.home', return_value=user))
+                # Pin diagnostics state under the temporary base; never fall
+                # back to the default ~/.local/state/llmtool location.
+                stack.enter_context(patch.dict(
+                    os.environ, {'LLMTOOL_HOME': str(state)}, clear=True))
+                self.patch_platform(stack, 'linux', 'x86_64')
+                self.patch_other_checks(stack)
+                stack.enter_context(redirect_stdout(out))
+                stack.enter_context(redirect_stderr(err))
                 status = cli.main(['doctor', '--json'])
             self.assertEqual((status, err.getvalue()), (0, ''))
             payload = json.loads(out.getvalue())
-            self.assertIn('platform',
-                          {item['name'] for item in payload['components']})
+            by_name = {item['name']: item for item in payload['components']}
+            self.assertEqual(by_name['platform']['code'], 'PLATFORM_TARGETED')
+            self.assertEqual(by_name['platform']['details'],
+                             {'os_family': 'Linux', 'architecture': 'x86_64'})
             self.assertEqual(self.tree(base), before)
             self.assertFalse((base / '.local').exists())
 
