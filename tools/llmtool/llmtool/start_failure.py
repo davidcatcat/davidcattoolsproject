@@ -41,6 +41,54 @@ START_FAILURE_CODES = frozenset((
     'CLAUDE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT',
 ))
 
+# Per-route pre-spawn codes for AGY (developer_routes/agy.py + base.py run_route).
+AGY_START_FAILURE_CODES = frozenset((
+    'AGY_PROFILE_INVALID', 'AGY_ENV_INVALID',
+    'AGY_REQUEST_INVALID', 'AGY_CONFIG_INVALID',
+    'AGY_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT',
+))
+
+# Per-route pre-spawn codes for gw-agent (developer_routes/gw_agent.py + base.py
+# run_route, stored with the DEVELOPER_ prefix by task_submission_cli.py).
+GW_AGENT_START_FAILURE_CODES = frozenset((
+    'DEVELOPER_GW_AGENT_CONFIG_INVALID',
+    'DEVELOPER_GW_AGENT_PROFILE_INVALID',
+    'DEVELOPER_GW_AGENT_REQUEST_INVALID',
+    'DEVELOPER_GW_AGENT_CREDENTIAL_MISSING',
+    'DEVELOPER_GW_AGENT_SESSION_UNAVAILABLE',
+    'DEVELOPER_GW_AGENT_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT',
+    'DEVELOPER_GW_AGENT_TASK_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_UNKNOWN_FIELDS',
+    'DEVELOPER_GW_AGENT_TASK_SCHEMA_VERSION_MISSING',
+    'DEVELOPER_GW_AGENT_TASK_TASK_ID_MISSING',
+    'DEVELOPER_GW_AGENT_TASK_SOURCE_SHA_MISSING',
+    'DEVELOPER_GW_AGENT_TASK_GOAL_MISSING',
+    'DEVELOPER_GW_AGENT_TASK_ACCEPTANCE_MISSING',
+    'DEVELOPER_GW_AGENT_TASK_READ_PATHS_MISSING',
+    'DEVELOPER_GW_AGENT_TASK_WRITE_PATHS_MISSING',
+    'DEVELOPER_GW_AGENT_TASK_EGRESS_BASIS_MISSING',
+    'DEVELOPER_GW_AGENT_TASK_DATA_CLASS_MISSING',
+    'DEVELOPER_GW_AGENT_TASK_BUDGETS_MISSING',
+    'DEVELOPER_GW_AGENT_TASK_SCHEMA_VERSION_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_TASK_ID_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_SOURCE_SHA_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_GOAL_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_ACCEPTANCE_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_READ_PATHS_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_WRITE_PATHS_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_FINDINGS_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_PATHS_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_EGRESS_BASIS_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_DATA_CLASS_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_BUDGETS_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_BUDGET_MAX_TURNS_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_BUDGET_MAX_INPUT_TOKENS_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_BUDGET_MAX_OUTPUT_TOKENS_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_BUDGET_MAX_WALL_SECONDS_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_BUDGET_MAX_TOOL_RESULT_BYTES_INVALID',
+    'DEVELOPER_GW_AGENT_TASK_BUDGET_MAX_SENT_BYTES_INVALID',
+))
+
 # Section 2 "Never a start failure": codes raised after a run (or possibly after
 # one), and the Owner denials. Listed for review and tests; record_checks
 # admits only START_FAILURE_CODES, so any other code is refused as well.
@@ -122,20 +170,20 @@ def _not(check):
     return Verdict(False, check)
 
 
-def record_checks(record):
-    """Section 2 checks 1-5 on the stored record only; returns a Verdict."""
+def _record_checks_for_route(record, *, provider_profile, expected_state, admitted_codes):
+    """Section 2 checks 1-5 on the stored record for one route; returns a Verdict."""
     if type(record) is not dict:
         return _not(1)
     developer = record.get('developer')
-    # Check 1: a Claude CLI developer that ended BLOCKED.
+    # Check 1: the route's own CLI developer record in its pre-spawn failure state.
     if not (type(developer) is dict and
-            developer.get('provider_profile') == 'claude' and
+            developer.get('provider_profile') == provider_profile and
             developer.get('backend_session_semantics') == 'CLI_REPORTED_SESSION_ID' and
-            developer.get('state') == 'BLOCKED'):
+            developer.get('state') == expected_state):
         return _not(1)
     # Check 2: a code raised before the spawn.
     code = developer.get('error_code')
-    if type(code) is not str or code not in START_FAILURE_CODES:
+    if type(code) is not str or code not in admitted_codes:
         return _not(2)
     # Check 3: no result, progress or diagnosis.
     changed_files_empty = ('changed_files' not in developer or
@@ -167,6 +215,36 @@ def record_checks(record):
     if not _nothing_later_started(record):
         return _not(5)
     return _START_FAILURE
+
+
+def record_checks(record):
+    """Section 2 checks 1-5 on the stored record only (Claude route); returns a Verdict."""
+    return _record_checks_for_route(
+        record,
+        provider_profile='claude',
+        expected_state='BLOCKED',
+        admitted_codes=START_FAILURE_CODES,
+    )
+
+
+def agy_record_checks(record):
+    """Section 2 checks 1-5 on the stored record for an AGY developer; returns a Verdict."""
+    return _record_checks_for_route(
+        record,
+        provider_profile='agy',
+        expected_state='BLOCKED',
+        admitted_codes=AGY_START_FAILURE_CODES,
+    )
+
+
+def gw_agent_record_checks(record):
+    """Section 2 checks 1-5 on the stored record for a gw-agent developer; returns a Verdict."""
+    return _record_checks_for_route(
+        record,
+        provider_profile='gw-agent',
+        expected_state='DEVELOPER_UNAVAILABLE',
+        admitted_codes=GW_AGENT_START_FAILURE_CODES,
+    )
 
 
 def _developer_end_event(item):
@@ -326,15 +404,9 @@ def retry_checks(record):
     return _quota_retry_checks(record)
 
 
-def classify(record, d6_unchanged):
-    """Section 2 checks 1-6 for ``task retry-start``; returns a Verdict.
-
-    Checks 1-5 are retry_checks. ``d6_unchanged(source_sha, write_paths=...)``
-    is the caller's live D6 probe (task_submission_cli._d6_unchanged_probe).
-    Only an exact True passes check 6; False, any other value or a raised
-    exception does not.
-    """
-    verdict = retry_checks(record)
+def _classify_with_checks(record, d6_unchanged, checks_fn):
+    """Run checks 1-5 via ``checks_fn`` and then check 6 via ``d6_unchanged``."""
+    verdict = checks_fn(record)
     if not verdict.start_failure:
         return verdict
     developer = record['developer']
@@ -346,6 +418,27 @@ def classify(record, d6_unchanged):
     if unchanged is not True:
         return _not(6)
     return _START_FAILURE
+
+
+def classify(record, d6_unchanged):
+    """Section 2 checks 1-6 for ``task retry-start``; returns a Verdict.
+
+    Checks 1-5 are retry_checks. ``d6_unchanged(source_sha, write_paths=...)``
+    is the caller's live D6 probe (task_submission_cli._d6_unchanged_probe).
+    Only an exact True passes check 6; False, any other value or a raised
+    exception does not.
+    """
+    return _classify_with_checks(record, d6_unchanged, retry_checks)
+
+
+def agy_classify(record, d6_unchanged):
+    """Section 2 checks 1-6 for an AGY developer record; returns a Verdict."""
+    return _classify_with_checks(record, d6_unchanged, agy_record_checks)
+
+
+def gw_agent_classify(record, d6_unchanged):
+    """Section 2 checks 1-6 for a gw-agent developer record; returns a Verdict."""
+    return _classify_with_checks(record, d6_unchanged, gw_agent_record_checks)
 
 
 def canonical(value):
