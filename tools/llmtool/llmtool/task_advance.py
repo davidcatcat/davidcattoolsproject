@@ -9218,7 +9218,14 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     fresh_record = store.get(task_id)
                 except Exception:
                     fresh_record = None
-                summary = _remote_test_receipt_summary(fresh_record, d6['result_head'])
+                # #3560 slice S1 (R3): a hosted attempt that could not be confirmed
+                # as started or stayed pending writes no receipt, so any receipt
+                # on the head is older. This attempt's result reports its own
+                # outcome, never that older receipt.
+                hosted_unavailable = (hosted and code in
+                                      selfdev_test_backend.HOSTED_UNAVAILABLE_CODES)
+                summary = (None if hosted_unavailable else
+                           _remote_test_receipt_summary(fresh_record, d6['result_head']))
                 if summary is not None:
                     result['remote_test'] = summary
                     if number is not None:
@@ -9242,7 +9249,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             codes, result, review_unknown_next = _remote_test_busy_stop_result(
                                 task_id, number, d6['result_head'],
                                 busy_count, setting['ec2_busy_limit'])
-                elif (code in selfdev_test_backend.HOSTED_UNAVAILABLE_CODES and
+                elif (hosted_unavailable and
                         _remote_test_hosted_unavailable_count(fresh_record, d6) >=
                         selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT):
                     # #3560 slice S1 (R3): the second hosted could-not-start or

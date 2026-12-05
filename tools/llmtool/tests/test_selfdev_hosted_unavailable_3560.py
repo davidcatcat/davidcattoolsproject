@@ -408,6 +408,51 @@ class HostedUnavailableTests(unittest.TestCase):
                     task_advance._pre_review_action(unstamped, _d6(), pr, {}, HEAD),
                     'RUN_REMOTE_TEST')
 
+    def test_timeout_receipt_then_hosted_unavailable_results_name_ec2_switch(self):
+        # Review finding F1 (repair 2): an older exact-head TIMEOUT receipt must not
+        # stand in for a later hosted could-not-start or pending attempt's result.
+        receipt = _receipt('TIMEOUT', actions={'run_id': 5},
+                           started_at='2026-12-06T10:00:00Z', ended_at='2026-12-06T10:30:00Z')
+
+        def unavailable(code, at):
+            return dict(_outcome(code), at=at)
+
+        for first, second in (('HOSTED_PENDING', 'HOSTED_DISPATCH_UNCONFIRMED'),
+                              ('HOSTED_DISPATCH_UNCONFIRMED', 'HOSTED_PENDING')):
+            with self.subTest(first=first, second=second), \
+                    tempfile.TemporaryDirectory() as tmp:
+                cfg = _write_config(tmp, 'github-hosted')
+                store = _FakeStore(_base_record(remote_test_receipts=[receipt]))
+                calls = []
+
+                # The timeout is rerun once; that hosted attempt could not start.
+                res1 = _run_advance(store, config_path=cfg, remote_test=_recording_run(
+                    calls, unavailable(first, '2026-12-06T11:00:00Z')))
+                self.assertEqual(res1['step'], 'RUN_REMOTE_TEST')
+                self.assertEqual(res1['codes'], [first])
+                self.assertEqual(res1['result']['backend'], 'github-hosted')
+                self.assertNotIn('remote_test', res1['result'])
+                self.assert_no_instruction(res1)
+
+                # The second such attempt reports itself, not the older receipt,
+                # and names the explicit switch back to EC2.
+                res2 = _run_advance(store, config_path=cfg, remote_test=_recording_run(
+                    calls, unavailable(second, '2026-12-06T11:10:00Z')))
+                self.assertEqual(res2['step'], 'RUN_REMOTE_TEST')
+                self.assertEqual(res2['codes'], [second])
+                self.assertEqual(res2['result']['backend'], 'github-hosted')
+                self.assertNotIn('remote_test', res2['result'])
+                self.assert_ec2_instruction(res2, cfg)
+
+                # Then advance waits instead of running again for the older timeout.
+                res3 = _run_advance(store, config_path=cfg)
+                self.assertEqual(res3['step'], 'WAITING_OWNER')
+                self.assertEqual(res3['codes'],
+                                 [task_advance.REMOTE_TEST_HOSTED_UNAVAILABLE, 'OWNER_NOTICE'])
+                self.assert_ec2_instruction(res3, cfg)
+                self.assertEqual(calls, [True, True])
+                self.assertEqual(selfdev_test_backend.read_backend(cfg), 'github-hosted')
+
     def test_ec2_selected_after_hosted_wait_runs_ec2_without_waiting(self):
         # After the explicit switch back to EC2, stored hosted attempts do not hold the Task.
         with tempfile.TemporaryDirectory() as tmp:
