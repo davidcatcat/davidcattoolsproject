@@ -10,7 +10,7 @@ import shutil
 import threading
 from argparse import Namespace
 
-from . import review_result, run_budget, sensitive_paths, task_completion, worker_availability, worker_dispatch
+from . import review_classify, review_result, run_budget, sensitive_paths, task_completion, worker_availability, worker_dispatch
 from .errors import LLMToolError
 from .task_store import REVIEW_DISPUTE_DEFERRABLE, REVIEW_DISPUTE_SEVERITIES, _json_bytes, new_id
 
@@ -1015,6 +1015,8 @@ def _policy():
 # mark); Low and Advisory findings are not blocking. Plain bullets are not used,
 # because a verdict also lists met acceptance items as bullets.
 _NON_BLOCKING_FINDING = re.compile(r'^Finding: F[0-9]+ \[(?:Low|Advisory)\]')
+# #2680 P1-4l: the review_classify kinds of a review verdict claim.
+_VERDICT_CLAIM_KINDS = (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)
 
 
 def _blocking_finding_lines(text):
@@ -1043,18 +1045,27 @@ def _no_code_finding(task, packet):
     Mirrors task advance (REVIEW_NO_CODE_FINDING): only a COMPLETED review claim
     for this PR, head and version carries a reliable count, and a FAIL with zero
     finding lines leaves a Developer nothing to repair, so the PM decides.
+
+    #2680 P1-4l: the claim kind and version, and the packet's review version,
+    come from review_classify. Only a ``formal`` or ``security`` claim counts
+    (a ``ruling`` claim never did); a claim review_classify answers ``unknown``
+    for (kind or version) is skipped and changes nothing for the other claims,
+    and a packet whose version is ``unknown`` matches no claim.
     """
     if packet.get('findings_count') != 0 or type(packet.get('findings_count')) is not int:
+        return False
+    version = review_classify.classify_repair_packet_version(packet)
+    if version == review_classify.UNKNOWN:
         return False
     claims = task.get('review_dispatch_claim')
     claims = [claims] if type(claims) is dict else claims
     if type(claims) is not list:
         return False
-    return any(type(claim) is dict and 'purpose' not in claim and
+    return any(review_classify.classify_item_kind(claim) in _VERDICT_CLAIM_KINDS and
+               review_classify.classify_item_version(claim) == version and
                claim.get('state') == 'COMPLETED' and
                claim.get('pr') == packet.get('pr') and
-               claim.get('head_sha') == packet.get('failed_head') and
-               claim.get('version') == packet.get('version')
+               claim.get('head_sha') == packet.get('failed_head')
                for claim in claims)
 
 
@@ -1293,15 +1304,21 @@ def _stale_retry_head_claim(store, attempts, pr_number, head, version):
     None unless the head holds exactly one live claim in this family, it is
     DISPATCHED, its version is an int older than ``version``, and its repair
     Task is read and ended without a change. Nothing here writes.
+
+    #2680 P1-4l: the claim version comes from review_classify
+    (``classify_item_version``). A claim it answers ``unknown`` for is skipped
+    by itself: it is not a live claim here, so it neither is returned nor stops
+    a separate recognised claim of the head from being returned.
     """
     live = [claim for claim in attempts
-            if type(claim) is dict and claim.get('pr') == pr_number and
+            if review_classify.classify_item_version(claim) != review_classify.UNKNOWN and
+            claim.get('pr') == pr_number and
             claim.get('head_sha') == head and
             claim.get('state') in _LIVE_CLAIM_STATES]
     if len(live) != 1 or live[0].get('state') != 'DISPATCHED':
         return None
-    claim_version = live[0].get('version')
-    if type(claim_version) is not int or type(version) is not int or claim_version >= version:
+    claim_version = review_classify.classify_item_version(live[0])
+    if type(version) is not int or claim_version >= version:
         return None
     if not _repair_retry_admitted(store, live[0]):
         return None
@@ -1367,19 +1384,28 @@ def _claim_bound_packet(task, claim, newer_body, *, executor_task, pr_number, gi
     changed finding set never runs under the claim's diagnosis. Any doubt
     refuses REPAIR_HEAD_ALREADY_CLAIMED, the head's former state; nothing here
     writes.
+
+    #2680 P1-4l: the claim version comes from review_classify
+    (``classify_item_version``) and the packet's review version from
+    ``classify_repair_packet_version``. A claim whose version is ``unknown``
+    refuses before any comment is read; a packet version that is ``unknown``
+    or differs refuses.
     """
+    claim_version = review_classify.classify_item_version(claim)
+    if claim_version == review_classify.UNKNOWN:
+        _refuse('REPAIR_HEAD_ALREADY_CLAIMED')
     old_body = []
     try:
         packet, _event = _failed_event(
             task, executor_task=executor_task, pr_number=pr_number,
-            github_get=github_get, body_holder=old_body, version=claim.get('version'))
+            github_get=github_get, body_holder=old_body, version=claim_version)
     except LLMToolError:
         _refuse('REPAIR_HEAD_ALREADY_CLAIMED')
     digest = hashlib.sha256(json.dumps(
         packet, ensure_ascii=True, sort_keys=True,
         separators=(',', ':')).encode('utf-8')).hexdigest()
     if (packet.get('failed_head') != claim.get('head_sha') or
-            packet.get('version') != claim.get('version') or
+            review_classify.classify_repair_packet_version(packet) != claim_version or
             packet.get('verdict_comment_id') != claim.get('comment_id') or
             digest != claim.get('packet_sha256') or not old_body):
         _refuse('REPAIR_HEAD_ALREADY_CLAIMED')

@@ -49,6 +49,10 @@ folding, no stripping. The derived event outcomes ``REVIEW_PASS``,
 for every verdict category), and ``is_listed_word(word, place)`` is True exactly
 for the words section 3 lists for the place, ruling words included.
 
+``classify_repair_packet_version(packet)`` returns the review version (an int
+from 1 to 9999) that a review repair packet names, or ``'unknown'``. A packet
+is not a claim item and carries no kind.
+
 ``classify_stored_verdict(item)`` returns the category of a claim item's stored
 ``review_result['verdict']``: at ``stored_formal_result`` for a ``formal`` or
 ``security`` item and at ``stored_ruling_result`` for a ``ruling`` item. An
@@ -209,6 +213,25 @@ def classify_item_version(item):
     if classify_item_kind(item) == UNKNOWN:
         return UNKNOWN
     version = item.get('version')
+    if _is_int(version) and 1 <= version <= _MAX_VERSION:
+        return version
+    return UNKNOWN
+
+
+def classify_repair_packet_version(packet):
+    """Return the review version (1..9999) a review repair packet names, else 'unknown'.
+
+    #2680 P1-4l: a review repair packet (``review_repair._failed_event``) is
+    not a claim item and carries no kind; its ``version`` is the version of
+    the failed review claim it was built from. A non-dict packet, a missing,
+    bool or non-int ``version``, or one outside 1..9999 (a test-failure packet
+    carries 0) gives 'unknown'. Readers that bind a packet to a claim compare
+    this value with ``classify_item_version`` of the claim, and an 'unknown'
+    on either side never matches.
+    """
+    if not isinstance(packet, dict):
+        return UNKNOWN
+    version = packet.get('version')
     if _is_int(version) and 1 <= version <= _MAX_VERSION:
         return version
     return UNKNOWN
