@@ -1,13 +1,16 @@
-"""CLI handlers for the read-only ``project list`` and ``project register``.
+"""CLI handlers for ``project list`` and ``project register``.
 
 For ``list``, the registry and each project's trust bytes come only from
 ``project_files_read``; the rows come only from
 ``project_listing.list_projects``.  This module formats those rows and
 performs no parsing, schema check, write, prompt or network access.
 
-``project register`` supports only ``--plan``, which delegates to
-``project_register_plan``; ``--apply`` refuses
-``PROJECT_OPERATION_UNSUPPORTED``.
+``project register`` has two non-interactive forms.  ``--plan --config``
+delegates to ``project_register_plan`` and writes nothing.  The apply form
+``--apply --config <file> --plan-digest <hex>`` rebuilds the plan from the
+current inputs and commits it through ``project_register_commit``, passing
+the given digest as the explicit confirmation.  Neither form prompts or
+needs a terminal.
 """
 
 from __future__ import annotations
@@ -43,15 +46,18 @@ def add_project_parser(subparsers):
     listing.add_argument(
         "--json", action="store_true", help="output version-1 JSON")
     register = actions.add_parser(
-        "register", help="Plan a project registration (read-only)")
+        "register", help="Plan or apply a project registration")
     register.add_argument("key", nargs="?", help="project key")
     mode = register.add_mutually_exclusive_group()
     mode.add_argument(
         "--plan", action="store_true", help="print the plan; write nothing")
     mode.add_argument(
-        "--apply", action="store_true", help="not supported")
+        "--apply", action="store_true",
+        help="apply the plan confirmed by --plan-digest")
     register.add_argument("--config", help="explicit trust values file")
-    register.add_argument("--plan-digest", help="not supported")
+    register.add_argument(
+        "--plan-digest",
+        help="digest of the plan confirmed by --apply")
     return parser
 
 
@@ -134,36 +140,70 @@ def _refusal(error):
     return 1
 
 
+def _usage_error():
+    print("llmtool: invalid command or options; use --help", file=sys.stderr)
+    return 2
+
+
 def run_project_register(args, *, home=None, **seams):
-    """Run ``project register``; only the read-only ``--plan`` form exists.
+    """Run ``project register``; the plan and apply forms never prompt.
 
-    ``home`` and ``seams`` are keyword arguments for tests; they are passed on
-    to ``project_register_plan.build_register_plan``.  The command never
-    prompts and writes nothing.
+    ``home`` and ``seams`` are keyword arguments for tests; they are the
+    inputs both the plan and the commit step receive.  ``--plan --config``
+    builds and prints the plan.  ``--apply --config --plan-digest`` builds
+    the plan from the current inputs and commits it through
+    ``project_register_commit.commit_register_plan``, passing the supplied
+    digest as the confirmed digest.
+
+    The apply form has exactly three results: a refusal before the registry
+    is replaced (exit 1, one fixed code), registered with its directory sync
+    confirmed (exit 0), and registered with durability UNKNOWN (exit 0, no
+    retry, rollback or deletion).
     """
+    if args.plan:
+        if args.config is None or args.plan_digest is not None:
+            return _usage_error()
+        # Imported here so that ``project list`` does not load the observers.
+        from . import project_register_plan
+
+        if home is None:
+            home = os.path.expanduser("~")
+        try:
+            plan = project_register_plan.build_register_plan(
+                args.key, args.config, home=home, **seams)
+        except (TrustError, ProjectKeyError, ProjectRootStatError,
+                ProjectGitHubUserError) as error:
+            return _refusal(error)
+        print(plan.text)
+        return 0
+
     if args.apply:
-        return _refusal(TrustError(PROJECT_OPERATION_UNSUPPORTED))
-    if not args.plan:
-        # The interactive form is not built; it never prompts (contract 3.4).
-        return _refusal(TrustError(PROJECT_INPUT_REQUIRED))
-    if args.config is None or args.plan_digest is not None:
-        print("llmtool: invalid command or options; use --help",
-              file=sys.stderr)
-        return 2
+        if args.config is None or args.plan_digest is None:
+            return _usage_error()
+        from . import project_register_commit, project_register_plan
 
-    # Imported here so that ``project list`` does not load the observers.
-    from . import project_register_plan
+        if home is None:
+            home = os.path.expanduser("~")
+        try:
+            plan = project_register_plan.build_register_plan(
+                args.key, args.config, home=home, **seams)
+            commit = project_register_commit.commit_register_plan(
+                plan, args.plan_digest, args.config, home=home, **seams)
+        except (TrustError, ProjectKeyError, ProjectRootStatError,
+                ProjectGitHubUserError) as error:
+            return _refusal(error)
+        if commit.durability == project_register_commit.DURABILITY_CONFIRMED:
+            print("project " + commit.project_id + " registered")
+        else:
+            print("project " + commit.project_id +
+                  " registered; durability could not be confirmed")
+        return 0
 
-    if home is None:
-        home = os.path.expanduser("~")
-    try:
-        plan = project_register_plan.build_register_plan(
-            args.key, args.config, home=home, **seams)
-    except (TrustError, ProjectKeyError, ProjectRootStatError,
-            ProjectGitHubUserError) as error:
-        return _refusal(error)
-    print(plan.text)
-    return 0
+    if args.config is not None or args.plan_digest is not None:
+        # Any combination other than the two forms above (contract 3.5).
+        return _usage_error()
+    # The interactive form is not built; it never prompts (contract 3.4).
+    return _refusal(TrustError(PROJECT_INPUT_REQUIRED))
 
 
 __all__ = ["PROJECT_INPUT_REQUIRED", "PROJECT_OPERATION_UNSUPPORTED",

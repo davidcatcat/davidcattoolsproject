@@ -1111,20 +1111,21 @@ class IdentityRefusalTests(RegisterPlanBase):
 
 
 class UsageTests(RegisterPlanBase):
-    def test_apply_is_unsupported_whatever_else_is_given(self):
+    def test_apply_needs_both_a_config_and_a_digest(self):
         self.write_config()
         before = _snapshot(self.home)
         for argv in (("demo", "--apply"),
                      ("--apply",),
-                     ("demo", "--apply", "--config", str(self.config_path),
-                      "--plan-digest", "0" * 64)):
+                     ("demo", "--apply", "--config", str(self.config_path)),
+                     ("demo", "--apply", "--plan-digest", "0" * 64)):
             with self.subTest(argv=argv):
                 code, out, err = self.plan(*argv,
                                            permission_probes=ALL_PASS)
-                self.assertEqual(code, 1)
+                self.assertEqual(code, 2)
                 self.assertEqual(out, "")
                 self.assertEqual(
-                    err, "llmtool: PROJECT_OPERATION_UNSUPPORTED\n")
+                    err,
+                    "llmtool: invalid command or options; use --help\n")
         self.assertEqual(self.calls, [])
         self.assertEqual(_snapshot(self.home), before)
 
@@ -1172,15 +1173,17 @@ class RegisterCommandProcessTests(RegisterPlanBase):
             timeout=20, check=False,
         )
 
-    def test_apply_refuses_unsupported_through_the_real_entry_point(self):
+    def test_apply_refuses_a_bad_config_without_a_terminal(self):
         # Warm any platform housekeeping so the measured run is judged alone.
         self.run_cli("project", "register", "--help")
         before = _snapshot(self.home)
-        result = self.run_cli("project", "register", "demo", "--apply")
+        result = self.run_cli(
+            "project", "register", "demo", "--apply",
+            "--config", str(self.home / "absent.json"),
+            "--plan-digest", "0" * 64)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, b"")
-        self.assertEqual(
-            result.stderr, b"llmtool: PROJECT_OPERATION_UNSUPPORTED\n")
+        self.assertEqual(result.stderr, b"llmtool: PLAN_CONFIG_INVALID\n")
         self.assertEqual(_snapshot(self.home), before)
 
     def test_plan_and_apply_together_exit_2_through_the_entry_point(self):
