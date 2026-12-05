@@ -251,6 +251,19 @@ def classify_repair_packet_version(packet):
     return UNKNOWN
 
 
+def is_zero_version_repair_packet(packet):
+    """Return True when a review repair packet carries exact int version 0.
+
+    Test-failure repair packets (CI, completion-test and remote-test) carry
+    ``version: 0`` and ``verdict_comment_id: 0`` rather than a review version
+    in 1..9999. Non-dict packets and bool ``False`` return False.
+    """
+    if not isinstance(packet, dict):
+        return False
+    version = packet.get('version')
+    return _is_int(version) and version == 0
+
+
 def _listed_category(word, place):
     """The section 3 category of an exactly listed word at a place, else 'unknown'."""
     if type(place) is not str or type(word) is not str:
