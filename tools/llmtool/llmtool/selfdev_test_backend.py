@@ -13,9 +13,11 @@ import stat
 from .errors import LLMToolError
 
 __all__ = (
+    'ALLOWED_KEYS',
     'BACKEND_EC2',
     'BACKEND_GITHUB_HOSTED',
     'DEFAULT_BACKEND',
+    'DEFAULT_EC2_BUSY_LIMIT',
     'KNOWN_BACKENDS',
     'MAX_CONFIG_BYTES',
     'SELFDEV_TEST_BACKEND_INVALID',
@@ -23,12 +25,16 @@ __all__ = (
     'default_config_path',
     'is_hosted_backend',
     'read_backend',
+    'read_setting',
+    'switch_to_hosted_instruction',
 )
 
 BACKEND_EC2 = 'ec2'
 BACKEND_GITHUB_HOSTED = 'github-hosted'
 DEFAULT_BACKEND = BACKEND_EC2
+DEFAULT_EC2_BUSY_LIMIT = 3
 KNOWN_BACKENDS = frozenset((BACKEND_EC2, BACKEND_GITHUB_HOSTED))
+ALLOWED_KEYS = frozenset(('backend', 'ec2_busy_limit'))
 
 MAX_CONFIG_BYTES = 4096
 SELFDEV_TEST_BACKEND_INVALID = 'SELFDEV_TEST_BACKEND_INVALID'
@@ -52,6 +58,15 @@ def default_config_path():
 def is_hosted_backend(backend):
     """Return True when ``backend`` selects the GitHub-hosted runner."""
     return type(backend) is str and backend == BACKEND_GITHUB_HOSTED
+
+
+def switch_to_hosted_instruction(config_path=None):
+    """Return the user instruction for explicitly selecting the hosted backend."""
+    path = default_config_path() if config_path is None else Path(config_path)
+    return (
+        f'To switch exact-head tests to the GitHub-hosted backend, set '
+        f'{{"backend": "{BACKEND_GITHUB_HOSTED}"}} in {path} and run task advance again.'
+    )
 
 
 def _reject_constant(_token):
@@ -100,10 +115,14 @@ def _read_bounded_regular_file(path):
         os.close(fd)
 
 
-def read_backend(config_path=None):
-    """Return the configured backend or default EC2; refuse invalid settings.
+def read_setting(config_path=None):
+    """Return the validated setting dict or raise SelfdevTestBackendError.
 
-    For any input, returns a member of ``KNOWN_BACKENDS`` or raises
+    Single entry validation step for ``selfdev-test-backend.json``. Returns
+    ``{'backend': <str>, 'ec2_busy_limit': <int >= 1>}`` using
+    ``DEFAULT_BACKEND`` (EC2) when the file is absent and
+    ``DEFAULT_EC2_BUSY_LIMIT`` (3) when the file is absent or omits
+    ``ec2_busy_limit``. For any other input, raises
     :class:`SelfdevTestBackendError` with code ``SELFDEV_TEST_BACKEND_INVALID``.
     No other exception leaves this function.
     """
@@ -111,20 +130,42 @@ def read_backend(config_path=None):
         path = default_config_path() if config_path is None else Path(config_path)
         raw = _read_bounded_regular_file(path)
         if raw is None:
-            return DEFAULT_BACKEND
+            return {
+                'backend': DEFAULT_BACKEND,
+                'ec2_busy_limit': DEFAULT_EC2_BUSY_LIMIT,
+            }
         text = raw.decode('utf-8', 'strict')
         doc = json.loads(
             text,
             object_pairs_hook=_unique_object_pairs,
             parse_constant=_reject_constant,
         )
-        if type(doc) is not dict or set(doc) != {'backend'}:
+        if type(doc) is not dict or 'backend' not in doc or not (set(doc) <= ALLOWED_KEYS):
             raise SelfdevTestBackendError()
         backend = doc['backend']
         if type(backend) is not str or backend not in KNOWN_BACKENDS:
             raise SelfdevTestBackendError()
-        return backend
+        if 'ec2_busy_limit' in doc:
+            busy_limit = doc['ec2_busy_limit']
+            if type(busy_limit) is not int or busy_limit < 1:
+                raise SelfdevTestBackendError()
+        else:
+            busy_limit = DEFAULT_EC2_BUSY_LIMIT
+        return {
+            'backend': backend,
+            'ec2_busy_limit': busy_limit,
+        }
     except SelfdevTestBackendError:
         raise
     except Exception:
         raise SelfdevTestBackendError() from None
+
+
+def read_backend(config_path=None):
+    """Return the configured backend or default EC2; refuse invalid settings.
+
+    For any input, returns a member of ``KNOWN_BACKENDS`` or raises
+    :class:`SelfdevTestBackendError` with code ``SELFDEV_TEST_BACKEND_INVALID``.
+    No other exception leaves this function.
+    """
+    return read_setting(config_path)['backend']

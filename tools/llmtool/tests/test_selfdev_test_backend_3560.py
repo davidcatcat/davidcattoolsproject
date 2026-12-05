@@ -171,6 +171,11 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
             backend = selfdev_test_backend.read_backend(missing_file)
             self.assertEqual(backend, selfdev_test_backend.BACKEND_EC2)
             self.assertFalse(selfdev_test_backend.is_hosted_backend(backend))
+            setting = selfdev_test_backend.read_setting(missing_file)
+            self.assertEqual(setting, {
+                'backend': selfdev_test_backend.BACKEND_EC2,
+                'ec2_busy_limit': selfdev_test_backend.DEFAULT_EC2_BUSY_LIMIT,
+            })
 
     def test_valid_backends_are_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -184,6 +189,67 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
                     got = selfdev_test_backend.read_backend(path)
                     self.assertEqual(got, value)
                     self.assertIs(selfdev_test_backend.is_hosted_backend(got), expected_hosted)
+                    setting = selfdev_test_backend.read_setting(path)
+                    self.assertEqual(setting, {
+                        'backend': value,
+                        'ec2_busy_limit': selfdev_test_backend.DEFAULT_EC2_BUSY_LIMIT,
+                    })
+
+    def test_valid_ec2_busy_limit_table(self):
+        # Issue #3560 slice S1: missing key uses documented default; positive ints are accepted.
+        cases = [
+            ('missing_key', {'backend': 'ec2'}, selfdev_test_backend.DEFAULT_EC2_BUSY_LIMIT),
+            ('limit_one', {'backend': 'ec2', 'ec2_busy_limit': 1}, 1),
+            ('limit_five', {'backend': 'github-hosted', 'ec2_busy_limit': 5}, 5),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, payload, expected_limit in cases:
+                with self.subTest(case=name):
+                    path = Path(tmp) / f'{name}.json'
+                    path.write_text(json.dumps(payload), encoding='utf-8')
+                    setting = selfdev_test_backend.read_setting(path)
+                    self.assertEqual(setting['backend'], payload['backend'])
+                    self.assertEqual(setting['ec2_busy_limit'], expected_limit)
+
+    def test_invalid_ec2_busy_limit_table_refuses_with_fixed_code(self):
+        # Issue #3560 slice S1: null, wrong type, boolean, zero and negative refuse.
+        cases = [
+            ('null_value', '{"backend": "ec2", "ec2_busy_limit": null}'),
+            ('wrong_type_str', '{"backend": "ec2", "ec2_busy_limit": "3"}'),
+            ('wrong_type_float', '{"backend": "ec2", "ec2_busy_limit": 2.5}'),
+            ('wrong_type_list', '{"backend": "ec2", "ec2_busy_limit": [3]}'),
+            ('wrong_type_dict', '{"backend": "ec2", "ec2_busy_limit": {"n": 3}}'),
+            ('boolean_true', '{"backend": "ec2", "ec2_busy_limit": true}'),
+            ('boolean_false', '{"backend": "ec2", "ec2_busy_limit": false}'),
+            ('zero', '{"backend": "ec2", "ec2_busy_limit": 0}'),
+            ('negative_one', '{"backend": "ec2", "ec2_busy_limit": -1}'),
+            ('negative_large', '{"backend": "ec2", "ec2_busy_limit": -42}'),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, raw_text in cases:
+                with self.subTest(case=name):
+                    path = Path(tmp) / f'{name}.json'
+                    path.write_text(raw_text, encoding='utf-8')
+                    with self.assertRaises(selfdev_test_backend.SelfdevTestBackendError) as ctx:
+                        selfdev_test_backend.read_setting(path)
+                    self.assertEqual(
+                        ctx.exception.code,
+                        selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID,
+                    )
+
+                    store = _FakeStore(_base_record())
+                    with patch.object(
+                        task_submission_cli,
+                        'run_task_remote_test',
+                        side_effect=AssertionError('no test may start on invalid setting'),
+                    ):
+                        result = _run_advance(store, config_path=path)
+
+                    self.assertEqual(result['step'], 'REFUSED')
+                    self.assertEqual(
+                        result['codes'],
+                        [selfdev_test_backend.SELFDEV_TEST_BACKEND_INVALID],
+                    )
 
     def test_invalid_inputs_refuse_with_fixed_code_and_start_no_test(self):
         oversized = '{"backend":"' + ('a' * (selfdev_test_backend.MAX_CONFIG_BYTES + 64)) + '"}'
