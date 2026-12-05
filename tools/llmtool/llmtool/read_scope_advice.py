@@ -10,6 +10,7 @@ records it on the Task with the PM's optional reason.
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import subprocess
@@ -911,6 +912,245 @@ def size_items(provider, root, read_paths, write_paths, *, limits=None):
     return items
 
 
+# --- #3548: input-format advice for a spec that adds a test file ------------
+
+INPUT_FORMAT_MODULE = 'INPUT_FORMAT_MODULE'
+INPUT_FORMAT_DOC = 'INPUT_FORMAT_DOC'
+# Stable aliases for callers that read the kinds under a longer name.
+INPUT_FORMAT_IMPORT = INPUT_FORMAT_MODULE
+INPUT_FORMAT_DOCUMENT = INPUT_FORMAT_DOC
+INPUT_FORMAT_MODULE_NOTE = (
+    'imported by an existing test of the module under test; it defines that test input format')
+INPUT_FORMAT_DOC_NOTE = (
+    'design document under docs that names the module under test')
+_LLMTOOL_PACKAGE = 'tools/llmtool/llmtool/'
+
+
+def _path_words(name):
+    """Lower-case word parts of a module or test stem, without digits."""
+    return [part for part in re.split(r'[^A-Za-z0-9]+', name.lower())
+            if part and not part.isdigit()]
+
+
+def _llmtool_module_path(parts):
+    """The repository path of an imported ``llmtool`` module, or None."""
+    parts = list(parts)
+    if len(parts) < 2 or parts[0] != 'llmtool':
+        return None
+    if any(part in ('', '.', '..') for part in parts):
+        return None
+    return _LLMTOOL_PACKAGE + '/'.join(parts[1:]) + '.py'
+
+
+def _tracked_llmtool_modules(tracked):
+    """Tracked production modules in the llmtool package."""
+    return [path for path in tracked
+            if type(path) is str and path.startswith(_LLMTOOL_PACKAGE) and
+            path.endswith('.py') and '/tests/' not in path]
+
+
+def _new_test_paths(write_paths, tracked, entries, legacy):
+    """Written test paths that are not files at the recorded commit."""
+    return [path for path in sorted(write_paths)
+            if path not in tracked and path.endswith('.py') and
+            _is_test_path(entries, path, legacy=legacy)]
+
+
+def _stem_module_matches(test_path, modules):
+    """(first word position, word count, path) for modules named by a test file.
+
+    A module matches when every word of its stem is a word of the test stem.
+    The first position lets a module named first in a test file (the usual
+    ``test_<module>_<feature>.py`` shape) win over a later word.
+    """
+    stem = test_path.rsplit('/', 1)[-1][:-3]
+    if stem.startswith('test_'):
+        stem = stem[len('test_'):]
+    words = _path_words(stem)
+    word_set = set(words)
+    if not word_set:
+        return []
+    matches = []
+    for path in modules:
+        module_words = _path_words(path.rsplit('/', 1)[-1][:-3])
+        if module_words and set(module_words) <= word_set:
+            start = min(words.index(word) for word in module_words if word in word_set)
+            matches.append((start, len(set(module_words)), path))
+    return matches
+
+
+def _doc_patterns(module_path):
+    """git grep -E patterns for docs that name the module."""
+    stem = module_path.rsplit('/', 1)[-1][:-3]
+    patterns = list(reference_patterns(module_path))
+    bare = '(^|[^A-Za-z0-9_])' + _ere(stem) + _WORD_END
+    if bare not in patterns:
+        patterns.append(bare)
+    return patterns
+
+
+def _grep_paths(run, root, commit, patterns, paths, deadline, budget):
+    """Files in paths whose content matches the patterns; [] on any failure."""
+    if not paths or budget['greps'] >= MAX_PRECISE_GREPS:
+        return []
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return []
+    argv = ['git', '-C', str(root), 'grep', '-l', '-E']
+    for pattern in patterns:
+        argv += ['-e', pattern]
+    argv += [commit, '--', *paths]
+    budget['greps'] += 1
+    try:
+        result = run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                     timeout=min(PRECISE_CALL_TIMEOUT_SECONDS, remaining), check=False)
+    except Exception:
+        return []
+    if getattr(result, 'returncode', 2) not in (0, 1):
+        return []
+    found = []
+    for line in (result.stdout or '').splitlines():
+        path = line[len(commit) + 1:] if line.startswith(commit + ':') else line
+        if path and path not in found:
+            found.append(path)
+    return found
+
+
+def _source_at(run, root, commit, path, deadline):
+    """The file's source at commit, or None on any failure."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        result = run(['git', '-C', str(root), 'show', '%s:%s' % (commit, path)],
+                     stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                     timeout=min(PRECISE_CALL_TIMEOUT_SECONDS, remaining), check=False)
+    except Exception:
+        return None
+    if getattr(result, 'returncode', 2) != 0:
+        return None
+    return result.stdout or ''
+
+
+def _imported_llmtool_modules(source, tracked):
+    """Tracked llmtool modules imported by one source, in first-seen order."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []
+    found = []
+
+    def add(parts):
+        path = _llmtool_module_path(parts)
+        if (path is not None and len(path) <= MAX_PATH_CHARS and path in tracked and
+                path.startswith(_LLMTOOL_PACKAGE) and path not in found):
+            found.append(path)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == 'llmtool' or alias.name.startswith('llmtool.'):
+                    add(alias.name.split('.'))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level or not node.module:
+                continue
+            if node.module != 'llmtool' and not node.module.startswith('llmtool.'):
+                continue
+            parts = node.module.split('.')
+            add(parts)
+            for alias in node.names:
+                if alias.name != '*':
+                    add(parts + alias.name.split('.'))
+    return found
+
+
+def _input_format_items(*, root, read_paths, write_paths, texts=None, commit='HEAD', runner=None):
+    entries = _profile_entries(None)
+    if entries is None:
+        return []
+    read = {path.strip('/') for path in read_paths or [] if type(path) is str}
+    write = {path.strip('/') for path in write_paths or [] if type(path) is str}
+    tracked = git_tracked_files(root, commit)
+    tracked_set = set(tracked)
+    legacy = _entries_are_default(entries)
+    new_tests = _new_test_paths(write, tracked_set, entries, legacy)
+    if not new_tests:
+        return []
+    modules = _tracked_llmtool_modules(tracked)
+    module_set = set(modules)
+    text_candidates = named_paths(texts)
+    resolved, _ambiguous = resolve_named_paths(texts, tracked)
+    text_modules = []
+    for path in text_candidates + resolved:
+        if path in module_set and path not in text_modules:
+            text_modules.append(path)
+    write_modules = [path for path in sorted(write) if path in module_set]
+    selected = []
+    for test in new_tests:
+        matches = _stem_module_matches(test, modules)
+        if matches:
+            for allowed in (set(text_modules), set(write_modules) | read):
+                preferred = [match for match in matches if match[2] in allowed]
+                if preferred:
+                    matches = preferred
+                    break
+            matches.sort(key=lambda match: (match[0], -match[1], match[2]))
+            first = matches[0][0]
+            at_first = [match for match in matches if match[0] == first]
+            longest = max(match[1] for match in at_first)
+            picked = [match[2] for match in at_first if match[1] == longest]
+        else:
+            picked = text_modules or write_modules
+        for path in picked:
+            if path not in selected:
+                selected.append(path)
+    if not selected:
+        return []
+    run = runner or subprocess.run
+    deadline = time.monotonic() + PRECISE_SEARCH_MAX_SECONDS
+    budget = {'greps': 0}
+    test_paths = _test_search_paths(entries)
+    module_items, doc_items = [], []
+    for module_path in selected:
+        tests = _grep_paths(run, root, commit, reference_patterns(module_path),
+                            test_paths, deadline, budget)
+        tests = sorted(test for test in tests
+                       if _is_test_path(entries, test, legacy=legacy))
+        for test in tests[:MAX_TESTS_PER_PATH]:
+            source = _source_at(run, root, commit, test, deadline)
+            if source is None:
+                continue
+            for imported in _imported_llmtool_modules(source, tracked_set):
+                if imported in read or imported in write:
+                    continue
+                if not any(value['path'] == imported for value in module_items):
+                    module_items.append(item(INPUT_FORMAT_MODULE, imported,
+                                             INPUT_FORMAT_MODULE_NOTE))
+        for doc in _grep_paths(run, root, commit, _doc_patterns(module_path),
+                              ['docs'], deadline, budget):
+            if (doc.startswith('docs/') and doc.endswith('.md') and
+                    len(doc) <= MAX_PATH_CHARS and doc not in read and doc not in write and
+                    not any(value['path'] == doc for value in doc_items)):
+                doc_items.append(item(INPUT_FORMAT_DOC, doc, INPUT_FORMAT_DOC_NOTE))
+    return (sorted(module_items, key=lambda value: value['path']) +
+            sorted(doc_items, key=lambda value: value['path']))
+
+
+def input_format_items(*, root, read_paths, write_paths, texts=None, commit='HEAD', runner=None):
+    """#3548: input-format files for a spec whose write adds a test file.
+
+    For a new test file in write, the advice names the llmtool modules that an
+    existing test of the module under test imports and the docs that name that
+    module, when they are in neither read nor write. It is advice only and never
+    raises: a failed lookup returns no new items.
+    """
+    try:
+        return _input_format_items(root=root, read_paths=read_paths, write_paths=write_paths,
+                                   texts=texts, commit=commit, runner=runner)
+    except Exception:
+        return []
+
+
 # --- #3349: the same advice items for a spec, before it is delegated --------
 
 def spec_advice_items(*, root, read_paths, write_paths, texts, provider=None, commit='HEAD'):
@@ -935,6 +1175,8 @@ def spec_advice_items(*, root, read_paths, write_paths, texts, provider=None, co
     add(lambda: companion_items(read_paths=read, write_paths=write))
     add(lambda: referencing_tests(root=root, commit=commit, read_paths=read,
                                   write_paths=write, texts=texts))
+    add(lambda: input_format_items(root=root, read_paths=read, write_paths=write,
+                                   texts=texts, commit=commit))
     add(lambda: route_path_items(provider, read + write))
     add(lambda: shell_items(provider, texts))
     add(lambda: size_items(provider, root, read, write))

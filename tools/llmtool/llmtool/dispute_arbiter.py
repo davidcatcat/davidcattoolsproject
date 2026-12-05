@@ -9,7 +9,7 @@ import secrets
 import stat
 import subprocess
 
-from . import review_transcript, role_config, task_completion
+from . import review_classify, review_transcript, role_config, task_completion
 from .errors import LLMToolError
 from .review_repair import dispute_refuse
 
@@ -352,6 +352,11 @@ def collect_claude_ruling(store, task, entry, claim, *, run=subprocess.run,
 
     Returns a fixed refusal/pending code (str), or the COMPLETED claim (dict)
     after its one compare-and-update.
+
+    #2680: the claim's kind and version come only from review_classify. A
+    claim it does not answer ``ruling`` for, or whose version it answers
+    ``unknown`` for, is refused here before any account, session, transcript
+    or store access; the stored claim item is matched the same way.
     """
     from . import task_submission_cli
 
@@ -360,11 +365,13 @@ def collect_claude_ruling(store, task, entry, claim, *, run=subprocess.run,
     ac = entry.get('arbiter_claim')
     dispute = claim.get('dispute')
     reviewer_task = claim.get('reviewer_task')
-    version = claim.get('version')
+    kind = review_classify.classify_item_kind(claim)
+    version = review_classify.classify_item_version(claim)
     session_id = claim.get('native_session_id')
-    if (type(ac) is not dict or set(ac) != {'reviewer_task', 'version'} or
-            reviewer_task != ac.get('reviewer_task') or version != ac.get('version') or
-            claim.get('purpose') != 'dispute_ruling' or
+    if (kind != review_classify.KIND_RULING or
+            version == review_classify.UNKNOWN or
+            type(ac) is not dict or
+            ac != {'reviewer_task': reviewer_task, 'version': version} or
             claim.get('reviewer') != 'claude-reviewer' or
             claim.get('state') != 'DISPATCHED' or
             type(reviewer_task) is not str or
@@ -496,8 +503,10 @@ def collect_claude_ruling(store, task, entry, claim, *, run=subprocess.run,
               list(raw_claims) if type(raw_claims) is list else [])
     claim_idx = next((
         i for i, item in enumerate(claims)
-        if type(item) is dict and item.get('purpose') == 'dispute_ruling' and
-        item.get('reviewer_task') == reviewer_task and item.get('version') == version
+        if type(item) is dict and
+        review_classify.classify_item_kind(item) == review_classify.KIND_RULING and
+        item.get('reviewer_task') == reviewer_task and
+        review_classify.classify_item_version(item) == version
     ), None)
     disputes = list(task.get('review_disputes') or [])
     entry_idx = next((

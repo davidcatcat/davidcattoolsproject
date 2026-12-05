@@ -10,6 +10,42 @@ from llmtool import sensitive_paths
 
 GRANT_PATH = 'tools/llmtool/workflow-grants.json'
 
+# The committed rule file: Owner-approved CI option A of Issue #2787.
+CI_ISSUE = 2787
+CI_OWNER_RECORD = ('https://github.com/davidcatcat/davidcattoolsproject/'
+                   'issues/2787#issuecomment-7428044628')
+CI_PATHS = ('.github/workflows/llmtool-linux-ci.yml',
+            '.github/workflows/llmtool-mac-ci.yml')
+OTHER_WORKFLOW_PATHS = (
+    '.github/workflows/ci.yml',
+    '.github/workflows/llmtool-windows-ci.yml',
+    '.github/workflows/release.yml',
+)
+PREFIX_SHARING_PATHS = (
+    '.github/workflows/llmtool-linux-ci.yml/extra',
+    '.github/workflows/llmtool-linux-ci.yml.bak',
+    '.github/workflows/llmtool-linux-ci.yml.yml',
+    '.github/workflows/llmtool-linux-ci.yaml',
+    '.github/workflows/llmtool-linux-ci2.yml',
+    '.github/workflows/llmtool-linux.yml',
+    '.github/workflows/llmtool-linux',
+    '.github/workflows/llmtool-mac-ci.yml/extra',
+    '.github/workflows/llmtool-mac-ci.yml.bak',
+    '.github/workflows/llmtool-mac-ci-extra.yml',
+    '.github/workflows/llmtool-mac.yml',
+    '.github/workflows/LLMTOOL-linux-ci.yml',
+    '.github/workflows',
+    '.github',
+)
+
+
+def _repository_git(repository, *arguments):
+    """Run a read-only Git query in the real repository that holds this test."""
+    return subprocess.run(
+        ['git', '-C', str(repository), *arguments],
+        check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=grant.GIT_TIMEOUT_SECONDS)
+
 
 class WorkflowGrantTests(unittest.TestCase):
     ISSUE = 2281
@@ -82,9 +118,86 @@ class WorkflowGrantTests(unittest.TestCase):
             mode=mode,
             root=self.root)
 
-    def test_real_rule_file_starts_empty(self):
+    def test_real_rule_file_grants_only_issue_2787_ci_workflows(self):
         rule = json.loads(grant._grant_list_path().read_text(encoding='utf-8'))
-        self.assertEqual(rule, {'schema_version': 1, 'grants': []})
+        self.assertEqual(rule, {
+            'schema_version': 1,
+            'grants': [
+                {'issue': CI_ISSUE, 'owner_record_url': CI_OWNER_RECORD,
+                 'mode': mode, 'paths': list(CI_PATHS)}
+                for mode in ('read', 'write')
+            ],
+        })
+
+    def test_real_rule_file_passes_verifier_format_checks(self):
+        parsed = grant._parse_grants(grant._grant_list_path().read_bytes())
+        self.assertEqual(
+            {(item.issue, item.mode, item.paths) for item in parsed},
+            {(CI_ISSUE, mode, CI_PATHS) for mode in ('read', 'write')})
+
+    def _assert_ci_grant_answers(self, base_commit, root):
+        def decide(issue, path, mode):
+            return grant.evaluate_workflow_grant(
+                base_commit=base_commit, issue=issue, path=path, mode=mode,
+                root=root)
+
+        for mode in ('read', 'write'):
+            for path in CI_PATHS:
+                with self.subTest(granted=(mode, path)):
+                    decision = decide(CI_ISSUE, path, mode)
+                    self.assertTrue(decision.allowed)
+                    self.assertIs(decision.code, grant.WorkflowGrantCode.GRANTED)
+        refused = []
+        for mode in ('read', 'write'):
+            for path in CI_PATHS:
+                for issue in (CI_ISSUE - 1, CI_ISSUE + 1, 2281, 1):
+                    refused.append(('other issue', issue, path, mode))
+            for path in OTHER_WORKFLOW_PATHS:
+                refused.append(('other workflow', CI_ISSUE, path, mode))
+            for path in PREFIX_SHARING_PATHS:
+                refused.append(('shared prefix', CI_ISSUE, path, mode))
+        for label, issue, path, mode in refused:
+            with self.subTest(case=label, issue=issue, path=path, mode=mode):
+                decision = decide(issue, path, mode)
+                self.assertFalse(decision.allowed)
+                self.assertIsNot(decision.code, grant.WorkflowGrantCode.GRANTED)
+
+    def test_committed_rule_file_grants_issue_2787_ci_workflows(self):
+        # The rule file under test is the committed blob at the real HEAD of
+        # the repository that holds this test, not the working-tree file and
+        # not a temporary copy. Nothing in the verifier is patched: it reads
+        # that blob from the real Git object store at the real HEAD commit and
+        # runs its base-commit check, parsing, format validation, symlink
+        # check against the real repository root and matching unchanged. An
+        # uncommitted working-tree edit therefore cannot make this test pass.
+        repository = grant._repository_root()
+        self.assertEqual(grant._grant_list_path(), repository / GRANT_PATH)
+        if not (repository / '.git').exists():
+            self.skipTest('repository checkout has no Git metadata')
+        head = _repository_git(repository, 'rev-parse', '--verify',
+                               'HEAD^{commit}').stdout.decode('ascii').strip()
+        committed = _repository_git(
+            repository, 'cat-file', 'blob', f'{head}:{GRANT_PATH}').stdout
+        self.assertEqual(json.loads(committed.decode('utf-8')), {
+            'schema_version': 1,
+            'grants': [
+                {'issue': CI_ISSUE, 'owner_record_url': CI_OWNER_RECORD,
+                 'mode': mode, 'paths': list(CI_PATHS)}
+                for mode in ('read', 'write')
+            ],
+        })
+        self.assertEqual(
+            {(item.issue, item.mode, item.paths)
+             for item in grant._parse_grants(committed)},
+            {(CI_ISSUE, mode, CI_PATHS) for mode in ('read', 'write')})
+        # The verifier itself reads the same committed blob at HEAD.
+        self.assertEqual(grant._source_bytes(repository, head), committed)
+        # root=None makes the verifier use the real repository root.
+        self._assert_ci_grant_answers(head, None)
+
+    def test_rule_file_content_grants_issue_2787_ci_workflows(self):
+        commit = self._commit_raw(grant._grant_list_path().read_bytes())
+        self._assert_ci_grant_answers(commit, self.root)
 
     def test_real_rule_file_is_an_exact_sensitive_path(self):
         self.assertTrue(

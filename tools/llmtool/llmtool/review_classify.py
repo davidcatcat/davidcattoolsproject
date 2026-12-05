@@ -55,6 +55,20 @@ for the words section 3 lists for the place, ruling words included.
 item of unknown kind or a ``review_result`` that is not exactly a dict gives
 ``'unknown'``.
 
+``classify_held_verdict(item, field, place)`` returns the category of the
+verdict word a claim item holds in ``field`` (``review_result`` or
+``comment_result``, ``HELD_RESULT_FIELDS``), read at the ``place`` the caller
+names rather than the place the item's kind chooses. An item of unknown kind,
+another field, a held value that is not a dict (a dict subclass is read, as
+``classify_item_kind`` reads the item) and a word not listed for the place give
+``'unknown'``.
+
+``classify_version_space(item)`` returns ``'formal'`` for a version from 1 to
+90 and ``'security'`` for 91 to 9999 (section 3), for the version
+``classify_item_version`` returns, and ``'unknown'`` where it returns
+``'unknown'``. It reads the version, not the kind: a ruling item has a version
+space too.
+
 Differences from ``review_result.review_kind`` (the difference list; the test
 module test_review_classify_2680 asserts both values side by side for each).
 ``review_result.review_kind`` returns ``None`` where this module returns
@@ -266,6 +280,43 @@ def classify_stored_verdict(item):
     place = (PLACE_STORED_RULING_RESULT if kind == KIND_RULING
              else PLACE_STORED_FORMAL_RESULT)
     return _listed_category(result.get('verdict'), place)
+
+
+HELD_RESULT_FIELDS = ('review_result', 'comment_result')
+
+
+def classify_held_verdict(item, field, place):
+    """Return the category of the verdict word held in ``item[field]``, read at place.
+
+    ``field`` is one of ``HELD_RESULT_FIELDS``. The caller names the section 3
+    place (``classify_stored_verdict`` instead chooses it from the item's
+    kind). An item of unknown kind, another field, a held value that is
+    missing or not a dict (a dict subclass is read), and a word not listed for
+    place give 'unknown'. The word follows the exact-match rule of
+    classify_verdict_word.
+    """
+    if classify_item_kind(item) == UNKNOWN:
+        return UNKNOWN
+    if type(field) is not str or field not in HELD_RESULT_FIELDS:
+        return UNKNOWN
+    held = item.get(field)
+    if not isinstance(held, dict):
+        return UNKNOWN
+    return _listed_category(held.get('verdict'), place)
+
+
+def classify_version_space(item):
+    """Return 'formal' (versions 1..90), 'security' (91..9999) or 'unknown'.
+
+    The version is the one classify_item_version returns, so an item of
+    unknown kind or with a version it does not return gives 'unknown'. The
+    space is not the item's kind: a ruling item has a version space, and a
+    ``review_kind`` 'formal' item may sit in the security space.
+    """
+    version = classify_item_version(item)
+    if version == UNKNOWN:
+        return UNKNOWN
+    return KIND_FORMAL if version < _FIRST_SECURITY_VERSION else KIND_SECURITY
 
 
 def is_listed_word(word, place):

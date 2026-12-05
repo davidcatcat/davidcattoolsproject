@@ -476,6 +476,7 @@ class CiTestShardsTests(unittest.TestCase):
             "tools/safe-git/**",
             "tools/api-agent-gateway/**",
             "tools/ai-loop/**",
+            "tools/treeguard/**",
             "AGENTS.md",
             "CLAUDE.md",
             ".claude/skills/**",

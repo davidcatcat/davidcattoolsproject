@@ -263,10 +263,13 @@ MIGRATED = frozenset((
     # chat_tui_events
     # chat_tui_status
     # dispute_arbiter
+    ('dispute_arbiter', 'collect_claude_ruling'),
     # repair_policy
     # review_dispatch
     # review_repair
     # review_result
+    ('review_result', '_comment_result_text'),
+    ('review_result', 'diagnosis_review_body'),
     # review_transcript
     ('review_transcript', 'claim_usage'),
     ('review_transcript', 'truncated_fail_repost'),
