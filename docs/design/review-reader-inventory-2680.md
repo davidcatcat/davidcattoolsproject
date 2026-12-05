@@ -152,11 +152,12 @@ Mark: fail-closed, NOT fail-closed (also listed in section 7), intentional
 | `_preflight` | Kind argument: F needs version 1 to 90, S needs 91 to 9999 | none | Any other kind refuses (`REVIEW_VERSION_RANGE_INVALID`) | fail-closed |
 | `dispatch_review` | F only. Another `kind` refuses (`REVIEW_KIND_UNSUPPORTED`). For a stored claim with the same PR, head and version: a ruling claim refuses (`REVIEW_DISPATCH_VERSION_USED`); another executor or kind refuses (`REVIEW_DISPATCH_CLAIM_MISMATCH`) | Reads the stored `review_result.review_text` of a COMPLETED claim and replays it; the word is passed to `_review_return` | Refuses on mismatch; a CLAIMED claim becomes UNKNOWN; other states are returned as stored | fail-closed |
 | `_refuse_version_used` | Ruling claims (any `purpose` key) hold the version for the whole PR; other claims count for the same executor and `review_kind(claim) == kind` | none | A claim of kind X is not counted (skips). The function always refuses | fail-closed |
-| `_replays_bound_verdict` | Any claim without a `purpose` key and any kind | Any word (only needs a stored `review_result` dict) | Treats it as a replay; it can only replay or refuse, never create a claim | NOT fail-closed (kind and word blind), replay only |
-| `_review_return` | The claim passed in | Passes the stored word through; `BLOCKED` with empty text and a screen refusal both give `BLOCKED` plus `REVIEW_TEXT_WITHHELD` | An unrecognised word is passed through; the store validated it when written | NOT fail-closed (pass-through) |
+| `_replays_bound_verdict` | Classified by `review_classify`: a COMPLETED claim that `classify_item_kind` answers `formal` or `security` for, at the version `classify_item_version` returns; a `ruling` claim is skipped | The stored `review_result.verdict` classified by `classify_stored_verdict`: `PASS`, `FIX`, `FAIL`, `BLOCKED` all count (replay eligibility, not PASS eligibility) | A claim `review_classify` answers `unknown` for (kind, version, or stored word, including a missing, empty or non-dict result) is skipped by itself and does not change the answer from the other claims; with no counting claim the test gate applies | migrated |
+| `_review_return` | Classified by `review_classify`: the claim passed in (the replayed COMPLETED claim, or the fresh claim with its stored result) | The stored `review_result.verdict` classified by `classify_stored_verdict` and returned as that category; `BLOCKED` with empty text and a screen refusal both give `BLOCKED` plus `REVIEW_TEXT_WITHHELD` | A claim or stored word `review_classify` answers `unknown` for gives `BLOCKED` plus `REVIEW_TEXT_WITHHELD` with no text, so nothing is posted | migrated |
 | `_claim_reviewer_key` | Any claim | Reads the marker actor in the stored text | Returns `None` | fail-closed |
 | `_comment_verdict_version`, `_find_posted_verdict` | Comments of the posting login for one claim | Marker type `review_verdict` (any status text); status line `PASS`, `FIX`, `FAIL`, `BLOCKED` for the version | A comment that does not parse is ignored (skips); a differing body of the same version is a conflict | fail-closed |
-| `_match_posted`, `_receipt_identity` | `purpose` equal to `dispute_ruling` goes to the ruling path; every other claim goes to the verdict path | Ruling: `UPHELD`, `WITHDRAWN`. Verdict: as above | A claim with another `purpose` value is treated as formal | NOT fail-closed |
+| `_match_posted` | Classified by `review_classify`: a claim `classify_item_kind` answers `ruling` for goes to the ruling path (its dispute identity); `formal` or `security` goes to the verdict path at the version `classify_item_version` returns | Ruling: `UPHELD`, `WITHDRAWN`. Verdict: as above | A claim `review_classify` answers `unknown` for (kind or version) matches nothing and is reported as a conflict, so it is never already posted and nothing is posted | migrated |
+| `_receipt_identity` | `purpose` equal to `dispute_ruling` goes to the ruling path; every other claim goes to the verdict path | Ruling: `UPHELD`, `WITHDRAWN`. Verdict: as above | A claim with another `purpose` value is treated as formal | NOT fail-closed |
 | `_find_posted_ruling` | Ruling comments | `Ruling:` header `UPHELD`, `WITHDRAWN`; marker type `dispute_ruling` | Other comments are ignored; a malformed ruling is a conflict or duplicate | fail-closed |
 | `dispatch_arbiter` | Reads every claim of the PR for its int version; re-reads claims whose `purpose` equals `dispute_ruling` | Writes `RULING` or `BLOCKED` | A missing claim refuses (`DISPUTE_RULING_CLAIM_INVALID`) | fail-closed |
 
@@ -498,15 +499,12 @@ in section 12.
 | `chat_tui_status` | `_formal_claim` | 4.7 `chat_tui_status._formal_claim` |
 | `chat_tui_status` | `_repairing` | 4.7 `chat_tui_status._repairing` |
 | `repair_policy_lineage` | `review_fail_count` | 4.6 `repair_policy_lineage.review_fail_count` |
-| `review_dispatch` | `_match_posted` | 4.2 `_match_posted`, `_receipt_identity` |
 | `review_dispatch` | `_parse_agy_review` | 4.2 `_parse_agy_review` (the test finds the read of the key `verdict` into `status`) |
 | `review_dispatch` | `_parse_codex_review_inner` | 4.2 `_parse_codex_review_inner`, `_parse_codex_review` |
 | `review_dispatch` | `_preflight` | 4.2 `_preflight` |
 | `review_dispatch` | `_receipt_identity` | 4.2 `_match_posted`, `_receipt_identity` |
 | `review_dispatch` | `_refusal_receipt_path` | none (section 6 lists the refusal receipt helpers as carrying the claim without a kind or word decision; the test finds the read of the claim `version`) |
 | `review_dispatch` | `_refuse_version_used` | 4.2 `_refuse_version_used` |
-| `review_dispatch` | `_replays_bound_verdict` | 4.2 `_replays_bound_verdict` |
-| `review_dispatch` | `_review_return` | 4.2 `_review_return` |
 | `review_dispatch` | `dispatch_arbiter` | 4.2 `dispatch_arbiter` |
 | `review_dispatch` | `dispatch_review` | 4.2 `dispatch_review` |
 | `review_dispatch` | `mark_refusal_rerun` | none (section 6 lists it as carrying the claim; the test finds the read of the claim `version`) |
