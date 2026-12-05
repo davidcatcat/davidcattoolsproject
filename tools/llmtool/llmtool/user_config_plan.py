@@ -352,7 +352,7 @@ def _plan_worker_policy(config_dir, input_config):
     template_bytes = _serialize_json(template_doc)
     try:
         worker_dispatch._parse_policy(template_bytes, patterns)
-    except (ValueError, UnicodeError, TypeError):
+    except (ValueError, UnicodeError, TypeError, RecursionError):
         raise UserConfigPlanError(WORKER_POLICY_INVALID) from None
 
     current_bytes = _read_existing_file(config_dir, WORKER_POLICY_FILENAME)
@@ -371,7 +371,7 @@ def _plan_worker_policy(config_dir, input_config):
     # Validate the existing policy file as well (fail closed on malformed).
     try:
         worker_dispatch._parse_policy(current_bytes, patterns)
-    except (ValueError, UnicodeError, TypeError):
+    except (ValueError, UnicodeError, TypeError, RecursionError):
         raise UserConfigPlanError(WORKER_POLICY_INVALID) from None
 
     digest = hashlib.sha256(current_bytes).hexdigest()

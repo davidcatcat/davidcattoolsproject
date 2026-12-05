@@ -608,6 +608,47 @@ class UserConfigPlanTests(unittest.TestCase):
         )
         self.assertNotEqual(base.plan_digest, changed.plan_digest)
 
+    def test_digest_changes_when_only_existing_routes_bytes_change(self):
+        self._write_input_config(default_effort="medium")
+        cfg_dir = self._ensure_config_dir()
+        routes_path = cfg_dir / DEVELOPER_ROUTES_FILENAME
+        existing_doc = {
+            "schema_version": 1,
+            "routes": {"agy": _agy_route(default_effort="low")},
+        }
+        self._write_private_json(routes_path, existing_doc)
+        first = build_user_config_plan(
+            str(self.config_path), env={}, home=str(self.home)
+        )
+
+        compact_bytes = (
+            json.dumps(existing_doc, sort_keys=True, separators=(",", ":"))
+            + "\n"
+        ).encode("utf-8")
+        routes_path.write_bytes(compact_bytes)
+        routes_path.chmod(0o600)
+        second = build_user_config_plan(
+            str(self.config_path), env={}, home=str(self.home)
+        )
+
+        self.assertEqual(first.config_dir, second.config_dir)
+        self.assertEqual(first.files[0], second.files[0])
+        self.assertEqual(first.files[1].status, STATUS_UPDATE)
+        self.assertEqual(second.files[1].status, STATUS_UPDATE)
+        self.assertNotEqual(
+            first.files[1].current_bytes, second.files[1].current_bytes
+        )
+        self.assertNotEqual(
+            first.files[1].current_sha256, second.files[1].current_sha256
+        )
+        self.assertEqual(
+            first.files[1].planned_bytes, second.files[1].planned_bytes
+        )
+        self.assertEqual(
+            first.files[1].planned_sha256, second.files[1].planned_sha256
+        )
+        self.assertNotEqual(first.plan_digest, second.plan_digest)
+
     def test_digest_changes_when_developer_routes_name_changes(self):
         raw = self._write_input_config()
         base = build_user_config_plan(
@@ -766,6 +807,23 @@ class UserConfigPlanTests(unittest.TestCase):
                 str(self.config_path), env={}, home=str(self.home)
             )
         self.assertEqual(raised_routes.exception.code, ROUTE_CONFIG_INVALID)
+
+    def test_refuses_deeply_nested_existing_worker_policy(self):
+        self._write_input_config()
+        cfg_dir = self._ensure_config_dir()
+        bad_policy = cfg_dir / WORKER_POLICY_FILENAME
+        nested = b"[" * 4000 + b"0" + b"]" * 4000
+        bad_policy.write_bytes(nested)
+        bad_policy.chmod(0o600)
+
+        before = _snapshot(self.home)
+        with self.assertRaises(UserConfigPlanError) as raised:
+            build_user_config_plan(
+                str(self.config_path), env={}, home=str(self.home)
+            )
+        self.assertEqual(raised.exception.code, WORKER_POLICY_INVALID)
+        self.assertEqual(str(raised.exception), WORKER_POLICY_INVALID)
+        self.assertEqual(_snapshot(self.home), before)
 
     def test_refuses_file_changed_during_read(self):
         self._write_input_config()
