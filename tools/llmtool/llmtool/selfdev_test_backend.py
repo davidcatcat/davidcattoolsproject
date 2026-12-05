@@ -18,14 +18,18 @@ __all__ = (
     'BACKEND_GITHUB_HOSTED',
     'DEFAULT_BACKEND',
     'DEFAULT_EC2_BUSY_LIMIT',
+    'HOSTED_UNAVAILABLE_CODES',
+    'HOSTED_UNAVAILABLE_LIMIT',
     'KNOWN_BACKENDS',
     'MAX_CONFIG_BYTES',
     'SELFDEV_TEST_BACKEND_INVALID',
     'SelfdevTestBackendError',
+    'attempt_backend',
     'default_config_path',
     'is_hosted_backend',
     'read_backend',
     'read_setting',
+    'switch_to_ec2_instruction',
     'switch_to_hosted_instruction',
 )
 
@@ -35,6 +39,11 @@ DEFAULT_BACKEND = BACKEND_EC2
 DEFAULT_EC2_BUSY_LIMIT = 3
 KNOWN_BACKENDS = frozenset((BACKEND_EC2, BACKEND_GITHUB_HOSTED))
 ALLOWED_KEYS = frozenset(('backend', 'ec2_busy_limit'))
+# #3560 slice S1 (R3): hosted outcomes meaning the run could not be confirmed as
+# started or stayed pending. Like an unreachable EC2 runner, the first one is
+# rerun on the same commit and the second waits with an Owner notice.
+HOSTED_UNAVAILABLE_CODES = frozenset(('HOSTED_DISPATCH_UNCONFIRMED', 'HOSTED_PENDING'))
+HOSTED_UNAVAILABLE_LIMIT = 2
 
 MAX_CONFIG_BYTES = 4096
 SELFDEV_TEST_BACKEND_INVALID = 'SELFDEV_TEST_BACKEND_INVALID'
@@ -67,6 +76,42 @@ def switch_to_hosted_instruction(config_path=None):
         f'To switch exact-head tests to the GitHub-hosted backend, set '
         f'{{"backend": "{BACKEND_GITHUB_HOSTED}"}} in {path} and run task advance again.'
     )
+
+
+def switch_to_ec2_instruction(config_path=None):
+    """Return the user instruction for explicitly selecting the EC2 backend."""
+    path = default_config_path() if config_path is None else Path(config_path)
+    return (
+        f'To switch exact-head tests to the EC2 backend, set '
+        f'{{"backend": "{BACKEND_EC2}"}} in {path} and run task advance again.'
+    )
+
+
+def attempt_backend(attempt):
+    """Name the backend that ran one recorded exact-head test attempt.
+
+    ``attempt`` is a remote-test receipt or outcome. An explicit known
+    ``backend`` value is used as is. Otherwise the attempt is GitHub-hosted only
+    when it carries a hosted mark: a receipt ``actions`` block with a positive
+    integer ``run_id`` (the same rule the PR comment uses) or an outcome code
+    starting with ``HOSTED_``. Anything else, including every attempt recorded
+    before backends were named, is reported as EC2. This only names the
+    backend; it never decides whether a receipt or outcome is valid.
+    """
+    if type(attempt) is not dict:
+        return BACKEND_EC2
+    named = attempt.get('backend')
+    if type(named) is str and named in KNOWN_BACKENDS:
+        return named
+    actions = attempt.get('actions')
+    if type(actions) is dict:
+        run_id = actions.get('run_id')
+        if type(run_id) is int and run_id > 0:
+            return BACKEND_GITHUB_HOSTED
+    code = attempt.get('code')
+    if type(code) is str and code.startswith('HOSTED_'):
+        return BACKEND_GITHUB_HOSTED
+    return BACKEND_EC2
 
 
 def _reject_constant(_token):
