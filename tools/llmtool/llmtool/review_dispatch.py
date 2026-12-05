@@ -346,10 +346,14 @@ def _formal_reviewer_order():
 def _mapped_reviewer(task, family, *, store=None):
     """#1019: the eligible Reviewer policy.json maps to this Developer route.
 
-    None when the route has no mapping or its Reviewer is same-family or not
-    allowed (or quota-blocked); the caller then makes its normal implicit
-    selection. agy-reviewer is explicit-only, so a mapping never selects it.
+    None for Claude-authored Tasks (which are never routed by author-route
+    mapping), or when the route has no mapping or its Reviewer is same-family
+    or not allowed (or quota-blocked); the caller then makes its normal
+    implicit selection. agy-reviewer is explicit-only, so a mapping never
+    selects it.
     """
+    if family == 'claude':
+        return None
     developer = task.get('developer')
     # A stored record may still carry a retired worker id (#1502 WP-E).
     route = worker_dispatch.stored_worker_id(developer.get('provider_profile'))
