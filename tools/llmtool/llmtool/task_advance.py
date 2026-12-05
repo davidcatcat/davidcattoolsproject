@@ -5388,10 +5388,80 @@ def _remote_test_busy_stop_result(task_id, number, head, busy_count, busy_limit)
             'head': head,
             'busy_count': busy_count,
             'busy_limit': busy_limit,
+            # #3560 slice S1 (R3): a busy stop counts only EC2 attempts.
+            'backend': selfdev_test_backend.BACKEND_EC2,
             'instruction': instruction,
         },
         instruction,
     )
+
+
+# #3560 slice S1 (R3): the GitHub-hosted run could not be confirmed as started or
+# stayed pending; the wait names the explicit switch back to EC2.
+_HOSTED_UNAVAILABLE_STATUS = 'HOSTED_UNAVAILABLE'
+REMOTE_TEST_HOSTED_UNAVAILABLE = 'REMOTE_TEST_HOSTED_UNAVAILABLE'
+
+
+def _remote_test_hosted_unavailable_count(record, d6):
+    """Count trailing consecutive exact-head hosted could-not-start/pending outcomes.
+
+    Only the latest attempts count: an unknown, untrusted, timed-out or any
+    other outcome on the head ends the run, so it never leads to the wait.
+    """
+    head = d6.get('result_head') if type(d6) is dict else None
+    completion = record.get('completion') if type(record) is dict else None
+    executor_task = completion.get('executor_task_id') if type(completion) is dict else None
+    if type(head) is not str or type(executor_task) is not str:
+        return 0
+    outcomes = record.get('remote_test_outcomes', [])
+    if type(outcomes) is not list:
+        return 0
+    count = 0
+    for outcome in reversed(outcomes):
+        if (type(outcome) is not dict or
+                outcome.get('executor_task') != executor_task or
+                outcome.get('sha') != head):
+            continue
+        if (outcome.get('result') == 'UNAVAILABLE' and
+                outcome.get('code') in selfdev_test_backend.HOSTED_UNAVAILABLE_CODES):
+            count += 1
+            continue
+        break
+    return count
+
+
+def _names_attempt_backend(selected_backend, attempt_backend):
+    """True when a reported attempt result names its backend.
+
+    #3560 slice S1 (R3): on the default EC2 path the result keeps the keys it
+    had, so the backend is named when the GitHub-hosted backend is selected or
+    the attempt itself ran on it.
+    """
+    return (selfdev_test_backend.is_hosted_backend(selected_backend) or
+            selfdev_test_backend.is_hosted_backend(attempt_backend))
+
+
+def _waiting_attempt_backend(record, d6, remote_status, status_receipt):
+    """Name the backend of the attempt a TIMEOUT or UNREACHABLE wait is about."""
+    if status_receipt is not None:
+        return selfdev_test_backend.attempt_backend(status_receipt)
+    head = d6.get('result_head') if type(d6) is dict else None
+    completion = record.get('completion') if type(record) is dict else None
+    executor_task = completion.get('executor_task_id') if type(completion) is dict else None
+    outcomes = record.get('remote_test_outcomes', []) if type(record) is dict else []
+    if type(outcomes) is not list:
+        outcomes = []
+    for outcome in reversed(outcomes):
+        if (type(outcome) is not dict or type(head) is not str or
+                outcome.get('executor_task') != executor_task or
+                outcome.get('sha') != head):
+            continue
+        if remote_status == 'TIMEOUT' and outcome.get('result') == 'TIMEOUT':
+            return selfdev_test_backend.attempt_backend(outcome)
+        if (remote_status == 'UNREACHABLE' and outcome.get('result') == 'UNAVAILABLE' and
+                outcome.get('code') in _UNREACHABLE_OUTCOME_CODES):
+            return selfdev_test_backend.attempt_backend(outcome)
+    return selfdev_test_backend.BACKEND_EC2
 
 
 def _remote_test_unreachable_count(record, d6):
@@ -5849,19 +5919,37 @@ _EC2_DERIVED_STEPS = frozenset((
     REMOTE_TEST_BUSY_LIMIT))
 
 
-def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=None):
-    """Codes and result for a repeated timeout or unreachable-runner wait."""
-    reason = ('REMOTE_TEST_UNREACHABLE' if remote_status == 'UNREACHABLE'
-              else 'REMOTE_TEST_TIMEOUT')
+def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=None,
+                                attempt_backend=None):
+    """Codes and result for a repeated timeout, unreachable or hosted-unavailable wait.
+
+    backend is the selected backend (EC2 when None). attempt_backend names the
+    backend that ran the attempts the wait is about (EC2 when None); #3560
+    slice S1 (R3) puts it in the owner notice and the result whenever
+    _names_attempt_backend says so.
+    """
+    if remote_status == 'UNREACHABLE':
+        reason = 'REMOTE_TEST_UNREACHABLE'
+    elif remote_status == _HOSTED_UNAVAILABLE_STATUS:
+        reason = REMOTE_TEST_HOSTED_UNAVAILABLE
+    else:
+        reason = 'REMOTE_TEST_TIMEOUT'
+    selected = selfdev_test_backend.DEFAULT_BACKEND if backend is None else backend
+    ran_on = (selfdev_test_backend.BACKEND_EC2 if attempt_backend is None
+              else attempt_backend)
     head = d6.get('result_head') if type(d6) is dict else None
-    result = {
-        'owner_notice': {'task_id': task_id, 'pr': number, 'head': head,
-                         'reason': reason},
-    }
+    owner_notice = {'task_id': task_id, 'pr': number, 'head': head, 'reason': reason}
+    result = {'owner_notice': owner_notice}
+    if _names_attempt_backend(selected, ran_on):
+        owner_notice['backend'] = ran_on
+        result['backend'] = ran_on
     if (remote_status == 'UNREACHABLE' and
-            not selfdev_test_backend.is_hosted_backend(
-                selfdev_test_backend.DEFAULT_BACKEND if backend is None else backend)):
+            not selfdev_test_backend.is_hosted_backend(selected)):
         result['instruction'] = selfdev_test_backend.switch_to_hosted_instruction()
+    elif (remote_status == _HOSTED_UNAVAILABLE_STATUS and
+            selfdev_test_backend.is_hosted_backend(selected)):
+        # No automatic failover: the wait only names the explicit setting change.
+        result['instruction'] = selfdev_test_backend.switch_to_ec2_instruction()
     return [reason, 'OWNER_NOTICE'], result
 
 
@@ -5901,6 +5989,13 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
         if (not selfdev_test_backend.is_hosted_backend(setting['backend']) and
                 _remote_test_busy_count(record, d6) >= setting['ec2_busy_limit']):
             return REMOTE_TEST_BUSY_LIMIT
+        # #3560 slice S1 (R3): with the hosted backend selected, a run that could
+        # not be confirmed as started or stayed pending is rerun once on this
+        # commit, then waits like an unreachable EC2 runner. Nothing switches.
+        if (selfdev_test_backend.is_hosted_backend(setting['backend']) and
+                _remote_test_hosted_unavailable_count(record, d6) >=
+                selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT):
+            return 'WAITING_OWNER'
     if not docs_only and remote_status not in ('PASS', 'ADMISSION_DENIED'):
         return 'RUN_REMOTE_TEST'
     return 'DISPATCH_REVIEW'
@@ -8463,7 +8558,8 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             planned['next'] = result['next']
             planned['result'] = result.get('result')
         if ((REMOTE_TEST_BUSY_LIMIT in planned['codes'] or
-                'REMOTE_TEST_UNREACHABLE' in planned['codes']) and
+                'REMOTE_TEST_UNREACHABLE' in planned['codes'] or
+                REMOTE_TEST_HOSTED_UNAVAILABLE in planned['codes']) and
                 type(result.get('next')) is str):
             # #3560 slice S1: the stop/wait names the explicit switch instruction.
             planned['next'] = result['next']
@@ -9022,6 +9118,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     ack_context['failed'] = True
                 result = {'task_id': task_id, 'executor_task': executor_task,
                           'head': d6['result_head']}
+                if _names_attempt_backend(backend, backend):
+                    # #3560 slice S1 (R3): the attempt just run names its backend.
+                    result['backend'] = backend
                 try:
                     fresh_record = store.get(task_id)
                 except Exception:
@@ -9050,6 +9149,15 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             codes, result, review_unknown_next = _remote_test_busy_stop_result(
                                 task_id, number, d6['result_head'],
                                 busy_count, setting['ec2_busy_limit'])
+                elif (code in selfdev_test_backend.HOSTED_UNAVAILABLE_CODES and
+                        _remote_test_hosted_unavailable_count(fresh_record, d6) >=
+                        selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT):
+                    # #3560 slice S1 (R3): the second hosted could-not-start or
+                    # pending attempt names the explicit switch back to EC2; the
+                    # next advance waits. Nothing switches by itself.
+                    instruction = selfdev_test_backend.switch_to_ec2_instruction()
+                    result['instruction'] = instruction
+                    review_unknown_next = instruction
             except Exception as exc:
                 ack_context['failed'] = True
                 codes.append(_refusal(exc, 'remote_test_code'))
@@ -9284,12 +9392,21 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     same_failure = _same_out_of_write_remote_failure(
                         record, related, number, executor_task, d6, failure_receipt,
                         profile=ci, github_get=get, job_log_fetch=ci_job_log_fetch)
+                    # #3560 slice S1 (R3): a stop on a hosted FAIL receipt names
+                    # its backend; the EC2 stop results keep their keys.
+                    failure_backend = selfdev_test_backend.attempt_backend(failure_receipt)
                     if same_failure is not None:
                         step, codes = 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE]
                         result = same_failure
+                        if (type(result) is dict and
+                                selfdev_test_backend.is_hosted_backend(failure_backend)):
+                            result = dict(result, backend=failure_backend)
                     elif _test_family_used_up(record, number, d6['result_head'], store):
                         # #1502 WP-D D11: the shared EC2/CI count is used up.
                         step, codes = 'STOPPED', ['TEST_FAIL_LIMIT_REACHED']
+                        if (result is None and
+                                selfdev_test_backend.is_hosted_backend(failure_backend)):
+                            result = {'backend': failure_backend}
                 if step in ('REPAIR_REVIEW', 'REPAIR_RETRY'):
                     if plan:
                         return _plan_action(record, step, codes)
@@ -9560,9 +9677,18 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         except selfdev_test_backend.SelfdevTestBackendError as exc:
             ack_context['failed'] = True
             return _advance_refused(task_id, exc.code)
-        remote_status, _, _ = _remote_test_status(record, d6)
+        remote_status, _, status_receipt = _remote_test_status(record, d6)
+        if (remote_status not in ('TIMEOUT', 'UNREACHABLE') and
+                selfdev_test_backend.is_hosted_backend(backend) and
+                _remote_test_hosted_unavailable_count(record, d6) >=
+                selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT):
+            # #3560 slice S1 (R3): the hosted run could not start or stayed pending.
+            remote_status = _HOSTED_UNAVAILABLE_STATUS
+            ran_on = selfdev_test_backend.BACKEND_GITHUB_HOSTED
+        else:
+            ran_on = _waiting_attempt_backend(record, d6, remote_status, status_receipt)
         waiting_codes, result = _remote_test_waiting_result(
-            task_id, number, d6, remote_status, backend=backend)
+            task_id, number, d6, remote_status, backend=backend, attempt_backend=ran_on)
         codes.extend(waiting_codes)
         if type(result) is dict and type(result.get('instruction')) is str:
             review_unknown_next = result['instruction']
