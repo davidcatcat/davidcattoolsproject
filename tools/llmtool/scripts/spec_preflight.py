@@ -433,7 +433,12 @@ def _check_read_import_closure(
     return [f"read_import_closure_missing:{path}" for path in sorted(missing)]
 
 
-def check_read_scope(spec: dict[str, Any], repo: str | Path) -> list[str]:
+def check_read_scope(
+    spec: dict[str, Any],
+    repo: str | Path,
+    *,
+    advice_items: list[dict[str, Any]] | None = None,
+) -> list[str]:
     """Check read scope covers acceptance paths and tests when --repo is given."""
     repo_dir = Path(repo)
     raw_writes = spec.get("write")
@@ -504,6 +509,12 @@ def check_read_scope(spec: dict[str, Any], repo: str | Path) -> list[str]:
         failures.append("read_path_missing")
 
     failures.extend(_check_read_import_closure(writes, reads, repo_dir))
+
+    resolved_advice = (
+        _scope_advice_items(spec, repo_dir) if advice_items is None else advice_items
+    )
+    for path in _blocking_companion_read_paths(spec, resolved_advice):
+        failures.append(f"companion_read_missing:{path}")
 
     return failures
 
@@ -786,27 +797,58 @@ def spec_tier(spec, context_bytes=0, repo=None):
     return LADDER_MAX_TIER if matched is None else matched
 
 
-def scope_advice_lines(spec: dict[str, Any], repo_dir: Path) -> list[str]:
-    """#3349: the delegate-time scope advice for a spec, as advisory lines.
-
-    The lines carry only fixed kinds, repository paths and fixed notes. Any
-    error gives no lines, so the advice never changes a preflight result.
-    """
+def _scope_advice_items(spec: dict[str, Any], repo_dir: Path) -> list[dict[str, Any]]:
+    """#3349/#3548: delegate-time scope advice items for a spec; any error gives []."""
     try:
         from llmtool import read_scope_advice
 
         writes = _spec_paths(spec, "write", "write_paths")
         reads = _spec_paths(spec, "read", "read_paths")
         provider = spec.get("provider")
-        items = read_scope_advice.spec_advice_items(
+        return read_scope_advice.spec_advice_items(
             root=repo_dir,
             read_paths=[_norm_path(p) for p in reads if isinstance(p, str)],
             write_paths=[_norm_path(p) for p in writes if isinstance(p, str)],
             texts=[spec.get("goal"), spec.get("acceptance")],
             provider=provider if isinstance(provider, str) else None,
         )
+    except Exception:
+        return []
+
+
+def _blocking_companion_read_paths(
+    spec: dict[str, Any], items: list[dict[str, Any]]
+) -> list[str]:
+    """#3548: missing companion read paths from the same rule task delegate uses."""
+    try:
+        from llmtool import read_scope_advice
+
+        writes = _spec_paths(spec, "write", "write_paths")
+        reads = _spec_paths(spec, "read", "read_paths")
+        return read_scope_advice.blocking_companion_read_paths(
+            items,
+            read_paths=[_norm_path(p) for p in reads if isinstance(p, str)],
+            write_paths=[_norm_path(p) for p in writes if isinstance(p, str)],
+        )
+    except Exception:
+        return []
+
+
+def scope_advice_lines(
+    spec: dict[str, Any],
+    repo_dir: Path,
+    *,
+    items: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """#3349: the delegate-time scope advice for a spec, as advisory lines.
+
+    The lines carry only fixed kinds, repository paths and fixed notes. Any
+    error gives no lines, so the advice never changes a preflight result.
+    """
+    try:
+        resolved_items = _scope_advice_items(spec, repo_dir) if items is None else items
         lines = []
-        for value in items:
+        for value in resolved_items:
             line = "SPEC_PREFLIGHT_ADVICE:" + str(value["kind"])
             if value.get("path"):
                 line += " " + str(value["path"])
@@ -818,9 +860,14 @@ def scope_advice_lines(spec: dict[str, Any], repo_dir: Path) -> list[str]:
         return []
 
 
-def print_scope_advice(spec: dict[str, Any], repo_dir: Path) -> None:
+def print_scope_advice(
+    spec: dict[str, Any],
+    repo_dir: Path,
+    *,
+    items: list[dict[str, Any]] | None = None,
+) -> None:
     """Print the advisory lines on stderr; stdout and the exit status stay as they were."""
-    for line in scope_advice_lines(spec, repo_dir):
+    for line in scope_advice_lines(spec, repo_dir, items=items):
         print(line, file=sys.stderr)
 
 
@@ -903,8 +950,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
 
     if repo_given:
-        print_scope_advice(spec, repo_dir)
-        scope_failures = check_read_scope(spec, repo=repo_dir)
+        advice_items = _scope_advice_items(spec, repo_dir)
+        print_scope_advice(spec, repo_dir, items=advice_items)
+        scope_failures = check_read_scope(spec, repo=repo_dir, advice_items=advice_items)
         if scope_failures:
             print("SPEC_PREFLIGHT_FAIL:" + ",".join(scope_failures))
             return 1

@@ -1,31 +1,47 @@
 # A13.0 Design Note: Test Execution Modes (#2793)
 
 One-page note defining the A13.0 test-mode interface (revised 2026-11-28). It
-records phase boundaries only. The GitHub pre-PR selection is decided: the
-pre-PR test is the remote mode (EC2 remote-test), GitHub CI is a PR-stage
-gate only, and the GitHub pre-PR run option is closed, so no workflow change
-and no grant are needed
-([ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781),
-issue [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793)). All implementation
-remains with A13.2.
+records phase boundaries only. Per
+[Issue #3560](https://github.com/davidcatcat/davidcattoolsproject/issues/3560),
+the delivery order pushes the change and opens the PR, runs exact-head tests
+on the PR head (the `pre-review exact-head` stage; a run before a PR exists is
+outside the first version), then runs independent formal review, remaining
+gates, and merge. For this repository, the `pre-review exact-head` stage
+chooses `remote` (EC2 over SSH, which stays the default of the Owner
+environment) or `github` (hosted, an optional backend and not mandatory) by
+explicit configuration. The earlier 2026-11-30 Advisor ruling
+([historical ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781),
+which closed the "GitHub pre-PR" option) is withdrawn for this design, while
+historical evidence stays as recorded
+(issue [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793)).
+All implementation remains with A13.2.
 
 Sources: #2793 Owner decision, GitHub comment 7208490147; Coordinator review,
 GitHub comment 7210501920; Roadmap amendment
 [PR #2923](https://github.com/davidcatcat/davidcattoolsproject/pull/2923) and
 formal PM-relayed Owner record
 [#2793 comment 7236027900](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7236027900)
-(2026-11-28).
+(2026-11-28); [Issue #3560](https://github.com/davidcatcat/davidcattoolsproject/issues/3560)
+(source of the current `pre-review exact-head` stage and backend-choice
+statement, withdrawing the 2026-11-30 ruling for this design while keeping
+historical evidence as recorded).
 
 ## Phase boundaries
 
 - A13.0 (this note): define the execution modes, the conceptual evidence
   binding, the runner-kind / execution-mode boundary, and the 2026-11-28
   validation/merge policy alignment.
-- A13.2: implement the mode interface. The GitHub pre-PR selection is
-  decided and no longer belongs to A13.2: the pre-PR test is the remote mode
-  (EC2 remote-test), GitHub CI is a PR-stage gate only, and the GitHub
-  pre-PR run option is closed, so no workflow change and no grant are needed
-  ([ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781)).
+- A13.2: implement the mode interface (`local`, `remote`, and `github`). For
+  this repository's `pre-review exact-head` stage (after push and PR open,
+  before independent formal review; a run before a PR exists is outside the
+  first version), explicit configuration chooses `remote` (EC2 over SSH, which
+  stays the default of the Owner environment) or `github` (hosted, an optional
+  backend and not mandatory). Per
+  [Issue #3560](https://github.com/davidcatcat/davidcattoolsproject/issues/3560),
+  the earlier 2026-11-30 ruling
+  ([historical ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781),
+  which closed the "GitHub pre-PR" option) is withdrawn for this design, while
+  historical evidence stays as recorded.
 - Effective date: the 2026-11-28 revision takes effect for implementation only
   after formal review. Nothing here claims implementation, runtime validation,
   or exit closure, or introduces any new product decision, interface, or scope
@@ -44,10 +60,16 @@ formal PM-relayed Owner record
   `remote`), no mode inference and no silent fallback, no cross-mode
   substitution, the runner-kind / execution-mode boundary, all evidence binding
   and failure rules, existing self-development gates and security policy,
-  historical evidence, and the GitHub pre-PR timing decision, decided
-  (remote mode pre-PR, GitHub CI at the PR stage only, no workflow change
-  or grant)
-  ([ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781)).
+  historical evidence, and (per
+  [Issue #3560](https://github.com/davidcatcat/davidcattoolsproject/issues/3560))
+  the `pre-review exact-head` stage placement (after push and PR open, before
+  independent formal review; runs before a PR exists are outside the first
+  version) with explicit configuration choosing `remote` (EC2, staying the
+  Owner-environment default) or optional `github` (hosted). The earlier
+  2026-11-30 ruling
+  ([historical ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781),
+  which closed the "GitHub pre-PR" option) is withdrawn for this design, while
+  historical evidence stays as recorded.
 
 ## Execution modes (explicit per automated check)
 
@@ -64,8 +86,11 @@ different modes are not fallback or substitutes for one another.
 - `remote` — a configured user-owned host. Evidence comes from a runner on a
   host the user owns and has configured.
 
-This repository continues `remote` on the existing remote EC2 host; existing
-self-development gates, security policy, and the Owner Mac policy apply
+For this repository, the `pre-review exact-head` stage chooses `remote` (EC2
+over SSH, which stays the default of the Owner environment) or `github`
+(hosted, an optional backend and not mandatory) by explicit configuration per
+[Issue #3560](https://github.com/davidcatcat/davidcattoolsproject/issues/3560);
+existing self-development gates, security policy, and the Owner Mac policy apply
 unchanged. If the selected mode cannot produce valid evidence for a requested
 check (including when a required target toolchain is missing), the check fails
 rather than falling back or skipping.
@@ -119,24 +144,25 @@ carries no mode and no evidence, and it must not acquire either. A
 The mode/evidence boundary defined here is what A13.2 builds around the
 existing profile.
 
-## GitHub pre-PR timing constraint (decided)
+## Pre-review exact-head stage and backend choice
 
-- Branch CI could, where available, prove exact-head evidence before a PR
-  exists: the pushed head is the committed push itself, so a pre-PR run can
-  attest the exact commit.
-- A PR-trigger-only setup has no such pre-PR run; its first run is tied to
-  the PR and may check out a different ref than the pushed head. Relying on
-  it for pre-PR exact-head evidence would require an explicit later gate
-  design (which PR event counts, which ref it attests, how the pre-PR state
-  is reconciled).
+- The delivery order of this repository is: push the change and open the PR,
+  run exact-head tests on the PR head (`pre-review exact-head`), run the
+  independent formal review, then run the remaining gates and merge.
+- A run before a PR exists is outside the first version.
+- The three test backends are `local`, `remote` (EC2 over SSH), and `github`
+  (hosted). For this repository, the `pre-review exact-head` stage chooses
+  `remote` (EC2, staying the default of the Owner environment) or `github`
+  (hosted, an optional backend and not mandatory) by explicit configuration.
 
-The decision is made
-([ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781),
-issue [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793)): the pre-PR test is the
-remote mode (EC2 remote-test); GitHub CI is a PR-stage gate only; and the
-GitHub pre-PR run option is closed, so no workflow change and no grant are
-needed. This note assumes no workflow file, no hosted CI configuration,
-and no external repository operation.
+Per
+[Issue #3560](https://github.com/davidcatcat/davidcattoolsproject/issues/3560),
+the earlier 2026-11-30 Advisor ruling
+([historical ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781),
+issue [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793),
+which called the "GitHub pre-PR" selection decided and closed) is withdrawn for
+this design, while historical evidence stays as recorded. This note assumes no
+workflow file, no hosted CI configuration, and no external repository operation.
 
 ## Gates for this note
 

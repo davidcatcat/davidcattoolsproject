@@ -17,9 +17,6 @@ from .task_lifecycle import parse_expectations, parse_events, utc_time, Role
 from .task_verification import parse_task_contract
 from .task_review import canonical, load_json, reject, safe_id, scope_path, screen
 
-AUTHOR = '01a12f8c-6a46-71c2-a7b3-3e6211ec2e9c'
-REVIEWER = '081de22e-d514-4288-9d1f-48f488979271'
-
 
 def author_root():
     """Codex Developer root: trust ``workspace_root`` + '/codex' (#369 Q6)."""
@@ -165,9 +162,9 @@ def _context(bundle_path, bundle_sha, expect_path, root, deadline):
     if bundle['handoff_preview'] != state.to_dict()['handoff_preview']:
         reject('EXCHANGE_BINDING_INVALID')
     dev, reviewer = state.handoff_preview.from_agent, state.handoff_preview.to_agent
-    if (dev.session_id != AUTHOR or dev.root != author_root() or dev.role is not Role.DEVELOPER or
-            reviewer.session_id != REVIEWER or reviewer.root != review_root() or
-            reviewer.role is not Role.REVIEWER or dev.agent_id == reviewer.agent_id or
+    if (dev.root != author_root() or dev.role is not Role.DEVELOPER or
+            reviewer.root != review_root() or reviewer.role is not Role.REVIEWER or
+            dev.agent_id == reviewer.agent_id or dev.session_id == reviewer.session_id or
             dev not in (expect.authored_by or ())):
         reject('EXCHANGE_RECIPIENT_INVALID')
     facts = bundle['local_facts']
@@ -226,7 +223,7 @@ def prepare_request(args, deadline):
     bundle, expect, contract, events, inputs, bundle_ref, expect_ref, paths, refs, ready_expiry = context
     handoff = b._ready(contract,expect,events).handoff_preview
     dev, reviewer = handoff.from_agent, handoff.to_agent
-    if str(root) != dev.root or os.environ.get('CODEX_THREAD_ID',AUTHOR) != AUTHOR:
+    if str(root) != dev.root or os.environ.get('CODEX_THREAD_ID',dev.session_id) != dev.session_id:
         reject('EXCHANGE_RECIPIENT_INVALID')
     path = b._private_path(args.output,root)
     created = now(); expiry = min(ready_expiry,created+timedelta(minutes=15))

@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from llmtool import (  # noqa: E402
     dispute_arbiter,
+    review_classify,
     review_transcript,
     role_config,
     task_completion,
@@ -804,6 +805,136 @@ class ClaudeRulingCollectionTests(unittest.TestCase):
         with self.assertRaises(LLMToolError) as replay_err:
             self._arbitrate()
         self.assertEqual(replay_err.exception.dispute_code, 'DISPUTE_TASK_ABANDONED')
+
+    # #2680: collect_claude_ruling takes the claim kind and version from
+    # review_classify.
+
+    def _seeded_claim(self):
+        self._seed()
+        self._write_transcript(_transcript_bytes([_assistant_entry(_ruling_text())]))
+        record = self.store.get(TASK)
+        claim = record['review_dispatch_claim'][1]
+        self.assertEqual(review_classify.classify_item_kind(claim), review_classify.KIND_RULING)
+        self.assertEqual(review_classify.classify_item_version(claim), ARBITER_VERSION)
+        return record, record['review_disputes'][0], claim
+
+    def _no_action_patches(self):
+        """Patches that fail the test if the reader acts on the claim at all."""
+        return (
+            patch.object(role_config, 'resolve_role',
+                         side_effect=AssertionError('must not resolve the account')),
+            patch.object(dispute_arbiter.review_transcript, 'session_state',
+                         side_effect=AssertionError('must not read the session')),
+            patch.object(dispute_arbiter, 'ruling_blocks',
+                         side_effect=AssertionError('must not open the transcript')),
+            patch.object(self.store, 'compare_and_update',
+                         side_effect=AssertionError('must not write the store')),
+        )
+
+    def _collect_without_action(self, record, entry, claim):
+        patches = self._no_action_patches()
+        for p in patches:
+            p.start()
+        try:
+            return dispute_arbiter.collect_claude_ruling(self.store, record, entry, claim)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    def test_recognised_ruling_claim_is_collected_as_before(self):
+        record, entry, claim = self._seeded_claim()
+        collected = dispute_arbiter.collect_claude_ruling(self.store, record, entry, claim)
+        self.assertEqual(type(collected), dict)
+        self.assertEqual(collected['state'], 'COMPLETED')
+        self.assertEqual(collected['version'], ARBITER_VERSION)
+        self.assertEqual(collected['review_result']['verdict'], 'RULING')
+        self.assertEqual(collected['review_result']['outcome'], 'UPHELD')
+        stored = self.store.get(TASK)
+        self.assertEqual(stored['review_dispatch_claim'][1]['state'], 'COMPLETED')
+        history = stored['review_disputes'][0]['history']
+        self.assertEqual(history[-1]['event'], 'ARBITER_COMPLETED')
+        self.assertEqual(history[-1]['refs']['version'], ARBITER_VERSION)
+
+    def test_recognised_ruling_claim_with_an_extra_field_is_not_refused_by_the_reader(self):
+        # The reader adds no shape check of its own: review_classify answers
+        # ruling for this claim, so the reader collects as before. The stored
+        # record holds the claim without the extra field.
+        record, entry, claim = self._seeded_claim()
+        extended = dict(claim, extra_field='x')
+        self.assertEqual(review_classify.classify_item_kind(extended), review_classify.KIND_RULING)
+        collected = dispute_arbiter.collect_claude_ruling(self.store, record, entry, extended)
+        self.assertEqual(type(collected), dict)
+        self.assertEqual(collected['state'], 'COMPLETED')
+        self.assertNotIn('extra_field', collected)
+
+    def test_unknown_claim_is_refused_before_any_action(self):
+        # Before #2680 the first four cases were collected (COMPLETED) and the
+        # last two read the account, the session and the transcript before the
+        # stored-item match refused them. Now each is refused at once.
+        def without_text_digest(claim):
+            dispute = {k: v for k, v in claim['dispute'].items()
+                       if k != 'dispute_text_sha256'}
+            return dict(claim, dispute=dispute), None
+
+        def extra_dispute_key(claim):
+            return dict(claim, dispute=dict(claim['dispute'], note='x')), None
+
+        def text_digest_not_hex(claim):
+            return dict(claim, dispute=dict(claim['dispute'], dispute_text_sha256='not-a-digest')), None
+
+        def review_kind_key(claim):
+            return dict(claim, review_kind='formal'), None
+
+        def bool_version(claim):
+            return dict(claim, version=True), True
+
+        def version_out_of_range(claim):
+            return dict(claim, version=10000), 10000
+
+        for mutate in (without_text_digest, extra_dispute_key, text_digest_not_hex,
+                       review_kind_key, bool_version, version_out_of_range):
+            with self.subTest(case=mutate.__name__):
+                record, entry, claim = self._seeded_claim()
+                bad, pointer_version = mutate(claim)
+                if pointer_version is not None:
+                    entry = dict(entry, arbiter_claim={
+                        'reviewer_task': claim['reviewer_task'], 'version': pointer_version})
+                self.assertTrue(
+                    review_classify.classify_item_kind(bad) == review_classify.UNKNOWN or
+                    review_classify.classify_item_version(bad) == review_classify.UNKNOWN)
+                before = self._record_bytes()
+                self.assertEqual(self._collect_without_action(record, entry, bad),
+                                 'DISPUTE_RULING_CLAIM_INVALID')
+                self.assertEqual(self._record_bytes(), before)
+
+    def test_kind_and_version_are_taken_from_review_classify(self):
+        record, entry, claim = self._seeded_claim()
+        before = self._record_bytes()
+        for name in ('classify_item_kind', 'classify_item_version'):
+            with self.subTest(classifier=name):
+                with patch.object(dispute_arbiter.review_classify, name,
+                                  return_value=review_classify.UNKNOWN):
+                    self.assertEqual(self._collect_without_action(record, entry, claim),
+                                     'DISPUTE_RULING_CLAIM_INVALID')
+                self.assertEqual(self._record_bytes(), before)
+
+    def test_unknown_stored_item_is_not_matched(self):
+        # The claim passed in is recognised, but the stored item with its
+        # Reviewer Task and version is one review_classify answers unknown
+        # for. Before #2680 that item was matched by its purpose and the write
+        # was attempted; now it is not matched and nothing is written.
+        record, entry, claim = self._seeded_claim()
+        stored_claims = record['review_dispatch_claim']
+        task = dict(record, review_dispatch_claim=[
+            stored_claims[0], dict(stored_claims[1], review_kind='formal')])
+        self.assertEqual(review_classify.classify_item_kind(task['review_dispatch_claim'][1]),
+                         review_classify.UNKNOWN)
+        before = self._record_bytes()
+        with patch.object(self.store, 'compare_and_update',
+                          side_effect=AssertionError('must not write the store')):
+            result = dispute_arbiter.collect_claude_ruling(self.store, task, entry, claim)
+        self.assertEqual(result, 'DISPUTE_RULING_CLAIM_INVALID')
+        self.assertEqual(self._record_bytes(), before)
 
 
 if __name__ == '__main__':
