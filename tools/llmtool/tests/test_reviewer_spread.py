@@ -87,14 +87,19 @@ class SpreadTests(_SelectionCase):
         self.assertEqual(self._select(task), first)
 
     def test_the_index_follows_the_policy_order(self):
-        # #3572: implicit selection picks the first eligible key in order
-        # regardless of PR number.
+        # #3572: codex-reviewer takes precedence over claude-reviewer when
+        # eligible, even when formal_reviewer_order lists Claude first; when
+        # codex-reviewer is ineligible, selection falls back to claude-reviewer.
         order = ['claude-reviewer', 'codex-reviewer']
         task = NON_CLAUDE_AUTHORS[0]
         self.assertEqual(self._select(_task(task, EVEN_PR), order=order),
-                         'claude-reviewer')
+                         'codex-reviewer')
         self.assertEqual(self._select(_task(task, ODD_PR), order=order),
-                         'claude-reviewer')
+                         'codex-reviewer')
+        self.assertEqual(
+            self._select(_task(task, EVEN_PR), order=order,
+                         denied=('codex-reviewer',)),
+            'claude-reviewer')
 
     def test_a_lane_that_is_not_allowed_gives_the_other(self):
         for denied, expected in (('codex-reviewer', 'claude-reviewer'),
@@ -219,6 +224,16 @@ class AuthorRouteMappingTests(_SelectionCase):
                     task = _task(developer, pr)
                     self.assertEqual(self._select(task), 'codex-reviewer')
                     self.assertEqual(self._select(task, mapping={}), 'codex-reviewer')
+
+    def test_claude_model_gw_agent_keeps_mapped_codex_when_order_has_only_claude(self):
+        # #3572: a Claude-model gw-agent Task keeps the mapped codex-reviewer
+        # even when formal_reviewer_order lists only claude-reviewer.
+        task = _task({'provider_profile': 'gw-agent', 'model': 'claude-opus-5-5'},
+                     EVEN_PR)
+        self.assertEqual(
+            self._select(task, order=['claude-reviewer'],
+                         mapping={'gw-agent': 'codex-reviewer'}),
+            'codex-reviewer')
 
     def test_a_mapping_never_selects_agy_reviewer(self):
         self.assertEqual(
@@ -356,6 +371,33 @@ class CodexFirstNonClaudeTests(_SelectionCase):
                         order=['agy-reviewer', 'codex-reviewer', 'claude-reviewer'],
                         mapping={'gw-agent': 'agy-reviewer'})
                     self.assertEqual(chosen, 'claude-reviewer')
+
+    def test_codex_takes_precedence_over_reversed_order_and_claude_mapping(self):
+        # #3572: non-Claude routes get codex-reviewer whenever eligible even
+        # when formal_reviewer_order lists claude-reviewer first or
+        # formal_reviewer_by_author_route maps gw-agent to claude-reviewer.
+        reversed_order = ['claude-reviewer', 'codex-reviewer']
+        claude_map = {'gw-agent': 'claude-reviewer'}
+        for developer in self.ROUTES:
+            for order in (ORDER, reversed_order):
+                for mapping in (MAPPING, claude_map):
+                    for pr in (None, EVEN_PR, ODD_PR):
+                        with self.subTest(developer=developer, order=order,
+                                          mapping=mapping, pr=pr):
+                            self.assertEqual(
+                                self._select(_task(developer, pr),
+                                             order=order, mapping=mapping),
+                                'codex-reviewer')
+                            self.assertEqual(
+                                self._select(_task(developer, pr),
+                                             denied=('codex-reviewer',),
+                                             order=order, mapping=mapping),
+                                'claude-reviewer')
+                            self.assertEqual(
+                                self._select(_task(developer, pr),
+                                             quota_blocked=('codex-reviewer',),
+                                             order=order, mapping=mapping),
+                                'claude-reviewer')
 
 
 if __name__ == '__main__':

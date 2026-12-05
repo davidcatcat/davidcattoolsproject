@@ -29,8 +29,9 @@ _CODEX_REVIEW_EFFORT = 'high'
 # #289: the formal Reviewer keys and the model family each one authors in.
 # formal_reviewer_order, when present, lists the keys of an implicit selection;
 # an absent key keeps the legacy default below. #1019, #3572: an implicit
-# selection first tries the Reviewer policy.json maps to the Developer route,
-# then picks the first eligible key of that order.
+# selection first tries the Reviewer policy.json maps to the Developer route
+# (preferring codex-reviewer whenever it is eligible for non-Claude routes),
+# then picks from that order (codex-reviewer first when eligible).
 # #1019 (Owner 2026-11-28): agy-reviewer is a third formal Reviewer that runs
 # through the AGY CLI with a Claude-family model. It is selectable only by an
 # explicit request; it is never an implicit default and it is not in the
@@ -344,16 +345,13 @@ def _formal_reviewer_order():
 
 
 def _mapped_reviewer(task, family, *, store=None):
-    """#1019: the eligible Reviewer policy.json maps to this Developer route.
+    """#1019, #3572: the eligible Reviewer policy.json maps to this Developer route.
 
-    None for Claude-authored Tasks (which are never routed by author-route
-    mapping), or when the route has no mapping or its Reviewer is same-family
+    None when the route has no mapping or its Reviewer is same-family
     or not allowed (or quota-blocked); the caller then makes its normal
     implicit selection. agy-reviewer is explicit-only, so a mapping never
     selects it.
     """
-    if family == 'claude':
-        return None
     developer = task.get('developer')
     # A stored record may still carry a retired worker id (#1502 WP-E).
     route = worker_dispatch.stored_worker_id(developer.get('provider_profile'))
@@ -373,17 +371,28 @@ def _select_reviewer(task, requested=None, *, store=None):
     if family is None:
         _refuse('REVIEWER_FAMILY_UNSUPPORTED')
     if requested is None:
-        mapped = _mapped_reviewer(task, family, store=store)
-        if mapped is not None:
-            return mapped
         order = _formal_reviewer_order()
+        mapped = _mapped_reviewer(task, family, store=store)
+        if mapped == 'codex-reviewer':
+            return mapped
+        if mapped is not None:
+            # #3572: for non-Claude routes, an eligible codex-reviewer takes
+            # precedence over a mapped claude-reviewer unless order excludes it.
+            if (family != 'codex' and
+                    (order is None or 'codex-reviewer' in order) and
+                    _policy(task, 'codex-reviewer').allowed and
+                    not (store is not None and
+                         worker_availability.fresh_quota_fail(store, 'codex-reviewer'))):
+                return 'codex-reviewer'
+            return mapped
         if order is not None:
             # #289, #1019, #3572: the eligible keys are the cross-family keys
             # of the order whose route is ALLOWED and not quota-blocked.
             # agy-reviewer is explicit-only, so it is never an implicit
-            # candidate even when the order lists it. Pick the first eligible
-            # key in order; if none qualifies, the existing Reviewer refusal
-            # applies and no key outside the order is chosen.
+            # candidate even when the order lists it. For non-Claude authors,
+            # codex-reviewer is preferred over claude-reviewer whenever both
+            # are eligible in the order; if none qualifies, the existing
+            # Reviewer refusal applies and no key outside the order is chosen.
             quota_blocked = False
 
             def _eligible_in_order():
@@ -398,12 +407,14 @@ def _select_reviewer(task, requested=None, *, store=None):
                         continue
                     yield key
 
-            chosen = next(_eligible_in_order(), None)
-            if chosen is None:
+            eligible = list(_eligible_in_order())
+            if not eligible:
                 if quota_blocked:
                     _refuse(worker_availability.REFUSAL_CODE)
                 _refuse('REVIEWER_NOT_ALLOWED')
-            return chosen
+            if 'codex-reviewer' in eligible:
+                return 'codex-reviewer'
+            return eligible[0]
     reviewer_key = requested
     if reviewer_key is None:
         reviewer_key = 'codex-reviewer' if family == 'claude' else 'claude-reviewer'
