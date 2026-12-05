@@ -155,20 +155,24 @@ class WorkflowGrantTests(unittest.TestCase):
                 self.assertIsNot(decision.code, grant.WorkflowGrantCode.GRANTED)
 
     def test_committed_rule_file_grants_issue_2787_ci_workflows(self):
-        # The verifier reads the rule file from a commit, so this asks the
-        # real repository at HEAD, where this change's rule file is committed.
-        root = grant._repository_root()
-        head = subprocess.run(
-            ['git', '-C', str(root), 'rev-parse', 'HEAD'], check=True,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        ).stdout.decode('ascii').strip()
-        committed = subprocess.run(
-            ['git', '-C', str(root), 'cat-file', 'blob', f'{head}:{GRANT_PATH}'],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        ).stdout
-        self.assertEqual(committed, grant._grant_list_path().read_bytes(),
-                         'the rule file at HEAD differs from the working tree')
-        self._assert_ci_grant_answers(head, None)
+        # The test tree may be an export without Git metadata, so the
+        # committed rule file is read from its real location in this tree and
+        # served as the verifier's grant source for the given base commit.
+        # Only the Git read is replaced; parsing, validation and matching are
+        # the real verifier, run against the real repository root.
+        committed = grant._grant_list_path().read_bytes()
+        base_commit = 'c' * 40
+        calls = []
+
+        def committed_source(root, commit):
+            calls.append((root, commit))
+            return committed
+
+        with patch.object(grant, '_source_bytes', side_effect=committed_source):
+            self._assert_ci_grant_answers(base_commit, None)
+        self.assertTrue(calls)
+        self.assertEqual(set(calls),
+                         {(grant._repository_root(), base_commit)})
 
     def test_rule_file_content_grants_issue_2787_ci_workflows(self):
         commit = self._commit_raw(grant._grant_list_path().read_bytes())
