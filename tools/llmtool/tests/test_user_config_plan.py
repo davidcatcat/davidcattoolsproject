@@ -1111,7 +1111,7 @@ class UserConfigPlanTests(unittest.TestCase):
 
         direct_calls = []
         seen = set()
-        for stmt in try_stmts[0].body:
+        for stmt in entry_fn.body:
             for node in _walk_without_raises(stmt):
                 if isinstance(node, ast.Call):
                     resolved = _resolve_call(node.func)
@@ -1132,17 +1132,30 @@ class UserConfigPlanTests(unittest.TestCase):
                     if attr == "expanduser" or target is env_for_resolved_get
                     else str(self.home)
                 )
-                with mock.patch.object(
-                    target,
-                    attr,
-                    side_effect=RuntimeError("unexpected direct call failure"),
-                ):
-                    with self.assertRaises(UserConfigPlanError) as raised:
-                        build_user_config_plan(
-                            str(self.config_path),
-                            env=call_env,
-                            home=call_home,
-                        )
+                trigger_ctx = (
+                    mock.patch.object(
+                        user_config_plan,
+                        "_parse_input_config",
+                        side_effect=RouteError(ROUTE_CONFIG_INVALID),
+                    )
+                    if target is user_config_plan and attr == "_is_allowed_refusal"
+                    else mock.patch.object(
+                        target, attr, wraps=getattr(target, attr)
+                    )
+                )
+                with trigger_ctx:
+                    with mock.patch.object(
+                        target,
+                        attr,
+                        side_effect=RuntimeError("unexpected direct call failure"),
+                    ) as patched_call:
+                        with self.assertRaises(UserConfigPlanError) as raised:
+                            build_user_config_plan(
+                                str(self.config_path),
+                                env=call_env,
+                                home=call_home,
+                            )
+                    patched_call.assert_called()
                 self.assertEqual(raised.exception.code, PLAN_CONFIG_INVALID)
                 self.assertEqual(_snapshot(self.home), before)
 

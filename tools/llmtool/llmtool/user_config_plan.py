@@ -849,7 +849,11 @@ def build_user_config_plan(config_path, *, env=None, home=None):
             text=_render(config_dir_env, files, digest),
         )
     except _PASSTHROUGH_ERRORS as exc:
-        if _is_allowed_refusal(exc):
+        try:
+            allowed = _is_allowed_refusal(exc)
+        except Exception:
+            allowed = False
+        if allowed:
             raise
         raise _config_invalid() from None
     except Exception:
