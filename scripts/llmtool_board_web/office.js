@@ -384,16 +384,32 @@
   function drawTest(m) {
     var ci = Object.keys(m.ciRunning).length;
     var hold = m.test.filter(function (c) { return c.column === "external"; }).length;
+    var entrance = m.test.filter(function (c) { return testPosition(c) === "entrance"; });
+    var queued = m.test.filter(function (c) { return testPosition(c) === "queue"; });
+    var running = m.test.filter(function (c) { return testPosition(c) === "running"; });
     zones.test.count.textContent = "測試中 " + (m.test.length - hold) + (hold ? "＋⏳" + hold : "");
-    fill("test", sig(m.test) + "/" + m.ec2 + "/" + ci, function (b) {
+    fill("test", [sig(entrance), sig(queued), sig(running), m.ec2, ci].join("/"), function (b) {
       function machine(title, n, unit, key) {
         return ask(el("div", "machine" + (n ? " on" : ""), null,
           sprite(n ? ROBOT_ON : ROBOT_OFF, body(n ? "#5bbfb5" : "#a9b5b3"), 5), name(title), el("span", "note", n ? n + unit : "閒置")), key);
       }
       b.appendChild(el("div", "machines", null, machine("EC2", m.ec2, " 件在跑", "m:ec2"), machine("GitHub CI", ci, " 個 PR 在跑", "m:ci")));
-      b.appendChild(el("div", "line", null, tickets(m.test, CAP.test), el("div", "belt" + (m.ec2 ? " on" : ""))));
-      b.appendChild(el("div", "cap", m.test.length ? "單子在輸送帶上等測試" : "沒有單子在測試"));
+      if (entrance.length) {
+        var publishing = entrance.some(function (c) { return c.pr; });
+        b.appendChild(el("div", "test-entrance", null,
+          el("span", "note", publishing ? "待發布" : "待開 PR"), tickets(entrance, 2)));
+      }
+      b.appendChild(el("div", "test-belts", null,
+        el("div", "test-lane test-queue", null, el("div", "cap", "等 EC2 " + queued.length),
+          tickets(queued, CAP.test / 2), el("div", "belt")),
+        el("div", "test-lane test-running", null, el("div", "cap", "EC2 執行中 " + running.length),
+          tickets(running, CAP.test / 2), el("div", "belt" + (running.length ? " on" : "")))));
     });
+  }
+  function testPosition(c) {
+    if (c.running === "ec2") return "running";
+    if (c.step === "PUBLISH" || !c.pr) return "entrance";
+    return "queue";
   }
   function drawReview(m) {
     var hold = m.review.filter(function (c) { return c.column === "external"; }).length;
@@ -539,7 +555,7 @@
     node.classList.remove(cls); void node.offsetWidth; node.classList.add(cls);
     setTimeout(function () { node.classList.remove(cls); }, ms);
   }
-  function fly(from, target, c, then) {
+  function fly(from, target, c, then, direct) {
     if (!from || !target || reduce || flights >= 6 || !target.animate) { if (then) then(); return; }
     var to = target.getBoundingClientRect();
     if (!to.width) { if (then) then(); return; }
@@ -553,11 +569,13 @@
     var lane = walk.getBoundingClientRect();
     var wy = lane.top + 2 - from.top, dx = to.left - from.left, dy = to.top - from.top;
     flights++;
-    var anim = ghost.animate([
-      { transform: "translate(0,0)" + zoom },
+    var start = { transform: "translate(0,0)" + zoom };
+    var end = { transform: "translate(" + dx + "px," + dy + "px)" + zoom };
+    var anim = ghost.animate(direct ? [start, end] : [
+      start,
       { transform: "translate(0," + wy + "px)" + zoom, offset: 0.22 },
       { transform: "translate(" + dx + "px," + wy + "px)" + zoom, offset: 0.78 },
-      { transform: "translate(" + dx + "px," + dy + "px)" + zoom }
+      end
     ], { duration: 2500, easing: "steps(30, end)" });
     var landed = false;
     function land() {
@@ -573,7 +591,11 @@
   }
   function motion(m, d, before) {
     var now = {};
-    d.cards.forEach(function (c) { now[c.id] = { zone: m.zoneOf[c.id], verdict: c.verdict, blocked: c.column === "blocked" }; });
+    d.cards.forEach(function (c) {
+      var zone = m.zoneOf[c.id];
+      now[c.id] = { zone: zone, test: zone === "test" ? testPosition(c) : "",
+        verdict: c.verdict, blocked: c.column === "blocked" };
+    });
     var old = prev;
     prev = now;
     var frame = window.frameElement;
@@ -597,6 +619,8 @@
             else if (is.zone === "ship") flash(landed, "fx-pass", 1500);
           });
         }
+      } else if (was.test !== is.test) {
+        fly(before[c.id], node, c, null, true);
       } else if (was.verdict !== is.verdict && is.verdict) {
         flash(node, is.verdict === "PASS" ? "fx-pass" : "fx-fail", 1500);
       }

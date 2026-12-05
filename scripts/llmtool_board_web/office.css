@@ -126,7 +126,11 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .machines { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: space-around; }
 .machine { display: flex; flex-direction: column; align-items: center; gap: 2px; }
 .machine.on .spr { animation: hum .3s steps(2, jump-none) infinite; }
-.line { flex: none; display: flex; flex-direction: column; }
+.test-entrance { display: flex; align-items: center; gap: 5px; }
+.test-entrance .tks { justify-content: flex-start; }
+.test-belts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+.test-lane { display: flex; flex-direction: column; text-align: center; }
+.test-lane .tks { flex: 1; align-content: flex-end; padding-bottom: 2px; }
 .belt { height: 12px; border: 4px solid var(--ink); background: repeating-linear-gradient(90deg, #6b7890 0 12px, #9aa6bb 12px 24px); }
 .belt.on { animation: belt .8s steps(4) infinite; }
 .reviewers { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: space-around; gap: 10px; }
