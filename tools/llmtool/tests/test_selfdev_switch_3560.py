@@ -469,7 +469,13 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
             res_unreach = _run_advance(store_hosted_unreach, config_path=cfg_path)
             self.assertEqual(res_unreach['step'], 'WAITING_OWNER')
             self.assertEqual(res_unreach['codes'], ['REMOTE_TEST_UNREACHABLE', 'OWNER_NOTICE'])
-            _assert_no_switch_instruction(self, res_unreach)
+            # Issue #3560: repeated hosted unavailables emit the explicit
+            # switch-to-EC2 instruction (never a switch-to-hosted instruction).
+            unreach_instruction = res_unreach['result'].get('instruction', '')
+            self.assertIn('"ec2"', unreach_instruction)
+            self.assertIn(str(cfg_path), unreach_instruction)
+            self.assertNotIn('github-hosted', unreach_instruction)
+            self.assertEqual(res_unreach.get('next'), unreach_instruction)
 
 
 if __name__ == '__main__':

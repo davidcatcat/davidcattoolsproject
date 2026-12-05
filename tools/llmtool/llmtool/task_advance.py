@@ -5331,11 +5331,14 @@ def _remote_test_status(record, d6, extra_modules=(), *, backend=None):
         outcomes = []
     if backend is None:
         backend = selfdev_test_backend.read_backend()
+    selected_label = selfdev_test_backend.backend_label(backend)
     unreachable_codes = _unreachable_codes_for_backend(backend)
     for outcome in reversed(outcomes):
         if (type(outcome) is not dict or outcome.get('executor_task') != executor_task or
                 outcome.get('sha') != head):
             continue
+        if _attempt_backend_label(outcome) != selected_label:
+            break
         if outcome.get('result') == 'TIMEOUT':
             return 'TIMEOUT', None, None
         if (outcome.get('result') == 'UNAVAILABLE' and
@@ -5403,11 +5406,14 @@ def _remote_test_attempt_backend(record, d6, *, backend=None):
         return selfdev_test_backend.BACKEND_LABEL_EC2
     if backend is None:
         backend = selfdev_test_backend.read_backend()
+    selected_label = selfdev_test_backend.backend_label(backend)
     unreachable_codes = _unreachable_codes_for_backend(backend)
     for outcome in reversed(outcomes):
         if (type(outcome) is not dict or outcome.get('executor_task') != executor_task or
                 outcome.get('sha') != head):
             continue
+        if _attempt_backend_label(outcome) != selected_label:
+            break
         if (outcome.get('result') == 'TIMEOUT' or
                 (outcome.get('result') == 'UNAVAILABLE' and
                  outcome.get('code') in unreachable_codes) or
@@ -5471,13 +5477,20 @@ def _remote_test_unreachable_count(record, d6, *, backend=None):
         return 0
     if backend is None:
         backend = selfdev_test_backend.read_backend()
+    selected_label = selfdev_test_backend.backend_label(backend)
     unreachable_codes = _unreachable_codes_for_backend(backend)
-    return sum(1 for outcome in outcomes
-               if type(outcome) is dict and
-               outcome.get('executor_task') == executor_task and
-               outcome.get('sha') == head and
-               outcome.get('result') == 'UNAVAILABLE' and
-               outcome.get('code') in unreachable_codes)
+    count = 0
+    for outcome in reversed(outcomes):
+        if (type(outcome) is not dict or
+                outcome.get('executor_task') != executor_task or
+                outcome.get('sha') != head):
+            continue
+        if _attempt_backend_label(outcome) != selected_label:
+            break
+        if (outcome.get('result') == 'UNAVAILABLE' and
+                outcome.get('code') in unreachable_codes):
+            count += 1
+    return count
 
 
 def _remote_test_timeout_count(record, d6):
