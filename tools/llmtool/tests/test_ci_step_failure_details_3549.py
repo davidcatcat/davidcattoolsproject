@@ -173,6 +173,53 @@ class CiStepFailureDetails3549Tests(unittest.TestCase):
         self.assertTrue(excerpt.endswith('##[error]Process completed with exit code 1.'))
         self.assertNotIn('+generated line 0 ', excerpt)
 
+    def test_an_error_line_longer_than_the_budget_keeps_a_bounded_message(self):
+        # #3549 F1: one error line longer than the whole byte budget, after
+        # several shorter step lines, still reaches the excerpt in bounded form.
+        message = ('The working tree is not clean after the build; '
+                   'changed file tools/llmtool/README.md. ' * 120)
+        self.assertGreater(len(message.encode('utf-8')), review_repair.CI_EXCERPT_MAX_BYTES)
+        log = '\n'.join([
+            f'2026-12-01T10:00:10.0000000Z ##[group]Run {STEP}',
+            f'2026-12-01T10:00:10.1000000Z {STEP}',
+            '2026-12-01T10:00:10.2000000Z ##[endgroup]',
+            '2026-12-01T10:00:10.4000000Z  M tools/llmtool/README.md',
+            f'2026-12-01T10:00:11.0000000Z ##[error]{message}',
+        ])
+        screened = []
+
+        def screen(value, limit):
+            screened.append((value, limit))
+            return value
+
+        with patch.object(task_submission_cli, '_screen_text', side_effect=screen):
+            excerpt, failing_tests, _modules, run_id, job_id, unavailable = (
+                self._details(log))
+        self.assertEqual(screened, [(excerpt, review_repair.CI_EXCERPT_MAX_BYTES + 1024)])
+        lines = excerpt.splitlines()
+        header = (f'CI step failure: job=check (Linux 3.14) '
+                  f'job_id={JOB_ID} failed_step={STEP}')
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], header)
+        self.assertTrue(lines[1].startswith(
+            '##[error]The working tree is not clean after the build; '
+            'changed file tools/llmtool/README.md.'))
+        self.assertTrue(f'##[error]{message}'.startswith(lines[1]))
+        self.assertEqual(len(excerpt.encode('utf-8')), review_repair.CI_EXCERPT_MAX_BYTES)
+        self.assertEqual(failing_tests, [])
+        self.assertEqual((run_id, job_id), (RUN_ID, JOB_ID))
+        self.assertFalse(unavailable)
+
+    def test_a_long_multibyte_error_line_is_cut_on_a_character_boundary(self):
+        message = 'Arbeitsbaum geändert: tools/llmtool/README.md. ' * 150
+        log = '\n'.join([f'##[group]Run {STEP}', '##[endgroup]', f'##[error]{message}'])
+        excerpt = self._details(log)[0]
+        lines = excerpt.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(f'##[error]{message}'.startswith(lines[1]))
+        self.assertGreater(len(lines[1]), len('##[error]'))
+        self.assertLessEqual(len(excerpt.encode('utf-8')), review_repair.CI_EXCERPT_MAX_BYTES)
+
     def test_a_screen_refusal_of_the_step_excerpt_is_not_swallowed(self):
         refusal = LLMToolError('screen refused the excerpt')
         with patch.object(task_submission_cli, '_screen_text', side_effect=refusal):

@@ -1738,6 +1738,10 @@ def _ci_step_failure_excerpt(job_name, job_id, step, step_lines):
     the step's own log. It goes through _ci_log_excerpt, the same screen and
     line and byte bound as a failing-test excerpt. The step tail is cut first,
     so the bound never drops the naming line.
+
+    The tail keeps whole lines only. The step's last line is its last error
+    line; when that line alone is longer than the byte budget, a bounded start
+    of it is kept instead, so the failure message is never dropped.
     """
     max_lines = min(repair_policy.ci_excerpt_max_lines(),
                     review_repair.CI_EXCERPT_MAX_LINES)
@@ -1745,11 +1749,20 @@ def _ci_step_failure_excerpt(job_name, job_id, step, step_lines):
               f'job_id={job_id} failed_step={step}')
     body = step_lines[-max(max_lines - 1, 0):] if max_lines > 1 else []
     budget = review_repair.CI_EXCERPT_MAX_BYTES - len(header.encode('utf-8')) - 1
-    raw = '\n'.join(body).encode('utf-8', errors='replace')
-    body_text = raw[-budget:].decode('utf-8', errors='ignore') if budget > 0 else ''
-    if body_text and body_text.count('\n') + 1 < len(body):
-        # A byte cut mid-line: keep whole lines only.
-        body_text = body_text.split('\n', 1)[1] if '\n' in body_text else ''
+    kept = []
+    used = 0
+    for line in reversed(body):
+        size = len(line.encode('utf-8', errors='replace')) + (1 if kept else 0)
+        if used + size > budget:
+            break
+        kept.append(line)
+        used += size
+    kept.reverse()
+    if not kept and body and budget > 0:
+        # #3549 F1: the error line alone exceeds the budget; keep its bounded start.
+        raw = body[-1].encode('utf-8', errors='replace')[:budget]
+        kept = [raw.decode('utf-8', errors='ignore')]
+    body_text = '\n'.join(kept)
     text = header if not body_text.strip() else f'{header}\n{body_text}'
     return _ci_log_excerpt(text)
 
