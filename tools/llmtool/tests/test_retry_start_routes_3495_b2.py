@@ -336,11 +336,11 @@ class RetryStartRoutesB2Tests(unittest.TestCase):
                 patch.object(cli, '_claude_developer_profile',
                              return_value=('claude-test-model', 'medium', '/nonexistent/cfg')),
                 patch.object(cli, '_gw_agent_endpoint', return_value=(
-                    {'type': 'openai-compatible', 'model': 'gw-test-model',
+                    {'type': 'openai-compatible', 'model': 'gw-agent-test-model',
                      'base_url': 'https://gateway.example.com'},
                     {'max_tokens': 2048})),
                 patch.object(cli, '_gw_agent_developer_profile',
-                             return_value=('gw-test-model', 'low')),
+                             return_value=('gw-agent-test-model', 'low')),
                 patch.object(cli, 'installed_gateway_stale', return_value=False),
                 patch.object(cli.repair_policy, 'gw_agent_max_turns', return_value=8),
                 patch.object(cli.shutil, 'which', return_value='/nonexistent/bin/tool'),
