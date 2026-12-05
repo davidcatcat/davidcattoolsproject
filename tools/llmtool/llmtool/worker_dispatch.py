@@ -781,16 +781,36 @@ def _start_retry_executor_bound(current, old, new):
 
     Neither delegate writes executor_task_id, so the unchanged completion names
     the executor Task. A record that does name one must name that same Task.
-    The gate already requires the expected completion to equal the stored one
-    and allows only developer and start_failures in the changes, so a write that
-    would change the completion's executor Task is refused before this check.
+    A direct-result callback, or callback evidence, that names an executor Task
+    must name that same Task too, so a retry can never move the callback to
+    another D6. The gate already requires the expected completion to equal the
+    stored one and allows only developer and start_failures in the changes, so a
+    write that would change the completion's executor Task is refused before
+    this check.
     """
     completion = current.get('completion') if type(current) is dict else None
     executor = completion.get('executor_task_id') if type(completion) is dict else None
     if type(executor) is not str or not executor:
         return False
-    return all('executor_task_id' not in record or record['executor_task_id'] == executor
-               for record in (old, new))
+    for record in (old, new):
+        if 'executor_task_id' in record and record['executor_task_id'] != executor:
+            return False
+        callback = record.get('direct_result_callback')
+        if callback is None:
+            continue
+        if type(callback) is not dict:
+            return False
+        if ('executor_task_id' in callback and
+                callback['executor_task_id'] != executor):
+            return False
+        evidence = callback.get('evidence')
+        if evidence is None:
+            continue
+        if type(evidence) is not dict:
+            return False
+        if 'executor_task_id' in evidence and evidence['executor_task_id'] != executor:
+            return False
+    return True
 
 
 def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,

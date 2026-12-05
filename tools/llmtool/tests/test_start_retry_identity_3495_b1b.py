@@ -46,7 +46,30 @@ READ = ['src/context.py', WRITE]
 ACCEPTANCE = ['The module handles the start-retry identity rule.']
 EGRESS = 'Plain project prose only.'
 CREATED_AT = '2026-12-05T12:00:00Z'
-CALLBACK = {'state': 'WAITING_EXECUTOR', 'executor_task_id': D6}
+# The delegate's pre-spawn callback: both the callback and its evidence name
+# the executor Task (task_submission_cli._direct_result_callback).
+CALLBACK = {
+    'state': 'WAITING_EXECUTOR',
+    'executor_task_id': D6,
+    'evidence': {
+        'task_id': TASK_ID,
+        'run_id': RUN_ID,
+        'contract_digest': CONTRACT,
+        'executor_task_id': D6,
+        'executor_identity': 'start-retry-identity-delegate',
+        'executor_session_ref': 'start-retry-identity-callback-session',
+        'executor_native_session_id': None,
+        'executor_native_session': 'UNKNOWN',
+        'execution_mode': 'DIRECT_D6',
+        'root': '/nonexistent/start-retry-identity-b1b',
+        'common_dir': '/nonexistent/start-retry-identity-b1b/.git',
+        'branch': 'feat/start-retry-identity-b1b',
+        'source_sha': SOURCE,
+        'result_head': None,
+        'verification_state': 'NOT_STARTED',
+        'test_policy': 'LOCAL',
+    },
+}
 
 # The base field sets of the delegates at this Task's base. AGY writes
 # owner_assignment_ref but not executor_task_id; gw-agent writes neither.
@@ -282,6 +305,10 @@ class StartRetryIdentityTests(unittest.TestCase):
                     worker_dispatch.task_store_attempts(current, changes),
                     [(profile, 'START_RETRY')],
                 )
+                self.assertEqual(
+                    failed['direct_result_callback']['executor_task_id'], D6)
+                self.assertEqual(
+                    failed['direct_result_callback']['evidence']['executor_task_id'], D6)
                 self.assertIsNone(self._authorize(current, changes, expected))
                 entry = current['dispatch_audit'][-1]
                 self.assertEqual(
@@ -349,6 +376,36 @@ class StartRetryIdentityTests(unittest.TestCase):
             with self.subTest(profile=profile, case='record names another executor'):
                 current, changes, expected = _payload(
                     profile, old_overrides={'executor_task_id': 'other-executor'})
+                self._assert_precondition(current, changes, expected)
+
+    def test_changed_callback_executor_task_is_refused_per_route(self):
+        for profile in self.ROUTES:
+            with self.subTest(profile=profile, case='new callback'):
+                current, changes, expected = _payload(profile)
+                changes['developer']['direct_result_callback'][
+                    'executor_task_id'] = 'other-executor'
+                self._assert_precondition(current, changes, expected)
+
+            with self.subTest(profile=profile, case='new callback evidence'):
+                current, changes, expected = _payload(profile)
+                changes['developer']['direct_result_callback']['evidence'][
+                    'executor_task_id'] = 'other-executor'
+                self._assert_precondition(current, changes, expected)
+
+            with self.subTest(profile=profile, case='failed callback'):
+                current, changes, expected = _payload(
+                    profile,
+                    old_overrides={'direct_result_callback': dict(
+                        CALLBACK, executor_task_id='other-executor')})
+                self._assert_precondition(current, changes, expected)
+
+            with self.subTest(profile=profile, case='failed callback evidence'):
+                current, changes, expected = _payload(
+                    profile,
+                    old_overrides={'direct_result_callback': dict(
+                        CALLBACK,
+                        evidence=dict(CALLBACK['evidence'],
+                                      executor_task_id='other-executor'))})
                 self._assert_precondition(current, changes, expected)
 
     def test_per_task_retry_limit_is_unchanged(self):
