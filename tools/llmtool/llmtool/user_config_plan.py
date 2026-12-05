@@ -17,6 +17,7 @@ with the existing ``TRUST_*`` refusal codes.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 import hashlib
 import json
 import os
@@ -108,6 +109,10 @@ def _config_invalid():
 
 def _read_config_bytes(path):
     """Return input config bytes, refusing anything but a plain own file."""
+    try:
+        path = os.fspath(path)
+    except (TypeError, ValueError):
+        raise _config_invalid() from None
     if type(path) is not str or not path or "\x00" in path:
         raise _config_invalid()
     flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
@@ -147,17 +152,59 @@ def _parse_strict_json(raw, error_code):
         trust._check_json_nesting(text)
         return json.loads(text, object_pairs_hook=trust._pairs,
                           parse_constant=trust._constant)
-    except (UnicodeError, ValueError, RecursionError):
+    except Exception:
         raise UserConfigPlanError(error_code) from None
 
 
+def _validate_repository_config(repository):
+    if (type(repository) is not dict or
+            set(repository) != {"slug", "dispatch_issue", "dispatch_evidence_pr"}):
+        raise _config_invalid()
+    slug = repository["slug"]
+    dispatch_issue = repository["dispatch_issue"]
+    evidence_pr = repository["dispatch_evidence_pr"]
+    if (type(slug) is not str or not slug or
+            type(dispatch_issue) is not int or dispatch_issue < 1 or
+            type(evidence_pr) is not int or evidence_pr < 1):
+        raise _config_invalid()
+
+
 def _parse_input_config(raw):
+    """Parse and validate the entire input config at the public entry."""
+    if type(raw) is not bytes or not 1 <= len(raw) <= trust.MAX_TRUST_BYTES:
+        raise _config_invalid()
     value = _parse_strict_json(raw, PLAN_CONFIG_INVALID)
     if (type(value) is not dict or
             not _REQUIRED_INPUT_FIELDS <= set(value) <= _INPUT_FIELDS):
         raise _config_invalid()
-    if type(value["developer_routes"]) is not dict:
+
+    repository = value["repository"]
+    _validate_repository_config(repository)
+    try:
+        _owner_ref, policy_evidence_ref = (
+            worker_dispatch._build_reference_patterns(repository))
+    except Exception:
+        raise _config_invalid() from None
+
+    evidence_ref = value["evidence_ref"]
+    if (type(evidence_ref) is not str or
+            policy_evidence_ref.fullmatch(evidence_ref) is None):
         raise _config_invalid()
+
+    if "decided_at" in value:
+        decided_at = value["decided_at"]
+        if type(decided_at) is not str:
+            raise _config_invalid()
+        try:
+            if date.fromisoformat(decided_at).isoformat() != decided_at:
+                raise _config_invalid()
+        except Exception:
+            raise _config_invalid() from None
+
+    try:
+        _validate_route_config(value["developer_routes"])
+    except Exception:
+        raise _config_invalid() from None
     return value
 
 
@@ -176,15 +223,22 @@ def _validate_route_config(value):
             type(value.get("routes")) is not dict):
         raise RouteError(ROUTE_CONFIG_INVALID)
     if "remote_test_timeout" in value:
-        if not developer_routes._timeout_value_ok(
-                value["remote_test_timeout"],
-                developer_routes._REMOTE_TEST_TIMEOUT_CAP_SECONDS):
+        if (type(value["remote_test_timeout"]) is not int or
+                not developer_routes._timeout_value_ok(
+                    value["remote_test_timeout"],
+                    developer_routes._REMOTE_TEST_TIMEOUT_CAP_SECONDS)):
             raise RouteError(ROUTE_CONFIG_INVALID)
     routes = value["routes"]
     if ("agy" not in routes or
             set(routes) - {"agy", "claude", "gw-agent", "opencode"} or
             any(type(routes[name]) is not dict for name in routes)):
         raise RouteError(ROUTE_CONFIG_INVALID)
+    for item in routes.values():
+        if ("default_timeout" in item and
+                type(item["default_timeout"]) is not int):
+            raise RouteError(ROUTE_CONFIG_INVALID)
+        if "max_timeout" in item and type(item["max_timeout"]) is not int:
+            raise RouteError(ROUTE_CONFIG_INVALID)
     if not all(developer_routes._route_timeouts_ok(item)
                for item in routes.values()):
         raise RouteError(ROUTE_CONFIG_INVALID)
@@ -196,19 +250,22 @@ def _validate_route_config(value):
         ("max_source_total_bytes", developer_routes.max_source_total_bytes_ok),
     )
     for key, validator in checks:
-        if not all(validator(item[key]) for item in routes.values()
-                   if key in item):
+        if not all(type(item[key]) is int and validator(item[key])
+                   for item in routes.values() if key in item):
             raise RouteError(ROUTE_CONFIG_INVALID)
 
     agy = routes["agy"]
     expected_agy = {"executable", "default_model", "default_effort",
                     "denied_dirs", "state_dirs"}
     if (set(agy) - ROUTE_LIMIT_KEYS - {"allowed_models"} != expected_agy or
+            type(agy["executable"]) is not str or
             agy["executable"] != "agy" or
             not developer_routes._agy_model_ok(agy["default_model"]) or
+            type(agy["default_effort"]) is not str or
             agy["default_effort"] not in ("minimal", "low", "medium", "high") or
             type(agy["denied_dirs"]) is not list or
             agy["denied_dirs"] != [".gemini"] or
+            type(agy["state_dirs"]) is not dict or
             agy["state_dirs"] != {"policy": "private-temp-only"} or
             not developer_routes._optional_listed_models_ok(
                 agy, developer_routes._agy_model_ok)):
@@ -220,13 +277,16 @@ def _validate_route_config(value):
                            "denied_dirs", "state_dirs"}
         if (set(claude) - ROUTE_LIMIT_KEYS - {"allowed_models"} !=
                 expected_claude or
+                type(claude.get("executable")) is not str or
                 claude.get("executable") != "claude" or
                 not developer_routes._developer_model_ok(
                     claude.get("default_model")) or
+                type(claude.get("default_effort")) is not str or
                 claude.get("default_effort") not in
                 ("low", "medium", "high", "xhigh", "max") or
                 type(claude.get("denied_dirs")) is not list or
                 claude["denied_dirs"] != [".claude"] or
+                type(claude.get("state_dirs")) is not dict or
                 claude.get("state_dirs") != {"policy": "private-temp-only"} or
                 not developer_routes._optional_listed_models_ok(
                     claude, developer_routes._developer_model_ok)):
@@ -243,6 +303,7 @@ def _validate_route_config(value):
                      gw["package_path"].startswith("~/")) or
                 not developer_routes._generic_model_ok(
                     gw.get("default_model")) or
+                type(gw.get("default_effort")) is not str or
                 gw.get("default_effort") not in
                 ("minimal", "low", "medium", "high") or
                 type(gw.get("profile_name")) is not str or
@@ -251,6 +312,7 @@ def _validate_route_config(value):
                 "auth_env" not in gw["profile"] or
                 gw["profile"].get("auth_env") not in
                 (None, "GW_AGENT_API_KEY") or
+                type(gw["profile"].get("model")) is not str or
                 gw["profile"].get("model") != gw["default_model"] or
                 type(gw.get("allowed_data_classes")) is not list or
                 not gw["allowed_data_classes"] or
@@ -263,6 +325,8 @@ def _validate_route_config(value):
                 not developer_routes._allowed_models_ok(
                     gw.get("allowed_models"), gw["default_model"],
                     developer_routes._generic_model_ok) or
+                type(gw.get("budgets")) is not dict or
+                any(type(val) is not int for val in gw["budgets"].values()) or
                 not developer_routes._gw_agent_budgets_ok(
                     gw.get("budgets"), gw.get("profile")) or
                 gw["profile"].get("model") not in gw["allowed_models"]):
@@ -272,9 +336,11 @@ def _validate_route_config(value):
         opencode = routes["opencode"]
         if (set(opencode) - ROUTE_LIMIT_KEYS - {"allowed_models"} !=
                 {"executable", "default_model", "default_effort"} or
+                type(opencode.get("executable")) is not str or
                 opencode.get("executable") != "opencode" or
                 not developer_routes._opencode_model_ok(
                     opencode.get("default_model")) or
+                type(opencode.get("default_effort")) is not str or
                 opencode.get("default_effort") not in
                 ("low", "medium", "high") or
                 not developer_routes._optional_listed_models_ok(
@@ -346,14 +412,14 @@ def _plan_worker_policy(config_dir, input_config):
         patterns = worker_dispatch._build_reference_patterns(repository)
         template_doc = policy_template.build_all_paused_policy(
             repository, evidence_ref, decided_at=decided_at)
-    except (LLMToolError, ValueError, TypeError):
-        raise UserConfigPlanError(WORKER_REPOSITORY_CONFIG_INVALID) from None
+    except Exception:
+        raise _config_invalid() from None
 
     template_bytes = _serialize_json(template_doc)
     try:
         worker_dispatch._parse_policy(template_bytes, patterns)
-    except (ValueError, UnicodeError, TypeError, RecursionError):
-        raise UserConfigPlanError(WORKER_POLICY_INVALID) from None
+    except Exception:
+        raise _config_invalid() from None
 
     current_bytes = _read_existing_file(config_dir, WORKER_POLICY_FILENAME)
     if current_bytes is None:
@@ -514,7 +580,7 @@ def build_user_config_plan(config_path, *, env=None, home=None):
             "\x00" in config_dir):
         raise UserConfigPlanError(CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE)
 
-    config_raw = _read_config_bytes(os.fspath(config_path))
+    config_raw = _read_config_bytes(config_path)
     input_config = _parse_input_config(config_raw)
 
     policy_plan = _plan_worker_policy(config_dir, input_config)

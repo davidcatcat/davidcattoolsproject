@@ -20,6 +20,7 @@ from unittest import mock
 from llmtool import (
     developer_routes,
     policy_template,
+    trust,
     user_config_plan,
     worker_dispatch,
 )
@@ -887,6 +888,222 @@ class UserConfigPlanTests(unittest.TestCase):
                 str(self.config_path), env={}, home=str(self.home)
             )
         self.assertEqual(raised_cfg.exception.code, PLAN_CONFIG_INVALID)
+
+    def test_input_boundary_table_refuses_all_malformed_inputs(self):
+        def base_doc():
+            return {
+                "repository": _repository(),
+                "evidence_ref": EVIDENCE_REF,
+                "decided_at": "2026-01-01",
+                "developer_routes": {
+                    "schema_version": 1,
+                    "remote_test_timeout": 1200,
+                    "routes": {
+                        "agy": {
+                            **_agy_route(),
+                            "allowed_models": ["gemini-2.5-pro"],
+                            "default_timeout": 600,
+                            "max_timeout": 1800,
+                            "max_diff_bytes": 65536,
+                            "max_task_paths": 10,
+                            "max_prompt_bytes": 4096,
+                            "max_source_file_bytes": 4096,
+                            "max_source_total_bytes": 8192,
+                        },
+                        "claude": _claude_route(),
+                        "gw-agent": _gw_agent_route(),
+                        "opencode": {
+                            "executable": "opencode",
+                            "default_model": "openai/gpt-5",
+                            "default_effort": "medium",
+                        },
+                    },
+                    "roles": {
+                        **_roles_registry(),
+                        "codex-reviewer": {
+                            "default_model": "gpt-5.4",
+                            "timeout": 1800,
+                        },
+                    },
+                },
+            }
+
+        def mutate(fn):
+            doc = base_doc()
+            fn(doc)
+            return (json.dumps(doc) + "\n").encode("utf-8")
+
+        cases = [
+            # Top-level keys
+            ("repository missing", mutate(lambda d: d.pop("repository"))),
+            ("repository null", mutate(lambda d: d.__setitem__("repository", None))),
+            ("repository wrong type", mutate(lambda d: d.__setitem__("repository", []))),
+            ("evidence_ref missing", mutate(lambda d: d.pop("evidence_ref"))),
+            ("evidence_ref null", mutate(lambda d: d.__setitem__("evidence_ref", None))),
+            ("evidence_ref wrong type", mutate(lambda d: d.__setitem__("evidence_ref", 123))),
+            ("decided_at null", mutate(lambda d: d.__setitem__("decided_at", None))),
+            ("decided_at wrong type", mutate(lambda d: d.__setitem__("decided_at", 20260101))),
+            ("developer_routes missing", mutate(lambda d: d.pop("developer_routes"))),
+            ("developer_routes null", mutate(lambda d: d.__setitem__("developer_routes", None))),
+            ("developer_routes wrong type", mutate(lambda d: d.__setitem__("developer_routes", []))),
+            # repository keys
+            ("repository.slug missing", mutate(lambda d: d["repository"].pop("slug"))),
+            ("repository.slug null", mutate(lambda d: d["repository"].__setitem__("slug", None))),
+            ("repository.slug wrong type", mutate(lambda d: d["repository"].__setitem__("slug", 123))),
+            ("repository without dispatch_issue", mutate(lambda d: d["repository"].pop("dispatch_issue"))),
+            ("repository.dispatch_issue null", mutate(lambda d: d["repository"].__setitem__("dispatch_issue", None))),
+            ("repository.dispatch_issue wrong type", mutate(lambda d: d["repository"].__setitem__("dispatch_issue", "1"))),
+            ("repository.dispatch_issue bool", mutate(lambda d: d["repository"].__setitem__("dispatch_issue", True))),
+            ("repository.dispatch_evidence_pr missing", mutate(lambda d: d["repository"].pop("dispatch_evidence_pr"))),
+            ("repository.dispatch_evidence_pr null", mutate(lambda d: d["repository"].__setitem__("dispatch_evidence_pr", None))),
+            ("repository.dispatch_evidence_pr wrong type", mutate(lambda d: d["repository"].__setitem__("dispatch_evidence_pr", "2"))),
+            ("repository.dispatch_evidence_pr bool", mutate(lambda d: d["repository"].__setitem__("dispatch_evidence_pr", True))),
+            # developer_routes top-level keys
+            ("schema_version missing", mutate(lambda d: d["developer_routes"].pop("schema_version"))),
+            ("schema_version null", mutate(lambda d: d["developer_routes"].__setitem__("schema_version", None))),
+            ("schema_version wrong type", mutate(lambda d: d["developer_routes"].__setitem__("schema_version", "1"))),
+            ("schema_version bool", mutate(lambda d: d["developer_routes"].__setitem__("schema_version", True))),
+            ("remote_test_timeout null", mutate(lambda d: d["developer_routes"].__setitem__("remote_test_timeout", None))),
+            ("remote_test_timeout wrong type", mutate(lambda d: d["developer_routes"].__setitem__("remote_test_timeout", "60"))),
+            ("remote_test_timeout bool", mutate(lambda d: d["developer_routes"].__setitem__("remote_test_timeout", True))),
+            ("routes missing", mutate(lambda d: d["developer_routes"].pop("routes"))),
+            ("routes null", mutate(lambda d: d["developer_routes"].__setitem__("routes", None))),
+            ("routes wrong type", mutate(lambda d: d["developer_routes"].__setitem__("routes", []))),
+            ("roles null", mutate(lambda d: d["developer_routes"].__setitem__("roles", None))),
+            ("roles wrong type", mutate(lambda d: d["developer_routes"].__setitem__("roles", []))),
+            ("roles.codex-reviewer.timeout null", mutate(lambda d: d["developer_routes"]["roles"]["codex-reviewer"].__setitem__("timeout", None))),
+            ("roles.codex-reviewer.timeout wrong type", mutate(lambda d: d["developer_routes"]["roles"]["codex-reviewer"].__setitem__("timeout", "60"))),
+            ("roles.codex-reviewer.timeout bool", mutate(lambda d: d["developer_routes"]["roles"]["codex-reviewer"].__setitem__("timeout", True))),
+            # routes.agy keys
+            ("routes.agy missing", mutate(lambda d: d["developer_routes"]["routes"].pop("agy"))),
+            ("routes.agy null", mutate(lambda d: d["developer_routes"]["routes"].__setitem__("agy", None))),
+            ("routes.agy wrong type", mutate(lambda d: d["developer_routes"]["routes"].__setitem__("agy", []))),
+            ("agy.executable missing", mutate(lambda d: d["developer_routes"]["routes"]["agy"].pop("executable"))),
+            ("agy.executable null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("executable", None))),
+            ("agy.executable wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("executable", 1))),
+            ("agy.default_model missing", mutate(lambda d: d["developer_routes"]["routes"]["agy"].pop("default_model"))),
+            ("agy.default_model null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("default_model", None))),
+            ("agy.default_model wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("default_model", 1))),
+            ("agy.default_effort missing", mutate(lambda d: d["developer_routes"]["routes"]["agy"].pop("default_effort"))),
+            ("agy.default_effort null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("default_effort", None))),
+            ("agy.default_effort wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("default_effort", 1))),
+            ("agy.denied_dirs missing", mutate(lambda d: d["developer_routes"]["routes"]["agy"].pop("denied_dirs"))),
+            ("agy.denied_dirs null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("denied_dirs", None))),
+            ("agy.denied_dirs wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("denied_dirs", ".gemini"))),
+            ("agy.state_dirs missing", mutate(lambda d: d["developer_routes"]["routes"]["agy"].pop("state_dirs"))),
+            ("agy.state_dirs null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("state_dirs", None))),
+            ("agy.state_dirs wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("state_dirs", []))),
+            ("agy.allowed_models null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("allowed_models", None))),
+            ("agy.allowed_models wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("allowed_models", "gemini-2.5-pro"))),
+            # Route limit keys (including bool in place of number)
+            ("agy.default_timeout null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("default_timeout", None))),
+            ("agy.default_timeout wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("default_timeout", "600"))),
+            ("agy.default_timeout bool", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("default_timeout", True))),
+            ("agy.max_timeout null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_timeout", None))),
+            ("agy.max_timeout wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_timeout", "1800"))),
+            ("agy.max_timeout bool", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_timeout", True))),
+            ("agy.max_diff_bytes null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_diff_bytes", None))),
+            ("agy.max_diff_bytes wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_diff_bytes", "65536"))),
+            ("agy.max_diff_bytes bool", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_diff_bytes", True))),
+            ("agy.max_task_paths null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_task_paths", None))),
+            ("agy.max_task_paths wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_task_paths", "10"))),
+            ("agy.max_task_paths bool", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_task_paths", True))),
+            ("agy.max_prompt_bytes null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_prompt_bytes", None))),
+            ("agy.max_prompt_bytes wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_prompt_bytes", "4096"))),
+            ("agy.max_prompt_bytes bool", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_prompt_bytes", True))),
+            ("agy.max_source_file_bytes null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_source_file_bytes", None))),
+            ("agy.max_source_file_bytes wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_source_file_bytes", "4096"))),
+            ("agy.max_source_file_bytes bool", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_source_file_bytes", True))),
+            ("agy.max_source_total_bytes null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_source_total_bytes", None))),
+            ("agy.max_source_total_bytes wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_source_total_bytes", "8192"))),
+            ("agy.max_source_total_bytes bool", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_source_total_bytes", True))),
+            # routes.claude, routes.opencode, routes.gw-agent
+            ("claude.executable missing", mutate(lambda d: d["developer_routes"]["routes"]["claude"].pop("executable"))),
+            ("claude.executable null", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("executable", None))),
+            ("claude.executable wrong type", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("executable", 1))),
+            ("opencode.executable missing", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].pop("executable"))),
+            ("opencode.executable null", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].__setitem__("executable", None))),
+            ("opencode.executable wrong type", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].__setitem__("executable", 1))),
+            ("gw-agent.package_path missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].pop("package_path"))),
+            ("gw-agent.package_path null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("package_path", None))),
+            ("gw-agent.package_path wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("package_path", 1))),
+            ("gw-agent.profile_name missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].pop("profile_name"))),
+            ("gw-agent.profile missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].pop("profile"))),
+            ("gw-agent.profile.auth_env missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].pop("auth_env"))),
+            ("gw-agent.profile.model missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].pop("model"))),
+            ("gw-agent.budgets missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].pop("budgets"))),
+            ("gw-agent.budgets null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("budgets", None))),
+            ("gw-agent.budgets wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("budgets", []))),
+            ("gw-agent.budgets.max_turns missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].pop("max_turns"))),
+            ("gw-agent.budgets.max_turns null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_turns", None))),
+            ("gw-agent.budgets.max_turns wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_turns", "10"))),
+            ("gw-agent.budgets.max_turns bool", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_turns", True))),
+            ("gw-agent.budgets.max_input_tokens bool", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_input_tokens", True))),
+            ("gw-agent.budgets.max_output_tokens bool", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_output_tokens", True))),
+            ("gw-agent.budgets.max_wall_seconds bool", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_wall_seconds", True))),
+            ("gw-agent.budgets.max_tool_result_bytes bool", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_tool_result_bytes", True))),
+            ("gw-agent.budgets.max_sent_bytes bool", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_sent_bytes", True))),
+            # Raw byte bounds & JSON decoding
+            ("too deep", b"[" * 4000 + b"0" + b"]" * 4000),
+            ("too large", b" " * (trust.MAX_TRUST_BYTES + 1)),
+            ("not JSON", b"{not-json"),
+            ("empty bytes", b""),
+            ("UTF-8 BOM", b"\xef\xbb\xbf{}"),
+        ]
+
+        for label, payload in cases:
+            with self.subTest(case=label):
+                self.config_path.write_bytes(payload)
+                self.config_path.chmod(0o600)
+                before = _snapshot(self.home)
+                with self.assertRaises(UserConfigPlanError) as raised:
+                    build_user_config_plan(
+                        str(self.config_path), env={}, home=str(self.home)
+                    )
+                self.assertEqual(raised.exception.code, PLAN_CONFIG_INVALID)
+                self.assertEqual(_snapshot(self.home), before)
+
+    def test_unexpected_helper_errors_refuse_with_plan_config_invalid(self):
+        self._write_input_config(
+            decided_at="2026-01-01",
+            extra_routes={"claude": _claude_route(), "gw-agent": _gw_agent_route()},
+        )
+        doc = json.loads(self.config_path.read_text(encoding="utf-8"))
+        doc["developer_routes"]["remote_test_timeout"] = 1200
+        doc["developer_routes"]["roles"] = _roles_registry()
+        doc["developer_routes"]["routes"]["agy"]["default_timeout"] = 600
+        doc["developer_routes"]["routes"]["agy"]["max_timeout"] = 1800
+        doc["developer_routes"]["routes"]["agy"]["max_diff_bytes"] = 65536
+        self.config_path.write_bytes(
+            (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        )
+        self.config_path.chmod(0o600)
+
+        helpers = [
+            (json, "loads"),
+            (trust, "_check_json_nesting"),
+            (worker_dispatch, "_build_reference_patterns"),
+            (policy_template, "build_all_paused_policy"),
+            (worker_dispatch, "_parse_policy"),
+            (developer_routes, "_timeout_value_ok"),
+            (developer_routes, "_route_timeouts_ok"),
+            (developer_routes, "max_diff_bytes_ok"),
+            (developer_routes, "_agy_model_ok"),
+            (developer_routes, "_role_models"),
+        ]
+
+        for target, attr in helpers:
+            with self.subTest(helper=f"{target.__name__}.{attr}"):
+                before = _snapshot(self.home)
+                with mock.patch.object(
+                    target, attr, side_effect=RuntimeError("unexpected helper failure")
+                ):
+                    with self.assertRaises(UserConfigPlanError) as raised:
+                        build_user_config_plan(
+                            str(self.config_path), env={}, home=str(self.home)
+                        )
+                self.assertEqual(raised.exception.code, PLAN_CONFIG_INVALID)
+                self.assertEqual(_snapshot(self.home), before)
 
 
 if __name__ == "__main__":
