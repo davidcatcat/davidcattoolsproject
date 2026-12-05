@@ -454,14 +454,20 @@ class FailedEventTest(unittest.TestCase):
     def test_dict_subclass_claim_gives_plain_dict_result(self):
         # Old result: type(item) is dict skipped every dict subclass claim
         # (refused REVIEW_FAIL_EVENT_MISSING). New: no shape check of its own,
-        # so it gives the result review_classify gives for the plain dict.
-        packet, _event = self._call([_DictSubclass(_event_claim())])
-        self.assertEqual(packet['version'], 1)
-        self.assertEqual(packet['failed_head'], HEAD)
-        self.assertEqual(
-            self._refused_code([_DictSubclass(_event_claim(review_kind='security', version=95))],
-                               comments=[_fail_comment(95)]),
-            'REVIEW_FAIL_EVENT_MISSING')
+        # so it gives the result review_classify gives for the plain dict,
+        # whether passed in a list or as a single claim.
+        for claims in ([_DictSubclass(_event_claim())],
+                       _DictSubclass(_event_claim())):
+            with self.subTest(single=not isinstance(claims, list)):
+                packet, _event = self._call(claims)
+                self.assertEqual(packet['version'], 1)
+                self.assertEqual(packet['failed_head'], HEAD)
+        for claims in ([_DictSubclass(_event_claim(review_kind='security', version=95))],
+                       _DictSubclass(_event_claim(review_kind='security', version=95))):
+            with self.subTest(kind='security', single=not isinstance(claims, list)):
+                self.assertEqual(
+                    self._refused_code(claims, comments=[_fail_comment(95)]),
+                    'REVIEW_FAIL_EVENT_MISSING')
 
 
 # ------------------------------------------------------------------- the guard

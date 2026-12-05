@@ -582,7 +582,7 @@ def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=Non
     on the same head.
     """
     claims = task.get('review_dispatch_claim')
-    claims = [claims] if type(claims) is dict else claims
+    claims = [claims] if isinstance(claims, dict) else claims
     if type(claims) is not list:
         _refuse('REVIEW_FAIL_EVENT_MISSING')
     events = task.get('completion_events', [])
