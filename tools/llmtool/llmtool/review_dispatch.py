@@ -1234,17 +1234,20 @@ def _review_return(claim):
     """Return a COMPLETED claim's stored verdict with its text screened at the CLI boundary.
 
     #2680: the verdict is the category ``review_classify.classify_stored_verdict``
-    gives the claim's stored ``review_result``. A claim of a kind it does not
-    recognise, or a stored result it answers ``unknown`` for (an unknown or
-    missing word, a result that is missing or not a dict), returns no word and
-    no text built from it: ``BLOCKED`` with ``REVIEW_TEXT_WITHHELD``, so the
-    caller posts nothing.
+    gives the claim's stored ``review_result``. A claim of a kind or version it
+    does not recognise (``classify_item_version`` answers ``unknown``), or a
+    stored result it answers ``unknown`` for (an unknown or missing word, a
+    result that is missing or not a dict), returns no word and no text built
+    from it: ``BLOCKED`` with ``REVIEW_TEXT_WITHHELD``, so the caller posts
+    nothing.
     """
     output = dict(claim)
     output.pop('review_result', None)
     category = review_classify.classify_stored_verdict(claim)
+    version = review_classify.classify_item_version(claim)
     result = claim.get('review_result')
-    if (category == review_classify.UNKNOWN or
+    if (version == review_classify.UNKNOWN or
+            category == review_classify.UNKNOWN or
             (category == review_classify.WORD_BLOCKED and
              result.get('review_text') == '')):
         output['verdict'] = review_classify.WORD_BLOCKED

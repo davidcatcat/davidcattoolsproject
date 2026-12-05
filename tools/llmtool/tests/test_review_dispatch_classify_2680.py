@@ -19,11 +19,15 @@ on write, so only a hand-edited or foreign record can hold them:
   has no ``verdict`` or an unlisted word -> was a bound verdict (the CLI test
   gate was skipped), now is not (the gate applies). A claim of unknown kind
   (``review_kind`` other than formal or security, no kind at version 91 or
-  above, a non-int version) -> was a bound verdict, now is not.
+  above, a non-int version) -> was a bound verdict, now is not. A claim of a
+  recognised kind at a version outside 1..9999 (0, -1, 10000) -> was a bound
+  verdict at that dispatch version, now is not.
 * ``_review_return``: an unlisted stored word -> was returned as it was with
   the text, now ``BLOCKED`` with ``REVIEW_TEXT_WITHHELD`` and no text. A
   missing or non-dict stored result -> was an ``AttributeError``, now
-  ``BLOCKED`` with ``REVIEW_TEXT_WITHHELD``.
+  ``BLOCKED`` with ``REVIEW_TEXT_WITHHELD``. A claim of a recognised kind at a
+  version outside 1..9999 (0, -1, 10000) -> was returned with its stored word
+  and the text, now ``BLOCKED`` with ``REVIEW_TEXT_WITHHELD`` and no text.
 * ``_match_posted``: a claim of unknown kind or version (another ``purpose``
   value, a broken ruling shape, an unknown ``review_kind``, no kind at version
   91 or above, a version outside 1..9999, a non-dict claim) -> was searched as
@@ -110,6 +114,17 @@ UNKNOWN_KIND_CLAIMS = {
 }
 
 
+# Claims of a recognised kind whose version review_classify answers unknown for.
+OUT_OF_RANGE_VERSION_CLAIMS = {
+    'formal version 0': lambda: _claim(review_kind='formal', version=0),
+    'formal version 10000': lambda: _claim(review_kind='formal', version=10000),
+    'unkinded version 0': lambda: _claim(version=0),
+    'unkinded version -1': lambda: _claim(version=-1),
+    'security version 10000': lambda: _claim(review_kind='security',
+                                             version=10000),
+}
+
+
 def _dispatch_version(claim):
     """The dispatch version the claim's raw version equalled before #2680."""
     version = claim.get('version') if type(claim) is dict else None
@@ -184,6 +199,13 @@ class ReplaysBoundVerdictTests(unittest.TestCase):
                 claim = build()
                 self.assertIs(
                     _replays([claim], version=_dispatch_version(claim)), False)
+
+    def test_out_of_range_version_does_not_count(self):
+        for name, build in OUT_OF_RANGE_VERSION_CLAIMS.items():
+            with self.subTest(name):
+                claim = build()
+                self.assertIs(_replays([claim], version=claim['version']),
+                              False)
 
     def test_unknown_stored_result_does_not_count(self):
         for name, build in UNKNOWN_RESULT_CLAIMS.items():
@@ -378,6 +400,7 @@ class ReviewReturnTests(unittest.TestCase):
     def test_unknown_claim_or_word_builds_no_result(self):
         unknown = dict(UNKNOWN_RESULT_CLAIMS)
         unknown.update(UNKNOWN_KIND_CLAIMS)
+        unknown.update(OUT_OF_RANGE_VERSION_CLAIMS)
         unknown['no result'] = lambda: _claim(review_result=_DROP)
         unknown['None result'] = lambda: _claim(review_result=None)
         for name, build in unknown.items():
