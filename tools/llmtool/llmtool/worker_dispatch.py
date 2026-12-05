@@ -754,6 +754,65 @@ _START_RETRY_CLASSIFIERS = {
 }
 
 
+def _start_retry_same_identity(old, new, profile):
+    """#3495 B1b: the identity fields a start-retry record must keep.
+
+    The Claude route keeps design section 3: every field is required in both
+    records with equal values. The AGY and gw-agent delegates do not write every
+    field (at this base neither writes executor_task_id, and gw-agent does not
+    write owner_assignment_ref), so for those routes an identity field may be
+    absent from both records. A field present in only one record, or present in
+    both with different values, refuses.
+    """
+    if profile == 'claude':
+        return all(field in old and field in new and old[field] == new[field]
+                   for field in _START_RETRY_SAME_FIELDS)
+    for field in _START_RETRY_SAME_FIELDS:
+        in_old, in_new = field in old, field in new
+        if in_old != in_new:
+            return False
+        if in_old and old[field] != new[field]:
+            return False
+    return True
+
+
+def _start_retry_executor_bound(current, old, new):
+    """#3495 B1b: bind the AGY/gw-agent retry executor Task through completion.
+
+    Neither delegate writes executor_task_id, so the unchanged completion names
+    the executor Task. A record that does name one must name that same Task.
+    A direct-result callback, or callback evidence, that names an executor Task
+    must name that same Task too, so a retry can never move the callback to
+    another D6. The gate already requires the expected completion to equal the
+    stored one and allows only developer and start_failures in the changes, so a
+    write that would change the completion's executor Task is refused before
+    this check.
+    """
+    completion = current.get('completion') if type(current) is dict else None
+    executor = completion.get('executor_task_id') if type(completion) is dict else None
+    if type(executor) is not str or not executor:
+        return False
+    for record in (old, new):
+        if 'executor_task_id' in record and record['executor_task_id'] != executor:
+            return False
+        callback = record.get('direct_result_callback')
+        if callback is None:
+            continue
+        if type(callback) is not dict:
+            return False
+        if ('executor_task_id' in callback and
+                callback['executor_task_id'] != executor):
+            return False
+        evidence = callback.get('evidence')
+        if evidence is None:
+            continue
+        if type(evidence) is not dict:
+            return False
+        if 'executor_task_id' in evidence and evidence['executor_task_id'] != executor:
+            return False
+    return True
+
+
 def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
                        worker_key=None):
     """#2188 design section 3 / #3495 B1: a start failure D re-dispatched as a new assignment.
@@ -784,8 +843,8 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
             set(changes) == {'developer', 'start_failures'} and
             new.get('state') == 'DEVELOPER_PENDING' and
             all(field in new and new[field] is None for field in _START_RETRY_EMPTY_FIELDS) and
-            all(field in old and field in new and old[field] == new[field]
-                for field in _START_RETRY_SAME_FIELDS) and
+            _start_retry_same_identity(old, new, profile) and
+            (profile == 'claude' or _start_retry_executor_bound(current, old, new)) and
             _assignment_audit_binding(current, new) is not None):
         return False
     assignment_id, session_id = new.get('assignment_id'), new.get('session_id')
