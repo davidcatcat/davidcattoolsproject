@@ -342,7 +342,7 @@ class RetryStartRoutesB2Tests(unittest.TestCase):
                     validate_profile=lambda m, e: None,
                     audit_copy_path='/nonexistent/audit.jsonl',
                     _result={'audit_sha256': _sha256('audit')})),
-                patch.object(cli.gw_agent_sessions, 'sweep_quietly', return_value=None),
+                patch('llmtool.gw_agent_sessions.sweep_quietly', return_value=None),
                 patch.object(cli.gw_agent_callsite, 'SessionCallSite', FakeCallSite),
                 patch.object(cli, '_bind_direct_native_session', return_value=True),
                 patch.object(cli, 'for_platform', return_value=Boundary()),
