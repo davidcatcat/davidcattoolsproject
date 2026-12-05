@@ -25,10 +25,19 @@ GitHub is only read (PR state, merged state, Issue state), through a runner of
 the repository's verified AI gh reader. Any read doubt skips the Task and is
 counted. Nothing is ever written to GitHub, Git or a D6. A dry run (the
 default) writes nothing at all.
+
+#3589: an execute run that reaches the read cap records where the next run
+should start in an owner-private sidecar file beside the Task records. That
+cursor is not Task state and no record field carries it. A missing, unreadable
+or malformed cursor is a fresh start, so consecutive runs together visit every
+candidate Task while one run stays inside the read cap.
 """
 
 import json
+import os
 import re
+import stat
+import tempfile
 
 SUPERSEDE_CLOSURE_MAX = 50
 SUPERSEDE_CLOSURE_ARGS_INVALID = 'SUPERSEDE_CLOSURE_ARGS_INVALID'
@@ -39,6 +48,10 @@ SUPERSEDE_CLOSURE_FAILED = 'SUPERSEDE_CLOSURE_FAILED'
 TASK_RECORD_CHANGED = 'TASK_RECORD_CHANGED'
 
 MAX_GITHUB_READS = 200
+# #3589: the rotating start cursor of consecutive execute runs.
+PROGRESS_FILE = '.supersede-closure-progress'
+_PROGRESS_SCHEMA = 1
+_PROGRESS_MAX_BYTES = 4096
 MAX_REPORTED_FOREIGN = 50
 _MAX_CHAIN = 64
 _MAX_NUMBER = 999999999
@@ -67,6 +80,11 @@ class _Reader:
     def __init__(self, gh_runner, root, repo):
         self._runner, self._root, self._repo = gh_runner, root, repo
         self._cache, self._calls = {}, 0
+
+    @property
+    def exhausted(self):
+        """True once this run may trust no further uncached GitHub read."""
+        return self._calls >= MAX_GITHUB_READS
 
     def pr(self, number):
         """'OPEN', 'CLOSED_UNMERGED' or 'MERGED'; raises _Doubt otherwise."""
@@ -249,10 +267,111 @@ def _replaced(record, pr, index, reader):
     return _valid_number(issue) and reader.issue(issue) == 'CLOSED'
 
 
-def _select(index, pm_session, reader, limit):
-    """([(task_id, record, pr)], more, skipped): the Tasks to end, oldest ID first."""
+def _progress_path(store):
+    """The sidecar cursor path beside the Task records, or None without a root."""
+    root = getattr(store, 'root', None)
+    return None if root is None else os.path.join(str(root), PROGRESS_FILE)
+
+
+def _load_progress(store, pm_session):
+    """The Task ID to start at, or None for a fresh start.
+
+    A missing, unreadable, malformed, oversized or other-session cursor is a
+    fresh start. No read error escapes the command.
+    """
+    path = _progress_path(store)
+    if path is None:
+        return None
+    try:
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+        fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _PROGRESS_MAX_BYTES:
+                return None
+            raw = os.read(fd, _PROGRESS_MAX_BYTES + 1)
+        finally:
+            os.close(fd)
+        if len(raw) > _PROGRESS_MAX_BYTES:
+            return None
+        value = json.loads(raw.decode('utf-8'))
+        if (type(value) is not dict or
+                set(value) != {'schema_version', 'pm_session_id', 'start_task_id'} or
+                type(value.get('schema_version')) is not int or
+                value['schema_version'] != _PROGRESS_SCHEMA or
+                type(value.get('pm_session_id')) is not str or
+                value['pm_session_id'] != pm_session or
+                type(value.get('start_task_id')) is not str or
+                re.fullmatch(r'[0-9a-f]{32}', value['start_task_id']) is None):
+            return None
+        return value['start_task_id']
+    except Exception:
+        return None
+
+
+def _save_progress(store, pm_session, start_task_id):
+    """Record the next start cursor, or clear it after a completed cycle.
+
+    A write or clear failure is ignored: the command still finishes, and the
+    next run simply starts from the beginning.
+    """
+    path = _progress_path(store)
+    if path is None:
+        return
+    if start_task_id is None:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return
+    raw = json.dumps({'schema_version': _PROGRESS_SCHEMA,
+                      'pm_session_id': pm_session,
+                      'start_task_id': start_task_id},
+                     ensure_ascii=True, separators=(',', ':')).encode('utf-8')
+    temporary = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix=PROGRESS_FILE + '.',
+                                         dir=os.path.dirname(path) or '.')
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            temporary = None
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+    except Exception:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def _ordered_task_ids(index, start):
+    """All Task IDs in visiting order, rotating to start just after the cursor."""
+    task_ids = sorted(index.records)
+    if start is None:
+        return task_ids
+    return [task_id for task_id in task_ids if task_id > start] + [
+        task_id for task_id in task_ids if task_id <= start]
+
+
+def _select(index, pm_session, reader, limit, start=None):
+    """([(task_id, record, pr)], more, skipped, next_start).
+
+    Tasks are visited in rotating ID order so consecutive runs share the read
+    cap. next_start is the first candidate the cap left unread, or the first
+    replacement beyond the limit; None means a completed cycle.
+    """
     selected, skipped, more = [], 0, False
-    for task_id in sorted(index.records):
+    next_start = None
+    for task_id in _ordered_task_ids(index, start):
         record = index.records[task_id]
         if record.get('pm_session_id') != pm_session:
             continue
@@ -266,13 +385,15 @@ def _select(index, pm_session, reader, limit):
             replaced = _replaced(record, pr, index, reader)
         except _Doubt:
             skipped += 1
+            if next_start is None and reader.exhausted:
+                next_start = task_id
             continue
         if not replaced:
             continue
         if len(selected) >= limit:
-            return selected, True, skipped
+            return selected, True, skipped, next_start or task_id
         selected.append((task_id, record, pr))
-    return selected, more, skipped
+    return selected, more, skipped, next_start
 
 
 def _foreign(index, pm_session):
@@ -307,7 +428,9 @@ def supersede_closure(store, pm_session, *, gh_runner, root, repo,
     """
     index = _Index(store)
     reader = _Reader(gh_runner, root, repo)
-    selected, more, skipped = _select(index, pm_session, reader, limit)
+    start = _load_progress(store, pm_session) if execute else None
+    selected, more, skipped, next_start = _select(
+        index, pm_session, reader, limit, start=start)
     foreign = _foreign(index, pm_session)
     refusals = {}
     if skipped:
@@ -342,6 +465,8 @@ def supersede_closure(store, pm_session, *, gh_runner, root, repo,
             unchanged += 1
         entries.append({'task_id': task_id, 'pr': pr, 'state': 'UNCHANGED'
                         if outcome == SUPERSEDE_CLOSURE_RECORD_CHANGED else 'FAILED'})
+    if execute:
+        _save_progress(store, pm_session, next_start)
     return {'supersede_closure': True, 'dry_run': not execute, 'max_tasks': limit,
             'max_reached': more, 'scanned': len(index.records), 'visited': len(selected),
             'ended': ended, 'would_end': len(selected) if not execute else 0,
