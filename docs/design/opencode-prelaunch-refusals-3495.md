@@ -96,6 +96,9 @@ Every refusal code raised by `direct_reassignment.py`, `lineage_counts.py`, and 
 | `DIRECT_REASSIGN_TEST_POLICY_UNVERIFIED` | `direct_reassignment.py` `test_policy` | Prior `developer` unchanged (keeps `execution` if `STOPPED`) | Pre-start only |
 | `DIRECT_REASSIGN_D6_LOCK` | `direct_reassignment.py` `_install_successor` | `DEVELOPER_PENDING`, `error_code=None`, `execution=None` (written by `reassign_direct_developer` before `_install_successor`) | Pre-start only |
 | `DIRECT_REASSIGN_PENDING_MISMATCH` | `direct_reassignment.py` `_install_successor`, `claim` | Prior `developer` unchanged if `plan.resumed` in `claim`; `DEVELOPER_PENDING`, `error_code=None`, `execution=None` if in `_install_successor` after `reassign_direct_developer` | Pre-start only |
+| `DIRECT_REASSIGN_RESULT_UNVERIFIED` | `direct_reassignment.py` `verified_repair_result` | `None` / prior `developer` unchanged (may keep `execution` if `STOPPED`) | Pre-start only |
+| `DIRECT_REASSIGN_RESULT_EVIDENCE_INVALID` | `direct_reassignment.py` `effective_writer_admission` | `None` / prior `developer` unchanged (may keep `execution` if `STOPPED`) | Pre-start only |
+| `DIRECT_REASSIGN_ROOT_INVALID` | `direct_reassignment.py` `authoring_route` | `None` / prior `developer` unchanged (may keep `execution` if `STOPPED`) | Pre-start only |
 | `LINEAGE_LOCK_INVALID` | `lineage_counts.py` `acquire_chain_lock`, `acquire_chain_locks` | `None` / prior record unchanged (may keep `execution` if `STOPPED`) | Pre-start only |
 | `LINEAGE_LOCK_BUSY` | `lineage_counts.py` `_local_lock` (converted to `DELEGATE_REPAIR_COUNT_UNAVAILABLE` by `_delegate_chain_gate`) | `None` / prior record unchanged (may keep `execution` if `STOPPED`) | Pre-start only |
 | `CONTINUATION_LINK_REQUIRED` | `lineage_counts.py` `check_continuation_link` | `None` / prior record unchanged (may keep `execution` if `STOPPED`) | Pre-start only |
