@@ -495,6 +495,59 @@ class ItemVersionTableTest(unittest.TestCase):
                 self.assertEqual(classify_item_version(_FrozenDict(item)), expected)
 
 
+def _packet_version_rows():
+    """(case, packet, expected) for classify_packet_version (review_repair packets)."""
+    rows = []
+    packet = {'task': 'b' * 32, 'pr': 7, 'failed_head': HEAD, 'verdict_comment_id': 9,
+              'findings_count': 1, 'reviewer_text_excerpt_untrusted_data': 'x'}
+    # A packet names a version only; no kind is inferred, so 91 and above stay.
+    for version in (1, 2, 90, 91, 95, 9999):
+        rows.append(('packet version %d' % version, dict(packet, version=version), version))
+    rows.append(('bare version 1', {'version': 1}, 1))
+    # A packet carries no kind: a review_kind or purpose key decides nothing.
+    rows.append(('review_kind key ignored', {'version': 3, 'review_kind': 'other'}, 3))
+    rows.append(('purpose key ignored', {'version': 3, 'purpose': 'other'}, 3))
+    # A test-failure packet (version 0) names no review.
+    rows.append(('test-failure packet, version 0', dict(packet, version=0), UNKNOWN))
+    rows.append(('no version key', dict(packet), UNKNOWN))
+    for value in (None, True, False, '1', 1.0, [], {}, (1,), b'1', -1, 10000, 10 ** 6):
+        rows.append(('broken version %r' % (value,), dict(packet, version=value), UNKNOWN))
+    for value in (None, [], (), '', '1', 1, True, [{'version': 1}]):
+        rows.append(('non-dict %r' % (value,), value, UNKNOWN))
+    return rows
+
+
+PACKET_VERSION_ROWS = _packet_version_rows()
+
+
+class PacketVersionTableTest(unittest.TestCase):
+    def test_every_row(self):
+        for case, packet, expected in PACKET_VERSION_ROWS:
+            with self.subTest(case=case):
+                before = copy.deepcopy(packet)
+                self.assertEqual(review_classify.classify_packet_version(packet), expected)
+                self.assertEqual(copy.deepcopy(packet), before)
+
+    def test_rows_cover_a_value_and_unknown(self):
+        expected = {row[2] for row in PACKET_VERSION_ROWS}
+        self.assertIn(UNKNOWN, expected)
+        self.assertIn(91, expected)
+        self.assertIn(1, expected)
+
+    def test_a_dict_subclass_is_read_without_change(self):
+        for case, packet, expected in PACKET_VERSION_ROWS:
+            if type(packet) is not dict:
+                continue
+            with self.subTest(case=case):
+                self.assertEqual(
+                    review_classify.classify_packet_version(_FrozenDict(packet)), expected)
+
+    def test_unknown_is_never_eligible(self):
+        result = review_classify.classify_packet_version({'version': 0})
+        self.assertFalse(review_classify.eligible_to_count(result))
+        self.assertFalse(review_classify.eligible_to_pass(result))
+
+
 class _DictSubclass(dict):
     """A stored review_result that is not exactly a dict."""
 

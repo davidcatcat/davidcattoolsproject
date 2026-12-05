@@ -55,6 +55,13 @@ for the words section 3 lists for the place, ruling words included.
 item of unknown kind or a ``review_result`` that is not exactly a dict gives
 ``'unknown'``.
 
+``classify_packet_version(packet)`` returns the review version a repair packet
+of review_repair names: the int (not bool) from 1 to 9999, else ``'unknown'``.
+A repair packet is not a claim item: it carries no kind and no verdict word,
+only the version of the review claim it was built from (0 for a test-failure
+packet, which names no review, so 0 is ``'unknown'``). No kind is inferred from
+the version, so a version of 91 or above is returned as it is.
+
 Differences from ``review_result.review_kind`` (the difference list; the test
 module test_review_classify_2680 asserts both values side by side for each).
 ``review_result.review_kind`` returns ``None`` where this module returns
@@ -209,6 +216,22 @@ def classify_item_version(item):
     if classify_item_kind(item) == UNKNOWN:
         return UNKNOWN
     version = item.get('version')
+    if _is_int(version) and 1 <= version <= _MAX_VERSION:
+        return version
+    return UNKNOWN
+
+
+def classify_packet_version(packet):
+    """Return the review version (1..9999) a repair packet names, else 'unknown'.
+
+    A repair packet carries no kind, so none is inferred: any int (not bool)
+    from 1 to 9999 is returned. A non-dict packet, a missing key, a bool, a
+    non-int and a value outside 1..9999 (0, a test-failure packet, included)
+    give 'unknown'.
+    """
+    if not isinstance(packet, dict):
+        return UNKNOWN
+    version = packet.get('version')
     if _is_int(version) and 1 <= version <= _MAX_VERSION:
         return version
     return UNKNOWN
