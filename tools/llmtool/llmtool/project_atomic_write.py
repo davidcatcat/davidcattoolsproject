@@ -25,11 +25,20 @@ import stat
 
 
 class ProjectWriteError(Exception):
-    """A project directory or file could not be created safely."""
+    """A project directory or file could not be created safely.
 
-    def __init__(self, code: str):
+    ``replaced`` is ``True`` only when ``write_project_file`` failed after the
+    rename had already put the new file in place (opening or syncing the
+    destination directory failed).  The code stays ``PROJECT_WRITE_FAILED`` in
+    both cases, so callers that only catch the error see no change; a caller
+    whose rename is a commit point reads ``replaced`` to tell "nothing
+    replaced" from "replaced, durability not confirmed".
+    """
+
+    def __init__(self, code: str, replaced: bool = False):
         super().__init__(code)
         self.code = code
+        self.replaced = replaced
 
 
 def create_project_directory(path):
@@ -78,7 +87,7 @@ def write_project_file(path, raw):
     path that already exists is never removed. On failure the temporary file
     this call created is removed and, unless the failure comes from opening or
     syncing the destination directory after the rename, the destination is
-    left unchanged.
+    left unchanged.  That one case raises with ``replaced`` set to ``True``.
     """
     path = Path(path)
     parent = path.parent
@@ -87,6 +96,7 @@ def write_project_file(path, raw):
              getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
     descriptor = None
     created = False
+    replaced = False
     try:
         descriptor = os.open(temporary, flags, 0o600)
         created = True
@@ -98,6 +108,7 @@ def write_project_file(path, raw):
             os.fsync(stream.fileno())
         os.replace(temporary, path)
         created = False
+        replaced = True
         directory_flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
                            getattr(os, "O_NOFOLLOW", 0) |
                            getattr(os, "O_CLOEXEC", 0))
@@ -107,7 +118,8 @@ def write_project_file(path, raw):
         finally:
             os.close(directory_descriptor)
     except OSError:
-        raise ProjectWriteError("PROJECT_WRITE_FAILED") from None
+        raise ProjectWriteError("PROJECT_WRITE_FAILED",
+                                replaced=replaced) from None
     finally:
         if descriptor is not None:
             os.close(descriptor)
