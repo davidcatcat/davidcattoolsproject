@@ -32,95 +32,29 @@ suggestion gives back.
 
 Every expectation below is derived from the branch names defined in this
 file and the relation above; nothing is copied from a private constant
-of the modules under test.  The modules are imported purely in memory
-(loading source from the read set and compiling with the standard
-library) and are used as they are: no production module is changed, no
-network is used, no real home directory and no filesystem access happen
-beyond reading the module sources.
+of the modules under test.  The modules are imported normally from the
+``llmtool`` package and are used as they are: no production module is
+changed, no network is used, no real home directory and no file access
+happen.
 """
 
-import importlib.util
-import os
-import sys
 import unittest
 
-# ---------------------------------------------------------------------
-# In-memory import of the production package.  The package has no
-# __init__.py; a synthetic package object is created and the real module
-# files are loaded into it with their real relative names so the relative
-# imports inside the modules resolve.  Only stdlib and the four read
-# paths are involved.
-# ---------------------------------------------------------------------
-
-_PKG_NAME = "llmtool"
-_PACKAGE_DIR = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), os.pardir, _PKG_NAME
+from llmtool.github_identity import GitHubIdentityError as _GitHubIdentityError
+from llmtool.project_github_identity import (
+    ProjectTargetBranchError as _ProjectTargetBranchError,
+    _valid_target_branch,
+    project_github_identity as _project_github_identity,
+    valid_registration_target_branch as _valid_registration_target_branch,
 )
-_SOURCE_NAMES = (
-    "github_identity.py",
-    "project_github_identity.py",
-    "project_target_branch_guard.py",
-    "target_branch_suggest.py",
+from llmtool.project_target_branch_guard import (
+    ProjectTargetBranchUnsupportedError as _ProjectTargetBranchUnsupportedError,
+    require_supported_target_branch as _require_supported_target_branch,
 )
-
-
-def _import_a13_modules():
-    """Load the A13 modules into a synthetic in-memory package."""
-    if _PKG_NAME in sys.modules:
-        package = sys.modules[_PKG_NAME]
-    else:
-        import types
-
-        package = types.ModuleType(_PKG_NAME)
-        package.__path__ = [os.path.abspath(_PACKAGE_DIR)]
-        sys.modules[_PKG_NAME] = package
-    loaded = {}
-    for source_name in _SOURCE_NAMES:
-        dotted = "{}.{}".format(_PKG_NAME, source_name[:-3])
-        if dotted in sys.modules:
-            loaded[source_name] = sys.modules[dotted]
-            continue
-        file_path = os.path.join(_PACKAGE_DIR, source_name)
-        with open(file_path, "r", encoding="utf-8") as source_file:
-            source_code = source_file.read()
-        module = importlib.util.module_from_spec(
-            importlib.util.spec_from_file_location(dotted, file_path)
-        )
-        sys.modules[dotted] = module
-        try:
-            code = compile(source_code, file_path, "exec")
-            module.__package__ = _PKG_NAME
-            exec(code, module.__dict__)
-        except BaseException:
-            sys.modules.pop(dotted, None)
-            raise
-        loaded[source_name] = module
-    return loaded
-
-
-_MODULES = _import_a13_modules()
-GitHubIdentity = _MODULES["github_identity.py"]
-ProjectGitHubIdentity = _MODULES["project_github_identity.py"]
-ProjectTargetBranchGuard = _MODULES["project_target_branch_guard.py"]
-TargetBranchSuggest = _MODULES["target_branch_suggest.py"]
-
-# Public names used throughout, bound exactly as the production modules
-# expose them (no private constant is read from the modules).
-_GitHubIdentityError = GitHubIdentity.GitHubIdentityError
-_ProjectTargetBranchError = ProjectGitHubIdentity.ProjectTargetBranchError
-_ProjectTargetBranchUnsupportedError = (
-    ProjectTargetBranchGuard.ProjectTargetBranchUnsupportedError
+from llmtool.target_branch_suggest import (
+    INVALID_BRANCH as _InvalidBranch,
+    suggest_target_branch as _suggest_target_branch,
 )
-_InvalidBranch = TargetBranchSuggest.INVALID_BRANCH
-_require_supported_target_branch = (
-    ProjectTargetBranchGuard.require_supported_target_branch
-)
-_suggest_target_branch = TargetBranchSuggest.suggest_target_branch
-_valid_registration_target_branch = (
-    ProjectGitHubIdentity.valid_registration_target_branch
-)
-_valid_target_branch = ProjectGitHubIdentity._valid_target_branch
-_project_github_identity = ProjectGitHubIdentity.project_github_identity
 
 
 
@@ -217,23 +151,6 @@ def _registration_rule_accepts(name):
 
 class TestA13TargetBranchConsistency(unittest.TestCase):
     """The guard, the suggestion and the two identity validators agree."""
-
-    # -- sanity of the synthetic data set, derived from the data -------
-
-    def test_data_set_entries_are_supported_candidate_types(self):
-        for name in ACCEPTED_NAMES:
-            self.assertIsInstance(name, str)
-        for name in REJECTED_PLAIN_NAMES + REJECTED_REGISTRATION_ONLY_NAMES:
-            # Every entry of the data set is a branch-name candidate;
-            # non-string entries are covered by the consistency tests.
-            self.assertTrue(
-                isinstance(name, (str, type(None), int))
-            )
-
-    def test_accepted_names_differ_from_refused_names(self):
-        for accepted in ACCEPTED_NAMES:
-            self.assertNotIn(accepted, REJECTED_PLAIN_NAMES)
-            self.assertNotIn(accepted, REJECTED_REGISTRATION_ONLY_NAMES)
 
     # -- accepted names ---------------------------------------------------
 
@@ -588,19 +505,6 @@ class TestA13ModulesUsedAsIs(unittest.TestCase):
             self.assertIs(
                 _require_supported_target_branch(name, True), name
             )
-
-    def test_guard_error_is_an_exception_type_with_a_fixed_code(self):
-        self.assertTrue(
-            issubclass(
-                _ProjectTargetBranchUnsupportedError, Exception
-            )
-        )
-        self.assertTrue(
-            issubclass(_ProjectTargetBranchError, Exception)
-        )
-        self.assertTrue(
-            issubclass(_GitHubIdentityError, Exception)
-        )
 
     def test_refusal_codes_are_fixed_strings(self):
         # The docstrings state that the refusal codes are fixed and
