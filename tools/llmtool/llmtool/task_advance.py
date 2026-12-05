@@ -2131,6 +2131,64 @@ def _outside_write_stems(record, modules):
     return stems
 
 
+# #3610: the read-list side of #3319. A failing test file outside the Task read
+# list is one the Developer cannot even see, so a counted repair cannot answer
+# it. When the same such set fails again after the last counted repair, advance
+# stops with this code and names the files, so the PM can widen read.
+SAME_OUT_OF_READ_FAILURE = 'SAME_FAILURE_OUTSIDE_READ_SCOPE'
+SAME_OUT_OF_READ_NEXT = (
+    'the PM records a PM_SPEC_CORRECTION or a split child that adds these failing '
+    'test files to read (and to write when the repair must edit them); no further '
+    'counted repair is opened')
+
+
+def _task_read_paths(record):
+    """The Task's read paths as a list of strings, or None when unreadable."""
+    developer = record.get('developer') if type(record) is dict else None
+    paths = developer.get('read_paths') if type(developer) is dict else None
+    if (type(paths) is not list or not paths or
+            any(type(item) is not str or not item.strip() for item in paths)):
+        return None
+    return paths
+
+
+def _outside_read_stems(record, modules):
+    """The failing module names when every one lies outside read, else None.
+
+    The Developer may read its read and its write paths, so both count as
+    visible. An unreadable read or write list, or any doubt about one module,
+    says None, so the existing routing runs unchanged.
+    """
+    stems = _failing_module_stems(modules)
+    read_paths = _task_read_paths(record)
+    write_paths = _task_write_paths(record)
+    if stems is None or read_paths is None or write_paths is None:
+        return None
+    visible = list(read_paths) + list(write_paths)
+    if any(_module_in_write(module, visible) for module in _distinct_modules(modules)):
+        return None
+    return stems
+
+
+def _outside_read_files(modules, d6_root):
+    """The repository paths of the failing test files, for the PM to add to read.
+
+    A bare name the D6 shows as one file is that file; otherwise every test
+    directory it may live in is named.
+    """
+    files = []
+    for module in _resolve_bare_modules(_distinct_modules(modules), d6_root):
+        files.extend(_module_candidate_paths(module))
+    return sorted(set(files))
+
+
+def _same_failure_code(result):
+    """The stop code of a repeated out-of-scope failure result."""
+    if type(result) is dict and 'outside_read_files' in result:
+        return SAME_OUT_OF_READ_FAILURE
+    return SAME_OUT_OF_WRITE_FAILURE
+
+
 _HEX64 = re.compile(r'[0-9a-f]{64}')
 
 
@@ -2176,10 +2234,20 @@ def _same_out_of_write_failure(record, related, number, head, current_modules,
     module name be resolved to its one existing file. Callers run this before
     the repair-count limit, so a repeated failure gives this stop even on the
     last counted repair.
+
+    #3610: when every failing file is also outside the Task read list (read and
+    write both unseen), the result names those files under outside_read_files
+    and the caller stops with SAME_OUT_OF_READ_FAILURE instead
+    (_same_failure_code). Otherwise the #3319 result is returned unchanged.
     """
     current = _outside_write_stems(record, current_modules)
     if current is None:
         return None
+    # #3610: every failing file outside read is outside write as well (the
+    # Developer reads read and write), so the read stop is the narrower case of
+    # this one and is chosen first. It is judged on the record alone, so the
+    # same inputs always give the same code.
+    outside_read = _outside_read_stems(record, current_modules)
     claim = _last_counted_test_repair(related, number, head)
     if claim is None:
         return None
@@ -2197,6 +2265,21 @@ def _same_out_of_write_failure(record, related, number, head, current_modules,
     if not matched:
         return None
     names = ', '.join(current)
+    if outside_read is not None:
+        files = _outside_read_files(current_modules, d6_root)
+        return {
+            'failing_modules': current,
+            'outside_read_files': files,
+            'head': head,
+            'previous_head': previous_head,
+            'next_step': SAME_OUT_OF_READ_NEXT,
+            'message': (
+                f"The failing test files ({', '.join(files)}) are outside the Task "
+                f"read list, so the Developer cannot see them, and the failing set "
+                f"({names}) is the same as after the last counted repair (failed "
+                f"head {previous_head}); no further counted repair is opened. Next "
+                f"step: {SAME_OUT_OF_READ_NEXT}."),
+        }
     return {
         'failing_modules': current,
         'head': head,
@@ -2490,7 +2573,8 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                 job_log_fetch=cached_job_log_fetch),
             d6.get('root') if type(d6) is dict else None)
         if same_failure is not None:
-            return 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE], same_failure
+            # #3610: outside read gives its own code; see _same_out_of_write_failure.
+            return 'STOPPED', [_same_failure_code(same_failure)], same_failure
         if _test_family_used_up(record, number, head, store):
             return 'STOPPED', ['TEST_FAIL_LIMIT_REACHED'], None
     if type(d6.get('root')) is not str:
@@ -2635,7 +2719,7 @@ def _route_completion_test_failure(*, store, record, fresh, task_id, executor_ta
                 github_get=github_get, job_log_fetch=fetch),
             d6.get('root') if type(d6) is dict else None)
         if same_failure is not None:
-            return 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE], same_failure
+            return 'STOPPED', [_same_failure_code(same_failure)], same_failure
         if _test_family_used_up(fresh, number, head, store):
             return 'STOPPED', ['TEST_FAIL_LIMIT_REACHED'], None
     if type(d6.get('root')) is not str:
@@ -8640,9 +8724,11 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 type(result.get('next')) is str):
             # #3270, #3280: the stop names its next step, as the real advance does.
             planned['next'] = result['next']
-        if (SAME_OUT_OF_WRITE_FAILURE in planned['codes'] and
+        if ((SAME_OUT_OF_WRITE_FAILURE in planned['codes'] or
+                SAME_OUT_OF_READ_FAILURE in planned['codes']) and
                 type(result.get('next')) is str):
-            # #3319: the stop names its modules and next step, as the real advance does.
+            # #3319, #3610: the stop names its modules and next step, as the real
+            # advance does.
             planned['next'] = result['next']
             planned['result'] = result.get('result')
         if (VERDICT_POST_IN_PROGRESS in planned['codes'] and
@@ -9496,7 +9582,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     # its backend; the EC2 stop results keep their keys.
                     failure_backend = selfdev_test_backend.attempt_backend(failure_receipt)
                     if same_failure is not None:
-                        step, codes = 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE]
+                        # #3610: outside read gives its own code.
+                        step, codes = 'STOPPED', [_same_failure_code(same_failure)]
                         result = same_failure
                         if (type(result) is dict and
                                 selfdev_test_backend.is_hosted_backend(failure_backend)):
@@ -9834,9 +9921,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                        else 'resume the reviewer to post its verdict')
     elif step == VERDICT_POST_WAIT_STEP:
         next_action = _verdict_post_wait_next(result)
-    elif (step == 'STOPPED' and codes == [SAME_OUT_OF_WRITE_FAILURE] and
+    elif (step == 'STOPPED' and
+            codes in ([SAME_OUT_OF_WRITE_FAILURE], [SAME_OUT_OF_READ_FAILURE]) and
             type(result) is dict and type(result.get('next_step')) is str):
-        # #3319: the stop names its next step, on both the EC2 and the CI path.
+        # #3319, #3610: the stop names its next step, on both the EC2 and the CI path.
         next_action = result['next_step']
     else:
         next_action = review_unknown_next if review_unknown_next is not None else step
