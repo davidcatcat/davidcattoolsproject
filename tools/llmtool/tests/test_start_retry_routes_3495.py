@@ -245,6 +245,20 @@ class StartRetryRoutesGateAndStoreTests(unittest.TestCase):
             [('gw-agent', 'RECOVERY')],
         )
 
+    def test_item_1_agy_reassign_without_start_failures_is_preserved(self):
+        current, changes, expected = _retry_payload(
+            'agy', old_overrides={'error_code': 'AGY_DISPATCH_DENIED'})
+        changes_without_start_failures = {'developer': changes['developer']}
+        self.assertEqual(
+            worker_dispatch.task_store_attempts(current, changes_without_start_failures),
+            [('agy', 'REASSIGN')],
+        )
+        with patch.object(worker_dispatch, 'evaluate', side_effect=_evaluate_allowed):
+            denial = worker_dispatch.authorize_task_store_change(
+                current, changes_without_start_failures, expected, d6_unchanged=_clean_probe)
+        self.assertIsInstance(denial, worker_dispatch.WorkerDispatchDenied)
+        self.assertEqual(denial.dispatch_code, 'WORKER_REASSIGN_PRECONDITION')
+
     def test_item_2_cross_route_presentation_is_refused(self):
         # A new developer claiming another route's profile is refused.
         cross_cases = (
@@ -344,6 +358,7 @@ class StartRetryRoutesGateAndStoreTests(unittest.TestCase):
         cases = {
             'agy': (
                 ('post-spawn code', {'old_overrides': {'error_code': 'AGY_TIMEOUT'}}, _clean_probe),
+                ('dispatch denied', {'old_overrides': {'error_code': 'AGY_DISPATCH_DENIED'}}, _clean_probe),
                 ('native session', {'old_overrides': {'execution': post_spawn_exec}}, _clean_probe),
                 ('dirty d6', {}, _dirty_probe),
                 ('raising probe', {}, _raising_probe),
