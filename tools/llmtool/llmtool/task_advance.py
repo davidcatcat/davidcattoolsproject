@@ -21,6 +21,7 @@ from . import active_pm_inbox, ci_failure_overlap, ci_profile, github_events, re
 from . import github_identity, review_result, sensitive_paths, task_completion
 from . import lineage_counts, mac_full_due, mac_full_suite, repair_policy, review_transcript
 from . import remote_test, start_failure, task_submission_cli
+from . import review_classify
 from . import guidance_refresh
 from . import main_incident_graph
 from . import merge_import_gate
@@ -6014,6 +6015,94 @@ def _review_claim_reviewer(record, claim):
     return agent if agent in review_dispatch._FORMAL_REVIEWERS else None
 
 
+# #3572 part (ii): a formal review claim that ended UNKNOWN at the usage limit
+# holds the head until the Reviewer availability record clears; then advance
+# starts the next review version on the same head through the normal dispatch.
+REVIEW_QUOTA_WAITING = 'REVIEW_QUOTA_WAITING'
+REVIEW_QUOTA_WAITING_STEP = 'WAITING_REVIEW_QUOTA'
+_FAILURE_REASON_USAGE_LIMIT = 'QUOTA_OR_USAGE_LIMIT'
+
+
+def _head_quota_review_claim(record, number, head):
+    """The newest formal claim on this PR head that ended at the usage limit, or None.
+
+    The kind and version come from review_classify, so this reader is migrated
+    and adds no baseline entry. A claim of any other state, UNKNOWN reason or
+    head is not a quota claim.
+    """
+    found = None
+    found_version = None
+    for claim in _non_ruling_claims(record):
+        if type(claim) is not dict:
+            continue
+        if claim.get('pr') != number or claim.get('head_sha') != head:
+            continue
+        version = review_classify.classify_item_version(claim)
+        if version == review_classify.UNKNOWN:
+            continue
+        if found is None or version > found_version:
+            found, found_version = claim, version
+    if (found is None or
+            review_classify.classify_item_kind(found) != review_classify.KIND_FORMAL or
+            found.get('state') != 'UNKNOWN' or
+            found.get('unknown_reason') != _FAILURE_REASON_USAGE_LIMIT):
+        return None
+    return found
+
+
+def _review_quota_reset_at(store, reviewer):
+    """The availability record's reset time for reviewer, or None."""
+    try:
+        observations = store.get_worker_observations()
+        entry = observations.get(reviewer) if type(observations) is dict else None
+        quota = entry.get('quota') if type(entry) is dict else None
+        if type(quota) is not dict:
+            return None
+        for key in ('reset_at', 'fresh_until'):
+            value = quota.get(key)
+            if type(value) is str and value:
+                return value
+    except Exception:
+        return None
+    return None
+
+
+def _reviewer_availability_blocks(store, reviewer):
+    """Whether the same availability gate review dispatch reads blocks reviewer."""
+    return review_dispatch.worker_availability.fresh_quota_fail(store, reviewer)
+
+
+def _review_quota_wait(store, record, claim):
+    """The blocking Reviewer and its reset time for a usage-limit claim, or None.
+
+    The claim's Reviewer is proved from its Reviewer D6 registration. When that
+    proof is unavailable, the Reviewer whose availability record blocks is named
+    instead, because only a quota observation writes that record.
+    """
+    reviewer = _review_claim_reviewer(record, claim)
+    candidates = ((reviewer,) if reviewer is not None
+                  else review_dispatch._FORMAL_REVIEWERS)
+    for key in candidates:
+        try:
+            blocked = _reviewer_availability_blocks(store, key)
+        except Exception:
+            blocked = False
+        if blocked:
+            return {'reviewer': key, 'reset_at': _review_quota_reset_at(store, key)}
+    return None
+
+
+def _review_quota_wait_next(wait):
+    """The next action for a quota wait; names the reset time when known."""
+    reset = wait.get('reset_at') if type(wait) is dict else None
+    reviewer = wait.get('reviewer') if type(wait) is dict else None
+    if type(reset) is str and reset:
+        return (f"The {reviewer} Reviewer is blocked by the usage limit "
+                f'(QUOTA_OR_USAGE_LIMIT) until {reset}; run task advance again then.')
+    return ('The Reviewer is blocked by the usage limit (QUOTA_OR_USAGE_LIMIT); '
+            'run task advance again after the availability record clears.')
+
+
 def _legacy_reviewer_default(family):
     """The pre-#289 implicit default: the formal Reviewer of the other family."""
     return 'codex-reviewer' if family == 'claude' else 'claude-reviewer'
@@ -8653,6 +8742,25 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # still runs before any Reviewer is dispatched. A head with a Reviewer
         # claim decides identically with docs_only, so those steps are unchanged.
         step = decide(record, d6, pr, related, docs_only=True)
+    if step == 'REVIEW_OUTCOME_UNKNOWN':
+        # #3572 part (ii): a usage-limit UNKNOWN claim on this exact head either
+        # waits for its Reviewer's availability record or, once clear, takes the
+        # normal review dispatch of the next version. Any other UNKNOWN claim
+        # keeps its existing step.
+        quota_claim = _head_quota_review_claim(record, number, d6['result_head'])
+        if quota_claim is not None:
+            quota_wait = _review_quota_wait(store, record, quota_claim)
+            if quota_wait is not None:
+                step = REVIEW_QUOTA_WAITING_STEP
+                codes = [REVIEW_QUOTA_WAITING, _FAILURE_REASON_USAGE_LIMIT]
+                result = {'pr': number, 'head_sha': d6['result_head'],
+                          'version': review_classify.classify_item_version(quota_claim),
+                          'reviewer': quota_wait['reviewer']}
+                if quota_wait.get('reset_at') is not None:
+                    result['reset_at'] = quota_wait['reset_at']
+                review_unknown_next = _review_quota_wait_next(quota_wait)
+            else:
+                step = 'DISPATCH_REVIEW'
     # A crash after GitHub creates the PR can leave the Task without its binding.
     # Only an exact-head open PR recovered from this D6 branch may fill it.
     if (not plan and recovered_pr and step not in ('PUBLISH', 'DEVELOPER_ATTENTION') and
