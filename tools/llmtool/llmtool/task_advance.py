@@ -9117,7 +9117,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 summary = _remote_test_receipt_summary(fresh_record, d6['result_head'])
                 if summary is not None:
                     result['remote_test'] = summary
-                    result['backend'] = selfdev_test_backend.backend_label(backend)
+                    if summary.get('result') != 'PASS':
+                        result['backend'] = selfdev_test_backend.backend_label(backend)
                     if number is not None:
                         try:
                             _post_remote_test_comment(
