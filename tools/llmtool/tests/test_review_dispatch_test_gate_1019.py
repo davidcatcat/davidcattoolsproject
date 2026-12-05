@@ -210,10 +210,16 @@ class GateOutcomeTests(unittest.TestCase):
                     self.assertEqual(dispatch.called, allowed)
 
 
+# #2680: a bound verdict carries a stored word review_classify recognises;
+# an empty stored result is not a bound verdict (test_review_dispatch_classify_2680).
+BOUND_RESULT = {'verdict': 'FAIL'}
+
+
 class BoundVerdictReplayTests(unittest.TestCase):
     def _claim(self, **changes):
         return dict({'executor_task': EXECUTOR, 'pr': PR, 'head_sha': HEAD,
-                     'version': 1, 'state': 'COMPLETED', 'review_result': {}},
+                     'version': 1, 'state': 'COMPLETED',
+                     'review_result': dict(BOUND_RESULT)},
                     **changes)
 
     def test_replay_needs_no_evidence_and_no_github_read(self):
@@ -370,7 +376,8 @@ class CommandLineTests(unittest.TestCase):
 
     def test_bound_verdict_replay_dispatches_without_evidence(self):
         claim = {'executor_task': EXECUTOR, 'pr': PR, 'head_sha': HEAD,
-                 'version': 1, 'state': 'COMPLETED', 'review_result': {}}
+                 'version': 1, 'state': 'COMPLETED',
+                 'review_result': dict(BOUND_RESULT)}
         get = Mock(side_effect=AssertionError('GitHub read'))
         run = self._run(_record(claims=[claim]), get)
         self.assertIsNone(run.code)
@@ -379,7 +386,8 @@ class CommandLineTests(unittest.TestCase):
 
     def test_old_head_claim_of_the_same_version_gets_the_refusal_line(self):
         claim = {'executor_task': EXECUTOR, 'pr': PR, 'head_sha': OLD_HEAD,
-                 'version': 1, 'state': 'COMPLETED', 'review_result': {}}
+                 'version': 1, 'state': 'COMPLETED',
+                 'review_result': dict(BOUND_RESULT)}
         self._assert_refused(
             self._run(_record(claims=[claim]), _github(CODE)))
 
