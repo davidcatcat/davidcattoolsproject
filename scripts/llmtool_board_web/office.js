@@ -1,6 +1,8 @@
-// llmtool office: the task board drawn as one open office (#3286). Read-only.
-// It polls the same board.json as the board. Every figure, ticket and motion
-// comes from that data: nothing moves unless the real state says so.
+// llmtool office: the task board drawn as a three-floor building (#3286, #3617).
+// Read-only. It polls the same board.json as the board. Every figure, ticket
+// and motion comes from that data: nothing moves unless the real state says so.
+// A ticket that changes room walks to its room's door, rides the floor's belt
+// and, across floors, the lift; it never crosses from one room into another.
 (function () {
   "use strict";
   var root = document.documentElement;
@@ -10,9 +12,6 @@
   var ROUTES = [["claude", "Claude Dev", "#ff9a5a"], ["agy", "AGY", "#5aa9ff"],
     ["opencode", "OpenCode", "#5fcf9a"], ["gw-agent", "家用 LLM", "#a98bff"]];
   var OTHER = "#b9aec0";
-  var ZONE = { issues: "inbox", queued: "pm", developing: "dev", testing: "test", reviewing: "review",
-    repairing: "repair", merging: "ship", done: "done", blocked: "blocked" };
-  var CAP = { inbox: 3, pm: 4, desk: 3, crew: 4, test: 8, reviewer: 6, loose: 4, repair: 3, ship: 4, blocked: 5 };
   var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   // ---- helpers -----------------------------------------------------------
@@ -41,16 +40,12 @@
     }
     return out;
   }
-  function routeColor(route) {
-    for (var i = 0; i < ROUTES.length; i++) if (ROUTES[i][0] === route) return ROUTES[i][2];
-    return OTHER;
+  function routeIndex(route) {
+    for (var i = 0; i < ROUTES.length; i++) if (ROUTES[i][0] === route) return i;
+    return -1;
   }
-  function reviewerColor(name) {
-    if (name.indexOf("codex") === 0) return "#8b93a6";
-    if (name.indexOf("claude") === 0) return "#ffc48a";
-    if (name.indexOf("agy") === 0) return "#5aa9ff";
-    return OTHER;
-  }
+  function routeColor(route) { var i = routeIndex(route); return i < 0 ? OTHER : ROUTES[i][2]; }
+  function routeTitle(route) { var i = routeIndex(route); return i < 0 ? (route || "UNKNOWN") : ROUTES[i][1]; }
 
   // ---- pixel sprites (drawn on a canvas: the page's CSP has no inline style) --
   function sprite(rows, pal, px, cls) {
@@ -59,6 +54,7 @@
     var c = el("canvas", "spr" + (cls ? " " + cls : ""));
     c.width = w; c.height = rows.length;
     c.style.width = w * px + "px"; c.style.height = rows.length * px + "px";
+    c.setAttribute("aria-hidden", "true");
     var g = c.getContext("2d");
     for (y = 0; y < rows.length; y++) for (x = 0; x < rows[y].length; x++) {
       var ch = rows[y][x];
@@ -69,622 +65,795 @@
     return c;
   }
   function body(color) {
-    return { b: color, h: shade(color, 1.55), s: shade(color, 0.82), e: INK, c: "#ff8fa3", w: "#ffffff", l: "#ffffff" };
+    return { b: color, h: shade(color, 1.55), s: shade(color, 0.82), e: INK, c: "#ff8fa3", w: "#ffffff", l: "#ffffff",
+      k: "#ff6b81", d: "#8fd3ff" };
   }
-  var AWAKE = ["....oooo....", "..oobbbboo..", ".obhhbbbbbo.", ".obhbbbbbbo.", "obbbebbebbbo", "obbbebbebbbo",
-    "obcbbbbbbcbo", "obbbbbbbbsso", ".obbbbbbsso.", "..oooooooo.."];
-  var ASLEEP = AWAKE.slice(0, 4).concat(["obbbbbbbbbbo", "obbeebbeebbo"], AWAKE.slice(6));
-  var ROBOT_ON = ["..oooooooo..", ".obbbbbbbbo.", ".obwbbbbwbo.", ".obwbbbbwbo.", ".obbbbbbbbo.", ".obbllllbbo.",
-    ".obbbbbbbbo.", ".obssssssbo.", ".obbbbbbbbo.", "..oooooooo.."];
-  var ROBOT_OFF = ROBOT_ON.slice(0, 2).concat([".obbbbbbbbo.", ".obeebbeebo."], ROBOT_ON.slice(4));
+  var ROBOT = ["..oooooooooo..", ".obbbbbbbbbbo.", ".obwwwwwwwwbo.", ".obwkwwwwkwbo.", ".obwwwwwwwwbo.", ".obbbbbbbbbbo.",
+    ".obbllllllbbo.", ".obbbbbbbbbbo.", ".obssssssssbo.", ".obbbbbbbbbbo.", "..oooooooooo..", "...oo....oo..."];
   var ART = {
-    cup: [["..w.w...", ".w.w....", "oooooo..", "obbbbooo", "obbbbo.o", "obbbbooo", "obbbbo..", ".oooo..."], body("#c98f5a")],
-    crate: [["oooooooo", "obbssbbo", "obbssbbo", "osssssso", "obbssbbo", "obbssbbo", "oooooooo"], body("#e2b072")],
-    plant: [["..gg.g..", ".gGgggG.", "gggGgggg", ".gGgggG.", "..gggg..", "...tt...", ".oooooo.", ".oPPPPo.", "..oPPo..", "..oooo.."],
-      { g: "#6fcf7f", G: "#3f9d57", t: "#8a5a3b", P: "#e58f5e" }],
-    tall: [["...g....", "..gGg.g.", ".gGggGg.", "..gGgg..", ".ggGgGg.", "..gggg..", "...tt...", "...tt...", ".oooooo.", ".oPPPPo.", ".oPPPPo.", "..oooo.."],
-      { g: "#7ad68c", G: "#3f9d57", t: "#8a5a3b", P: "#f0c6d0" }],
-    shelf: [["oooooooooooo", "owwwwwwwwwwo", "orrbyygbbrro", "orrbyygbbrro", "owwwwwwwwwwo", "obbgrryyggbo", "obbgrryyggbo",
-      "owwwwwwwwwwo", "oyyrbbggrryo", "oyyrbbggrryo", "owwwwwwwwwwo", "oooooooooooo"],
+    desk: [["oooooooooooooooooo", "owwwwwwwwwwwwwwwwo", "oooooooooooooooooo", ".o..............o."], { w: "#f1c98f" }],
+    bench: [["oooooooooooooo", "owwwwwwwwwwwwo", "oooooooooooooo", ".o..........o."], { w: "#e0b36a" }],
+    monitor: [["oooooooo", "osssssso", "osssssso", "oooooooo", "...oo...", "..oooo.."], { s: "#7fb7ff" }],
+    bed: [["o............o", "oooooooooooooo", "owwwwwPPPPPPPo", "oooooooooooooo", "o............o"], { w: "#ffffff", P: "#c9b8f2" }],
+    sofa: [["..oooooooooo..", ".oSSSSSSSSSSo.", "ooSSSSSSSSSSoo", "osooooooooooso", "osssssssssssso", "oooooooooooooo", ".oo........oo."],
+      { s: "#ffb3c7", S: "#ffd0dc" }],
+    truck: [["......oooooo..", "......owwwbbo.", "ooooooowwwbbbo", "occccccwwwwwwo", "occccccwwwwwwo", "oooooooooooooo", ".okko....okko.", "..oo......oo.."],
+      { c: "#ffd76b", w: "#ffffff", b: "#8fd3ff", k: "#8b93a6" }],
+    mailbox: [["oooooooo..", "owwwwwwo..", "orrrrrrooo", "orrrrrrokk", "orrrrrrooo", "oooooooo..", "...oo.....", "...oo.....", "..oooo...."],
+      { w: "#ffffff", r: "#ff8fa3", k: "#ffd76b" }],
+    table: [["..oooooooo..", ".owwwwwwwwo.", "owwwwwwwwwwo", ".owwwwwwwwo.", "..oooooooo..", ".....oo.....", "....oooo...."], { w: "#c9b8f2" }],
+    shelf: [["oooooooooooo", "owwwwwwwwwwo", "orrbyygbbrro", "orrbyygbbrro", "owwwwwwwwwwo", "obbgrryyggbo", "obbgrryyggbo", "owwwwwwwwwwo", "oooooooooooo"],
       { w: "#c9955e", r: "#ff8fa3", b: "#7fb7ff", y: "#ffd76b", g: "#8ddba0" }],
     books: [["oooooooooooo", "orrbyygbbrro", "orrbyygbbrro", "owwwwwwwwwwo", "obbgrryyggbo", "obbgrryyggbo", "oooooooooooo"],
       { w: "#c9955e", r: "#ff8fa3", b: "#7fb7ff", y: "#ffd76b", g: "#8ddba0" }],
-    sofa: [["..oooooooooo..", ".oSSSSSSSSSSo.", "ooSSSSSSSSSSoo", "osooooooooooso", "osssssssssssso", "oooooooooooooo", ".oo........oo."],
-      { s: "#ffb3c7", S: "#ffd0dc" }],
-    cooler: [[".oooo.", "oBBBBo", "oBbBBo", "oBBBBo", "oooooo", "owwwwo", "owkwwo", "owwwwo", "owwwwo", "owwwwo", "oooooo", "o....o"],
+    sign: [["oooooooooo", "oyyyyyyyyo", "oyyyyyyyyo", "oooooooooo", "....oo....", "....oo....", "...oooo..."], { y: "#ffe08a" }],
+    plant: [["..gg.g..", ".gGgggG.", "gggGgggg", ".gGgggG.", "..gggg..", "...tt...", ".oooooo.", ".oPPPPo.", "..oPPo..", "..oooo.."],
+      { g: "#7ad68c", G: "#3f9d57", t: "#8a5a3b", P: "#f0c6d0" }],
+    tall: [["...g....", "..gGg.g.", ".gGggGg.", "..gGgg..", ".ggGgGg.", "..gggg..", "...tt...", "...tt...", ".oooooo.", ".oPPPPo.", ".oPPPPo.", "..oooo.."],
+      { g: "#7ad68c", G: "#3f9d57", t: "#8a5a3b", P: "#c9b8f2" }],
+    cooler: [[".oooo.", "oBBBBo", "oBbBBo", "oBBBBo", "oooooo", "owwwwo", "owkwwo", "owwwwo", "owwwwo", "oooooo", "o....o"],
       { B: "#8fd3ff", b: "#e3f5ff", w: "#ffffff", k: "#ff6b81" }],
-    printer: [["..oooooo..", "..owwwwo..", "oooooooooo", "oggggggkgo", "oggggggggo", "oooooooooo", ".owwwwwwo.", ".oooooooo."],
-      { g: "#cfd3dc", k: "#55d98a", w: "#ffffff" }],
+    coffee: [["oooooo", "owwwwo", "ookkoo", "o....o", "o.cc.o", "oooooo"], { w: "#c98f5a", k: "#3b2f3a", c: "#ffffff" }],
     cabinet: [["ooooooo", "ogggggo", "oggdggo", "ooooooo", "ogggggo", "oggdggo", "ooooooo", "ogggggo", "oggdggo", "ooooooo"],
       { g: "#b9c4d6", d: "#6b7890" }],
-    chair: [["oooo", "occo", "oooo", ".oo."], { c: "#b9aec0" }],
     lamp: [["..oooo..", ".oyyyyo.", "oyyyyyyo", "oooooooo", "...oo...", "...oo...", "...oo...", "..oooo.."], { y: "#ffe08a" }],
-    table: [["oooooooooo", "owwwwwwwwo", "oooooooooo", ".o......o.", ".o......o."], { w: "#f1c98f" }],
-    tray: [["o........o", "o........o", "owwwwwwwwo", "oooooooooo"], { w: "#f1c98f" }],
-    truck: [["......oooooo..", "......owwwbbo.", "ooooooowwwbbbo", "occccccwwwwwwo", "occccccwwwwwwo", "oooooooooooooo", ".okko....okko.", "..oo......oo.."],
-      { c: "#ffd76b", w: "#ffffff", b: "#8fd3ff", k: "#8b93a6" }],
-    hammer: [[".ooooooo.", "obbbbbbbo", "obbssssso", ".ooohooo.", "...oho...", "...oho...", "...oho...", "...oho...", "...ooo..."],
-      { b: "#cfd3dc", s: "#a4a9b6", h: "#c98f5a" }]
+    rack: [["oooooooo", "osgsrsso", "oooooooo", "osgsssso", "oooooooo", "ossgsrso", "oooooooo", "osssgsso", "oooooooo", ".o....o."],
+      { s: "#55606f", g: "#55d98a", r: "#ff6b81" }],
+    boxes: [["..oooooo..", "..obbbbo..", "..obddbo..", "oooooooooo", "obbbbobbbo", "obddbobddo", "oooooooooo"], { b: "#e0b36a", d: "#c48d43" }],
+    toolbox: [["..oooo..", ".o....o.", "oooooooo", "orrrrrro", "orrkkrro", "oooooooo"], { r: "#ff6b81", k: "#ffd76b" }],
+    medbox: [["oooooooo", "owwwwwwo", "owwrrwwo", "owrrrrwo", "owwrrwwo", "owwwwwwo", "oooooooo"], { w: "#ffffff", r: "#ff6b81" }],
+    stamp: [["..oo..", ".oooo.", "..oo..", "oooooo", "orrrro", "oooooo"], { r: "#8a55e0" }],
+    bench2: [["oooooooooooooo", "owwwwwwwwwwwwo", "oooooooooooooo", ".o..........o."], { w: "#9aa3b5" }]
   };
-  function art(name, px, cls) { return sprite(ART[name][0], ART[name][1], px || 4, cls); }
-  function blob(color, state, px) {
-    // state: "busy" (hops), "still" (awake, waiting) or "sleep"
-    var wrap = el("div", "blob " + state);
-    wrap.appendChild(sprite(state === "sleep" ? ASLEEP : AWAKE, body(color), px || 5));
-    if (state === "sleep") wrap.appendChild(el("span", "zz", "Zz"));
-    return wrap;
+
+  // ---- the building: fixed geometry on a 1440 x 924 canvas -------------------
+  // The roof floor (RF) carries what the old wall carried: today's numbers, the
+  // 阻塞公告板, this Mac's load and disk, and the clock. Below it are the three
+  // floors of the design (#3617), each with one belt along its bottom.
+  var OY = 104, DESIGN_W = 1440, DESIGN_H = 820 + OY;
+  var FLOORS = {
+    4: { top: 0, h: OY - 10, wall: "#eadfd2", name: "RF", sub: "公告", belt: 64 },
+    3: { top: OY, h: 250, wall: "#f3e3cf", name: "3F", sub: "企劃層", belt: 222 + OY },
+    2: { top: 260 + OY, h: 260, wall: "#e3eef3", name: "2F", sub: "生產層", belt: 490 + OY },
+    1: { top: 530 + OY, h: 282, wall: "#efe6f3", name: "1F", sub: "品管層", belt: 782 + OY }
+  };
+  var LEVELS = [1, 2, 3, 4];
+  var CAR_Y = { 4: 2, 3: 118 + OY, 2: 384 + OY, 1: 668 + OY };
+  // qa = queue area [dx, dy, w, h, columnWidth] inside the room; no furniture is drawn there.
+  var R = {
+    board: { f: 4, x: 470, y: 6, w: 540, h: 50, t: "阻塞公告板", bg: "#ffd9d9", tag: "#d64545", qa: [150, 6, 380, 38, 95], cap: "" },
+    inbox: { f: 3, x: 160, y: 12, w: 200, h: 200, t: "收件區", bg: "#e3d3b3", tag: "#c08a2b", qa: [10, 38, 180, 76, 88], cap: "GitHub 開著、還沒建任務的 Issue" },
+    pm: { f: 3, x: 370, y: 12, w: 290, h: 200, t: "PM 派工台", bg: "#ffc48c", tag: "#f2643c", qa: [110, 40, 172, 98, 86], cap: "已建任務、等派工的單" },
+    consult: { f: 3, x: 670, y: 12, w: 300, h: 200, t: "會診室", bg: "#b7c3ff", tag: "#5b61d6", cap: "拆單、PM 決定：白板還沒有這間的資料", empty: true },
+    advisor: { f: 3, x: 980, y: 12, w: 230, h: 200, t: "顧問室", bg: "#8fdcc9", tag: "#2a9d8f", cap: "獨立開發線：白板還沒有這間的資料", empty: true },
+    owner: { f: 3, x: 1220, y: 12, w: 212, h: 200, t: "Owner 信箱", bg: "#ff9f9f", tag: "#e0466e", qa: [82, 40, 124, 118, 124], cap: "等你決定的事：在 PM 對話回覆" },
+    dev: { f: 2, x: 160, y: 272, w: 540, h: 206, t: "開發區", bg: "#a6d6ff", tag: "#2f8fe0", qa: [10, 172, 520, 18, 104], cap: "" },
+    rest: { f: 2, x: 710, y: 272, w: 278, h: 206, t: "休息區", bg: "#cfee9c", tag: "#2f9e58", cap: "沒有程序在跑的開發 AI" },
+    test: { f: 2, x: 998, y: 272, w: 300, h: 206, t: "測試機房", bg: "#c5cede", tag: "#169e8e", qa: [10, 156, 282, 20, 94], cap: "EC2 測試和 GitHub CI" },
+    ext: { f: 2, x: 1308, y: 272, w: 124, h: 206, t: "等外部", bg: "#d8d0c8", tag: "#7a7a7a", qa: [10, 40, 104, 100, 104], cap: "等 CI・EC2・額度" },
+    review: { f: 1, x: 160, y: 542, w: 300, h: 228, t: "審查區", bg: "#d2b5ff", tag: "#8a55e0", qa: [10, 168, 240, 40, 120], cap: "正式審查" },
+    repair: { f: 1, x: 470, y: 542, w: 380, h: 228, t: "修復區", bg: "#ffe066", tag: "#d9920f", qa: [10, 174, 360, 36, 120], cap: "審查沒過，原作者來修" },
+    clinic: { f: 1, x: 860, y: 542, w: 340, h: 228, t: "Debug 診所", bg: "#f7a6e3", tag: "#c0369b", cap: "單子上的 D＝Debug 過幾次；誰正在看診：白板還沒有資料", empty: true },
+    ship: { f: 1, x: 1210, y: 542, w: 222, h: 228, t: "出貨口", bg: "#9be3a0", tag: "#3c9a3c", qa: [10, 40, 200, 76, 100], cap: "審查 PASS，等合併上車" }
+  };
+  Object.keys(R).forEach(function (k) { var r = R[k]; if (r.f !== 4) r.y += OY; r.door = r.x + 16; r.key = k; });
+  var TRUCK_DOCK = [R.ship.x + 78, R.ship.y + 160];
+  function floorOfY(y) { return y < OY - 2 ? 4 : y < 255 + OY ? 3 : y < 525 + OY ? 2 : 1; }
+  // Where a point is: a room, a lift lobby, the lift car, or (null) the belt and door columns between them.
+  function regionOf(x, y) {
+    if (x < 80) return { id: "car", door: 100 };
+    var f = floorOfY(y);
+    if (x < 150) return y < FLOORS[f].belt - 4 ? { id: "lobby" + f, door: 100 } : null;
+    for (var k in R) {
+      var r = R[k];
+      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h - 4) return { id: k, door: r.door };
+    }
+    return null;
+  }
+  // The way from where a ticket is to a target on the same floor. Inside one
+  // room it is straight; anything else goes out by a door, along the belt, and
+  // in by a door. The start is the ticket's real position, never an old target.
+  function pathTo(x, y, tx, ty) {
+    var cur = regionOf(x + 4, y + 4), dest = regionOf(tx + 4, ty + 4);
+    if (cur && dest && cur.id === dest.id) return [[tx, ty]];
+    var B = FLOORS[floorOfY(ty)].belt, path = [];
+    if (cur) path.push([cur.door, y], [cur.door, B]);
+    else path.push([x, B]);
+    var dx = dest ? dest.door : tx;
+    path.push([dx, B], [dx, ty], [tx, ty]);
+    return path;
+  }
+
+  var office = document.getElementById("office");
+  var bldg = el("div", "v-bldg");
+  function put(node, x, y) { node.style.left = x + "px"; node.style.top = y + "px"; bldg.appendChild(node); return node; }
+  function box(cls, x, y, w, h) { var d = put(el("div", cls), x, y); d.style.width = w + "px"; d.style.height = h + "px"; return d; }
+  function dec(name, x, y, px) { var d = el("div", "v-dec"); d.appendChild(sprite(ART[name][0], ART[name][1], px || 4)); return put(d, x, y); }
+  function lab(text, x, y) { return put(el("div", "v-lab", text), x, y); }
+  function place(node, x, y) {
+    var v = "translate(" + Math.round(x) + "px," + Math.round(y) + "px)";
+    if (node._t !== v) { node.style.transform = v; node._t = v; }
   }
   // A figure or machine that can be clicked: the key says whose facts to show.
-  function ask(node, key) {
-    node.setAttribute("data-info", key);
-    node.title = "點一下看它在做什麼";
-    return node;
-  }
-  function bubble(text, sub) {
-    var b = el("div", "bubble", null, el("div", "say", text));
-    if (sub) b.firstChild.appendChild(el("span", "sub", sub));
-    b.appendChild(el("i", "tail"));
-    return b;
-  }
-  function dot(color) { var d = el("i", "dot2"); d.style.background = color; return d; }
-  function name(text, color, note) {
-    var n = el("div", "who");
-    if (color) n.appendChild(dot(color));
-    n.appendChild(el("span", "", text));
-    if (note) n.appendChild(el("span", "note", note));
-    return n;
-  }
+  function ask(node, key) { node.setAttribute("data-info", key); return node; }
 
-  // ---- tickets -----------------------------------------------------------
-  function label(c) {
-    if (c.kind === "issue") return "#" + c.issue;
-    if (c.pr) return "PR #" + c.pr;
-    if (c.issue) return "#" + c.issue;
-    return c.short || "UNKNOWN";
+  var belts = {}, lamps = {}, car, ibelt, truck, puff, shipBig, wall = {}, MACH, REV, DESKS = [], pmFig, pmLab;
+  var winN = 0;
+  function win(room, dx, w) {
+    var r = R[room], d = box("v-win", r.x + r.w - dx, r.y + 6, w, 30);
+    d.style.setProperty("--w", (w + 10) + "px");
+    ["v-sk m", "v-sk d", "v-sk e", "v-sk n", "v-stars", "v-orb"].forEach(function (c) { d.appendChild(el("div", c)); });
+    for (var i = 0; i < 2; i++) {
+      var c = el("div", "v-cloud"), t = 16 + ((winN * 7 + i * 11) % 13);
+      c.style.top = (6 + i * 11 + (winN % 3) * 2) + "px";
+      c.style.setProperty("--dur", t + "s"); c.style.setProperty("--dl", (-((winN * 5 + i * 9) % t)) + "s");
+      d.appendChild(c);
+    }
+    d.appendChild(el("div", "v-glare")); d.appendChild(el("div", "v-mull")); winN++;
   }
-  function ticket(c, extra) {
-    var t = el("button", "tk" + (c.running ? " run" : "") + (extra ? " " + extra : ""));
-    t.type = "button";
-    t.setAttribute("data-id", c.id);
-    var bar = el("i", "stripe");
-    bar.style.background = c.kind === "issue" ? OTHER : routeColor(c.route);
-    t.appendChild(bar);
-    t.appendChild(el("span", "t", label(c)));
-    if (c.column === "external") t.appendChild(el("span", "hold", "⏳"));
-    else if (c.resend) t.appendChild(el("span", "hold again", "↻"));
-    else if (c.stuck) t.appendChild(el("span", "late", "…"));
-    if (c.repairs) t.appendChild(el("span", "n", "×" + c.repairs));
-    t.title = c.title || "";
-    return t;
-  }
-  function tickets(list, cap, extra) {
-    var box = el("div", "tks");
-    list.slice(0, cap).forEach(function (c) {
-      box.appendChild(ticket(c, typeof extra === "function" ? extra(c) : extra));
+  function build() {
+    LEVELS.forEach(function (k) {
+      var f = FLOORS[k];
+      var fl = el("div", "v-floor"); fl.style.top = f.top + "px"; fl.style.height = f.h + "px"; fl.style.backgroundColor = f.wall; bldg.appendChild(fl);
+      var lb = el("div", "v-lobby"); lb.style.top = f.top + "px"; lb.style.height = f.h + "px";
+      var door = el("div", "v-door"); door.style.top = (CAR_Y[k] - f.top) + "px"; door.style.height = "92px"; lb.appendChild(door);
+      var lamp = el("div", "v-lamp"); lamp.style.top = Math.max(2, CAR_Y[k] - f.top - 14) + "px"; lb.appendChild(lamp); lamps[k] = lamp;
+      bldg.appendChild(lb);
+      var fn = el("div", "v-flabel", f.name); fn.style.top = f.top + "px"; fn.appendChild(el("small", "", f.sub)); bldg.appendChild(fn);
+      belts[k] = box("v-belt", 80, f.belt - 3, 1356, 22);
     });
-    if (list.length > cap) box.appendChild(el("span", "more", "還有 " + (list.length - cap) + " 張"));
-    return box;
-  }
-  function sig(list) {
-    return list.map(function (c) {
-      return [c.id, label(c), c.route, c.repairs, c.stuck ? 1 : 0, c.running, c.verdict, c.ready ? 1 : 0, c.column,
-        c.wait, c.review_by, c.quota ? 1 : 0, c.resend ? 1 : 0].join(",");
-    }).join("|");
-  }
-
-  // ---- the room (built once) ---------------------------------------------
-  var office = document.getElementById("office");
-  var zones = {};
-  var wall = {};
-  var walk;
-  function zone(key, title, color) {
-    var count = el("span", "zcount", "0");
-    var bodyEl = el("div", "zbody");
-    var node = el("section", "zone z-" + key, null,
-      el("div", "zhead", null, el("div", "sign", null, dot(color), el("b", "", title)), count), bodyEl);
-    zones[key] = { el: node, count: count, body: bodyEl, sig: null };
-    return node;
-  }
-  function deco(z, artName, where, px) { zones[z].el.appendChild(art(artName, px || 4, "deco " + where)); }
-  function note(key, title) {
-    var n = el("div", "nb nb-" + key);
-    var num = el("b", "num", "0");
-    var bodyEl = el("div", "nbody");
-    n.appendChild(el("div", "ntitle", title, num));
-    n.appendChild(bodyEl);
-    wall[key] = { el: n, num: num, body: bodyEl, sig: null };
-    return n;
-  }
-  function hostNote() {
-    // This Mac: 1-minute load average and how full the home volume is.
-    var load = el("b", "num", "—"), disk = el("b", "num", "—");
-    var loadSub = el("span", "note"), diskSub = el("span", "note");
-    wall.host = { load: load, loadSub: loadSub, disk: disk, diskSub: diskSub };
-    return el("div", "nb nb-host", null, el("div", "ntitle", "Mac 負載", load, loadSub),
-      el("div", "ntitle", "硬碟已用", disk, diskSub));
-  }
-  function level(node, word) { node.className = "num" + (word ? " " + word : ""); }
-  function drawHost(h) {
-    h = h || {};
-    var known = typeof h.load === "number", cores = typeof h.cores === "number" && h.cores > 0 ? h.cores : null;
-    wall.host.load.textContent = known ? h.load.toFixed(1) : "UNKNOWN";
-    wall.host.loadSub.textContent = cores ? cores + " 核" : BoardCheck.shown(h.cores);
-    level(wall.host.load, !known ? "dim" : cores && h.load > cores * 2 ? "" : cores && h.load > cores ? "warn" : "fine");
-    known = typeof h.disk === "number";
-    wall.host.disk.textContent = known ? h.disk + "%" : "UNKNOWN";
-    wall.host.diskSub.textContent = typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : BoardCheck.shown(h.free_gb);
-    level(wall.host.disk, !known ? "dim" : h.disk >= 90 ? "" : "fine");
-  }
-
-  // ---- one fixed canvas, scaled to the window ---------------------------------
-  // The room is laid out once at DESIGN_W x DESIGN_H and the whole of it is
-  // scaled to fit, so nothing inside ever reflows or overlaps on another screen.
-  // Below MIN_SCALE it stops shrinking and the page scrolls instead.
-  var DESIGN_W = 1560, DESIGN_H = 860, MIN_SCALE = 0.6, MAX_SCALE = 3;
-  var scale = 1, stage = null, room = null;
-  function fit() {
-    if (!stage) return;
-    var w = office.clientWidth - 28, h = office.clientHeight - 22;
-    if (w <= 0 || h <= 0) return;
-    scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, w / DESIGN_W, h / DESIGN_H));
-    room.style.transform = "scale(" + scale + ")";
-    stage.style.width = Math.floor(DESIGN_W * scale) + "px";
-    stage.style.height = Math.floor(DESIGN_H * scale) + "px";
-  }
-  function mount(node) {
-    room = node;
-    stage = el("div", "stage", null, room);
+    var shaft = el("div", "v-shaft"); shaft.style.height = (DESIGN_H - 8) + "px"; bldg.appendChild(shaft);
+    car = el("div", "v-car", null, el("div", "v-carlbl", "電梯")); bldg.appendChild(car);
+    Object.keys(R).forEach(function (k) {
+      var r = R[k], d = el("div", "v-room" + (r.empty ? " nodata" : ""));
+      d.style.left = r.x + "px"; d.style.top = r.y + "px"; d.style.width = r.w + "px"; d.style.height = r.h + "px"; d.style.backgroundColor = r.bg;
+      var sq = el("i"); sq.style.background = r.tag;
+      r.cnt = el("span", "v-cnt", r.empty ? "還沒有資料" : "0");
+      d.appendChild(el("div", "v-head", null, el("span", "v-tag", null, sq, document.createTextNode(r.t)), r.cnt));
+      if (r.cap) d.appendChild(el("div", "v-cap", r.cap));
+      r.el = d; bldg.appendChild(d);
+      box("v-hatch", r.door - 4, r.y + r.h - 6, 26, 12);
+    });
+    // the roof: today's numbers, this Mac, the clock
+    wall.sum = box("v-wb", 160, 8, 300, 46);
+    wall.host = box("v-wb", 1020, 8, 250, 46);
+    wall.clock = box("v-wb v-time", 1280, 8, 150, 46);
+    // windows and furniture (kept out of every queue area)
+    win("pm", 76, 64); win("consult", 96, 84); win("advisor", 62, 52); win("dev", 100, 88); win("dev", 196, 88);
+    win("rest", 70, 60); win("review", 80, 68); win("repair", 74, 62); win("clinic", 74, 64); win("ship", 60, 50);
+    dec("shelf", R.inbox.x + 14, R.inbox.y + 120, 4); dec("plant", R.inbox.x + 150, R.inbox.y + 136, 4);
+    dec("desk", R.pm.x + 8, R.pm.y + 100, 4); dec("tall", R.pm.x + 252, R.pm.y + 144, 3);
+    var rug = box("v-rug", R.consult.x + 14, R.consult.y + 92, 120, 60); rug.style.background = "#9fadf5";
+    dec("table", R.consult.x + 26, R.consult.y + 96, 6); dec("tall", R.consult.x + 140, R.consult.y + 134, 3);
+    dec("mailbox", R.owner.x + 16, R.owner.y + 50, 5); dec("cabinet", R.owner.x + 24, R.owner.y + 116, 4);
+    dec("desk", R.advisor.x + 20, R.advisor.y + 110, 4); dec("shelf", R.advisor.x + 150, R.advisor.y + 90, 4);
+    dec("lamp", R.advisor.x + 104, R.advisor.y + 100, 4); dec("tall", R.advisor.x + 196, R.advisor.y + 150, 3);
+    ROUTES.forEach(function (r, i) {
+      var d = { route: r[0], title: r[1], color: r[2], ri: i, desk: R.dev.x + 26 + i * 126,
+        bench: R.repair.x + 24 + (i % 2) * 180, brow: Math.floor(i / 2) * 64, workers: [] };
+      DESKS.push(d);
+      dec("desk", d.desk - 6, R.dev.y + 112, 4); dec("monitor", d.desk + 46, R.dev.y + 92, 3);
+      lab(r[1], d.desk + 30, R.dev.y + 152);
+      dec("bench", d.bench - 4, R.repair.y + 76 + d.brow, 4); lab(r[1], d.bench + 24, R.repair.y + 94 + d.brow);
+    });
+    dec("tall", R.dev.x + 506, R.dev.y + 118, 3);
+    dec("sofa", R.rest.x + 16, R.rest.y + 70, 6); dec("sofa", R.rest.x + 150, R.rest.y + 70, 6);
+    dec("cooler", R.rest.x + 20, R.rest.y + 130, 3); dec("coffee", R.rest.x + 60, R.rest.y + 150, 4);
+    dec("plant", R.rest.x + 232, R.rest.y + 138, 4); dec("books", R.rest.x + 150, R.rest.y + 160, 3);
+    var rrug = box("v-rug", R.rest.x + 100, R.rest.y + 136, 110, 44); rrug.style.background = "#b4dc7c";
+    dec("rack", R.test.x + 262, R.test.y + 40, 4);
+    dec("sign", R.ext.x + 76, R.ext.y + 150, 4); dec("bench2", R.ext.x + 10, R.ext.y + 160, 4);
+    dec("lamp", R.review.x + 262, R.review.y + 118, 4); dec("stamp", R.review.x + 136, R.review.y + 100, 3);
+    dec("toolbox", R.repair.x + 150, R.repair.y + 40, 4);
+    dec("medbox", R.clinic.x + 150, R.clinic.y + 46, 4); dec("bed", R.clinic.x + 18, R.clinic.y + 118, 5); dec("bed", R.clinic.x + 184, R.clinic.y + 118, 5);
+    dec("boxes", R.ship.x + 158, R.ship.y + 124, 4);
+    truck = el("div", "v-truck", null, el("div", "v-load"), sprite(ART.truck[0], ART.truck[1], 5));
+    put(truck, R.ship.x + 70, R.ship.y + 166);
+    puff = put(el("div", "v-puff", "合併 ✓"), R.ship.x + 80, R.ship.y + 146);
+    shipBig = put(el("div", "v-big"), R.ship.x + 12, R.ship.y + 126);
+    // test machines: they work only while board.json shows a run
+    MACH = [{ key: "ec2", name: "EC2", c: "#8fd3ff", info: "m:ec2" }, { key: "linux", name: "Linux CI", c: "#c9f0a0", info: "m:ci" },
+      { key: "mac", name: "Mac CI", c: "#e2d4ff", info: "m:ci" }];
+    MACH.forEach(function (m, i) {
+      m.pos = [R.test.x + 16 + i * 84, R.test.y + 36];
+      var rb = el("button", "v-robot"); rb.type = "button"; rb.setAttribute("aria-label", m.name);
+      rb.appendChild(sprite(ROBOT, body(m.c), 4)); rb.appendChild(el("div", "v-scr"));
+      rb.appendChild(el("div", "v-led")); rb.appendChild(el("span", "v-gear", "⚙"));
+      m.node = put(ask(rb, m.info), m.pos[0], m.pos[1]);
+      m.lab = lab(m.name, m.pos[0] + 28, m.pos[1] + 58);
+    });
+    ibelt = box("v-ibelt", R.test.x + 10, R.test.y + 138, R.test.w - 28, 10);
+    REV = [{ key: "codex", color: "#9aa3b5", x: 30 }, { key: "claude", color: "#c7b6ff", x: 172 }];
+    REV.forEach(function (r) {
+      r.pos = [R.review.x + r.x, R.review.y];
+      dec("desk", r.pos[0] - 10, R.review.y + 108, 4); lab("審查員 " + r.key, r.pos[0] + 26, R.review.y + 146);
+      r.fig = figure(r.color, "審查員 " + r.key); ask(r.fig, "rev:" + r.key); place(r.fig, r.pos[0], R.review.y + 66);
+    });
+    pmFig = figure("#f7a07a", "PM"); ask(pmFig, "pm"); place(pmFig, R.pm.x + 26, R.pm.y + 54);
+    pmLab = lab("PM", R.pm.x + 50, R.pm.y + 124);
+    stage = el("div", "stage", null, bldg);
     office.appendChild(stage);
     fit();
     window.addEventListener("resize", fit);
     if (window.ResizeObserver) new ResizeObserver(fit).observe(office);
   }
-  function pane() { return el("div", "pane2", null, el("i", "c1"), el("i", "c2")); }
-  function build() {
-    var sum = el("div", "sum");
-    wall.sum = sum;
-    wall.clock = el("div", "clock", "--:--");
-    var w = el("div", "wall", null, art("books", 5), sum, note("blocked", "阻塞公告板"), note("external", "等外部"),
-      hostNote(), pane(), wall.clock, pane());
-    var top = el("div", "row top", null, zone("inbox", "收件區", "#b9aec0"), zone("pm", "PM 派工台", "#f7785a"),
-      zone("dev", "開發區", "#5aa9ff"), zone("rest", "休息區", "#5fcf9a"));
-    walk = el("div", "walk", null, el("span", "", "走道：單子換區時從這裡走過去"));
-    var bottom = el("div", "row bottom", null, zone("test", "測試機房", "#5bbfb5"), zone("review", "審查區", "#8a6bff"),
-      zone("repair", "修復區", "#e8a12d"), zone("ship", "出貨口", "#55c27a"));
-    mount(el("div", "room", null, w, el("div", "floor", null, top, walk, bottom)));
-    deco("inbox", "plant", "br up"); deco("pm", "cabinet", "bl"); deco("dev", "printer", "tr");
-    deco("rest", "cooler", "tr"); deco("rest", "tall", "br"); deco("review", "books", "tr", 4);
-    deco("review", "lamp", "bl");
+
+  // ---- one fixed canvas, scaled to the window ---------------------------------
+  // "fit" shows the whole building; "big" keeps it readable on a narrow screen
+  // and the page scrolls sideways instead.
+  var stage = null, zoom = "fit", scale = 1;
+  function fit() {
+    if (!stage) return;
+    var w = office.clientWidth - 28, h = office.clientHeight - 22;
+    if (w <= 0 || h <= 0) return;
+    var whole = Math.min(3, w / DESIGN_W, h / DESIGN_H);
+    scale = zoom === "fit" ? whole : Math.max(whole, 0.7);
+    bldg.style.transform = "scale(" + scale + ")";
+    stage.style.width = Math.ceil(DESIGN_W * scale) + "px";
+    stage.style.height = Math.ceil(DESIGN_H * scale) + "px";
+  }
+  var zoomBtn = document.getElementById("zoom");
+  if (zoomBtn) zoomBtn.addEventListener("click", function () {
+    zoom = zoom === "fit" ? "big" : "fit";
+    zoomBtn.textContent = zoom === "fit" ? "🔍 放大" : "🏢 整棟";
+    office.classList.toggle("zoomed", zoom !== "fit");
+    fit();
+  });
+
+  // ---- figures: a 16 x 13 blob, one face layer per expression, a blink layer --
+  var BODY16 = ["....oooooooo....", "..oobbbbbbbboo..", ".obhhhbbbbbbbbo.", ".obhhbbbbbbbbbo.", "obhbbbbbbbbbbbbo", "obbbbbbbbbbbbbbo",
+    "obbbbbbbbbbbbbbo", "obbbbbbbbbbbbbbo", "obbbbbbbbbbbbbso", "obbbbbbbbbbbbsso", ".obbbbbbbbbbsso.", "..oosssssssoo...", "....ooooooo....."];
+  var FACES = {
+    normal: { 5: "....we....we....", 6: "....ee....ee....", 7: "....ee....ee....", 8: "..cc........cc.." },
+    happy: { 5: "....ee....ee....", 6: "...e..e..e..e...", 8: ".ccc........ccc.", 9: "..c..........c.." },
+    focus: { 3: "...e........e...", 4: "....ee....ee....", 6: "....we....we....", 7: "....ee....ee....", 8: "..cc........cc.." },
+    worry: { 2: ".............d..", 3: ".....e....e.dd..", 4: "...ee......ee...", 6: "....we....we....", 7: "....ee....ee....", 8: "..cc........cc.." },
+    sleep: { 6: "...e..e..e..e...", 7: "....ee....ee....", 8: "..cc........cc.." },
+    wow: { 4: "....ee....ee....", 5: "...ewwe..ewwe...", 6: "...ewee..ewee...", 7: "...eeee..eeee...", 8: "....ee....ee....", 9: "..cc........cc.." }
+  };
+  var BLINK16 = { 5: "....bb....bb....", 6: "....bb....bb....", 7: "....ee....ee...." };
+  function faceRows(spec) { var out = []; for (var i = 0; i < 13; i++) out.push(spec[i] || "................"); return out; }
+  function figure(color, name) {
+    var pal = body(color);
+    var f = el("button", "v-fig"), bd = el("div", "v-bd");
+    f.type = "button"; f.setAttribute("aria-label", name); f.setAttribute("data-face", "normal");
+    bd.appendChild(sprite(BODY16, pal, 3));
+    Object.keys(FACES).forEach(function (k) { bd.appendChild(sprite(faceRows(FACES[k]), pal, 3, "v-fc f-" + k)); });
+    var bk = sprite(faceRows(BLINK16), pal, 3, "v-bk");
+    bk.style.animationDelay = (-Math.random() * 4.5).toFixed(2) + "s"; bd.appendChild(bk);
+    bd.style.animationDelay = (-Math.random() * 2).toFixed(2) + "s";
+    f.appendChild(el("i", "v-shadow")); f.appendChild(bd);
+    f.appendChild(el("span", "v-fx work", "✦")); f.appendChild(el("span", "v-fx zz", "z"));
+    bldg.appendChild(f);
+    return f;
+  }
+  function flash(f, face, ms) { f._flash = { face: face, until: Date.now() + (ms || 1800) }; }
+  function setFace(f, face) {
+    var fl = f._flash, v = fl && fl.until > Date.now() ? fl.face : face;
+    if (f.getAttribute("data-face") !== v) f.setAttribute("data-face", v);
+  }
+  function setMood(f, busy, sleep, face) {
+    f.classList.toggle("busy", !!busy); f.classList.toggle("sleep", !!sleep); setFace(f, face);
+  }
+  // Developers change place by magic: a sparkle puff where they leave, a pop where they land.
+  function sparkle(x, y, color, kind) {
+    if (reduce || document.hidden) return;
+    var fx = el("div", "v-magic " + kind); fx.setAttribute("aria-hidden", "true");
+    fx.style.setProperty("--c", color);
+    for (var i = 0; i < 8; i++) {
+      var st = el("i", "", i % 2 ? "✦" : "✧"), a = i / 8 * Math.PI * 2;
+      st.style.setProperty("--dx", Math.round(Math.cos(a) * 30) + "px");
+      st.style.setProperty("--dy", Math.round(Math.sin(a) * 26) + "px");
+      fx.appendChild(st);
+    }
+    fx.appendChild(el("b"));
+    put(fx, x + 24, y + 20);
+    setTimeout(function () { fx.remove(); }, 900);
+  }
+  function popIn(w, x, y) {
+    place(w.fig, x, y);
+    sparkle(x, y, w.color, "in");
+    w.fig.classList.remove("poofout"); void w.fig.offsetWidth; w.fig.classList.add("poofin"); flash(w.fig, "wow", 700);
+    w.t2 = setTimeout(function () { w.fig.classList.remove("poofin"); }, 520);
+  }
+  function moveFig(w, x, y) {
+    if (!w.init) { w.x = x; w.y = y; w.init = true; place(w.fig, x, y); return; }
+    if (w.x === x && w.y === y) return;
+    clearTimeout(w.t1); clearTimeout(w.t2);
+    var ox = w.x, oy = w.y;
+    w.x = x; w.y = y;
+    if (reduce || document.hidden) { w.fig.classList.remove("poofout", "poofin"); place(w.fig, x, y); return; }
+    sparkle(ox, oy, w.color, "out");
+    w.fig.classList.remove("poofin"); w.fig.classList.add("poofout");
+    w.t1 = setTimeout(function () { popIn(w, x, y); }, 380);
+  }
+  function vanish(w) {
+    clearTimeout(w.t1); clearTimeout(w.t2);
+    if (reduce || document.hidden || !w.init) { w.fig.remove(); return; }
+    sparkle(w.x, w.y, w.color, "out");
+    w.fig.classList.remove("poofin"); w.fig.classList.add("poofout");
+    setTimeout(function () { w.fig.remove(); }, 420);
   }
 
-  // ---- what the board says, sorted into the room ---------------------------
+  // ---- what the board says, sorted into the rooms --------------------------
+  var COLROOM = { issues: "inbox", queued: "pm", developing: "dev", testing: "test", reviewing: "review",
+    repairing: "repair", merging: "ship" };
+  function label(c) {
+    if (c.ask) return "★ " + c.ask.ref;
+    if (c.kind === "issue") return "#" + c.issue;
+    if (c.pr) return "PR #" + c.pr;
+    if (c.issue) return "#" + c.issue;
+    return c.short || "UNKNOWN";
+  }
+  function reviewing(c) { return !!c.running || (c.wait || "").indexOf("審查進行中") >= 0; }
+  // Every card gets a room; the ones a figure or a machine is working on also
+  // get a fixed spot next to it. The rest wait in the room's queue area.
   function sortInto(d) {
-    var m = { inbox: [], pm: [], dev: [], test: [], review: [], repair: [], ship: [], blocked: [], external: [],
-      done: [], zoneOf: {}, ciRunning: {}, linuxRunning: {}, linuxCards: {}, ec2: 0 };
+    var m = { rooms: {}, at: {}, spot: {}, blocked: [], external: [], ec2: 0, ciRunning: {}, linuxRunning: 0, macRunning: 0,
+      devs: DESKS.map(function () { return { dev: [], fix: [] }; }), rev: {}, asksKnown: !BoardCheck.unavailable(d.asks) };
+    Object.keys(R).forEach(function (k) { m.rooms[k] = []; });
     d.cards.forEach(function (c) {
-      var col = c.column === "external" ? c.stage : c.column;
-      var z = ZONE[col] || "blocked";
+      var room;
+      if (c.column === "done") room = "truck";
+      else if (c.column === "external") { room = "ext"; m.external.push(c); }
+      else if (c.column === "blocked") { room = c.step === "WAITING_OWNER" ? "owner" : "board"; m.blocked.push(c); }
+      else room = COLROOM[c.column] || "board";
       var linux = c.pr && c.ci && c.ci.linux;
-      var waitingForReview = c.step === "DISPATCH_REVIEW" || c.step === "REVIEW_REDISPATCH";
-      if (z === "review" && waitingForReview && (linux === "running" || linux === "waiting")) {
-        m.linuxCards[c.id] = c;
-        z = "test";
-      } else {
-        m[z].push(c);
-      }
-      m.zoneOf[c.id] = z;
-      if (c.column === "external") m.external.push(c);
+      // A PR that only waits for its review while Linux CI runs is still in the test room.
+      if (room === "review" && (c.step === "DISPATCH_REVIEW" || c.step === "REVIEW_REDISPATCH") && (linux === "running" || linux === "waiting")) {
+        room = "test"; c._linux = linux;
+      } else c._linux = "";
+      m.at[c.id] = room;
+      if (room !== "truck") m.rooms[room].push(c);
       if (c.running === "ec2") m.ec2++;
-      if (c.ci && c.pr && z !== "done") {
+      if (c.ci && c.pr && c.column !== "done") {
         Object.keys(c.ci).forEach(function (k) { if (c.ci[k] === "running") m.ciRunning[c.pr] = 1; });
-        if (linux === "running") m.linuxRunning[c.pr] = true;
+        if (c.ci.linux === "running") m.linuxRunning++;
+        if (c.ci.mac === "running") m.macRunning++;
       }
+    });
+    // spots: developers' desks (three tickets a desk), repair benches (two), reviewers, machines
+    m.rooms.dev.forEach(function (c) { var i = routeIndex(c.route); if (i >= 0 && m.devs[i].dev.length < 3) m.devs[i].dev.push(c); });
+    m.rooms.repair.forEach(function (c) { var i = routeIndex(c.route); if (i >= 0 && c.running && m.devs[i].fix.length < 2) m.devs[i].fix.push(c); });
+    DESKS.forEach(function (dk, i) {
+      var v = m.devs[i], n = v.dev.length, k = v.fix.length;
+      v.dev.forEach(function (c, j) {
+        var fx = n > 1 ? dk.desk + j * 38 - 10 : dk.desk;
+        c._fig = [fx, R.dev.y + 72];
+        m.spot[c.id] = n > 1 ? [fx - 2, R.dev.y + (j === 1 ? 37 : 53), j === 1 ? 96 : 72] : [dk.desk - 4, R.dev.y + 132, 118];
+      });
+      v.fix.forEach(function (c, j) {
+        var fx = k > 1 ? dk.bench + j * 38 - 6 : dk.bench;
+        c._fig = [fx, R.repair.y + 32 + dk.brow];
+        m.spot[c.id] = k > 1 ? [dk.bench + 74, R.repair.y + 30 + dk.brow + j * 16, 100] : [dk.bench + 56, R.repair.y + 44 + dk.brow, 118];
+      });
+    });
+    REV.forEach(function (r) { m.rev[r.key] = { list: [], now: [] }; });
+    m.rooms.review.forEach(function (c) {
+      var who = c.review_by || "", seat = null;
+      REV.forEach(function (r) { if (who.indexOf(r.key) === 0) seat = r; });
+      if (!seat) return;
+      var v = m.rev[seat.key];
+      v.list.push(c);
+      if (reviewing(c)) { if (!v.now.length) m.spot[c.id] = [seat.pos[0] - 6, R.review.y + 44, 130]; v.now.push(c); }
+    });
+    var onMach = { ec2: 0, linux: 0 };
+    m.rooms.test.forEach(function (c) {
+      var k = c.running === "ec2" ? "ec2" : c._linux === "running" ? "linux" : "";
+      if (!k || onMach[k] >= 2) return;
+      var mach = MACH[k === "ec2" ? 0 : 1];
+      m.spot[c.id] = [mach.pos[0] - 4, R.test.y + 104 + onMach[k] * 16, 84];
+      onMach[k]++;
     });
     return m;
   }
-  function byKey(list, key) {
-    var out = {}, order = [];
-    list.forEach(function (c) {
-      var k = c[key] || "";
-      if (!out[k]) { out[k] = []; order.push(k); }
-      out[k].push(c);
-    });
-    return { map: out, order: order };
-  }
-  function anyRun(list) { return list.some(function (c) { return !!c.running; }); }
 
-  // Where each Developer is: at its desk (one figure per ticket in 開發中), at
-  // the repair bench (one figure per running repair of its work), or on the
-  // sofa when it has neither.
-  function developers(m) {
-    var seen = ROUTES.map(function (r) { return r[0]; });
-    m.dev.concat(m.repair).forEach(function (c) { if (c.route && seen.indexOf(c.route) < 0) seen.push(c.route); });
-    return seen.map(function (route) {
-      var dev = m.dev.filter(function (c) { return c.route === route; });
-      var rep = m.repair.filter(function (c) { return c.route === route; });
-      var title = route;
-      ROUTES.forEach(function (r) { if (r[0] === route) title = r[1]; });
-      var quota = dev.concat(rep).some(function (c) { return c.quota; });
-      var fixing = rep.filter(function (c) { return !!c.running; });
-      var at = dev.length ? "desk" : fixing.length ? "bench" : "sofa";
-      return { route: route, title: title, color: routeColor(route), dev: dev, rep: rep, fixing: fixing, at: at, quota: quota,
-        busy: at === "desk" ? anyRun(dev) : at === "bench" };
+  // ---- tickets ---------------------------------------------------------------
+  var tickets = {}, order = [], first = true;
+  var CH = { fix: "#3b2f3a", dbg: "#5b3fa8", ok: "#2f9e58", ext: "#8c7f86", late: "#d9831a" };
+  function newTicket(id) {
+    var t = { id: id, c: null, node: el("button", first || reduce ? "v-tk" : "v-tk fade"), x: 0, y: 0, tx: 0, ty: 0, path: [], goal: null, key: "", fresh: true,
+      mode: "", slot: 0, since: 0, hidden: false, maxW: 150, arrived: true, shipped: false, room: "" };
+    t.node.type = "button";
+    t.node.setAttribute("data-id", id);
+    bldg.appendChild(t.node);
+    requestAnimationFrame(function () { requestAnimationFrame(function () { t.node.classList.remove("fade"); }); });
+    return t;
+  }
+  function drawTicket(t) {
+    var c = t.c, n = t.node, mini = t.mode === "ride" || t.key.indexOf("lobby") === 0;
+    var key = [label(c), mini, c.route, c.repairs, c.debugs, c.column, c.resend, c.stuck, c.ready, c.running, t.maxW].join("|");
+    if (n._k === key) return;
+    n._k = key; n.textContent = "";
+    var bar = el("span", "v-stripe");
+    bar.style.background = c.ask ? "#d64545" : c.kind === "issue" ? OTHER : routeColor(c.route);
+    n.appendChild(bar);
+    n.appendChild(el("span", "v-n", mini && !c.ask ? "#" + (c.pr || c.issue || c.short) : label(c)));
+    function chip(text, color) { var s = el("span", "v-c", text); s.style.background = color; n.appendChild(s); }
+    if (!mini) {
+      if (c.repairs) chip("修" + c.repairs, CH.fix);
+      if (c.debugs) chip("D" + c.debugs, CH.dbg);
+      if (c.ready) chip("PASS", CH.ok);
+      if (c.column === "external") chip("⏳", CH.ext);
+      else if (c.resend) chip("↻", CH.late);
+      else if (c.stuck) chip("…", CH.late);
+    }
+    n.classList.toggle("ask", !!c.ask);
+    n.classList.toggle("run", !!c.running);
+    n.style.maxWidth = (t.maxW || 150) + "px";
+    n.setAttribute("aria-label", label(c) + " " + (c.title || ""));
+  }
+  // queue areas: a fixed grid; past eight tickets (or a full area) the last cell folds the rest
+  var folds = {}, openFold = {};
+  function foldFor(key, x, y) {
+    var f = folds[key];
+    if (!f) {
+      f = folds[key] = { btn: el("button", "v-fold"), panel: null };
+      f.btn.type = "button";
+      f.btn.addEventListener("click", function (e) { e.stopPropagation(); openFold[key] = !openFold[key]; layout(); });
+      bldg.appendChild(f.btn);
+    }
+    place(f.btn, x, y); f.btn.hidden = false;
+    return f;
+  }
+  function layoutQueue(key, list, ax, ay, aw, ah, colW) {
+    var cols = Math.max(1, Math.floor(aw / colW)), rows = Math.max(1, Math.floor((ah + 2) / 19)), slots = cols * rows;
+    var cap = Math.min(slots, 8), fold = list.length > cap, show = fold ? cap - 1 : list.length;
+    list.forEach(function (t, i) {
+      var j = Math.min(i, show);
+      t.tx = ax + (j % cols) * colW; t.ty = ay + Math.floor(j / cols) * 19; t.key = key; t.maxW = colW - 6;
+      t.hidden = i >= show;
     });
+    var f = folds[key];
+    if (!fold) { if (f) { f.btn.hidden = true; if (f.panel) f.panel.hidden = true; } openFold[key] = false; return; }
+    var fx = ax + (show % cols) * colW, fy = ay + Math.floor(show / cols) * 19;
+    var fo = foldFor(key, fx, fy), open = !!openFold[key], more = list.length - show;
+    fo.btn.textContent = open ? "▲ 摺回" : "▤ +" + more;
+    fo.btn.classList.toggle("open", open);
+    fo.btn.setAttribute("aria-expanded", open ? "true" : "false");
+    fo.btn.setAttribute("aria-label", open ? "摺回" : "還有 " + more + " 張，點一下攤開");
+    if (!open) { if (fo.panel) fo.panel.hidden = true; return; }
+    if (!fo.panel) { fo.panel = el("div", "v-qpanel"); bldg.appendChild(fo.panel); }
+    var p = fo.panel; p.hidden = false;
+    // the panel stays inside the queue area, under the fold button's row
+    var top = fy + 18, h = Math.max(ay + ah - top, 0), tight = h < 20;
+    p.style.left = ax + "px"; p.style.top = (tight ? ay : top) + "px";
+    p.style.width = (tight && fx - ax - 4 > 60 ? fx - ax - 4 : aw) + "px"; p.style.height = (tight ? ah : h) + "px";
+    var sigk = list.map(function (t) { return t.id + label(t.c); }).join(",");
+    if (p._k !== sigk) {
+      p._k = sigk; p.textContent = "";
+      list.slice(show).forEach(function (t) {
+        var b = el("button", "", label(t.c)); b.type = "button"; b.setAttribute("data-id", t.id);
+        b.style.borderLeftColor = t.c.ask ? "#d64545" : t.c.kind === "issue" ? OTHER : routeColor(t.c.route);
+        p.appendChild(b);
+      });
+    }
+  }
+  // the lift: one car, four tickets a ride, first come first served
+  var lift = { floor: 1, y: CAR_Y[1], shown: CAR_Y[1], target: null, riders: [], doors: 0 };
+  var waiting = { 1: [], 2: [], 3: [], 4: [] };
+  var model = null, clock = 0;
+  function floorOf(t) { return t.room === "truck" ? 1 : R[t.room].f; }
+  function targets() {
+    var wait = { 1: [], 2: [], 3: [], 4: [] }, lists = {};
+    Object.keys(R).forEach(function (k) { if (R[k].qa) lists[k] = []; });
+    order.forEach(function (t) {
+      if (t.shipped || t.mode === "ride") return;
+      var df = floorOf(t), cf = t.fresh ? df : floorOfY(t.y + 4);
+      if (cf !== df) { if (!t.since) t.since = ++clock; wait[cf].push(t); return; }
+      t.since = 0;
+      var s = t.room === "truck" ? [TRUCK_DOCK[0], TRUCK_DOCK[1], 150] : model.spot[t.id];
+      if (s) { t.tx = s[0]; t.ty = s[1]; t.maxW = s[2]; t.key = t.room; t.hidden = false; }
+      else if (lists[t.room]) lists[t.room].push(t);
+      else { t.tx = R[t.room].x + 12; t.ty = R[t.room].y + 40; t.maxW = 150; t.key = t.room; t.hidden = false; }
+    });
+    LEVELS.forEach(function (f) {
+      wait[f].sort(function (a, b) { return a.since - b.since; });
+      layoutQueue("lobby" + f, wait[f], 84, FLOORS[f].top + (f === 4 ? 6 : 44), 64, f === 4 ? 38 : 57, 64);
+      wait[f].forEach(function (t) { t.maxW = 62; });
+    });
+    lift.riders.forEach(function (t, i) { t.key = "car"; t.slot = i; t.hidden = false; });
+    Object.keys(lists).forEach(function (k) { var r = R[k], q = r.qa; layoutQueue(k, lists[k], r.x + q[0], r.y + q[1], q[2], q[3], q[4]); });
+    waiting = wait;
+  }
+  function plan(t) {
+    if (t.mode === "ride" || t.shipped) { t.path = []; t.goal = null; return; }
+    if (t.fresh) { t.fresh = false; t.x = t.tx; t.y = t.ty; t.path = []; t.goal = [t.tx, t.ty]; t.arrived = true; return; }
+    if (t.goal && t.goal[0] === t.tx && t.goal[1] === t.ty) return;
+    t.goal = [t.tx, t.ty];
+    t.path = pathTo(t.x, t.y, t.tx, t.ty);
+    t.arrived = false;
+  }
+  function layout() {
+    if (!model) return;
+    targets();
+    order.forEach(function (t) {
+      plan(t);
+      if (t.shipped) return;
+      drawTicket(t);
+      t.node.classList.toggle("mini", t.mode === "ride" || t.key.indexOf("lobby") === 0);
+      t.node.classList.toggle("hid", !!t.hidden && !t.path.length);
+    });
+  }
+  // With motion off (or after the tab was away) everything is put where it belongs at once.
+  function snap() {
+    lift.riders = []; lift.target = null; lift.doors = 0;
+    order.forEach(function (t) { if (!t.shipped) { t.mode = ""; t.fresh = true; if (t.room === "truck") ship(t, true); } });
+    layout();
+    order.forEach(function (t) { if (!t.shipped) place(t.node, t.x, t.y); });
+  }
+  function elevator() {
+    var c = lift;
+    if (c.doors > 0) { c.doors--; return; }
+    if (c.target === null) {
+      var changed = false;
+      c.riders = c.riders.filter(function (t) {
+        if (floorOf(t) !== c.floor) return true;
+        t.mode = ""; t.goal = null; changed = true;
+        return false;
+      });
+      var w = waiting[c.floor];
+      while (w.length && c.riders.length < 4 && w[0].arrived && !w[0].path.length) {
+        var t = w.shift(); t.mode = "ride"; t.since = 0; c.riders.push(t); changed = true;
+      }
+      if (changed) { c.doors = 3; return; }
+      if (c.riders.length) {
+        var best = null;
+        c.riders.forEach(function (r) { var to = floorOf(r); if (best === null || Math.abs(to - c.floor) < Math.abs(best - c.floor)) best = to; });
+        c.target = best;
+      } else {
+        var oldest = null, of = null;
+        LEVELS.forEach(function (f) {
+          var q = waiting[f].filter(function (x) { return x.arrived && !x.path.length; });
+          if (q.length && (oldest === null || q[0].since < oldest)) { oldest = q[0].since; of = f; }
+        });
+        if (of !== null && of !== c.floor) c.target = of;
+      }
+      return;
+    }
+    var goal = CAR_Y[c.target], step = 44;
+    if (Math.abs(goal - c.y) <= step) { c.y = goal; c.floor = c.target; c.target = null; }
+    else c.y += goal > c.y ? step : -step;
+  }
+  function ship(t, quiet) {
+    t.shipped = true; t.node.classList.add("hid");
+    if (quiet || reduce) return;
+    truck.classList.remove("go"); void truck.offsetWidth; truck.classList.add("go");
+    puff.classList.remove("on"); void puff.offsetWidth; puff.classList.add("on");
+  }
+  var TICK = 140, acc = 0, last = 0;
+  function busyNow() {
+    if (lift.riders.length || lift.target !== null || lift.doors) return true;
+    return order.some(function (t) { return !t.shipped && (t.path.length || t.since); });
+  }
+  function move(dt) {
+    var c = lift, dy = c.y - c.shown;
+    c.shown += (dy > 0 ? 1 : -1) * Math.min(Math.abs(dy), 44 / TICK * dt);
+    place(car, 5, c.shown);
+    var v = 0.22, beltOn = { 1: false, 2: false, 3: false, 4: false };
+    order.forEach(function (t) {
+      if (t.shipped) return;
+      if (t.mode === "ride") {
+        t.x = 8; t.y = c.shown + 18 + t.slot * 18; t.arrived = false;
+      } else if (t.path.length) {
+        var budget = v * dt;
+        while (budget > 0 && t.path.length) {
+          var px = t.path[0][0], py = t.path[0][1], ddx = px - t.x, ddy = py - t.y, dist = Math.sqrt(ddx * ddx + ddy * ddy);
+          if (dist <= budget) { t.x = px; t.y = py; budget -= dist; t.path.shift(); }
+          else { t.x += ddx / dist * budget; t.y += ddy / dist * budget; budget = 0; }
+        }
+        var f = floorOfY(t.y);
+        if (Math.abs(t.y - FLOORS[f].belt) < 2) beltOn[f] = true;
+        t.arrived = !t.path.length;
+        if (t.arrived && t.hidden) t.node.classList.add("hid");
+      } else t.arrived = true;
+      if (t.arrived && t.room === "truck" && t.key === "truck") { ship(t); return; }
+      t.node.classList.toggle("moving", t.path.length > 0 || t.mode === "ride");
+      place(t.node, t.x, t.y);
+    });
+    LEVELS.forEach(function (f) { belts[f].classList.toggle("on", beltOn[f]); lamps[f].classList.toggle("lit", c.floor === f && c.target === null); });
+  }
+  function loop(now) {
+    var dt = now - last; last = now;
+    if (model) {
+      if (reduce || dt > 1000) { snap(); move(0); }
+      else {
+        acc += dt;
+        var steps = 0;
+        while (acc >= TICK && steps < 8) { acc -= TICK; steps++; if (busyNow()) { elevator(); layout(); } }
+        move(Math.min(dt, 100));
+      }
+    }
+    requestAnimationFrame(loop);
   }
 
-  // ---- zone bodies ---------------------------------------------------------
-  function fill(z, signature, make) {
-    var zn = zones[z] || wall[z];
-    if (zn.sig === signature) return;
-    zn.sig = signature;
-    zn.body.textContent = "";
-    make(zn.body);
-  }
-  function drawInbox(m, d) {
-    zones.inbox.count.textContent = "待建任務 " + m.inbox.length;
-    fill("inbox", sig(m.inbox.slice(0, CAP.inbox)) + "/" + m.inbox.length, function (b) {
-      b.appendChild(el("div", "mid", null, art("shelf", 4), tickets(m.inbox, CAP.inbox)));
-      b.appendChild(el("div", "cap", m.inbox.length ? "GitHub 上開著、還沒建任務的 Issue" : "沒有等建任務的 Issue"));
-    });
-  }
-  // The PM figure follows the real PM: d.pm names the session that owns the
-  // work and says whether its CLI is running (busy, idle, waiting, away).
+  // ---- drawing one answer of the board -----------------------------------------
   var PM_SAY = { busy: "工作中", idle: "待命中", waiting: "在等你回覆", running: "在線", away: "不在線", UNKNOWN: "狀態不明" };
-  function drawPm(m, d) {
-    var pm = d.pm || { line: "", state: "UNKNOWN" };
-    var state = PM_SAY[pm.state] ? pm.state : "UNKNOWN";
-    zones.pm.count.textContent = "待派工 " + m.pm.length;
-    fill("pm", sig(m.pm) + "/" + pm.line + "/" + state, function (b) {
-      var here = state !== "away" && state !== "UNKNOWN";
-      var figure = ask(blob(here ? "#f7785a" : "#b9aec0", state === "busy" ? "busy" : here ? "still" : "sleep"), "pm");
-      var who = el("div", "walker" + (state === "busy" && m.pm.length ? " on" : ""), null,
-        bubble(PM_SAY[state], m.pm.length ? "派工籃有 " + m.pm.length + " 張" : "派工籃是空的"), figure);
-      var desk = el("div", "desk wide", null, el("i", "scr pm" + (state === "busy" ? " on" : here ? "" : " off")), art("cup", 3));
-      b.appendChild(el("div", "mid stack", null, who, desk,
-        name("PM " + (pm.line || "UNKNOWN"), null, state === "waiting" ? "⚠" : "")));
-      // the tray under the desk is the 派工籃: it says so, and says when it is empty
-      b.appendChild(el("div", "trayrow" + (m.pm.length ? "" : " empty"), null,
-        el("div", "traybox", null, art("tray", 4), el("span", "note", "派工籃")),
-        m.pm.length ? tickets(m.pm, CAP.pm) : el("span", "note", "空的：沒有等派工的單子")));
+  var prevVerdict = {};
+  function syncTickets(d, m) {
+    var seen = {}, next = [];
+    function take(id, c, room) {
+      var t = tickets[id];
+      if (!t) {
+        if (room === "truck") return;          // already merged when the page first saw it: nothing to show
+        t = tickets[id] = newTicket(id);
+      }
+      seen[id] = true; t.c = c;
+      if (t.room !== room) { t.room = room; t.goal = null; }
+      next.push(t);
+    }
+    if (m.asksKnown) d.asks.slice().reverse().forEach(function (a) { take("ask:" + a.ref, { ask: a, title: a.title }, "owner"); });
+    d.cards.forEach(function (c) { take(c.id, c, m.at[c.id]); });
+    Object.keys(tickets).forEach(function (id) {
+      if (seen[id]) return;
+      var t = tickets[id];
+      delete tickets[id];
+      lift.riders = lift.riders.filter(function (x) { return x !== t; });
+      t.node.classList.add("fade");
+      setTimeout(function () { t.node.remove(); }, 400);
     });
+    order = next;
   }
-  function drawDev(m, devs) {
-    zones.dev.count.textContent = "開發中 " + m.dev.length;
-    fill("dev", devs.map(function (v) { return v.route + ":" + v.at + ":" + v.fixing.length + ":" + sig(v.dev); }).join("/"), function (b) {
-      var grid = el("div", "desks");
-      devs.forEach(function (v) {
-        var here = v.at === "desk";
-        var scr = el("i", "scr" + (here && v.busy ? " on" : ""));
-        if (here) scr.style.background = v.color;
-        // one figure per ticket, standing right under its own ticket (Owner
-        // 2026-12-04); it hops while its own run is going
-        var shown = v.dev.slice(0, CAP.desk), running = v.dev.filter(function (c) { return !!c.running; }).length;
-        var pairs = el("div", "pairs");
-        shown.forEach(function (c) {
-          pairs.appendChild(el("div", "pair", null, ticket(c),
-            ask(blob(v.color, c.running ? "busy" : "still", shown.length > 2 ? 3 : 4), "work:" + c.id)));
-        });
-        if (v.dev.length > shown.length) pairs.appendChild(el("span", "more", "還有 " + (v.dev.length - shown.length) + " 張"));
-        var say = !here ? (v.fixing.length ? "在修復區" : "休息中")
-          : v.dev.length === 1 ? (running ? "開發中" : "等下一步")
-            : running ? "開發中 " + running + "／" + v.dev.length : "等下一步 ×" + v.dev.length;
-        var d = el("div", "seat", null, el("div", "desk", null, scr), here ? pairs : art("chair", 4),
-          name(v.title, v.color), el("span", "note", say));
-        grid.appendChild(d);
+  function syncWorkers(m) {
+    DESKS.forEach(function (dk, i) {
+      var v = m.devs[i], want = [];
+      v.dev.forEach(function (c) { want.push({ key: "dev:" + c.id, c: c, small: v.dev.length > 1, fix: false }); });
+      v.fix.forEach(function (c) { want.push({ key: "fix:" + c.id, c: c, small: v.fix.length > 1, fix: true }); });
+      if (!want.length) want.push({ key: "rest", c: null });
+      var keep = {}, free = [];
+      dk.workers.forEach(function (w) { if (want.some(function (x) { return x.key === w.key; })) keep[w.key] = w; else free.push(w); });
+      var nextWorkers = [];
+      want.forEach(function (x) {
+        var w = keep[x.key], pos = x.c ? x.c._fig : [R.rest.x + 12 + (i % 2) * 52 + Math.floor(i / 2) * 134, R.rest.y + 46];
+        if (!w) {
+          w = free.shift();
+          if (w) { w.key = x.key; moveFig(w, pos[0], pos[1]); }
+          else {
+            w = { key: x.key, color: dk.color, fig: figure(dk.color, dk.title), init: true, x: pos[0], y: pos[1] };
+            if (first || reduce) place(w.fig, pos[0], pos[1]); else popIn(w, pos[0], pos[1]);
+          }
+        } else moveFig(w, pos[0], pos[1]);
+        w.fig.classList.toggle("small", !!x.small);
+        ask(w.fig, x.c ? "work:" + x.c.id : "rest:" + dk.route);
+        if (!x.c) setMood(w.fig, false, true, "sleep");
+        else setMood(w.fig, !!x.c.running, false, !x.c.running ? "normal" : x.fix ? "worry" : "focus");
+        nextWorkers.push(w);
       });
-      b.appendChild(grid);
+      free.forEach(vanish);
+      dk.workers = nextWorkers;
     });
   }
-  function drawRest(m, devs) {
-    var idle = devs.filter(function (v) { return v.at === "sofa"; });
-    zones.rest.count.textContent = "沒在跑 " + idle.length;
-    fill("rest", idle.map(function (v) { return v.route + v.quota; }).join("/"), function (b) {
-      var row = el("div", "sofas");
-      for (var i = 0; i < idle.length; i += 2) {
-        var seat = el("div", "onsofa");
-        idle.slice(i, i + 2).forEach(function (v) {
-          seat.appendChild(el("div", "sleeper", null, el("span", "nm", v.title + (v.quota ? "（等額度）" : "")), ask(blob(v.color, "sleep", 4), "rest:" + v.route)));
-        });
-        row.appendChild(el("div", "sofa", null, seat, art("sofa", 4)));
-        if (i === 0) row.appendChild(el("div", "tea", null, el("span", "steam", "~"), art("cup", 4), art("table", 4)));
-      }
-      if (!idle.length) row.appendChild(el("div", "tea", null, art("sofa", 4), art("table", 4)));
-      b.appendChild(row);
-      b.appendChild(el("div", "cap ok", idle.length ? "沒有程序在跑的開發 AI" : "開發 AI 都在忙"));
+  function drawRooms(d, m) {
+    var c = d.counts, rooms = m.rooms;
+    R.inbox.cnt.textContent = "待建 " + rooms.inbox.length;
+    R.pm.cnt.textContent = "待派工 " + rooms.pm.length;
+    R.dev.cnt.textContent = "開發中 " + rooms.dev.length;
+    R.rest.cnt.textContent = "沒在跑 " + m.devs.filter(function (v) { return !v.dev.length && !v.fix.length; }).length;
+    R.ext.cnt.textContent = String(rooms.ext.length);
+    R.review.cnt.textContent = "審查中 " + rooms.review.length;
+    R.repair.cnt.textContent = "修 " + rooms.repair.filter(function (x) { return x.running; }).length + "・等 " +
+      rooms.repair.filter(function (x) { return !x.running; }).length;
+    R.ship.cnt.textContent = "等合併 " + rooms.ship.length;
+    var asks = m.asksKnown ? d.asks.length : 0;
+    R.owner.cnt.textContent = m.asksKnown ? "等你 " + (asks + rooms.owner.length) : "等你 " + BoardCheck.shown(d.asks);
+    R.board.cnt.textContent = String(rooms.board.length);
+    R.board.el.classList.toggle("clear", !rooms.board.length);
+    R.owner.el.classList.toggle("alarm", asks + rooms.owner.length > 0);
+    shipBig.textContent = d.done_hours + " 小時內出貨 " + c.done;
+    var sum = "今日白板　待建 " + c.issues + "・待派工 " + c.queued + "・開發 " + c.developing + "・測試 " + c.testing +
+      "\n審查 " + c.reviewing + "・修復 " + c.repairing + "・等合併 " + c.merging + "・" + d.done_hours + " 小時完成 " + c.done +
+      "\n阻塞 " + (m.blocked.length + asks) + "・等外部 " + m.external.length;
+    if (wall.sum.textContent !== sum) wall.sum.textContent = sum;
+    var h = d.host || {}, cores = typeof h.cores === "number" && h.cores > 0 ? h.cores : null;
+    var loadKnown = typeof h.load === "number", diskKnown = typeof h.disk === "number";
+    var host = "Mac 負載 " + (loadKnown ? h.load.toFixed(1) : "UNKNOWN") + "（" + (cores ? cores + " 核" : BoardCheck.shown(h.cores)) + "）" +
+      "\n硬碟已用 " + (diskKnown ? h.disk + "%" : "UNKNOWN") + "（" + (typeof h.free_gb === "number" ? "剩 " + h.free_gb + " GB" : BoardCheck.shown(h.free_gb)) + "）";
+    if (wall.host.textContent !== host) wall.host.textContent = host;
+    wall.host.classList.toggle("bad", (loadKnown && cores && h.load > cores * 2) || (diskKnown && h.disk >= 90));
+    // the PM figure follows the real PM session
+    var pm = d.pm || { line: "", state: "UNKNOWN" }, state = PM_SAY[pm.state] ? pm.state : "UNKNOWN";
+    var here = state !== "away" && state !== "UNKNOWN";
+    pmFig.classList.toggle("off", !here);
+    setMood(pmFig, state === "busy", !here, !here ? "sleep" : state === "busy" ? "focus" : state === "waiting" ? "worry" : "normal");
+    pmLab.textContent = "PM " + (pm.line || "UNKNOWN") + "・" + PM_SAY[state];
+    REV.forEach(function (r) {
+      var v = m.rev[r.key];
+      setMood(r.fig, v.now.length > 0, !v.list.length, v.now.length ? "focus" : v.list.length ? "normal" : "sleep");
     });
+    var ciPrs = Object.keys(m.ciRunning).length, on = [m.ec2, m.linuxRunning, m.macRunning];
+    MACH.forEach(function (mc, i) {
+      mc.node.classList.toggle("work", on[i] > 0);
+      mc.lab.textContent = mc.name + (on[i] ? " " + on[i] + " 在跑" : " 閒置");
+    });
+    ibelt.classList.toggle("on", m.ec2 + m.linuxRunning > 0);
+    R.test.cnt.textContent = "測試中 " + rooms.test.length + (ciPrs ? "・CI " + ciPrs : "");
   }
-  function drawTest(m) {
-    var ci = Object.keys(m.ciRunning).length;
-    var linuxCount = Object.keys(m.linuxRunning).length;
-    var linux = Object.keys(m.linuxCards).map(function (id) { return m.linuxCards[id]; });
-    var tests = m.test.concat(linux);
-    var hold = tests.filter(function (c) { return c.column === "external"; }).length;
-    var entrance = m.test.filter(function (c) { return !c.pr; });
-    var ec2 = m.test.filter(function (c) { return c.pr; });
-    var ec2Running = ec2.filter(function (c) { return c.running === "ec2"; });
-    var ec2Queued = ec2.filter(function (c) { return c.running !== "ec2"; });
-    var linuxRunning = linux.filter(function (c) { return c.ci.linux === "running"; });
-    var linuxQueued = linux.filter(function (c) { return c.ci.linux === "waiting"; });
-    zones.test.count.textContent = "測試中 " + (tests.length - hold) + (hold ? "＋⏳" + hold : "");
-    fill("test", [sig(entrance), sig(ec2Running), sig(ec2Queued), sig(linuxRunning), sig(linuxQueued), m.ec2, ci, linuxCount].join("/"), function (b) {
-      function machine(title, n, unit, key) {
-        return ask(el("div", "machine" + (n ? " on" : ""), null,
-          sprite(n ? ROBOT_ON : ROBOT_OFF, body(n ? "#5bbfb5" : "#a9b5b3"), 5), name(title), el("span", "note", n ? n + unit : "閒置")), key);
-      }
-      b.appendChild(el("div", "machines", null, machine("EC2", m.ec2, " 件在跑", "m:ec2"), machine("GitHub CI", ci, " 個 PR 在跑", "m:ci")));
-      if (entrance.length) {
-        b.appendChild(el("div", "test-entrance", null,
-          el("span", "note", "待開 PR"), tickets(entrance, 2)));
-      }
-      b.appendChild(el("div", "test-belts", null,
-        el("div", "test-lane test-ec2", null, el("div", "cap", "EC2 · " + ec2Running.length + " 在跑"),
-          tickets(ec2Running.concat(ec2Queued), CAP.test / 2, function (c) {
-            return c.running === "ec2" ? "test-active" : "";
-          }), el("div", "belt" + (ec2Running.length ? " on" : ""))),
-        el("div", "test-lane test-ci", null, el("div", "cap", "Linux CI · " + linuxCount + " 在跑"),
-          tickets(linuxRunning.concat(linuxQueued), CAP.test / 2, function (c) {
-            return c.ci.linux === "running" ? "ci-card test-active" : "ci-card";
-          }), el("div", "belt" + (linuxCount ? " on" : "")))));
-    });
+  function drawClock() {
+    var now = new Date(), hh = now.getHours();
+    wall.clock.textContent = two(hh) + ":" + two(now.getMinutes());
+    var tod = hh >= 6 && hh < 9 ? "m" : hh >= 9 && hh < 17 ? "d" : hh >= 17 && hh < 19 ? "e" : "n";
+    if (bldg._tod !== tod) { bldg.classList.remove("tod-" + bldg._tod); bldg.classList.add("tod-" + tod); bldg._tod = tod; }
   }
-  function drawReview(m) {
-    var hold = m.review.filter(function (c) { return c.column === "external"; }).length;
-    zones.review.count.textContent = "審查中 " + (m.review.length - hold) + (hold ? "＋⏳" + hold : "");
-    var groups = byKey(m.review, "review_by");
-    var names = groups.order.filter(function (k) { return k; }).sort();
-    if (names.indexOf("codex") < 0) names.unshift("codex");
-    fill("review", sig(m.review), function (b) {
-      var row = el("div", "reviewers");
-      names.forEach(function (who) {
-        var list = groups.map[who] || [];
-        var now = list.filter(function (c) { return c.running || (c.wait || "").indexOf("審查進行中") >= 0; });
-        var color = reviewerColor(who);
-        var seat = el("div", "seat rv");
-        if (now.length) seat.appendChild(bubble(label(now[0]), "審查進行中"));
-        seat.appendChild(el("div", "desk wide", null, el("i", "paper" + (now.length ? " flip" : "")), el("i", "paper")));
-        seat.appendChild(ask(blob(color, now.length ? "busy" : list.length ? "still" : "sleep"), "rev:" + who));
-        seat.appendChild(name("審查員 " + who, color));
-        seat.appendChild(tickets(list, CAP.reviewer));
-        seat.appendChild(el("span", "note", "桌上 " + list.length + " 份"));
-        row.appendChild(seat);
-      });
-      var loose = groups.map[""] || [];
-      if (loose.length) row.appendChild(el("div", "seat loose", null, art("tray", 4), el("span", "note", "還沒有審查紀錄"), tickets(loose, CAP.loose)));
-      b.appendChild(row);
-    });
-  }
-  function drawRepair(m, devs) {
-    var hold = m.repair.filter(function (c) { return c.column === "external"; }).length;
-    zones.repair.count.textContent = "修復中 " + (m.repair.length - hold) + (hold ? "＋⏳" + hold : "");
-    // Four repair desks (2x2), each with a small hammer. Every running repair
-    // takes one desk: its Developer's figure, its ticket, and the hammer strikes.
-    // The same Developer may also have other work at its own desk.
-    var here = [];
-    devs.forEach(function (v) { v.fixing.forEach(function (c) { here.push({ v: v, c: c }); }); });
-    var waiting = m.repair.filter(function (c) { return !c.running; });
-    fill("repair", sig(m.repair) + "/" + here.map(function (x) { return x.v.route; }).join(","), function (b) {
-      var grid = el("div", "benches");
-      for (var i = 0; i < CAP.crew; i++) {
-        var x = here[i];
-        var top = el("div", "tks");
-        if (x) top.appendChild(ticket(x.c));
-        grid.appendChild(el("div", "seat", null, top,
-          el("div", "benchrow", null, el("div", "desk"),
-            el("div", "tool" + (x ? " on" : ""), null, art("hammer", 3), el("span", "spark", "✦"))),
-          x ? ask(blob(x.v.color, "busy", 3), "work:" + x.c.id) : art("chair", 3),
-          x ? name(x.v.title, x.v.color) : el("span", "note", "空桌")));
-      }
-      b.appendChild(grid);
-      var rest = el("div", "trayrow");
-      if (here.length > CAP.crew) rest.appendChild(el("span", "more", "還有 " + (here.length - CAP.crew) + " 個在修"));
-      if (waiting.length) { rest.appendChild(el("span", "note", "等修：")); rest.appendChild(tickets(waiting, CAP.repair)); }
-      b.appendChild(rest);
-      b.appendChild(el("div", "cap", !m.repair.length ? "沒有單子要修" : here.length ? "正在修 " + here.length + " 張" : "審查沒過，等下一步來修"));
-    });
-  }
-  function drawShip(m, d) {
-    var hold = m.ship.filter(function (c) { return c.column === "external"; }).length;
-    zones.ship.count.textContent = "等合併 " + (m.ship.length - hold) + (hold ? "＋⏳" + hold : "");
-    fill("ship", sig(m.ship) + "/" + d.counts.done + "/" + d.done_hours, function (b) {
-      var list = el("div", "shiplist");
-      m.ship.slice(0, CAP.ship).forEach(function (c) {
-        list.appendChild(el("div", "shiprow", null, ticket(c), c.ready ? el("span", "stamp", "PASS") : null,
-          el("span", "note", c.ready ? "可合併" : (c.wait || c.step_text || ""))));
-      });
-      if (m.ship.length > CAP.ship) list.appendChild(el("span", "more", "還有 " + (m.ship.length - CAP.ship) + " 張"));
-      b.appendChild(list);
-      b.appendChild(el("div", "dock", null, art("crate", 4, "load"), art("truck", 5, "truck")));
-      b.appendChild(el("div", "shipped", d.done_hours + " 小時內出貨 ", el("b", "", d.counts.done), el("span", "", " 件")));
-    });
-  }
-  function drawWall(m, d) {
-    var c = d.counts;
-    var text = "今日白板　待建 " + c.issues + "・待派工 " + c.queued + "・開發 " + c.developing + "・測試 " + c.testing +
-      "\n審查 " + c.reviewing + "・修復 " + c.repairing + "・等合併 " + c.merging + "・" + d.done_hours + " 小時完成 " + c.done;
-    if (wall.sum.textContent !== text) wall.sum.textContent = text;
-    var now = new Date();
-    wall.clock.textContent = two(now.getHours()) + ":" + two(now.getMinutes());
-    root.classList.toggle("night", now.getHours() < 6 || now.getHours() >= 18);
-    // Owner 2026-12-04: a decision waiting for the Owner is pinned here too, first.
-    var asksKnown = !BoardCheck.unavailable(d.asks);
-    var asks = asksKnown ? d.asks : [];
-    wall.blocked.num.textContent = asksKnown ? m.blocked.length + asks.length : BoardCheck.shown(d.asks);
-    wall.blocked.el.classList.toggle("clear", asksKnown && !m.blocked.length && !asks.length);
-    var worst = m.blocked.slice().sort(function (a, b) { return (b.waiting_seconds || 0) - (a.waiting_seconds || 0); });
-    var askSig = asksKnown
-      ? asks.map(function (a) { return [a.ref, a.title, a.text].join(","); }).join("|")
-      : "UNKNOWN";
-    fill("blocked", askSig + "/" + sig(worst), function (b) {
-      if (!asksKnown) {
-        b.appendChild(el("span", "note", "★ 等你決定的事：" + BoardCheck.shown(d.asks) + "（讀不到）"));
-      }
-      if (asksKnown && asks.length) {
-        var pins = el("div", "tks");
-        asks.slice().reverse().forEach(function (a) {
-          var pin = el("span", "tk hot ask", null, el("span", "t", "★ 等你決定 " + a.ref));
-          ask(pin, "owner:" + a.ref).title = "點一下看要你決定什麼";
-          pins.appendChild(pin);
-        });
-        b.appendChild(pins);
-      }
-      if (!worst.length) {
-        if (asksKnown && !asks.length) b.appendChild(el("span", "note ok", "✓ 沒有卡住的工作"));
-        return;
-      }
-      var box = tickets(worst, CAP.blocked, "hot");
-      if (box.firstChild) box.firstChild.classList.add("worst");
-      b.appendChild(box);
-    });
-    wall.external.num.textContent = m.external.length;
-    wall.external.el.classList.toggle("clear", !m.external.length);
-    var kinds = { CI: 0, EC2: 0, "額度": 0, "其他": 0 };
-    m.external.forEach(function (x) {
-      var w = x.wait || "";
-      kinds[w.indexOf("CI") >= 0 ? "CI" : w.indexOf("EC2") >= 0 ? "EC2" : w.indexOf("額度") >= 0 ? "額度" : "其他"]++;
-    });
-    var parts = Object.keys(kinds).filter(function (k) { return kinds[k]; }).map(function (k) { return k + " " + kinds[k]; });
-    fill("external", parts.join("・"), function (b) {
-      b.appendChild(el("span", "note", parts.length ? parts.join("・") + "（單子上有 ⏳）" : "會自己往下走的等待：沒有"));
-    });
-    drawHost(d.host);
-  }
-
-  // ---- motion that follows a real change ----------------------------------
-  var prev = null;         // id -> {zone, verdict}
-  var flights = 0;
-  function rects() {
-    var out = {};
-    Array.prototype.forEach.call(office.querySelectorAll(".tk[data-id]"), function (t) {
-      var r = t.getBoundingClientRect();
-      if (r.width) out[t.getAttribute("data-id")] = r;
-    });
-    return out;
-  }
-  function anchor(z) {
-    if (z === "done") return office.querySelector(".truck");
-    var zn = zones[z] || wall[z];
-    return zn ? (zn.count || zn.num) : null;
-  }
-  function find(id) { return office.querySelector('.tk[data-id="' + id + '"]'); }
-  function flash(node, cls, ms) {
-    if (!node) return;
+  function pulseNode(node, cls, ms) {
+    if (!node || reduce) return;
     node.classList.remove(cls); void node.offsetWidth; node.classList.add(cls);
     setTimeout(function () { node.classList.remove(cls); }, ms);
   }
-  function fly(from, target, c, then, options) {
-    if (!from || !target || reduce || flights >= 6 || !target.animate) { if (then) then(); return; }
-    var to = target.getBoundingClientRect();
-    if (!to.width) { if (then) then(); return; }
-    var ghost = ticket(c, "ghost");
-    var labelNode = ghost.querySelector(".t");
-    var publishedFrom = options && options.publishedFrom;
-    var duration = publishedFrom ? 2000 : 2500;
-    var labelTimer;
-    if (publishedFrom) {
-      labelNode.textContent = publishedFrom;
-      labelTimer = setTimeout(function () { labelNode.textContent = label(c); }, duration / 2);
-    }
-    ghost.style.left = from.left + "px"; ghost.style.top = from.top + "px";
-    ghost.style.transformOrigin = "0 0";
-    var zoom = " scale(" + scale + ")";   // the flying copy is as large as the tickets in the scaled room
-    document.body.appendChild(ghost);
-    var isTicket = target.classList.contains("tk");
-    if (isTicket) target.classList.add("landing");
-    var lane = walk.getBoundingClientRect();
-    var wy = lane.top + 2 - from.top, dx = to.left - from.left, dy = to.top - from.top;
-    flights++;
-    var start = { transform: "translate(0,0)" + zoom };
-    var end = { transform: "translate(" + dx + "px," + dy + "px)" + zoom };
-    var anim = ghost.animate(options && options.direct ? [start, end] : [
-      start,
-      { transform: "translate(0," + wy + "px)" + zoom, offset: 0.22 },
-      { transform: "translate(" + dx + "px," + wy + "px)" + zoom, offset: 0.78 },
-      end
-    ], { duration: duration, easing: "steps(30, end)" });
-    var landed = false;
-    function land() {
-      if (landed) return;
-      landed = true;
-      clearTimeout(labelTimer);
-      flights--;
-      ghost.remove();
-      target.classList.remove("landing");
-      if (then) then();
-    }
-    anim.onfinish = anim.oncancel = land;
-    setTimeout(land, duration + 800);   // a paused animation must never leave a ticket hidden
-  }
-  function motion(m, d, before) {
-    var now = {};
+  function render(d) {
+    var m = sortInto(d);
+    var was = model;
+    model = m;
+    syncTickets(d, m);
+    syncWorkers(m);
+    drawRooms(d, m);
+    drawClock();
+    if (first || reduce || document.hidden) snap(); else layout();
+    // a new verdict flashes its ticket and its reviewer; a newly blocked ticket rings the board
     d.cards.forEach(function (c) {
-      var zone = m.zoneOf[c.id];
-      now[c.id] = { zone: zone, waitingForPR: zone === "test" && !c.pr, linux: !!m.linuxCards[c.id], label: label(c),
-        verdict: c.verdict, blocked: c.column === "blocked" };
-    });
-    var old = prev;
-    prev = now;
-    var frame = window.frameElement;
-    if (!old || document.hidden || (frame && frame.hidden)) return;
-    d.cards.forEach(function (c) {
-      var was = old[c.id], is = now[c.id];
-      if (!was) return;
-      var node = find(c.id);
-      if (was.zone !== is.zone) {
-        var from = before[c.id] || (anchor(was.zone) ? anchor(was.zone).getBoundingClientRect() : null);
-        if (is.zone === "done") {
-          fly(from, anchor("done"), c, function () {
-            flash(office.querySelector(".dock"), "go", 3600);
-            flash(office.querySelector(".shipped b"), "bump", 900);
-          });
-        } else {
-          fly(from, node || anchor(is.zone), c, function () {
-            var landed = find(c.id);
-            if (is.blocked) flash(wall.blocked.el, "alarm", 1800);
-            else if (is.zone === "repair") flash(landed, "fx-fail", 1500);
-            else if (is.zone === "ship") flash(landed, "fx-pass", 1500);
-          });
-        }
-      } else if ((was.waitingForPR && c.pr) || was.linux !== is.linux) {
-        fly(before[c.id], node, c, null, { direct: true, publishedFrom: was.waitingForPR ? was.label : "" });
-      } else if (was.verdict !== is.verdict && is.verdict) {
-        flash(node, is.verdict === "PASS" ? "fx-pass" : "fx-fail", 1500);
+      var old = prevVerdict[c.id], t = tickets[c.id];
+      if (!first && t && old !== undefined && c.verdict && old !== c.verdict) {
+        pulseNode(t.node, c.verdict === "PASS" ? "fx-pass" : "fx-fail", 1500);
+        REV.forEach(function (r) { if ((c.review_by || "").indexOf(r.key) === 0) flash(r.fig, c.verdict === "PASS" ? "happy" : "worry"); });
+      }
+      if (!first && was && was.at[c.id] && was.at[c.id] !== m.at[c.id] && (m.at[c.id] === "board" || m.at[c.id] === "owner")) {
+        pulseNode(R[m.at[c.id]].el, "ring", 1800);
       }
     });
+    prevVerdict = {};
+    d.cards.forEach(function (c) { prevVerdict[c.id] = c.verdict || ""; });
+    first = false;
   }
 
   // ---- one ticket's facts ---------------------------------------------------
   var tip = document.getElementById("tip");
   var data = null;
-  var ZNAME = { inbox: "收件區（待建任務）", pm: "PM 派工台（待派工）", dev: "開發區", test: "測試機房", review: "審查區",
-    repair: "修復區", ship: "出貨口（等待合併）", blocked: "阻塞公告板", done: "已出貨" };
-  function showTip(node) {
-    var id = node.getAttribute("data-id"), c = null;
-    if (data) data.cards.forEach(function (x) { if (x.id === id) c = x; });
-    if (!c) return;
-    tip.textContent = "";
-    tip.appendChild(el("b", "", label(c) + (c.issue && c.pr ? "（Issue #" + c.issue + "）" : "")));
-    tip.appendChild(el("p", "", c.title || ""));
-    function row(k, v) { tip.appendChild(el("div", "kv", null, el("span", "", k), el("span", "", v))); }
-    var col = c.column === "external" ? c.stage : c.column;
-    var inLinuxLane = node.classList.contains("ci-card");
-    row("位置", (inLinuxLane ? ZNAME.test : ZNAME[ZONE[col] || "blocked"]) + (c.column === "external" ? "・等外部" : ""));
-    row("現在", c.wait || c.step_text || "UNKNOWN");
-    if (inLinuxLane) row("Linux CI", c.ci.linux === "running" ? "執行中" : "等待中");
-    if (c.kind !== "issue") {
-      row("在此區", (c.since_known ? "" : "約 ") + dur(c.column_seconds) + (c.stuck ? "（超過 30 分鐘）" : ""));
-      row("開發 AI", (c.route || "UNKNOWN") + (c.model ? "・" + c.model : ""));
-      row("審查", (c.review_version ? "v" + c.review_version + "・" + (c.review_by || "UNKNOWN") + " " : "") + (c.verdict || "尚無"));
-      row("修復次數", String(c.repairs || 0));
-      row("執行中", c.running || "未觀察到");
-    }
-    tip.appendChild(el("div", "hint", "完整紀錄在「任務白板」頁點同一張卡"));
-    place(node);
-  }
-  function place(node) {
+  var RNAME = { truck: "已出貨" };
+  Object.keys(R).forEach(function (k) { RNAME[k] = FLOORS[R[k].f].name + " " + R[k].t; });
+  function tipAt(node) {
     tip.hidden = false;
     var r = node.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
     tip.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left)) + "px";
     tip.style.top = (r.bottom + h + 12 > window.innerHeight ? Math.max(8, r.top - h - 6) : r.bottom + 6) + "px";
+  }
+  function row(k, v) { tip.appendChild(el("div", "kv", null, el("span", "", k), el("span", "", v))); }
+  function whereOf(t) {
+    if (t.mode === "ride") return "電梯裡，往 " + RNAME[t.room];
+    if (t.since) return "電梯口，要去 " + RNAME[t.room];
+    return RNAME[t.room] + (t.path.length ? "（輸送帶上）" : "");
+  }
+  function showTip(node) {
+    var id = node.getAttribute("data-id"), t = tickets[id];
+    if (!t || !data) return;
+    if (t.c.ask) { showAsk(t.c.ask, node); return; }
+    var c = t.c;
+    tip.textContent = "";
+    tip.appendChild(el("b", "", label(c) + (c.issue && c.pr ? "（Issue #" + c.issue + "）" : "")));
+    tip.appendChild(el("p", "", c.title || ""));
+    row("位置", whereOf(t));
+    row("現在", c.wait || c.step_text || "UNKNOWN");
+    if (c._linux) row("Linux CI", c._linux === "running" ? "執行中" : "等待中");
+    if (c.kind !== "issue") {
+      row("步驟", c.step || "UNKNOWN");
+      row("在此區", (c.since_known ? "" : "約 ") + dur(c.column_seconds) + (c.stuck ? "（超過 30 分鐘）" : ""));
+      row("開發 AI", (c.route || "UNKNOWN") + (c.model ? "・" + c.model : ""));
+      row("審查", (c.review_version ? "v" + c.review_version + "・" + (c.review_by || "UNKNOWN") + " " : "") + (c.verdict || "尚無"));
+      row("修復次數", String(c.repairs || 0));
+      row("Debug 次數", typeof c.debugs === "number" ? String(c.debugs) : "UNKNOWN");
+      row("執行中", c.running || "未觀察到");
+      (c.events || []).slice(-3).forEach(function (e, i) { row(i ? "" : "最近紀錄", e.text); });
+    }
+    tip.appendChild(el("div", "hint", "完整紀錄在「任務白板」頁點同一張卡"));
+    tipAt(node);
+  }
+  function showAsk(q, node) {
+    tip.textContent = "";
+    tip.appendChild(el("b", "", "★ 等你決定　GitHub " + q.ref));
+    tip.appendChild(el("p", "", q.title || ""));
+    row("問的事", q.text || "UNKNOWN");
+    row("已等", dur(Math.max(0, data.now - q.since)));
+    row("怎麼回", "在 PM 對話回覆，PM 會代為記錄");
+    if (q.ungated) row("注意", "這則提問未經提問閘門");
+    tipAt(node);
   }
 
   // ---- what one figure or machine is doing (read from the newest data) ------
@@ -692,33 +861,19 @@
   var RUN_SAY = { developer: "開發程序在跑", drive: "drive 在跑", ec2: "EC2 測試在跑" };
   function doing(c) { return c.wait || c.step_text || "UNKNOWN"; }
   function line(c) { return label(c) + "　" + doing(c); }
-  function routeTitle(route) {
-    for (var i = 0; i < ROUTES.length; i++) if (ROUTES[i][0] === route) return ROUTES[i][1];
-    return route || "UNKNOWN";
-  }
   function showInfo(node) {
-    if (!data) return;
+    if (!data || !model) return;
     var key = node.getAttribute("data-info"), cut = key.indexOf(":");
     var kind = cut < 0 ? key : key.slice(0, cut), arg = cut < 0 ? "" : key.slice(cut + 1);
-    var m = sortInto(data);
+    var m = model;
     tip.textContent = "";
     function head(text, sub) { tip.appendChild(el("b", "", text)); if (sub) tip.appendChild(el("p", "", sub)); }
-    function row(k, v) { tip.appendChild(el("div", "kv", null, el("span", "", k), el("span", "", v))); }
     function many(k, list, none) {
       if (!list.length) { row(k, none); return; }
       list.slice(0, 6).forEach(function (text, i) { row(i ? "" : k + " " + list.length, text); });
       if (list.length > 6) row("", "還有 " + (list.length - 6) + " 張");
     }
-    if (kind === "owner") {
-      var q = null;
-      (BoardCheck.unavailable(data.asks) ? [] : data.asks).forEach(function (x) { if (x.ref === arg) q = x; });
-      if (!q) return;
-      head("★ 等你決定　GitHub " + q.ref, q.title || "");
-      row("問的事", q.text || "UNKNOWN");
-      row("已等", dur(Math.max(0, data.now - q.since)));
-      row("怎麼回", "在 PM 對話回覆，PM 會代為記錄");
-      if (q.ungated) row("注意", "這則提問未經提問閘門");
-    } else if (kind === "work") {
+    if (kind === "work") {
       var c = null;
       data.cards.forEach(function (x) { if (x.id === arg) c = x; });
       if (!c) return;
@@ -736,18 +891,18 @@
       var pm = data.pm || { line: "", state: "UNKNOWN" };
       var state = PM_SAY[pm.state] ? pm.state : "UNKNOWN";
       head("PM " + (pm.line || "UNKNOWN"), PM_SAY[state]);
-      row("派工籃", m.pm.length ? m.pm.length + " 張等派工" : "空的");
+      row("派工籃", m.rooms.pm.length ? m.rooms.pm.length + " 張等派工" : "空的");
       row("阻塞", m.blocked.length ? m.blocked.length + " 張要處理" : "沒有");
-      many("等派工", m.pm.map(line), "沒有");
+      many("等派工", m.rooms.pm.map(line), "沒有");
     } else if (kind === "rev") {
-      var list = m.review.filter(function (x) { return (x.review_by || "") === arg; });
-      var now = list.filter(function (x) { return x.running || (x.wait || "").indexOf("審查進行中") >= 0; });
-      head("審查員 " + arg, now.length ? "正在審 " + now.map(label).join("、") : list.length ? "桌上有單子，沒有審查在跑" : "桌上沒有單子");
-      many("桌上", list.map(line), "沒有");
+      var v = m.rev[arg] || { list: [], now: [] };
+      head("審查員 " + arg, v.now.length ? "正在審 " + v.now.map(label).join("、") : v.list.length ? "桌上有單子，沒有審查在跑" : "桌上沒有單子");
+      many("桌上", v.list.map(line), "沒有");
     } else if (kind === "m" && arg === "ec2") {
-      var run = m.test.filter(function (x) { return x.running === "ec2"; });
-      var again = m.test.filter(function (x) { return x.resend; });
-      var queue = m.test.filter(function (x) { return x.step === "RUN_REMOTE_TEST" && x.running !== "ec2" && !x.resend; });
+      var test = m.rooms.test;
+      var run = data.cards.filter(function (x) { return x.running === "ec2"; });
+      var again = test.filter(function (x) { return x.resend; });
+      var queue = test.filter(function (x) { return x.step === "RUN_REMOTE_TEST" && x.running !== "ec2" && !x.resend; });
       head("EC2 測試機", run.length ? "正在跑 " + run.length + " 件" : "閒置：沒有測試在跑");
       many("正在跑", run.map(function (x) { return label(x) + "　" + (x.title || ""); }), "沒有");
       many("等 EC2", queue.map(line), "沒有");
@@ -763,12 +918,12 @@
       many("正在跑", rows, "沒有");
     } else return;
     tip.appendChild(el("div", "hint", "資料來自白板；白板沒有的不會顯示"));
-    place(node);
+    tipAt(node);
   }
   document.addEventListener("click", function (e) {
-    var node = e.target.closest ? e.target.closest(".tk[data-id]") : null;
+    var node = e.target.closest ? e.target.closest("[data-id]") : null;
     var who = !node && e.target.closest ? e.target.closest("[data-info]") : null;
-    if (node && !node.classList.contains("ghost")) showTip(node);
+    if (node) showTip(node);
     else if (who) showInfo(who);
     else tip.hidden = true;
   });
@@ -790,14 +945,6 @@
   var stamp = document.getElementById("stamp");
   var problems = document.getElementById("problems");
   var lastOk = 0;
-  function render(d) {
-    var before = prev ? rects() : {};
-    var m = sortInto(d);
-    var devs = developers(m);
-    drawWall(m, d); drawInbox(m, d); drawPm(m, d); drawDev(m, devs); drawRest(m, devs);
-    drawTest(m); drawReview(m); drawRepair(m, devs); drawShip(m, d);
-    motion(m, d, before);
-  }
   function poll() {
     var frame = window.frameElement;
     var away = document.hidden || (frame && frame.hidden);
@@ -824,7 +971,13 @@
       if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }
     }).then(function () { setTimeout(poll, away ? POLL_MS * 4 : POLL_MS); });
   }
+  // for checks: the route rule can be tried without a browser window
+  window.__office = { regionOf: regionOf, pathTo: pathTo, rooms: R, floors: FLOORS, tickets: function () { return order; } };
   build();
+  drawClock();
+  setInterval(drawClock, 20000);
+  last = performance.now();
+  requestAnimationFrame(loop);
   BoardCheck.load().then(poll, function () {
     stamp.textContent = "讀不到欄位表，辦公室暫不更新";
   });
