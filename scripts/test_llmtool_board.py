@@ -1049,6 +1049,51 @@ class PhoneServerTests(unittest.TestCase):
             self.assertEqual(self.get(f"/{t}/", host=host)[0], 403, host)
             self.assertEqual(self.get(f"/{t}/", method="POST", host=host)[0], 403, host)
 
+    def test_a_silent_connection_is_closed(self):
+        import socket
+        self.assertEqual(board.PhoneRequestHandler.timeout, 30)
+        with mock.patch.object(board.PhoneRequestHandler, "timeout", 0.3):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as conn:
+                self.assertEqual(conn.recv(1), b"")      # closed by the server, nothing sent
+        self.assertEqual(self.get(f"/{self.token}/")[0], 200)
+
+    def test_the_two_values_never_match(self):
+        import ipaddress
+        folder = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, folder, True)
+        local, phone = os.path.join(folder, "local"), os.path.join(folder, "phone")
+        same = "A" * 22
+        for path in (local, phone):
+            with open(path, "w", encoding="ascii") as handle:
+                handle.write(same + "\n")
+            os.chmod(path, 0o600)
+        made = {}
+
+        def fake_phone_server(get_bytes, host, port, token=None):
+            made["token"] = token
+            raise OSError("stop here")
+
+        nets = board.PHONE_NETWORKS + (ipaddress.ip_network("127.0.0.0/8"),)
+        real = board.board_token
+        # main reads the loopback value through board_token's default path.
+        with mock.patch.object(board, "board_token",
+                               lambda path=local, renew=False: real(path, renew)), \
+                mock.patch.object(board, "PHONE_TOKEN_FILE", phone), \
+                mock.patch.object(board, "PHONE_NETWORKS", nets), \
+                mock.patch.object(board, "make_phone_server", fake_phone_server), \
+                mock.patch.object(board, "_load_step_reader", lambda: None), \
+                mock.patch.object(board.monitor.StateServer, "serve_forever",
+                                  side_effect=KeyboardInterrupt), \
+                mock.patch.object(sys, "stderr"), mock.patch("builtins.print"):
+            self.assertEqual(board.main(["--no-github", "--no-snapshot",
+                                         "--phone-host", "127.0.0.1", "--phone-port", "0"]), 0)
+        self.assertRegex(made["token"], board.TOKEN_SHAPE)
+        self.assertNotEqual(made["token"], same)
+        with open(phone, encoding="ascii") as handle:
+            self.assertEqual(handle.read().strip(), made["token"])
+        with open(local, encoding="ascii") as handle:
+            self.assertEqual(handle.read().strip(), same)
+
     def test_loopback_server_is_unchanged(self):
         with self.assertRaises(ValueError) as caught:
             board.monitor.StateServer(("192.168.1.20", 0), board.BoardRequestHandler)
@@ -1058,7 +1103,9 @@ class PhoneServerTests(unittest.TestCase):
         for argv in (["--phone-host", "0.0.0.0"], ["--phone-host", "8.8.8.8"],
                      ["--phone-host", "192.168.1.20", "--once"],
                      ["--phone-host", "192.168.1.20", "--text"],
-                     ["--phone-host", "192.168.1.20", "--terminal-only", "--port", "1"]):
+                     ["--phone-host", "192.168.1.20", "--terminal-only", "--port", "1"],
+                     ["--phone-host", "192.168.1.20", "--phone-port", "-1"],
+                     ["--phone-host", "192.168.1.20", "--phone-port", "70000"]):
             with mock.patch.object(sys, "stderr"), self.assertRaises(SystemExit) as caught:
                 board.main(argv)
             self.assertEqual(caught.exception.code, 2, argv)

@@ -1811,6 +1811,10 @@ def phone_host(text: str) -> str:
 class PhoneRequestHandler(BoardRequestHandler):
     """The read-only pages for a phone on the same private network."""
 
+    # Other devices reach this listener: a connection that sends nothing is
+    # closed instead of holding its thread for as long as the board runs.
+    timeout = 30
+
     def _check_host(self, send_body: bool = True) -> bool:
         host_header = self.headers.get("Host")
         allowed = f"{self.server.phone_host}:{self.server.server_port}"
@@ -1988,6 +1992,8 @@ def main(argv: list[str] | None = None) -> int:
                          "(10.x, 172.16-31.x, 192.168.x or 100.64-127.x)")
         if args.terminal_only or args.once or args.text:
             parser.error("--phone-host goes with the running board only")
+        if not 0 <= args.phone_port <= 65535:
+            parser.error("--phone-port must be between 0 and 65535")
     if args.terminal_only:
         if not args.port:
             parser.error("--terminal-only needs --port")
@@ -2023,9 +2029,12 @@ def main(argv: list[str] | None = None) -> int:
     phone = None
     if args.phone_host:
         try:
+            phone_token = board_token(PHONE_TOKEN_FILE, renew=args.new_token)
+            if monitor.hmac.compare_digest(phone_token.encode("utf-8"), token.encode("utf-8")):
+                # The two listeners never share a value: this one crosses the network in clear.
+                phone_token = board_token(PHONE_TOKEN_FILE, renew=True)
             phone, phone_url = make_phone_server(
-                board.get_bytes, args.phone_host, args.phone_port,
-                token=board_token(PHONE_TOKEN_FILE, renew=args.new_token))
+                board.get_bytes, args.phone_host, args.phone_port, token=phone_token)
         except OSError as exc:
             print(f"手機網址沒有開起來（{args.phone_host}:{args.phone_port}：{exc.strerror or exc}）；"
                   "本機白板照常。", file=sys.stderr, flush=True)
