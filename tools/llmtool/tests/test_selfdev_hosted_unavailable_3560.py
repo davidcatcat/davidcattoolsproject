@@ -430,7 +430,9 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
             def fake_ec2_pass(args, *, store):
                 store.append_remote_test_receipt(
                     args.task_id,
-                    _receipt('PASS', sha=args.sha, final=['test_selfdev_hosted_unavailable_3560 ... OK']),
+                    _receipt('PASS', sha=args.sha,
+                             final=['test_selfdev_hosted_unavailable_3560 ... OK'],
+                             failures=[]),
                 )
                 return {'result': 'PASS', 'code': 0}
 
@@ -438,6 +440,7 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
                               side_effect=fake_ec2_pass):
                 res_ec2_pass = _run_advance(store_ec2_pass, config_path=ec2_cfg)
             self.assertEqual(res_ec2_pass['step'], 'RUN_REMOTE_TEST')
+            self.assertEqual(res_ec2_pass['result']['remote_test']['result'], 'PASS')
             self.assertNotIn('backend', res_ec2_pass['result'])
 
 
