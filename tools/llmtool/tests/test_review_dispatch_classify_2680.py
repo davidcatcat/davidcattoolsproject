@@ -205,29 +205,30 @@ class ReplaysBoundVerdictTests(unittest.TestCase):
         self.assertFalse(self.replays([self.stored(_formal(version=True))]))
         self.assertFalse(self.replays([self.stored(_formal(version=0))], version=0))
 
-    def test_unlisted_bound_word_or_result_shape_does_not_replay(self):
-        # #2680: the stored word decides through classify_stored_verdict. An
-        # unlisted word, a result that is not a dict, or no result never
-        # counts as a replay (before: any non-None result counted).
-        for word in ('MAYBE', 'pass', 'PASS ', 'REVIEW_PASS', 'RULING', None):
+    def test_any_bound_result_replays_as_before(self):
+        # #2680: this reader makes no verdict-word decision. Any bound
+        # (not None) review_result counts, as before; the word is classified
+        # later by _review_return when the replay returns it.
+        for word in ('MAYBE', 'pass', 'RULING', None):
             with self.subTest(word=word):
-                self.assertFalse(self.replays([self.stored(_formal(), word)]))
-        for result in ({}, None, ['PASS'], 'PASS', 1):
+                self.assertTrue(self.replays([self.stored(_formal(), word)]))
+        for result in ({}, ['PASS'], 'PASS'):
             with self.subTest(result=result):
-                self.assertFalse(self.replays([dict(_formal(), review_result=result)]))
+                self.assertTrue(self.replays([dict(_formal(), review_result=result)]))
+        self.assertFalse(self.replays([dict(_formal(), review_result=None)]))
 
-    def test_unlisted_bound_word_is_skipped_by_itself(self):
-        good = self.stored(_formal())
-        for bad in (self.stored(_formal(), 'MAYBE'),
-                    dict(_formal(), review_result=['PASS'])):
-            with self.subTest(bad=bad):
-                self.assertTrue(self.replays([bad, good]))
-                self.assertTrue(self.replays([good, bad]))
-
-    def test_word_decision_comes_from_review_classify(self):
+    def test_no_word_decision_is_made_here(self):
         with mock.patch.object(review_dispatch.review_classify, 'classify_stored_verdict',
-                               return_value=review_classify.UNKNOWN):
-            self.assertFalse(self.replays([self.stored(_formal())]))
+                               side_effect=AssertionError('word read')):
+            self.assertTrue(self.replays([self.stored(_formal())]))
+
+    def test_existing_untyped_bound_claim_replays(self):
+        # The #1019 claim shape: no review_kind, version 1, review_result {}.
+        claim = {'executor_task': EXECUTOR, 'pr': 7, 'head_sha': HEAD,
+                 'version': 1, 'state': 'COMPLETED', 'review_result': {}}
+        self.assertEqual(review_classify.classify_item_kind(claim), 'formal')
+        self.assertTrue(self.replays([claim]))
+        self.assertTrue(self.replays(claim))
 
     def test_unknown_claim_is_skipped_by_itself(self):
         good = self.stored(_formal())

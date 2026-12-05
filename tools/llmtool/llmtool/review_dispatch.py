@@ -2782,10 +2782,9 @@ def _replays_bound_verdict(record, executor_task, pr_number, head, version):
     #2680: the claim kind and version come from review_classify. Only a
     formal or security claim counts; a claim review_classify answers unknown
     for is skipped by itself and does not change the answer built from the
-    other claims. The stored ``review_result`` counts only when
-    review_classify recognises its verdict word (``classify_stored_verdict``);
-    a result that is not a dict or holds an unlisted word is skipped by itself,
-    like an unknown claim, so it never counts as a replay.
+    other claims. This reader makes no verdict-word decision: any bound
+    ``review_result`` (not None) counts, as before; a replay returns the word
+    through ``_review_return``, which classifies it.
     """
     claims = record.get('review_dispatch_claim')
     claims = [claims] if type(claims) is dict else claims
@@ -2798,7 +2797,7 @@ def _replays_bound_verdict(record, executor_task, pr_number, head, version):
         claim_version = review_classify.classify_item_version(claim)
         if claim_version == review_classify.UNKNOWN:
             continue
-        if not review_classify.is_known(review_classify.classify_stored_verdict(claim)):
+        if claim.get('review_result') is None:
             continue
         if (claim.get('state') == 'COMPLETED' and
                 (claim.get('executor_task'), claim.get('pr'), claim.get('head_sha'),
