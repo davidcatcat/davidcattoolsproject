@@ -20,7 +20,7 @@ from argparse import Namespace
 from . import active_pm_inbox, ci_failure_overlap, ci_profile, github_events, review_dispatch, review_repair
 from . import github_identity, review_result, sensitive_paths, task_completion
 from . import lineage_counts, mac_full_due, mac_full_suite, repair_policy, review_transcript
-from . import remote_test, start_failure, task_submission_cli
+from . import remote_test, selfdev_test_backend, start_failure, task_submission_cli
 from . import review_classify
 from . import guidance_refresh
 from . import main_incident_graph
@@ -5408,10 +5408,13 @@ def _remote_test_timeout_count(record, d6):
     return count
 
 
-def _run_remote_test(store, task_id, executor_task, head, ref, pr):
+def _run_remote_test(store, task_id, executor_task, head, ref, pr, *, hosted=False):
     """Run one remote test through the CLI adapter and return its emitted result."""
-    args = Namespace(task_id=task_id, executor_task=executor_task, sha=head, ref=ref,
-                     module=[], pr=pr)
+    args_kwargs = dict(task_id=task_id, executor_task=executor_task, sha=head,
+                       ref=ref, module=[], pr=pr)
+    if hosted:
+        args_kwargs['hosted'] = True
+    args = Namespace(**args_kwargs)
     captured = io.StringIO()
     with contextlib.redirect_stdout(captured):
         value = task_submission_cli.run_task_remote_test(args, store=store)
@@ -8924,35 +8927,44 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     if step == 'RUN_REMOTE_TEST':
         guard()  # #1781: an EC2 run is an external action
         try:
-            remote_result = _run_remote_test(store, task_id, executor_task, d6['result_head'],
-                                             f'refs/pull/{number}/head', number)
-            code = remote_result.get('code') if type(remote_result) is dict else None
-            if type(code) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', code):
-                codes.append(code)
-            if (type(remote_result) is dict and
-                    remote_result.get('result') in ('ADMISSION_DENIED', 'UNKNOWN')):
-                ack_context['failed'] = True
-            result = {'task_id': task_id, 'executor_task': executor_task,
-                      'head': d6['result_head']}
-            try:
-                fresh_record = store.get(task_id)
-            except Exception:
-                fresh_record = None
-            summary = _remote_test_receipt_summary(fresh_record, d6['result_head'])
-            if summary is not None:
-                result['remote_test'] = summary
-                if number is not None:
-                    try:
-                        _post_remote_test_comment(
-                            _publish_run_gh if publish_gh_runner is None else publish_gh_runner,
-                            d6.get('root') or cwd or os.getcwd(), number, task_id,
-                            d6, d6['result_head'], summary)
-                    except Exception:
-                        ack_context['failed'] = True
-                        codes.append('REMOTE_TEST_COMMENT_FAILED')
-        except Exception as exc:
+            backend = selfdev_test_backend.read_backend()
+        except selfdev_test_backend.SelfdevTestBackendError as exc:
             ack_context['failed'] = True
-            codes.append(_refusal(exc, 'remote_test_code'))
+            step = 'REFUSED'
+            codes.append(exc.code)
+        else:
+            try:
+                remote_result = _run_remote_test(
+                    store, task_id, executor_task, d6['result_head'],
+                    f'refs/pull/{number}/head', number,
+                    hosted=selfdev_test_backend.is_hosted_backend(backend))
+                code = remote_result.get('code') if type(remote_result) is dict else None
+                if type(code) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', code):
+                    codes.append(code)
+                if (type(remote_result) is dict and
+                        remote_result.get('result') in ('ADMISSION_DENIED', 'UNKNOWN')):
+                    ack_context['failed'] = True
+                result = {'task_id': task_id, 'executor_task': executor_task,
+                          'head': d6['result_head']}
+                try:
+                    fresh_record = store.get(task_id)
+                except Exception:
+                    fresh_record = None
+                summary = _remote_test_receipt_summary(fresh_record, d6['result_head'])
+                if summary is not None:
+                    result['remote_test'] = summary
+                    if number is not None:
+                        try:
+                            _post_remote_test_comment(
+                                _publish_run_gh if publish_gh_runner is None else publish_gh_runner,
+                                d6.get('root') or cwd or os.getcwd(), number, task_id,
+                                d6, d6['result_head'], summary)
+                        except Exception:
+                            ack_context['failed'] = True
+                            codes.append('REMOTE_TEST_COMMENT_FAILED')
+            except Exception as exc:
+                ack_context['failed'] = True
+                codes.append(_refusal(exc, 'remote_test_code'))
     if ci_routed:
         pass   # _route_ci_failure already set the step, codes and result.
     elif unrecordable_stop:
