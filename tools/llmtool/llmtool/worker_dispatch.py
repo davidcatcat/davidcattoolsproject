@@ -747,17 +747,31 @@ _START_RETRY_EMPTY_FIELDS = (
 )
 
 
-def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None):
-    """#2188 design section 3: one Claude start failure D re-dispatched as a new assignment.
+_START_RETRY_CLASSIFIERS = {
+    'claude': start_failure.classify,
+    'agy': start_failure.agy_classify,
+    'gw-agent': start_failure.gw_agent_classify,
+}
 
-    Checks section 2 checks 1-6. Live D6 check 6 requires an injected
-    d6_unchanged probe that returns True; an unknown, raising or failing probe
-    refuses (fail closed). Any check that cannot be made fails."""
+
+def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
+                       worker_key=None):
+    """#2188 design section 3 / #3495 B1: a start failure D re-dispatched as a new assignment.
+
+    Checks section 2 checks 1-6 for D's own route (claude, agy or gw-agent).
+    Live D6 check 6 requires an injected d6_unchanged probe that returns True;
+    an unknown, raising or failing probe refuses (fail closed). Any check that
+    cannot be made fails."""
     probe = d6_unchanged
     if probe is None and type(expected) is dict:
         probe = expected.get('d6_unchanged')
+    profile = old.get('provider_profile') if type(old) is dict else None
+    classifier = _START_RETRY_CLASSIFIERS.get(profile)
+    if worker_key is not None and worker_key_for(profile) != worker_key:
+        return False
     try:
-        valid_start = start_failure.classify(current, probe).start_failure
+        valid_start = (classifier is not None and
+                       classifier(current, probe).start_failure)
     except Exception:
         valid_start = False
     if not (type(current) is dict and type(changes) is dict and
@@ -884,14 +898,21 @@ def task_store_attempts(current, changes):
         attempts.append((worker or 'unknown', 'ROLE_TIMEOUT_RETRY'))
         return attempts
 
-    # #2188 design section 3: a BLOCKED Claude developer moved back to PENDING
-    # is a START_RETRY. Before this branch every such write was refused
-    # (REASSIGN needs an old PENDING state, RETRY allows none), so it removes
-    # no refusal; the gate below admits only a recorded start failure.
-    if (old_developer.get('provider_profile') == 'claude' and
-            old_developer.get('state') == 'BLOCKED' and
-            new_developer.get('state') == 'DEVELOPER_PENDING'):
-        attempts.append(('claude-developer', 'START_RETRY'))
+    # #2188 design section 3 / #3495 B1: a failed pre-spawn developer moved to
+    # PENDING is a START_RETRY for claude (BLOCKED), agy (BLOCKED with
+    # start_failures in changes; without start_failures, BLOCKED -> PENDING
+    # stays a REASSIGN) or gw-agent (DEVELOPER_UNAVAILABLE with start_failures
+    # in changes; gw-agent RECOVERY without start_failures keeps its own branch
+    # below).
+    old_profile = old_developer.get('provider_profile')
+    old_state = old_developer.get('state')
+    if (new_developer.get('state') == 'DEVELOPER_PENDING' and (
+            (old_profile == 'claude' and old_state == 'BLOCKED') or
+            ('start_failures' in changes and (
+                (old_profile == 'agy' and old_state == 'BLOCKED') or
+                (old_profile == 'gw-agent' and old_state == 'DEVELOPER_UNAVAILABLE'))))):
+        worker = worker_key_for(old_profile)
+        attempts.append((worker or 'unknown', 'START_RETRY'))
         return attempts
 
     if _developer_identity_changed(old_developer, new_developer):
@@ -1021,7 +1042,8 @@ def authorize_task_store_change(current, changes, expected=None, d6_unchanged=No
             # start failure, then the per-Task cap of earlier ALLOWED retries.
             if not _start_retry_valid(current, changes, expected,
                                       old_developer, new_developer,
-                                      d6_unchanged=d6_unchanged):
+                                      d6_unchanged=d6_unchanged,
+                                      worker_key=worker_key):
                 decision = PolicyDecision(worker_key, False,
                                           'WORKER_START_RETRY_PRECONDITION',
                                           decision.policy_sha256)
