@@ -7,30 +7,36 @@ Holds the old repair_policy section from ``_refuse`` and ``policy_path`` through
 ``repair_policy`` module object at call time.
 """
 
-import json
-import os
 import sys
-import sysconfig
-from pathlib import Path
-
-from .errors import LLMToolError
 
 _m = sys.modules[__package__ + '.repair_policy']
 
+# A moved getter must still observe a replacement made on the public
+# repair_policy name, like a direct call through that module did before the
+# split (#2793).
+_NOT_REPLACED = object()
+
+
+def _replacement(name, original, path):
+    public = getattr(_m, name)
+    if public is original:
+        return _NOT_REPLACED
+    return public() if path is None else public(path)
+
 
 def _refuse(code):
-    raise LLMToolError(code) from None
+    raise _m.LLMToolError(code) from None
 
 
 def policy_path():
     """The source policy.json, else a packaged or installed copy, in that order."""
-    module = Path(__file__).resolve()
+    module = _m.Path(__file__).resolve()
     candidates = (module.parent.parent / 'policy.json', module.parent / 'policy.json',
-                  Path(sysconfig.get_path('data')) / 'llmtool' / 'policy.json')
+                  _m.Path(_m.sysconfig.get_path('data')) / 'llmtool' / 'policy.json')
     for candidate in candidates:
-        if os.path.lexists(candidate):
-            return Path(os.path.abspath(candidate))
-    return Path(os.path.abspath(candidates[0]))
+        if _m.os.path.lexists(candidate):
+            return _m.Path(_m.os.path.abspath(candidate))
+    return _m.Path(_m.os.path.abspath(candidates[0]))
 
 
 def _author_route_map_ok(value):
@@ -49,7 +55,7 @@ def load_policy(path=None):
             raw = stream.read(_m._MAX_BYTES + 1)
         if len(raw) > _m._MAX_BYTES:
             raise ValueError
-        data = json.loads(raw.decode('utf-8'))
+        data = _m.json.loads(raw.decode('utf-8'))
     except (OSError, ValueError, UnicodeError):
         _m._refuse('POLICY_INVALID')
     allowed = {'schema_version', *_m.POLICY_KEYS, *_m.OPTIONAL_POLICY_LIMITS,
@@ -80,6 +86,9 @@ def load_policy(path=None):
 
 def formal_reviewer_order(path=None):
     """#289: the optional formal Reviewer preference order, or None when absent."""
+    replacement = _replacement('formal_reviewer_order', formal_reviewer_order, path)
+    if replacement is not _NOT_REPLACED:
+        return replacement
     policy = _m.load_policy(path)
     if 'formal_reviewer_order' not in policy:
         return None
@@ -88,6 +97,11 @@ def formal_reviewer_order(path=None):
 
 def formal_reviewer_by_author_route(path=None):
     """#1019: the optional Developer route to formal Reviewer map."""
+    replacement = _replacement(
+        'formal_reviewer_by_author_route',
+        formal_reviewer_by_author_route, path)
+    if replacement is not _NOT_REPLACED:
+        return replacement
     return dict(_m.load_policy(path).get('formal_reviewer_by_author_route', {}))
 
 
@@ -95,7 +109,7 @@ def repair_attempts_max(path=None):
     """The most effective repairs (review or test) one work item may use."""
     try:
         policy = _m.load_policy(path)
-    except LLMToolError:
+    except _m.LLMToolError:
         return 0
     return max(policy['repair_max'], policy['test_fail_max'])
 
@@ -123,6 +137,11 @@ def review_packet_limit_bytes(path=None):
 
 def claude_review_envelope_limit_bytes(path=None):
     """#2281 row 12: the Claude review envelope size limit, in bytes."""
+    replacement = _replacement(
+        'claude_review_envelope_limit_bytes',
+        claude_review_envelope_limit_bytes, path)
+    if replacement is not _NOT_REPLACED:
+        return replacement
     policy = _m.load_policy(path)
     return policy.get('claude_review_envelope_limit_bytes',
                       _m.CLAUDE_REVIEW_ENVELOPE_LIMIT_BYTES)
@@ -165,6 +184,9 @@ def ai_debug_excerpt_max_chars(path=None):
 
 def gw_agent_max_turns(path=None):
     """#2537: the per-Task gw-agent turn cap."""
+    replacement = _replacement('gw_agent_max_turns', gw_agent_max_turns, path)
+    if replacement is not _NOT_REPLACED:
+        return replacement
     policy = _m.load_policy(path)
     return policy.get('gw_agent_max_turns', _m.GW_AGENT_MAX_TURNS)
 

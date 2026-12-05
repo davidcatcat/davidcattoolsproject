@@ -69,26 +69,6 @@ POLICY = {
 }
 
 
-# Consumers in this module: they look each name up on the repair_policy module
-# object at call time, as the existing importers do, so a replacement on that
-# module object has to cross a module boundary to be observed here.
-def _first_reviewer():
-    order = repair_policy.formal_reviewer_order()
-    return order[0] if order else None
-
-
-def _reviewer_for_route(route):
-    return repair_policy.formal_reviewer_by_author_route().get(route)
-
-
-def _bounded_turn_cap(route_max_turns):
-    return min(route_max_turns, repair_policy.gw_agent_max_turns())
-
-
-def _within_envelope(size_bytes):
-    return size_bytes <= repair_policy.claude_review_envelope_limit_bytes()
-
-
 class RepairPolicySplitTests(unittest.TestCase):
     def test_each_split_module_is_within_the_size_bound(self):
         for name in SPLIT_MODULES:
@@ -129,17 +109,19 @@ class RepairPolicySplitTests(unittest.TestCase):
             self.assertEqual(repair_policy.load_policy(), POLICY)
 
     def test_each_patched_name_is_seen_by_a_consumer_in_another_module(self):
-        # Each name now lives in repair_policy_limits. These consumers live in
-        # this test module and read repair_policy.<name> when they run, so each
-        # assertion shows the replacement reaching a different module.
+        # Each name now lives in repair_policy_limits. Its moved production
+        # getter is the consumer: it reads the public repair_policy name when
+        # it runs, so each assertion shows the replacement crossing a module
+        # boundary rather than a helper defined by this test.
         cases = (
             ('formal_reviewer_order', ['replacement-reviewer'],
-             _first_reviewer, 'replacement-reviewer'),
+             repair_policy_limits.formal_reviewer_order, ['replacement-reviewer']),
             ('formal_reviewer_by_author_route', {'agy': 'replacement-reviewer'},
-             lambda: _reviewer_for_route('agy'), 'replacement-reviewer'),
-            ('gw_agent_max_turns', 7, lambda: _bounded_turn_cap(100), 7),
+             repair_policy_limits.formal_reviewer_by_author_route,
+             {'agy': 'replacement-reviewer'}),
+            ('gw_agent_max_turns', 7, repair_policy_limits.gw_agent_max_turns, 7),
             ('claude_review_envelope_limit_bytes', 1024,
-             lambda: _within_envelope(2048), False),
+             repair_policy_limits.claude_review_envelope_limit_bytes, 1024),
         )
         # load_policy and policy_path have their own consumer tests above.
         self.assertEqual({case[0] for case in cases},
