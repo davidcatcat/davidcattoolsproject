@@ -1,13 +1,17 @@
-"""CLI handlers for the read-only ``project list`` and ``project register``.
+"""CLI handlers for ``project list`` and ``project register``.
 
 For ``list``, the registry and each project's trust bytes come only from
 ``project_files_read``; the rows come only from
 ``project_listing.list_projects``.  This module formats those rows and
 performs no parsing, schema check, write, prompt or network access.
 
-``project register`` supports only ``--plan``, which delegates to
-``project_register_plan``; ``--apply`` refuses
-``PROJECT_OPERATION_UNSUPPORTED``.
+``project register`` has a read-only plan form, ``--plan --config <file>``,
+and an apply form, ``--apply --config <file> --plan-digest <hex>``.  The plan
+form delegates to ``project_register_plan`` and prints the plan.  The apply
+form builds the plan again from the current inputs, commits it through
+``project_register_commit`` with the given digest as the confirmed digest,
+and reports the registration result.  Neither form prompts or needs a
+terminal.
 """
 
 from __future__ import annotations
@@ -34,7 +38,7 @@ _TOO_LARGE_SENTINEL = b"\x00" * (project_files_read.MAX_FILE_BYTES + 1)
 
 
 def add_project_parser(subparsers):
-    """Add the ``project`` group with its read-only ``list`` action."""
+    """Add the ``project`` group with its ``list`` and ``register`` actions."""
     parser = subparsers.add_parser(
         "project", help="Inspect registered projects offline")
     actions = parser.add_subparsers(dest="action", required=True)
@@ -43,15 +47,19 @@ def add_project_parser(subparsers):
     listing.add_argument(
         "--json", action="store_true", help="output version-1 JSON")
     register = actions.add_parser(
-        "register", help="Plan a project registration (read-only)")
+        "register", help="Plan or apply a project registration")
     register.add_argument("key", nargs="?", help="project key")
     mode = register.add_mutually_exclusive_group()
     mode.add_argument(
         "--plan", action="store_true", help="print the plan; write nothing")
     mode.add_argument(
-        "--apply", action="store_true", help="not supported")
+        "--apply", action="store_true",
+        help="build the plan from current inputs and register it; "
+             "needs --config and --plan-digest")
     register.add_argument("--config", help="explicit trust values file")
-    register.add_argument("--plan-digest", help="not supported")
+    register.add_argument(
+        "--plan-digest",
+        help="digest of the plan this apply confirms (64 lowercase hex)")
     return parser
 
 
@@ -134,35 +142,64 @@ def _refusal(error):
     return 1
 
 
-def run_project_register(args, *, home=None, **seams):
-    """Run ``project register``; only the read-only ``--plan`` form exists.
+def _usage_error():
+    """Print the fixed usage message and return exit code 2."""
+    print("llmtool: invalid command or options; use --help",
+          file=sys.stderr)
+    return 2
 
-    ``home`` and ``seams`` are keyword arguments for tests; they are passed on
-    to ``project_register_plan.build_register_plan``.  The command never
-    prompts and writes nothing.
+
+def run_project_register(args, *, home=None, **seams):
+    """Run ``project register`` in its plan or apply form.
+
+    ``--plan --config <file>`` builds and prints the plan and writes nothing.
+    ``--apply --config <file> --plan-digest <hex>`` builds the plan from the
+    current inputs and commits it with the given digest as the confirmed
+    digest.  Neither form prompts.  ``home`` and ``seams`` are keyword
+    arguments for tests; they are passed to the module steps.
     """
-    if args.apply:
-        return _refusal(TrustError(PROJECT_OPERATION_UNSUPPORTED))
-    if not args.plan:
+    if not args.apply and not args.plan:
+        if args.config is not None or args.plan_digest is not None:
+            return _usage_error()
         # The interactive form is not built; it never prompts (contract 3.4).
         return _refusal(TrustError(PROJECT_INPUT_REQUIRED))
-    if args.config is None or args.plan_digest is not None:
-        print("llmtool: invalid command or options; use --help",
-              file=sys.stderr)
-        return 2
+    if args.apply:
+        if args.config is None or args.plan_digest is None:
+            return _usage_error()
+    elif args.config is None or args.plan_digest is not None:
+        return _usage_error()
 
     # Imported here so that ``project list`` does not load the observers.
     from . import project_register_plan
 
+    # ``lock_timeout`` belongs to the commit step, not the plan.
+    commit_seams = dict(seams)
+    lock_timeout = commit_seams.pop("lock_timeout", None)
     if home is None:
         home = os.path.expanduser("~")
     try:
         plan = project_register_plan.build_register_plan(
-            args.key, args.config, home=home, **seams)
+            args.key, args.config, home=home, **commit_seams)
+        if not args.apply:
+            print(plan.text)
+            return 0
+        from . import project_register_commit
+        if lock_timeout is None:
+            commit = project_register_commit.commit_register_plan(
+                plan, args.plan_digest, args.config, home=home,
+                **commit_seams)
+        else:
+            commit = project_register_commit.commit_register_plan(
+                plan, args.plan_digest, args.config, home=home,
+                lock_timeout=lock_timeout, **commit_seams)
     except (TrustError, ProjectKeyError, ProjectRootStatError,
             ProjectGitHubUserError) as error:
         return _refusal(error)
-    print(plan.text)
+    if commit.durability == project_register_commit.DURABILITY_UNKNOWN:
+        print("project " + commit.project_id +
+              " registered; durability could not be confirmed")
+    else:
+        print("project " + commit.project_id + " registered")
     return 0
 
 

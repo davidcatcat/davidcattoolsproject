@@ -1,10 +1,14 @@
-"""Tests for the offline, read-only ``llmtool project list`` command.
+"""Tests for the ``llmtool project list`` and ``project register`` commands.
 
 Every test uses a temporary HOME only; no test reads the real home, prompts,
-uses the network or needs Git.  All fixture values are synthetic.
+uses the network or needs Git.  The register apply tests replace the plan and
+commit module steps, so they never write outside the fake home.  All fixture
+values are synthetic.
 """
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -15,9 +19,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+from llmtool import cli, project_cli, project_register_commit
+from llmtool import project_register_plan
+from llmtool.trust import TrustError
 
 ENTRYPOINT = Path(__file__).resolve().parents[1] / "llmtool.py"
 DIGEST = "a" * 64
+USAGE = "llmtool: invalid command or options; use --help\n"
 
 
 def _trust(project_id, slug, target_branch):
@@ -268,6 +278,177 @@ class ProjectListCLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(_snapshot(self.home), before)
         self.assertFalse((self.root / "registry.lock").exists())
+
+
+class ProjectRegisterCLITests(unittest.TestCase):
+    """The plan and apply forms of ``project register`` at the CLI seam."""
+
+    def make_plan(self):
+        plan = mock.Mock(name="plan")
+        plan.project_id = "demo"
+        plan.plan_digest = DIGEST
+        plan.text = "project register plan\nplan_digest=" + DIGEST
+        return plan
+
+    def make_commit(self, durability):
+        commit = mock.Mock(name="commit")
+        commit.project_id = "demo"
+        commit.durability = durability
+        return commit
+
+    def run_command(self, argv, build, commit):
+        args = cli.parser_for_cli().parse_args(
+            ["project", "register", *argv])
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(project_register_plan, "build_register_plan",
+                               build), \
+                mock.patch.object(project_register_commit,
+                                  "commit_register_plan", commit), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = project_cli.run_project_register(
+                args, home="/synthetic/home")
+        return code, out.getvalue(), err.getvalue()
+
+    def test_apply_registers_and_calls_commit_once_with_the_plan(self):
+        plan = self.make_plan()
+        build = mock.Mock(return_value=plan)
+        commit = mock.Mock(return_value=self.make_commit(
+            project_register_commit.DURABILITY_CONFIRMED))
+
+        code, out, err = self.run_command(
+            ("demo", "--apply", "--config", "/synthetic/config.json",
+             "--plan-digest", DIGEST), build, commit)
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertIn("demo", out)
+        self.assertIn("registered", out)
+        self.assertNotIn("could not be confirmed", out)
+        build.assert_called_once_with(
+            "demo", "/synthetic/config.json", home="/synthetic/home")
+        commit.assert_called_once_with(
+            plan, DIGEST, "/synthetic/config.json", home="/synthetic/home")
+
+    def test_apply_with_unknown_durability_reports_it_as_a_result(self):
+        plan = self.make_plan()
+        build = mock.Mock(return_value=plan)
+        commit = mock.Mock(return_value=self.make_commit(
+            project_register_commit.DURABILITY_UNKNOWN))
+
+        code, out, err = self.run_command(
+            ("demo", "--apply", "--config", "/synthetic/config.json",
+             "--plan-digest", DIGEST), build, commit)
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertIn("demo", out)
+        self.assertIn("registered", out)
+        self.assertIn("durability could not be confirmed", out)
+        # A result, not a retry: the commit step ran exactly once.
+        commit.assert_called_once()
+
+    def test_apply_refusal_before_the_commit_point_prints_its_code(self):
+        build = mock.Mock(side_effect=TrustError("PLAN_CONFIG_INVALID"))
+        commit = mock.Mock()
+
+        code, out, err = self.run_command(
+            ("demo", "--apply", "--config", "/synthetic/config.json",
+             "--plan-digest", DIGEST), build, commit)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "llmtool: PLAN_CONFIG_INVALID\n")
+        commit.assert_not_called()
+
+    def test_a_digest_of_another_plan_is_refused_by_the_commit_step(self):
+        plan = self.make_plan()
+        build = mock.Mock(return_value=plan)
+        commit = mock.Mock(
+            side_effect=project_register_commit.RegisterCommitError(
+                "PROJECT_INPUT_REQUIRED"))
+
+        code, out, err = self.run_command(
+            ("demo", "--apply", "--config", "/synthetic/config.json",
+             "--plan-digest", "b" * 64), build, commit)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "llmtool: PROJECT_INPUT_REQUIRED\n")
+        commit.assert_called_once_with(
+            plan, "b" * 64, "/synthetic/config.json", home="/synthetic/home")
+
+    def test_apply_needs_both_config_and_digest(self):
+        for argv in (("demo", "--apply"),
+                     ("demo", "--apply", "--config", "/synthetic/config.json"),
+                     ("demo", "--apply", "--plan-digest", DIGEST)):
+            with self.subTest(argv=argv):
+                build, commit = mock.Mock(), mock.Mock()
+                code, out, err = self.run_command(argv, build, commit)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertEqual(err, USAGE)
+                build.assert_not_called()
+                commit.assert_not_called()
+
+    def test_other_flag_combinations_are_usage_errors(self):
+        for argv in (
+                ("demo", "--plan", "--config", "/synthetic/config.json",
+                 "--plan-digest", DIGEST),
+                ("demo", "--config", "/synthetic/config.json"),
+                ("demo", "--plan-digest", DIGEST),
+        ):
+            with self.subTest(argv=argv):
+                build, commit = mock.Mock(), mock.Mock()
+                code, out, err = self.run_command(argv, build, commit)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertEqual(err, USAGE)
+                build.assert_not_called()
+                commit.assert_not_called()
+
+    def test_plan_and_apply_together_are_a_parse_error(self):
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as caught:
+            cli.parser_for_cli().parse_args(
+                ["project", "register", "demo", "--plan", "--apply"])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_no_flags_never_prompts_and_needs_input(self):
+        build, commit = mock.Mock(), mock.Mock()
+        code, out, err = self.run_command(("demo",), build, commit)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "llmtool: PROJECT_INPUT_REQUIRED\n")
+        build.assert_not_called()
+        commit.assert_not_called()
+
+    def test_plan_keeps_printing_the_plan_and_never_commits(self):
+        plan = self.make_plan()
+        build = mock.Mock(return_value=plan)
+        commit = mock.Mock()
+
+        code, out, err = self.run_command(
+            ("demo", "--plan", "--config", "/synthetic/config.json"),
+            build, commit)
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(out, plan.text + "\n")
+        commit.assert_not_called()
+
+    def test_help_and_docstring_describe_the_apply_form(self):
+        self.assertNotIn("not supported", project_cli.__doc__)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                self.assertRaises(SystemExit) as caught:
+            cli.parser_for_cli().parse_args(
+                ["project", "register", "--help"])
+        self.assertEqual(caught.exception.code, 0)
+        help_text = out.getvalue()
+        self.assertNotIn("not supported", help_text)
+        self.assertIn("--apply", help_text)
+        self.assertIn("--plan-digest", help_text)
 
 
 if __name__ == "__main__":
