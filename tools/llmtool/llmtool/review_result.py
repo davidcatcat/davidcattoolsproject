@@ -113,10 +113,20 @@ def _comment_verdict(comment, *, head, version, task):
     status, raw_version, raw_head = status_line.groups()
     if raw_head != head or int(raw_version) != version:
         return None
-    marker_matches = marker is not None and marker.group(2) == status
+    marker_word = (
+        review_classify.classify_verdict_word(
+            marker.group(2), review_classify.PLACE_MARKER_STATUS)
+        if marker is not None else review_classify.UNKNOWN)
+    status_word = review_classify.classify_verdict_word(
+        status, review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
+    if status_word == review_classify.UNKNOWN:
+        return None
+    marker_matches = (marker_word != review_classify.UNKNOWN and
+                      marker_word == status_word)
     # A structured PASS is formal only for a cross-family Task and the exact
     # accept and binding lines required by its Reviewer prompt.
-    if marker_matches and structured_actor is not None and status == 'PASS':
+    if (marker_matches and structured_actor is not None and
+            review_classify.eligible_to_pass(status_word)):
         structured_formal_pass = _codex_formal_pass(
             lines, actor=structured_actor, head=head, version=version,
             task_id=task['task_id'], run_id=task['run_id'],
@@ -128,7 +138,8 @@ def _comment_verdict(comment, *, head, version, task):
         _refuse('REVIEW_RESULT_INVALID')
 
     formal_pass = (structured_formal_pass or
-                   (marker_matches and marker.group(1) == 'Claude' and status == 'PASS' and
+                   (marker_matches and marker.group(1) == 'Claude' and
+                    review_classify.eligible_to_pass(status_word) and
                     task_completion._review_family_compatible(
                         developer, 'claude-reviewer') and
                     task_completion.is_formal_claude_pass(
@@ -639,13 +650,25 @@ def _claude_fail_result(task, claim, comment, *, head, version, event_id):
     run, contract and head qualifies, and only for a cross-family Developer. A
     qualifying comment that the text screen refuses is never stored and raises
     REVIEW_RESULT_TEXT_REFUSED.
+
+    #2680: the claim kind and version, and the comment outcome, marker and
+    status-line words, come from review_classify. A ruling claim, or a claim
+    review_classify answers unknown for (kind or version), returns None.
     """
-    if (claim.get('account_mode') == 'CODEX_CLI' or type(comment) is not dict or
+    kind = review_classify.classify_item_kind(claim)
+    claim_version = review_classify.classify_item_version(claim)
+    if (kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY) or
+            claim_version == review_classify.UNKNOWN or
+            claim.get('account_mode') == 'CODEX_CLI' or type(comment) is not dict or
             not task_completion._review_family_compatible(
                 task.get('developer'), 'claude-reviewer')):
         return None
     verdict = _comment_verdict(comment, head=head, version=version, task=task)
-    if verdict is None or verdict[2] != 'REVIEW_FAIL':
+    if verdict is None:
+        return None
+    outcome = review_classify.classify_verdict_word(
+        verdict[2], review_classify.PLACE_EVENT_OUTCOME)
+    if outcome != review_classify.WORD_FAIL:
         return None
     created_at = comment.get('created_at')
     if comment.get('updated_at', created_at) != created_at:
@@ -654,8 +677,17 @@ def _claude_fail_result(task, claim, comment, *, head, version, event_id):
     lines = [line for line in body.splitlines() if line.strip()]
     marker = task_completion._VERDICT_MARKER.fullmatch(lines[0])
     status = _VERDICT_VERSION_HEAD.fullmatch(lines[1])
+    marker_word = (
+        review_classify.classify_verdict_word(
+            marker.group(2), review_classify.PLACE_MARKER_STATUS)
+        if marker is not None else review_classify.UNKNOWN)
+    status_word = (
+        review_classify.classify_verdict_word(
+            status.group(1), review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
+        if status is not None else review_classify.UNKNOWN)
     if (marker is None or marker.group(1) != 'Claude' or
-            marker.group(2) != 'FIX' or status.group(1) != 'FAIL'):
+            marker_word != review_classify.WORD_FIX or
+            status_word != review_classify.WORD_FAIL):
         return None
     expected = (task['task_id'], task['run_id'],
                 task['task_binding']['contract_digest'], head)
@@ -670,7 +702,7 @@ def _claude_fail_result(task, claim, comment, *, head, version, event_id):
         _refuse('REVIEW_RESULT_TEXT_REFUSED')
     return {'task_id': expected[0], 'run_id': expected[1],
             'contract_digest': expected[2], 'head': head,
-            'verdict': status.group(1), 'review_text': text,
+            'verdict': status_word, 'review_text': text,
             'comment_id': verdict[1], 'event_id': event_id}
 
 
@@ -683,13 +715,20 @@ def _hold_claude_fail(store, task_id, *, executor_task, pr_number, version, kind
     only drops). A needed change that cannot be written, including after
     repeated update conflicts, refuses; any recorded event stays and a rerun
     retries.
+
+    #2680: the claim kind and version come from review_classify; ruling and
+    unknown claims are skipped without writing.
     """
     from .task_store import TaskStoreConflict
     for _ in range(3):
         task = store.get(task_id)
         claim, head = _claim_for(task, executor_task=executor_task,
                                  pr_number=pr_number, version=version, kind=kind)
-        if 'purpose' in claim or claim.get('state') != 'DISPATCHED':
+        claim_kind = review_classify.classify_item_kind(claim)
+        claim_version = review_classify.classify_item_version(claim)
+        if (claim_kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY) or
+                claim_version == review_classify.UNKNOWN or
+                claim.get('state') != 'DISPATCHED'):
             return
         held = claim.get('comment_result')
         wanted = _claude_fail_result(task, claim, comment, head=head,
