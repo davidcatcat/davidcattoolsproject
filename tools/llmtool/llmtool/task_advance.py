@@ -1682,16 +1682,195 @@ def _ci_job_log_details(job_id, d6_root, fetch):
             _resolve_admissible_test_modules(_ci_log_failing_modules(log_text), d6_root))
 
 
+# #3549: a job can fail in a step that is not a test, for example a step that
+# checks the working tree is clean. An Actions job log opens each step with
+# '##[group]Run <command or action>' and marks the failure with '##[error]'.
+# The step that holds the first error line is the failed step. Its name, the
+# job name and a bounded part of its message become the excerpt, which goes
+# through _ci_log_excerpt: the same screen and size bound as a test excerpt.
+_ACTIONS_STEP_RE = re.compile(r'\s*##\[group\]Run (.+)')
+_ACTIONS_ERROR_PREFIX = '##[error]'
+_ACTIONS_JOB_NAME_RE = re.compile(r'(?m)^\s*Complete job name: (.+)$')
+_CI_STEP_LABEL_MAX_CHARS = 200
+_CI_STEP_ERROR_MAX_LINES = 5
+# Characters that str.splitlines treats as a line break; a label stays one line.
+_CI_STEP_LABEL_BREAK_RE = re.compile('[\n\r\x0b\x0c\x1c\x1d\x1e\x85  ]+')
+
+_ACTIONS_ENDGROUP = '##[endgroup]'
+# #3549 F1: a step whose command block runs tests is a test step, even when its
+# log names no failing test (for example a test command that collected no tests,
+# or a multiline wrapper that runs a syntax check or shell bookkeeping before the
+# test runner). Such a step keeps the details from before #3549. The markers are
+# deliberately broad: an ambiguous step counts as a test step, never as proof of
+# a non-test failure.
+_CI_TEST_COMMAND_RE = re.compile(
+    r'(?<![A-Za-z0-9_])(?:'
+    r'unittest|pytest|py\.test|TextTestRunner|TestLoader|nose2|nosetests|tox|ctest|'
+    r'run_?tests?|test_[A-Za-z0-9_]*\.py|'
+    r'(?:go|cargo|npm|yarn|pnpm|make|mvn|gradle)\s+(?:run\s+)?(?:test|check)[A-Za-z0-9_-]*'
+    r')(?![A-Za-z0-9_])')
+
+
+def _ci_step_label(value):
+    """One bounded line naming a job or a step, or ''."""
+    if type(value) is not str:
+        return ''
+    return _CI_STEP_LABEL_BREAK_RE.sub(' ', value).strip()[:_CI_STEP_LABEL_MAX_CHARS].strip()
+
+
+def _ci_step_runs_tests(command_lines):
+    """True when a step's command block (its Run line to ##[endgroup]) runs tests."""
+    return any(_CI_TEST_COMMAND_RE.search(line) for line in command_lines)
+
+
+def _ci_log_failed_step(text):
+    """(step, error_lines, output_lines, runs_tests) of the first failed step, or None.
+
+    runs_tests classifies the failed step itself from its whole command block,
+    so an earlier passing test step never hides a later non-test failure.
+    """
+    if type(text) is not str:
+        return None
+    lines = text.splitlines()
+    error_at = next((index for index, line in enumerate(lines)
+                     if line.lstrip().startswith(_ACTIONS_ERROR_PREFIX)), None)
+    if error_at is None:
+        return None
+    for start in range(error_at, -1, -1):
+        match = _ACTIONS_STEP_RE.fullmatch(lines[start])
+        if match is not None:
+            break
+    else:
+        return None
+    step = _ci_step_label(match.group(1))
+    if not step:
+        return None
+    command_end = next((index for index in range(start + 1, error_at)
+                        if lines[index].strip() == _ACTIONS_ENDGROUP), error_at)
+    runs_tests = _ci_step_runs_tests(lines[start:command_end])
+    end = error_at
+    while (end < len(lines) and end - error_at < _CI_STEP_ERROR_MAX_LINES and
+           lines[end].lstrip().startswith(_ACTIONS_ERROR_PREFIX)):
+        end += 1
+    return step, lines[error_at:end], lines[start + 1:error_at], runs_tests
+
+
+def _ci_utf8_prefix(line, max_bytes):
+    """The longest UTF-8-safe prefix of line within max_bytes, or ''."""
+    if max_bytes < 1:
+        return ''
+    return line.encode('utf-8', errors='replace')[:max_bytes].decode('utf-8', errors='ignore')
+
+
+def _ci_step_excerpt(job_name, step, error_lines, output_lines):
+    """Bounded excerpt: the job and step line, the error lines, then the output tail.
+
+    The error lines come first so the packet's own character cap keeps them.
+    An error line larger than the bytes left keeps a UTF-8-safe prefix (#3549
+    F2), so the step's message is never dropped for its size alone.
+    The result goes through _ci_log_excerpt, so the screen and the byte and line
+    bounds are exactly those of a test excerpt.
+    """
+    max_lines = min(repair_policy.ci_excerpt_max_lines(),
+                    review_repair.CI_EXCERPT_MAX_LINES)
+    header = f'failed_job={job_name} failed_step={step}'
+    if max_lines < 1:
+        return ''
+    kept = [header]
+    budget = review_repair.CI_EXCERPT_MAX_BYTES - len(header.encode('utf-8', errors='replace'))
+    for line in error_lines:
+        if len(kept) >= max_lines:
+            break
+        size = len(line.encode('utf-8', errors='replace')) + 1
+        if size > budget:
+            prefix = _ci_utf8_prefix(line, budget - 1)
+            if prefix.strip():
+                kept.append(prefix)
+            # The message filled the byte bound: no output tail follows it.
+            budget = 0
+            break
+        kept.append(line)
+        budget -= size
+    tail = []
+    for line in reversed(output_lines):
+        size = len(line.encode('utf-8', errors='replace')) + 1
+        if len(kept) + len(tail) >= max_lines or size > budget:
+            break
+        tail.append(line)
+        budget -= size
+    kept.extend(reversed(tail))
+    return _ci_log_excerpt('\n'.join(kept))
+
+
+def _ci_step_failure_details(run, job_id, shard_job_ids, fetch):
+    """(excerpt, job_id) of the first failed non-test step, or None.
+
+    Failed shard jobs come first, then the check run's own job. fetch is the
+    cached reader, so no log is read twice and no new request is made.
+    #3549 F1: when any of these jobs failed in a step that runs tests (a test
+    failure that names no test), return None so the details stay as before;
+    a failed shard test step never promotes the aggregate's checker step.
+    """
+    candidates = [(shard_job_id, None) for shard_job_id in shard_job_ids]
+    if job_id is not None:
+        candidates.append((job_id, run.get('name') if type(run) is dict else None))
+    found = []
+    for target, known_name in candidates:
+        try:
+            log_text = _ci_job_log_text(fetch(target))
+        except Exception:
+            continue
+        if log_text is None:
+            continue
+        failed = _ci_log_failed_step(log_text)
+        if failed is None:
+            continue
+        step, error_lines, output_lines, runs_tests = failed
+        if runs_tests:
+            return None
+        found.append((target, known_name, log_text, (step, error_lines, output_lines)))
+    for target, known_name, log_text, failed in found:
+        job_name = _ci_step_label(known_name)
+        if not job_name:
+            named = _ACTIONS_JOB_NAME_RE.search(log_text)
+            job_name = _ci_step_label(named.group(1)) if named else ''
+        if not job_name:
+            job_name = f'job {target}'
+        # Outside the try: a screen refusal is never swallowed.
+        excerpt = _ci_step_excerpt(job_name, *failed)
+        if excerpt.strip():
+            return excerpt, target
+    return None
+
+
 def _ci_failure_details(run, d6_root, job_log_fetch=None, log_fetch=None, shard_job_ids=()):
     """Build failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable.
 
     #1019: shard_job_ids are the failed shard jobs behind an aggregate check. The
     first whose log names a failing test supplies the details and the job_id.
     Without one, the check run's own output and job log are used.
+    #3549: when no failing test is named anywhere, the first failed step that is
+    not a test (shards first, then the check's own job) supplies the excerpt and
+    the job_id. Logs are read once each and no other log is read. A failed step
+    that runs tests but names none keeps the details from before #3549.
     """
     if job_log_fetch is None:
         job_log_fetch = log_fetch
-    fetch = _read_ci_job_log if job_log_fetch is None else job_log_fetch
+    raw_fetch = _read_ci_job_log if job_log_fetch is None else job_log_fetch
+    fetched_logs = {}
+
+    def fetch(target_job_id):
+        if target_job_id not in fetched_logs:
+            try:
+                fetched_logs[target_job_id] = (True, raw_fetch(target_job_id))
+            except Exception as exc:
+                fetched_logs[target_job_id] = (False, exc)
+        ok, payload = fetched_logs[target_job_id]
+        if not ok:
+            raise payload
+        return payload
+
+    shard_job_ids = tuple(shard_job_ids or ())
     workflow_run_id, job_id = _ci_run_identity(run)
     for shard_job_id in shard_job_ids:
         found = _ci_job_log_details(shard_job_id, d6_root, fetch)
@@ -1712,6 +1891,10 @@ def _ci_failure_details(run, d6_root, job_log_fetch=None, log_fetch=None, shard_
         found = _ci_job_log_details(job_id, d6_root, fetch)
         if found is not None:
             excerpt, failing_tests, failing_modules = found
+    if not failing_tests:
+        step_failure = _ci_step_failure_details(run, job_id, shard_job_ids, fetch)
+        if step_failure is not None:
+            excerpt, job_id = step_failure
     details_unavailable = not excerpt.strip() and not failing_tests
     return excerpt, failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable
 
