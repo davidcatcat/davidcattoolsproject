@@ -107,6 +107,7 @@ class DoctorProjectRegistryTests(unittest.TestCase):
         gh_skipped = doctor._component('gh', 'GH_CLI_MISSING', 'SKIPPED', {'available': False})
         with patch('llmtool.config.Path.home', return_value=self.home), \
                 patch('llmtool.config.Path.cwd', return_value=self.project), \
+                patch('llmtool.doctor.Path.home', return_value=self.home), \
                 patch('llmtool.doctor._check_gh', return_value=gh_skipped), \
                 patch.dict(os.environ, env, clear=True), \
                 redirect_stdout(out), redirect_stderr(err):
