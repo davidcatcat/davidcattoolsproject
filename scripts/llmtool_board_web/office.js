@@ -558,7 +558,7 @@
       { transform: "translate(0," + wy + "px)" + zoom, offset: 0.22 },
       { transform: "translate(" + dx + "px," + wy + "px)" + zoom, offset: 0.78 },
       { transform: "translate(" + dx + "px," + dy + "px)" + zoom }
-    ], { duration: 1800, easing: "steps(30, end)" });
+    ], { duration: 2500, easing: "steps(30, end)" });
     var landed = false;
     function land() {
       if (landed) return;
@@ -569,7 +569,7 @@
       if (then) then();
     }
     anim.onfinish = anim.oncancel = land;
-    setTimeout(land, 2600);   // a paused animation must never leave a ticket hidden
+    setTimeout(land, 3300);   // a paused animation must never leave a ticket hidden
   }
   function motion(m, d, before) {
     var now = {};
