@@ -2779,12 +2779,12 @@ def _replays_bound_verdict(record, executor_task, pr_number, head, version):
     create a claim, a Reviewer D6 or a session for this executor, PR and version.
     A claim for another head is not a replay, so the test gate still applies.
 
-    #2680: the claim kind and version come from review_classify. Only a
-    formal or security claim counts; a claim review_classify answers unknown
-    for is skipped by itself and does not change the answer built from the
-    other claims. This reader makes no verdict-word decision: any bound
-    ``review_result`` (not None) counts, as before; a replay returns the word
-    through ``_review_return``, which classifies it.
+    #2680: the claim kind, version and stored verdict word come from
+    review_classify. Only a formal or security claim whose stored
+    ``review_result`` verdict ``classify_stored_verdict`` recognises counts; a
+    claim of unknown kind or version, a ``review_result`` that is not a dict
+    and an unlisted or missing word are each skipped by themselves and do not
+    change the answer built from the other claims.
     """
     claims = record.get('review_dispatch_claim')
     claims = [claims] if type(claims) is dict else claims
@@ -2797,7 +2797,8 @@ def _replays_bound_verdict(record, executor_task, pr_number, head, version):
         claim_version = review_classify.classify_item_version(claim)
         if claim_version == review_classify.UNKNOWN:
             continue
-        if claim.get('review_result') is None:
+        word = review_classify.classify_stored_verdict(claim)
+        if not review_classify.eligible_to_count(word):
             continue
         if (claim.get('state') == 'COMPLETED' and
                 (claim.get('executor_task'), claim.get('pr'), claim.get('head_sha'),
