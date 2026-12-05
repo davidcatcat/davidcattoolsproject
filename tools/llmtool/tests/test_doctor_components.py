@@ -314,7 +314,13 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertFalse(payload['degraded'])
         self.assertEqual(payload['summary'], {'pass': 7, 'fail': 1, 'not_run': 1, 'skipped': 2})
         by_name = {item['name']: item for item in payload['components']}
-        self.assertEqual(by_name['config'], {'name': 'config', 'code': 'CONFIG_INVALID', 'status': 'FAIL'})
+        self.assertEqual(by_name['config'], {
+            'name': 'config',
+            'code': 'CONFIG_INVALID',
+            'status': 'FAIL',
+            'requiredness': 'required',
+            'remediation': 'Fix the llmtool configuration file syntax and required fields.',
+        })
         self.assertNotIn('malformed', out + err)
 
         self.assertEqual((strict_status, strict_err), (1, ''))
@@ -345,8 +351,13 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertEqual(payload['overall'], 'not-ready')
         self.assertEqual(payload['summary'], {'pass': 7, 'fail': 1, 'not_run': 1, 'skipped': 2})
         by_name = {item['name']: item for item in payload['components']}
-        self.assertEqual(by_name['diagnostics_store'],
-                         {'name': 'diagnostics_store', 'code': 'STORE_UNSAFE', 'status': 'FAIL'})
+        self.assertEqual(by_name['diagnostics_store'], {
+            'name': 'diagnostics_store',
+            'code': 'STORE_UNSAFE',
+            'status': 'FAIL',
+            'requiredness': 'required',
+            'remediation': 'Fix diagnostics store directory permissions or ownership.',
+        })
 
         config_path = self.user / '.config/llmtool/config.yaml'
         config_path.write_text('providers:\n  default: [malformed\n', encoding='utf-8')
@@ -359,10 +370,87 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertEqual(both_payload['overall'], 'not-ready')
         self.assertEqual(both_payload['summary'], {'pass': 7, 'fail': 2, 'not_run': 1, 'skipped': 2})
         both_by_name = {item['name']: item for item in both_payload['components']}
-        self.assertEqual(both_by_name['config'],
-                         {'name': 'config', 'code': 'CONFIG_INVALID', 'status': 'FAIL'})
-        self.assertEqual(both_by_name['diagnostics_store'],
-                         {'name': 'diagnostics_store', 'code': 'STORE_UNAVAILABLE', 'status': 'FAIL'})
+        self.assertEqual(both_by_name['config'], {
+            'name': 'config',
+            'code': 'CONFIG_INVALID',
+            'status': 'FAIL',
+            'requiredness': 'required',
+            'remediation': 'Fix the llmtool configuration file syntax and required fields.',
+        })
+        self.assertEqual(both_by_name['diagnostics_store'], {
+            'name': 'diagnostics_store',
+            'code': 'STORE_UNAVAILABLE',
+            'status': 'FAIL',
+            'requiredness': 'required',
+            'remediation': 'Ensure the diagnostics store directory is accessible and valid.',
+        })
+
+    def test_component_requiredness_and_remediation_validation_and_rules(self):
+        with self.assertRaisesRegex(ValueError, 'invalid component status'):
+            doctor._component('runtime', 'RUNTIME_OK', 'INVALID_STATUS')
+        with self.assertRaisesRegex(ValueError, 'invalid component requiredness'):
+            doctor._component('runtime', 'RUNTIME_OK', 'PASS', requiredness='invalid')
+        with self.assertRaisesRegex(ValueError, 'invalid component requiredness'):
+            doctor._component('unknown_component', 'UNKNOWN_CODE', 'PASS')
+
+        with patch('llmtool.doctor.Path.home', return_value=self.user):
+            components = doctor.collect_doctor_components()
+        self.assertGreaterEqual(len(components), 10)
+        for item in components:
+            self.assertIn('requiredness', item)
+            self.assertIn(item['requiredness'], doctor.COMPONENT_REQUIREDNESS)
+            self.assertIn('remediation', item)
+            self.assertIsInstance(item['remediation'], str)
+            if item['status'] == 'PASS':
+                self.assertEqual(item['remediation'], '')
+            else:
+                self.assertTrue(item['remediation'].strip())
+                self.assertNotIn('gh auth status', item['remediation'])
+                self.assertNotIn('llmtool doctor', item['remediation'])
+                self.assertNotIn(str(self.user), item['remediation'])
+
+        expected_requiredness = {
+            'runtime': 'required',
+            'platform': 'required',
+            'install_mode': 'required',
+            'git': 'required',
+            'gh': 'optional',
+            'agent_clis': 'required',
+            'developer_routes': 'required',
+            'dispatch_policy': 'required',
+            'provider_probe': 'optional',
+            'project_registry': 'optional',
+            'config': 'required',
+            'diagnostics_store': 'required',
+        }
+        for name, req in expected_requiredness.items():
+            pass_entry = doctor._component(name, 'SOME_OK', 'PASS')
+            self.assertEqual(pass_entry['requiredness'], req)
+            self.assertEqual(pass_entry['remediation'], '')
+
+        non_pass_cases = [
+            ('runtime', 'RUNTIME_PYTHON_UNSUPPORTED', 'FAIL'),
+            ('runtime', 'RUNTIME_PYYAML_MISSING', 'FAIL'),
+            ('platform', 'PLATFORM_UNSUPPORTED', 'FAIL'),
+            ('install_mode', 'LLMTOOL_ARTIFACT_METADATA_MISSING', 'FAIL'),
+            ('git', 'GIT_MISSING', 'FAIL'),
+            ('gh', 'GH_CLI_MISSING', 'SKIPPED'),
+            ('gh', 'GH_AUTH_UNAUTHENTICATED', 'FAIL'),
+            ('agent_clis', 'AGENT_CLIS_NONE_AVAILABLE', 'FAIL'),
+            ('developer_routes', 'ROUTE_CONFIG_INVALID', 'FAIL'),
+            ('dispatch_policy', 'WORKER_POLICY_MISSING', 'FAIL'),
+            ('provider_probe', 'PROVIDER_PROBE_NOT_RUN', 'NOT_RUN'),
+            ('project_registry', 'PROJECT_REGISTRY_ABSENT', 'SKIPPED'),
+            ('project_registry', 'PROJECT_REGISTRY_MISSING', 'FAIL'),
+            ('config', 'CONFIG_INVALID', 'FAIL'),
+            ('diagnostics_store', 'STORE_UNAVAILABLE', 'FAIL'),
+        ]
+        for name, code, status in non_pass_cases:
+            entry = doctor._component(name, code, status)
+            self.assertEqual(entry['requiredness'], expected_requiredness[name])
+            self.assertTrue(entry['remediation'].strip(), (name, code))
+            self.assertNotIn('gh auth status', entry['remediation'])
+            self.assertNotIn('llmtool doctor', entry['remediation'])
 
 
 if __name__ == '__main__':
