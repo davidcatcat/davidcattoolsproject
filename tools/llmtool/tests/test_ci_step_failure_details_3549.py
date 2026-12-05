@@ -3,7 +3,10 @@
 The PR #3545 case: the tests pass, then a step that checks the working tree is
 clean ('git diff --exit-code') fails. Before #3549 the CI failure details were
 'unavailable'; now the excerpt names the failed job, the failed step and a
-bounded part of the step's message. A failed test step is reported as before.
+bounded part of the step's message. A failed test step is reported as before,
+also when its log names no failing test (a test command that collected no
+tests, or a multiline wrapper that runs other commands before the test runner).
+A failure message longer than the byte bound keeps a bounded UTF-8-safe prefix.
 
 Consumers and verifiers of the CI failure details found for this change, each
 with at least one test below that shows it accepts the new content:
@@ -72,6 +75,56 @@ TEST_STEP_LOG = '\n'.join([
     'AssertionError: expected 1',
     ERROR_LINE,
 ])
+
+# A test step that fails before naming any test (exit code 5: no tests collected).
+NAMELESS_ERROR_LINE = '##[error]Process completed with exit code 5.'
+NAMELESS_TEST_LOG = '\n'.join([
+    '##[group]Run python -m pytest -q',
+    '##[endgroup]',
+    'no tests ran in 0.01s',
+    NAMELESS_ERROR_LINE,
+])
+
+# A multiline Linux test step that runs a syntax check before unittest.
+LINUX_WRAPPER_LOG = '\n'.join([
+    '##[group]Run make -C tools/llmtool syntax',
+    'make -C tools/llmtool syntax',
+    'python -m unittest discover -s tools/llmtool/tests -t tools/llmtool',
+    'shell: /usr/bin/bash -e {0}',
+    '##[endgroup]',
+    'syntax check finished',
+    'Ran 0 tests in 0.000s',
+    ERROR_LINE,
+])
+
+# A multiline macOS test step that does shell bookkeeping before the runner.
+MAC_WRAPPER_LOG = '\n'.join([
+    '##[group]Run set -o pipefail',
+    'set -o pipefail',
+    'started=$(date +%s)',
+    "python3 - <<'PY'",
+    'import sys, unittest',
+    'result = unittest.TextTestRunner(verbosity=1).run(suite)',
+    'PY',
+    'shell: /bin/bash -e {0}',
+    '##[endgroup]',
+    'runner stopped early',
+    ERROR_LINE,
+])
+
+AGGREGATE_LOG = '\n'.join([
+    '##[group]Run python scripts/check_shard_results.py',
+    '##[endgroup]',
+    'one shard failed',
+    ERROR_LINE,
+])
+
+OVERSIZED_PREFIX = '##[error]synthetic diagnostic: '
+
+
+def _step_log(error_line):
+    """A clean-tree step whose only message is one error line."""
+    return '\n'.join(['##[group]Run git diff --exit-code', '##[endgroup]', error_line])
 
 
 def _run(name=CHECK, output=None):
@@ -221,8 +274,92 @@ class TestStepUnchangedTests(_Base):
         self.assertEqual(failing_tests, ['test_alpha_one (test_alpha.AlphaTests)'])
         self.assertEqual(job_id, 9101)
 
+    # The legacy details for a failed check with no output and no named test.
+    LEGACY_UNAVAILABLE = ('', [], [], RUN_ID, JOB_ID, True)
+
+    def test_nameless_test_failure_without_check_output_is_unchanged(self):
+        result, fetch = self.details({JOB_ID: NAMELESS_TEST_LOG})
+        self.assertEqual(result, self.LEGACY_UNAVAILABLE)
+        self.assertEqual(fetch.calls, [JOB_ID])
+
+    def test_nameless_test_failure_keeps_the_check_output_excerpt(self):
+        run = _run(output={'title': 'Linux CI failed',
+                           'summary': 'Process completed with exit code 5.'})
+        result, fetch = self.details({JOB_ID: NAMELESS_TEST_LOG}, run=run)
+        legacy_excerpt = task_advance._ci_excerpt(run)
+        self.assertTrue(legacy_excerpt.strip())
+        self.assertEqual(result, (legacy_excerpt, [], [], RUN_ID, JOB_ID, False))
+        self.assertNotIn('failed_step=', result[0])
+        self.assertEqual(fetch.calls, [JOB_ID])
+
+    def test_multiline_test_wrappers_are_test_steps(self):
+        for log in (LINUX_WRAPPER_LOG, MAC_WRAPPER_LOG):
+            with self.subTest(first_line=log.splitlines()[0]):
+                result, _fetch = self.details({JOB_ID: log})
+                self.assertEqual(result, self.LEGACY_UNAVAILABLE)
+                self.assertTrue(task_advance._ci_log_failed_step(
+                    task_advance._ci_job_log_text(log))[3])
+
+    def test_the_failed_step_is_classified_not_an_earlier_test_step(self):
+        # CLEAN_TREE_LOG runs a passing unittest step before the failing step.
+        failed = task_advance._ci_log_failed_step(
+            task_advance._ci_job_log_text(CLEAN_TREE_LOG))
+        self.assertEqual(failed[0], 'git diff --exit-code')
+        self.assertFalse(failed[3])
+        failed = task_advance._ci_log_failed_step(NAMELESS_TEST_LOG)
+        self.assertEqual(failed[0], 'python -m pytest -q')
+        self.assertTrue(failed[3])
+
+    def test_nameless_shard_test_failure_does_not_promote_the_aggregate_step(self):
+        logs = {9101: NAMELESS_TEST_LOG, JOB_ID: AGGREGATE_LOG}
+        result, fetch = self.details(logs, shard_job_ids=(9101,))
+        self.assertEqual(result, self.LEGACY_UNAVAILABLE)
+        self.assertEqual(fetch.calls, [9101, JOB_ID])
+
+    def test_any_nameless_shard_test_failure_keeps_the_legacy_details(self):
+        logs = {9101: CLEAN_TREE_LOG, 9102: NAMELESS_TEST_LOG, JOB_ID: AGGREGATE_LOG}
+        result, fetch = self.details(logs, shard_job_ids=(9101, 9102))
+        self.assertEqual(result, self.LEGACY_UNAVAILABLE)
+        self.assertEqual(fetch.calls, [9101, 9102, JOB_ID])
+
 
 class StepExcerptChecksTests(_Base):
+    def assert_bounded_prefix(self, excerpt, error_line):
+        lines = excerpt.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], f'failed_job={CHECK} failed_step=git diff --exit-code')
+        self.assertTrue(lines[1].startswith(OVERSIZED_PREFIX))
+        self.assertGreater(len(lines[1]), len(OVERSIZED_PREFIX))
+        self.assertTrue(error_line.startswith(lines[1]))
+        self.assertLess(len(lines[1]), len(error_line))
+        self.assertLessEqual(len(excerpt.encode('utf-8')), review_repair.CI_EXCERPT_MAX_BYTES)
+
+    def test_oversized_ascii_error_line_keeps_a_bounded_prefix(self):
+        error_line = OVERSIZED_PREFIX + 'working tree differs ' * 300
+        self.assertGreater(len(error_line.encode('utf-8')), review_repair.CI_EXCERPT_MAX_BYTES)
+        (excerpt, failing_tests, _modules, _run_id, job_id, unavailable), _fetch = (
+            self.details({JOB_ID: _step_log(error_line)}))
+        self.assert_bounded_prefix(excerpt, error_line)
+        self.assertEqual((failing_tests, job_id), ([], JOB_ID))
+        self.assertFalse(unavailable)
+
+    def test_oversized_multibyte_error_line_keeps_a_utf8_safe_prefix(self):
+        error_line = OVERSIZED_PREFIX + 'café 東京 ' * 600
+        self.assertGreater(len(error_line.encode('utf-8')), review_repair.CI_EXCERPT_MAX_BYTES)
+        (excerpt, _tests, _modules, _run_id, _job_id, unavailable), _fetch = self.details(
+            {JOB_ID: _step_log(error_line)})
+        self.assert_bounded_prefix(excerpt, error_line)
+        self.assertNotIn('�', excerpt)
+        self.assertFalse(unavailable)
+
+    def test_utf8_prefix_never_splits_a_character(self):
+        for limit in range(0, 12):
+            with self.subTest(limit=limit):
+                prefix = task_advance._ci_utf8_prefix('東京東京', limit)
+                self.assertLessEqual(len(prefix.encode('utf-8')), limit)
+                self.assertTrue('東京東京'.startswith(prefix))
+                self.assertEqual(len(prefix), limit // 3)
+
     def test_step_excerpt_has_the_test_excerpt_byte_and_line_bound(self):
         body = [f'+changed line {index}' for index in range(3000)]
         log = '\n'.join(['##[group]Run ' + 'x' * 500, '##[endgroup]', *body, ERROR_LINE])
@@ -260,8 +397,8 @@ class StepExcerptChecksTests(_Base):
 
 
 class ConsumerTests(_Base):
-    def ci_failure(self):
-        """The ci_failure dict the drive builds for the PR #3545 shape."""
+    def ci_failure(self, log=CLEAN_TREE_LOG):
+        """The ci_failure dict the drive builds for the PR #3545 shape (or log)."""
         captured = {}
 
         def repair_review_call(**kwargs):
@@ -269,7 +406,7 @@ class ConsumerTests(_Base):
             return {'status': 'DISPATCHED'}
 
         run = _run(name=review_repair.CI_REPAIR_CHECKS[0])
-        fetch = _Fetch({JOB_ID: CLEAN_TREE_LOG})
+        fetch = _Fetch({JOB_ID: log})
         with patch.object(task_advance, '_same_out_of_write_failure', return_value=None), \
                 patch.object(task_advance, '_test_family_used_up', return_value=False):
             step, codes, result = task_advance._route_ci_failure(
@@ -283,9 +420,29 @@ class ConsumerTests(_Base):
         self.assertEqual(fetch.calls, [JOB_ID])
         return captured['ci_failure']
 
-    def packet(self):
+    def packet(self, log=CLEAN_TREE_LOG):
         return review_repair._ci_failure({'task_id': ROOT_TASK}, executor_task=D6,
-                                         pr_number=41, ci_failure=self.ci_failure())
+                                         pr_number=41, ci_failure=self.ci_failure(log))
+
+    def test_final_packet_keeps_part_of_an_oversized_error_line(self):
+        check = review_repair.CI_REPAIR_CHECKS[0]
+        for filler in ('working tree differs ', 'café 東京 '):
+            error_line = OVERSIZED_PREFIX + filler * 600
+            with self.subTest(filler=filler):
+                packet, identity_sha = self.packet(_step_log(error_line))
+                text = packet['reviewer_text_excerpt_untrusted_data']
+                lines = text.splitlines()
+                self.assertIn(f'failed_job={check} failed_step=git diff --exit-code', lines)
+                self.assertIn(OVERSIZED_PREFIX + filler.strip(), text)
+                self.assertNotIn('Failure details unavailable.', text)
+                self.assertEqual(start_failure._ci_identity_sha256(packet), identity_sha)
+                self.assertEqual(task_submission_cli._validate_repair_packet(packet), packet)
+
+    def test_nameless_test_failure_packet_is_unchanged(self):
+        packet, _identity = self.packet(NAMELESS_TEST_LOG)
+        text = packet['reviewer_text_excerpt_untrusted_data']
+        self.assertIn('Failure details unavailable.', text)
+        self.assertNotIn('failed_step=', text)
 
     def test_drive_hands_the_step_details_to_the_repair(self):
         failure = self.ci_failure()
