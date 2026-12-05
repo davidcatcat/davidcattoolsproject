@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 
-from . import review_inline, review_session_stop, task_completion
+from . import review_classify, review_inline, review_session_stop, task_completion
 from .errors import LLMToolError
 
 
@@ -230,12 +230,22 @@ def _comment_result_text(task, claim):
     The text counts only while it matches this Task, run, contract, head and
     claim version, and the REVIEWER completion event recorded for it holds the
     digest of exactly this text.
+
+    #2680: the claim kind, version and held word come from review_classify. A
+    claim it answers unknown for (kind or version) holds no text here; a ruling
+    claim holds none either.
     """
     result = claim.get('comment_result')
     binding = task.get('task_binding')
-    if (claim.get('state') != 'DISPATCHED' or 'purpose' in claim or
+    kind = review_classify.classify_item_kind(claim)
+    claim_version = review_classify.classify_item_version(claim)
+    word = review_classify.classify_held_verdict(
+        claim, 'comment_result', review_classify.PLACE_COMMENT_RESULT)
+    if (claim.get('state') != 'DISPATCHED' or
+            kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY) or
+            claim_version == review_classify.UNKNOWN or
             type(result) is not dict or type(binding) is not dict or
-            result.get('verdict') not in ('FAIL', 'FIX') or
+            word not in (review_classify.WORD_FAIL, review_classify.WORD_FIX) or
             result.get('head') != claim.get('head_sha') or
             result.get('task_id') != task.get('task_id') or
             result.get('run_id') != task.get('run_id') or
@@ -243,7 +253,7 @@ def _comment_result_text(task, claim):
         return None
     event_id = verdict_event_id(
         task.get('task_id'), task.get('run_id'), claim.get('head_sha'),
-        claim.get('version'), 'REVIEW_FAIL', result.get('comment_id'))
+        claim_version, 'REVIEW_FAIL', result.get('comment_id'))
     if result.get('event_id') != event_id:
         return None
     text = result.get('review_text')
@@ -258,6 +268,12 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
 
     The text comes from a COMPLETED claim's stored verdict, or (#2970) from the
     comment that review-result bound to a DISPATCHED Claude claim.
+
+    #2680: every claim kind, version and stored word comes from review_classify.
+    A candidate is a formal claim, or a ruling claim in the formal version space
+    (1 to 90), with a version review_classify returns; a claim it answers
+    unknown for is skipped by itself and never changes the choice among the
+    others.
     """
     claims = task.get('review_dispatch_claim', [])
     if type(claims) is dict:
@@ -266,10 +282,18 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
         return None
     matching = []
     for claim in claims:
-        if (type(claim) is not dict or review_kind(claim) != 'formal' or
+        if type(claim) is not dict:
+            continue
+        kind = review_classify.classify_item_kind(claim)
+        claim_version = review_classify.classify_item_version(claim)
+        candidate = (kind == review_classify.KIND_FORMAL or
+                     (kind == review_classify.KIND_RULING and
+                      review_classify.classify_version_space(claim) ==
+                      review_classify.KIND_FORMAL))
+        if (not candidate or claim_version == review_classify.UNKNOWN or
                 claim.get('head_sha') != head or claim.get('executor_task') != executor or
                 (pr is not None and claim.get('pr') != pr) or
-                (version is not None and claim.get('version') != version)):
+                (version is not None and claim_version != version)):
             continue
         at = claim.get('updated_at')
         if type(at) is not str:
@@ -278,7 +302,8 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
             matching.append(claim)
     if not matching:
         return None
-    latest = max(matching, key=lambda item: (item['updated_at'], item['version']))
+    latest = max(matching, key=lambda item: (
+        item['updated_at'], review_classify.classify_item_version(item)))
     if 'comment_result' in latest:
         # #2970: the claim keeps its dispatch time, so ``before`` also bounds
         # the time the text was bound to it.
@@ -288,12 +313,16 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
             return None
         text = _comment_result_text(task, latest)
     else:
-        result = latest.get('review_result') or {}
         # A Codex Reviewer stores its JSON verdict word: FIX is posted as "Verdict: FAIL"
         # and classified REVIEW_FAIL (review_dispatch), so it is a formal FAIL here too.
+        # The word is read at the stored formal place whatever the claim's kind.
+        word = review_classify.classify_held_verdict(
+            latest, 'review_result', review_classify.PLACE_STORED_FORMAL_RESULT)
         if (latest.get('state') != 'COMPLETED' or
-                result.get('verdict') not in ('FAIL', 'FIX') or
-                result.get('head') != head or result.get('task_id') != task.get('task_id')):
+                word not in (review_classify.WORD_FAIL, review_classify.WORD_FIX)):
+            return None
+        result = latest['review_result']
+        if result.get('head') != head or result.get('task_id') != task.get('task_id'):
             return None
         text = result.get('review_text')
     if excerpt is not None:
