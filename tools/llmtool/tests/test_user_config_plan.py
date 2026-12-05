@@ -1073,6 +1073,11 @@ class UserConfigPlanTests(unittest.TestCase):
         ]
         self.assertEqual(len(try_stmts), 1)
 
+        class _EnvDict(dict):
+            pass
+
+        env_for_resolved_get = _EnvDict()
+
         def _walk_without_raises(node):
             if isinstance(node, ast.Raise):
                 return
@@ -1097,7 +1102,7 @@ class UserConfigPlanTests(unittest.TestCase):
                     cur = cur.value
                 self.assertIsInstance(cur, ast.Name)
                 if cur.id == "resolved_env" and chain == ["get"]:
-                    return None
+                    return (env_for_resolved_get, "get")
                 target = getattr(user_config_plan, cur.id)
                 for part in reversed(chain[1:]):
                     target = getattr(target, part)
@@ -1116,11 +1121,17 @@ class UserConfigPlanTests(unittest.TestCase):
                             seen.add(key)
                             direct_calls.append(resolved)
 
-        self.assertGreaterEqual(len(direct_calls), 8)
+        self.assertGreaterEqual(len(direct_calls), 9)
         for target, attr in direct_calls:
-            label = f"{getattr(target, '__name__', target)}.{attr}"
+            label = f"{getattr(target, '__name__', type(target).__name__)}.{attr}"
             with self.subTest(direct_call=label):
                 before = _snapshot(self.home)
+                call_env = target if target is env_for_resolved_get else {}
+                call_home = (
+                    None
+                    if attr == "expanduser" or target is env_for_resolved_get
+                    else str(self.home)
+                )
                 with mock.patch.object(
                     target,
                     attr,
@@ -1129,8 +1140,33 @@ class UserConfigPlanTests(unittest.TestCase):
                     with self.assertRaises(UserConfigPlanError) as raised:
                         build_user_config_plan(
                             str(self.config_path),
-                            env={},
-                            home=None if attr == "expanduser" else str(self.home),
+                            env=call_env,
+                            home=call_home,
+                        )
+                self.assertEqual(raised.exception.code, PLAN_CONFIG_INVALID)
+                self.assertEqual(_snapshot(self.home), before)
+
+    def test_unrecognized_refusal_codes_convert_to_plan_config_invalid(self):
+        self._write_input_config()
+        cases = [
+            ("unknown UserConfigPlanError", UserConfigPlanError("UNRECOGNIZED")),
+            ("empty UserConfigPlanError", UserConfigPlanError("")),
+            ("unknown UserConfigDirError", UserConfigDirError("UNRECOGNIZED")),
+            ("unknown RouteError", RouteError("ROLE_MODEL_NOT_ALLOWED")),
+            ("mismatched RouteError", RouteError("TRUST_FILE_NOT_PRIVATE")),
+            ("empty RouteError", RouteError("")),
+            ("unknown TrustError", TrustError("UNRECOGNIZED")),
+            ("mismatched TrustError", TrustError(PLAN_CONFIG_INVALID)),
+        ]
+        for label, exc in cases:
+            with self.subTest(case=label):
+                before = _snapshot(self.home)
+                with mock.patch.object(
+                    user_config_plan, "_parse_input_config", side_effect=exc
+                ):
+                    with self.assertRaises(UserConfigPlanError) as raised:
+                        build_user_config_plan(
+                            str(self.config_path), env={}, home=str(self.home)
                         )
                 self.assertEqual(raised.exception.code, PLAN_CONFIG_INVALID)
                 self.assertEqual(_snapshot(self.home), before)

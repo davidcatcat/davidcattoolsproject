@@ -773,6 +773,43 @@ _PASSTHROUGH_ERRORS = (
     TrustError,
 )
 
+_ALLOWED_REFUSAL_CODES = (
+    (UserConfigPlanError, frozenset({
+        PLAN_CONFIG_INVALID,
+        WORKER_POLICY_INVALID,
+        WORKER_REPOSITORY_CONFIG_INVALID,
+        ROUTE_CONFIG_INVALID,
+        CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE,
+    })),
+    (UserConfigDirError, frozenset({
+        CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE,
+    })),
+    (RouteError, frozenset({
+        ROUTE_CONFIG_INVALID,
+    })),
+    (TrustError, frozenset({
+        "TRUST_HOME_INVALID",
+        "TRUST_UNSUPPORTED_PLATFORM",
+        "TRUST_ANCESTOR_INVALID",
+        "TRUST_DIRECTORY_NOT_PRIVATE",
+        "TRUST_INSIDE_WORKTREE",
+        "TRUST_FILE_NOT_PRIVATE",
+        "TRUST_TOO_LARGE",
+        "TRUST_CHANGED_DURING_READ",
+        "TRUST_MALFORMED",
+    })),
+)
+
+
+def _is_allowed_refusal(exc):
+    code = getattr(exc, "code", None)
+    if type(code) is not str:
+        return False
+    return any(
+        isinstance(exc, exc_type) and code in allowed_codes
+        for exc_type, allowed_codes in _ALLOWED_REFUSAL_CODES
+    )
+
 
 def build_user_config_plan(config_path, *, env=None, home=None):
     """Build a read-only plan for the per-user worker and route config files.
@@ -812,7 +849,7 @@ def build_user_config_plan(config_path, *, env=None, home=None):
             text=_render(config_dir_env, files, digest),
         )
     except _PASSTHROUGH_ERRORS as exc:
-        if type(getattr(exc, "code", None)) is str and exc.code:
+        if _is_allowed_refusal(exc):
             raise
         raise _config_invalid() from None
     except Exception:
