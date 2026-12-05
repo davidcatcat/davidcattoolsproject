@@ -269,6 +269,43 @@ class ProjectAtomicWriteTest(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"new content")
         self.assertEqual(self._entries(), ["trust.json"])
 
+    def test_only_a_failure_after_the_rename_reports_replaced(self):
+        target = self.root / "trust.json"
+        real_fsync = os.fsync
+
+        def fail_directory_sync(descriptor):
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                raise OSError("directory sync refused")
+            return real_fsync(descriptor)
+
+        with mock.patch.object(project_atomic_write.os, "fsync",
+                               side_effect=fail_directory_sync):
+            with self.assertRaises(ProjectWriteError) as caught:
+                write_project_file(target, b"new content")
+        self.assertEqual(caught.exception.code, "PROJECT_WRITE_FAILED")
+        self.assertIs(caught.exception.replaced, True)
+        self.assertEqual(target.read_bytes(), b"new content")
+
+        def fail_replace(source, destination):
+            raise OSError("replace refused")
+
+        with mock.patch.object(project_atomic_write.os, "replace",
+                               side_effect=fail_replace):
+            with self.assertRaises(ProjectWriteError) as caught:
+                write_project_file(target, b"newer content")
+        self.assertEqual(caught.exception.code, "PROJECT_WRITE_FAILED")
+        self.assertIs(caught.exception.replaced, False)
+        self.assertEqual(target.read_bytes(), b"new content")
+        self.assertEqual(self._entries(), ["trust.json"])
+
+    def test_directory_errors_and_plain_construction_report_not_replaced(self):
+        self.assertIs(ProjectWriteError("PROJECT_WRITE_FAILED").replaced, False)
+        existing = self.root / "project"
+        existing.mkdir(mode=0o700)
+        with self.assertRaises(ProjectWriteError) as caught:
+            create_project_directory(existing)
+        self.assertIs(caught.exception.replaced, False)
+
     def test_missing_destination_directory_is_not_created(self):
         target = self.root / "missing" / "trust.json"
 

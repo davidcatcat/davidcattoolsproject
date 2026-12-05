@@ -131,6 +131,20 @@ Proposed:
 - An unreferenced `projects/<key>/` directory is an orphan. llmtool neither
   adopts nor deletes it. The user removes it manually; while a valid
   registry exists, choosing another key is also possible.
+- A registration or migration write has exactly three results, which the
+  caller can tell apart:
+  1. **Refused** before `registry.json` is replaced: a refusal code from
+     section 6, nothing committed; at most the orphan above or a temporary
+     file remains.
+  2. **Registered**: `registry.json` replaced and its directory synced.
+  3. **Registered, durability UNKNOWN**: `registry.json` replaced but the
+     directory sync not confirmed. This is a result, not a refusal and not
+     a section 6 code. Nothing is replayed, rolled back or deleted after it.
+- These rules protect against mistakes, races between llmtool writers and
+  interruption. They do not protect against another program running as the
+  same user, which can change these files directly; this is the residual
+  risk stated in section 11 (first row) of the
+  [legacy trust.json design](./a13-trust-json-design-369.md), and it applies to the registry and project files unchanged.
 
 ### 2.4 Registration
 
@@ -447,6 +461,13 @@ the new action; **P** is a proposed new name. A refusal reports the code
 only, without paths or values, commits nothing and has no fallback to
 another project, the legacy file or built-in values. An interrupted write
 may leave only the orphan or temporary file of section 2.3.
+
+A registration or migration write ends in one of the three results of
+section 2.3: refused (a code below, before `registry.json` is replaced),
+registered, or registered with durability UNKNOWN (`registry.json` replaced,
+directory sync not confirmed). Only the first is a refusal; the third has no
+code in this section and is never answered by a replay, rollback or
+deletion.
 
 ### 6.1 Key and registry
 
