@@ -265,6 +265,66 @@ def _check_provider_probe():
     )
 
 
+def _check_project_registry():
+    """Validate the A13.1 project registry and per-project trust files read-only."""
+    from . import project_cli, project_files_read, project_listing
+    from .project_key import ProjectKeyError
+    from .trust import TrustError
+
+    home = Path.home()
+    try:
+        registry_read = project_files_read.read_registry(home)
+        if registry_read is None:
+            if project_files_read.projects_directory_has_entries(home):
+                return _component(
+                    'project_registry',
+                    project_cli.PROJECT_REGISTRY_MISSING,
+                    'FAIL',
+                )
+            return _component(
+                'project_registry',
+                'PROJECT_REGISTRY_ABSENT',
+                'SKIPPED',
+            )
+        registry = registry_read.document
+        trust_files = {}
+        read_errors = {}
+        for key in registry['projects']:
+            try:
+                result = project_files_read.read_project_trust(home, key)
+            except (TrustError, ProjectKeyError) as exc:
+                if exc.code == project_listing.TRUST_MALFORMED:
+                    trust_files[key] = project_cli._MALFORMED_SENTINEL
+                elif exc.code == project_listing.TRUST_TOO_LARGE:
+                    trust_files[key] = project_cli._TOO_LARGE_SENTINEL
+                else:
+                    read_errors[key] = exc.code
+            else:
+                if result is not None:
+                    trust_files[key] = result.raw
+        rows = project_listing.list_projects(registry, trust_files)
+    except (TrustError, ProjectKeyError) as exc:
+        return _component('project_registry', exc.code, 'FAIL')
+
+    projects = {
+        row.key: read_errors.get(row.key, row.status)
+        for row in rows
+    }
+    if all(status == project_listing.OK for status in projects.values()):
+        return _component(
+            'project_registry',
+            'PROJECT_REGISTRY_OK',
+            'PASS',
+            {'projects': projects},
+        )
+    return _component(
+        'project_registry',
+        'PROJECT_REGISTRY_PROJECTS_INVALID',
+        'FAIL',
+        {'projects': projects},
+    )
+
+
 def collect_doctor_components():
     """Collect read-only readiness checks for all doctor components."""
     return [
@@ -276,6 +336,7 @@ def collect_doctor_components():
         _check_developer_routes(),
         _check_dispatch_policy(),
         _check_provider_probe(),
+        _check_project_registry(),
     ]
 
 

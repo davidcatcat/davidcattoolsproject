@@ -245,6 +245,7 @@ class DoctorComponentsTests(unittest.TestCase):
             doctor._component('developer_routes', 'DEVELOPER_ROUTES_OK', 'PASS'),
             doctor._component('dispatch_policy', 'DISPATCH_POLICY_OK', 'PASS'),
             doctor._check_provider_probe(),
+            doctor._component('project_registry', 'PROJECT_REGISTRY_ABSENT', 'SKIPPED'),
         ]
         with ExitStack() as stack:
             for target in ('llmtool.cli.create_client', 'llmtool.providers.create_client',
@@ -262,11 +263,12 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertTrue(payload['offline_only'])
         self.assertEqual(payload['overall'], 'ready')
         self.assertFalse(payload['degraded'])
-        self.assertEqual(payload['summary'], {'pass': 6, 'fail': 0, 'not_run': 1, 'skipped': 1})
+        self.assertEqual(payload['summary'], {'pass': 6, 'fail': 0, 'not_run': 1, 'skipped': 2})
         by_name = {item['name']: item for item in payload['components']}
         self.assertEqual(set(by_name), {
             'runtime', 'install_mode', 'git', 'gh',
             'agent_clis', 'developer_routes', 'dispatch_policy', 'provider_probe',
+            'project_registry',
         })
         self.assertEqual(by_name['provider_probe']['status'], 'NOT_RUN')
         self.assertEqual(by_name['provider_probe']['code'], 'PROVIDER_PROBE_NOT_RUN')
@@ -298,6 +300,7 @@ class DoctorComponentsTests(unittest.TestCase):
             doctor._component('developer_routes', 'DEVELOPER_ROUTES_OK', 'PASS'),
             doctor._component('dispatch_policy', 'DISPATCH_POLICY_OK', 'PASS'),
             doctor._check_provider_probe(),
+            doctor._component('project_registry', 'PROJECT_REGISTRY_ABSENT', 'SKIPPED'),
         ]
         with patch('llmtool.doctor.collect_doctor_components', return_value=fake_components):
             status, out, err = self.invoke(('doctor', '--json'))
@@ -307,7 +310,7 @@ class DoctorComponentsTests(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(payload['overall'], 'not-ready')
         self.assertFalse(payload['degraded'])
-        self.assertEqual(payload['summary'], {'pass': 6, 'fail': 1, 'not_run': 1, 'skipped': 1})
+        self.assertEqual(payload['summary'], {'pass': 6, 'fail': 1, 'not_run': 1, 'skipped': 2})
         by_name = {item['name']: item for item in payload['components']}
         self.assertEqual(by_name['config'], {'name': 'config', 'code': 'CONFIG_INVALID', 'status': 'FAIL'})
         self.assertNotIn('malformed', out + err)
@@ -327,6 +330,7 @@ class DoctorComponentsTests(unittest.TestCase):
             doctor._component('developer_routes', 'DEVELOPER_ROUTES_OK', 'PASS'),
             doctor._component('dispatch_policy', 'DISPATCH_POLICY_OK', 'PASS'),
             doctor._check_provider_probe(),
+            doctor._component('project_registry', 'PROJECT_REGISTRY_ABSENT', 'SKIPPED'),
         ]
         with patch('llmtool.doctor.shutil.which', return_value='/usr/bin/codex'), \
                 patch('llmtool.doctor.collect_doctor_components', return_value=fake_components), \
@@ -336,7 +340,7 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertEqual((status, err), (1, ''))
         payload = json.loads(out)
         self.assertEqual(payload['overall'], 'not-ready')
-        self.assertEqual(payload['summary'], {'pass': 6, 'fail': 1, 'not_run': 1, 'skipped': 1})
+        self.assertEqual(payload['summary'], {'pass': 6, 'fail': 1, 'not_run': 1, 'skipped': 2})
         by_name = {item['name']: item for item in payload['components']}
         self.assertEqual(by_name['diagnostics_store'],
                          {'name': 'diagnostics_store', 'code': 'STORE_UNSAFE', 'status': 'FAIL'})
@@ -350,7 +354,7 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertEqual((both_status, both_err), (1, ''))
         both_payload = json.loads(both_out)
         self.assertEqual(both_payload['overall'], 'not-ready')
-        self.assertEqual(both_payload['summary'], {'pass': 6, 'fail': 2, 'not_run': 1, 'skipped': 1})
+        self.assertEqual(both_payload['summary'], {'pass': 6, 'fail': 2, 'not_run': 1, 'skipped': 2})
         both_by_name = {item['name']: item for item in both_payload['components']}
         self.assertEqual(both_by_name['config'],
                          {'name': 'config', 'code': 'CONFIG_INVALID', 'status': 'FAIL'})
