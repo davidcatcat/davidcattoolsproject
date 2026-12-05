@@ -1233,15 +1233,17 @@ def _parse_codex_review(raw, *, task_id, run_id, contract_digest, head, version=
 def _review_return(claim, result):
     """Return a Codex verdict with review text screened at the CLI boundary.
 
-    #2680: the claim kind and the verdict word come from review_classify, read
-    as the claim's stored result. A claim of unknown kind, a result that is not
-    a dict, or a word not listed for the place gives no verdict built from it:
-    the return is BLOCKED with REVIEW_VERDICT_UNKNOWN and carries no text.
+    #2680: the claim kind, version and verdict word come from review_classify,
+    the word read as the claim's stored result. A claim of unknown kind, a
+    version review_classify does not return, a result that is not a dict, or a
+    word not listed for the place gives no verdict built from it: the return is
+    BLOCKED with REVIEW_VERDICT_UNKNOWN and carries no text.
     """
     output = dict(claim)
     output.pop('review_result', None)
     word = review_classify.classify_stored_verdict(dict(claim, review_result=result))
-    if not review_classify.is_known(word):
+    version = review_classify.classify_item_version(claim)
+    if not review_classify.is_known(word) or version == review_classify.UNKNOWN:
         output['verdict'] = review_classify.WORD_BLOCKED
         output['review_dispatch_code'] = 'REVIEW_VERDICT_UNKNOWN'
         return output
@@ -2780,9 +2782,10 @@ def _replays_bound_verdict(record, executor_task, pr_number, head, version):
     #2680: the claim kind and version come from review_classify. Only a
     formal or security claim counts; a claim review_classify answers unknown
     for is skipped by itself and does not change the answer built from the
-    other claims. As before, any bound ``review_result`` counts: the reader
-    makes no verdict-word decision, because a replay returns the stored word
-    through ``_review_return``, which classifies it.
+    other claims. The stored ``review_result`` counts only when
+    review_classify recognises its verdict word (``classify_stored_verdict``);
+    a result that is not a dict or holds an unlisted word is skipped by itself,
+    like an unknown claim, so it never counts as a replay.
     """
     claims = record.get('review_dispatch_claim')
     claims = [claims] if type(claims) is dict else claims
@@ -2795,8 +2798,9 @@ def _replays_bound_verdict(record, executor_task, pr_number, head, version):
         claim_version = review_classify.classify_item_version(claim)
         if claim_version == review_classify.UNKNOWN:
             continue
+        if not review_classify.is_known(review_classify.classify_stored_verdict(claim)):
+            continue
         if (claim.get('state') == 'COMPLETED' and
-                claim.get('review_result') is not None and
                 (claim.get('executor_task'), claim.get('pr'), claim.get('head_sha'),
                  claim_version) == (executor_task, pr_number, head, version)):
             return True
