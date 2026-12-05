@@ -1,12 +1,13 @@
-"""#2680 P1-4l: three review_repair readers take kind and version from review_classify.
+"""#2680 P1-4l / #2680 failed-event: review_repair readers take kind, version and outcome from review_classify.
 
 The readers are ``review_repair._no_code_finding`` (the no-code-finding
-reader), ``review_repair._claim_bound_packet`` (the claim-bound-packet reader)
-and ``review_repair._stale_retry_head_claim`` (the stale-retry-head-claim
-reader). For a claim review_classify recognises each behaves as before; a
-claim it answers ``unknown`` for builds no result and is skipped by itself, so
-it does not change the result built from other, recognised claims (review
-finding F1 of PR #3556).
+reader), ``review_repair._claim_bound_packet`` (the claim-bound-packet reader),
+``review_repair._stale_retry_head_claim`` (the stale-retry-head-claim reader)
+and ``review_repair._failed_event`` (the failed-review-event reader). For a
+claim review_classify recognises each behaves as before; a claim it answers
+``unknown`` for builds no result and is skipped by itself, so it does not
+change the result built from other, recognised claims (review finding F1 of PR
+#3556).
 
 No test here holds a credential-shaped string: the values are synthetic claim
 shapes, review versions and finding lines only. Nothing runs a subprocess or
@@ -330,10 +331,144 @@ class ClaimBoundPacketTest(unittest.TestCase):
                 reader.assert_called_once()
 
 
+# --------------------------------------------------------------- _failed_event
+
+TASK_ID = 'a' * 32
+RUN_ID = 'b' * 32
+CONTRACT = 'd' * 64
+EVENT_ID = 'e' * 32
+
+
+def _event_claim(**changes):
+    claim = {'executor_task': 'd6', 'pr': 7, 'head_sha': HEAD, 'version': 1,
+             'state': 'COMPLETED'}
+    claim.update(changes)
+    return claim
+
+
+def _fail_comment(version=1, status='FAIL', comment_id=9):
+    marker = 'FIX' if status == 'FAIL' else status
+    lines = [
+        f'<!-- activity: type=review_verdict actor=Claude target=PM status={marker} -->',
+        f'Verdict: {status} | Version: v{version} | HEAD: {HEAD}',
+    ]
+    if status == 'PASS':
+        lines.append('FORMAL SECURITY/FUNCTIONAL/QA ACCEPT')
+        lines.append(
+            f'LLMTOOL-REVIEW-BINDING v1 task={TASK_ID} run={RUN_ID} '
+            f'contract={CONTRACT} head={HEAD}')
+    else:
+        lines.append(FINDING)
+    return {'id': comment_id, 'body': '\n'.join(lines) + '\n',
+            'created_at': '2026-10-27T01:00:00Z',
+            'updated_at': '2026-10-27T01:00:00Z'}
+
+
+class FailedEventTest(unittest.TestCase):
+    def _task(self, claims):
+        return {
+            'task_id': TASK_ID,
+            'run_id': RUN_ID,
+            'task_binding': {'contract_digest': CONTRACT},
+            'developer': {'provider_profile': 'agy', 'model': 'gemini-test'},
+            'review_dispatch_claim': claims,
+            'completion_events': [{
+                'event_id': EVENT_ID, 'source': 'REVIEWER', 'state': 'PENDING',
+                'source_sha': HEAD, 'session_id': 'review-' + EVENT_ID,
+                'received_at': '2026-10-27T01:01:00Z',
+            }],
+        }
+
+    def _call(self, claims, comments=None, version=None):
+        if comments is None:
+            comments = [_fail_comment()]
+        return review_repair._failed_event(
+            self._task(claims), executor_task='d6', pr_number=7,
+            github_get=lambda _path: comments, version=version)
+
+    def _refused_code(self, claims, comments=None, version=None):
+        with self.assertRaises(LLMToolError) as caught:
+            self._call(claims, comments=comments, version=version)
+        return caught.exception.review_repair_code
+
+    def test_recognised_formal_claims_behave_as_before(self):
+        for name, claims, comments, version, expected_ver in (
+            ('unkinded v1', [_event_claim()], [_fail_comment(1)], None, 1),
+            ('formal key v1', [_event_claim(review_kind='formal')], [_fail_comment(1)], None, 1),
+            ('formal key v95', [_event_claim(review_kind='formal', version=95)],
+             [_fail_comment(95)], None, 95),
+            ('single dict field', _event_claim(), [_fail_comment(1)], None, 1),
+            ('explicit version', [_event_claim(version=1), _event_claim(version=2)],
+             [_fail_comment(1), _fail_comment(2, comment_id=10)], 1, 1),
+        ):
+            with self.subTest(name):
+                packet, event = self._call(claims, comments=comments, version=version)
+                self.assertEqual(packet['version'], expected_ver)
+                self.assertEqual(packet['failed_head'], HEAD)
+                self.assertEqual(event['event_id'], EVENT_ID)
+
+    def test_non_fail_outcome_refuses(self):
+        self.assertEqual(
+            self._refused_code([_event_claim()], comments=[_fail_comment(1, status='PASS')]),
+            'REVIEW_FAIL_EVENT_MISSING')
+
+    def test_security_and_ruling_claims_are_never_taken_as_formal(self):
+        # Old result: a security claim had no purpose key so it was taken as
+        # formal; a ruling claim was skipped by 'purpose' not in item. New:
+        # neither is ever taken as a formal failed review.
+        security = _event_claim(review_kind='security', version=95)
+        ruling = _ruling(executor_task='d6')
+        for name, claim, comments in (
+            ('security', security, [_fail_comment(95)]),
+            ('ruling', ruling, [_fail_comment(1)]),
+        ):
+            with self.subTest(name):
+                self.assertEqual(
+                    self._refused_code([claim], comments=comments),
+                    'REVIEW_FAIL_EVENT_MISSING')
+
+    def test_unknown_claim_builds_no_result(self):
+        # Old result: unkinded v95 and review_kind 'other' were taken as
+        # formal. New: every unknown claim is skipped and refuses missing.
+        for name, claim in _unknown_claims(executor_task='d6', pr=7, head_sha=HEAD,
+                                           state='COMPLETED'):
+            with self.subTest(name):
+                ver = claim['version'] if type(claim.get('version')) is int and claim['version'] > 0 else 1
+                self.assertEqual(
+                    self._refused_code([claim], comments=[_fail_comment(ver)]),
+                    'REVIEW_FAIL_EVENT_MISSING')
+
+    def test_unknown_or_non_formal_claim_does_not_affect_recognised_formal_claim(self):
+        formal = _event_claim(version=1)
+        others = list(_unknown_claims(executor_task='d6', pr=7, head_sha=HEAD,
+                                      state='COMPLETED'))
+        others.append(('security v95', _event_claim(review_kind='security', version=95)))
+        others.append(('ruling v1', _ruling(executor_task='d6')))
+        for name, other in others:
+            for claims in ([other, formal], [formal, other]):
+                with self.subTest(name, first=claims[0] is other):
+                    packet, _event = self._call(claims, comments=[_fail_comment(1)])
+                    self.assertEqual(packet['version'], 1)
+                    self.assertEqual(packet['verdict_comment_id'], 9)
+
+    def test_dict_subclass_claim_gives_plain_dict_result(self):
+        # Old result: type(item) is dict skipped every dict subclass claim
+        # (refused REVIEW_FAIL_EVENT_MISSING). New: no shape check of its own,
+        # so it gives the result review_classify gives for the plain dict.
+        packet, _event = self._call([_DictSubclass(_event_claim())])
+        self.assertEqual(packet['version'], 1)
+        self.assertEqual(packet['failed_head'], HEAD)
+        self.assertEqual(
+            self._refused_code([_DictSubclass(_event_claim(review_kind='security', version=95))],
+                               comments=[_fail_comment(95)]),
+            'REVIEW_FAIL_EVENT_MISSING')
+
+
 # ------------------------------------------------------------------- the guard
 
 class GuardTest(unittest.TestCase):
-    READERS = ('_claim_bound_packet', '_no_code_finding', '_stale_retry_head_claim')
+    READERS = ('_claim_bound_packet', '_failed_event', '_no_code_finding',
+               '_stale_retry_head_claim')
 
     def test_the_three_readers_read_no_kind_version_or_word_directly(self):
         path = Path(review_repair.__file__)

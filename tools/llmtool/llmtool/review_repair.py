@@ -574,6 +574,12 @@ def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=Non
 
     #2971: version names the review version whose own packet is wanted (the
     verdict an undelegated repair claim is bound to). None keeps the newest.
+
+    #2680: claim kind and version, and the comment outcome, come from
+    review_classify. Only a ``formal`` claim with a version review_classify
+    returns matches; ``security``, ``ruling`` and ``unknown`` claims are
+    skipped by themselves without stopping a separate recognised formal claim
+    on the same head.
     """
     claims = task.get('review_dispatch_claim')
     claims = [claims] if type(claims) is dict else claims
@@ -585,21 +591,24 @@ def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=Non
         if (type(event) is not dict or event.get('source') != 'REVIEWER' or
                 event.get('state') != 'PENDING'):
             continue
-        matching_claims = [item for item in claims if type(item) is dict and
-                           'purpose' not in item and
-                           item.get('executor_task') == executor_task and
-                           item.get('pr') == pr_number and
-                           item.get('head_sha') == event.get('source_sha') and
-                           type(item.get('version')) is int and
-                           1 <= item['version'] <= 9999 and
-                           (version is None or item['version'] == version) and
-                           event.get('session_id') == 'review-' + event.get('event_id')]
+        matching_claims = []
+        for item in claims:
+            claim_kind = review_classify.classify_item_kind(item)
+            claim_version = review_classify.classify_item_version(item)
+            if (claim_kind == review_classify.KIND_FORMAL and
+                    claim_version != review_classify.UNKNOWN and
+                    item.get('executor_task') == executor_task and
+                    item.get('pr') == pr_number and
+                    item.get('head_sha') == event.get('source_sha') and
+                    (version is None or claim_version == version) and
+                    event.get('session_id') == 'review-' + event.get('event_id')):
+                matching_claims.append((claim_version, item))
         if matching_claims:
-            claim = max(matching_claims, key=lambda item: item['version'])
-            candidates.append((event.get('received_at', ''), event, claim))
+            claim_version, claim = max(matching_claims, key=lambda pair: pair[0])
+            candidates.append((event.get('received_at', ''), event, claim_version, claim))
     if not candidates:
         _refuse('REVIEW_FAIL_EVENT_MISSING')
-    _, event, claim = max(candidates, key=lambda row: row[0])
+    _, event, claim_version, claim = max(candidates, key=lambda row: row[0])
     get = task_completion._github_get if github_get is None else github_get
     comments = get(f'issues/{pr_number}/comments?per_page=100')
     if type(comments) is not list or len(comments) >= 100:
@@ -609,24 +618,27 @@ def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=Non
         if type(comment) is not dict:
             _refuse('REVIEW_RESULT_COMMENTS_INVALID')
         if review_result.is_verdict_too_long(
-                comment, head=claim['head_sha'], version=claim['version']):
+                comment, head=claim['head_sha'], version=claim_version):
             _refuse('REVIEW_VERDICT_TOO_LONG')
         verdict = review_result._comment_verdict(
-            comment, head=claim['head_sha'], version=claim['version'], task=task)
+            comment, head=claim['head_sha'], version=claim_version, task=task)
         if verdict is not None:
             verdicts.append((verdict, comment))
     if not verdicts:
         _refuse('REVIEW_FAIL_EVENT_MISSING')
     (updated, comment_id, outcome, findings_count), comment = max(
         verdicts, key=lambda pair: pair[0][:2])
-    if (event.get('source_sha') != claim['head_sha'] or outcome != 'REVIEW_FAIL' or
+    outcome_word = review_classify.classify_verdict_word(
+        outcome, review_classify.PLACE_EVENT_OUTCOME)
+    if (event.get('source_sha') != claim['head_sha'] or
+            outcome_word != review_classify.WORD_FAIL or
             comment_id is None):
         _refuse('REVIEW_FAIL_EVENT_MISSING')
     body = comment.get('body', '')
     excerpt = body[:MAX_EXCERPT_CHARS]
     packet = {
         'task': task['task_id'], 'pr': pr_number, 'executor_task': executor_task,
-        'failed_head': claim['head_sha'], 'version': claim['version'],
+        'failed_head': claim['head_sha'], 'version': claim_version,
         'verdict_comment_id': comment_id, 'findings_count': findings_count,
         'reviewer_text_excerpt_untrusted_data': excerpt,
     }
