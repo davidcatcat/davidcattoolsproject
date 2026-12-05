@@ -16,6 +16,66 @@ from .diagnostics_store import persistence_supported
 from .errors import LLMToolError
 
 COMPONENT_STATUSES = frozenset(('PASS', 'FAIL', 'NOT_RUN', 'SKIPPED'))
+COMPONENT_REQUIREDNESS = frozenset(('required', 'optional'))
+_COMPONENT_REQUIREDNESS = {
+    'runtime': 'required',
+    'platform': 'required',
+    'install_mode': 'required',
+    'git': 'required',
+    'gh': 'optional',
+    'agent_clis': 'required',
+    'developer_routes': 'required',
+    'dispatch_policy': 'required',
+    'provider_probe': 'optional',
+    'project_registry': 'optional',
+    'config': 'required',
+    'diagnostics_store': 'required',
+}
+_COMPONENT_REMEDIATIONS = {
+    ('runtime', 'RUNTIME_PYTHON_UNSUPPORTED'): 'Upgrade to Python 3.9 or newer.',
+    ('runtime', 'RUNTIME_PYYAML_MISSING'): 'Install PyYAML in the active Python environment.',
+    ('platform', 'PLATFORM_UNSUPPORTED'): 'Run llmtool on a targeted operating system (macOS or Linux).',
+    ('install_mode', 'LLMTOOL_ARTIFACT_METADATA_MISSING'): (
+        'Run from a git checkout or install a package with valid install-metadata.json.'
+    ),
+    ('install_mode', 'LLMTOOL_ARTIFACT_METADATA_INVALID'): (
+        'Fix or regenerate install-metadata.json with valid JSON and schema.'
+    ),
+    ('install_mode', 'LLMTOOL_ARTIFACT_METADATA_CONFLICT'): (
+        'Remove conflicting install-metadata.json from the source checkout or reinstall cleanly.'
+    ),
+    ('git', 'GIT_MISSING'): 'Install git and ensure it is available on PATH.',
+    ('gh', 'GH_CLI_MISSING'): 'Install GitHub CLI (gh) if GitHub operations are needed.',
+    ('gh', 'GH_AUTH_UNAUTHENTICATED'): 'Authenticate GitHub CLI using gh auth login.',
+    ('gh', 'GH_AUTH_TIMEOUT'): 'Check GitHub CLI responsiveness and re-authenticate with gh auth login if needed.',
+    ('gh', 'GH_AUTH_ERROR'): 'Verify GitHub CLI installation and permissions on PATH.',
+    ('agent_clis', 'AGENT_CLIS_NONE_AVAILABLE'): (
+        'Install at least one supported agent CLI (claude, codex, agy, or opencode) on PATH.'
+    ),
+    ('developer_routes', 'ROUTE_CONFIG_INVALID'): 'Fix the repository developer route configuration file.',
+    ('developer_routes', 'DEVELOPER_ROUTES_INVALID'): 'Check and repair the developer route configuration.',
+    ('dispatch_policy', 'WORKER_POLICY_MISSING'): 'Restore the repository worker-dispatch.json policy file.',
+    ('dispatch_policy', 'WORKER_POLICY_INVALID'): 'Fix schema or field errors in worker-dispatch.json.',
+    ('dispatch_policy', 'WORKER_POLICY_ENTRY_MISSING'): 'Add the missing worker entries to worker-dispatch.json.',
+    ('dispatch_policy', 'WORKER_POLICY_AMBIGUOUS'): 'Resolve ambiguous worker-dispatch.json policy locations.',
+    ('dispatch_policy', 'WORKER_POLICY_CHANGED'): 'Reload or reconcile the modified worker-dispatch.json policy.',
+    ('dispatch_policy', 'WORKER_REPOSITORY_CONFIG_INVALID'): 'Fix the repository dispatch configuration.',
+    ('provider_probe', 'PROVIDER_PROBE_NOT_RUN'): (
+        'Offline check only; verify provider connectivity explicitly when needed.'
+    ),
+    ('project_registry', 'PROJECT_REGISTRY_ABSENT'): 'Register a project if project-scoped operations are needed.',
+    ('project_registry', 'PROJECT_REGISTRY_MISSING'): 'Repair or recreate the missing project registry file.',
+    ('project_registry', 'PROJECT_REGISTRY_PROJECTS_INVALID'): 'Fix or re-register invalid project trust files.',
+    ('config', 'CONFIG_INVALID'): 'Fix the llmtool configuration file syntax and required fields.',
+    ('diagnostics_store', 'STORE_UNSAFE'): 'Fix diagnostics store directory permissions or ownership.',
+    ('diagnostics_store', 'STORE_UNAVAILABLE'): 'Ensure the diagnostics store directory is accessible and valid.',
+}
+_COMPONENT_DEFAULT_REMEDIATIONS = {
+    'install_mode': 'Verify source checkout or installed package metadata.',
+    'dispatch_policy': 'Check worker-dispatch.json and repository configuration.',
+    'project_registry': 'Check project registry and trust file permissions, JSON syntax, and schema.',
+    'diagnostics_store': 'Check diagnostics store accessibility and permissions.',
+}
 _AGENT_CLI_NAMES = ('claude', 'codex', 'agy', 'opencode')
 _GH_AUTH_TIMEOUT_SECONDS = 10
 
@@ -78,11 +138,32 @@ def doctor_output():
     return '\n'.join(lines) + '\n', degraded, overall
 
 
-def _component(name, code, status, details=None):
+def _component(name, code, status, details=None, requiredness=None, remediation=None):
     """Build one validated component readiness entry."""
     if status not in COMPONENT_STATUSES:
         raise ValueError(f'invalid component status: {status}')
-    entry = {'name': name, 'code': code, 'status': status}
+    if requiredness is None:
+        requiredness = _COMPONENT_REQUIREDNESS.get(name)
+    if requiredness not in COMPONENT_REQUIREDNESS:
+        raise ValueError(f'invalid component requiredness: {requiredness}')
+    if remediation is None:
+        if status == 'PASS':
+            remediation = ''
+        else:
+            remediation = _COMPONENT_REMEDIATIONS.get(
+                (name, code),
+                _COMPONENT_DEFAULT_REMEDIATIONS.get(
+                    name,
+                    f'Resolve {name} issue ({code}).',
+                ),
+            )
+    entry = {
+        'name': name,
+        'code': code,
+        'status': status,
+        'requiredness': requiredness,
+        'remediation': remediation,
+    }
     if details is not None:
         entry['details'] = details
     return entry

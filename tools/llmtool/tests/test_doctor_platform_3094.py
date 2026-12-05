@@ -26,6 +26,8 @@ class DoctorPlatformComponentTests(unittest.TestCase):
             'name': 'platform',
             'code': 'PLATFORM_TARGETED',
             'status': 'PASS',
+            'requiredness': 'required',
+            'remediation': '',
             'details': {'os_family': family, 'architecture': machine},
         })
         serialized = json.dumps(result)
@@ -84,6 +86,8 @@ class DoctorPlatformComponentTests(unittest.TestCase):
             'name': 'platform',
             'code': 'PLATFORM_UNSUPPORTED',
             'status': 'FAIL',
+            'requiredness': 'required',
+            'remediation': 'Run llmtool on a targeted operating system (macOS or Linux).',
             'details': {'os_family': 'Windows', 'architecture': 'AMD64'},
         })
         self.assertNotIn('verified', json.dumps(result))
@@ -94,6 +98,8 @@ class DoctorPlatformComponentTests(unittest.TestCase):
             'name': 'platform',
             'code': 'PLATFORM_TARGETED',
             'status': 'PASS',
+            'requiredness': 'required',
+            'remediation': '',
             'details': {'os_family': 'macOS', 'architecture': 'arm64'},
         }
         text, degraded, overall, any_fail, store_error = self.json_report('darwin', 'arm64')
@@ -112,6 +118,8 @@ class DoctorPlatformComponentTests(unittest.TestCase):
             'name': 'platform',
             'code': 'PLATFORM_UNSUPPORTED',
             'status': 'FAIL',
+            'requiredness': 'required',
+            'remediation': 'Run llmtool on a targeted operating system (macOS or Linux).',
             'details': {'os_family': 'Windows', 'architecture': 'AMD64'},
         }
         text, degraded, overall, any_fail, store_error = self.json_report('win32', 'AMD64')
