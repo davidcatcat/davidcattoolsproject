@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
@@ -186,7 +187,7 @@ class UserConfigPlanTests(unittest.TestCase):
         path.chmod(0o600)
         return raw
 
-    def test_plan_writes_nothing_and_uses_no_subprocess(self):
+    def test_plan_writes_nothing_and_uses_no_subprocess_or_network(self):
         self._write_input_config()
         cfg_dir = self._ensure_config_dir()
         lock_file = cfg_dir / ".lock"
@@ -194,16 +195,37 @@ class UserConfigPlanTests(unittest.TestCase):
         lock_file.chmod(0o600)
 
         before = _snapshot(self.home)
-        with mock.patch.object(
-            subprocess, "run", side_effect=AssertionError("subprocess used")
-        ), mock.patch.object(
-            subprocess, "Popen", side_effect=AssertionError("subprocess used")
+        with (
+            mock.patch.object(
+                subprocess, "run", side_effect=AssertionError("subprocess used")
+            ) as mock_run,
+            mock.patch.object(
+                subprocess, "Popen", side_effect=AssertionError("subprocess used")
+            ) as mock_popen,
+            mock.patch.object(
+                socket, "socket", side_effect=AssertionError("network used")
+            ) as mock_socket,
+            mock.patch.object(
+                socket,
+                "create_connection",
+                side_effect=AssertionError("network used"),
+            ) as mock_create_connection,
+            mock.patch.object(
+                socket,
+                "getaddrinfo",
+                side_effect=AssertionError("network used"),
+            ) as mock_getaddrinfo,
         ):
             plan = build_user_config_plan(
                 str(self.config_path), env={}, home=str(self.home)
             )
         after = _snapshot(self.home)
 
+        mock_run.assert_not_called()
+        mock_popen.assert_not_called()
+        mock_socket.assert_not_called()
+        mock_create_connection.assert_not_called()
+        mock_getaddrinfo.assert_not_called()
         self.assertEqual(before, after)
         self.assertEqual(
             [item.name for item in plan.files],
