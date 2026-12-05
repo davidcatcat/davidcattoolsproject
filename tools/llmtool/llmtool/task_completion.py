@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 from . import ci_profile
 from . import github_identity
 from . import repair_policy
+from . import review_classify as _rc
 from . import source_freshness
 from . import test_profile
 from . import trust
@@ -936,12 +937,6 @@ def collect_executor_worktree_result(*, task_id, expected_common_dir, expected_r
     }
 
 
-
-
-
-
-
-
 def _docs_only_ci(paths):
     """Classify the exact D6 result paths using Linux CI's `classify` step."""
     # Keep this aligned with the classify step in .github/workflows/llmtool-linux-ci.yml.
@@ -967,9 +962,6 @@ def _docs_only_ci(paths):
             continue
         return False
     return True
-
-
-
 
 
 def _local_test_timeouts():
@@ -1287,9 +1279,6 @@ def _trusted_ci_runner(job, *, mode, runner_names, runner_labels):
     return False
 
 
-
-
-
 def _not_run_checks(docs_only):
     """Display-only NOT_RUN names: ci_trust not_run_checks, plus skipped code checks."""
     ci_trust = _ci_trust()
@@ -1356,18 +1345,14 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
     reviewer_login = reviewer.github_login
     binding_line = _review_binding_line(task_id, run_id, contract_digest, result_sha)
     review = None if reviewer_login is None else latest.get(reviewer_login.casefold(), (None, None))[1]
-    # GitHub refuses APPROVE from a PR's own author, and every agent here posts
-    # as the same account. The Reviewer therefore publishes its exact-HEAD
-    # verdict as a PR conversation comment; its latest bound one is its
-    # current disposition unless a newer PR review supersedes it. A later
-    # verdict that names this HEAD without the binding line still supersedes
-    # an earlier acceptance and then fails the binding gate.
-    # Limitation: under one OS user and one shared GitHub account, nothing
-    # binds a comment (or a PR review) to the Reviewer Session; any agent
-    # with that account could post a bound ACCEPT. This gate is process
-    # discipline, not adversarial independence, like the D6 registry itself.
-    # The control that remains is the D6 Reviewer record (distinct agent,
-    # Session and native Session, worktree at this HEAD) checked below.
+    # GitHub refuses APPROVE from a PR's own author and all agents post as one
+    # account, so the Reviewer posts its exact-HEAD verdict as a PR comment;
+    # its latest bound one is its disposition unless a newer PR review
+    # supersedes it. A later verdict naming this HEAD without the binding line
+    # still supersedes an earlier acceptance, then fails the binding gate.
+    # Limitation: one OS user and one GitHub account bind no comment or review
+    # to the Reviewer Session (any agent could post a bound ACCEPT); this is
+    # process discipline. The D6 Reviewer record checked below remains.
     comments = _github_get(f'issues/{pr_number}/comments?per_page=100')
     if type(comments) is not list or len(comments) >= 100 or any(
             type(comment) is not dict for comment in comments):
@@ -1400,9 +1385,14 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
         # HEAD, but only the verbatim standard lines can be the standard form.
         marker = _VERDICT_MARKER.fullmatch(raw_lines[0])
         status = None if len(raw_lines) < 2 else _VERDICT_STATUS.fullmatch(raw_lines[1])
-        standard = (marker is not None and status is not None and
-                    status.group(1) == marker.group(2) and status.group(2) == result_sha)
-        if standard and marker.group(2) == 'PASS':
+        # #2680: verdict words are classified by review_classify only.
+        word = None if status is None else _rc.classify_verdict_word(
+            status.group(1), _rc.PLACE_STATUS_LINE_COMPLETION)
+        standard = (marker is not None and _rc.is_known(word) and word ==
+                    _rc.classify_verdict_word(marker.group(2), _rc.PLACE_MARKER_STATUS) and
+                    status.group(2) == result_sha)
+        marker_pass = standard and _rc.eligible_to_pass(word)
+        if marker_pass:
             pass_task = load_completion_task_record()
             if (type(pass_task) is not dict or
                     not _review_family_compatible(
@@ -1414,13 +1404,14 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
         structured_actor = (marker.group(1) if standard and
                             marker.group(1) in ('Codex', 'AGY') else None)
         accepted_structured = False
-        if structured_actor is not None and marker.group(2) == 'PASS':
+        if structured_actor is not None and marker_pass:
             expected_reviewer = ('codex-reviewer' if structured_actor == 'Codex'
                                  else 'agy-reviewer')
             if reviewer.trusted_agent_id == expected_reviewer:
                 try:
+                    # The status word is the PASS category here (marker_pass).
                     version_match = re.fullmatch(
-                        r'Verdict: PASS \| Version: v([1-9][0-9]{0,3}) '
+                        r'Verdict: \w+ \| Version: v([1-9][0-9]{0,3}) '
                         r'\| HEAD: [0-9a-f]{40}', raw_lines[1])
                     if version_match is None:
                         continue
@@ -1441,8 +1432,8 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                                        claim.get('pr') == pr_number and
                                        claim.get('head_sha') == result_sha and
                                        claim.get('reviewer_task') == reviewer_task_id and
-                                       claim.get('version') == version and
-                                       review_result.review_kind(claim) == 'formal' and
+                                       _rc.classify_item_kind(claim) == _rc.KIND_FORMAL and
+                                       _rc.classify_item_version(claim) == version and
                                        claim.get('state') == 'COMPLETED' and
                                        type(claim.get('review_result')) is dict and
                                        claim['review_result'].get('task_id') == task_id and
@@ -1452,7 +1443,7 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                                        claim['review_result'].get('contract_digest') ==
                                        task_binding.get('contract_digest') and
                                        claim['review_result'].get('head') == result_sha and
-                                       claim['review_result'].get('verdict') == 'PASS'
+                                       _rc.eligible_to_pass(_rc.classify_stored_verdict(claim))
                                        ] if type(claims) is list else []
                     comment_body = _canonical_verdict_body(body)
                     claim_body = (_canonical_verdict_body(
@@ -1463,7 +1454,8 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                         codex_task_record.get('task_id') == task_id and
                         codex_task_record.get('run_id') == run_id and
                         type(classified) is tuple and len(classified) >= 3 and
-                        classified[2] == 'REVIEW_PASS' and
+                        _rc.eligible_to_pass(_rc.classify_verdict_word(
+                            classified[2], _rc.PLACE_EVENT_OUTCOME)) and
                         _review_family_compatible(
                             codex_task_record.get('developer'), reviewer.trusted_agent_id) and
                         len(matching_claims) == 1 and bool(claim_body) and
@@ -1471,15 +1463,13 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                 except (LLMToolError, KeyError, TypeError, ValueError, IndexError):
                     accepted_structured = False
             if not accepted_structured:
-                # Unbound or otherwise unverified structured PASS stays advisory.
-                # When the only completed claim at the head is security-kind or
-                # unkinded at version 91 or above, no formal claim matches, so
-                # formal review remains unadmitted and completion refuses
-                # FORMAL_REVIEW_MISSING.
+                # An unverified structured PASS stays advisory. A security or
+                # unknown-kind claim matches no formal claim, so completion
+                # refuses FORMAL_REVIEW_MISSING.
                 continue
         # Anything else that claims to be a verdict for this HEAD is a
         # disposition; only the exact standard Claude PASS form accepts.
-        if (standard and marker.group(1) == 'Claude' and marker.group(2) == 'PASS' and
+        if (marker_pass and marker.group(1) == 'Claude' and
                 is_formal_claude_pass(
                     body, task_id=task_id, run_id=run_id,
                     contract_digest=contract_digest, result_sha=result_sha)):
@@ -1491,11 +1481,9 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                                           reviewer.trusted_agent_id))
         else:
             claude_family_compatible = False
-        accepted = (standard and (
-            (marker.group(1) == 'Claude' and marker.group(2) == 'PASS' and
-             claude_family_compatible) or
-            (structured_actor is not None and marker.group(2) == 'PASS' and
-             accepted_structured)))
+        accepted = (marker_pass and (
+            (marker.group(1) == 'Claude' and claude_family_compatible) or
+            (structured_actor is not None and accepted_structured)))
         if type(comment.get('id')) is not int:
             _stop('REVIEW_EVIDENCE_INVALID')
         created = _review_time(comment, 'created_at')

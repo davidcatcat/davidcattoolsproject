@@ -495,6 +495,103 @@ class ItemVersionTableTest(unittest.TestCase):
                 self.assertEqual(classify_item_version(_FrozenDict(item)), expected)
 
 
+class _DictSubclass(dict):
+    """A stored review_result that is not exactly a dict."""
+
+
+def _with_result(item, verdict=_DROP, result=_DROP):
+    """A copy of item with review_result set to result, or to {'verdict': verdict}."""
+    item = dict(item)
+    if result is not _DROP:
+        item['review_result'] = result
+    elif verdict is not _DROP:
+        item['review_result'] = {'verdict': verdict}
+    else:
+        item['review_result'] = {}
+    return item
+
+
+def _stored_verdict_rows():
+    """(case, item, expected) for classify_stored_verdict (#2680 P1-4k)."""
+    rows = []
+
+    def add(case, item, expected):
+        rows.append((case, item, expected))
+
+    formal_items = (('unkinded v1', {'version': 1}),
+                    ('unkinded v90', {'version': 90}),
+                    ('formal key v1', {'version': 1, 'review_kind': 'formal'}),
+                    ('formal key v95', {'version': 95, 'review_kind': 'formal'}),
+                    ('security key v91', {'version': 91, 'review_kind': 'security'}))
+    for name, item in formal_items:
+        for word in ('PASS', 'FIX', 'FAIL', 'BLOCKED'):
+            add('%s, stored %s' % (name, word), _with_result(item, word), word)
+        for word in ('RULING', 'UPHELD', 'WITHDRAWN', 'REVIEW_PASS', 'pass', ' PASS',
+                     'PASS ', '', _FormalStr('PASS'), None, True, 1, ['PASS']):
+            add('%s, stored %r' % (name, word), _with_result(item, word), UNKNOWN)
+        add('%s, no verdict key' % name, _with_result(item), UNKNOWN)
+        for result in (None, 'PASS', ['PASS'], _DictSubclass(verdict='PASS')):
+            add('%s, review_result %r' % (name, result),
+                _with_result(item, result=result), UNKNOWN)
+        add('%s, no review_result' % name, dict(item), UNKNOWN)
+
+    # A ruling item reads at the stored ruling place.
+    add('ruling, stored RULING', _with_result(_ruling(), 'RULING'), 'RULING')
+    add('ruling, stored BLOCKED', _with_result(_ruling(), 'BLOCKED'), 'BLOCKED')
+    for word in ('PASS', 'FIX', 'FAIL', 'UPHELD', 'WITHDRAWN', 'ruling', None):
+        add('ruling, stored %r' % (word,), _with_result(_ruling(), word), UNKNOWN)
+
+    # An item of unknown kind never gives a word, even a listed one.
+    unknown_items = (('unkinded v91', {'version': 91}),
+                     ('unkinded bool version', {'version': True}),
+                     ('unkinded float version', {'version': 1.0}),
+                     ('other purpose', {'version': 1, 'purpose': 'other'}),
+                     ('ruling with review_kind', _ruling(review_kind='formal')),
+                     ('str subclass kind', {'version': 1, 'review_kind': _FormalStr('formal')}),
+                     ('unknown review_kind', {'version': 1, 'review_kind': 'other'}))
+    for name, item in unknown_items:
+        for word in ('PASS', 'FIX', 'FAIL', 'BLOCKED', 'RULING'):
+            add('%s, stored %s' % (name, word), _with_result(item, word), UNKNOWN)
+    for value in (None, [], 'PASS', 1, [{'version': 1, 'review_result': {'verdict': 'PASS'}}]):
+        add('non-dict %r' % (value,), value, UNKNOWN)
+    return rows
+
+
+STORED_VERDICT_ROWS = _stored_verdict_rows()
+
+
+class StoredVerdictTableTest(unittest.TestCase):
+    def test_every_row(self):
+        for case, item, expected in STORED_VERDICT_ROWS:
+            with self.subTest(case=case):
+                before = copy.deepcopy(item)
+                got = review_classify.classify_stored_verdict(item)
+                self.assertEqual(got, expected)
+                self.assertEqual(copy.deepcopy(item), before)
+                if classify_item_kind(item) == UNKNOWN:
+                    self.assertEqual(got, UNKNOWN)
+
+    def test_only_a_stored_pass_may_pass(self):
+        for case, item, expected in STORED_VERDICT_ROWS:
+            with self.subTest(case=case):
+                got = review_classify.classify_stored_verdict(item)
+                self.assertEqual(review_classify.eligible_to_pass(got), expected == 'PASS')
+
+    def test_rows_cover_every_kind_and_result(self):
+        kinds = {classify_item_kind(item) for _c, item, _e in STORED_VERDICT_ROWS}
+        self.assertEqual(kinds, {'formal', 'security', 'ruling', UNKNOWN})
+        self.assertEqual({expected for _c, _i, expected in STORED_VERDICT_ROWS},
+                         {'PASS', 'FIX', 'FAIL', 'BLOCKED', 'RULING', UNKNOWN})
+
+    def test_a_dict_subclass_item_is_read_without_change(self):
+        for case, item, expected in STORED_VERDICT_ROWS:
+            if type(item) is not dict:
+                continue
+            with self.subTest(case=case):
+                self.assertEqual(
+                    review_classify.classify_stored_verdict(_FrozenDict(item)), expected)
+
+
 class VerdictWordTableTest(unittest.TestCase):
     def test_every_place_accepts_exactly_its_words(self):
         self.assertEqual(set(review_classify.PLACES), set(EXPECTED_WORDS))

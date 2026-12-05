@@ -49,6 +49,12 @@ folding, no stripping. The derived event outcomes ``REVIEW_PASS``,
 for every verdict category), and ``is_listed_word(word, place)`` is True exactly
 for the words section 3 lists for the place, ruling words included.
 
+``classify_stored_verdict(item)`` returns the category of a claim item's stored
+``review_result['verdict']``: at ``stored_formal_result`` for a ``formal`` or
+``security`` item and at ``stored_ruling_result`` for a ``ruling`` item. An
+item of unknown kind or a ``review_result`` that is not exactly a dict gives
+``'unknown'``.
+
 Differences from ``review_result.review_kind`` (the difference list; the test
 module test_review_classify_2680 asserts both values side by side for each).
 ``review_result.review_kind`` returns ``None`` where this module returns
@@ -240,6 +246,26 @@ def classify_ruling_word(word, place):
     """
     category = _listed_category(word, place)
     return category if category in RULING_WORDS else UNKNOWN
+
+
+def classify_stored_verdict(item):
+    """Return the category of a claim item's stored ``review_result`` verdict word.
+
+    The item's kind (``classify_item_kind``) chooses the section 3 place:
+    ``formal`` and ``security`` read at ``stored_formal_result``, ``ruling`` at
+    ``stored_ruling_result``. An item of unknown kind, a ``review_result`` that
+    is missing or not exactly a dict, and a word not listed for that place give
+    'unknown'. The word follows the exact-match rule of classify_verdict_word.
+    """
+    kind = classify_item_kind(item)
+    if kind == UNKNOWN:
+        return UNKNOWN
+    result = item.get('review_result')
+    if type(result) is not dict:
+        return UNKNOWN
+    place = (PLACE_STORED_RULING_RESULT if kind == KIND_RULING
+             else PLACE_STORED_FORMAL_RESULT)
+    return _listed_category(result.get('verdict'), place)
 
 
 def is_listed_word(word, place):
