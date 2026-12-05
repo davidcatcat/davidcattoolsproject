@@ -155,22 +155,29 @@ class WorkflowGrantTests(unittest.TestCase):
                 self.assertIsNot(decision.code, grant.WorkflowGrantCode.GRANTED)
 
     def test_committed_rule_file_grants_issue_2787_ci_workflows(self):
-        # Nothing is mocked: the verifier reads the rule file blob from the
-        # Git object store of this repository at its HEAD commit, then parses,
-        # validates and matches it. A working-tree copy is never consulted, so
-        # this proves the grant and refusal answers of the committed file.
+        # The rule file under test is the one in this checkout at its real
+        # path (the committed content of the tested commit), not a temporary
+        # copy. The test checkout may carry no Git metadata, so only the Git
+        # blob read is replaced: it hands the verifier the bytes of that real
+        # file for one fixed base commit and the real repository root. The
+        # verifier's own base-commit check, parsing, format validation,
+        # symlink check against the real repository root and matching all
+        # run unchanged. The Git blob read itself is proven by
+        # test_rule_file_content_grants_issue_2787_ci_workflows and
+        # test_grant_source_is_bound_to_the_base_commit.
         repository = grant._repository_root()
-        head = subprocess.run(
-            ['git', '-C', str(repository), 'rev-parse', '--verify',
-             'HEAD^{commit}'],
-            check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE)
-        self.assertEqual(
-            head.returncode, 0,
-            'the committed rule file test needs the Git metadata of this '
-            'repository to read the committed blob')
-        base_commit = head.stdout.decode('ascii').strip()
-        committed = grant._source_bytes(repository, base_commit)
+        rule_path = grant._grant_list_path()
+        self.assertEqual(rule_path, repository / GRANT_PATH)
+        committed = rule_path.read_bytes()
+        base_commit = 'c' * 40
+        calls = []
+
+        def committed_source(root, commit):
+            calls.append((Path(root), commit))
+            if Path(root) != repository or commit != base_commit:
+                raise AssertionError('unexpected grant source request')
+            return committed
+
         self.assertEqual(json.loads(committed.decode('utf-8')), {
             'schema_version': 1,
             'grants': [
@@ -183,7 +190,11 @@ class WorkflowGrantTests(unittest.TestCase):
             {(item.issue, item.mode, item.paths)
              for item in grant._parse_grants(committed)},
             {(CI_ISSUE, mode, CI_PATHS) for mode in ('read', 'write')})
-        self._assert_ci_grant_answers(base_commit, None)
+        with patch.object(grant, '_source_bytes', side_effect=committed_source):
+            self._assert_ci_grant_answers(base_commit, None)
+        # Every granted answer came from the real rule file source.
+        self.assertGreaterEqual(len(calls), 2 * len(CI_PATHS))
+        self.assertTrue(all(call == (repository, base_commit) for call in calls))
 
     def test_rule_file_content_grants_issue_2787_ci_workflows(self):
         commit = self._commit_raw(grant._grant_list_path().read_bytes())
