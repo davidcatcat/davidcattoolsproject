@@ -460,7 +460,7 @@ class FailClosedExistingFilesTests(UserConfigPlanBase):
         self.config_dir.chmod(0o755)
         with self.assertRaises(TrustError) as ctx:
             build_user_config_plan(self.input_bytes(), env={}, home=str(self.home))
-        self.assertEqual(ctx.exception.code, "TRUST_ANCESTOR_INVALID")
+        self.assertEqual(ctx.exception.code, "TRUST_DIRECTORY_NOT_PRIVATE")
 
     def test_malformed_existing_file_refused(self):
         self.write_private_file(self.config_dir / POLICY_FILENAME, b"{bad json")
@@ -472,16 +472,17 @@ class FailClosedExistingFilesTests(UserConfigPlanBase):
         path = self.config_dir / POLICY_FILENAME
         self.write_private_file(path, b"{}")
         real_fstat = os.fstat
-        calls = 0
+        file_calls = 0
 
         def mutating_fstat(fd):
-            nonlocal calls
+            nonlocal file_calls
             info = real_fstat(fd)
-            calls += 1
-            if calls == 2:
-                values = list(info)
-                values[stat.ST_SIZE] = info.st_size + 1
-                return os.stat_result(values)
+            if stat.S_ISREG(info.st_mode):
+                file_calls += 1
+                if file_calls == 2:
+                    values = list(info)
+                    values[stat.ST_SIZE] = info.st_size + 1
+                    return os.stat_result(values)
             return info
 
         with mock.patch.object(os, "fstat", side_effect=mutating_fstat):
