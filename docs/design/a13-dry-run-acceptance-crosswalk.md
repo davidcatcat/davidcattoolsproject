@@ -20,6 +20,11 @@ fixture `594c63a8`. Do not conflate the two.
   formal PM-relayed Owner record
   [#2793 comment 7236027900](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7236027900)
   (effective for implementation only after formal review).
+- [Issue #3560](https://github.com/davidcatcat/davidcattoolsproject/issues/3560):
+  source of the current `pre-review exact-head` stage and backend-choice
+  statement, withdrawing the 2026-11-30 ruling
+  (`#1019 comment 7273924781`, historical) for this design while historical
+  evidence stays as recorded.
 - Linked notes in this directory:
   - [A13 external-repo dry-run baseline](a13-external-repo-dry-run-baseline.md) —
     historical run facts and the two root blockers.
@@ -79,16 +84,23 @@ implementation. All other rules remain binding:
   claims no implementation, runtime validation, or exit closure, and takes
   effect for implementation only after formal review.
 
-### A13.2 — GitHub pre-PR approach (open)
+### A13.2 — Pre-review exact-head stage and backend choice
 
-The pre-PR selection remains open and belongs to A13.2, per
-[a13-test-execution-modes.md](a13-test-execution-modes.md). The exact-head
-question the PM must settle: **does the chosen GitHub setup attest the pushed
-head before the PR exists — a branch CI run over the committed push itself —
-or is it PR-trigger-only, whose first run is tied to the PR and may check out
-a different ref than the pushed head, requiring an explicit later gate design
-(which PR event counts, which ref it attests, how the pre-PR state is
-reconciled)?**
+Per [Issue #3560](https://github.com/davidcatcat/davidcattoolsproject/issues/3560)
+and [a13-test-execution-modes.md](a13-test-execution-modes.md), the delivery order
+of this repository is: push the change and open the PR, run exact-head tests on
+the PR head (`pre-review exact-head`), run independent formal review, then run
+the remaining gates and merge. A run before a PR exists is outside the first
+version.
+
+The three test backends are `local`, `remote` (EC2 over SSH), and `github`
+(hosted). For this repository, the `pre-review exact-head` stage chooses
+`remote` (EC2, staying the default of the Owner environment) or `github`
+(hosted, an optional backend and not mandatory) by explicit configuration. The
+earlier 2026-11-30 Advisor ruling
+([historical ruling: #1019 comment 7273924781](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7273924781),
+which had closed the "GitHub pre-PR" option) is withdrawn for this design,
+while historical evidence stays as recorded.
 
 ### Cross-reference, not an A13 blocker
 
