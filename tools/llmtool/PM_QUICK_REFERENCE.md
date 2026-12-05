@@ -18,7 +18,7 @@ An index for the Claude Integrator/PM, not a rule source (#1502 WP-H). Each item
 
 ## Normal path
 
-- **One flow:** `llmtool task advance` runs one step at a time: push, EC2 before the PR, PR, Linux CI, formal review, PASS, `mac-ci`, Mac CI, then merge without a main sync ([WORKFLOW.md](WORKFLOW.md#normal-delivery-flow); flags: `llmtool task advance --help`).
+- **One flow:** `llmtool task advance` runs one step at a time: push, PR, EC2 on the PR head, Linux CI, formal review, PASS, `mac-ci`, Mac CI, then merge without a main sync ([WORKFLOW.md](WORKFLOW.md#normal-delivery-flow); flags: `llmtool task advance --help`).
 - **Before review:** a Developer result is ready for review only after its EC2 `task remote-test` receipt ([validate before review](../../.claude/skills/ai-team-delivery/pm-continuation.md#validate-a-developer-result-before-review-owner-2026-11-02)).
 - **Every result:** record the next decision for each PASS, FAIL or BLOCKED before turning to other work ([PM Continuation Contract](../../.claude/skills/ai-team-delivery/pm-continuation.md#every-result-gets-a-next-decision)).
 - **Review FAIL:** the repair through `llmtool task repair TASK --executor-task D6 --pr N` lists every finding as fix, defer (Low or advisory only) or dispute ([PM Continuation Contract](../../.claude/skills/ai-team-delivery/pm-continuation.md#every-result-gets-a-next-decision)).
