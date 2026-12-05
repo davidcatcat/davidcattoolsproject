@@ -160,7 +160,7 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .dock { flex: none; display: flex; align-items: flex-end; gap: 6px; position: relative; z-index: 1; }
 .dock .load { visibility: hidden; }
 .dock.go .load { visibility: visible; animation: load .8s steps(8) both; }
-.dock.go .truck { animation: drive 2.6s steps(26) both; }
+.dock.go .truck { animation: drive 3.5s steps(26) both; }
 .shipped { flex: none; font-size: 12px; position: relative; z-index: 1; }
 .shipped b { font-size: 20px; color: #2f9e58; display: inline-block; }
 .shipped b.bump { animation: bump2 .3s steps(2, jump-none) 3; }

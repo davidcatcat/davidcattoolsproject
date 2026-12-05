@@ -633,7 +633,7 @@
         var from = before[c.id] || (anchor(was.zone) ? anchor(was.zone).getBoundingClientRect() : null);
         if (is.zone === "done") {
           fly(from, anchor("done"), c, function () {
-            flash(office.querySelector(".dock"), "go", 2600);
+            flash(office.querySelector(".dock"), "go", 3600);
             flash(office.querySelector(".shipped b"), "bump", 900);
           });
         } else {
