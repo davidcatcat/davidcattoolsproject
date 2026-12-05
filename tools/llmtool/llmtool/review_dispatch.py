@@ -1924,7 +1924,12 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
         raise error
     session_id = receipt.get('actual_session_id')
     if type(session_id) is not str or not session_id:
-        raise RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+        error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+        # #3572 F1: a DELIVERED receipt that names no session is still a
+        # usage-limit refusal when the launch output carries the limit message.
+        if _claude_launch_quota_refusal(result.stdout, result.stderr):
+            error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
+        raise error from None
     return session_id
 
 
