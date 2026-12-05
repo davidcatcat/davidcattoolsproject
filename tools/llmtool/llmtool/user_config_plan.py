@@ -36,7 +36,11 @@ rules here:
 Every planned file is checked by the same loader before a plan is returned:
 the planned policy by ``_parse_policy`` and the planned routes override by
 ``load_route_config``.  The loader reads a path, so the bytes are passed to it
-through an in-memory pipe; no file is written for the check.
+through an in-memory pipe; no file is written for the check.  The pipe does
+not apply the per-user readers' size caps, so planned bytes are also held to
+those readers' own bounds: ``worker_dispatch.MAX_POLICY_BYTES`` for the
+policy and ``project_files_read.MAX_FILE_BYTES`` (``TRUST_TOO_LARGE``) for the
+routes override.
 
 Plan digest: SHA-256 over the compact, key-sorted JSON of the command name,
 the plan format version, the SHA-256 of the input bytes, the identity of the
@@ -107,6 +111,7 @@ OWN_CODES = frozenset((
 WORKER_POLICY_INVALID = 'WORKER_POLICY_INVALID'
 WORKER_POLICY_CHANGED = 'WORKER_POLICY_CHANGED'
 ROUTE_CONFIG_INVALID = 'ROUTE_CONFIG_INVALID'
+TRUST_TOO_LARGE = 'TRUST_TOO_LARGE'
 CALLED_CODES = frozenset((
     WORKER_POLICY_INVALID,
     WORKER_POLICY_CHANGED,
@@ -117,7 +122,7 @@ CALLED_CODES = frozenset((
     'TRUST_DIRECTORY_NOT_PRIVATE',
     'TRUST_INSIDE_WORKTREE',
     'TRUST_FILE_NOT_PRIVATE',
-    'TRUST_TOO_LARGE',
+    TRUST_TOO_LARGE,
     'TRUST_CHANGED_DURING_READ',
 ))
 
@@ -412,6 +417,16 @@ def _read_policy(path, patterns):
     return raw
 
 
+def _check_policy_size(planned):
+    """Refuse planned policy bytes the real policy reader would refuse by size.
+
+    ``worker_dispatch._read_policy_file`` accepts 2 to ``MAX_POLICY_BYTES``
+    bytes; the bound is that module's constant, not a copy.
+    """
+    if not 2 <= len(planned) <= worker_dispatch.MAX_POLICY_BYTES:
+        raise UserConfigPlanError(WORKER_POLICY_INVALID)
+
+
 def _plan_policy(directory, policy_input, repository):
     repository = {name: repository[name]
                   for name in ('slug', 'dispatch_issue', 'dispatch_evidence_pr')}
@@ -426,6 +441,7 @@ def _plan_policy(directory, policy_input, repository):
         digest = _sha256(current)
         return PlannedFile(POLICY_FILE, 'present', 'keep', digest, digest, current)
     planned = _planner_bytes(template)
+    _check_policy_size(planned)
     _check_policy(planned, patterns)
     return PlannedFile(POLICY_FILE, 'absent', 'create', None, _sha256(planned),
                        planned)
@@ -464,6 +480,19 @@ def _route_loader_check(raw):
     finally:
         os.close(read_fd)
         feeder.join(_FEED_JOIN_SECONDS)
+
+
+def _check_routes_size(planned):
+    """Refuse planned routes bytes the per-user safe reader would refuse by size.
+
+    The pipe check of ``_route_loader_check`` does not apply the safe
+    reader's size cap, so it is applied here with that reader's own bound
+    (``project_files_read.MAX_FILE_BYTES``, 1 byte at least) and its own
+    ``TRUST_TOO_LARGE`` code: an update that grows an accepted file past the
+    cap (added fields or the planner's indentation) gives no plan.
+    """
+    if not 1 <= len(planned) <= project_files_read.MAX_FILE_BYTES:
+        raise UserConfigPlanError(TRUST_TOO_LARGE)
 
 
 def _read_routes(directory):
@@ -531,6 +560,7 @@ def _plan_routes(directory, routes_input):
     if existing is None:
         document, _changes = _apply_routes(None, routes_input)
         planned = _planner_bytes(document)
+        _check_routes_size(planned)
         _route_loader_check(planned)
         return PlannedFile(ROUTES_FILE, 'absent', 'create', None,
                            _sha256(planned), planned)
@@ -540,6 +570,7 @@ def _plan_routes(directory, routes_input):
         digest = _sha256(raw)
         return PlannedFile(ROUTES_FILE, 'present', 'keep', digest, digest, raw)
     planned = _planner_bytes(document)
+    _check_routes_size(planned)
     _route_loader_check(planned)
     return PlannedFile(ROUTES_FILE, 'present', 'update', _sha256(raw),
                        _sha256(planned), planned, changes,

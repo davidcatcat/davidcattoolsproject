@@ -24,7 +24,7 @@ import unittest
 from unittest import mock
 
 from llmtool import developer_routes, policy_template, user_config_plan as ucp
-from llmtool import worker_dispatch
+from llmtool import project_files_read, worker_dispatch
 from llmtool.developer_routes import RouteError, gw_agent, load_route_config
 from llmtool.developer_routes.base import ROUTE_LIMIT_KEYS
 from llmtool.trust import TrustError
@@ -427,6 +427,71 @@ class PlanContentTest(PlanTestBase):
                 self.assertTrue(all(entry['dispatch'] == 'PAUSED'
                                     for entry in parsed['workers'].values()))
                 self.load_routes(routes.planned_bytes)
+
+    def padded_routes(self, pad):
+        """A routes document whose kept, unknown profile value has ``pad`` bytes."""
+        document = routes_document()
+        document['routes']['gw-agent']['profile']['extra_setting'] = 'x' * pad
+        return document
+
+    def test_planned_routes_stay_within_the_safe_reader_limit(self):
+        # Review F1 (v2): an accepted existing file near the safe reader's
+        # 16 KiB cap can grow past it when an update adds fields or reindents
+        # it.  Such an update gives TRUST_TOO_LARGE and no plan; an update of
+        # exactly the cap is planned and then read back by the safe reader.
+        limit = project_files_read.MAX_FILE_BYTES
+        update = plan_input(agy_model=AGY_MODEL_NEW)
+
+        def compact(document):
+            return json.dumps(document, separators=(',', ':'),
+                              ensure_ascii=True).encode('ascii')
+
+        def planned_size(document):
+            expected = copy.deepcopy(document)
+            expected['routes']['agy']['default_model'] = AGY_MODEL_NEW
+            return len(ucp._planner_bytes(expected))
+
+        exact_pad = limit - planned_size(self.padded_routes(0))
+        self.assertEqual(planned_size(self.padded_routes(exact_pad)), limit)
+        for pad, fits in ((exact_pad, True), (exact_pad + 1, False)):
+            with self.subTest(pad=pad):
+                self.reset_config_dir()
+                raw = self.write_routes(raw=compact(self.padded_routes(pad)))
+                self.assertLessEqual(len(raw), limit)
+                # The existing file is accepted: unchanged values keep it.
+                kept = self.plan().files[1]
+                self.assertEqual((kept.action, kept.planned_bytes), ('keep', raw))
+                if not fits:
+                    self.assertRefused('TRUST_TOO_LARGE', document=update)
+                    continue
+                routes = self.plan(update).files[1]
+                self.assertEqual(routes.action, 'update')
+                self.assertEqual(len(routes.planned_bytes), limit)
+                self.load_routes(routes.planned_bytes)
+                # The per-user safe reader accepts the planned bytes in place.
+                self.reset_config_dir()
+                self.write_routes(raw=routes.planned_bytes)
+                again = self.plan(update).files[1]
+                self.assertEqual((again.action, again.planned_bytes),
+                                 ('keep', routes.planned_bytes))
+
+    def test_created_routes_over_the_safe_reader_limit_are_refused(self):
+        planned = self.plan().files[1].planned_bytes
+        with mock.patch.object(project_files_read, 'MAX_FILE_BYTES',
+                               len(planned)):
+            self.assertEqual(self.plan().files[1].planned_bytes, planned)
+        with mock.patch.object(project_files_read, 'MAX_FILE_BYTES',
+                               len(planned) - 1):
+            self.assertRefused('TRUST_TOO_LARGE')
+
+    def test_created_policy_over_the_policy_reader_limit_is_refused(self):
+        planned = self.plan().files[0].planned_bytes
+        with mock.patch.object(worker_dispatch, 'MAX_POLICY_BYTES',
+                               len(planned)):
+            self.assertEqual(self.plan().files[0].planned_bytes, planned)
+        with mock.patch.object(worker_dispatch, 'MAX_POLICY_BYTES',
+                               len(planned) - 1):
+            self.assertRefused('WORKER_POLICY_INVALID')
 
     def test_plan_covers_exactly_the_two_files(self):
         for name in ('registry.json', 'registry.lock', 'profiles.json',
