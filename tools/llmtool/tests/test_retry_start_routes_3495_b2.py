@@ -386,7 +386,7 @@ class RetryStartRoutesB2Tests(unittest.TestCase):
             read_path=list(READ), write_path=[WRITE],
             acceptance=list(ACCEPTANCE), egress_basis=EGRESS, owner_ref=None,
             repair_packet=packet, context_stdin=False, timeout=None,
-            data_class=('synthetic' if profile == 'gw-agent' else None))
+            data_class=('SYNTHETIC' if profile == 'gw-agent' else None))
         agent = ('agy' if profile == 'agy'
                  else 'gw-agent' if profile == 'gw-agent'
                  else 'claude-developer')
