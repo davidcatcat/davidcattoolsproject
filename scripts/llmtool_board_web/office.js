@@ -159,7 +159,9 @@
   }
   function tickets(list, cap, extra) {
     var box = el("div", "tks");
-    list.slice(0, cap).forEach(function (c) { box.appendChild(ticket(c, extra)); });
+    list.slice(0, cap).forEach(function (c) {
+      box.appendChild(ticket(c, typeof extra === "function" ? extra(c) : extra));
+    });
     if (list.length > cap) box.appendChild(el("span", "more", "還有 " + (list.length - cap) + " 張"));
     return box;
   }
@@ -258,7 +260,7 @@
   // ---- what the board says, sorted into the room ---------------------------
   function sortInto(d) {
     var m = { inbox: [], pm: [], dev: [], test: [], review: [], repair: [], ship: [], blocked: [], external: [],
-      done: [], zoneOf: {}, ciRunning: {}, ec2: 0 };
+      done: [], zoneOf: {}, ciRunning: {}, linuxCI: {}, ec2: 0 };
     d.cards.forEach(function (c) {
       var col = c.column === "external" ? c.stage : c.column;
       var z = ZONE[col] || "blocked";
@@ -266,7 +268,10 @@
       m[z].push(c);
       if (c.column === "external") m.external.push(c);
       if (c.running === "ec2") m.ec2++;
-      if (c.ci && c.pr && z !== "done") Object.keys(c.ci).forEach(function (k) { if (c.ci[k] === "running") m.ciRunning[c.pr] = 1; });
+      if (c.ci && c.pr && z !== "done") {
+        Object.keys(c.ci).forEach(function (k) { if (c.ci[k] === "running") m.ciRunning[c.pr] = 1; });
+        if (c.ci.linux === "running" || c.ci.linux === "waiting") m.linuxCI[c.pr] = c;
+      }
     });
     return m;
   }
@@ -384,32 +389,34 @@
   function drawTest(m) {
     var ci = Object.keys(m.ciRunning).length;
     var hold = m.test.filter(function (c) { return c.column === "external"; }).length;
-    var entrance = m.test.filter(function (c) { return testPosition(c) === "entrance"; });
-    var queued = m.test.filter(function (c) { return testPosition(c) === "queue"; });
-    var running = m.test.filter(function (c) { return testPosition(c) === "running"; });
+    var entrance = m.test.filter(function (c) { return !c.pr; });
+    var ec2 = m.test.filter(function (c) { return c.pr; });
+    var ec2Running = ec2.filter(function (c) { return c.running === "ec2"; });
+    var ec2Queued = ec2.filter(function (c) { return c.running !== "ec2"; });
+    var linux = Object.keys(m.linuxCI).map(function (pr) { return m.linuxCI[pr]; });
+    var linuxRunning = linux.filter(function (c) { return c.ci.linux === "running"; });
+    var linuxQueued = linux.filter(function (c) { return c.ci.linux === "waiting"; });
     zones.test.count.textContent = "測試中 " + (m.test.length - hold) + (hold ? "＋⏳" + hold : "");
-    fill("test", [sig(entrance), sig(queued), sig(running), m.ec2, ci].join("/"), function (b) {
+    fill("test", [sig(entrance), sig(ec2Running), sig(ec2Queued), sig(linuxRunning), sig(linuxQueued), m.ec2, ci].join("/"), function (b) {
       function machine(title, n, unit, key) {
         return ask(el("div", "machine" + (n ? " on" : ""), null,
           sprite(n ? ROBOT_ON : ROBOT_OFF, body(n ? "#5bbfb5" : "#a9b5b3"), 5), name(title), el("span", "note", n ? n + unit : "閒置")), key);
       }
       b.appendChild(el("div", "machines", null, machine("EC2", m.ec2, " 件在跑", "m:ec2"), machine("GitHub CI", ci, " 個 PR 在跑", "m:ci")));
       if (entrance.length) {
-        var publishing = entrance.some(function (c) { return c.pr; });
         b.appendChild(el("div", "test-entrance", null,
-          el("span", "note", publishing ? "待發布" : "待開 PR"), tickets(entrance, 2)));
+          el("span", "note", "待開 PR"), tickets(entrance, 2)));
       }
       b.appendChild(el("div", "test-belts", null,
-        el("div", "test-lane test-queue", null, el("div", "cap", "等 EC2 " + queued.length),
-          tickets(queued, CAP.test / 2), el("div", "belt")),
-        el("div", "test-lane test-running", null, el("div", "cap", "EC2 執行中 " + running.length),
-          tickets(running, CAP.test / 2), el("div", "belt" + (running.length ? " on" : "")))));
+        el("div", "test-lane test-ec2", null, el("div", "cap", "EC2 · " + ec2Running.length + " 在跑"),
+          tickets(ec2Running.concat(ec2Queued), CAP.test / 2, function (c) {
+            return c.running === "ec2" ? "test-active" : "";
+          }), el("div", "belt" + (ec2Running.length ? " on" : ""))),
+        el("div", "test-lane test-ci", null, el("div", "cap", "Linux CI · " + linuxRunning.length + " 在跑"),
+          tickets(linuxRunning.concat(linuxQueued), CAP.test / 2, function (c) {
+            return c.ci.linux === "running" ? "ci-copy test-active" : "ci-copy";
+          }), el("div", "belt" + (linuxRunning.length ? " on" : "")))));
     });
-  }
-  function testPosition(c) {
-    if (c.running === "ec2") return "running";
-    if (c.step === "PUBLISH" || !c.pr) return "entrance";
-    return "queue";
   }
   function drawReview(m) {
     var hold = m.review.filter(function (c) { return c.column === "external"; }).length;
@@ -538,7 +545,7 @@
   var flights = 0;
   function rects() {
     var out = {};
-    Array.prototype.forEach.call(office.querySelectorAll(".tk[data-id]"), function (t) {
+    Array.prototype.forEach.call(office.querySelectorAll(".tk[data-id]:not(.ci-copy)"), function (t) {
       var r = t.getBoundingClientRect();
       if (r.width) out[t.getAttribute("data-id")] = r;
     });
@@ -549,17 +556,24 @@
     var zn = zones[z] || wall[z];
     return zn ? (zn.count || zn.num) : null;
   }
-  function find(id) { return office.querySelector('.tk[data-id="' + id + '"]'); }
+  function find(id) { return office.querySelector('.tk[data-id="' + id + '"]:not(.ci-copy)'); }
   function flash(node, cls, ms) {
     if (!node) return;
     node.classList.remove(cls); void node.offsetWidth; node.classList.add(cls);
     setTimeout(function () { node.classList.remove(cls); }, ms);
   }
-  function fly(from, target, c, then, direct) {
+  function fly(from, target, c, then, publishedFrom) {
     if (!from || !target || reduce || flights >= 6 || !target.animate) { if (then) then(); return; }
     var to = target.getBoundingClientRect();
     if (!to.width) { if (then) then(); return; }
     var ghost = ticket(c, "ghost");
+    var labelNode = ghost.querySelector(".t");
+    var duration = publishedFrom ? 2000 : 2500;
+    var labelTimer;
+    if (publishedFrom) {
+      labelNode.textContent = publishedFrom;
+      labelTimer = setTimeout(function () { labelNode.textContent = label(c); }, duration / 2);
+    }
     ghost.style.left = from.left + "px"; ghost.style.top = from.top + "px";
     ghost.style.transformOrigin = "0 0";
     var zoom = " scale(" + scale + ")";   // the flying copy is as large as the tickets in the scaled room
@@ -571,29 +585,30 @@
     flights++;
     var start = { transform: "translate(0,0)" + zoom };
     var end = { transform: "translate(" + dx + "px," + dy + "px)" + zoom };
-    var anim = ghost.animate(direct ? [start, end] : [
+    var anim = ghost.animate(publishedFrom ? [start, end] : [
       start,
       { transform: "translate(0," + wy + "px)" + zoom, offset: 0.22 },
       { transform: "translate(" + dx + "px," + wy + "px)" + zoom, offset: 0.78 },
       end
-    ], { duration: 2500, easing: "steps(30, end)" });
+    ], { duration: duration, easing: "steps(30, end)" });
     var landed = false;
     function land() {
       if (landed) return;
       landed = true;
+      clearTimeout(labelTimer);
       flights--;
       ghost.remove();
       target.classList.remove("landing");
       if (then) then();
     }
     anim.onfinish = anim.oncancel = land;
-    setTimeout(land, 3300);   // a paused animation must never leave a ticket hidden
+    setTimeout(land, duration + 800);   // a paused animation must never leave a ticket hidden
   }
   function motion(m, d, before) {
     var now = {};
     d.cards.forEach(function (c) {
       var zone = m.zoneOf[c.id];
-      now[c.id] = { zone: zone, test: zone === "test" ? testPosition(c) : "",
+      now[c.id] = { zone: zone, waitingForPR: zone === "test" && !c.pr, label: label(c),
         verdict: c.verdict, blocked: c.column === "blocked" };
     });
     var old = prev;
@@ -619,8 +634,8 @@
             else if (is.zone === "ship") flash(landed, "fx-pass", 1500);
           });
         }
-      } else if (was.test !== is.test) {
-        fly(before[c.id], node, c, null, true);
+      } else if (was.waitingForPR && c.pr) {
+        fly(before[c.id], node, c, null, was.label);
       } else if (was.verdict !== is.verdict && is.verdict) {
         flash(node, is.verdict === "PASS" ? "fx-pass" : "fx-fail", 1500);
       }
@@ -643,6 +658,7 @@
     var col = c.column === "external" ? c.stage : c.column;
     row("位置", (ZNAME[ZONE[col] || "blocked"] || "") + (c.column === "external" ? "・等外部" : ""));
     row("現在", c.wait || c.step_text || "UNKNOWN");
+    if (node.classList.contains("ci-copy")) row("Linux CI", c.ci.linux === "running" ? "執行中" : "等待中");
     if (c.kind !== "issue") {
       row("在此區", (c.since_known ? "" : "約 ") + dur(c.column_seconds) + (c.stuck ? "（超過 30 分鐘）" : ""));
       row("開發 AI", (c.route || "UNKNOWN") + (c.model ? "・" + c.model : ""));
