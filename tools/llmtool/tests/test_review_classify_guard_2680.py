@@ -272,6 +272,9 @@ MIGRATED = frozenset((
     ('review_dispatch', '_replays_bound_verdict'),
     ('review_dispatch', '_review_return'),
     # review_repair
+    ('review_repair', '_claim_bound_packet'),
+    ('review_repair', '_no_code_finding'),
+    ('review_repair', '_stale_retry_head_claim'),
     # review_result
     ('review_result', '_comment_result_text'),
     ('review_result', 'diagnosis_review_body'),
