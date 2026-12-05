@@ -117,17 +117,23 @@ def _read_config_bytes(path):
     except (OSError, ValueError):
         raise _config_invalid() from None
     try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
-                stat.S_IMODE(info.st_mode) & 0o022 or
-                not 1 <= info.st_size <= trust.MAX_TRUST_BYTES):
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or
+                stat.S_IMODE(before.st_mode) & 0o022 or
+                not 1 <= before.st_size <= trust.MAX_TRUST_BYTES):
             raise _config_invalid()
         raw = os.read(fd, trust.MAX_TRUST_BYTES + 1)
+        after = os.fstat(fd)
+        path_info = os.stat(path, follow_symlinks=False)
     except OSError:
         raise _config_invalid() from None
     finally:
         os.close(fd)
-    if len(raw) != info.st_size:
+    identity = lambda info: (info.st_dev, info.st_ino, info.st_uid,
+                             info.st_mode, info.st_nlink, info.st_size,
+                             info.st_mtime_ns, info.st_ctime_ns)
+    if (len(raw) != before.st_size or identity(before) != identity(after) or
+            identity(before) != identity(path_info)):
         raise _config_invalid()
     return raw
 
@@ -292,6 +298,21 @@ def _merge_route_dicts(existing, override):
     return merged
 
 
+def _json_values_equal(left, right):
+    """Compare two JSON-decoded values, distinguishing bool from int/float."""
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        if len(left) != len(right) or set(left) != set(right):
+            return False
+        return all(_json_values_equal(left[k], right[k]) for k in left)
+    if type(left) is list:
+        if len(left) != len(right):
+            return False
+        return all(_json_values_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 def _diff_fields(before, after, prefix=""):
     """Return sorted dotted field paths that differ between two dicts."""
     changed = []
@@ -302,7 +323,7 @@ def _diff_fields(before, after, prefix=""):
             changed.append(path)
         elif type(before[key]) is dict and type(after[key]) is dict:
             changed.extend(_diff_fields(before[key], after[key], path))
-        elif before[key] != after[key]:
+        elif not _json_values_equal(before[key], after[key]):
             changed.append(path)
     return tuple(changed)
 

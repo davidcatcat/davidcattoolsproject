@@ -343,6 +343,56 @@ class UserConfigPlanTests(unittest.TestCase):
         self.assertEqual(routes_plan.planned_bytes, existing_bytes)
         self.assertEqual(routes_plan.current_sha256, routes_plan.planned_sha256)
 
+    def test_existing_routes_detects_bool_vs_int_field_change(self):
+        cfg_dir = self._ensure_config_dir()
+        existing_routes = {
+            "schema_version": 1,
+            "routes": {
+                "agy": _agy_route(),
+                "gw-agent": _gw_agent_route(
+                    extra_profile={
+                        "custom_flag": 1,
+                        "custom_zero": 0,
+                        "custom_list": [1],
+                    }
+                ),
+            },
+        }
+        self._write_private_json(
+            cfg_dir / DEVELOPER_ROUTES_FILENAME, existing_routes
+        )
+        self._write_input_config(
+            extra_routes={
+                "gw-agent": _gw_agent_route(
+                    extra_profile={
+                        "custom_flag": True,
+                        "custom_zero": False,
+                        "custom_list": [True],
+                    }
+                )
+            }
+        )
+
+        plan = build_user_config_plan(
+            str(self.config_path), env={}, home=str(self.home)
+        )
+        routes_plan = plan.files[1]
+        self.assertEqual(routes_plan.status, STATUS_UPDATE)
+        self.assertFalse(routes_plan.kept)
+        self.assertEqual(
+            routes_plan.changed_fields,
+            (
+                "routes.gw-agent.profile.custom_flag",
+                "routes.gw-agent.profile.custom_list",
+                "routes.gw-agent.profile.custom_zero",
+            ),
+        )
+        planned_doc = json.loads(routes_plan.planned_bytes.decode("utf-8"))
+        profile = planned_doc["routes"]["gw-agent"]["profile"]
+        self.assertIs(profile["custom_flag"], True)
+        self.assertIs(profile["custom_zero"], False)
+        self.assertIs(profile["custom_list"][0], True)
+
     def test_digest_matches_exact_canonical_json_specification(self):
         config_raw = self._write_input_config()
         xdg_dir = self.root / "xdg-cfg"
@@ -718,6 +768,26 @@ class UserConfigPlanTests(unittest.TestCase):
                     str(self.config_path), env={}, home=str(self.home)
                 )
         self.assertEqual(raised.exception.code, "TRUST_CHANGED_DURING_READ")
+
+    def test_refuses_input_config_changed_during_read(self):
+        raw = self._write_input_config(default_model="gemini-2.5-pro")
+        same_len_raw = raw.replace(b"gemini-2.5-pro", b"gemini-2.5-max")
+        self.assertEqual(len(same_len_raw), len(raw))
+
+        real_read = os.read
+
+        def mutating_read(fd, length):
+            data = real_read(fd, length)
+            if data == raw:
+                self.config_path.write_bytes(same_len_raw)
+            return data
+
+        with mock.patch("os.read", side_effect=mutating_read):
+            with self.assertRaises(UserConfigPlanError) as raised:
+                build_user_config_plan(
+                    str(self.config_path), env={}, home=str(self.home)
+                )
+        self.assertEqual(raised.exception.code, PLAN_CONFIG_INVALID)
 
     def test_refuses_relative_xdg_config_home_and_invalid_input_config(self):
         self._write_input_config()
