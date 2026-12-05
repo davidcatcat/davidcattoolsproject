@@ -339,10 +339,13 @@ class AgyRetryStartTests(unittest.TestCase):
         route = Route()
         with self.assertRaises(LLMToolError) as raised:
             self.retry(task_id, route=route, probe=probe, executor_task=executor_task)
-        self.assertTrue(str(raised.exception).startswith(code), str(raised.exception))
+        exc = raised.exception
+        self.assertTrue(
+            getattr(exc, 'code', None) == code or str(exc).startswith(code),
+            f'expected {code}, got code={getattr(exc, "code", None)!r} msg={exc}')
         self.assertEqual(route.requests, [])
         self.assertEqual(self.store.get(task_id), before)
-        return raised.exception
+        return exc
 
     def task_json(self, request):
         return request['prompt'].split('\nTASK_JSON=', 1)[1]
@@ -440,12 +443,15 @@ class AgyRetryStartTests(unittest.TestCase):
         self.assertIn('check 1', str(error))
 
     def test_gw_agent_failed_start_is_refused(self):
-        record = self.started_task(route='gw-agent')
+        record = self.started_task()
         gw_dev = dict(record['developer'],
                       provider_profile='gw-agent',
                       state='DEVELOPER_UNAVAILABLE',
                       error_code='DEVELOPER_GW_AGENT_CONFIG_INVALID')
-        self.store.force(record['task_id'], developer=gw_dev)
+        self.store.force(
+            record['task_id'],
+            pm_assignment=dict(record['pm_assignment'], route='gw-agent'),
+            developer=gw_dev)
         error = self.assert_refused(record['task_id'], 'START_RETRY_NOT_START_FAILURE')
         self.assertIn('check 1', str(error))
 
