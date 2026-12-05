@@ -101,6 +101,47 @@ class EndedChainTests(FenceChainCase):
         self.assert_chain_moved(second, old, new, middle)
         self.assertEqual({native: self.fence(native) for native in fences}, fences)
 
+    def test_an_unbound_link_after_a_runtime_change_is_checked_under_its_predecessor(self):
+        # Codex old session -> bound Claude successor -> unbound Claude successor.
+        # The unbound link took the Tasks as Claude, so it is checked as Claude, not
+        # under the old Task's Codex runtime (review F1 on #3637).
+        old = self.bind('codex', 'codex-pm')
+        self.codex_transcript(old)
+        task = self.record_task(old, 'codex')
+        bound = self.bind()
+        unbound = self.ended()
+        new = self.bind(account='claude-two')
+        self.claude_transcript(new, self.second)
+        self.chain(old, [bound, unbound], new)
+        fences = {native: self.fence(native) for native in (old, bound, unbound)}
+
+        self.assertEqual(self.adopt(old, new), {'moved': [task['task_id']], 'skipped': []})
+        record = self.store.get(task['task_id'])
+        self.assertEqual(record['pm_session_id'], 'pm-' + new)
+        self.assertEqual(record['pm_provenance'], {
+            **task['pm_provenance'], 'pm_runtime': 'claude-code',
+            'pm_native_session_id': new})
+        (audit,) = record['pm_session_adoptions']
+        self.assertEqual({key: value for key, value in audit.items() if key != 'at'}, {
+            'old_session_key': 'pm-' + old, 'new_session_key': 'pm-' + new,
+            'old_runtime': 'codex', 'new_runtime': 'claude-code',
+            'new_account': 'claude-two', 'liveness': adoption.CODEX_STOPPED})
+        self.assertEqual({native: self.fence(native) for native in fences}, fences)
+        self.assertIsNone(self.fence(new))
+
+    def test_an_unbound_link_after_a_runtime_change_still_refuses_when_running(self):
+        old = self.bind('codex', 'codex-pm')
+        self.codex_transcript(old)
+        task = self.record_task(old, 'codex')
+        bound = self.bind()
+        unbound = self.ended()
+        new = self.bind(account='claude-two')
+        self.claude_transcript(new, self.second)
+        self.chain(old, [bound, unbound], new)
+        running = CLEAN_PS + '77 claude --resume ' + unbound + '\n'
+        self.assert_chain_refused('PM_SESSION_ADOPTION_SUCCESSOR_ACTIVE', old, new, task,
+                                  [bound, unbound], process_lister=lambda: running)
+
     def test_a_chain_at_the_bound_is_adopted(self):
         old, _, task = self.stopped_claude()
         successors = [self.ended() for _ in range(active_pm_inbox._FENCE_CHAIN_LIMIT)]

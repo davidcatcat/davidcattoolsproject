@@ -1044,13 +1044,19 @@ def _fence_chain(fence, old_session_key, new_session_key, root):
     return successors
 
 
-def _successor_runtime(native_id, task_runtime, root):
-    """The runtime a successor's liveness is checked under; None when unknown."""
+def _successor_runtime(native_id, predecessor_runtime, root):
+    """The runtime a successor's liveness is checked under; None when unknown.
+
+    A bound successor runs under its binding's runtime. An unbound successor
+    could only have taken the Tasks under its predecessor's runtime (an unbound
+    new session shares the Task runtime, ``_resolve_new_session``), so it is
+    checked under the runtime of the link before it, not the old Task's.
+    """
     from . import pm_runtime, pm_session_liveness
 
     try:
         if not pm_session_liveness._exists(pm_runtime._binding_path(root, native_id)):
-            return task_runtime
+            return predecessor_runtime
         binding = pm_runtime.current_binding(native_id, state_root=root,
                                              resolve_legacy_account=False)
     except (LLMToolError, OSError):
@@ -1067,6 +1073,8 @@ def _hold_ended_successors(held, successors, task_runtime, cwd, *, root, environ
     """
     from . import pm_runtime, pm_session_liveness
 
+    # Each link's runtime carries forward to the next unbound link.
+    runtime = task_runtime
     for native_id in successors:
         try:
             held.enter_context(pm_runtime.transfer_lock(native_id, root))
@@ -1074,7 +1082,7 @@ def _hold_ended_successors(held, successors, task_runtime, cwd, *, root, environ
             _refuse_adoption('PM_SESSION_ADOPTION_SUCCESSOR_ACTIVE'
                              if getattr(exc, 'pm_runtime_code', None) == 'PM_SESSION_BUSY'
                              else 'PM_SESSION_ADOPTION_SUCCESSOR_LIVENESS_UNKNOWN')
-        runtime = _successor_runtime(native_id, task_runtime, root)
+        runtime = _successor_runtime(native_id, runtime, root)
         if runtime is None:
             _refuse_adoption('PM_SESSION_ADOPTION_SUCCESSOR_LIVENESS_UNKNOWN')
         liveness = pm_session_liveness.check_session(
