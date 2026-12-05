@@ -1,4 +1,23 @@
 {
   "schema_version": 1,
-  "grants": []
+  "grants": [
+    {
+      "issue": 2787,
+      "owner_record_url": "https://github.com/davidcatcat/davidcattoolsproject/issues/2787#issuecomment-7428044628",
+      "mode": "read",
+      "paths": [
+        ".github/workflows/llmtool-linux-ci.yml",
+        ".github/workflows/llmtool-mac-ci.yml"
+      ]
+    },
+    {
+      "issue": 2787,
+      "owner_record_url": "https://github.com/davidcatcat/davidcattoolsproject/issues/2787#issuecomment-7428044628",
+      "mode": "write",
+      "paths": [
+        ".github/workflows/llmtool-linux-ci.yml",
+        ".github/workflows/llmtool-mac-ci.yml"
+      ]
+    }
+  ]
 }
