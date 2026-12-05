@@ -3,6 +3,7 @@
 import importlib
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ from .diagnostics_store import persistence_supported
 from .errors import LLMToolError
 
 COMPONENT_STATUSES = frozenset(('PASS', 'FAIL', 'NOT_RUN', 'SKIPPED'))
+_SUPPORTED_PLATFORM_SYSTEMS = frozenset(('Darwin', 'Linux'))
 _AGENT_CLI_NAMES = ('claude', 'codex', 'agy', 'opencode')
 _GH_AUTH_TIMEOUT_SECONDS = 10
 
@@ -118,6 +120,16 @@ def _check_runtime():
         'PASS',
         {'python_version': version_str, 'pyyaml': True},
     )
+
+
+def _check_platform():
+    """Report the observed operating-system family and machine architecture."""
+    system = platform.system()
+    machine = platform.machine()
+    details = {'os': system, 'machine': machine}
+    if system in _SUPPORTED_PLATFORM_SYSTEMS:
+        return _component('platform', 'PLATFORM_SUPPORTED', 'PASS', details)
+    return _component('platform', 'PLATFORM_UNSUPPORTED', 'FAIL', details)
 
 
 def _check_install_mode():
@@ -329,6 +341,7 @@ def collect_doctor_components():
     """Collect read-only readiness checks for all doctor components."""
     return [
         _check_runtime(),
+        _check_platform(),
         _check_install_mode(),
         _check_git(),
         _check_gh(),
