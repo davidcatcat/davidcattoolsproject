@@ -389,12 +389,22 @@ def _check_policy(raw, patterns):
 
 
 def _read_policy(path, patterns):
-    """Read an existing policy with the real reader; ``None`` when absent."""
+    """Read an existing policy with the real reader; ``None`` when absent.
+
+    Absence is decided once, by one ``lstat`` before the read.  A file that
+    was present there and then disappears during the real reader (at its
+    open or at any of its ``lstat`` calls) has changed during the read and is
+    refused, never planned as absent.
+    """
     try:
-        raw = worker_dispatch._read_policy_file(path)
+        path.lstat()
     except FileNotFoundError:
         return None
-    except RuntimeError:
+    except (OSError, ValueError, TypeError):
+        raise UserConfigPlanError(WORKER_POLICY_INVALID) from None
+    try:
+        raw = worker_dispatch._read_policy_file(path)
+    except (FileNotFoundError, RuntimeError):
         raise UserConfigPlanError(WORKER_POLICY_CHANGED) from None
     except (OSError, ValueError, TypeError):
         raise UserConfigPlanError(WORKER_POLICY_INVALID) from None

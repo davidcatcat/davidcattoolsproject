@@ -540,6 +540,71 @@ class ExistingFileTest(PlanTestBase):
         with self.changing_during_read(self.config_dir / ucp.POLICY_FILE):
             self.assertRefused('WORKER_POLICY_CHANGED', check_unchanged=False)
 
+    @contextlib.contextmanager
+    def policy_removed_during_read(self, step):
+        """Remove the policy inside the real reader just before ``step``.
+
+        ``step`` is ``first-lstat``, ``open`` or ``final-lstat`` of
+        ``worker_dispatch._read_policy_file``; the file exists before the
+        reader starts, so this is a disappearance during the read.
+        """
+        path = self.config_dir / ucp.POLICY_FILE
+        real_reader = worker_dispatch._read_policy_file
+        real_lstat = Path.lstat
+        real_open = os.open
+        state = {'inside': False, 'lstats': 0, 'removed': False}
+
+        def remove_once():
+            if not state['removed']:
+                state['removed'] = True
+                os.unlink(path)
+
+        def reader(target):
+            state['inside'] = True
+            try:
+                return real_reader(target)
+            finally:
+                state['inside'] = False
+
+        def lstat(self_path, *args, **kwargs):
+            if state['inside'] and self_path == path:
+                state['lstats'] += 1
+                if ((step == 'first-lstat' and state['lstats'] == 1) or
+                        (step == 'final-lstat' and state['lstats'] == 2)):
+                    remove_once()
+            return real_lstat(self_path, *args, **kwargs)
+
+        def opener(target, *args, **kwargs):
+            if (state['inside'] and step == 'open' and
+                    os.fspath(target) == os.fspath(path)):
+                remove_once()
+            return real_open(target, *args, **kwargs)
+
+        with mock.patch.object(worker_dispatch, '_read_policy_file', reader), \
+                mock.patch.object(Path, 'lstat', lstat), \
+                mock.patch.object(os, 'open', opener):
+            yield
+        self.assertTrue(state['removed'])
+
+    def test_policy_removed_during_read_is_refused_not_planned(self):
+        # Review F1: a policy present when planning starts and removed at any
+        # point inside the real reader is a change during the read, never an
+        # absent file with a create plan.
+        for step in ('first-lstat', 'open', 'final-lstat'):
+            with self.subTest(step=step):
+                self.write_policy()
+                with self.policy_removed_during_read(step):
+                    self.assertRefused('WORKER_POLICY_CHANGED',
+                                       check_unchanged=False)
+                self.assertFalse((self.config_dir / ucp.POLICY_FILE).exists())
+
+    def test_policy_absent_before_read_is_still_planned_as_create(self):
+        reader = mock.Mock(side_effect=AssertionError('reader called'))
+        with mock.patch.object(worker_dispatch, '_read_policy_file', reader):
+            policy = self.plan().files[0]
+        self.assertEqual((policy.state, policy.action), ('absent', 'create'))
+        reader.assert_not_called()
+
     def test_routes_link_is_refused(self):
         target = self.outside / 'routes.json'
         target.write_bytes(json.dumps(routes_document()).encode('ascii'))
