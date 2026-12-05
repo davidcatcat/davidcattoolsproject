@@ -28,6 +28,7 @@ on:
       - 'tools/safe-git/**'
       - 'tools/api-agent-gateway/**'
       - 'tools/ai-loop/**'
+      - 'tools/treeguard/**'
       - 'AGENTS.md'
       - 'CLAUDE.md'
       - '.claude/skills/**'
@@ -49,6 +50,7 @@ on:
       - 'tools/safe-git/**'
       - 'tools/api-agent-gateway/**'
       - 'tools/ai-loop/**'
+      - 'tools/treeguard/**'
       - 'AGENTS.md'
       - 'CLAUDE.md'
       - '.claude/skills/**'
@@ -336,6 +338,21 @@ jobs:
           for folder in $folders; do
             "$JOB_PYTHON" -B -m unittest discover -s "$folder" -p 'test_*.py' < /dev/null
           done
+      # Issue #2787: a TreeGuard-only change must still produce the required
+      # check (Linux 3.14). Run the TreeGuard tests with the llmtool matrix
+      # Python versions. Before the first TreeGuard slice merges the directory
+      # is absent, so record that and leave the job green.
+      - name: TreeGuard tests
+        if: matrix.shard == 1
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          if [ ! -d tools/treeguard/tests ]; then
+            echo "no TreeGuard tests found: tools/treeguard/tests is missing"
+            exit 0
+          fi
+          "$JOB_PYTHON" -B -m unittest discover -s tools/treeguard/tests -p 'test_*.py' < /dev/null
       - name: Working tree is clean
         shell: bash
         run: |
