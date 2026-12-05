@@ -1,0 +1,106 @@
+"""G1 decision layer for the TreeGuard Git runner (issue #2787).
+
+This module answers one pure decision: given a Git subcommand and its
+arguments, is the request allowed, or is it refused with a stable,
+upper-case reason string?
+
+It runs no process, reads no file, builds no environment, and touches no
+network.  It is deliberately standalone: it does not import the
+outcome-code module of the open slice (PR #3550); the refusal reasons below
+are plain strings defined in this module.
+"""
+
+from dataclasses import dataclass
+
+__all__ = [
+    'ALLOWED_GIT_SUBCOMMANDS',
+    'GIT_SUBCOMMAND_ALLOW_LIST',
+    'REASON_ARGUMENT_NOT_A_STRING',
+    'REASON_SUBCOMMAND_EMPTY',
+    'REASON_SUBCOMMAND_NOT_A_STRING',
+    'REASON_SUBCOMMAND_NOT_ALLOWED',
+    'GitCommandDecision',
+    'decide_git_command',
+]
+
+# Refusal reasons, defined here as plain upper-case strings.  They are stable
+# contracts: production code and tests compare against these exact values.
+REASON_SUBCOMMAND_NOT_A_STRING = 'SUBCOMMAND_NOT_A_STRING'
+REASON_SUBCOMMAND_EMPTY = 'SUBCOMMAND_EMPTY'
+REASON_SUBCOMMAND_NOT_ALLOWED = 'SUBCOMMAND_NOT_ALLOWED'
+REASON_ARGUMENT_NOT_A_STRING = 'ARGUMENT_NOT_A_STRING'
+
+# The allow-list holds only the subcommands the G1 requirements R1-R9, B1 and
+# P1 of issue #2787 need, each paired with the requirement it serves.  Any
+# addition must extend this mapping with its own requirement and update the
+# pinned tests; nothing else may reach the Git runner.
+ALLOWED_GIT_SUBCOMMANDS = {
+    'status': 'R4, R5, R6, R7, R8, R9 worktree and index state',
+    'rev-parse': 'R1 resolving HEAD, refs and commit identifiers',
+    'diff': 'R6 comparing tree contents between commits',
+    'log': 'R7 history and ancestry traversal',
+    'cat-file': 'B1 reading blob and commit object contents, P1 metadata',
+}
+
+# Immutable view of the allowed subcommands (the keys of the mapping above).
+GIT_SUBCOMMAND_ALLOW_LIST = frozenset(ALLOWED_GIT_SUBCOMMANDS)
+
+
+@dataclass(frozen=True)
+class GitCommandDecision:
+    """Outcome of decide_git_command().
+
+    allowed
+        True when the request passed every check.
+    reason
+        A stable upper-case refusal reason string when refused, otherwise an
+        empty string; a decision is never both allowed and carrying a reason.
+    subcommand
+        Echoed unchanged on the allowed path, an empty string when refused.
+    args
+        The arguments as a list of strings on the allowed path, an empty list
+        when refused.
+    """
+
+    allowed: bool
+    reason: str
+    subcommand: str
+    args: list
+
+
+def _refused(reason):
+    """Build a refused decision: never allowed, always carrying its reason."""
+    return GitCommandDecision(
+        allowed=False, reason=reason, subcommand='', args=[])
+
+
+def decide_git_command(subcommand, args=()):
+    """Decide whether a Git subcommand and its arguments are allowed.
+
+    The checks, in order: the subcommand must be a string (bool is rejected),
+    must be non-empty, must sit on the allow-list, and every argument must be
+    a string (bool is rejected).  Each failure is refused with its stable
+    upper-case reason; an allowed decision echoes the subcommand and returns
+    the arguments as a list of strings, unchanged.  A request whose arguments
+    cannot even be listed is refused, not raised on: the decision layer
+    fails closed.
+    """
+    if not isinstance(subcommand, str) or isinstance(subcommand, bool):
+        return _refused(REASON_SUBCOMMAND_NOT_A_STRING)
+    if subcommand == '':
+        return _refused(REASON_SUBCOMMAND_EMPTY)
+    if subcommand not in GIT_SUBCOMMAND_ALLOW_LIST:
+        return _refused(REASON_SUBCOMMAND_NOT_ALLOWED)
+    try:
+        argument_list = list(args)
+    except TypeError:
+        return _refused(REASON_ARGUMENT_NOT_A_STRING)
+    for argument in argument_list:
+        if not isinstance(argument, str) or isinstance(argument, bool):
+            return _refused(REASON_ARGUMENT_NOT_A_STRING)
+    return GitCommandDecision(
+        allowed=True,
+        reason='',
+        subcommand=subcommand,
+        args=argument_list,
+    )
