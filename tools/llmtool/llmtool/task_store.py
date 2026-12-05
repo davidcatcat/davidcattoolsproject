@@ -7068,7 +7068,9 @@ class TaskStore:
         old_line = current.get('lineage')
         if action == 'RESERVE':
             if (old_line is not None or current.get('merge_attempt') is not None or
-                    current.get('abandonment') is not None):
+                    current.get('abandonment') is not None or
+                    # #3597: a continuation successor already belongs to another lineage.
+                    current.get('continues') is not None):
                 _fail('LINEAGE_MEMBER_INVALID')
             if split_child_started(current):
                 # #1781: checked under the child lock, in the reservation write.
@@ -7099,15 +7101,19 @@ class TaskStore:
             if other_id == task_id:
                 continue
             try:
-                line = self._read_at(directory, other_id).get('lineage')
+                record = self._read_at(directory, other_id)
             except _TaskNotFound:
                 continue
             except LLMToolError:
                 _fail('SPLIT_COMMIT_UNKNOWN')  # cannot count the ROOT's children
+            line = record.get('lineage')
             if type(line) is not dict or line.get('lineage_id') != task_id:
                 continue
             if (line.get('state') == 'PENDING' and line.get('kind') == 'child' and
                     line.get('split_op') == entry['op_id']):
+                if record.get('continues') is not None:
+                    # #3597: never commit a continuation successor as a split child.
+                    _fail('LINEAGE_MEMBER_INVALID')
                 reserved.add(other_id)
             elif line.get('kind') == 'child' and line.get('state') != 'PENDING':
                 committed.add(other_id)  # also counts a child written before Owner B
