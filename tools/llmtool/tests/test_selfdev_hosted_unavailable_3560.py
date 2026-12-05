@@ -191,6 +191,40 @@ def _run_advance(store, *, config_path, remote_test=None):
         )
 
 
+def _limit_refusal(**_kwargs):
+    """Injected repair_review that refuses at the repair limit (no repair runs)."""
+    error = RuntimeError('bounded attempt limit')
+    error.review_repair_code = 'REPAIR_LIMIT_REACHED'
+    raise error
+
+
+def _run_repair_advance(store, *, config_path, family_used_up=False, repair_call=None):
+    """Advance on a stored exact-head FAIL receipt with the repair step injected."""
+    runner = lambda _root, _args: SimpleNamespace(returncode=0, stdout=b'')
+    with patch.object(selfdev_test_backend, 'default_config_path', return_value=config_path), \
+         patch.object(task_advance, '_d6_snapshot', return_value=_d6()), \
+         patch.object(task_advance, '_review_outcomes', return_value=[]), \
+         patch.object(task_advance, '_same_out_of_write_remote_failure', return_value=None), \
+         patch.object(task_advance, '_test_family_used_up', return_value=family_used_up), \
+         patch.object(task_advance, '_remote_test_failure_details', return_value=({}, [])), \
+         patch.object(merge_train_store, 'find_by_pr', return_value=None), \
+         patch.object(active_pm_inbox, 'ack', return_value={'acknowledged_now': True}), \
+         patch.object(task_submission_cli, 'run_task_remote_test',
+                      side_effect=AssertionError('no exact-head test may start here')), \
+         redirect_stdout(io.StringIO()):
+        return task_advance.advance(
+            task_id=TASK,
+            store=store,
+            pr_number=PR_NUMBER,
+            cwd='/repo/task',
+            github_get=_github(),
+            repair_review_call=_limit_refusal if repair_call is None else repair_call,
+            publish_git_runner=runner,
+            publish_gh_runner=runner,
+            merge_gh_runner=runner,
+        )
+
+
 def _recording_run(calls, outcome=None, receipt=None, reply=None):
     """Fake run_task_remote_test that records the backend flag and stores one attempt."""
     def fake(args, *, store):
@@ -289,6 +323,90 @@ class HostedUnavailableTests(unittest.TestCase):
                     _outcome('HOSTED_PENDING')])
                 self.assertEqual(task_advance._pre_review_action(other, _d6(), pr, {}, HEAD),
                                  'RUN_REMOTE_TEST')
+
+    def test_timeout_then_hosted_unavailable_twice_waits_with_ec2_instruction(self):
+        # Review finding F1: an older timeout on the head must not keep advance
+        # rerunning once two later hosted attempts could not start or stayed pending.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _write_config(tmp, 'github-hosted')
+            store = _FakeStore(_base_record(remote_test_outcomes=[
+                _outcome('HOSTED_TIMEOUT', result='TIMEOUT')]))
+            calls = []
+
+            # The timeout is rerun once; that rerun stays pending (no instruction yet).
+            res1 = _run_advance(store, config_path=cfg,
+                                remote_test=_recording_run(calls, _outcome('HOSTED_PENDING')))
+            self.assertEqual(res1['step'], 'RUN_REMOTE_TEST')
+            self.assertEqual(res1['codes'], ['HOSTED_PENDING'])
+            self.assertEqual(res1['result']['backend'], 'github-hosted')
+            self.assert_no_instruction(res1)
+
+            # The one hosted rerun; the second pending attempt names the EC2 switch.
+            res2 = _run_advance(store, config_path=cfg,
+                                remote_test=_recording_run(calls, _outcome('HOSTED_PENDING')))
+            self.assertEqual(res2['step'], 'RUN_REMOTE_TEST')
+            self.assertEqual(res2['codes'], ['HOSTED_PENDING'])
+            self.assert_ec2_instruction(res2, cfg)
+
+            # Then advance waits instead of running again for the older timeout.
+            res3 = _run_advance(store, config_path=cfg)
+            self.assertEqual(res3['step'], 'WAITING_OWNER')
+            self.assertEqual(res3['codes'],
+                             [task_advance.REMOTE_TEST_HOSTED_UNAVAILABLE, 'OWNER_NOTICE'])
+            self.assertEqual(res3['result']['owner_notice']['reason'],
+                             task_advance.REMOTE_TEST_HOSTED_UNAVAILABLE)
+            self.assertEqual(res3['result']['owner_notice']['backend'], 'github-hosted')
+            self.assert_ec2_instruction(res3, cfg)
+            self.assertEqual(calls, [True, True])
+            self.assertEqual(selfdev_test_backend.read_backend(cfg), 'github-hosted')
+
+    def test_older_unreachable_or_timeout_does_not_hide_hosted_wait(self):
+        pr = {'number': PR_NUMBER, 'head': {'sha': HEAD}, 'state': 'open', 'merged': False}
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _write_config(tmp, 'github-hosted')
+            with patch.object(selfdev_test_backend, 'default_config_path', return_value=cfg):
+                for older in (_outcome('SSH_UNAVAILABLE'),
+                              _outcome('HOSTED_TIMEOUT', result='TIMEOUT')):
+                    with self.subTest(older=older['code']):
+                        once = _base_record(remote_test_outcomes=[
+                            older, _outcome('HOSTED_PENDING')])
+                        self.assertEqual(
+                            task_advance._pre_review_action(once, _d6(), pr, {}, HEAD),
+                            'RUN_REMOTE_TEST')
+                        twice = _base_record(remote_test_outcomes=[
+                            older, _outcome('HOSTED_PENDING'),
+                            _outcome('HOSTED_DISPATCH_UNCONFIRMED')])
+                        self.assertEqual(
+                            task_advance._pre_review_action(twice, _d6(), pr, {}, HEAD),
+                            'WAITING_OWNER')
+
+    def test_timeout_receipt_order_decides_hosted_wait(self):
+        pr = {'number': PR_NUMBER, 'head': {'sha': HEAD}, 'state': 'open', 'merged': False}
+        receipt = _receipt('TIMEOUT', actions={'run_id': 5},
+                           started_at='2026-12-06T10:00:00Z', ended_at='2026-12-06T10:30:00Z')
+
+        def pending(at):
+            return dict(_outcome('HOSTED_PENDING'), at=at)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _write_config(tmp, 'github-hosted')
+            with patch.object(selfdev_test_backend, 'default_config_path', return_value=cfg):
+                # Both pending attempts ended after the timeout receipt: wait.
+                later = _base_record(remote_test_receipts=[receipt], remote_test_outcomes=[
+                    pending('2026-12-06T11:00:00Z'), pending('2026-12-06T11:10:00Z')])
+                self.assertEqual(task_advance._pre_review_action(later, _d6(), pr, {}, HEAD),
+                                 'WAITING_OWNER')
+                # The timeout receipt is the latest attempt: the timeout rerun as before.
+                earlier = _base_record(remote_test_receipts=[receipt], remote_test_outcomes=[
+                    pending('2026-12-06T09:00:00Z'), pending('2026-12-06T09:10:00Z')])
+                self.assertEqual(task_advance._pre_review_action(earlier, _d6(), pr, {}, HEAD),
+                                 'RUN_REMOTE_TEST')
+                # Unstamped outcomes cannot be ordered: the receipt handling applies.
+                unstamped = _base_record(remote_test_receipts=[receipt], remote_test_outcomes=[
+                    _outcome('HOSTED_PENDING'), _outcome('HOSTED_PENDING')])
+                self.assertEqual(
+                    task_advance._pre_review_action(unstamped, _d6(), pr, {}, HEAD),
+                    'RUN_REMOTE_TEST')
 
     def test_ec2_selected_after_hosted_wait_runs_ec2_without_waiting(self):
         # After the explicit switch back to EC2, stored hosted attempts do not hold the Task.
@@ -433,6 +551,41 @@ class AttemptBackendNameTests(unittest.TestCase):
                 'reason': 'REMOTE_TEST_UNREACHABLE', 'backend': 'ec2'})
             self.assertEqual(res['result']['backend'], 'ec2')
             self.assertNotIn('instruction', res['result'])
+
+    def test_hosted_repair_limit_failure_stop_names_backend(self):
+        # Review finding F2: the repair-limit stop on a hosted FAIL receipt names
+        # its backend; on an EC2 FAIL receipt the stop keeps its previous shape.
+        for family_used_up in (False, True):
+            with self.subTest(family_used_up=family_used_up), \
+                    tempfile.TemporaryDirectory() as tmp:
+                cfg = _write_config(tmp, 'github-hosted')
+                hosted = _FakeStore(_base_record(remote_test_receipts=[
+                    _receipt('FAIL', failure_excerpt='AssertionError', actions={'run_id': 41})]))
+                res = _run_repair_advance(hosted, config_path=cfg,
+                                          family_used_up=family_used_up)
+                self.assertEqual(res['step'], 'STOPPED')
+                self.assertEqual(res['codes'], ['TEST_FAIL_LIMIT_REACHED'])
+                self.assertEqual(res['result']['backend'], 'github-hosted')
+                self.assertNotIn('instruction', res['result'])
+
+                ec2_cfg = _write_config(tmp, 'ec2')
+                ec2 = _FakeStore(_base_record(remote_test_receipts=[
+                    _receipt('FAIL', failure_excerpt='AssertionError')]))
+                res_ec2 = _run_repair_advance(ec2, config_path=ec2_cfg,
+                                              family_used_up=family_used_up)
+                self.assertEqual(res_ec2['step'], 'STOPPED')
+                self.assertEqual(res_ec2['codes'], ['TEST_FAIL_LIMIT_REACHED'])
+                result = res_ec2.get('result')
+                self.assertFalse(isinstance(result, dict) and 'backend' in result)
+
+    def test_with_hosted_failure_backend_keeps_ec2_results(self):
+        add = task_advance._with_hosted_failure_backend
+        hosted = _receipt('FAIL', actions={'run_id': 41})
+        legacy = _receipt('FAIL')
+        self.assertIsNone(add(None, legacy))
+        self.assertEqual(add({'a': 1}, legacy), {'a': 1})
+        self.assertEqual(add(None, hosted), {'backend': 'github-hosted'})
+        self.assertEqual(add({'a': 1}, hosted), {'a': 1, 'backend': 'github-hosted'})
 
     def test_hosted_attempt_named_even_with_ec2_selected(self):
         codes, result = task_advance._remote_test_waiting_result(

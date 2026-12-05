@@ -5430,6 +5430,72 @@ def _remote_test_hosted_unavailable_count(record, d6):
     return count
 
 
+def _parse_stamp(value):
+    """Parse an ISO 8601 stamp to an aware datetime, or None."""
+    if type(value) is not str or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(
+            value[:-1] + '+00:00' if value.endswith('Z') else value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _hosted_outcomes_after_receipt(record, d6, receipt):
+    """True when the trailing hosted unavailable outcomes all ended after receipt.
+
+    Outcomes and receipts are stored in separate lists, so their order is
+    known only from their stamps. An unparsable stamp keeps the receipt as the
+    latest attempt, so the existing receipt handling applies.
+    """
+    ended = _parse_stamp(receipt.get('ended_at') if type(receipt) is dict else None)
+    if ended is None:
+        return False
+    head = d6.get('result_head') if type(d6) is dict else None
+    completion = record.get('completion') if type(record) is dict else None
+    executor_task = completion.get('executor_task_id') if type(completion) is dict else None
+    outcomes = record.get('remote_test_outcomes', []) if type(record) is dict else []
+    if type(outcomes) is not list:
+        return False
+    needed = selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT
+    seen = 0
+    for outcome in reversed(outcomes):
+        if seen >= needed:
+            break
+        if (type(outcome) is not dict or
+                outcome.get('executor_task') != executor_task or
+                outcome.get('sha') != head):
+            continue
+        at = _parse_stamp(outcome.get('at'))
+        if at is None or at <= ended:
+            return False
+        seen += 1
+    return seen >= needed
+
+
+def _hosted_unavailable_wait(record, d6, backend, remote_status, status_receipt):
+    """True when the hosted backend's latest attempts reached the unavailable limit.
+
+    #3560 slice S1 (R3): the trailing exact-head hosted could-not-start or
+    pending outcomes decide the wait even when an older TIMEOUT or unreachable
+    attempt on the same head is still found by _remote_test_status, so an older
+    attempt can never keep advance rerunning without bound. A receipt-backed
+    status counts as older only when every one of those outcomes is stamped
+    after it.
+    """
+    if not selfdev_test_backend.is_hosted_backend(backend):
+        return False
+    if remote_status not in (None, 'TIMEOUT', 'UNREACHABLE'):
+        return False
+    if (_remote_test_hosted_unavailable_count(record, d6) <
+            selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT):
+        return False
+    if status_receipt is not None:
+        return _hosted_outcomes_after_receipt(record, d6, status_receipt)
+    return True
+
+
 def _names_attempt_backend(selected_backend, attempt_backend):
     """True when a reported attempt result names its backend.
 
@@ -5439,6 +5505,22 @@ def _names_attempt_backend(selected_backend, attempt_backend):
     """
     return (selfdev_test_backend.is_hosted_backend(selected_backend) or
             selfdev_test_backend.is_hosted_backend(attempt_backend))
+
+
+def _with_hosted_failure_backend(result, failure_receipt):
+    """Name the hosted backend on a FAIL stop result; EC2 results keep their keys.
+
+    #3560 slice S1 (R3): every failure stop on a hosted FAIL receipt names the
+    backend that ran the attempt, whether or not a result was already built.
+    """
+    backend = selfdev_test_backend.attempt_backend(failure_receipt)
+    if not selfdev_test_backend.is_hosted_backend(backend):
+        return result
+    if result is None:
+        return {'backend': backend}
+    if type(result) is dict:
+        return dict(result, backend=backend)
+    return result
 
 
 def _waiting_attempt_backend(record, d6, remote_status, status_receipt):
@@ -5963,8 +6045,22 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
     extra_modules (#2491) are the exact-head test modules the PR adds or
     changes, so a PASS for the declared modules alone cannot dispatch review.
     """
-    remote_status, _, _ = ((None, None, None) if docs_only else
-                           _remote_test_status(record, d6, extra_modules))
+    remote_status, _, status_receipt = ((None, None, None) if docs_only else
+                                        _remote_test_status(record, d6, extra_modules))
+    # #3560 slice S1 (R3): with the hosted backend selected, a run that could
+    # not be confirmed as started or stayed pending is rerun once on this
+    # commit, then waits like an unreachable EC2 runner. Nothing switches. The
+    # latest hosted attempts decide this before an older timeout or unreachable
+    # attempt on the same head can ask for another run.
+    # The setting is read only once hosted outcomes reached the limit, so the
+    # EC2 timeout and unreachable paths read exactly what they read before.
+    if (not docs_only and remote_status in ('TIMEOUT', 'UNREACHABLE') and
+            _remote_test_hosted_unavailable_count(record, d6) >=
+            selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT and
+            _hosted_unavailable_wait(record, d6,
+                                     selfdev_test_backend.read_setting()['backend'],
+                                     remote_status, status_receipt)):
+        return 'WAITING_OWNER'
     # #2602 item k: the first repeat reruns on this commit; the second waits
     # for the Owner. Neither a timeout nor an unreachable runner is a repair.
     if remote_status == 'TIMEOUT':
@@ -5989,12 +6085,9 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
         if (not selfdev_test_backend.is_hosted_backend(setting['backend']) and
                 _remote_test_busy_count(record, d6) >= setting['ec2_busy_limit']):
             return REMOTE_TEST_BUSY_LIMIT
-        # #3560 slice S1 (R3): with the hosted backend selected, a run that could
-        # not be confirmed as started or stayed pending is rerun once on this
-        # commit, then waits like an unreachable EC2 runner. Nothing switches.
-        if (selfdev_test_backend.is_hosted_backend(setting['backend']) and
-                _remote_test_hosted_unavailable_count(record, d6) >=
-                selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT):
+        # #3560 slice S1 (R3): the hosted wait with no older attempt on the head.
+        if _hosted_unavailable_wait(record, d6, setting['backend'], remote_status,
+                                    status_receipt):
             return 'WAITING_OWNER'
     if not docs_only and remote_status not in ('PASS', 'ADMISSION_DENIED'):
         return 'RUN_REMOTE_TEST'
@@ -9404,9 +9497,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     elif _test_family_used_up(record, number, d6['result_head'], store):
                         # #1502 WP-D D11: the shared EC2/CI count is used up.
                         step, codes = 'STOPPED', ['TEST_FAIL_LIMIT_REACHED']
-                        if (result is None and
-                                selfdev_test_backend.is_hosted_backend(failure_backend)):
-                            result = {'backend': failure_backend}
+                        result = _with_hosted_failure_backend(result, failure_receipt)
                 if step in ('REPAIR_REVIEW', 'REPAIR_RETRY'):
                     if plan:
                         return _plan_action(record, step, codes)
@@ -9446,6 +9537,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             step, codes = 'WAITING_REPAIR', [code]
                         elif code == 'REPAIR_LIMIT_REACHED' and remote_status == 'FAIL':
                             step, codes = 'STOPPED', ['TEST_FAIL_LIMIT_REACHED']
+                            # #3560 slice S1 (R3): the repair-limit stop on a
+                            # hosted FAIL receipt names its backend too.
+                            result = _with_hosted_failure_backend(result, failure_receipt)
                         elif code == 'REVIEW_REPAIR_PM_REQUIRED':
                             step, codes = 'STOPPED', ['REVIEW_REPAIR_PM_REQUIRED']
                         elif code in ('REPAIR_READ_SCOPE_MISSING', 'REPAIR_NO_CODE_FINDING'):
@@ -9678,11 +9772,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             ack_context['failed'] = True
             return _advance_refused(task_id, exc.code)
         remote_status, _, status_receipt = _remote_test_status(record, d6)
-        if (remote_status not in ('TIMEOUT', 'UNREACHABLE') and
-                selfdev_test_backend.is_hosted_backend(backend) and
-                _remote_test_hosted_unavailable_count(record, d6) >=
-                selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT):
-            # #3560 slice S1 (R3): the hosted run could not start or stayed pending.
+        if _hosted_unavailable_wait(record, d6, backend, remote_status, status_receipt):
+            # #3560 slice S1 (R3): the hosted run could not start or stayed pending,
+            # also when an older timeout or unreachable attempt is on the head.
             remote_status = _HOSTED_UNAVAILABLE_STATUS
             ran_on = selfdev_test_backend.BACKEND_GITHUB_HOSTED
         else:
