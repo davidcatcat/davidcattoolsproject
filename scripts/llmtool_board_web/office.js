@@ -133,7 +133,7 @@
     ext: { f: 2, x: 1308, y: 272, w: 124, h: 206, t: "等外部", bg: "#d8d0c8", tag: "#7a7a7a", qa: [10, 40, 104, 100, 104], cap: "等 CI・EC2・額度" },
     review: { f: 1, x: 160, y: 542, w: 300, h: 228, t: "審查區", bg: "#d2b5ff", tag: "#8a55e0", qa: [10, 168, 240, 40, 120], cap: "正式審查" },
     repair: { f: 1, x: 470, y: 542, w: 380, h: 228, t: "修復區", bg: "#ffe066", tag: "#d9920f", qa: [10, 174, 360, 36, 120], cap: "審查沒過，原作者來修" },
-    clinic: { f: 1, x: 860, y: 542, w: 340, h: 228, t: "Debug 診所", bg: "#f7a6e3", tag: "#c0369b", cap: "單子上的 D＝Debug 過幾次；誰正在看診：白板還沒有資料", empty: true },
+    clinic: { f: 1, x: 860, y: 542, w: 340, h: 228, t: "Debug 診所", bg: "#f7a6e3", tag: "#c0369b", qa: [10, 168, 320, 38, 106], cap: "AI Debug 開著、結果還沒記錄的單" },
     ship: { f: 1, x: 1210, y: 542, w: 222, h: 228, t: "出貨口", bg: "#9be3a0", tag: "#3c9a3c", qa: [10, 40, 200, 76, 100], cap: "審查 PASS，等合併上車" }
   };
   Object.keys(R).forEach(function (k) { var r = R[k]; if (r.f !== 4) r.y += OY; r.door = r.x + 16; r.key = k; });
@@ -177,7 +177,8 @@
   // A figure or machine that can be clicked: the key says whose facts to show.
   function ask(node, key) { node.setAttribute("data-info", key); return node; }
 
-  var belts = {}, lamps = {}, car, ibelt, truck, puff, shipBig, wall = {}, MACH, REV, DESKS = [], pmFig, pmLab;
+  var belts = {}, lamps = {}, car, ibelt, truck, puff, shipBig, wall = {}, MACH, REV, DESKS = [], pmFig, pmLab, docFig, docLab;
+  var BEDS = [[R.clinic.x + 18, R.clinic.y + 118], [R.clinic.x + 184, R.clinic.y + 118]];
   var winN = 0;
   function win(room, dx, w) {
     var r = R[room], d = box("v-win", r.x + r.w - dx, r.y + 6, w, 30);
@@ -245,7 +246,8 @@
     dec("sign", R.ext.x + 76, R.ext.y + 150, 4); dec("bench2", R.ext.x + 10, R.ext.y + 160, 4);
     dec("lamp", R.review.x + 262, R.review.y + 118, 4); dec("stamp", R.review.x + 136, R.review.y + 100, 3);
     dec("toolbox", R.repair.x + 150, R.repair.y + 40, 4);
-    dec("medbox", R.clinic.x + 150, R.clinic.y + 46, 4); dec("bed", R.clinic.x + 18, R.clinic.y + 118, 5); dec("bed", R.clinic.x + 184, R.clinic.y + 118, 5);
+    dec("medbox", R.clinic.x + 232, R.clinic.y + 46, 4);
+    BEDS.forEach(function (b) { dec("bed", b[0], b[1], 5); });
     dec("boxes", R.ship.x + 158, R.ship.y + 124, 4);
     truck = el("div", "v-truck", null, el("div", "v-load"), sprite(ART.truck[0], ART.truck[1], 5));
     put(truck, R.ship.x + 70, R.ship.y + 166);
@@ -269,6 +271,9 @@
       dec("desk", r.pos[0] - 10, R.review.y + 108, 4); lab("審查員 " + r.key, r.pos[0] + 26, R.review.y + 146);
       r.fig = figure(r.color, "審查員 " + r.key); ask(r.fig, "rev:" + r.key); place(r.fig, r.pos[0], R.review.y + 66);
     });
+    // the Debug doctor: a nurse hat and a magnifier; busy only while a Debug is open
+    docFig = figure("#ffffff", "Debug 醫生", true); ask(docFig, "dbg"); place(docFig, R.clinic.x + 110, R.clinic.y + 62);
+    docLab = lab("Debug 醫生", R.clinic.x + 134, R.clinic.y + 104);
     pmFig = figure("#f7a07a", "PM"); ask(pmFig, "pm"); place(pmFig, R.pm.x + 26, R.pm.y + 54);
     pmLab = lab("PM", R.pm.x + 50, R.pm.y + 124);
     stage = el("div", "stage", null, bldg);
@@ -313,7 +318,8 @@
   };
   var BLINK16 = { 5: "....bb....bb....", 6: "....bb....bb....", 7: "....ee....ee...." };
   function faceRows(spec) { var out = []; for (var i = 0; i < 13; i++) out.push(spec[i] || "................"); return out; }
-  function figure(color, name) {
+  var HAT = ["....oooooooo....", "...owwwkkwwwo...", "...owwkkkkwwo...", "...owwwkkwwwo...", "...oooooooooo..."];
+  function figure(color, name, hat) {
     var pal = body(color);
     var f = el("button", "v-fig"), bd = el("div", "v-bd");
     f.type = "button"; f.setAttribute("aria-label", name); f.setAttribute("data-face", "normal");
@@ -322,6 +328,7 @@
     var bk = sprite(faceRows(BLINK16), pal, 3, "v-bk");
     bk.style.animationDelay = (-Math.random() * 4.5).toFixed(2) + "s"; bd.appendChild(bk);
     bd.style.animationDelay = (-Math.random() * 2).toFixed(2) + "s";
+    if (hat) { bd.appendChild(sprite(HAT, pal, 3, "v-hat")); f.appendChild(el("span", "v-lens", "🔍")); }
     f.appendChild(el("i", "v-shadow")); f.appendChild(bd);
     f.appendChild(el("span", "v-fx work", "✦")); f.appendChild(el("span", "v-fx zz", "z"));
     bldg.appendChild(f);
@@ -398,6 +405,8 @@
       else if (c.column === "external") { room = "ext"; m.external.push(c); }
       else if (c.column === "blocked") { room = c.step === "WAITING_OWNER" ? "owner" : "board"; m.blocked.push(c); }
       else room = COLROOM[c.column] || "board";
+      // An AI Debug that is open on this work: the ticket lies in the clinic until its result is recorded.
+      if (c.debug_now && room !== "truck") room = "clinic";
       var linux = c.pr && c.ci && c.ci.linux;
       // A PR that only waits for its review while Linux CI runs is still in the test room.
       if (room === "review" && (c.step === "DISPATCH_REVIEW" || c.step === "REVIEW_REDISPATCH") && (linux === "running" || linux === "waiting")) {
@@ -437,6 +446,7 @@
       v.list.push(c);
       if (reviewing(c)) { if (!v.now.length) m.spot[c.id] = [seat.pos[0] - 6, R.review.y + 44, 130]; v.now.push(c); }
     });
+    m.rooms.clinic.slice(0, BEDS.length).forEach(function (c, i) { m.spot[c.id] = [BEDS[i][0] + 2, BEDS[i][1] - 20, 130]; });
     var onMach = { ec2: 0, linux: 0 };
     m.rooms.test.forEach(function (c) {
       var k = c.running === "ec2" ? "ec2" : c._linux === "running" ? "linux" : "";
@@ -462,7 +472,7 @@
   }
   function drawTicket(t) {
     var c = t.c, n = t.node, mini = t.mode === "ride" || t.key.indexOf("lobby") === 0;
-    var key = [label(c), mini, c.route, c.repairs, c.debugs, c.column, c.resend, c.stuck, c.ready, c.running, t.maxW].join("|");
+    var key = [label(c), mini, c.route, c.repairs, c.debugs, c.column, c.resend, c.stuck, c.ready, c.running, t.maxW, c.rca, c.debug_now].join("|");
     if (n._k === key) return;
     n._k = key; n.textContent = "";
     var bar = el("span", "v-stripe");
@@ -472,7 +482,7 @@
     function chip(text, color) { var s = el("span", "v-c", text); s.style.background = color; n.appendChild(s); }
     if (!mini) {
       if (c.repairs) chip("修" + c.repairs, CH.fix);
-      if (c.debugs) chip("D" + c.debugs, CH.dbg);
+      if (c.debugs) chip("D" + c.debugs + (c.rca ? "✓" : ""), CH.dbg);
       if (c.ready) chip("PASS", CH.ok);
       if (c.column === "external") chip("⏳", CH.ext);
       else if (c.resend) chip("↻", CH.late);
@@ -734,6 +744,11 @@
     R.repair.cnt.textContent = "修 " + rooms.repair.filter(function (x) { return x.running; }).length + "・等 " +
       rooms.repair.filter(function (x) { return !x.running; }).length;
     R.ship.cnt.textContent = "等合併 " + rooms.ship.length;
+    R.clinic.cnt.textContent = "看診中 " + rooms.clinic.length;
+    var by = {};
+    rooms.clinic.forEach(function (x) { by[x.debug_now] = 1; });
+    setMood(docFig, rooms.clinic.length > 0, !rooms.clinic.length, rooms.clinic.length ? "focus" : "sleep");
+    docLab.textContent = "Debug 醫生" + (rooms.clinic.length ? " " + Object.keys(by).join("、") : "");
     var asks = m.asksKnown ? d.asks.length : 0;
     R.owner.cnt.textContent = m.asksKnown ? "等你 " + (asks + rooms.owner.length) : "等你 " + BoardCheck.shown(d.asks);
     R.board.cnt.textContent = String(rooms.board.length);
@@ -838,12 +853,16 @@
       row("開發 AI", (c.route || "UNKNOWN") + (c.model ? "・" + c.model : ""));
       row("審查", (c.review_version ? "v" + c.review_version + "・" + (c.review_by || "UNKNOWN") + " " : "") + (c.verdict || "尚無"));
       row("修復次數", String(c.repairs || 0));
-      row("Debug 次數", typeof c.debugs === "number" ? String(c.debugs) : "UNKNOWN");
+      row("Debug 次數", (typeof c.debugs === "number" ? String(c.debugs) : "UNKNOWN") + (c.rca ? "（病因已確認）" : ""));
+      if (c.debug_now) row("Debug", debugSay(c));
       row("執行中", c.running || "未觀察到");
       (c.events || []).slice(-3).forEach(function (e, i) { row(i ? "" : "最近紀錄", e.text); });
     }
     tip.appendChild(el("div", "hint", "完整紀錄在「任務白板」頁點同一張卡"));
     tipAt(node);
+  }
+  function debugSay(c) {
+    return c.debug_now + " 診斷中" + (typeof c.debug_since === "number" ? "，已 " + dur(Math.max(0, data.now - c.debug_since)) : "") + "；結果還沒記錄";
   }
   function showAsk(q, node) {
     tip.textContent = "";
@@ -898,6 +917,11 @@
       var v = m.rev[arg] || { list: [], now: [] };
       head("審查員 " + arg, v.now.length ? "正在審 " + v.now.map(label).join("、") : v.list.length ? "桌上有單子，沒有審查在跑" : "桌上沒有單子");
       many("桌上", v.list.map(line), "沒有");
+    } else if (kind === "dbg") {
+      var sick = m.rooms.clinic;
+      head("Debug 醫生", sick.length ? "有 " + sick.length + " 張單的 AI Debug 開著，結果還沒記錄" : "沒有開著的 AI Debug");
+      many("看診中", sick.map(function (x) { return label(x) + "　" + debugSay(x); }), "沒有");
+      row("說明", "單子上的 D＝Debug 過幾次，✓＝病因已確認");
     } else if (kind === "m" && arg === "ec2") {
       var test = m.rooms.test;
       var run = data.cards.filter(function (x) { return x.running === "ec2"; });

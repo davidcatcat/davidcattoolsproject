@@ -145,6 +145,11 @@ SESSION = re.compile(r"pm-([0-9a-f]{8})")
 TITLE_MAX = 140
 GOAL_MAX = 600
 EVENTS_MAX = 60
+D6_NAME = re.compile(r"[A-Za-z0-9._+-]{1,128}")
+# An AI Debug worktree is named <the Task's worktree>-hd<N>-<7 hex of the head>
+# and bound to a codex-high-debug-... or claude-high-debug-... agent.
+DEBUG_D6 = re.compile(r"(.+)-hd[0-9]+-[0-9a-fA-F]{7}")
+DEBUG_AGENT = re.compile(r"(codex|claude)-high-debug(?:-|$)")
 
 
 def _ts(value) -> float | None:
@@ -439,6 +444,11 @@ def summarize(record: dict, step: str) -> dict:
         "review_by": _review_by(record)[0],
         "review_version": _review_by(record)[1],
         "debugs": len(_list(record, "high_debug")),
+        # AI Debug (#3617): whether a recorded Debug confirmed the cause, and
+        # the names of the Debug worktrees this Task already has a result for.
+        "rca": any(d.get("status") == "RCA_CONFIRMED" for d in _list(record, "high_debug")),
+        "debug_d6": [d["d6"] for d in _list(record, "high_debug")
+                     if type(d.get("d6")) is str and D6_NAME.fullmatch(d["d6"])],
         "executor": completion.get("executor_task_id")
         if type(completion.get("executor_task_id")) is str else "",
     }
@@ -610,9 +620,33 @@ def _root_of(task_id: str, parent: dict[str, str]) -> str:
     return task_id
 
 
+def debug_runs(details, recorded, now: float) -> dict[str, dict]:
+    """{worktree name of the examined Task: {"by", "since"}} for AI Debug runs
+    that look open: a Debug worktree the registry still holds as ACTIVE (the
+    monitor's reader admits only locked, not removed records), bound to a
+    Debug agent, verified within the monitor's D6 window, and with no result
+    recorded on any Task yet. ``details`` is monitor.registry_details();
+    ``recorded`` is every Debug worktree name a Task record already names.
+    A run that died without a record shows until its window ends: the page
+    says the result is not recorded yet, not that a process is running."""
+    out: dict[str, dict] = {}
+    for name, detail in (details or {}).items():
+        found = DEBUG_D6.fullmatch(name) if type(name) is str else None
+        if not found or name in recorded or type(detail) is not tuple or len(detail) < 3:
+            continue
+        agent = DEBUG_AGENT.match(detail[1]) if type(detail[1]) is str else None
+        since = detail[2] if type(detail[2]) in (int, float) else 0
+        if detail[0] != "ACTIVE" or not agent or not 0 <= now - since < monitor.D6_WINDOW:
+            continue
+        run = out.get(found.group(1))
+        if run is None or since > run["since"]:
+            out[found.group(1)] = {"by": agent.group(1), "since": since}
+    return out
+
+
 def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
                 active_hours: float = 12.0, done_hours: float = 24.0,
-                step_of=None, closed_prs=None) -> tuple[list, dict]:
+                step_of=None, closed_prs=None, debugging=None) -> tuple[list, dict]:
     """(cards, counts). ``live`` maps Task ID (or 8-char prefix) to what runs it now;
     ``step_of(task_id)`` gives the next-step code of an unfinished lead Task (by
     default the summary's own ``step``). It is called only for cards shown."""
@@ -719,6 +753,9 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
         events = sorted((e for r in rows for e in (
             [(t, k, ("修復 " if r["id"] in repair_set else "") + x) for t, k, x in r.get("events", ())]
         )), key=lambda e: e[0])[-EVENTS_MAX:]
+        debug = max((debugging[r["executor"]] for r in readable
+                     if debugging and r.get("executor") in debugging),
+                    key=lambda run: run["since"], default=None)
         title = root_row.get("title") or lead.get("title") or ""
         if REPAIR_OF.search(title or ""):
             title = lead.get("title") or title
@@ -743,6 +780,11 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
             "review_by": lead.get("review_by") or "",
             "review_version": lead.get("review_version") or 0,
             "debugs": sum(r.get("debugs") or 0 for r in readable),
+            # An AI Debug whose worktree is open and whose result is not
+            # recorded yet: who runs it ("" when none) and since when.
+            "debug_now": debug["by"] if debug and column != "done" else "",
+            "debug_since": debug["since"] if debug and column != "done" else None,
+            "rca": any(r.get("rca") for r in readable),
             "repairs": max(len(repairs), max((r.get("repair_no") or 0 for r in repairs), default=0)),
             "verdict": lead.get("verdict") or "",
             "project": lead.get("project") or root_row.get("project") or UNKNOWN,
@@ -1328,8 +1370,13 @@ def column_since(cards: list, since: dict, now: float) -> dict:
 class Board:
     def __init__(self, scan: TaskScan, interval: float = 3.0, active_hours: float = 12.0,
                  done_hours: float = 24.0, process_source=None, ci: CiSource | None = None,
-                 snapshot_path: str | None = None, cli_source=None, host_source=None):
+                 snapshot_path: str | None = None, cli_source=None, host_source=None,
+                 debug_source=None):
         self.scan = scan
+        # The D6 registry's view of AI Debug worktrees (#3617). A board built
+        # with its own process source (a test) reads none unless given one.
+        self.debug_source = debug_source or (self._debug_details if process_source is None
+                                             else None)
         self.cli_source = cli_source or running_clis
         self.host_source = host_source or host_status
         self.ci = ci
@@ -1353,6 +1400,10 @@ class Board:
             self.table = monitor.ProcessTable()
         return monitor.collect(table=self.table).processes
 
+    @staticmethod
+    def _debug_details():
+        return monitor.registry_details(monitor.canonical_root())
+
     def refresh(self, now: float | None = None) -> bytes:
         now = time.time() if now is None else now
         problems = []
@@ -1371,9 +1422,17 @@ class Board:
         if self.ci is not None and self.ci.problem:
             problems.append(self.ci.problem)
         asks = getattr(self.ci, "asks", None)
+        try:
+            details = self.debug_source() if self.debug_source is not None else {}
+            open_debug = {name: detail for name, detail in details.items()
+                          if type(name) is str and DEBUG_D6.fullmatch(name)}
+        except Exception as exc:
+            open_debug = {}
+            problems.append(f"D6_REGISTRY_UNAVAILABLE ({type(exc).__name__})：正在 Debug 的單暫不顯示")
         store_changed = self.scan.changed(now)
         inputs = (tuple(sorted(live.items())), tuple(problems), tuple(sorted((clis or {}).items())),
-                  clis is None,
+                  clis is None, tuple(sorted((k, v[0]) for k, v in open_debug.items()
+                                             if type(v) is tuple and v)),
                   json.dumps([badges, sorted(closed_prs or ()), issues, issue_total, asks],
                              sort_keys=True, default=str))
         if (not store_changed and inputs == self.inputs and now - self.built_at < 30
@@ -1387,7 +1446,11 @@ class Board:
             problems.append("STEP_READER_UNAVAILABLE: every column is UNKNOWN")
         cards, counts = build_cards(summaries, live, now, active_hours=self.active_hours,
                                     done_hours=self.done_hours, step_of=self.scan.step,
-                                    closed_prs=closed_prs)
+                                    closed_prs=closed_prs,
+                                    debugging=debug_runs(
+                                        open_debug,
+                                        {name for s in summaries.values()
+                                         for name in s.get("debug_d6", ())}, now))
         attach_ci(cards, badges)
         umbrellas, umbrella_problem = read_umbrellas()
         if umbrella_problem:

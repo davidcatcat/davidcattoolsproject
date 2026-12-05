@@ -307,6 +307,9 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .v-fig[data-face=happy] .v-bk, .v-fig[data-face=sleep] .v-bk, .v-fig[data-face=wow] .v-bk { display: none; }
 .v-fig[data-face=happy] .v-bd { animation: v-cheer .4s steps(4) infinite; }
 @keyframes v-cheer { 0%,100% { transform: translateY(0) rotate(-4deg); } 50% { transform: translateY(-6px) rotate(4deg); } }
+.v-fig .v-hat { position: absolute; left: 0; top: -12px; }
+.v-fig .v-lens { position: absolute; right: -14px; bottom: -2px; font-size: 15px; pointer-events: none; }
+.v-fig.busy .v-lens { animation: v-twinkle .9s steps(2) infinite; }
 .v-fig.small .v-bd { scale: .78; }
 .v-fig.small .v-shadow { scale: .78; }
 .v-fig .v-shadow { position: absolute; left: 6px; bottom: -3px; width: 36px; height: 6px; border-radius: 50%; background: rgba(59,47,58,.18); }
