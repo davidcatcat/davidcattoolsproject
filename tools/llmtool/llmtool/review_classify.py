@@ -115,6 +115,10 @@ WORD_RULING = 'RULING'
 WORD_UPHELD = 'UPHELD'
 WORD_WITHDRAWN = 'WITHDRAWN'
 
+# Review-fail counting (#2680): the repair policy counts FAILs from a derived
+# ``heads`` map. These are its outcome words; only ``FAIL`` is counted.
+FAIL_COUNT_NOT_COUNTED = 'not_counted'
+
 PLACE_STORED_FORMAL_RESULT = 'stored_formal_result'
 PLACE_STORED_RULING_RESULT = 'stored_ruling_result'
 PLACE_COMMENT_RESULT = 'comment_result'
@@ -143,6 +147,14 @@ _PLACE_WORDS = {
     PLACE_EVENT_OUTCOME: {
         'REVIEW_PASS': WORD_PASS, 'REVIEW_FAIL': WORD_FAIL, 'REVIEW_BLOCKED': WORD_BLOCKED},
     PLACE_RULING_COMMENT: {'UPHELD': WORD_UPHELD, 'WITHDRAWN': WORD_WITHDRAWN},
+}
+
+# The derived outcomes the repair-fail-count reader reads (#2680). PASS and
+# FAIL_NO_BLOCKING are recognised outcomes that are not a counted FAIL.
+_FAIL_COUNT_OUTCOMES = {
+    'PASS': FAIL_COUNT_NOT_COUNTED,
+    'FAIL': WORD_FAIL,
+    'FAIL_NO_BLOCKING': FAIL_COUNT_NOT_COUNTED,
 }
 
 PLACES = tuple(_PLACE_WORDS)
@@ -249,6 +261,22 @@ def classify_repair_packet_version(packet):
     if _is_int(version) and 1 <= version <= _MAX_VERSION:
         return version
     return UNKNOWN
+
+
+def classify_fail_count_outcome(value):
+    """Return ``WORD_FAIL`` (counted), ``FAIL_COUNT_NOT_COUNTED`` or 'unknown'.
+
+    #2680: the repair-fail-count reader (#2793 keeps it in
+    ``repair_policy_lineage``) reads a derived ``heads`` map built from review
+    repair claims. ``PASS`` and ``FAIL_NO_BLOCKING`` are known outcomes that
+    are not a counted FAIL; ``FAIL`` is the one counted word. Any other value,
+    including a non-str, is 'unknown'. A ``str`` subclass that equals a listed
+    word is classified as that word, so it keeps the result the old
+    tuple-membership check gave.
+    """
+    if not isinstance(value, str):
+        return UNKNOWN
+    return _FAIL_COUNT_OUTCOMES.get(value, UNKNOWN)
 
 
 def _listed_category(word, place):
