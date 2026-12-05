@@ -28,6 +28,13 @@ on write, so only a hand-edited or foreign record can hold them:
   ``BLOCKED`` with ``REVIEW_TEXT_WITHHELD``. A claim of a recognised kind at a
   version outside 1..9999 (0, -1, 10000) -> was returned with its stored word
   and the text, now ``BLOCKED`` with ``REVIEW_TEXT_WITHHELD`` and no text.
+  A claim that is not a dict (``None``, a list, a tuple, a str, a number, a
+  list of key/value pairs) -> raised an error while the claim was copied or
+  read, now ``BLOCKED`` with ``REVIEW_TEXT_WITHHELD``, without an error. For
+  every claim review_classify answers
+  ``unknown`` for, the returned value is now exactly those two fields: no
+  field of the claim is copied into it (before, the claim's other fields were
+  copied).
 * ``_match_posted``: a claim of unknown kind or version (another ``purpose``
   value, a broken ruling shape, an unknown ``review_kind``, no kind at version
   91 or above, a version outside 1..9999, a non-dict claim) -> was searched as
@@ -39,6 +46,7 @@ by patching the screen function; the real reader still runs. Hash-shaped
 values are built at run time and are synthetic claim shapes, not real hashes.
 """
 
+import copy
 import io
 import json
 import os
@@ -155,6 +163,31 @@ UNKNOWN_RESULT_CLAIMS = {
 }
 
 
+# Claims that are not a dict: review_classify answers unknown for every one.
+NON_DICT_CLAIMS = {
+    'None': lambda: None,
+    'empty list': lambda: [],
+    'empty tuple': lambda: (),
+    'empty str': lambda: '',
+    'str': lambda: 'formal',
+    'int': lambda: 1,
+    'zero': lambda: 0,
+    'bool': lambda: True,
+    'float': lambda: 1.0,
+    'list holding a claim': lambda: [_claim()],
+    'key/value pair list': lambda: [('version', 1)],
+    'key/value pair tuple': lambda: (('version', 1), ('review_kind', 'formal')),
+    'key/value pairs of a whole claim': lambda: list(_claim().items()),
+}
+
+
+class _ClaimDict(dict):
+    """A dict subclass: review_classify reads it as a claim."""
+
+
+WITHHELD = {'verdict': 'BLOCKED', 'review_dispatch_code': 'REVIEW_TEXT_WITHHELD'}
+
+
 def _replays(claims, version=1):
     record = {'review_dispatch_claim': claims}
     return review_dispatch._replays_bound_verdict(
@@ -223,6 +256,17 @@ class ReplaysBoundVerdictTests(unittest.TestCase):
                 self.assertIs(_replays([known, build()], version=version), True)
                 self.assertIs(_replays([build(), build()], version=version),
                               False)
+
+    def test_non_dict_claim_is_skipped_by_itself(self):
+        for name, build in NON_DICT_CLAIMS.items():
+            with self.subTest(name):
+                self.assertIs(_replays([build()]), False)
+                self.assertIs(_replays([build(), _claim()]), True)
+                self.assertIs(_replays([_claim(), build()]), True)
+                self.assertIs(_replays([build(), build()]), False)
+
+    def test_dict_subclass_claim_counts(self):
+        self.assertIs(_replays([_ClaimDict(_claim())]), True)
 
     def test_cli_gate_applies_the_test_gate_to_an_unknown_result(self):
         for name, build in UNKNOWN_RESULT_CLAIMS.items():
@@ -414,6 +458,34 @@ class ReviewReturnTests(unittest.TestCase):
                                  'REVIEW_TEXT_WITHHELD')
                 self.assertNotIn('review_text', output)
                 self.assertNotIn('review_result', output)
+                # Nothing is built from the unknown claim.
+                self.assertEqual(output, WITHHELD)
+
+    def test_non_dict_claim_is_withheld_without_an_error(self):
+        for name, build in NON_DICT_CLAIMS.items():
+            with self.subTest(name):
+                claim = build()
+                before = copy.deepcopy(claim)
+                screen = Mock(side_effect=AssertionError('screened'))
+                with patch.object(task_submission_cli, '_screen_text', screen):
+                    output = review_dispatch._review_return(claim)
+                screen.assert_not_called()
+                self.assertEqual(output, WITHHELD)
+                self.assertNotIn('review_text', output)
+                self.assertNotIn('review_result', output)
+                # The input is not changed.
+                self.assertEqual(claim, before)
+                self.assertIs(type(claim), type(before))
+
+    def test_dict_subclass_claim_is_returned_as_a_claim(self):
+        claim = _ClaimDict(_claim(review_kind='formal'))
+        output = review_dispatch._review_return(claim)
+        self.assertEqual(output['verdict'], 'FAIL')
+        self.assertEqual(output['review_text'], TEXT)
+        self.assertEqual(output['head_sha'], HEAD)
+        self.assertNotIn('review_result', output)
+        self.assertNotIn('review_dispatch_code', output)
+        self.assertIn('review_result', claim)
 
 
 def _comment(body, login=LOGIN, comment_id=5):
@@ -472,6 +544,8 @@ class MatchPostedTests(unittest.TestCase):
                                                   version=10000)
         unknown['not a dict'] = lambda: None
         unknown['a list'] = lambda: [_claim()]
+        unknown.update(('non-dict ' + name, build)
+                       for name, build in NON_DICT_CLAIMS.items())
         for name, build in unknown.items():
             with self.subTest(name):
                 verdict = Mock(side_effect=AssertionError('verdict path'))

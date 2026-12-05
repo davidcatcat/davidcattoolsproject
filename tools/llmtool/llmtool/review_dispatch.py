@@ -1240,16 +1240,23 @@ def _review_return(claim):
     result that is missing or not a dict), returns no word and no text built
     from it: ``BLOCKED`` with ``REVIEW_TEXT_WITHHELD``, so the caller posts
     nothing.
+
+    An unknown answer is decided before the claim is copied or read: the
+    reader returns only the fixed withheld fields and reads nothing from the
+    claim, so a claim of any shape (including one that is not a dict) gives
+    the withheld result instead of an error.
     """
-    output = dict(claim)
-    output.pop('review_result', None)
     category = review_classify.classify_stored_verdict(claim)
     version = review_classify.classify_item_version(claim)
-    result = claim.get('review_result')
     if (version == review_classify.UNKNOWN or
-            category == review_classify.UNKNOWN or
-            (category == review_classify.WORD_BLOCKED and
-             result.get('review_text') == '')):
+            category == review_classify.UNKNOWN):
+        return {'verdict': review_classify.WORD_BLOCKED,
+                'review_dispatch_code': 'REVIEW_TEXT_WITHHELD'}
+    output = dict(claim)
+    output.pop('review_result', None)
+    result = claim.get('review_result')
+    if (category == review_classify.WORD_BLOCKED and
+            result.get('review_text') == ''):
         output['verdict'] = review_classify.WORD_BLOCKED
         output['review_dispatch_code'] = 'REVIEW_TEXT_WITHHELD'
         return output
