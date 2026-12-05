@@ -1682,16 +1682,89 @@ def _ci_job_log_details(job_id, d6_root, fetch):
             _resolve_admissible_test_modules(_ci_log_failing_modules(log_text), d6_root))
 
 
-def _ci_failure_details(run, d6_root, job_log_fetch=None, log_fetch=None, shard_job_ids=()):
+# #3549: a job can fail in a step that runs no test (for example the
+# clean-working-tree step). Its log then names no failing test, and the packet
+# used to say only "details unavailable". The failed step's own lines are kept
+# instead: from the step's "##[group]Run" header to its last "##[error]" line.
+_CI_LOG_ERROR_MARK = '##[error]'
+_CI_LOG_STEP_START = '##[group]Run '
+_CI_FAILED_STEP_NAMES_MAX = 5
+
+
+def _ci_failed_step_names(job_id, head, github_get):
+    """Names of the failed steps of one completed, failed job, or [].
+
+    Read from the job record (actions/jobs/ID). Any unreadable or unbound
+    record gives [], so the excerpt carries only the log lines.
+    """
+    if (github_get is None or type(job_id) is not int or isinstance(job_id, bool) or
+            job_id < 1):
+        return []
+    try:
+        job = github_get(f'actions/jobs/{job_id}')
+    except Exception:
+        return []
+    if (type(job) is not dict or job.get('id') != job_id or
+            (head is not None and job.get('head_sha') != head) or
+            job.get('status') != 'completed' or job.get('conclusion') != 'failure' or
+            type(job.get('steps')) is not list):
+        return []
+    names = []
+    for step in job['steps']:
+        if type(step) is not dict or step.get('conclusion') != 'failure':
+            continue
+        name = step.get('name')
+        if type(name) is not str:
+            continue
+        name = re.sub(r'\s+', ' ', name).strip()[:256]
+        if name and name not in names:
+            names.append(name)
+        if len(names) >= _CI_FAILED_STEP_NAMES_MAX:
+            break
+    return names
+
+
+def _ci_log_step_failure_excerpt(text, step_names=()):
+    """Bounded excerpt of a failed non-test step, or '' without an error line."""
+    lines = text.splitlines()
+    errors = [index for index, line in enumerate(lines) if _CI_LOG_ERROR_MARK in line]
+    if not errors:
+        return ''
+    max_lines = min(repair_policy.ci_excerpt_max_lines(),
+                    review_repair.CI_EXCERPT_MAX_LINES)
+    header = [f'failed_step={name}' for name in step_names][:max(0, max_lines - 2)]
+    first, last = errors[0], errors[-1]
+    start = next((index for index in range(first, -1, -1)
+                  if lines[index].startswith(_CI_LOG_STEP_START)), None)
+    block = lines[first if start is None else start:last + 1]
+    room = max_lines - len(header)
+    if len(block) > room:
+        # Keep the step's Run line, then the lines nearest the errors.
+        block = ([block[0]] + block[len(block) - room + 1:]) if room > 1 else block[-room:]
+    return _ci_log_excerpt('\n'.join(header + block))
+
+
+def _ci_failure_details(run, d6_root, job_log_fetch=None, log_fetch=None, shard_job_ids=(),
+                        github_get=None, head=None):
     """Build failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable.
 
     #1019: shard_job_ids are the failed shard jobs behind an aggregate check. The
     first whose log names a failing test supplies the details and the job_id.
     Without one, the check run's own output and job log are used.
+    #3549: when none of them names a failing test or gives an excerpt, the first
+    job log (shards first) with an error line supplies the failed step's lines
+    and, through github_get, the failed step names.
     """
     if job_log_fetch is None:
         job_log_fetch = log_fetch
-    fetch = _read_ci_job_log if job_log_fetch is None else job_log_fetch
+    raw_fetch = _read_ci_job_log if job_log_fetch is None else job_log_fetch
+    fetched = {}
+
+    def fetch(fetch_job_id):
+        if fetch_job_id not in fetched:
+            fetched[fetch_job_id] = raw_fetch(fetch_job_id)
+        return fetched[fetch_job_id]
+
     workflow_run_id, job_id = _ci_run_identity(run)
     for shard_job_id in shard_job_ids:
         found = _ci_job_log_details(shard_job_id, d6_root, fetch)
@@ -1712,6 +1785,22 @@ def _ci_failure_details(run, d6_root, job_log_fetch=None, log_fetch=None, shard_
         found = _ci_job_log_details(job_id, d6_root, fetch)
         if found is not None:
             excerpt, failing_tests, failing_modules = found
+    if not failing_tests and not excerpt.strip():
+        for step_job_id in (*shard_job_ids, job_id):
+            if step_job_id is None:
+                continue
+            try:
+                log_text = _ci_job_log_text(fetch(step_job_id))
+            except Exception:
+                log_text = None
+            if log_text is None or _CI_LOG_ERROR_MARK not in log_text:
+                continue
+            # Outside the try: a screen refusal is never swallowed.
+            step_excerpt = _ci_log_step_failure_excerpt(
+                log_text, _ci_failed_step_names(step_job_id, head, github_get))
+            if step_excerpt.strip():
+                excerpt, job_id = step_excerpt, step_job_id
+                break
     details_unavailable = not excerpt.strip() and not failing_tests
     return excerpt, failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable
 
@@ -2325,7 +2414,7 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                          if conclusion == 'failure' and run.get('name') == linux_check else [])
     excerpt, failing_tests, failing_modules, workflow_run_id, job_id, details_unavailable = (
         _ci_failure_details(run, d6.get('root'), job_log_fetch=cached_job_log_fetch,
-                            shard_job_ids=shard_job_ids))
+                            shard_job_ids=shard_job_ids, github_get=github_get, head=head))
     ci_failure = {
         'head': head,
         'check_name': run['name'],
