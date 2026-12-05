@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -118,6 +119,24 @@ def _check_runtime():
         'PASS',
         {'python_version': version_str, 'pyyaml': True},
     )
+
+
+def _machine_architecture():
+    """Return the interpreter machine type without a subprocess or file read."""
+    try:
+        return os.uname().machine
+    except (AttributeError, OSError):
+        return platform.machine()
+
+
+def _check_platform():
+    """Report the observed operating-system family and machine architecture."""
+    families = {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}
+    os_family = families.get(sys.platform, sys.platform)
+    details = {'os_family': os_family, 'architecture': _machine_architecture()}
+    if sys.platform == 'darwin' or sys.platform.startswith('linux'):
+        return _component('platform', 'PLATFORM_TARGETED', 'PASS', details)
+    return _component('platform', 'PLATFORM_UNSUPPORTED', 'FAIL', details)
 
 
 def _check_install_mode():
@@ -329,6 +348,7 @@ def collect_doctor_components():
     """Collect read-only readiness checks for all doctor components."""
     return [
         _check_runtime(),
+        _check_platform(),
         _check_install_mode(),
         _check_git(),
         _check_gh(),

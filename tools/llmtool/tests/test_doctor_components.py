@@ -239,6 +239,7 @@ class DoctorComponentsTests(unittest.TestCase):
         fake_components = [
             doctor._component('runtime', 'RUNTIME_OK', 'PASS'),
             doctor._component('install_mode', 'INSTALL_MODE_SOURCE', 'PASS'),
+            doctor._component('platform', 'PLATFORM_TARGETED', 'PASS'),
             doctor._component('git', 'GIT_AVAILABLE', 'PASS'),
             doctor._component('gh', 'GH_CLI_MISSING', 'SKIPPED'),
             doctor._component('agent_clis', 'AGENT_CLIS_ALL_AVAILABLE', 'PASS'),
@@ -263,10 +264,10 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertTrue(payload['offline_only'])
         self.assertEqual(payload['overall'], 'ready')
         self.assertFalse(payload['degraded'])
-        self.assertEqual(payload['summary'], {'pass': 6, 'fail': 0, 'not_run': 1, 'skipped': 2})
+        self.assertEqual(payload['summary'], {'pass': 7, 'fail': 0, 'not_run': 1, 'skipped': 2})
         by_name = {item['name']: item for item in payload['components']}
         self.assertEqual(set(by_name), {
-            'runtime', 'install_mode', 'git', 'gh',
+            'runtime', 'install_mode', 'platform', 'git', 'gh',
             'agent_clis', 'developer_routes', 'dispatch_policy', 'provider_probe',
             'project_registry',
         })
@@ -294,6 +295,7 @@ class DoctorComponentsTests(unittest.TestCase):
         fake_components = [
             doctor._component('runtime', 'RUNTIME_OK', 'PASS'),
             doctor._component('install_mode', 'INSTALL_MODE_SOURCE', 'PASS'),
+            doctor._component('platform', 'PLATFORM_TARGETED', 'PASS'),
             doctor._component('git', 'GIT_AVAILABLE', 'PASS'),
             doctor._component('gh', 'GH_CLI_MISSING', 'SKIPPED'),
             doctor._component('agent_clis', 'AGENT_CLIS_ALL_AVAILABLE', 'PASS'),
@@ -310,7 +312,7 @@ class DoctorComponentsTests(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(payload['overall'], 'not-ready')
         self.assertFalse(payload['degraded'])
-        self.assertEqual(payload['summary'], {'pass': 6, 'fail': 1, 'not_run': 1, 'skipped': 2})
+        self.assertEqual(payload['summary'], {'pass': 7, 'fail': 1, 'not_run': 1, 'skipped': 2})
         by_name = {item['name']: item for item in payload['components']}
         self.assertEqual(by_name['config'], {'name': 'config', 'code': 'CONFIG_INVALID', 'status': 'FAIL'})
         self.assertNotIn('malformed', out + err)
@@ -324,6 +326,7 @@ class DoctorComponentsTests(unittest.TestCase):
         fake_components = [
             doctor._component('runtime', 'RUNTIME_OK', 'PASS'),
             doctor._component('install_mode', 'INSTALL_MODE_SOURCE', 'PASS'),
+            doctor._component('platform', 'PLATFORM_TARGETED', 'PASS'),
             doctor._component('git', 'GIT_AVAILABLE', 'PASS'),
             doctor._component('gh', 'GH_CLI_MISSING', 'SKIPPED'),
             doctor._component('agent_clis', 'AGENT_CLIS_ALL_AVAILABLE', 'PASS'),
@@ -340,7 +343,7 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertEqual((status, err), (1, ''))
         payload = json.loads(out)
         self.assertEqual(payload['overall'], 'not-ready')
-        self.assertEqual(payload['summary'], {'pass': 6, 'fail': 1, 'not_run': 1, 'skipped': 2})
+        self.assertEqual(payload['summary'], {'pass': 7, 'fail': 1, 'not_run': 1, 'skipped': 2})
         by_name = {item['name']: item for item in payload['components']}
         self.assertEqual(by_name['diagnostics_store'],
                          {'name': 'diagnostics_store', 'code': 'STORE_UNSAFE', 'status': 'FAIL'})
@@ -354,7 +357,7 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertEqual((both_status, both_err), (1, ''))
         both_payload = json.loads(both_out)
         self.assertEqual(both_payload['overall'], 'not-ready')
-        self.assertEqual(both_payload['summary'], {'pass': 6, 'fail': 2, 'not_run': 1, 'skipped': 2})
+        self.assertEqual(both_payload['summary'], {'pass': 7, 'fail': 2, 'not_run': 1, 'skipped': 2})
         both_by_name = {item['name']: item for item in both_payload['components']}
         self.assertEqual(both_by_name['config'],
                          {'name': 'config', 'code': 'CONFIG_INVALID', 'status': 'FAIL'})

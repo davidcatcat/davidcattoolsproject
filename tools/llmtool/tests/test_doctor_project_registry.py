@@ -103,10 +103,13 @@ class DoctorProjectRegistryTests(unittest.TestCase):
     def _invoke_json(self):
         out = io.StringIO()
         err = io.StringIO()
+        # Pin diagnostics state under the temporary base; never fall back to the
+        # default ~/.local/state/llmtool location.
         env = {'LLMTOOL_HOME': str(self.state)}
         gh_skipped = doctor._component('gh', 'GH_CLI_MISSING', 'SKIPPED', {'available': False})
         with patch('llmtool.config.Path.home', return_value=self.home), \
                 patch('llmtool.config.Path.cwd', return_value=self.project), \
+                patch('llmtool.doctor.Path.home', return_value=self.home), \
                 patch('llmtool.doctor._check_gh', return_value=gh_skipped), \
                 patch.dict(os.environ, env, clear=True), \
                 redirect_stdout(out), redirect_stderr(err):
@@ -124,7 +127,10 @@ class DoctorProjectRegistryTests(unittest.TestCase):
         self.assertEqual(component['code'], 'PROJECT_REGISTRY_ABSENT')
         self.assertEqual(_snapshot(self.home), before)
 
+        before_json = _snapshot(self.base)
         payload = self._invoke_json()
+        self.assertEqual(_snapshot(self.base), before_json)
+        self.assertFalse((self.base / '.local').exists())
         by_name = {item['name']: item for item in payload['components']}
         self.assertEqual(by_name['project_registry']['status'], 'SKIPPED')
         self.assertEqual(
