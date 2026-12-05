@@ -643,13 +643,212 @@ class SettleCandidateTests(_RecognisedMixin, unittest.TestCase):
                 self.assertEqual(store.calls, [])
 
 
+def _claude_fail_comment(version=1, comment_id=5, stamp=NEW):
+    body = _verdict_body(
+        version, 'FAIL', actor='Claude', task_id=SETTLE_TASK,
+        run_id=SETTLE_RUN, contract=SETTLE_CONTRACT).replace(
+            'status=FAIL -->', 'status=FIX -->', 1)
+    return {'id': comment_id, 'body': body,
+            'created_at': stamp, 'updated_at': stamp}
+
+
+class CommentVerdictTests(unittest.TestCase):
+    """_comment_verdict classifies marker and status-line words via review_classify."""
+
+    def test_recognised_claude_and_codex_words_behave_as_on_main(self):
+        task = _settle_task()
+        passed = _pass_comment()
+        self.assertEqual(
+            review_result._comment_verdict(passed, head=HEAD, version=1, task=task),
+            (NEW, 5, 'REVIEW_PASS', 0))
+
+        failed = _claude_fail_comment()
+        self.assertEqual(
+            review_result._comment_verdict(failed, head=HEAD, version=1, task=task),
+            (NEW, 5, 'REVIEW_FAIL', 1))
+
+        for verdict in ('FIX', 'BLOCKED'):
+            with self.subTest(verdict=verdict):
+                comment = {
+                    'id': 6,
+                    'body': _verdict_body(
+                        1, verdict, actor='Claude', task_id=SETTLE_TASK,
+                        run_id=SETTLE_RUN, contract=SETTLE_CONTRACT),
+                    'created_at': NEW, 'updated_at': NEW,
+                }
+                self.assertEqual(
+                    review_result._comment_verdict(
+                        comment, head=HEAD, version=1, task=task),
+                    (NEW, 6, 'REVIEW_FAIL', 1))
+
+        codex_pass = {
+            'id': 7,
+            'body': _verdict_body(
+                1, 'PASS', actor='Codex', task_id=SETTLE_TASK,
+                run_id=SETTLE_RUN, contract=SETTLE_CONTRACT),
+            'created_at': NEW, 'updated_at': NEW,
+        }
+        self.assertEqual(
+            review_result._comment_verdict(
+                codex_pass, head=HEAD, version=1, task=task),
+            (NEW, 7, 'REVIEW_PASS', 0))
+
+    def test_mismatched_marker_on_pass_is_fail(self):
+        task = _settle_task()
+        comment = _pass_comment()
+        comment['body'] = comment['body'].replace('status=PASS -->', 'status=FIX -->', 1)
+        self.assertEqual(
+            review_result._comment_verdict(comment, head=HEAD, version=1, task=task),
+            (NEW, 5, 'REVIEW_FAIL', 0))
+
+
+class ClaudeFailResultTests(_RecognisedMixin, unittest.TestCase):
+    """_claude_fail_result classifies claim kind, version and verdict words via review_classify."""
+
+    def _dispatched_claim(self, version=1, **changes):
+        claim = {'state': 'DISPATCHED', 'executor_task': EXECUTOR, 'pr': PR,
+                 'head_sha': HEAD, 'version': version, 'updated_at': OLD}
+        return _apply(claim, changes)
+
+    def test_recognised_formal_and_security_claims_return_held_result(self):
+        event_id = review_result.verdict_event_id(
+            SETTLE_TASK, SETTLE_RUN, HEAD, 1, 'REVIEW_FAIL', 5)
+        for version, changes in ((1, {}), (91, {'review_kind': 'security'})):
+            with self.subTest(version=version):
+                claim = self._dispatched_claim(version=version, **changes)
+                task = _settle_task(claim)
+                result = review_result._claude_fail_result(
+                    task, claim, _claude_fail_comment(version=version),
+                    head=HEAD, version=version, event_id=event_id)
+                self.assertIsNotNone(result)
+                self.assertEqual(result['verdict'], 'FAIL')
+                self.assertEqual(result['comment_id'], 5)
+                self.assertEqual(result['event_id'], event_id)
+
+    def test_non_qualifying_comment_returns_none(self):
+        claim = self._dispatched_claim()
+        task = _settle_task(claim)
+        event_id = review_result.verdict_event_id(
+            SETTLE_TASK, SETTLE_RUN, HEAD, 1, 'REVIEW_FAIL', 5)
+        self.assertIsNone(review_result._claude_fail_result(
+            task, claim, _pass_comment(), head=HEAD, version=1, event_id=event_id))
+
+    def test_ruling_claim_returns_none(self):
+        # main: _claude_fail_result read no claim kind; now a ruling returns None.
+        claim = _ruling(2, state='DISPATCHED', review_result=_DROP)
+        self.assert_recognised(claim, 'ruling')
+        task = _settle_task(claim)
+        event_id = review_result.verdict_event_id(
+            SETTLE_TASK, SETTLE_RUN, HEAD, 2, 'REVIEW_FAIL', 5)
+        self.assertIsNone(review_result._claude_fail_result(
+            task, claim, _claude_fail_comment(version=2),
+            head=HEAD, version=2, event_id=event_id))
+
+    def test_unknown_claim_builds_no_result(self):
+        # main: _claude_fail_result read no claim kind or version and returned a dict.
+        event_id = review_result.verdict_event_id(
+            SETTLE_TASK, SETTLE_RUN, HEAD, 1, 'REVIEW_FAIL', 5)
+        for name, changes in UNKNOWN_SHAPES:
+            with self.subTest(name=name):
+                claim = _apply(self._dispatched_claim(), dict(changes))
+                self.assert_unknown(claim)
+                task = _settle_task(claim)
+                self.assertIsNone(review_result._claude_fail_result(
+                    task, claim, _claude_fail_comment(),
+                    head=HEAD, version=1, event_id=event_id))
+
+    def test_dict_subclass_claim_matches_plain_dictionary(self):
+        plain = self._dispatched_claim()
+        wrapped = _ClaimMapping(self._dispatched_claim())
+        event_id = review_result.verdict_event_id(
+            SETTLE_TASK, SETTLE_RUN, HEAD, 1, 'REVIEW_FAIL', 5)
+        comment = _claude_fail_comment()
+        self.assertEqual(
+            review_result._claude_fail_result(
+                _settle_task(wrapped), wrapped, comment,
+                head=HEAD, version=1, event_id=event_id),
+            review_result._claude_fail_result(
+                _settle_task(plain), plain, comment,
+                head=HEAD, version=1, event_id=event_id))
+
+
+class HoldClaudeFailTests(_RecognisedMixin, unittest.TestCase):
+    """_hold_claude_fail classifies claim kind and version via review_classify."""
+
+    class _MemoryStore:
+        def __init__(self, task):
+            self.task = dict(task, record_sha256='synthetic-sha')
+            self.calls = []
+
+        def get(self, task_id):
+            return self.task
+
+        def compare_and_update(self, task_id, **kwargs):
+            self.calls.append((task_id, kwargs))
+            return {'record_sha256': 'synthetic-sha-2'}
+
+    def _dispatched_claim(self, version=1, **changes):
+        claim = {'state': 'DISPATCHED', 'executor_task': EXECUTOR, 'pr': PR,
+                 'head_sha': HEAD, 'version': version, 'updated_at': OLD}
+        return _apply(claim, changes)
+
+    def test_ruling_claim_is_skipped_without_writing(self):
+        ruling = _ruling(2, state='DISPATCHED', review_result=_DROP)
+        self.assert_recognised(ruling, 'ruling')
+        store = self._MemoryStore(_settle_task(ruling))
+        event_id = review_result.verdict_event_id(
+            SETTLE_TASK, SETTLE_RUN, HEAD, 2, 'REVIEW_FAIL', 5)
+        review_result._hold_claude_fail(
+            store, SETTLE_TASK, executor_task=EXECUTOR, pr_number=PR,
+            version=2, kind='formal', comment=_claude_fail_comment(version=2),
+            event_id=event_id)
+        self.assertEqual(store.calls, [])
+
+    def test_unknown_claim_on_same_head_does_not_stop_recognised_claim(self):
+        recognised = self._dispatched_claim(version=1)
+        unknown = _apply(self._dispatched_claim(version=1),
+                         {'purpose': 'future_purpose'})
+        self.assert_unknown(unknown)
+        store = self._MemoryStore(_settle_task(recognised, unknown))
+        event_id = review_result.verdict_event_id(
+            SETTLE_TASK, SETTLE_RUN, HEAD, 1, 'REVIEW_FAIL', 5)
+        review_result._hold_claude_fail(
+            store, SETTLE_TASK, executor_task=EXECUTOR, pr_number=PR,
+            version=1, kind='formal', comment=_claude_fail_comment(),
+            event_id=event_id)
+        self.assertEqual(len(store.calls), 1)
+        change = store.calls[0][1]['review_comment_result']
+        self.assertEqual(change['result']['verdict'], 'FAIL')
+
+    def test_dict_subclass_claim_matches_plain_dictionary(self):
+        event_id = review_result.verdict_event_id(
+            SETTLE_TASK, SETTLE_RUN, HEAD, 1, 'REVIEW_FAIL', 5)
+        comment = _claude_fail_comment()
+        plain = self._dispatched_claim()
+        wrapped = _ClaimMapping(self._dispatched_claim())
+        plain_store = self._MemoryStore(_settle_task(plain))
+        wrapped_store = self._MemoryStore(_settle_task(wrapped))
+        review_result._hold_claude_fail(
+            plain_store, SETTLE_TASK, executor_task=EXECUTOR, pr_number=PR,
+            version=1, kind='formal', comment=comment, event_id=event_id)
+        review_result._hold_claude_fail(
+            wrapped_store, SETTLE_TASK, executor_task=EXECUTOR, pr_number=PR,
+            version=1, kind='formal', comment=comment, event_id=event_id)
+        self.assertEqual(len(wrapped_store.calls), 1)
+        self.assertEqual(
+            wrapped_store.calls[0][1]['review_comment_result']['result']['verdict'],
+            plain_store.calls[0][1]['review_comment_result']['result']['verdict'])
+
+
 class GuardTests(unittest.TestCase):
     def test_the_migrated_readers_read_no_kind_version_or_word_directly(self):
         source = Path(review_result.__file__).read_text(encoding='utf-8')
         found = scan_source(source)
         for name in ('diagnosis_review_body', '_comment_result_text',
                      '_claim_for', '_completed_claim_result',
-                     '_settle_candidate', '_settle_unknown_claim'):
+                     '_settle_candidate', '_settle_unknown_claim',
+                     '_comment_verdict', '_claude_fail_result',
+                     '_hold_claude_fail'):
             self.assertNotIn(name, found)
 
 
