@@ -532,6 +532,162 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
             self.assertEqual(res_hosted['result']['remote_test']['result'], 'PASS')
             self.assertNotIn('backend', res_hosted['result'])
 
+    def test_hosted_timeout_receipt_then_hosted_unavailable_reruns_then_stops_with_ec2_instruction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / 'selfdev-test-backend.json'
+            _write_backend(cfg_path, 'github-hosted')
+            for use_timestamps in (False, True):
+                with self.subTest(use_timestamps=use_timestamps):
+                    receipt_extra = ({'ended_at': '2026-12-05T12:00:00Z'}
+                                     if use_timestamps else {})
+                    store = _FakeStore(_base_record(remote_test_receipts=[
+                        _receipt('TIMEOUT', hosted_run_id=99, **receipt_extra),
+                    ]))
+                    calls = []
+
+                    def fake_hosted_pending(args, *, store):
+                        calls.append(bool(getattr(args, 'hosted', False)))
+                        outcome = _outcome('HOSTED_PENDING', sha=args.sha)
+                        if use_timestamps:
+                            outcome['at'] = f'2026-12-05T12:0{len(calls)}:00.000000Z'
+                        store.append_remote_test_outcome(args.task_id, outcome)
+                        return {'result': 'UNAVAILABLE', 'code': 'HOSTED_PENDING'}
+
+                    with patch.object(task_submission_cli, 'run_task_remote_test',
+                                      side_effect=fake_hosted_pending):
+                        first = _run_advance(store, config_path=cfg_path)
+                        self.assertEqual(first['step'], 'RUN_REMOTE_TEST')
+                        self.assertEqual(first['codes'], ['HOSTED_PENDING'])
+                        self.assertEqual(first['result']['backend'], 'GitHub-hosted')
+                        self.assertNotIn('remote_test', first['result'])
+                        _assert_has_ec2_instruction(self, first, cfg_path)
+
+                        # One HOSTED_PENDING after a TIMEOUT receipt still reruns once.
+                        planned_rerun = _run_advance(store, config_path=cfg_path, plan=True)
+                        self.assertEqual(planned_rerun['step'], 'RUN_REMOTE_TEST')
+
+                        second = _run_advance(store, config_path=cfg_path)
+                        self.assertEqual(second['step'], 'RUN_REMOTE_TEST')
+                        self.assertEqual(second['codes'], ['HOSTED_PENDING'])
+                        self.assertEqual(second['result']['backend'], 'GitHub-hosted')
+                        self.assertNotIn('remote_test', second['result'])
+                        _assert_has_ec2_instruction(self, second, cfg_path)
+
+                    self.assertEqual(calls, [True, True])
+
+                    with patch.object(
+                        task_submission_cli,
+                        'run_task_remote_test',
+                        side_effect=AssertionError('must not run after two hosted unavailables'),
+                    ):
+                        planned_wait = _run_advance(store, config_path=cfg_path, plan=True)
+                        waiting = _run_advance(store, config_path=cfg_path)
+
+                    for out in (planned_wait, waiting):
+                        self.assertEqual(out['step'], 'WAITING_OWNER')
+                        self.assertEqual(out['codes'], ['REMOTE_TEST_UNREACHABLE', 'OWNER_NOTICE'])
+                        self.assertEqual(out['result']['backend'], 'GitHub-hosted')
+                        self.assertEqual(out['result']['owner_notice'], {
+                            'task_id': TASK,
+                            'pr': PR_NUMBER,
+                            'head': HEAD,
+                            'reason': 'REMOTE_TEST_UNREACHABLE',
+                            'backend': 'GitHub-hosted',
+                        })
+                        _assert_has_ec2_instruction(self, out, cfg_path)
+
+    def test_mixed_backend_timeouts_do_not_combine_and_name_current_backend(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / 'selfdev-test-backend.json'
+
+            # EC2 TIMEOUT receipt + outcome, then switch to github-hosted:
+            # hosted still gets its own rerun-once-then-wait and names GitHub-hosted.
+            _write_backend(cfg_path, 'github-hosted')
+            store_hosted = _FakeStore(_base_record(
+                remote_test_receipts=[_receipt('TIMEOUT')],
+                remote_test_outcomes=[_outcome('SSH_TIMEOUT', result='TIMEOUT')],
+            ))
+            self.assertEqual(
+                _run_advance(store_hosted, config_path=cfg_path, plan=True)['step'],
+                'RUN_REMOTE_TEST',
+            )
+            hosted_calls = []
+
+            def fake_hosted_timeout(args, *, store):
+                hosted_calls.append(bool(getattr(args, 'hosted', False)))
+                store.append_remote_test_outcome(
+                    args.task_id,
+                    _outcome('HOSTED_TIMEOUT', sha=args.sha, result='TIMEOUT'),
+                )
+                return {'result': 'TIMEOUT', 'code': 'HOSTED_TIMEOUT'}
+
+            with patch.object(task_submission_cli, 'run_task_remote_test',
+                              side_effect=fake_hosted_timeout):
+                first_hosted = _run_advance(store_hosted, config_path=cfg_path)
+                self.assertEqual(first_hosted['step'], 'RUN_REMOTE_TEST')
+                self.assertEqual(first_hosted['codes'], ['HOSTED_TIMEOUT'])
+                self.assertEqual(first_hosted['result']['backend'], 'GitHub-hosted')
+                _assert_no_instruction(self, first_hosted)
+
+                # One hosted timeout must rerun once (EC2 timeouts do not combine).
+                self.assertEqual(
+                    _run_advance(store_hosted, config_path=cfg_path, plan=True)['step'],
+                    'RUN_REMOTE_TEST',
+                )
+                second_hosted = _run_advance(store_hosted, config_path=cfg_path)
+                self.assertEqual(second_hosted['step'], 'RUN_REMOTE_TEST')
+                self.assertEqual(second_hosted['codes'], ['HOSTED_TIMEOUT'])
+                self.assertEqual(second_hosted['result']['backend'], 'GitHub-hosted')
+                _assert_no_instruction(self, second_hosted)
+
+            self.assertEqual(hosted_calls, [True, True])
+            waiting_hosted = _run_advance(store_hosted, config_path=cfg_path)
+            self.assertEqual(waiting_hosted['step'], 'WAITING_OWNER')
+            self.assertEqual(waiting_hosted['codes'], ['REMOTE_TEST_TIMEOUT', 'OWNER_NOTICE'])
+            self.assertEqual(waiting_hosted['result']['backend'], 'GitHub-hosted')
+            self.assertEqual(waiting_hosted['result']['owner_notice']['backend'], 'GitHub-hosted')
+            _assert_no_instruction(self, waiting_hosted)
+
+            # Hosted TIMEOUT receipt + outcome, then switch to ec2:
+            # EC2 still gets its own rerun-once-then-wait and names EC2.
+            _write_backend(cfg_path, 'ec2')
+            store_ec2 = _FakeStore(_base_record(
+                remote_test_receipts=[_receipt('TIMEOUT', hosted_run_id=104)],
+                remote_test_outcomes=[_outcome('HOSTED_TIMEOUT', result='TIMEOUT')],
+            ))
+            self.assertEqual(
+                _run_advance(store_ec2, config_path=cfg_path, plan=True)['step'],
+                'RUN_REMOTE_TEST',
+            )
+            ec2_calls = []
+
+            def fake_ec2_timeout(args, *, store):
+                ec2_calls.append(bool(getattr(args, 'hosted', False)))
+                store.append_remote_test_outcome(
+                    args.task_id,
+                    _outcome('SSH_TIMEOUT', sha=args.sha, result='TIMEOUT'),
+                )
+                return {'result': 'TIMEOUT', 'code': 'SSH_TIMEOUT'}
+
+            with patch.object(task_submission_cli, 'run_task_remote_test',
+                              side_effect=fake_ec2_timeout):
+                first_ec2 = _run_advance(store_ec2, config_path=cfg_path)
+                self.assertEqual(first_ec2['result']['backend'], 'EC2')
+                self.assertEqual(
+                    _run_advance(store_ec2, config_path=cfg_path, plan=True)['step'],
+                    'RUN_REMOTE_TEST',
+                )
+                second_ec2 = _run_advance(store_ec2, config_path=cfg_path)
+                self.assertEqual(second_ec2['result']['backend'], 'EC2')
+
+            self.assertEqual(ec2_calls, [False, False])
+            waiting_ec2 = _run_advance(store_ec2, config_path=cfg_path)
+            self.assertEqual(waiting_ec2['step'], 'WAITING_OWNER')
+            self.assertEqual(waiting_ec2['codes'], ['REMOTE_TEST_TIMEOUT', 'OWNER_NOTICE'])
+            self.assertEqual(waiting_ec2['result']['backend'], 'EC2')
+            self.assertEqual(waiting_ec2['result']['owner_notice']['backend'], 'EC2')
+            _assert_no_instruction(self, waiting_ec2)
+
 
 if __name__ == '__main__':
     unittest.main()

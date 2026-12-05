@@ -5276,6 +5276,16 @@ def _review_verdict_absent(claim, github_get):
     return True
 
 
+def _remote_test_utc(value):
+    """Parse an ISO-8601 UTC timestamp ending in 'Z', or return None."""
+    if type(value) is not str or not value.endswith('Z'):
+        return None
+    try:
+        return datetime.fromisoformat(value[:-1] + '+00:00')
+    except ValueError:
+        return None
+
+
 def _remote_test_status(record, d6, extra_modules=(), *, backend=None):
     """Return exact-head remote-test state, bounded excerpt, and validated receipt.
 
@@ -5287,10 +5297,15 @@ def _remote_test_status(record, d6, extra_modules=(), *, backend=None):
     executor_task = completion.get('executor_task_id') if type(completion) is dict else None
     if type(head) is not str or type(executor_task) is not str:
         return None, None, None
+    if backend is None:
+        backend = selfdev_test_backend.read_backend()
+    selected_label = selfdev_test_backend.backend_label(backend)
+    unreachable_codes = _unreachable_codes_for_backend(backend)
     receipts = record.get('remote_test_receipts', [])
     if type(receipts) is not list:
         receipts = []
     required_modules = remote_test.remote_required_modules(record, extra_modules)
+    timeout_receipt = None
     for receipt in reversed(receipts):
         if (type(receipt) is not dict or
                 receipt.get('task_id') != record.get('task_id') or
@@ -5311,8 +5326,13 @@ def _remote_test_status(record, d6, extra_modules=(), *, backend=None):
                     remote_test.pass_receipt_covers(receipt, required_modules)):
                 return 'PASS', None, receipt
             break
-        if receipt['result'] in ('TIMEOUT', 'SHA_MISMATCH'):
-            return receipt['result'], None, receipt
+        if receipt['result'] == 'SHA_MISMATCH':
+            return 'SHA_MISMATCH', None, receipt
+        if receipt['result'] == 'TIMEOUT':
+            if _attempt_backend_label(receipt) == selected_label:
+                timeout_receipt = receipt
+                break
+            continue
         if receipt['result'] == 'FAIL':
             if _receipt_not_executed(receipt):
                 return 'NOT_EXECUTED', None, receipt
@@ -5329,10 +5349,8 @@ def _remote_test_status(record, d6, extra_modules=(), *, backend=None):
     outcomes = record.get('remote_test_outcomes', [])
     if type(outcomes) is not list:
         outcomes = []
-    if backend is None:
-        backend = selfdev_test_backend.read_backend()
-    selected_label = selfdev_test_backend.backend_label(backend)
-    unreachable_codes = _unreachable_codes_for_backend(backend)
+    latest_outcome = None
+    outcome_status = None
     for outcome in reversed(outcomes):
         if (type(outcome) is not dict or outcome.get('executor_task') != executor_task or
                 outcome.get('sha') != head):
@@ -5340,14 +5358,35 @@ def _remote_test_status(record, d6, extra_modules=(), *, backend=None):
         if _attempt_backend_label(outcome) != selected_label:
             break
         if outcome.get('result') == 'TIMEOUT':
-            return 'TIMEOUT', None, None
+            latest_outcome = outcome
+            outcome_status = ('TIMEOUT', None, None)
+            break
         if (outcome.get('result') == 'UNAVAILABLE' and
                 outcome.get('code') in unreachable_codes):
-            return 'UNREACHABLE', None, None
+            latest_outcome = outcome
+            outcome_status = ('UNREACHABLE', None, None)
+            break
         if (outcome.get('result') == 'ADMISSION_DENIED' and
                 outcome.get('code') == 'MODULE_NOT_ADMITTED' and
                 outcome.get('modules') == [] and required_modules == ()):
-            return 'ADMISSION_DENIED', None, None
+            latest_outcome = outcome
+            outcome_status = ('ADMISSION_DENIED', None, None)
+            break
+    if timeout_receipt is not None and outcome_status is not None:
+        receipt_ts = _remote_test_utc(
+            timeout_receipt.get('ended_at') or timeout_receipt.get('started_at'))
+        outcome_ts = _remote_test_utc(latest_outcome.get('at'))
+        if receipt_ts is not None and outcome_ts is not None:
+            if receipt_ts > outcome_ts:
+                return 'TIMEOUT', None, timeout_receipt
+            return outcome_status
+        if outcome_status[0] != 'TIMEOUT':
+            return outcome_status
+        return 'TIMEOUT', None, timeout_receipt
+    if timeout_receipt is not None:
+        return 'TIMEOUT', None, timeout_receipt
+    if outcome_status is not None:
+        return outcome_status
     return None, None, None
 
 
@@ -5493,13 +5532,16 @@ def _remote_test_unreachable_count(record, d6, *, backend=None):
     return count
 
 
-def _remote_test_timeout_count(record, d6):
-    """Count exact-head EC2 TIMEOUT results for this Task's executor."""
+def _remote_test_timeout_count(record, d6, *, backend=None):
+    """Count exact-head TIMEOUT results for this Task's executor on the selected backend."""
     head = d6.get('result_head') if type(d6) is dict else None
     completion = record.get('completion') if type(record) is dict else None
     executor_task = completion.get('executor_task_id') if type(completion) is dict else None
     if type(head) is not str or type(executor_task) is not str:
         return 0
+    if backend is None:
+        backend = selfdev_test_backend.read_backend()
+    selected_label = selfdev_test_backend.backend_label(backend)
     count = 0
     receipts = record.get('remote_test_receipts', [])
     if type(receipts) is list:
@@ -5520,14 +5562,19 @@ def _remote_test_timeout_count(record, d6):
                 continue
             if type(claimed) is not str or claimed != digest:
                 continue
+            if _attempt_backend_label(receipt) != selected_label:
+                continue
             count += 1
     outcomes = record.get('remote_test_outcomes', [])
     if type(outcomes) is list:
-        for outcome in outcomes:
+        for outcome in reversed(outcomes):
             if (type(outcome) is not dict or
                     outcome.get('executor_task') != executor_task or
-                    outcome.get('sha') != head or
-                    outcome.get('result') != 'TIMEOUT'):
+                    outcome.get('sha') != head):
+                continue
+            if _attempt_backend_label(outcome) != selected_label:
+                break
+            if outcome.get('result') != 'TIMEOUT':
                 continue
             count += 1
     return count
@@ -5969,7 +6016,7 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
     # #2602 item k: the first repeat reruns on this commit; the second waits
     # for the Owner. Neither a timeout nor an unreachable runner is a repair.
     if remote_status == 'TIMEOUT':
-        if _remote_test_timeout_count(record, d6) == 1:
+        if _remote_test_timeout_count(record, d6, backend=backend) == 1:
             return 'RUN_REMOTE_TEST'
         return 'WAITING_OWNER'
     if remote_status == 'UNREACHABLE':
@@ -9097,6 +9144,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         else:
             backend = setting['backend']
             hosted = selfdev_test_backend.is_hosted_backend(backend)
+            old_receipts = record.get('remote_test_receipts')
+            old_receipt_count = len(old_receipts) if type(old_receipts) is list else 0
             try:
                 remote_result = _run_remote_test(
                     store, task_id, executor_task, d6['result_head'],
@@ -9105,8 +9154,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 code = remote_result.get('code') if type(remote_result) is dict else None
                 if type(code) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', code):
                     codes.append(code)
-                if (type(remote_result) is dict and
-                        remote_result.get('result') in ('ADMISSION_DENIED', 'UNKNOWN')):
+                remote_outcome = (remote_result.get('result')
+                                  if type(remote_result) is dict else None)
+                if remote_outcome in ('ADMISSION_DENIED', 'UNKNOWN'):
                     ack_context['failed'] = True
                 result = {'task_id': task_id, 'executor_task': executor_task,
                           'head': d6['result_head']}
@@ -9114,7 +9164,16 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     fresh_record = store.get(task_id)
                 except Exception:
                     fresh_record = None
-                summary = _remote_test_receipt_summary(fresh_record, d6['result_head'])
+                fresh_receipts = (fresh_record.get('remote_test_receipts')
+                                  if type(fresh_record) is dict else None)
+                fresh_receipt_count = (len(fresh_receipts)
+                                       if type(fresh_receipts) is list else 0)
+                no_new_receipt = (
+                    remote_outcome in ('UNAVAILABLE', 'ADMISSION_DENIED', 'UNKNOWN') or
+                    (remote_outcome == 'TIMEOUT' and fresh_receipt_count <= old_receipt_count)
+                )
+                summary = (None if no_new_receipt else
+                           _remote_test_receipt_summary(fresh_record, d6['result_head']))
                 if summary is not None:
                     result['remote_test'] = summary
                     if summary.get('result') != 'PASS':
