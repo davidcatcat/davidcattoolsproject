@@ -124,8 +124,13 @@ FIELDS = _FIELDS_V2_ROUTE_COMPLETION | frozenset((
 # #3308: optional marker on a Task whose work went into another Task's merged PR.
 _MERGED_INTO_FIELDS = frozenset(('task_id', 'pr'))
 MAX_MERGED_INTO_PR = 9999999
-# #2188 design section 3: the append-only archive of failed Claude starts.
+# #2188 design section 3 / #3495 B1: the append-only archive of failed starts.
 MAX_START_FAILURES = 2
+_START_FAILURE_ROUTE_STATES = {
+    'claude': 'BLOCKED',
+    'agy': 'BLOCKED',
+    'gw-agent': 'DEVELOPER_UNAVAILABLE',
+}
 _START_FAILURE_ENTRY_FIELDS = frozenset((
     'failed_developer', 'record_sha256', 'retry_assignment_id', 'd6_head',
     'retried_at', 'pm_session_id'))
@@ -2825,17 +2830,19 @@ def _validate_file_ops_reservation(record):
 
 
 def _validate_start_failures(record):
-    """#2188 design section 3: 1..MAX_START_FAILURES exact archive entries."""
+    """#2188 design section 3 / #3495 B1: 1..MAX_START_FAILURES exact archive entries."""
     entries = record.get('start_failures')
     if type(entries) is not list or not 1 <= len(entries) <= MAX_START_FAILURES:
         _fail('START_RETRY_INVALID')
     retry_ids = set()
     for item in entries:
         failed = item.get('failed_developer') if type(item) is dict else None
+        failed_profile = failed.get('provider_profile') if type(failed) is dict else None
+        expected_state = _START_FAILURE_ROUTE_STATES.get(failed_profile)
         if (type(item) is not dict or set(item) != _START_FAILURE_ENTRY_FIELDS or
                 type(failed) is not dict or
-                failed.get('provider_profile') != 'claude' or
-                failed.get('state') != 'BLOCKED' or
+                expected_state is None or
+                failed.get('state') != expected_state or
                 not _hex32(failed.get('assignment_id')) or
                 type(item['record_sha256']) is not str or
                 re.fullmatch(r'[0-9a-f]{64}', item['record_sha256']) is None or
@@ -2881,7 +2888,7 @@ def _check_repair_packet_write(current, changes):
 
 
 def _check_start_failures_write(current, changes):
-    """#2188 design section 3: start_failures changes only by one START_RETRY append.
+    """#2188 design section 3 / #3495 B1: start_failures changes only by one START_RETRY append.
 
     Runs after the dispatch gate, so this write's START_RETRY was ALLOWED
     there. The appended entry must archive the stored developer and name the
@@ -2892,14 +2899,18 @@ def _check_start_failures_write(current, changes):
     stored = current.get('start_failures', [])
     proposed = changes['start_failures']
     new_developer = changes.get('developer')
+    old_developer = current.get('developer')
+    expected_worker = (worker_dispatch.worker_key_for(old_developer.get('provider_profile'))
+                       if type(old_developer) is dict else None)
     if (type(stored) is not list or type(proposed) is not list or
             len(proposed) != len(stored) + 1 or len(proposed) > MAX_START_FAILURES or
             proposed[:-1] != stored or type(proposed[-1]) is not dict or
-            type(current.get('developer')) is not dict or
-            proposed[-1].get('failed_developer') != current['developer'] or
+            type(old_developer) is not dict or
+            expected_worker is None or
+            proposed[-1].get('failed_developer') != old_developer or
             type(new_developer) is not dict or
             proposed[-1].get('retry_assignment_id') != new_developer.get('assignment_id') or
-            ('claude-developer', 'START_RETRY') not in
+            (expected_worker, 'START_RETRY') not in
             worker_dispatch.task_store_attempts(current, changes)):
         _fail('START_RETRY_INVALID')
 
