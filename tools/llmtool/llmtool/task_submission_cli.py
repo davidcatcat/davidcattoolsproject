@@ -12436,6 +12436,41 @@ def _start_retry_scope_kept(failed, developer):
                for field in _START_RETRY_SCOPE_FIELDS)
 
 
+# #3629: the fields of the result callback's evidence that bind what a result
+# is verified against. A retry rebuilds the callback, so each must be present
+# in the failed start's callback and in the rebuilt one, with the same value.
+_START_RETRY_CALLBACK_FIELDS = (
+    'task_id', 'run_id', 'contract_digest', 'executor_task_id', 'executor_identity',
+    'executor_session_ref', 'executor_native_session_id', 'execution_mode', 'root',
+    'common_dir', 'branch', 'source_sha', 'test_policy',
+)
+
+
+def _start_retry_callback_kept(failed, developer):
+    """#3629: the rebuilt developer keeps the result callback binding of D.
+
+    Every route: the callback names the same executor Task and every
+    ``_START_RETRY_CALLBACK_FIELDS`` entry of its evidence is present in both
+    records with the same value, so a retry never replaces the verification
+    policy (``test_policy``) or the Task, contract or D6 a result is checked
+    against. A missing callback, evidence or field refuses.
+    """
+    old = failed.get('direct_result_callback') if type(failed) is dict else None
+    new = developer.get('direct_result_callback') if type(developer) is dict else None
+    if type(old) is not dict or type(new) is not dict:
+        return False
+    if ('executor_task_id' not in old or 'executor_task_id' not in new or
+            old['executor_task_id'] != new['executor_task_id']):
+        return False
+    old_evidence, new_evidence = old.get('evidence'), new.get('evidence')
+    if type(old_evidence) is not dict or type(new_evidence) is not dict:
+        return False
+    return all(field in old_evidence and field in new_evidence and
+               type(old_evidence[field]) is type(new_evidence[field]) and
+               old_evidence[field] == new_evidence[field]
+               for field in _START_RETRY_CALLBACK_FIELDS)
+
+
 def _start_retry_count(record):
     """Earlier start retries of one Task: archive entries or ALLOWED START_RETRY audits.
 
@@ -12538,6 +12573,9 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
     if not _start_retry_scope_kept(failed, developer):
         raise LLMToolError('START_RETRY_CONFLICT: the rebuilt request differs from the '
                            'failed start; no Task or D6 write was made')
+    if not _start_retry_callback_kept(failed, developer):
+        raise LLMToolError('START_RETRY_CONFLICT: the rebuilt result callback differs from '
+                           'the failed start\'s; no Task or D6 write was made')
     probe = (d6_unchanged if d6_unchanged is not None
              else _d6_unchanged_probe(args, (registration, snapshot)))
     # #3495 B2: section 2 checks 1-6 for the failed developer's own route.
