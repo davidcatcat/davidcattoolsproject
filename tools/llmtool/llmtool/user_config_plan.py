@@ -27,11 +27,16 @@ rules here:
   ``worker_dispatch._parse_policy`` (with the reference patterns of the input
   repository), refusing with that module's ``WORKER_POLICY_INVALID`` or
   ``WORKER_POLICY_CHANGED``;
-* the routes override by the safe reader of ``project_files_read`` (no
-  symlink, owner-only directory, no group or world write bit, one link, the
-  size cap and change detection, with its ``TRUST_*`` codes) and then by
-  ``developer_routes.load_route_config`` on exactly the bytes read, refusing
-  with ``ROUTE_CONFIG_INVALID``.
+* the routes override by the real per-user override resolver of
+  ``config_override`` (the one ``developer_routes`` uses for
+  ``developer-routes.json``): its directory resolution
+  (``_resolve_user_config_dir``), its directory and file rules
+  (``_check_user_override``: a non-symlink directory, a regular non-symlink
+  file, the ``resource_locator.MAX_RESOURCE_BYTES`` size limit and change
+  detection, with its ``USER_OVERRIDE_INVALID`` code), never stricter or
+  looser; the bytes are then read by the same ``_read_regular_file`` with the
+  same arguments and judged by ``developer_routes.load_route_config``,
+  refusing with ``ROUTE_CONFIG_INVALID``.
 
 Every planned file is checked by the same loader before a plan is returned:
 the planned policy by ``_parse_policy`` and the planned routes override by
@@ -39,8 +44,8 @@ the planned policy by ``_parse_policy`` and the planned routes override by
 through an in-memory pipe; no file is written for the check.  The pipe does
 not apply the per-user readers' size caps, so planned bytes are also held to
 those readers' own bounds: ``worker_dispatch.MAX_POLICY_BYTES`` for the
-policy and ``project_files_read.MAX_FILE_BYTES`` (``TRUST_TOO_LARGE``) for the
-routes override.
+policy and ``resource_locator.MAX_RESOURCE_BYTES`` (``USER_OVERRIDE_INVALID``)
+for the routes override.
 
 Plan digest: SHA-256 over the compact, key-sorted JSON of the command name,
 the plan format version, the SHA-256 of the input bytes, the identity of the
@@ -64,13 +69,17 @@ import threading
 from types import MappingProxyType
 from typing import Mapping, NamedTuple
 
-from . import policy_template, project_files_read, trust, worker_dispatch
+from . import config_override, policy_template, resource_locator, worker_dispatch
+from .config_override import (
+    INVALID_ENV_CODE,
+    USER_OVERRIDE_INVALID_CODE,
+    ConfigOverrideError,
+)
 from .developer_routes import RouteError, load_route_config
+from .resource_locator import ResourceLocatorError
 from .user_config_paths import (
     CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE,
     XDG_CONFIG_HOME_ENV,
-    UserConfigDirError,
-    user_config_dir,
 )
 
 COMMAND = 'user config plan'
@@ -111,19 +120,13 @@ OWN_CODES = frozenset((
 WORKER_POLICY_INVALID = 'WORKER_POLICY_INVALID'
 WORKER_POLICY_CHANGED = 'WORKER_POLICY_CHANGED'
 ROUTE_CONFIG_INVALID = 'ROUTE_CONFIG_INVALID'
-TRUST_TOO_LARGE = 'TRUST_TOO_LARGE'
 CALLED_CODES = frozenset((
     WORKER_POLICY_INVALID,
     WORKER_POLICY_CHANGED,
     ROUTE_CONFIG_INVALID,
+    USER_OVERRIDE_INVALID_CODE,
+    INVALID_ENV_CODE,
     CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE,
-    'TRUST_UNSUPPORTED_PLATFORM',
-    'TRUST_ANCESTOR_INVALID',
-    'TRUST_DIRECTORY_NOT_PRIVATE',
-    'TRUST_INSIDE_WORKTREE',
-    'TRUST_FILE_NOT_PRIVATE',
-    TRUST_TOO_LARGE,
-    'TRUST_CHANGED_DURING_READ',
 ))
 
 #: The closed set of codes that leave the public entry unchanged.
@@ -370,17 +373,24 @@ def _same(left, right):
 # -- configuration directory -------------------------------------------------
 
 def _resolve_directory(env, home):
-    """Return the absolute per-user configuration directory and its env name."""
-    raw = user_config_dir(env, home)
-    if type(raw) is not str or '\x00' in raw or not os.path.isabs(raw):
+    """Return the per-user configuration directory and the env name it came from.
+
+    The directory is resolved by the real per-user override resolver
+    (``config_override._resolve_user_config_dir``), with its own refusals
+    (``CONFIG_ENV_INVALID``, ``xdg-config-home-not-absolute``).  A path the
+    file system cannot name (a NUL character) gives no plan.
+    """
+    directory = config_override._resolve_user_config_dir(env, home)
+    text = str(directory)
+    if '\x00' in text or not os.path.isabs(text):
         raise UserConfigPlanError(USER_CONFIG_PLAN_DIR_INVALID)
     source = (XDG_CONFIG_HOME_ENV if env.get(XDG_CONFIG_HOME_ENV) is not None
               else HOME_ENV)
-    return os.path.normpath(raw), source
+    return directory, source
 
 
 def _directory_identity(directory):
-    return _sha256(os.fsencode(directory))
+    return _sha256(os.fsencode(str(directory)))
 
 
 # -- worker dispatch policy --------------------------------------------------
@@ -483,28 +493,40 @@ def _route_loader_check(raw):
 
 
 def _check_routes_size(planned):
-    """Refuse planned routes bytes the per-user safe reader would refuse by size.
+    """Refuse planned routes bytes the per-user override resolver would refuse.
 
-    The pipe check of ``_route_loader_check`` does not apply the safe
-    reader's size cap, so it is applied here with that reader's own bound
-    (``project_files_read.MAX_FILE_BYTES``, 1 byte at least) and its own
-    ``TRUST_TOO_LARGE`` code: an update that grows an accepted file past the
-    cap (added fields or the planner's indentation) gives no plan.
+    The pipe check of ``_route_loader_check`` does not apply the resolver's
+    size limit, so it is applied here with the resolver's own bound
+    (``resource_locator.MAX_RESOURCE_BYTES``, read at call time) and its own
+    ``USER_OVERRIDE_INVALID`` code: an update that grows an accepted file
+    past the limit (added fields or the planner's indentation) gives no plan.
     """
-    if not 1 <= len(planned) <= project_files_read.MAX_FILE_BYTES:
-        raise UserConfigPlanError(TRUST_TOO_LARGE)
+    if len(planned) > resource_locator.MAX_RESOURCE_BYTES:
+        raise ConfigOverrideError(USER_OVERRIDE_INVALID_CODE)
 
 
 def _read_routes(directory):
     """Return ``(raw, document)`` of the existing override, or ``None``.
 
-    The file checks are those of the safe reader; the content is judged by
-    the route loader on the same bytes.
+    The directory and file are judged by the real per-user override resolver
+    (``config_override._check_user_override``) with the limit the route
+    loader's resolution uses (``resource_locator.MAX_RESOURCE_BYTES``).  The
+    resolver returns only a path, so the bytes are then read by the same
+    ``_read_regular_file`` with the same arguments; a file that disappears
+    between the two reads has changed during the read and is refused.  The
+    content is judged by the route loader on exactly those bytes.
     """
-    raw = project_files_read._read_path(Path(directory) / ROUTES_FILE,
-                                        private_tail=1)
-    if raw is None:
+    limit = resource_locator.MAX_RESOURCE_BYTES
+    path = config_override._check_user_override(directory, ROUTES_FILE, limit)
+    if path is None:
         return None
+    try:
+        raw = resource_locator._read_regular_file(
+            path, USER_OVERRIDE_INVALID_CODE, limit)
+    except ResourceLocatorError as error:
+        raise ConfigOverrideError(error.code) from None
+    if raw is None:
+        raise ConfigOverrideError(USER_OVERRIDE_INVALID_CODE)
     _route_loader_check(raw)
     try:
         document = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_pairs,
@@ -633,8 +655,7 @@ def _build_plan(input_bytes, document, env, home):
 
 # -- public entry --------------------------------------------------------------
 
-_KNOWN_ERRORS = (UserConfigPlanError, trust.TrustError, RouteError,
-                 UserConfigDirError)
+_KNOWN_ERRORS = (UserConfigPlanError, ConfigOverrideError, RouteError)
 
 
 def _passthrough(error):
@@ -652,7 +673,8 @@ def build_user_config_plan(input_bytes, *, env, home):
     ``input_bytes`` is the input document (strict JSON, at most
     ``MAX_INPUT_BYTES``, nesting at most ``MAX_INPUT_DEPTH``, exactly the keys
     of ``INPUT_DECLARATION``).  ``env`` is the environment mapping and
-    ``home`` the home path given to ``user_config_dir``.  Nothing is written.
+    ``home`` the absolute home path; the directory is resolved as the real
+    per-user override resolver resolves it.  Nothing is written.
 
     This function alone decides what leaves: a known refusal whose code is in
     ``PASSTHROUGH_CODES`` leaves unchanged; anything else, including a known

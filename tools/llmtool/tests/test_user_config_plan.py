@@ -24,10 +24,10 @@ import unittest
 from unittest import mock
 
 from llmtool import developer_routes, policy_template, user_config_plan as ucp
-from llmtool import project_files_read, worker_dispatch
+from llmtool import config_override, resource_locator, worker_dispatch
+from llmtool.config_override import ConfigOverrideError
 from llmtool.developer_routes import RouteError, gw_agent, load_route_config
 from llmtool.developer_routes.base import ROUTE_LIMIT_KEYS
-from llmtool.trust import TrustError
 from llmtool.user_config_paths import UserConfigDirError
 
 REPOSITORY = {'slug': 'example/synthetic', 'dispatch_issue': 7,
@@ -155,9 +155,16 @@ def snapshot(root):
             found[relative] = ('link', os.readlink(path))
         elif stat.S_ISDIR(info.st_mode):
             found[relative] = ('dir', stat.S_IMODE(info.st_mode))
-        else:
+        elif stat.S_ISREG(info.st_mode):
+            try:
+                content = path.read_bytes()
+            except PermissionError:
+                content = None  # a mode 000 fixture: its metadata still counts
             found[relative] = ('file', stat.S_IMODE(info.st_mode),
-                               info.st_mtime_ns, path.read_bytes())
+                               info.st_mtime_ns, info.st_ctime_ns, content)
+        else:
+            found[relative] = ('other', info.st_mode, info.st_mtime_ns,
+                               info.st_ctime_ns)
     return found
 
 
@@ -200,8 +207,8 @@ class PlanTestBase(unittest.TestCase):
     def setUp(self):
         temp = tempfile.mkdtemp(prefix='llmtool-user-config-plan-')
         self.addCleanup(shutil.rmtree, temp, True)
-        # Resolve the macOS /var -> /private/var symlink: the safe reader
-        # refuses every symlink on its walk.
+        # Resolve the macOS /var -> /private/var symlink so that every path
+        # the tests compare is the one the resolver names.
         self.home = Path(temp).resolve()
         self.config_dir = self.home / '.config' / 'llmtool'
         self.make_config_dir()
@@ -434,12 +441,13 @@ class PlanContentTest(PlanTestBase):
         document['routes']['gw-agent']['profile']['extra_setting'] = 'x' * pad
         return document
 
-    def test_planned_routes_stay_within_the_safe_reader_limit(self):
-        # Review F1 (v2): an accepted existing file near the safe reader's
-        # 16 KiB cap can grow past it when an update adds fields or reindents
-        # it.  Such an update gives TRUST_TOO_LARGE and no plan; an update of
-        # exactly the cap is planned and then read back by the safe reader.
-        limit = project_files_read.MAX_FILE_BYTES
+    def test_planned_routes_stay_within_the_resolver_limit(self):
+        # Review F1 (v2), with the resolver's limit (v3): an accepted existing
+        # file near the per-user override resolver's limit can grow past it
+        # when an update adds fields or reindents it.  Such an update gives
+        # USER_OVERRIDE_INVALID and no plan; an update of exactly the limit is
+        # planned and then read back through the resolver.
+        limit = resource_locator.MAX_RESOURCE_BYTES
         update = plan_input(agy_model=AGY_MODEL_NEW)
 
         def compact(document):
@@ -462,27 +470,27 @@ class PlanContentTest(PlanTestBase):
                 kept = self.plan().files[1]
                 self.assertEqual((kept.action, kept.planned_bytes), ('keep', raw))
                 if not fits:
-                    self.assertRefused('TRUST_TOO_LARGE', document=update)
+                    self.assertRefused('USER_OVERRIDE_INVALID', document=update)
                     continue
                 routes = self.plan(update).files[1]
                 self.assertEqual(routes.action, 'update')
                 self.assertEqual(len(routes.planned_bytes), limit)
                 self.load_routes(routes.planned_bytes)
-                # The per-user safe reader accepts the planned bytes in place.
+                # The per-user resolver accepts the planned bytes in place.
                 self.reset_config_dir()
                 self.write_routes(raw=routes.planned_bytes)
                 again = self.plan(update).files[1]
                 self.assertEqual((again.action, again.planned_bytes),
                                  ('keep', routes.planned_bytes))
 
-    def test_created_routes_over_the_safe_reader_limit_are_refused(self):
+    def test_created_routes_over_the_resolver_limit_are_refused(self):
         planned = self.plan().files[1].planned_bytes
-        with mock.patch.object(project_files_read, 'MAX_FILE_BYTES',
+        with mock.patch.object(resource_locator, 'MAX_RESOURCE_BYTES',
                                len(planned)):
             self.assertEqual(self.plan().files[1].planned_bytes, planned)
-        with mock.patch.object(project_files_read, 'MAX_FILE_BYTES',
+        with mock.patch.object(resource_locator, 'MAX_RESOURCE_BYTES',
                                len(planned) - 1):
-            self.assertRefused('TRUST_TOO_LARGE')
+            self.assertRefused('USER_OVERRIDE_INVALID')
 
     def test_created_policy_over_the_policy_reader_limit_is_refused(self):
         planned = self.plan().files[0].planned_bytes
@@ -539,9 +547,16 @@ class PlanContentTest(PlanTestBase):
         self.assertIn('plan_digest=' + plan.plan_digest, plan.text)
 
     def test_unusable_directory_is_refused(self):
+        # The directory rules and codes of the real per-user override resolver.
         self.assertRefused('xdg-config-home-not-absolute',
                            env={'XDG_CONFIG_HOME': 'relative/config'})
-        self.assertRefused(ucp.USER_CONFIG_PLAN_DIR_INVALID, home='relative-home')
+        self.assertRefused('xdg-config-home-not-absolute',
+                           env={'XDG_CONFIG_HOME': ''})
+        self.assertRefused('CONFIG_ENV_INVALID', home='relative-home')
+        self.assertRefused('CONFIG_ENV_INVALID', home='')
+        self.assertRefused('CONFIG_ENV_INVALID', env=['not', 'a', 'mapping'])
+        self.assertRefused(ucp.USER_CONFIG_PLAN_DIR_INVALID,
+                           env={'XDG_CONFIG_HOME': '/synthetic\x00config'})
 
     def test_plan_is_deterministic(self):
         self.write_routes()
@@ -670,33 +685,20 @@ class ExistingFileTest(PlanTestBase):
         self.assertEqual((policy.state, policy.action), ('absent', 'create'))
         reader.assert_not_called()
 
+    def test_policy_without_read_permission_is_refused(self):
+        self.write_policy(mode=0o000)
+        self.assertRefused('WORKER_POLICY_INVALID')
+
     def test_routes_link_is_refused(self):
         target = self.outside / 'routes.json'
         target.write_bytes(json.dumps(routes_document()).encode('ascii'))
         target.chmod(0o600)
         (self.config_dir / ucp.ROUTES_FILE).symlink_to(target)
-        self.assertRefused('TRUST_FILE_NOT_PRIVATE')
+        self.assertRefused('USER_OVERRIDE_INVALID')
 
-    def test_routes_with_wrong_permissions_are_refused(self):
-        self.write_routes(mode=0o666)
-        self.assertRefused('TRUST_FILE_NOT_PRIVATE')
-
-    def test_routes_with_second_link_are_refused(self):
-        self.write_routes()
-        os.link(self.config_dir / ucp.ROUTES_FILE, self.outside / 'second-link')
-        self.assertRefused('TRUST_FILE_NOT_PRIVATE')
-
-    def test_directory_with_wrong_permissions_is_refused(self):
-        # The safe reader requires the configuration directory itself to be
-        # an owner-only 0700 directory (private_tail=1).
-        self.config_dir.chmod(0o755)
-        self.assertRefused('TRUST_DIRECTORY_NOT_PRIVATE')
-
-    def test_writable_ancestor_directory_is_refused(self):
-        # An ancestor above the configuration directory must not be group
-        # or world writable.
-        self.config_dir.parent.chmod(0o775)
-        self.assertRefused('TRUST_ANCESTOR_INVALID')
+    def test_routes_without_read_permission_are_refused(self):
+        self.write_routes(mode=0o000)
+        self.assertRefused('USER_OVERRIDE_INVALID')
 
     def test_malformed_routes_are_refused(self):
         self.write_routes(raw=b'{"schema_version": 1')
@@ -705,7 +707,141 @@ class ExistingFileTest(PlanTestBase):
     def test_routes_changing_during_read_are_refused(self):
         self.write_routes()
         with self.changing_during_read(self.config_dir / ucp.ROUTES_FILE):
-            self.assertRefused('TRUST_CHANGED_DURING_READ', check_unchanged=False)
+            self.assertRefused('USER_OVERRIDE_INVALID', check_unchanged=False)
+
+    def test_routes_removed_after_the_resolver_check_are_refused(self):
+        # The resolver names the file; the bytes are read again with the same
+        # reader.  A file gone by then changed during the read: never absent.
+        path = self.config_dir / ucp.ROUTES_FILE
+        self.write_routes()
+        real_check = config_override._check_user_override
+        calls = []
+
+        def check_then_remove(*args, **kwargs):
+            found = real_check(*args, **kwargs)
+            calls.append(found)
+            os.unlink(path)
+            return found
+
+        with mock.patch.object(config_override, '_check_user_override',
+                               check_then_remove):
+            self.assertRefused('USER_OVERRIDE_INVALID', check_unchanged=False)
+        self.assertEqual(calls, [path])
+
+    # -- the same rules as the real per-user override resolver (review v3) --
+
+    def make_shipped_default(self):
+        shipped = self.outside / 'shipped'
+        shipped.mkdir(exist_ok=True)
+        (shipped / ucp.ROUTES_FILE).write_bytes(
+            json.dumps(routes_document()).encode('ascii'))
+        return shipped
+
+    def resolver_verdict(self, shipped):
+        """What the route loader's real per-user resolution does with the file."""
+        try:
+            path, source = config_override.resolve_config_resource(
+                {}, self.home, ucp.ROUTES_FILE, (shipped,))
+        except ConfigOverrideError as error:
+            return ('refused', error.code)
+        if source == config_override.SHIPPED_DEFAULT:
+            return ('absent', None)
+        try:
+            load_route_config(str(path))
+        except RouteError as error:
+            return ('refused', error.code)
+        return ('present', None)
+
+    def plan_verdict(self):
+        before = snapshot(self.home)
+        try:
+            routes = self.plan().files[1]
+        except ucp.UserConfigPlanError as error:
+            verdict = ('refused', error.code)
+        except (ConfigOverrideError, RouteError) as error:
+            verdict = ('refused', error.code)
+        else:
+            verdict = (routes.state, None)
+        self.assertEqual(snapshot(self.home), before)
+        return verdict
+
+    def test_routes_are_judged_exactly_as_the_real_resolver_judges_them(self):
+        """Never stricter and never looser than the per-user override resolver."""
+        limit = resource_locator.MAX_RESOURCE_BYTES
+        compact = json.dumps(routes_document()).encode('ascii')
+        at_limit = compact[:-1] + b' ' * (limit - len(compact)) + b'}'
+        over_limit = compact[:-1] + b' ' * (limit - len(compact) + 1) + b'}'
+        self.assertEqual((len(at_limit), len(over_limit)), (limit, limit + 1))
+        path = self.config_dir / ucp.ROUTES_FILE
+
+        def regular(mode=0o600, raw=compact, dir_mode=0o700, parent_mode=0o755):
+            def prepare():
+                self.write_routes(raw=raw, mode=mode)
+                self.config_dir.chmod(dir_mode)
+                self.config_dir.parent.chmod(parent_mode)
+            return prepare
+
+        def second_link():
+            self.write_routes(raw=compact)
+            os.link(path, self.outside / 'second-link-{}'.format(id(path)))
+
+        def file_link():
+            target = self.outside / 'routes-target.json'
+            target.write_bytes(compact)
+            target.chmod(0o600)
+            path.symlink_to(target)
+
+        def directory_link():
+            real = self.outside / 'real-config'
+            real.mkdir(mode=0o700)
+            (real / ucp.ROUTES_FILE).write_bytes(compact)
+            shutil.rmtree(self.config_dir)
+            self.config_dir.symlink_to(real)
+
+        def fifo():
+            os.mkfifo(path, 0o600)
+
+        def directory_entry():
+            path.mkdir(mode=0o700)
+
+        def absent_directory():
+            shutil.rmtree(self.config_dir)
+
+        variants = (
+            ('private', regular(), ('present', None)),
+            ('group-world-writable-file', regular(mode=0o666), ('present', None)),
+            ('readable-directory', regular(dir_mode=0o755), ('present', None)),
+            ('writable-ancestor', regular(parent_mode=0o775), ('present', None)),
+            ('second-hard-link', second_link, ('present', None)),
+            ('exactly-at-limit', regular(raw=at_limit), ('present', None)),
+            ('over-limit', regular(raw=over_limit),
+             ('refused', 'USER_OVERRIDE_INVALID')),
+            ('no-read-permission', regular(mode=0o000),
+             ('refused', 'USER_OVERRIDE_INVALID')),
+            ('file-symlink', file_link, ('refused', 'USER_OVERRIDE_INVALID')),
+            ('directory-symlink', directory_link,
+             ('refused', 'USER_OVERRIDE_INVALID')),
+            ('fifo', fifo, ('refused', 'USER_OVERRIDE_INVALID')),
+            ('directory-entry', directory_entry,
+             ('refused', 'USER_OVERRIDE_INVALID')),
+            ('loader-refuses', regular(raw=b'{"schema_version": 1}'),
+             ('refused', 'ROUTE_CONFIG_INVALID')),
+            ('absent-file', lambda: None, ('absent', None)),
+            ('absent-directory', absent_directory, ('absent', None)),
+        )
+        shipped = self.make_shipped_default()
+        for name, prepare, expected in variants:
+            with self.subTest(name):
+                if os.path.islink(self.config_dir):
+                    self.config_dir.unlink()
+                    self.make_config_dir()
+                else:
+                    self.make_config_dir()
+                    self.reset_config_dir()
+                prepare()
+                resolver = self.resolver_verdict(shipped)
+                self.assertEqual(resolver, expected)
+                self.assertEqual(self.plan_verdict(), resolver)
 
     def test_routes_plan_follows_the_route_loader(self):
         """A file the loader accepts gets a plan; one it refuses gets its code."""
@@ -1006,9 +1142,11 @@ class ExitBoundaryTest(PlanTestBase):
         lambda: KeyError('unexpected'),
         lambda: OSError('unexpected'),
         lambda: ucp.UserConfigPlanError('NOT_A_KNOWN_CODE'),
-        lambda: TrustError('NOT_A_KNOWN_CODE'),
+        lambda: ConfigOverrideError('NOT_A_KNOWN_CODE'),
         lambda: RouteError('NOT_A_KNOWN_CODE'),
-        lambda: UserConfigDirError('not-a-known-code'),
+        # Not a known type, even with a code the closed set holds.
+        lambda: UserConfigDirError('xdg-config-home-not-absolute'),
+        lambda: resource_locator.ResourceLocatorError('USER_OVERRIDE_INVALID'),
     )
 
     def run_entry(self, raw):
@@ -1059,7 +1197,8 @@ class ExitBoundaryTest(PlanTestBase):
         self.assertEqual(argument.id, 'USER_CONFIG_PLAN_FAILED')
 
     def test_known_code_leaves_unchanged(self):
-        for error in (TrustError('TRUST_TOO_LARGE'),
+        for error in (ConfigOverrideError('USER_OVERRIDE_INVALID'),
+                      ConfigOverrideError('CONFIG_ENV_INVALID'),
                       RouteError('ROUTE_CONFIG_INVALID'),
                       ucp.UserConfigPlanError(ucp.USER_CONFIG_PLAN_ROUTE_ABSENT)):
             with self.subTest(code=error.code):
