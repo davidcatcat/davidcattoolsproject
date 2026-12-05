@@ -553,6 +553,56 @@ class RepairPacketVersionTableTest(unittest.TestCase):
                     expected)
 
 
+def _zero_version_packet_rows():
+    """(case, packet, expected) for is_zero_version_repair_packet."""
+    rows = []
+
+    def packet(**changes):
+        value = {'task': 'b' * 32, 'pr': 7, 'executor_task': 'd6', 'failed_head': HEAD,
+                 'version': 0, 'verdict_comment_id': 0, 'findings_count': 0,
+                 'reviewer_text_excerpt_untrusted_data': 'x'}
+        for key, change in changes.items():
+            if change is _DROP:
+                value.pop(key, None)
+            else:
+                value[key] = change
+        return value
+
+    rows.append(('zero version packet', packet(), True))
+    rows.append(('zero version with non-zero comment id',
+                 packet(verdict_comment_id=9), True))
+    rows.append(('zero version with extra keys',
+                 packet(review_kind='formal', purpose='other'), True))
+    for value in (1, 2, 90, 91, 95, 9999, _DROP, None, True, False, '0', '1',
+                  0.0, 1.0, [], {}, (0,), b'0', -1, 10000, 10 ** 6):
+        rows.append(('packet version %r' % (value,), packet(version=value), False))
+    for value in (None, [], (), '', '0', 0, True, False, [{'version': 0}]):
+        rows.append(('non-dict packet %r' % (value,), value, False))
+    return rows
+
+
+ZERO_VERSION_PACKET_ROWS = _zero_version_packet_rows()
+
+
+class ZeroVersionRepairPacketTableTest(unittest.TestCase):
+    def test_every_row(self):
+        for case, packet, expected in ZERO_VERSION_PACKET_ROWS:
+            with self.subTest(case=case):
+                before = copy.deepcopy(packet)
+                got = review_classify.is_zero_version_repair_packet(packet)
+                self.assertIs(got, expected)
+                self.assertEqual(copy.deepcopy(packet), before)
+
+    def test_a_dict_subclass_is_read_without_change(self):
+        for case, packet, expected in ZERO_VERSION_PACKET_ROWS:
+            if type(packet) is not dict:
+                continue
+            with self.subTest(case=case):
+                self.assertIs(
+                    review_classify.is_zero_version_repair_packet(_FrozenDict(packet)),
+                    expected)
+
+
 class _DictSubclass(dict):
     """A stored review_result that is not exactly a dict."""
 
