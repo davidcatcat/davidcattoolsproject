@@ -225,6 +225,33 @@ def _split_children(record: dict) -> list[str]:
             if type(child) is str and HEX32.fullmatch(child)]
 
 
+LINEAGE_KINDS = ("root", "child", "replan")
+# End states of a lineage (llmtool.repair_policy_lineage.TERMINAL_STATES) and
+# the ones that notify the Owner (OWNER_NOTICE_STATES, #1502 D4). A test
+# compares both with the program's own constants.
+LINEAGE_END_STATES = ("CLOSED", "DROPPED", "STOPPED", "FAILED_FINAL")
+OWNER_NOTICE_STATES = ("DROPPED", "STOPPED", "FAILED_FINAL")
+REASON_MAX = 160
+
+
+def _lineage_facts(record: dict) -> dict:
+    """The lineage record of a Task as display facts (#3617 batch 3)."""
+    lineage = record.get("lineage") if isinstance(record.get("lineage"), dict) else {}
+    kind, owner = lineage.get("kind"), lineage.get("lineage_id")
+    splits = lineage.get("splits") if type(lineage.get("splits")) is list else []
+    return {
+        "lineage_kind": kind if kind in LINEAGE_KINDS else "",
+        "lineage_state": _code(lineage.get("state")) if lineage else "",
+        "lineage_id": owner if type(owner) is str and HEX32.fullmatch(owner) else "",
+        "lineage_at": _ts(lineage.get("recorded_at")),
+        "lineage_reason": _text(lineage.get("reason"), REASON_MAX),
+        "split_ids": [child for split in splits if isinstance(split, dict)
+                      for child in (split.get("children")
+                                    if type(split.get("children")) is list else [])
+                      if type(child) is str and HEX32.fullmatch(child)],
+    }
+
+
 def _events(record: dict, member: str) -> list[tuple[float, str, str]]:
     """(time, kind, text) work log entries, built from codes and numbers only."""
     out: list[tuple[float, str, str]] = []
@@ -449,6 +476,7 @@ def summarize(record: dict, step: str) -> dict:
         "rca": any(d.get("status") == "RCA_CONFIRMED" for d in _list(record, "high_debug")),
         "debug_d6": [d["d6"] for d in _list(record, "high_debug")
                      if type(d.get("d6")) is str and D6_NAME.fullmatch(d["d6"])],
+        **_lineage_facts(record),
         "executor": completion.get("executor_task_id")
         if type(completion.get("executor_task_id")) is str else "",
     }
@@ -821,6 +849,121 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
     return cards, counts
 
 
+ITEMS_SHOWN = 30
+
+
+def _item(room: str, key: str, ref: str, title: str, text: str, since, state: str) -> dict:
+    return {"room": room, "id": key, "ref": ref, "title": title, "text": text,
+            "since": since, "state": state}
+
+
+def _work_ref(summary: dict) -> str:
+    if summary.get("pr"):
+        return f"PR #{summary['pr']}"
+    if summary.get("issue"):
+        return f"#{summary['issue']}"
+    return (summary.get("id") or "")[:8] or UNKNOWN
+
+
+def lineage_items(summaries: dict[str, dict], now: float, done_hours: float = 24.0,
+                  active_hours: float = 12.0) -> tuple[list, list]:
+    """(consult, notices) from the Tasks' lineage records, newest first.
+
+    consult: a ROOT that was split (lineage PARKED with children) while at
+    least one child or REPLAN Task of that lineage read here has not ended
+    (not merged, closed or abandoned, lineage not in an end state) and, like
+    a card, had real work within ``active_hours``.
+    notices: a Task whose lineage ended in a state that notifies the Owner
+    (D4: work that did not end successfully), within ``done_hours``."""
+    readable = [s for s in summaries.values() if not s.get("unreadable")]
+    members: dict[str, list] = {}
+    for s in readable:
+        if s.get("lineage_kind") in ("child", "replan") and s.get("lineage_id"):
+            members.setdefault(s["lineage_id"], []).append(s)
+    consult, notices = [], []
+    for s in readable:
+        state = s.get("lineage_state") or ""
+        if (s.get("lineage_kind") == "root" and state == "PARKED" and s.get("split_ids")):
+            rows = members.get(s["id"], [])
+            going = [r for r in rows if not r.get("finished")
+                     and r.get("lineage_state") not in LINEAGE_END_STATES]
+            if any(now - (r.get("active_last") or r.get("last") or 0) <= active_hours * 3600
+                   for r in going):
+                consult.append(_item(
+                    "consult", s["id"], _work_ref(s), s.get("title") or UNKNOWN,
+                    f"已拆成 {len(s['split_ids'])} 張子單，{len(going)} 張還沒結束", s.get("lineage_at"),
+                    state))
+        elif state in OWNER_NOTICE_STATES:
+            at = s.get("lineage_at")
+            if at is not None and 0 <= now - at <= done_hours * 3600:
+                notices.append(_item(
+                    "notice", s["id"], _work_ref(s), s.get("title") or UNKNOWN,
+                    f"沒有成功結束（{state}）" + (f"：{s['lineage_reason']}" if s.get("lineage_reason") else ""),
+                    at, state))
+    for rows in (consult, notices):
+        rows.sort(key=lambda item: -(item["since"] or 0))
+    return consult[:ITEMS_SHOWN], notices[:ITEMS_SHOWN]
+
+
+# The independent development line works in owner worktrees on owner/...
+# branches (AGENTS.md "Independent development line"; the independent-line
+# skill's "Prepare the worktree"). Its PRs are the only record of that work.
+OWNER_BRANCH = "owner/"
+OWNER_PRS_QUERY = """
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    open: pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number title createdAt headRefName isCrossRepository }
+    }
+    merged: pullRequests(states: MERGED, first: 30, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number title mergedAt headRefName isCrossRepository }
+    }
+  }
+}
+""".strip()
+
+
+def owner_prs(payload) -> list:
+    """PRs of the independent line (same-repository head on an owner/ branch)
+    from one OWNER_PRS_QUERY answer, as office items: open ones, then merged
+    ones, newest first. Raises ValueError on any other shape."""
+    if type(payload) is not dict or payload.get("errors"):
+        raise ValueError("GraphQL answer")
+    data = payload.get("data")
+    repository = data.get("repository") if type(data) is dict else None
+    if type(repository) is not dict:
+        raise ValueError("GraphQL repository")
+    items = []
+    for alias, state, when, text in (("open", "OPEN", "createdAt", "獨立開發線的 PR，開著"),
+                                     ("merged", "MERGED", "mergedAt", "獨立開發線的 PR，已合併")):
+        block = repository.get(alias)
+        nodes = block.get("nodes") if type(block) is dict else None
+        if type(nodes) is not list:
+            raise ValueError("GraphQL pull requests")
+        rows = []
+        for node in nodes:
+            if (type(node) is not dict or type(node.get("number")) is not int
+                    or node.get("isCrossRepository") is not False
+                    or type(node.get("headRefName")) is not str
+                    or not node["headRefName"].startswith(OWNER_BRANCH)):
+                continue
+            rows.append(_item("advisor", f"pr-{node['number']}", f"PR #{node['number']}",
+                              _text(node.get("title"), ISSUE_TITLE_MAX), text,
+                              _ts(node.get(when)), state))
+        rows.sort(key=lambda item: -(item["since"] or 0))
+        items.extend(rows[:ITEMS_SHOWN])
+    return items
+
+
+def advisor_items(items, now: float, done_hours: float = 24.0):
+    """The independent line's PRs for the page: every open one and the ones
+    merged within ``done_hours``. None (not read) stays None."""
+    if items is None:
+        return None
+    return [item for item in items if item.get("state") == "OPEN" or (
+        item.get("since") is not None and 0 <= now - item["since"] <= done_hours * 3600)]
+
+
 def live_tasks(processes) -> dict[str, str]:
     """Task ID (or its 8-char prefix) -> the kind of live llmtool process running it."""
     live: dict[str, str] = {}
@@ -1006,7 +1149,12 @@ class CiSource:
     GitHub. ``badges`` is None until the first read and after a failed one."""
 
     def __init__(self, read=None, interval: float = CI_REFRESH, read_extra=None, read_stats=None,
-                 read_asks=None):
+                 read_asks=None, read_advisor=None):
+        # The independent line's PRs (#3617 batch 3). Like the asks, only the
+        # real source reads them unless a reader is given.
+        self.read_advisor = read_advisor or (self._read_advisor if read is None
+                                             and read_extra is None else None)
+        self.advisor: list | None = None    # None: not read, or the read failed
         # Open Owner asks (Owner 2026-12-04: a decision waiting for the Owner
         # shows on the pages). Like the daily numbers, only the real source
         # reads them unless a reader is given.
@@ -1049,6 +1197,9 @@ class CiSource:
             raise RuntimeError("owner asks")
         return owner_asks(self.github.pending, self.github.ask_titles)
 
+    def _read_advisor(self):
+        return owner_prs(self._graphql(OWNER_PRS_QUERY))
+
     def _read_stats(self):
         query, days = stats_query(time.time())
         return github_stats(self._graphql(query), days)
@@ -1072,6 +1223,13 @@ class CiSource:
             except Exception as exc:
                 self.asks = None     # the pages then say the asks are unknown, never "none"
                 problems.append(f"GITHUB_ASKS_UNAVAILABLE ({type(exc).__name__})：等你決定的事暫時讀不到")
+        if self.read_advisor is not None:
+            try:
+                self.advisor = self.read_advisor()
+            except Exception as exc:
+                self.advisor = None    # the office then says the room is unknown, never empty
+                problems.append(f"GITHUB_OWNER_PRS_UNAVAILABLE ({type(exc).__name__})："
+                                "顧問室的 PR 暫時讀不到")
         if self.read_stats is not None and time.monotonic() >= self.stats_due:
             self.stats_due = time.monotonic() + STATS_REFRESH
             try:
@@ -1422,6 +1580,7 @@ class Board:
         if self.ci is not None and self.ci.problem:
             problems.append(self.ci.problem)
         asks = getattr(self.ci, "asks", None)
+        advisor = advisor_items(getattr(self.ci, "advisor", None), now, self.done_hours)
         try:
             details = self.debug_source() if self.debug_source is not None else {}
             open_debug = {name: detail for name, detail in details.items()
@@ -1433,7 +1592,7 @@ class Board:
         inputs = (tuple(sorted(live.items())), tuple(problems), tuple(sorted((clis or {}).items())),
                   clis is None, tuple(sorted((k, v[0]) for k, v in open_debug.items()
                                              if type(v) is tuple and v)),
-                  json.dumps([badges, sorted(closed_prs or ()), issues, issue_total, asks],
+                  json.dumps([badges, sorted(closed_prs or ()), issues, issue_total, asks, advisor],
                              sort_keys=True, default=str))
         if (not store_changed and inputs == self.inputs and now - self.built_at < 30
                 and self.built_at):
@@ -1459,6 +1618,7 @@ class Board:
                              merged=merged_issues(summaries), umbrellas=umbrellas)
         place_external(cards, counts, badges is not None)
         self.since = column_since(cards, self.since, now)
+        consult, notices = lineage_items(summaries, now, self.done_hours, self.active_hours)
         payload = {
             "schema_version": SCHEMA_VERSION,
             "generated_at": datetime.fromtimestamp(now, timezone.utc).strftime(
@@ -1474,6 +1634,10 @@ class Board:
             "host": self.host_source(),
             "stats": getattr(self.ci, "stats", None),
             "asks": asks,
+            # The office's rooms that are not board columns (#3617 batch 3).
+            "consult": consult,
+            "notices": notices,
+            "advisor": advisor,
             "issues_open": issue_total if issues is not None else None,
             "cards": cards,
         }

@@ -110,6 +110,30 @@
         "optional": true,
         "required_when_loaded": true
       },
+      "consult": {
+        "shapes": ["array"],
+        "section": "office_item",
+        "nullable": false,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
+      "notices": {
+        "shapes": ["array"],
+        "section": "office_item",
+        "nullable": false,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
+      "advisor": {
+        "shapes": ["array"],
+        "section": "office_item",
+        "nullable": true,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
       "cards": {
         "shapes": ["array"],
         "section": "card",
@@ -574,6 +598,43 @@
       },
       "merged": {
         "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      }
+    },
+    "office_item": {
+      "room": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "id": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "ref": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true
+      },
+      "title": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": true
+      },
+      "text": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "since": {
+        "shapes": ["number"],
+        "nullable": true,
+        "unknown": false
+      },
+      "state": {
+        "shapes": ["string"],
         "nullable": false,
         "unknown": false
       }

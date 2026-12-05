@@ -281,6 +281,90 @@ class PmPackTests(unittest.TestCase):
             quiet = board.Board(scan, process_source=lambda: [])
             self.assertIsNone(quiet.debug_source)    # a board with its own process source reads no registry
 
+    def test_split_roots_and_owner_notices_come_from_lineage_records(self):
+        """#3617 batch 3: the consult room and the Owner notices."""
+        def line(kind, state, owner, ago, **extra):
+            return dict({"kind": kind, "state": state, "lineage_id": owner,
+                         "recorded_at": stamp(ago), "reason": "synthetic reason"}, **extra)
+        root = record(ROOT, ago=9000, published_pr={"pr": 77, "head_sha": "d" * 40},
+                      lineage=line("root", "PARKED", ROOT, 600, splits=[{"children": [CHILD, OTHER]}]))
+        child = record(CHILD, ago=500, lineage=line("child", "OPEN", ROOT, 500))
+        ended = record(OTHER, ago=400, request="#55 synthetic child",
+                       lineage=line("child", "FAILED_FINAL", ROOT, 300))
+        sums = summaries(root, child, ended)
+        self.assertEqual((sums[ROOT]["lineage_kind"], sums[ROOT]["lineage_state"], sums[ROOT]["split_ids"]),
+                         ("root", "PARKED", [CHILD, OTHER]))
+        consult, notices = board.lineage_items(sums, NOW)
+        self.assertEqual([(i["room"], i["id"], i["ref"], i["state"], i["since"]) for i in consult],
+                         [("consult", ROOT, "PR #77", "PARKED", NOW - 600)])
+        self.assertIn("2 張子單", consult[0]["text"])
+        self.assertIn("1 張還沒結束", consult[0]["text"])
+        self.assertEqual([(i["room"], i["id"], i["ref"], i["state"]) for i in notices],
+                         [("notice", OTHER, "#55", "FAILED_FINAL")])
+        self.assertIn("synthetic reason", notices[0]["text"])
+        # every child ended: the ROOT no longer waits; an old notice is not shown
+        child["lineage"]["state"] = "CLOSED"
+        ended["lineage"]["recorded_at"] = stamp(25 * 3600)
+        self.assertEqual(board.lineage_items(summaries(root, child, ended), NOW), ([], []))
+        self.assertEqual(board.lineage_items(summaries(record(ROOT)), NOW), ([], []))
+        self.assertEqual(board.lineage_items({ROOT: {"id": ROOT, "unreadable": True}}, NOW), ([], []))
+
+    def test_lineage_end_states_match_the_program(self):
+        policy = board.monitor._checkout_llmtool_module("repair_policy", "owner_notice")
+        if policy is None:
+            self.skipTest("llmtool.repair_policy cannot be loaded from this checkout")
+        self.assertEqual(tuple(policy.TERMINAL_STATES), board.LINEAGE_END_STATES)
+        self.assertEqual(tuple(policy.OWNER_NOTICE_STATES), board.OWNER_NOTICE_STATES)
+        self.assertEqual(tuple(policy.KINDS), board.LINEAGE_KINDS)
+
+    def test_independent_line_prs_are_read_as_advisor_items(self):
+        def node(number, branch, when, key, fork=False):
+            return {"number": number, "title": f"Synthetic PR {number}", key: stamp(when),
+                    "headRefName": branch, "isCrossRepository": fork}
+        payload = {"data": {"repository": {
+            "open": {"nodes": [node(10, "owner/fix-a", 300, "createdAt"),
+                               node(11, "llmtool/task-b", 200, "createdAt"),
+                               node(12, "owner/fork", 100, "createdAt", fork=True),
+                               node(13, "owner/fix-c", 100, "createdAt"), "junk"]},
+            "merged": {"nodes": [node(7, "owner/old", 30 * 3600, "mergedAt"),
+                                 node(8, "owner/new", 3600, "mergedAt")]}}}}
+        items = board.owner_prs(payload)
+        self.assertEqual([(i["id"], i["ref"], i["state"], i["since"]) for i in items],
+                         [("pr-13", "PR #13", "OPEN", NOW - 100), ("pr-10", "PR #10", "OPEN", NOW - 300),
+                          ("pr-8", "PR #8", "MERGED", NOW - 3600),
+                          ("pr-7", "PR #7", "MERGED", NOW - 30 * 3600)])
+        self.assertTrue(all(i["room"] == "advisor" for i in items))
+        self.assertEqual([i["id"] for i in board.advisor_items(items, NOW)], ["pr-13", "pr-10", "pr-8"])
+        self.assertIsNone(board.advisor_items(None, NOW))
+        for bad in (None, {"errors": [1]}, {"data": {}}, {"data": {"repository": {"open": {"nodes": []}}}}):
+            with self.assertRaises(ValueError):
+                board.owner_prs(bad)
+
+    def test_advisor_items_reach_the_payload_and_a_failed_read_is_unknown(self):
+        item = {"room": "advisor", "id": "pr-10", "ref": "PR #10", "title": "t", "text": "x",
+                "since": NOW - 60, "state": "OPEN"}
+        answers = [[item], OSError("gh")]
+
+        def read_advisor():
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        quiet = board.CiSource(read=lambda: {}, read_extra=lambda: (set(), [], 0))
+        quiet.refresh()
+        self.assertIsNone(quiet.advisor)        # a source with its own readers reads no PRs
+        source = board.CiSource(read=lambda: {}, read_extra=lambda: (set(), [], 0),
+                                read_advisor=read_advisor)
+        with tempfile.TemporaryDirectory() as tmp:
+            b = board.Board(board.TaskScan(tmp), process_source=lambda: [], ci=source,
+                            cli_source=lambda procs: {}, host_source=lambda: {})
+            source.refresh()
+            first = json.loads(b.refresh(NOW))
+            self.assertEqual((first["advisor"], first["consult"], first["notices"]), ([item], [], []))
+            source.refresh()
+            self.assertIn("GITHUB_OWNER_PRS_UNAVAILABLE", source.problem)
+            self.assertIsNone(json.loads(b.refresh(NOW + 1))["advisor"])   # unknown, never "none"
+
     def test_reviewer_version_and_debug_count(self):
         rec = record(ROOT, published_pr={"pr": 77, "head_sha": "d" * 40},
                      review_dispatch_claim=[{"version": 1, "account": "claude3", "state": "UNKNOWN"},

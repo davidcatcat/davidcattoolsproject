@@ -284,7 +284,15 @@ def _build_real_payload(tmp_dir: str, process_source=None) -> dict:
             {"#99": "Synthetic open issue"},
         )
 
-    ci = board.CiSource(read=read_checks, read_extra=read_extra, read_stats=read_stats, read_asks=read_asks)
+    def read_advisor():
+        return board.owner_prs({"data": {"repository": {
+            "open": {"nodes": [{"number": 80, "title": "Synthetic independent-line PR",
+                                "createdAt": _stamp(500), "headRefName": "owner/synthetic",
+                                "isCrossRepository": False}]},
+            "merged": {"nodes": []}}}})
+
+    ci = board.CiSource(read=read_checks, read_extra=read_extra, read_stats=read_stats, read_asks=read_asks,
+                        read_advisor=read_advisor)
     ci.refresh()
     b = board.Board(
         scan,
@@ -360,6 +368,8 @@ class BoardFieldsTests(unittest.TestCase):
             with_problems = _build_real_payload(tmp_dir, process_source=failing_process_source)
         self.assertTrue(normal["columns"])
         self.assertTrue(normal["asks"])
+        self.assertTrue(normal["advisor"])
+        self.assertEqual((normal["consult"], normal["notices"]), ([], []))
         self.assertTrue(normal["stats"]["days"])
         self.assertTrue(with_problems["problems"])
         self.assertEqual(with_problems["pm"]["state"], "UNKNOWN")
@@ -397,6 +407,9 @@ class BoardFieldsTests(unittest.TestCase):
             lambda p: p["stats"].__setitem__("extra_stats", 1),
             lambda p: p["stats"]["days"][0].__setitem__("extra_day", 1),
             lambda p: p["asks"][0].__setitem__("extra_ask", 1),
+            lambda p: p["advisor"][0].__setitem__("extra_item", 1),
+            lambda p: p["consult"].append({"room": "consult"}),
+            lambda p: p.__setitem__("notices", None),
             lambda p: p.__setitem__("extra_nested", {"a": 1}),
             lambda p: p.__setitem__("extra_list", [{"a": 1}]),
         ):
@@ -412,6 +425,7 @@ class BoardFieldsTests(unittest.TestCase):
             ("top_level", "host"),
             ("top_level", "stats"),
             ("top_level", "asks"),
+            ("top_level", "advisor"),
             ("top_level", "problems"),
             ("stats", "days"),
             ("card", "events"),
