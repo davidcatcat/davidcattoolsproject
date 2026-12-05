@@ -367,15 +367,35 @@ def review_kind(item):
 
 
 def _claim_for(task, *, executor_task, pr_number, version, kind='formal'):
+    """Find the one claim for this executor, PR, version and kind.
+
+    #2680: the claim kind and version come from review_classify. A ruling claim
+    in the formal version space keeps its old lookup as formal, so the caller's
+    purpose refusal is still reached; a ruling claim in the security space and
+    a claim review_classify answers unknown for are skipped. The old
+    ``type(claim) is dict`` shape check is gone, so a dict subclass is read as
+    the shared classifier reads the same content.
+    """
     claims = task.get('review_dispatch_claim')
     if type(claims) is dict:
         claims = [claims]
     if type(claims) is not list:
         _refuse('REVIEW_RESULT_CLAIM_MISSING')
-    matching = [claim for claim in claims if type(claim) is dict and
+    matching = []
+    for claim in claims:
+        claim_kind = review_classify.classify_item_kind(claim)
+        claim_version = review_classify.classify_item_version(claim)
+        kind_matches = (
+            claim_kind == kind or
+            (claim_kind == review_classify.KIND_RULING and
+             kind == review_classify.KIND_FORMAL and
+             review_classify.classify_version_space(claim) ==
+             review_classify.KIND_FORMAL))
+        if (claim_version != review_classify.UNKNOWN and
+                claim_version == version and kind_matches and
                 claim.get('executor_task') == executor_task and
-                claim.get('pr') == pr_number and claim.get('version') == version and
-                review_kind(claim) == kind]
+                claim.get('pr') == pr_number):
+            matching.append(claim)
     if len(matching) != 1:
         _refuse('REVIEW_RESULT_CLAIM_MISSING')
     claim = matching[0]
@@ -395,8 +415,14 @@ def _settle_candidate(task, claim, comments, *, head, version):
     settle. The PR must hold exactly one verdict bound to this claim's head
     and version, and it must be a formal Claude PASS posted after the claim.
     Anything else leaves the claim UNKNOWN. The dispatch is never replayed.
+
+    #2680: the claim kind and version, and the comment outcome, come from
+    review_classify. A ruling claim, and a claim it answers unknown for (kind or
+    version), is skipped by itself and never settles.
     """
-    if 'purpose' in claim:
+    kind = review_classify.classify_item_kind(claim)
+    if (kind in (review_classify.UNKNOWN, review_classify.KIND_RULING) or
+            review_classify.classify_item_version(claim) == review_classify.UNKNOWN):
         return False
     claimed_at = claim.get('claimed_at')
     # #1909 item 1 (security v92): a failed Reviewer bind never settles.
@@ -416,7 +442,9 @@ def _settle_candidate(task, claim, comments, *, head, version):
         return False
     verdict, comment = bound[0]
     posted_at = verdict[0]
-    if (verdict[2] != 'REVIEW_PASS' or type(posted_at) is not str or
+    outcome = review_classify.classify_verdict_word(
+        verdict[2], review_classify.PLACE_EVENT_OUTCOME)
+    if (outcome != review_classify.WORD_PASS or type(posted_at) is not str or
             _UTC_SECONDS.fullmatch(posted_at) is None or posted_at <= claimed_at or
             not task_completion.is_formal_claude_pass(
                 comment.get('body'), task_id=task['task_id'], run_id=task['run_id'],
@@ -478,17 +506,27 @@ def _settle_unknown_claim(store, task, claim, comments, *, head, version):
 
 
 def _completed_claim_result(task, claim, *, version):
-    """Classify a completed claim's stored verdict and return its event identity."""
+    """Classify a completed claim's stored verdict and return its event identity.
+
+    #2680: the claim kind, its version and the stored verdict word come from
+    review_classify. A claim it answers unknown for (kind or version), or a
+    stored word it answers unknown for, refuses REVIEW_RESULT_INVALID as an
+    unrecognised word did on main. A stored result held in a dict subclass is
+    read as the shared classifier reads the same content.
+    """
     task_id = task.get('task_id')
     run_id = task.get('run_id')
     binding = task.get('task_binding')
     result = claim.get('review_result')
     head = claim.get('head_sha')
-    if (type(result) is not dict or result.get('task_id') != task_id or
+    word = review_classify.classify_held_verdict(
+        claim, 'review_result', review_classify.PLACE_STORED_FORMAL_RESULT)
+    if (word == review_classify.UNKNOWN or
+            review_classify.classify_item_version(claim) == review_classify.UNKNOWN or
+            not isinstance(result, dict) or result.get('task_id') != task_id or
             result.get('run_id') != run_id or type(binding) is not dict or
             result.get('contract_digest') != binding.get('contract_digest') or
             result.get('head') != head or
-            result.get('verdict') not in ('PASS', 'FIX', 'FAIL', 'BLOCKED') or
             type(result.get('review_text')) is not str):
         _refuse('REVIEW_RESULT_INVALID')
     claim_stamp = claim.get('updated_at')
@@ -498,8 +536,11 @@ def _completed_claim_result(task, claim, *, version):
         head=head, version=version, task=task)
     if latest is None:
         _refuse('REVIEW_RESULT_INVALID')
-    expected_verdict = 'PASS' if latest[2] == 'REVIEW_PASS' else 'FAIL'
-    if (result['verdict'] == 'PASS') != (expected_verdict == 'PASS'):
+    outcome = review_classify.classify_verdict_word(
+        latest[2], review_classify.PLACE_EVENT_OUTCOME)
+    if (outcome == review_classify.UNKNOWN or
+            (word == review_classify.WORD_PASS) !=
+            (outcome == review_classify.WORD_PASS)):
         _refuse('REVIEW_RESULT_INVALID')
     identity = {'task': task_id, 'run': run_id, 'head': head,
                 'version': version, 'outcome': latest[2], 'comment_id': latest[1]}

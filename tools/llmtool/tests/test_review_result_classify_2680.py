@@ -1,8 +1,8 @@
-"""#2680 P1-4: the diagnosis-review-body and comment-result-text readers classify
-through review_classify.
+"""#2680 P1-4: the review_result readers classify through review_classify.
 
-``review_result.diagnosis_review_body`` and ``review_result._comment_result_text``
-take every claim kind, version and verdict-word decision from
+``review_result.diagnosis_review_body``, ``_comment_result_text``,
+``_claim_for``, ``_completed_claim_result`` and the two settle readers take
+every claim kind, version and verdict-word decision from
 ``llmtool.review_classify``. For a claim it recognises they behave as on main;
 a claim it answers unknown for builds no result and is skipped by itself.
 
@@ -18,6 +18,7 @@ import types
 import unittest
 
 from llmtool import review_classify, review_result
+from llmtool.errors import LLMToolError
 from test_review_classify_guard_2680 import scan_source
 
 
@@ -27,6 +28,9 @@ CONTRACT = 'contract-2680'
 EXECUTOR = 'developer-d6'
 PR = 2680
 HEAD = 'ab' * 20
+SETTLE_TASK = 'a' * 32
+SETTLE_RUN = 'b' * 32
+SETTLE_CONTRACT = 'c' * 64
 DISPUTE_TEXT_HASH = '0123456789abcdef' * 4
 OLD = '2026-12-01T00:00:00Z'
 NEW = '2026-12-02T00:00:00Z'
@@ -285,6 +289,70 @@ def _text(claim):
     return review_result._comment_result_text(_comment_task(claim), claim)
 
 
+def _verdict_body(version=1, verdict='FAIL', actor='Claude',
+                  task_id=TASK, run_id=RUN, contract=CONTRACT):
+    """A bound verdict comment body with the marker, status and binding lines."""
+    marker = 'PASS' if verdict == 'PASS' else 'FIX' if verdict == 'FIX' else 'FAIL'
+    lines = [
+        f'<!-- activity: type=review_verdict actor={actor} target=PM status={marker} -->',
+        f'Verdict: {verdict} | Version: v{version} | HEAD: {HEAD}',
+        f'LLMTOOL-REVIEW-BINDING v1 task={task_id} run={run_id} contract={contract} head={HEAD}',
+    ]
+    if verdict == 'PASS':
+        lines.append('FORMAL SECURITY/FUNCTIONAL/QA ACCEPT')
+    else:
+        lines.append('Finding: F1 [High] a.py:2 guard missing')
+    return '\n'.join(lines)
+
+
+def _pass_comment(version=1, comment_id=5, stamp=NEW):
+    return {'id': comment_id,
+            'body': _verdict_body(version, 'PASS', task_id=SETTLE_TASK,
+                                  run_id=SETTLE_RUN, contract=SETTLE_CONTRACT),
+            'created_at': stamp, 'updated_at': stamp}
+
+
+def _completed(version=1, verdict='FAIL', text=None, **changes):
+    """A COMPLETED claim whose stored result binds this Task, run and contract."""
+    claim = _formal(version=version, verdict=verdict,
+                    text=_verdict_body(version, 'FAIL' if verdict == 'PASS' else verdict)
+                    if text is None else text, **changes)
+    claim['review_result'] = dict(claim['review_result'], run_id=RUN,
+                                  contract_digest=CONTRACT)
+    return claim
+
+
+def _completed_result(claim):
+    task = dict(_task(claim), developer={'provider_profile': 'agy',
+                                        'model': 'gemini-3.8-flash-medium'})
+    return review_result._completed_claim_result(
+        task, claim, version=claim.get('version'))
+
+
+def _unknown_claim(version=1, **changes):
+    """An UNKNOWN formal claim with a started Reviewer session, ready to settle."""
+    claim = {'state': 'UNKNOWN', 'executor_task': EXECUTOR, 'pr': PR,
+             'head_sha': HEAD, 'version': version, 'updated_at': NEW,
+             'claimed_at': OLD, 'reviewer_task': 'reviewer-d6',
+             'native_session_id': 'review-session'}
+    return _apply(claim, changes)
+
+
+def _unknown_ruling(version=2):
+    return _apply(_ruling(version, at=NEW),
+                  {'state': 'UNKNOWN', 'claimed_at': OLD,
+                   'reviewer_task': 'reviewer-d6',
+                   'native_session_id': 'review-session'})
+
+
+def _settle_task(*claims):
+    return {'task_id': SETTLE_TASK, 'run_id': SETTLE_RUN,
+            'task_binding': {'contract_digest': SETTLE_CONTRACT},
+            'review_dispatch_claim': list(claims),
+            'developer': {'provider_profile': 'agy',
+                          'model': 'gemini-3.8-flash-medium'}}
+
+
 class CommentResultRecognisedUnchangedTests(_RecognisedMixin, unittest.TestCase):
     def test_formal_fail_and_fix_are_returned(self):
         for changes in ({}, {'review_kind': 'formal'}):
@@ -351,12 +419,238 @@ class CommentResultUnknownClaimTests(_RecognisedMixin, unittest.TestCase):
                 self.assertEqual(_body(_comment_task(_formal(), newer)), TEXT)
 
 
+class ClaimForRecognisedTests(_RecognisedMixin, unittest.TestCase):
+    """_claim_for: recognised claims keep the lookup they had on main."""
+
+    def test_formal_security_and_ruling_lookups_are_unchanged(self):
+        formal = _formal(version=1)
+        security = _formal(version=91, review_kind='security')
+        ruling = _ruling(2)
+        task = _task(formal, security, ruling)
+
+        claim, head = review_result._claim_for(
+            task, executor_task=EXECUTOR, pr_number=PR, version=1, kind='formal')
+        self.assertIs(claim, formal)
+        self.assertEqual(head, HEAD)
+        claim, _ = review_result._claim_for(
+            task, executor_task=EXECUTOR, pr_number=PR, version=91, kind='security')
+        self.assertIs(claim, security)
+        # main: a recognised ruling below version 91 is looked up as formal, so
+        # the caller's purpose refusal is reached.
+        claim, _ = review_result._claim_for(
+            task, executor_task=EXECUTOR, pr_number=PR, version=2, kind='formal')
+        self.assertIs(claim, ruling)
+        for version, kind in ((91, 'formal'), (2, 'security')):
+            with self.subTest(version=version, kind=kind):
+                with self.assertRaises(LLMToolError) as caught:
+                    review_result._claim_for(
+                        task, executor_task=EXECUTOR, pr_number=PR,
+                        version=version, kind=kind)
+                self.assertEqual(caught.exception.review_dispatch_code,
+                                 'REVIEW_RESULT_CLAIM_MISSING')
+
+    def test_a_ruling_in_the_security_space_is_not_a_formal_lookup(self):
+        high = _ruling(95)
+        self.assert_recognised(high, 'ruling')
+        with self.assertRaises(LLMToolError) as caught:
+            review_result._claim_for(
+                _task(high), executor_task=EXECUTOR, pr_number=PR,
+                version=95, kind='formal')
+        self.assertEqual(caught.exception.review_dispatch_code,
+                         'REVIEW_RESULT_CLAIM_MISSING')
+
+    def test_a_dict_subclass_claim_is_found_like_a_plain_dictionary(self):
+        plain = _formal()
+        wrapped = _ClaimMapping(_formal())
+        self.assertIs(review_result._claim_for(
+            _task(plain), executor_task=EXECUTOR, pr_number=PR,
+            version=1, kind='formal')[0], plain)
+        # main: the old type(claim) is dict shape check returned MISSING here.
+        self.assertIs(review_result._claim_for(
+            _task(wrapped), executor_task=EXECUTOR, pr_number=PR,
+            version=1, kind='formal')[0], wrapped)
+
+
+class ClaimForUnknownTests(_RecognisedMixin, unittest.TestCase):
+    """_claim_for: a claim review_classify answers unknown for is skipped."""
+
+    def test_an_unknown_claim_alone_is_not_returned(self):
+        for name, changes in UNKNOWN_SHAPES:
+            with self.subTest(name=name):
+                claim = _unknown_formal(changes)
+                self.assert_unknown(claim)
+                with self.assertRaises(LLMToolError) as caught:
+                    review_result._claim_for(
+                        _task(claim), executor_task=EXECUTOR, pr_number=PR,
+                        version=claim.get('version'), kind='formal')
+                self.assertEqual(caught.exception.review_dispatch_code,
+                                 'REVIEW_RESULT_CLAIM_MISSING')
+
+    def test_an_unknown_claim_does_not_stop_a_recognised_claim(self):
+        # main: an unknown newer claim could be returned as the formal claim.
+        for name, changes in UNKNOWN_SHAPES:
+            with self.subTest(name=name):
+                recognised = _formal()
+                newer = _unknown_formal(changes, at=NEW)
+                claim, head = review_result._claim_for(
+                    _task(recognised, newer), executor_task=EXECUTOR,
+                    pr_number=PR, version=1, kind='formal')
+                self.assertIs(claim, recognised)
+                self.assertEqual(head, HEAD)
+
+
+class CompletedClaimResultRecognisedTests(_RecognisedMixin, unittest.TestCase):
+    """_completed_claim_result: recognised stored words behave as on main."""
+
+    def test_fail_fix_and_blocked_are_read(self):
+        for verdict in ('FAIL', 'FIX', 'BLOCKED'):
+            with self.subTest(verdict=verdict):
+                claim = _completed(verdict=verdict)
+                self.assert_recognised(claim, 'formal')
+                latest, event_id = _completed_result(claim)
+                self.assertEqual(latest[2], 'REVIEW_FAIL')
+                self.assertEqual(
+                    event_id,
+                    review_result.verdict_event_id(
+                        TASK, RUN, HEAD, 1, 'REVIEW_FAIL', latest[1]))
+
+    def test_a_stored_pass_must_match_a_pass_comment(self):
+        with self.assertRaises(LLMToolError) as caught:
+            _completed_result(_completed(verdict='PASS'))
+        self.assertEqual(caught.exception.review_dispatch_code,
+                         'REVIEW_RESULT_INVALID')
+
+    def test_security_claim_is_read_as_on_main(self):
+        claim = _completed(version=91, review_kind='security')
+        self.assert_recognised(claim, 'security')
+        latest, _ = _completed_result(claim)
+        self.assertEqual(latest[2], 'REVIEW_FAIL')
+
+    def test_a_ruling_stored_ruling_word_refuses_as_on_main(self):
+        claim = _ruling(2, verdict='RULING')
+        self.assert_recognised(claim, 'ruling')
+        with self.assertRaises(LLMToolError) as caught:
+            _completed_result(claim)
+        self.assertEqual(caught.exception.review_dispatch_code,
+                         'REVIEW_RESULT_INVALID')
+
+    def test_a_dict_subclass_claim_and_result_match_a_plain_dictionary(self):
+        plain = _completed()
+        wrapped = _ClaimMapping(_completed())
+        wrapped['review_result'] = _ClaimMapping(wrapped['review_result'])
+        plain_latest, plain_event = _completed_result(plain)
+        wrapped_latest, wrapped_event = _completed_result(wrapped)
+        self.assertEqual(wrapped_latest, plain_latest)
+        self.assertEqual(wrapped_event, plain_event)
+        # main: the old type(result) is dict shape check refused the wrapped result.
+        self.assertIsInstance(wrapped['review_result'], _ClaimMapping)
+
+
+class CompletedClaimResultUnknownTests(_RecognisedMixin, unittest.TestCase):
+    """_completed_claim_result: unknown claims build no result."""
+
+    def test_an_unknown_claim_refuses(self):
+        # main: the stored four-word verdict was read whatever the claim kind or
+        # version, so these built a result.
+        for name, changes in UNKNOWN_SHAPES:
+            with self.subTest(name=name):
+                claim = _apply(_completed(), dict(changes))
+                self.assert_unknown(claim)
+                with self.assertRaises(LLMToolError) as caught:
+                    _completed_result(claim)
+                self.assertEqual(caught.exception.review_dispatch_code,
+                                 'REVIEW_RESULT_INVALID')
+
+    def test_a_stored_word_review_classify_answers_unknown_for_refuses(self):
+        for verdict in ('RULING', 'MAYBE', _FormalStr('FAIL')):
+            with self.subTest(verdict=verdict):
+                claim = _completed()
+                claim['review_result'] = dict(claim['review_result'], verdict=verdict)
+                with self.assertRaises(LLMToolError) as caught:
+                    _completed_result(claim)
+                self.assertEqual(caught.exception.review_dispatch_code,
+                                 'REVIEW_RESULT_INVALID')
+
+
+class SettleCandidateTests(_RecognisedMixin, unittest.TestCase):
+    """_settle_candidate and _settle_unknown_claim classify through review_classify."""
+
+    def test_a_recognised_formal_or_security_claim_still_settles(self):
+        for version, kind_changes in ((1, {}), (91, {'review_kind': 'security'})):
+            with self.subTest(version=version):
+                claim = _apply(_unknown_claim(version), kind_changes)
+                self.assertNotEqual(review_classify.classify_item_version(claim),
+                                    review_classify.UNKNOWN)
+                self.assertTrue(review_result._settle_candidate(
+                    _settle_task(claim), claim,
+                    [_pass_comment(version)], head=HEAD, version=version))
+
+    def test_a_ruling_claim_never_settles(self):
+        for version in (2, 95):
+            with self.subTest(version=version):
+                claim = _unknown_ruling(version)
+                self.assert_recognised(claim, 'ruling')
+                self.assertFalse(review_result._settle_candidate(
+                    _settle_task(claim), claim,
+                    [_pass_comment(version)], head=HEAD, version=version))
+
+    def test_an_unknown_claim_is_skipped_by_itself(self):
+        # main: a claim with no purpose key settled whatever its kind or version.
+        for name, changes in UNKNOWN_SHAPES:
+            with self.subTest(name=name):
+                claim = _unknown_claim()
+                claim = _apply(claim, dict(changes))
+                self.assert_unknown(claim)
+                self.assertFalse(review_result._settle_candidate(
+                    _settle_task(claim), claim,
+                    [_pass_comment(claim.get('version') or 1)],
+                    head=HEAD, version=claim.get('version') or 1))
+
+    def test_a_dict_subclass_claim_gives_the_plain_dictionary_result(self):
+        plain = _unknown_claim()
+        wrapped = _ClaimMapping(_unknown_claim())
+        for claim in (plain, wrapped):
+            with self.subTest(claim=type(claim).__name__):
+                self.assertTrue(review_result._settle_candidate(
+                    _settle_task(claim), claim,
+                    [_pass_comment()], head=HEAD, version=1))
+
+    def test_settle_unknown_claim_delegates_the_same_result(self):
+        class _RecordingStore:
+            def __init__(self):
+                self.calls = []
+
+            def compare_and_update(self, *args, **kwargs):
+                self.calls.append((args, kwargs))
+                return {'record_sha256': 'synthetic'}
+
+        plain = _unknown_claim()
+        wrapped = _ClaimMapping(_unknown_claim())
+        for claim in (plain, wrapped):
+            with self.subTest(claim=type(claim).__name__):
+                store = _RecordingStore()
+                self.assertTrue(review_result._settle_unknown_claim(
+                    store, _settle_task(claim), claim,
+                    [_pass_comment()], head=HEAD, version=1))
+                self.assertEqual(len(store.calls), 1)
+        unknown = _apply(_unknown_claim(), {'purpose': 'future_purpose'})
+        for claim in (unknown, _ClaimMapping(dict(unknown))):
+            with self.subTest(claim=type(claim).__name__):
+                store = _RecordingStore()
+                self.assertFalse(review_result._settle_unknown_claim(
+                    store, _settle_task(claim), claim,
+                    [_pass_comment()], head=HEAD, version=1))
+                self.assertEqual(store.calls, [])
+
+
 class GuardTests(unittest.TestCase):
-    def test_the_two_readers_read_no_kind_version_or_word_directly(self):
+    def test_the_migrated_readers_read_no_kind_version_or_word_directly(self):
         source = Path(review_result.__file__).read_text(encoding='utf-8')
         found = scan_source(source)
-        self.assertNotIn('diagnosis_review_body', found)
-        self.assertNotIn('_comment_result_text', found)
+        for name in ('diagnosis_review_body', '_comment_result_text',
+                     '_claim_for', '_completed_claim_result',
+                     '_settle_candidate', '_settle_unknown_claim'):
+            self.assertNotIn(name, found)
 
 
 if __name__ == '__main__':
