@@ -22,7 +22,9 @@ class SupersedeProgressBase(closure.SupersedeBase):
     session = 'pm-supersede-progress-3589'
 
     def progress_path(self):
-        return Path(self.store.root) / supersede_closure.PROGRESS_FILE
+        root = Path(self.store.root)
+        root.mkdir(parents=True, exist_ok=True)
+        return root / supersede_closure.PROGRESS_FILE
 
     def open_candidate(self, pr, issue):
         self.gh.pr(pr, state='OPEN')
