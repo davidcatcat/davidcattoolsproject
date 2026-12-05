@@ -378,13 +378,13 @@ class CodexFirstNonClaudeTests(_SelectionCase):
 
     def test_codex_takes_precedence_over_reversed_order_and_claude_mapping(self):
         # #3572: non-Claude routes get codex-reviewer whenever eligible even
-        # when formal_reviewer_order lists claude-reviewer first or
-        # formal_reviewer_by_author_route maps gw-agent to claude-reviewer.
+        # when formal_reviewer_order is absent or lists claude-reviewer first,
+        # or when formal_reviewer_by_author_route maps gw-agent to claude-reviewer.
         reversed_order = ['claude-reviewer', 'codex-reviewer']
         claude_map = {'gw-agent': 'claude-reviewer'}
         for developer in self.ROUTES:
-            for order in (ORDER, reversed_order):
-                for mapping in (MAPPING, claude_map):
+            for order in (None, ORDER, reversed_order):
+                for mapping in ({}, MAPPING, claude_map):
                     for pr in (None, EVEN_PR, ODD_PR):
                         with self.subTest(developer=developer, order=order,
                                           mapping=mapping, pr=pr):
@@ -402,6 +402,26 @@ class CodexFirstNonClaudeTests(_SelectionCase):
                                              quota_blocked=('codex-reviewer',),
                                              order=order, mapping=mapping),
                                 'claude-reviewer')
+
+    def test_absent_order_without_mapping_keeps_existing_refusal_codes(self):
+        cases = (
+            (('codex-reviewer', 'claude-reviewer'), (), 'REVIEWER_NOT_ALLOWED'),
+            (('claude-reviewer',), ('codex-reviewer',),
+             worker_availability.REFUSAL_CODE),
+            (('codex-reviewer',), ('claude-reviewer',),
+             worker_availability.REFUSAL_CODE),
+            ((), ('codex-reviewer', 'claude-reviewer'),
+             worker_availability.REFUSAL_CODE),
+        )
+        for developer in self.ROUTES:
+            for denied, quota_blocked, code in cases:
+                for pr in (None, EVEN_PR, ODD_PR):
+                    with self.subTest(developer=developer, denied=denied,
+                                      quota_blocked=quota_blocked, pr=pr):
+                        self._refused(
+                            code, _task(developer, pr),
+                            denied=denied, quota_blocked=quota_blocked,
+                            order=None, mapping={})
 
 
 if __name__ == '__main__':

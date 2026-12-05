@@ -107,8 +107,14 @@ class ReviewerSelectionOrderTests(unittest.TestCase):
         self.assertEqual(caught.exception.review_dispatch_code, 'REVIEWER_INVALID')
 
     def test_absent_key_keeps_the_legacy_default(self):
+        # #3572: even when formal_reviewer_order is absent, non-Claude authors
+        # prefer codex-reviewer whenever eligible and fall back to claude-reviewer.
         self.assertEqual(self._select(_task('agy', 'gemini-2.5-pro'), order=None),
-                         'claude-reviewer')
+                         'codex-reviewer')
+        self.assertEqual(self._select(
+            _task('agy', 'gemini-2.5-pro'), order=None,
+            allowed={'codex-reviewer': False, 'claude-reviewer': True}),
+            'claude-reviewer')
         self.assertEqual(self._select(_task('claude'), order=None),
                          'codex-reviewer')
 
