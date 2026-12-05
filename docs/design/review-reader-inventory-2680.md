@@ -373,7 +373,7 @@ and refuses another word.
 | `review_exchange.validate_report` and `_decision_projection` | `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`EXCHANGE_VERDICT_INVALID`) |
 | `task_review` (the verdict parser) | `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`REVIEW_VERDICT_INVALID`) |
 | `authorization_ledger.finalize_notification`, `finish_notification_turn` | Column `review_status`: `APPROVE`, `CHANGES_REQUIRED`, `BLOCKED` | Refuses (`NOT_ALLOWED`) |
-| `repair_policy_lineage.review_fail_count` | See section 4.6 (it reads a derived map; section 11 baseline) | UNKNOWN |
+| `repair_policy_lineage.review_fail_count` | See section 4.6 (it reads a derived map; migrated onto `review_classify`, no longer in the section 11 baseline) | UNKNOWN |
 
 ### 9.3 Token hits in reader modules that are not review verdicts
 
