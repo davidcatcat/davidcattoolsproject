@@ -28,9 +28,9 @@ from .resource_locator import (AMBIGUOUS_RESOURCE_CODE, ResourceLocatorError,
 _CODEX_REVIEW_EFFORT = 'high'
 # #289: the formal Reviewer keys and the model family each one authors in.
 # formal_reviewer_order, when present, lists the keys of an implicit selection;
-# an absent key keeps the legacy default below. #1019: an implicit selection
-# first tries the Reviewer policy.json maps to the Developer route, then spreads
-# PRs over the eligible keys of that order by PR number.
+# an absent key keeps the legacy default below. #1019, #3572: an implicit
+# selection first tries the Reviewer policy.json maps to the Developer route,
+# then picks the first eligible key of that order.
 # #1019 (Owner 2026-11-28): agy-reviewer is a third formal Reviewer that runs
 # through the AGY CLI with a Claude-family model. It is selectable only by an
 # explicit request; it is never an implicit default and it is not in the
@@ -362,22 +362,6 @@ def _mapped_reviewer(task, family, *, store=None):
     return reviewer_key
 
 
-def _spread_reviewer(task, candidates):
-    """#1019: pick one eligible key by the published PR number, or None.
-
-    candidates yields the eligible keys in order. The same PR always reads the
-    same recorded number, so its re-reviews stay in one lane while the eligible
-    keys are unchanged. With no recorded PR number the first eligible key is
-    chosen and no later key is evaluated.
-    """
-    published = task.get('published_pr')
-    number = published.get('pr') if type(published) is dict else None
-    if type(number) is not int or number < 1:
-        return next(iter(candidates), None)
-    eligible = list(candidates)
-    return eligible[number % len(eligible)] if eligible else None
-
-
 def _select_reviewer(task, requested=None, *, store=None):
     """Choose the implicit or explicit Reviewer and enforce family separation."""
     developer = task.get('developer') if type(task) is dict else None
@@ -390,11 +374,12 @@ def _select_reviewer(task, requested=None, *, store=None):
             return mapped
         order = _formal_reviewer_order()
         if order is not None:
-            # #289, #1019: the eligible keys are the cross-family keys of the
-            # order whose route is ALLOWED. agy-reviewer is explicit-only, so
-            # it is never an implicit candidate even when the order lists it.
-            # If none qualifies, the existing Reviewer refusal applies; no key
-            # outside the order is chosen.
+            # #289, #1019, #3572: the eligible keys are the cross-family keys
+            # of the order whose route is ALLOWED and not quota-blocked.
+            # agy-reviewer is explicit-only, so it is never an implicit
+            # candidate even when the order lists it. Pick the first eligible
+            # key in order; if none qualifies, the existing Reviewer refusal
+            # applies and no key outside the order is chosen.
             quota_blocked = False
 
             def _eligible_in_order():
@@ -409,7 +394,7 @@ def _select_reviewer(task, requested=None, *, store=None):
                         continue
                     yield key
 
-            chosen = _spread_reviewer(task, _eligible_in_order())
+            chosen = next(_eligible_in_order(), None)
             if chosen is None:
                 if quota_blocked:
                     _refuse(worker_availability.REFUSAL_CODE)

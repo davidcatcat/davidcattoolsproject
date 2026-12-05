@@ -172,10 +172,10 @@ class ReviewDispatchTests(unittest.TestCase):
 
             with self.subTest(family=family, reviewer='default'):
                 # #289: the shipped order prefers codex-reviewer; a codex-family
-                # author skips it and gets claude-reviewer instead. #1019: the
-                # shipped policy maps the gw-agent route to claude-reviewer.
+                # author skips it and gets claude-reviewer instead. #3572: the
+                # shipped policy maps the gw-agent route to codex-reviewer.
                 expected = ('claude-reviewer'
-                            if family in ('codex', 'gw-agent', 'company-gw-agent')
+                            if family == 'codex'
                             else 'codex-reviewer')
                 with patch.object(
                         review_dispatch.worker_dispatch, 'evaluate',

@@ -70,7 +70,8 @@ class PolicyLoaderSizeTests(unittest.TestCase):
             route_failure_pause_after=3,
             mac_ci_label_no_run_wait_seconds=1800,
             formal_reviewer_order=['codex-reviewer', 'claude-reviewer'],
-            formal_reviewer_by_author_route={'gw-agent': 'claude-reviewer'},
+            # #3572: shipped policy maps gw-agent to codex-reviewer.
+            formal_reviewer_by_author_route={'gw-agent': 'codex-reviewer'},
             spec_preflight_large_file_lines=2000,
             merge_train_members_max=6, merge_train_files_per_pr_max=100,
             revert_scope_prs_max=5, d6_writer_lease_hours=24))

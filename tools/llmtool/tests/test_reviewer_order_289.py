@@ -80,8 +80,8 @@ class ReviewerSelectionOrderTests(unittest.TestCase):
         self.assertEqual(self._select(_task('agy', 'gemini-2.5-pro')),
                          'codex-reviewer')
         self.assertEqual(self._select(_task('opencode')), 'codex-reviewer')
-        # #1019: the shipped policy maps the gw-agent route to claude-reviewer.
-        self.assertEqual(self._select(_task('gw-agent')), 'claude-reviewer')
+        # #3572: the shipped policy maps the gw-agent route to codex-reviewer.
+        self.assertEqual(self._select(_task('gw-agent')), 'codex-reviewer')
 
     def test_first_allowed_cross_family_key_wins(self):
         task = _task('agy', 'gemini-2.5-pro')
