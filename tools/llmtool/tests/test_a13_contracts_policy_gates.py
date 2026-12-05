@@ -29,9 +29,34 @@ HTTPS_ORIGIN = "https://github.com/owner/repo.git"
 #: Values for the identity and format fields a project document carries.
 PROJECT_ID = "a13-policy-gates"
 SCHEMA_VERSION = 1
+GITHUB_HOST = "github.com"
+GITHUB_REPOSITORY_ID = 123456789
+GITHUB_LOGIN = "a13-policy-tester"
+GITHUB_USER_ID = 424242
+CANONICAL_DEVICE = 2049
+CANONICAL_INODE = 1001
+GIT_DIR_INODE = 1002
 GITHUB_ACTIONS_APP_ID = 15368
 CODE_CHECK = "code checks"
 DOCS_CHECK = "docs checks"
+
+#: Top-level keys the A13 project format (design section 4.2) defines.
+PROJECT_DOCUMENT_KEYS = frozenset({
+    "schema_version",
+    "project_id",
+    "repository_identity",
+    "root_identity",
+    "canonical_root",
+    "workspace_root",
+    "tasks_root",
+    "repository",
+    "target_branch",
+    "github_identity",
+    "permissions",
+    "ci_trust",
+    "checks",
+    "tools",
+})
 
 #: The five operation names the permission gate's docstring documents.
 OPERATION_NAMES = (
@@ -53,11 +78,12 @@ BOOTSTRAP_CONTEXT_INVALID = "D6_PROJECT_CONTEXT_INVALID"
 def _project_document(*, ci_configured=False, approval_configured=False):
     """Build one synthetic, shape-valid project document for the gates.
 
-    The document carries the top-level identity fields a project document
-    defines (schema version, project id, the three roots, repository, CI
-    trust and tools) plus the policy inputs the gates read.  Every identity
-    value is derived from the same test data, so the document is internally
-    consistent.
+    The document carries every top-level key the A13 project format defines
+    (design section 4.2): schema version, project id, repository and root
+    identities, the three roots, repository, target branch, GitHub identity,
+    permissions, CI trust, checks and tools.  Every identity value is
+    synthetic and derived from the same test data, so the document is
+    internally consistent.
     """
     allowed_origins = [SSH_ORIGIN, HTTPS_ORIGIN]
     repository = {
@@ -74,10 +100,30 @@ def _project_document(*, ci_configured=False, approval_configured=False):
     return {
         "schema_version": SCHEMA_VERSION,
         "project_id": PROJECT_ID,
+        "repository_identity": {
+            "host": GITHUB_HOST,
+            "repository_id": GITHUB_REPOSITORY_ID,
+        },
+        "root_identity": {
+            "canonical_root": {
+                "device": CANONICAL_DEVICE,
+                "inode": CANONICAL_INODE,
+            },
+            "git_dir": {
+                "device": CANONICAL_DEVICE,
+                "inode": GIT_DIR_INODE,
+            },
+        },
         "canonical_root": ROOT,
         "workspace_root": WORKSPACE,
         "tasks_root": TASKS,
         "repository": repository,
+        "target_branch": "main",
+        "github_identity": {
+            "login": GITHUB_LOGIN,
+            "user_id": GITHUB_USER_ID,
+        },
+        "permissions": {name: True for name in OPERATION_NAMES},
         "ci_trust": {
             "mode": "github-hosted",
             "github_actions_app_id": GITHUB_ACTIONS_APP_ID,
@@ -93,13 +139,12 @@ def _project_document(*, ci_configured=False, approval_configured=False):
             ],
             "not_run_checks": [],
         } if ci_configured else None,
+        "checks": [],
         "tools": {
             "git": None,
             "gh_path": None,
             "lsof": None,
         },
-        "permissions": {name: True for name in OPERATION_NAMES},
-        "target_branch": "main",
     }
 
 
@@ -188,6 +233,7 @@ class A13PolicyGateContractTests(unittest.TestCase):
         # Unconfigured for the policy gate, but with every permission True and
         # an exact target branch, so one document can supply every gate.
         self.project = _project_document()
+        self.assertEqual(set(self.project), PROJECT_DOCUMENT_KEYS)
         self.context = _context()
 
     def test_permission_gate_allows_only_exact_true_for_documented_names(self):
@@ -261,6 +307,8 @@ class A13PolicyGateContractTests(unittest.TestCase):
                         project = _project_document(
                             ci_configured=ci_configured,
                             approval_configured=approval_configured)
+                        self.assertEqual(
+                            set(project), PROJECT_DOCUMENT_KEYS)
                         expected_refusal = (
                             (needs_ci and not ci_configured) or
                             (needs_approval and not approval_configured))
