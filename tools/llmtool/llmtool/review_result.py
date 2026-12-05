@@ -746,8 +746,27 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
     task = store.get(task_id)
     if type(task) is not dict or task.get('task_id') != task_id:
         _refuse('REVIEW_RESULT_TASK_INVALID')
-    claim, head = _claim_for(task, executor_task=executor_task,
-                             pr_number=pr_number, version=version, kind=kind)
+    try:
+        claim, head = _claim_for(task, executor_task=executor_task,
+                                 pr_number=pr_number, version=version, kind=kind)
+    except LLMToolError as error:
+        # #2087: a stored purpose claim at this executor, PR and version that
+        # review_classify answers unknown for is still refused as an invalid
+        # claim rather than reported missing. The purpose refusal below is
+        # reached only for a claim _claim_for returns, so this keeps it reachable.
+        if getattr(error, 'review_dispatch_code', None) != 'REVIEW_RESULT_CLAIM_MISSING':
+            raise
+        stored = task.get('review_dispatch_claim')
+        claims = [stored] if type(stored) is dict else stored
+        purpose_claims = [
+            item for item in claims
+            if type(item) is dict and 'purpose' in item and
+            item.get('executor_task') == executor_task and
+            item.get('pr') == pr_number and item.get('version') == version
+        ] if type(claims) is list else []
+        if len(purpose_claims) == 1:
+            _refuse('REVIEW_RESULT_CLAIM_INVALID')
+        raise
     if 'purpose' in claim:
         _refuse('REVIEW_RESULT_CLAIM_INVALID')
     if (task.get('schema_version') != 2 or
