@@ -200,7 +200,7 @@ class DoctorProjectRegistryTests(unittest.TestCase):
         self._write_project_trust('gamma', gamma_raw)
         self._write_project_trust('delta', delta_raw)
         epsilon_path = self._write_project_trust('epsilon', epsilon_raw)
-        epsilon_path.chmod(0o644)
+        epsilon_path.chmod(0o620)
 
         payload = self._invoke_json()
         self.assertEqual(payload['overall'], 'not-ready')
@@ -239,7 +239,7 @@ class DoctorProjectRegistryTests(unittest.TestCase):
             (
                 'wrong_permissions',
                 _raw({'schema_version': 1, 'projects': {}, 'legacy_migration': None}),
-                0o644,
+                0o620,
                 'TRUST_FILE_NOT_PRIVATE',
             ),
         )
