@@ -423,7 +423,8 @@ class RetryStartRoutesB2Tests(unittest.TestCase):
         return status, route
 
     def _assert_refused(self, task_id, code, *, profile, probe=clean_probe,
-                        executor_task=D6, exc_type=LLMToolError):
+                        executor_task=D6, exc_type=LLMToolError,
+                        check_unchanged=True):
         before = self.store.get(task_id)
         route = Route(model=f'{profile}-test-model')
         with self.assertRaises(exc_type) as raised:
@@ -431,10 +432,13 @@ class RetryStartRoutesB2Tests(unittest.TestCase):
                         executor_task=executor_task)
         if exc_type is worker_dispatch.WorkerDispatchDenied:
             self.assertEqual(raised.exception.dispatch_code, code)
+        elif getattr(raised.exception, 'code', None) is not None:
+            self.assertEqual(raised.exception.code, code)
         else:
             self.assertTrue(str(raised.exception).startswith(code), str(raised.exception))
         self.assertEqual(route.requests, [])
-        self.assertEqual(self.store.get(task_id), before)
+        if check_unchanged:
+            self.assertEqual(self.store.get(task_id), before)
         return raised.exception
 
     def test_retry_start_succeeds_on_agy_and_gw_agent_preserving_route_and_keys(self):
@@ -544,12 +548,15 @@ class RetryStartRoutesB2Tests(unittest.TestCase):
             with self.subTest(profile=profile):
                 self.store = GateStore()
                 record, _ = self._start_failed_task(profile)
+                expected = [None]
 
                 def concurrent(store, task_id):
-                    store.force(task_id, updated_at='2026-12-05T09:00:00Z')
+                    expected[0] = store.force(task_id, updated_at='2026-12-05T09:00:00Z')
 
                 self.store.before_bind = concurrent
-                self._assert_refused(record['task_id'], 'START_RETRY_CONFLICT', profile=profile)
+                self._assert_refused(record['task_id'], 'START_RETRY_CONFLICT',
+                                     profile=profile, check_unchanged=False)
+                self.assertEqual(self.store.get(record['task_id']), expected[0])
                 self.store.before_bind = None
 
                 replaced = dict(record['developer'], error_code=(
@@ -557,11 +564,13 @@ class RetryStartRoutesB2Tests(unittest.TestCase):
                     else 'DEVELOPER_GW_AGENT_CREDENTIAL_MISSING'))
 
                 def gate(args, store, d6_binding, claim):
-                    store.force(args.task_id, developer=replaced)
+                    expected[0] = store.force(args.task_id, developer=replaced)
                     return claim()
 
                 with patch.object(cli, '_delegate_chain_gate', side_effect=gate):
-                    self._assert_refused(record['task_id'], 'START_RETRY_CONFLICT', profile=profile)
+                    self._assert_refused(record['task_id'], 'START_RETRY_CONFLICT',
+                                         profile=profile, check_unchanged=False)
+                self.assertEqual(self.store.get(record['task_id']), expected[0])
 
     def test_route_specific_first_dispatch_refusals_apply_on_retry(self):
         # AGY: AGY_EXECUTABLE_UNAVAILABLE
