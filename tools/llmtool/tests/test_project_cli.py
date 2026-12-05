@@ -4,7 +4,9 @@ Every test uses a temporary HOME only; no test reads the real home, prompts,
 uses the network or needs Git.  All fixture values are synthetic.
 """
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+from llmtool import (cli, project_cli, project_register_commit,
+                     project_register_plan)
+from llmtool.trust import TrustError
 
 ENTRYPOINT = Path(__file__).resolve().parents[1] / "llmtool.py"
 DIGEST = "a" * 64
@@ -268,6 +275,149 @@ class ProjectListCLITests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(_snapshot(self.home), before)
         self.assertFalse((self.root / "registry.lock").exists())
+
+
+class ProjectRegisterApplyTests(unittest.TestCase):
+    """The apply form rebuilds the plan and commits it with the given digest."""
+
+    def setUp(self):
+        self._temp = tempfile.mkdtemp(prefix="llmtool-project-apply-")
+        self.addCleanup(shutil.rmtree, self._temp, True)
+        self.home = Path(self._temp).resolve()
+        self.config = self.home / "config.json"
+        self.config.write_bytes(b"{}")
+        self.config.chmod(0o600)
+
+    def make_plan(self):
+        return project_register_plan.RegisterPlan(
+            project_id="demo",
+            document={"project_id": "demo"},
+            plan_digest=DIGEST,
+            text="project register plan\n",
+        )
+
+    def run_register(self, *argv):
+        args = cli.parser_for_cli().parse_args(
+            ["project", "register", *argv])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = project_cli.run_project_register(
+                args, home=str(self.home))
+        return code, out.getvalue(), err.getvalue()
+
+    def apply_argv(self, digest=None):
+        return ("demo", "--apply", "--config", str(self.config),
+                "--plan-digest", DIGEST if digest is None else digest)
+
+    def test_a_confirmed_apply_calls_commit_once_with_the_built_plan(self):
+        plan = self.make_plan()
+        commit = project_register_commit.RegisterCommit(
+            project_id="demo",
+            trust_sha256="b" * 64,
+            registry_sha256="c" * 64,
+            durability=project_register_commit.DURABILITY_CONFIRMED,
+        )
+        with mock.patch.object(
+                project_register_plan, "build_register_plan",
+                return_value=plan) as build, mock.patch.object(
+                project_register_commit, "commit_register_plan",
+                return_value=commit) as commit_step:
+            code, out, err = self.run_register(*self.apply_argv())
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(out, "project demo registered\n")
+        build.assert_called_once_with(
+            "demo", str(self.config), home=str(self.home))
+        commit_step.assert_called_once_with(
+            plan, DIGEST, str(self.config), home=str(self.home))
+
+    def test_unknown_durability_is_a_result_not_a_refusal(self):
+        plan = self.make_plan()
+        commit = project_register_commit.RegisterCommit(
+            project_id="demo",
+            trust_sha256="b" * 64,
+            registry_sha256="c" * 64,
+            durability=project_register_commit.DURABILITY_UNKNOWN,
+        )
+        with mock.patch.object(
+                project_register_plan, "build_register_plan",
+                return_value=plan), mock.patch.object(
+                project_register_commit, "commit_register_plan",
+                return_value=commit) as commit_step:
+            code, out, err = self.run_register(*self.apply_argv())
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(
+            out,
+            "project demo registered; durability could not be confirmed\n")
+        commit_step.assert_called_once()
+
+    def test_a_plan_refusal_prints_one_code_and_writes_nothing(self):
+        before = _snapshot(self.home)
+        with mock.patch.object(
+                project_register_plan, "build_register_plan",
+                side_effect=TrustError("PLAN_CONFIG_INVALID")), \
+                mock.patch.object(
+                    project_register_commit, "commit_register_plan") as step:
+            code, out, err = self.run_register(*self.apply_argv())
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "llmtool: PLAN_CONFIG_INVALID\n")
+        step.assert_not_called()
+        self.assertEqual(_snapshot(self.home), before)
+
+    def test_a_commit_refusal_prints_one_code_and_writes_nothing(self):
+        before = _snapshot(self.home)
+        with mock.patch.object(
+                project_register_plan, "build_register_plan",
+                return_value=self.make_plan()), mock.patch.object(
+                project_register_commit, "commit_register_plan",
+                side_effect=project_register_commit.RegisterCommitError(
+                    "TRUST_CHANGED_DURING_RUN")):
+            code, out, err = self.run_register(*self.apply_argv())
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "llmtool: TRUST_CHANGED_DURING_RUN\n")
+        self.assertEqual(_snapshot(self.home), before)
+
+    def test_a_digest_that_is_not_the_plans_digest_is_refused(self):
+        before = _snapshot(self.home)
+        with mock.patch.object(
+                project_register_plan, "build_register_plan",
+                return_value=self.make_plan()):
+            code, out, err = self.run_register(
+                *self.apply_argv(digest="b" * 64))
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "llmtool: PROJECT_INPUT_REQUIRED\n")
+        self.assertEqual(_snapshot(self.home), before)
+
+    def test_apply_and_mode_flag_combinations_follow_the_cli_table(self):
+        for argv in (
+                ("demo", "--apply"),
+                ("--apply",),
+                ("demo", "--apply", "--config", str(self.config)),
+                ("demo", "--apply", "--plan-digest", DIGEST),
+                ("demo", "--config", str(self.config)),
+                ("demo", "--plan-digest", DIGEST)):
+            with self.subTest(argv=argv):
+                code, out, err = self.run_register(*argv)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertEqual(
+                    err,
+                    "llmtool: invalid command or options; use --help\n")
+
+    def test_no_flags_still_refuses_project_input_required(self):
+        code, out, err = self.run_register("demo")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "llmtool: PROJECT_INPUT_REQUIRED\n")
 
 
 if __name__ == "__main__":
