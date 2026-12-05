@@ -91,7 +91,12 @@ _PRE_START_DISPATCH_CODES = frozenset((
     'REVIEW_PROMPT_EXECUTOR_HEAD_MISMATCH', 'REVIEW_PROMPT_BINDING_MISSING'))
 _QUOTA_OR_USAGE_LIMIT_RE = re.compile(
     r'(?:\b(?:rate[ -]?limit|usage[ -]?limit|quota|too many requests|'
-    r'resource[_ -]?exhausted)\b|(?:status|code|http|error)\s*[:=]?\s*429\b)',
+    r'resource[_ -]?exhausted)\b|(?:status|code|http|error)\s*[:=]?\s*429\b|'
+    # #3572: the Claude account's 5-hour usage-limit refusal, for example
+    # "You've hit your 5-hour limit" or "5-hour limit reached; resets at 18:00".
+    r'\b(?:5|five)[ _-]?hour(?:ly)?\b[^\n]{0,80}\b(?:limit|usage|reset)|'
+    r'\b(?:hit|reached|exceeded)\s+your\s+(?:5[ _-]?hour\s+)?'
+    r'(?:usage\s+)?limit\b|\blimit\b[^\n]{0,80}\bresets?\b)',
     re.IGNORECASE)
 _LOGIN_REFUSAL_RE = re.compile(
     r'(?:\b(?:not logged in|(?:please|run)\s+/?log ?in|log ?in required|'
@@ -1904,7 +1909,12 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
         if receipt_reason in ('QUOTA_OR_USAGE_LIMIT', 'LOGIN_REFUSED'):
             error.review_claim_reason = receipt_reason
         elif not has_session and receipt_reason == 'REVIEWER_NOT_STARTED':
-            error.review_claim_reason = 'REVIEWER_NOT_STARTED'
+            # #3572 F1: a generic not-started receipt is still a usage-limit
+            # refusal when the launch output carries the account limit message.
+            if _claude_launch_quota_refusal(result.stdout, result.stderr):
+                error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
+            else:
+                error.review_claim_reason = 'REVIEWER_NOT_STARTED'
         else:
             classified = _nonzero_exit_claim_reason(
                 result.stdout, result.stderr, returncode=result.returncode,
@@ -1914,7 +1924,12 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
         raise error
     session_id = receipt.get('actual_session_id')
     if type(session_id) is not str or not session_id:
-        raise RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+        error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
+        # #3572 F1: a DELIVERED receipt that names no session is still a
+        # usage-limit refusal when the launch output carries the limit message.
+        if _claude_launch_quota_refusal(result.stdout, result.stderr):
+            error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
+        raise error from None
     return session_id
 
 

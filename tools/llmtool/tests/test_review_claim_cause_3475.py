@@ -190,6 +190,16 @@ class ReviewClaimCauseTests(unittest.TestCase):
                 ),
                 'CAUSE_NOT_ESTABLISHED',
             ),
+            (
+                # #3572: this 5-hour limit output is a usage-limit refusal, not a generic cause.
+                'five_hour_usage_limit_message',
+                SimpleNamespace(
+                    returncode=1,
+                    stdout=json.dumps({'result': 'FAILED', 'reason': 'UNKNOWN'}).encode('utf-8'),
+                    stderr=b"You've hit your 5-hour limit. Resets at 22:00 UTC.",
+                ),
+                'QUOTA_OR_USAGE_LIMIT',
+            ),
         )
         for index, (name, proc_result, expected_reason) in enumerate(cases, 1):
             with self.subTest(case=name):
