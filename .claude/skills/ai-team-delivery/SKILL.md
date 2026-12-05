@@ -45,7 +45,7 @@ The EC2 remote-test runner is a PM pre-review tool on private infrastructure, no
 
 ## Delivery flow and formal review
 
-Developer done -> task advance: push branch -> EC2 test before the PR -> open PR -> Linux CI -> review -> PASS -> mac-ci label -> Mac CI -> merge without syncing main (M1, #1317). task advance is the only normal flow; manual commands are recovery only.
+Developer done -> task advance: push branch -> open PR -> exact-head tests on the PR head (EC2 by default) -> Linux CI -> review -> PASS -> mac-ci label -> Mac CI -> merge without syncing main (M1, #1317). task advance is the only normal flow; manual commands are recovery only.
 
 On an EC2 remote-test or exact-head CI failure, `task advance` returns the failure to the original Developer through `task repair` and counts it on the Task's one test-failure count (`test_fail_max`, #1502 WP-D D11).
 

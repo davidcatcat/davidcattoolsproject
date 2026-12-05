@@ -19,9 +19,9 @@ After recording the next decision, close out completed sessions and retire eligi
 
 ### Validate a Developer result before review (Owner 2026-11-02)
 
-`task advance` is the only normal flow: push -> EC2 before PR -> PR -> Linux CI -> review -> PASS -> mac-ci -> Mac CI -> merge with no main sync (M1, #1317); manual commands move to a recovery section.
+`task advance` is the only normal flow: push -> PR -> exact-head tests on the PR head (EC2 by default) -> Linux CI -> review -> PASS -> mac-ci -> Mac CI -> merge with no main sync (M1, #1317); manual commands move to a recovery section.
 
-Codex direct, AGY, OpenCode and home LLM `gw-agent` Developers do not run the Task's tests themselves. "Remote testing is handled by PM" in their reply means validating on EC2 before the PR; it does not mean the PM runs the tests locally. A Developer result is not ready for review until the PM has validated it on EC2 before the PR.
+Codex direct, AGY, OpenCode and home LLM `gw-agent` Developers do not run the Task's tests themselves. "Remote testing is handled by PM" in their reply means validating on the exact PR head before review (EC2 by default); it does not mean the PM runs the tests locally. A Developer result is not ready for review until the PM has validated it on the exact PR head before review.
 
 An EC2 remote-test failure is environment-specific only when exact-head CI passed the same module at the same SHA. Do not start a repair from test evidence alone while review of that head is running: wait for its verdict and carry every finding into the repair.
 
