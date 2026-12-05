@@ -51,44 +51,33 @@ BOOTSTRAP_CONTEXT_INVALID = "D6_PROJECT_CONTEXT_INVALID"
 
 
 def _project_document(*, ci_configured=False, approval_configured=False):
-    """Build one synthetic project document for the gates to inspect.
+    """Build one synthetic, shape-valid project document for the gates.
 
-    The document also carries the identity fields a project document
-    defines (schema version, project id, repository, root and GitHub
-    identity, checks and tools), so the policy fields are exercised on the
-    same shape the other field groups describe.  Every identity field is
-    derived from the same test data, so the document is internally
+    The document carries the top-level identity fields a project document
+    defines (schema version, project id, the three roots, repository, CI
+    trust and tools) plus the policy inputs the gates read.  Every identity
+    value is derived from the same test data, so the document is internally
     consistent.
     """
     allowed_origins = [SSH_ORIGIN, HTTPS_ORIGIN]
-    project = {
+    repository = {
+        "slug": SLUG,
+        "allowed_origins": list(allowed_origins),
+    }
+    if approval_configured:
+        repository["approval_refs"] = {
+            "reviewer_host_policy_issue": 1,
+            "worker_dispatch_issue": 2,
+            "worker_dispatch_evidence_pr": 3,
+            "retain_release_issues": [4],
+        }
+    return {
         "schema_version": SCHEMA_VERSION,
         "project_id": PROJECT_ID,
-        "repository_identity": {
-            "slug": SLUG,
-            "allowed_origins": list(allowed_origins),
-        },
-        "root_identity": {
-            "canonical_root": ROOT,
-            "workspace_root": WORKSPACE,
-            "tasks_root": TASKS,
-        },
-        "github_identity": {
-            "slug": SLUG,
-            "allowed_origins": list(allowed_origins),
-            "github_actions_app_id": GITHUB_ACTIONS_APP_ID,
-        },
-        "checks": {
-            "code_check": CODE_CHECK,
-            "docs_check": DOCS_CHECK,
-        },
-        "tools": {
-            "git": None,
-            "gh_path": None,
-            "lsof": None,
-        },
-        "permissions": {name: True for name in OPERATION_NAMES},
-        "target_branch": "main",
+        "canonical_root": ROOT,
+        "workspace_root": WORKSPACE,
+        "tasks_root": TASKS,
+        "repository": repository,
         "ci_trust": {
             "mode": "github-hosted",
             "github_actions_app_id": GITHUB_ACTIONS_APP_ID,
@@ -104,19 +93,14 @@ def _project_document(*, ci_configured=False, approval_configured=False):
             ],
             "not_run_checks": [],
         } if ci_configured else None,
-        "repository": {
-            "slug": SLUG,
-            "allowed_origins": list(allowed_origins),
+        "tools": {
+            "git": None,
+            "gh_path": None,
+            "lsof": None,
         },
+        "permissions": {name: True for name in OPERATION_NAMES},
+        "target_branch": "main",
     }
-    if approval_configured:
-        project["repository"]["approval_refs"] = {
-            "reviewer_host_policy_issue": 1,
-            "worker_dispatch_issue": 2,
-            "worker_dispatch_evidence_pr": 3,
-            "retain_release_issues": [4],
-        }
-    return project
 
 
 def _context():
@@ -357,7 +341,9 @@ class A13PolicyGateContractTests(unittest.TestCase):
 
         sentinel_document_value = "document-only-marker"
         project = _project_document()
-        project["repository"]["note"] = sentinel_document_value
+        # A permitted string field carries the sentinel without breaking the
+        # document's shape.
+        project["project_id"] = sentinel_document_value
         _assert_trust_refusal(
             self, POLICY_UNCONFIGURED,
             _policy_call(project, False, True),
