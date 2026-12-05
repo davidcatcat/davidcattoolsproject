@@ -155,24 +155,35 @@ class WorkflowGrantTests(unittest.TestCase):
                 self.assertIsNot(decision.code, grant.WorkflowGrantCode.GRANTED)
 
     def test_committed_rule_file_grants_issue_2787_ci_workflows(self):
-        # The test tree may be an export without Git metadata, so the
-        # committed rule file is read from its real location in this tree and
-        # served as the verifier's grant source for the given base commit.
-        # Only the Git read is replaced; parsing, validation and matching are
-        # the real verifier, run against the real repository root.
-        committed = grant._grant_list_path().read_bytes()
-        base_commit = 'c' * 40
-        calls = []
-
-        def committed_source(root, commit):
-            calls.append((root, commit))
-            return committed
-
-        with patch.object(grant, '_source_bytes', side_effect=committed_source):
-            self._assert_ci_grant_answers(base_commit, None)
-        self.assertTrue(calls)
-        self.assertEqual(set(calls),
-                         {(grant._repository_root(), base_commit)})
+        # Nothing is mocked: the verifier reads the rule file blob from the
+        # Git object store of this repository at its HEAD commit, then parses,
+        # validates and matches it. A working-tree copy is never consulted, so
+        # this proves the grant and refusal answers of the committed file.
+        repository = grant._repository_root()
+        head = subprocess.run(
+            ['git', '-C', str(repository), 'rev-parse', '--verify',
+             'HEAD^{commit}'],
+            check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE)
+        self.assertEqual(
+            head.returncode, 0,
+            'the committed rule file test needs the Git metadata of this '
+            'repository to read the committed blob')
+        base_commit = head.stdout.decode('ascii').strip()
+        committed = grant._source_bytes(repository, base_commit)
+        self.assertEqual(json.loads(committed.decode('utf-8')), {
+            'schema_version': 1,
+            'grants': [
+                {'issue': CI_ISSUE, 'owner_record_url': CI_OWNER_RECORD,
+                 'mode': mode, 'paths': list(CI_PATHS)}
+                for mode in ('read', 'write')
+            ],
+        })
+        self.assertEqual(
+            {(item.issue, item.mode, item.paths)
+             for item in grant._parse_grants(committed)},
+            {(CI_ISSUE, mode, CI_PATHS) for mode in ('read', 'write')})
+        self._assert_ci_grant_answers(base_commit, None)
 
     def test_rule_file_content_grants_issue_2787_ci_workflows(self):
         commit = self._commit_raw(grant._grant_list_path().read_bytes())
