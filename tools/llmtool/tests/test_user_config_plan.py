@@ -87,6 +87,33 @@ def _claude_route(default_model="claude-sonnet-4-5", default_effort="medium"):
     }
 
 
+def _gw_agent_route(extra_profile=None):
+    profile = {
+        "auth_env": None,
+        "model": "qwen-2.5-coder-32b",
+    }
+    if extra_profile:
+        profile.update(extra_profile)
+    return {
+        "package_path": "/opt/synthetic-gw-agent",
+        "default_model": "qwen-2.5-coder-32b",
+        "allowed_models": ["qwen-2.5-coder-32b"],
+        "default_effort": "medium",
+        "profile_name": "synthetic-profile",
+        "profile": profile,
+        "authorization_ref": EVIDENCE_REF,
+        "allowed_data_classes": ["public"],
+        "budgets": {
+            "max_turns": 10,
+            "max_input_tokens": 10000,
+            "max_output_tokens": 2000,
+            "max_wall_seconds": 10800,
+            "max_tool_result_bytes": 4096,
+            "max_sent_bytes": 65536,
+        },
+    }
+
+
 def _roles_registry():
     return {
         "codex-reviewer": {"default_model": "gpt-5.4"},
@@ -439,6 +466,58 @@ class UserConfigPlanTests(unittest.TestCase):
         )
         self.assertIn("HOME", home_plan.text)
         self.assertNotIn(str(self.home), home_plan.text)
+
+    def test_printed_plan_redacts_arbitrary_gw_profile_keys(self):
+        cfg_dir = self._ensure_config_dir()
+        existing_routes = {
+            "schema_version": 1,
+            "routes": {
+                "agy": _agy_route(),
+                "gw-agent": _gw_agent_route(),
+            },
+        }
+        self._write_private_json(
+            cfg_dir / DEVELOPER_ROUTES_FILENAME, existing_routes
+        )
+
+        outside_key = "/tmp/outside-profile-path/entry"
+        newline_key = "custom\nmultiline-key"
+        custom_key = "custom_extra_label"
+        self._write_input_config(
+            extra_routes={
+                "gw-agent": _gw_agent_route(
+                    extra_profile={
+                        outside_key: "v1",
+                        newline_key: "v2",
+                        custom_key: "v3",
+                    }
+                )
+            }
+        )
+
+        plan = build_user_config_plan(
+            str(self.config_path), env={}, home=str(self.home)
+        )
+        routes_plan = plan.files[1]
+        self.assertEqual(routes_plan.status, STATUS_UPDATE)
+
+        self.assertNotIn(outside_key, plan.text)
+        self.assertNotIn("outside-profile-path", plan.text)
+        self.assertNotIn("multiline-key", plan.text)
+        self.assertNotIn(custom_key, plan.text)
+        self.assertEqual(len(plan.text.splitlines()), 5)
+        self.assertIn("routes.gw-agent.profile.<redacted:", plan.text)
+
+        expected_redacted = [
+            "routes.gw-agent.profile.<redacted:"
+            + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+            + ">"
+            for key in sorted([outside_key, newline_key, custom_key])
+        ]
+        self.assertIn(
+            f"changed_fields={','.join(expected_redacted)}",
+            plan.text,
+        )
 
     def test_refuses_symlink_existing_file(self):
         self._write_input_config()

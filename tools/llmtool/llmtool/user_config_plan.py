@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 
 from . import developer_routes
@@ -55,6 +56,15 @@ ROUTE_CONFIG_INVALID = "ROUTE_CONFIG_INVALID"
 _REQUIRED_INPUT_FIELDS = frozenset({"repository", "evidence_ref", "developer_routes"})
 _OPTIONAL_INPUT_FIELDS = frozenset({"decided_at"})
 _INPUT_FIELDS = _REQUIRED_INPUT_FIELDS | _OPTIONAL_INPUT_FIELDS
+
+_SAFE_FIELD_PATH_RE = re.compile(r"[A-Za-z0-9_-]{1,64}(?:\.[A-Za-z0-9_-]{1,64})*")
+_GW_PROFILE_PREFIX = "routes.gw-agent.profile."
+_KNOWN_GW_PROFILE_KEYS = frozenset({
+    "auth_env",
+    "model",
+    "context_cap_tokens",
+    "max_output_tokens",
+})
 
 
 class UserConfigPlanError(LLMToolError):
@@ -429,6 +439,20 @@ def _digest(config_raw, config_dir, files):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _format_changed_field(field):
+    """Return a safe single-line representation of a changed field path."""
+    if field.startswith(_GW_PROFILE_PREFIX):
+        key = field[len(_GW_PROFILE_PREFIX):]
+        if key in _KNOWN_GW_PROFILE_KEYS:
+            return field
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+        return f"{_GW_PROFILE_PREFIX}<redacted:{digest}>"
+    if _SAFE_FIELD_PATH_RE.fullmatch(field):
+        return field
+    digest = hashlib.sha256(field.encode("utf-8")).hexdigest()[:12]
+    return f"<redacted:{digest}>"
+
+
 def _render_file_line(item):
     if item.status == STATUS_CREATE:
         return f"{item.name}: absent (will be created)"
@@ -436,7 +460,7 @@ def _render_file_line(item):
         if item.kept:
             return f"{item.name}: present (kept, unchanged)"
         return f"{item.name}: present (unchanged)"
-    fields = ",".join(item.changed_fields)
+    fields = ",".join(_format_changed_field(field) for field in item.changed_fields)
     return f"{item.name}: present (will be updated) changed_fields={fields}"
 
 
