@@ -220,6 +220,67 @@ class PmPackTests(unittest.TestCase):
         self.assertEqual((cards[0]["column"], cards[0]["wait"], cards[0]["quota"]),
                          ("repairing", "修復等額度恢復（12:30am (Asia/Taipei)）", True))
 
+    def test_an_open_debug_worktree_puts_its_card_in_debug_until_a_result_is_recorded(self):
+        """#3617 batch 2: the Debug clinic shows work whose AI Debug worktree is
+        open in the D6 registry and has no recorded result yet."""
+        d6 = "work-claude-42-20261205"
+        open_d6, old_d6 = d6 + "-hd2-abc1234", d6 + "-hd1-0123abc"
+        rec = record(ROOT, completion={"executor_task_id": d6},
+                     high_debug=[{"status": "RCA_CONFIRMED", "d6": old_d6}])
+        sums = summaries(rec)
+        self.assertEqual((sums[ROOT]["rca"], sums[ROOT]["debug_d6"]), (True, [old_d6]))
+        details = {
+            open_d6: ("ACTIVE", "codex-high-debug-gpt-6.1-sol", NOW - 120, NOW - 120, ""),
+            old_d6: ("ACTIVE", "codex-high-debug-gpt-6.1-sol", NOW - 9000, NOW - 9000, ""),
+            d6: ("ACTIVE", "claude-developer", NOW - 50, NOW - 50, ""),
+            "other-agy-7-20261205-hd1-abc1234": ("ACTIVE", "agy", NOW - 50, NOW - 50, ""),
+            "gone-claude-8-20261205-hd1-abc1234": ("RETIRE_READY", "claude-high-debug-claude-opus-5-5",
+                                                   NOW - 50, NOW - 50, ""),
+            "stale-claude-9-20261205-hd1-abc1234": ("ACTIVE", "claude-high-debug-claude-opus-5-5",
+                                                    NOW - board.monitor.D6_WINDOW - 1, NOW, ""),
+        }
+        runs = board.debug_runs(details, set(sums[ROOT]["debug_d6"]), NOW)
+        self.assertEqual(runs, {d6: {"by": "codex", "since": NOW - 120}})
+        self.assertEqual(board.debug_runs(None, set(), NOW), {})
+        self.assertEqual(board.debug_runs({open_d6: "bad", 5: ()}, set(), NOW), {})
+        cards, _ = cards_for(sums, {ROOT: "REPAIR_REVIEW"}, debugging=runs)
+        self.assertEqual((cards[0]["debug_now"], cards[0]["debug_since"], cards[0]["rca"]),
+                         ("codex", NOW - 120, True))
+        # once the result is recorded, the same worktree no longer counts as open
+        self.assertEqual(board.debug_runs(details, {open_d6, old_d6}, NOW), {})
+        cards, _ = cards_for(sums, {ROOT: "REPAIR_REVIEW"})
+        self.assertEqual((cards[0]["debug_now"], cards[0]["debug_since"]), ("", None))
+        plain, _ = cards_for(summaries(record(ROOT)), {ROOT: "REPAIR_REVIEW"}, debugging=runs)
+        self.assertEqual((plain[0]["debug_now"], plain[0]["rca"]), ("", False))
+
+    def test_the_board_reads_open_debug_worktrees_from_its_debug_source(self):
+        d6 = "work-claude-42-20261205"
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = record(ROOT, completion={"executor_task_id": d6})
+            path = os.path.join(tmp, ROOT + ".json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(rec, handle)
+            os.utime(path, (NOW - 10, NOW - 10))
+            scan = board.TaskScan(tmp, step_reader=mock.Mock(
+                task_step=lambda rec, read_child: "REPAIR_REVIEW"))
+            answers = [{d6 + "-hd1-abc1234": ("ACTIVE", "claude-high-debug-claude-opus-5-5",
+                                              NOW - 30, NOW - 30, "")}]
+
+            def debug_source():
+                if not answers:
+                    raise OSError("registry")
+                return answers.pop()
+            b = board.Board(scan, process_source=lambda: [], cli_source=lambda procs: {},
+                            host_source=lambda: {}, debug_source=debug_source)
+            first = json.loads(b.refresh(NOW))
+            self.assertEqual([(c["debug_now"], c["debug_since"]) for c in first["cards"]],
+                             [("claude", NOW - 30)])
+            second = json.loads(b.refresh(NOW + 1))
+            self.assertEqual([c["debug_now"] for c in second["cards"]], [""])
+            self.assertTrue(any(p.startswith("D6_REGISTRY_UNAVAILABLE") for p in second["problems"]))
+            quiet = board.Board(scan, process_source=lambda: [])
+            self.assertIsNone(quiet.debug_source)    # a board with its own process source reads no registry
+
     def test_reviewer_version_and_debug_count(self):
         rec = record(ROOT, published_pr={"pr": 77, "head_sha": "d" * 40},
                      review_dispatch_claim=[{"version": 1, "account": "claude3", "state": "UNKNOWN"},

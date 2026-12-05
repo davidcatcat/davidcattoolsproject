@@ -238,6 +238,24 @@
         "unknown": false,
         "optional": true
       },
+      "debug_now": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
+      "debug_since": {
+        "shapes": ["number"],
+        "nullable": true,
+        "unknown": false,
+        "optional": true
+      },
+      "rca": {
+        "shapes": ["boolean"],
+        "nullable": false,
+        "unknown": false,
+        "optional": true
+      },
       "repairs": {
         "shapes": ["integer"],
         "nullable": false,
