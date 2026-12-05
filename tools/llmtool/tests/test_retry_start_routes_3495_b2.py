@@ -130,6 +130,15 @@ class GateStore:
             self.before_bind(self, task_id)
         return self._commit(task_id, expected, changes, d6_unchanged)
 
+    def append_dispatch_audit(self, task_id, entry, *, expected=None):
+        current = self.get(task_id)
+        if expected is not None and any(current.get(key) != value
+                                        for key, value in expected.items()
+                                        if key != 'dispatch_audit'):
+            raise TaskStoreConflict()
+        audit = list(current.get('dispatch_audit', []))
+        return self._commit(task_id, None, {'dispatch_audit': audit + [entry]}, None)
+
     def _commit(self, task_id, expected, changes, d6_unchanged):
         current = self.get(task_id)
         if expected is not None and any(current.get(key) != value
