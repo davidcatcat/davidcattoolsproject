@@ -139,6 +139,8 @@ class SpreadTests(_SelectionCase):
                         'agy-reviewer')
 
     def test_agy_reviewer_in_the_order_is_never_an_implicit_candidate(self):
+        # #3572: test formal_reviewer_order without the gw-agent->codex-reviewer
+        # mapping overriding order=['agy-reviewer'] for Claude-model gw-agent.
         for order in (['agy-reviewer', 'codex-reviewer', 'claude-reviewer'],
                       ['codex-reviewer', 'agy-reviewer', 'claude-reviewer'],
                       ['codex-reviewer', 'claude-reviewer', 'agy-reviewer'],
@@ -148,10 +150,12 @@ class SpreadTests(_SelectionCase):
                     with self.subTest(order=order, developer=developer, pr=pr):
                         task = _task(developer, pr)
                         if order == ['agy-reviewer']:
-                            self._refused('REVIEWER_NOT_ALLOWED', task, order=order)
+                            self._refused('REVIEWER_NOT_ALLOWED', task,
+                                          order=order, mapping={})
                         else:
-                            self.assertNotEqual(self._select(task, order=order),
-                                                'agy-reviewer')
+                            self.assertNotEqual(
+                                self._select(task, order=order, mapping={}),
+                                'agy-reviewer')
 
     def test_agy_reviewer_in_the_order_leaves_the_spread_over_the_other_keys(self):
         # #3572: agy-reviewer is skipped and the first eligible key

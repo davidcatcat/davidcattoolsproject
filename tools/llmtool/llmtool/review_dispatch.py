@@ -391,30 +391,25 @@ def _select_reviewer(task, requested=None, *, store=None):
             # agy-reviewer is explicit-only, so it is never an implicit
             # candidate even when the order lists it. For non-Claude authors,
             # codex-reviewer is preferred over claude-reviewer whenever both
-            # are eligible in the order; if none qualifies, the existing
-            # Reviewer refusal applies and no key outside the order is chosen.
+            # are eligible in the order; evaluate in preference order so an
+            # eligible codex-reviewer short-circuits without extra policy calls.
+            candidates = [
+                key for key in order
+                if key != 'agy-reviewer' and _reviewer_family(key) != family]
+            if 'codex-reviewer' in candidates:
+                candidates = ['codex-reviewer'] + [
+                    key for key in candidates if key != 'codex-reviewer']
             quota_blocked = False
-
-            def _eligible_in_order():
-                nonlocal quota_blocked
-                for key in order:
-                    if key == 'agy-reviewer' or _reviewer_family(key) == family:
-                        continue
-                    if not _policy(task, key).allowed:
-                        continue
-                    if store is not None and worker_availability.fresh_quota_fail(store, key):
-                        quota_blocked = True
-                        continue
-                    yield key
-
-            eligible = list(_eligible_in_order())
-            if not eligible:
-                if quota_blocked:
-                    _refuse(worker_availability.REFUSAL_CODE)
-                _refuse('REVIEWER_NOT_ALLOWED')
-            if 'codex-reviewer' in eligible:
-                return 'codex-reviewer'
-            return eligible[0]
+            for key in candidates:
+                if not _policy(task, key).allowed:
+                    continue
+                if store is not None and worker_availability.fresh_quota_fail(store, key):
+                    quota_blocked = True
+                    continue
+                return key
+            if quota_blocked:
+                _refuse(worker_availability.REFUSAL_CODE)
+            _refuse('REVIEWER_NOT_ALLOWED')
     reviewer_key = requested
     if reviewer_key is None:
         reviewer_key = 'codex-reviewer' if family == 'claude' else 'claude-reviewer'
