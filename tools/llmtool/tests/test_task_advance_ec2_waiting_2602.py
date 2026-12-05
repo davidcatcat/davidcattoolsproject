@@ -76,9 +76,10 @@ class Ec2Waiting2602Tests(unittest.TestCase):
         codes, result = task_advance._remote_test_waiting_result(
             '1' * 32, 17, d6(), 'TIMEOUT')
         self.assertEqual(codes, ['REMOTE_TEST_TIMEOUT', 'OWNER_NOTICE'])
+        # Issue #3560: owner_notice now also names the backend that ran the attempt.
         self.assertEqual(result['owner_notice'], {
             'task_id': '1' * 32, 'pr': 17, 'head': HEAD,
-            'reason': 'REMOTE_TEST_TIMEOUT'})
+            'reason': 'REMOTE_TEST_TIMEOUT', 'backend': 'EC2'})
 
     def test_sha_mismatch_receipt_still_needs_attention(self):
         record = base_record()
@@ -138,9 +139,10 @@ class Ec2Waiting2602Tests(unittest.TestCase):
         codes, result = task_advance._remote_test_waiting_result(
             '1' * 32, 17, d6(), 'UNREACHABLE')
         self.assertEqual(codes, ['REMOTE_TEST_UNREACHABLE', 'OWNER_NOTICE'])
+        # Issue #3560: owner_notice now also names the backend that ran the attempt.
         self.assertEqual(result['owner_notice'], {
             'task_id': '1' * 32, 'pr': 17, 'head': HEAD,
-            'reason': 'REMOTE_TEST_UNREACHABLE'})
+            'reason': 'REMOTE_TEST_UNREACHABLE', 'backend': 'EC2'})
 
     def test_other_unavailable_codes_keep_the_existing_rerun(self):
         record = base_record()

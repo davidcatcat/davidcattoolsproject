@@ -242,11 +242,13 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
 
             self.assertEqual(res['step'], 'WAITING_OWNER')
             self.assertEqual(res['codes'], ['REMOTE_TEST_UNREACHABLE', 'OWNER_NOTICE'])
+            # Issue #3560: owner_notice now also names the backend that ran the attempt.
             self.assertEqual(res['result']['owner_notice'], {
                 'task_id': TASK,
                 'pr': PR_NUMBER,
                 'head': HEAD,
                 'reason': 'REMOTE_TEST_UNREACHABLE',
+                'backend': 'EC2',
             })
             _assert_has_switch_instruction(self, res, cfg_path)
 
@@ -441,7 +443,10 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
             self.assertEqual(hosted_flags, [True])
             self.assertEqual(res['step'], 'RUN_REMOTE_TEST')
             self.assertEqual(res['codes'], ['HOSTED_PENDING'])
-            _assert_no_switch_instruction(self, res)
+            # Issue #3560: hosted unavailable now carries the explicit switch-to-EC2 instruction.
+            instruction = res['result'].get('instruction', '')
+            self.assertIn('"ec2"', instruction)
+            self.assertNotIn('github-hosted', instruction)
 
             # Repeated unreachable outcomes with hosted selected do not emit switch instruction
             store_unreach = _FakeStore(_base_record(remote_test_outcomes=[

@@ -171,6 +171,12 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
             backend = selfdev_test_backend.read_backend(missing_file)
             self.assertEqual(backend, selfdev_test_backend.BACKEND_EC2)
             self.assertFalse(selfdev_test_backend.is_hosted_backend(backend))
+            self.assertEqual(selfdev_test_backend.backend_label(backend), 'EC2')
+            self.assertEqual(
+                selfdev_test_backend.backend_label(selfdev_test_backend.BACKEND_GITHUB_HOSTED),
+                'GitHub-hosted',
+            )
+            self.assertIn('"ec2"', selfdev_test_backend.switch_to_ec2_instruction(missing_file))
             setting = selfdev_test_backend.read_setting(missing_file)
             self.assertEqual(setting, {
                 'backend': selfdev_test_backend.BACKEND_EC2,

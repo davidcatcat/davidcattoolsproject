@@ -5336,7 +5336,7 @@ def _remote_test_status(record, d6, extra_modules=()):
         if outcome.get('result') == 'TIMEOUT':
             return 'TIMEOUT', None, None
         if (outcome.get('result') == 'UNAVAILABLE' and
-                outcome.get('code') in _UNREACHABLE_OUTCOME_CODES):
+                outcome.get('code') in _ALL_UNREACHABLE_OUTCOME_CODES):
             return 'UNREACHABLE', None, None
         if (outcome.get('result') == 'ADMISSION_DENIED' and
                 outcome.get('code') == 'MODULE_NOT_ADMITTED' and
@@ -5348,9 +5348,60 @@ def _remote_test_status(record, d6, extra_modules=()):
 # #2602 item k: an EC2 run that could not reach the runner is retried once on
 # the same commit, then waited on with an Owner notice, never counted as a repair.
 _UNREACHABLE_OUTCOME_CODES = frozenset(('SSH_UNAVAILABLE', 'SSH_FAILED'))
+# #3560 slice S1 (R1, R3): a GitHub-hosted run that could not be confirmed as
+# started or stayed pending keeps the same rerun-once-then-wait behaviour.
+_HOSTED_UNAVAILABLE_OUTCOME_CODES = frozenset(('HOSTED_DISPATCH_UNCONFIRMED', 'HOSTED_PENDING'))
+_ALL_UNREACHABLE_OUTCOME_CODES = _UNREACHABLE_OUTCOME_CODES | _HOSTED_UNAVAILABLE_OUTCOME_CODES
 # #3560 slice S1: consecutive EC2 REMOTE_BUSY outcomes on the same head stop
 # at the configured bound instead of retrying without limit.
 REMOTE_TEST_BUSY_LIMIT = 'REMOTE_TEST_BUSY_LIMIT'
+
+
+def _attempt_backend_label(entry):
+    """Return 'GitHub-hosted' or 'EC2' for a recorded receipt or outcome.
+
+    Issue #3560 slice S1 (R1, R3): attempts recorded before this change carry no
+    backend field and are reported as EC2 unless receipt actions or a HOSTED_
+    outcome code already identifies GitHub-hosted.
+    """
+    if type(entry) is dict:
+        backend = entry.get('backend')
+        if type(backend) is str and backend:
+            if (backend == selfdev_test_backend.BACKEND_LABEL_GITHUB_HOSTED or
+                    selfdev_test_backend.is_hosted_backend(backend)):
+                return selfdev_test_backend.BACKEND_LABEL_GITHUB_HOSTED
+            if (backend == selfdev_test_backend.BACKEND_LABEL_EC2 or
+                    backend == selfdev_test_backend.BACKEND_EC2):
+                return selfdev_test_backend.BACKEND_LABEL_EC2
+        if type(entry.get('actions')) is dict:
+            return selfdev_test_backend.BACKEND_LABEL_GITHUB_HOSTED
+        code = entry.get('code')
+        if type(code) is str and code.startswith('HOSTED_'):
+            return selfdev_test_backend.BACKEND_LABEL_GITHUB_HOSTED
+    return selfdev_test_backend.BACKEND_LABEL_EC2
+
+
+def _remote_test_attempt_backend(record, d6):
+    """Return the backend label for the latest matching exact-head outcome."""
+    head = d6.get('result_head') if type(d6) is dict else None
+    completion = record.get('completion') if type(record) is dict else None
+    executor_task = completion.get('executor_task_id') if type(completion) is dict else None
+    if type(head) is not str or type(executor_task) is not str:
+        return selfdev_test_backend.BACKEND_LABEL_EC2
+    outcomes = record.get('remote_test_outcomes', [])
+    if type(outcomes) is not list:
+        return selfdev_test_backend.BACKEND_LABEL_EC2
+    for outcome in reversed(outcomes):
+        if (type(outcome) is not dict or outcome.get('executor_task') != executor_task or
+                outcome.get('sha') != head):
+            continue
+        if (outcome.get('result') == 'TIMEOUT' or
+                (outcome.get('result') == 'UNAVAILABLE' and
+                 outcome.get('code') in _ALL_UNREACHABLE_OUTCOME_CODES) or
+                (outcome.get('result') == 'ADMISSION_DENIED' and
+                 outcome.get('code') == 'MODULE_NOT_ADMITTED')):
+            return _attempt_backend_label(outcome)
+    return selfdev_test_backend.BACKEND_LABEL_EC2
 
 
 def _remote_test_busy_count(record, d6):
@@ -5386,6 +5437,7 @@ def _remote_test_busy_stop_result(task_id, number, head, busy_count, busy_limit)
             'task_id': task_id,
             'pr': number,
             'head': head,
+            'backend': selfdev_test_backend.BACKEND_LABEL_EC2,
             'busy_count': busy_count,
             'busy_limit': busy_limit,
             'instruction': instruction,
@@ -5395,7 +5447,7 @@ def _remote_test_busy_stop_result(task_id, number, head, busy_count, busy_limit)
 
 
 def _remote_test_unreachable_count(record, d6):
-    """Count exact-head EC2 outcomes where the runner could not be reached."""
+    """Count exact-head outcomes where the runner could not be reached or stayed pending."""
     head = d6.get('result_head') if type(d6) is dict else None
     completion = record.get('completion') if type(record) is dict else None
     executor_task = completion.get('executor_task_id') if type(completion) is dict else None
@@ -5409,7 +5461,7 @@ def _remote_test_unreachable_count(record, d6):
                outcome.get('executor_task') == executor_task and
                outcome.get('sha') == head and
                outcome.get('result') == 'UNAVAILABLE' and
-               outcome.get('code') in _UNREACHABLE_OUTCOME_CODES)
+               outcome.get('code') in _ALL_UNREACHABLE_OUTCOME_CODES)
 
 
 def _remote_test_timeout_count(record, d6):
@@ -5849,19 +5901,25 @@ _EC2_DERIVED_STEPS = frozenset((
     REMOTE_TEST_BUSY_LIMIT))
 
 
-def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=None):
+def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=None,
+                                attempt_backend=None):
     """Codes and result for a repeated timeout or unreachable-runner wait."""
     reason = ('REMOTE_TEST_UNREACHABLE' if remote_status == 'UNREACHABLE'
               else 'REMOTE_TEST_TIMEOUT')
     head = d6.get('result_head') if type(d6) is dict else None
+    label = (attempt_backend if attempt_backend is not None
+             else selfdev_test_backend.backend_label(backend))
     result = {
+        'backend': label,
         'owner_notice': {'task_id': task_id, 'pr': number, 'head': head,
-                         'reason': reason},
+                         'reason': reason, 'backend': label},
     }
-    if (remote_status == 'UNREACHABLE' and
-            not selfdev_test_backend.is_hosted_backend(
-                selfdev_test_backend.DEFAULT_BACKEND if backend is None else backend)):
-        result['instruction'] = selfdev_test_backend.switch_to_hosted_instruction()
+    if remote_status == 'UNREACHABLE':
+        configured = selfdev_test_backend.DEFAULT_BACKEND if backend is None else backend
+        if not selfdev_test_backend.is_hosted_backend(configured):
+            result['instruction'] = selfdev_test_backend.switch_to_hosted_instruction()
+        elif label == selfdev_test_backend.BACKEND_LABEL_GITHUB_HOSTED:
+            result['instruction'] = selfdev_test_backend.switch_to_ec2_instruction()
     return [reason, 'OWNER_NOTICE'], result
 
 
@@ -8804,7 +8862,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             if stale_base is not None:
                 step = REMOTE_TEST_MODULES_ABSENT_AT_HEAD
                 codes = [REMOTE_TEST_MODULES_ABSENT_AT_HEAD]
-                result = stale_base
+                result = dict(stale_base, backend=_attempt_backend_label(stale_receipt))
     if step in _EC2_DERIVED_STEPS and _pr_docs_only(number, d6['result_head'], get):
         # #2473: a docs-only PR needs no EC2 result, whatever the EC2 record
         # says (none, FAIL, TIMEOUT, SHA_MISMATCH). The check (docs) gate below
@@ -9021,7 +9079,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         remote_result.get('result') in ('ADMISSION_DENIED', 'UNKNOWN')):
                     ack_context['failed'] = True
                 result = {'task_id': task_id, 'executor_task': executor_task,
-                          'head': d6['result_head']}
+                          'head': d6['result_head'],
+                          'backend': selfdev_test_backend.backend_label(backend)}
                 try:
                     fresh_record = store.get(task_id)
                 except Exception:
@@ -9050,6 +9109,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             codes, result, review_unknown_next = _remote_test_busy_stop_result(
                                 task_id, number, d6['result_head'],
                                 busy_count, setting['ec2_busy_limit'])
+                elif code in _HOSTED_UNAVAILABLE_OUTCOME_CODES:
+                    instruction = selfdev_test_backend.switch_to_ec2_instruction()
+                    result['instruction'] = instruction
+                    review_unknown_next = instruction
             except Exception as exc:
                 ack_context['failed'] = True
                 codes.append(_refusal(exc, 'remote_test_code'))
@@ -9286,10 +9349,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         profile=ci, github_get=get, job_log_fetch=ci_job_log_fetch)
                     if same_failure is not None:
                         step, codes = 'STOPPED', [SAME_OUT_OF_WRITE_FAILURE]
-                        result = same_failure
+                        result = dict(same_failure, backend=_attempt_backend_label(failure_receipt))
                     elif _test_family_used_up(record, number, d6['result_head'], store):
                         # #1502 WP-D D11: the shared EC2/CI count is used up.
                         step, codes = 'STOPPED', ['TEST_FAIL_LIMIT_REACHED']
+                        result = {'head': d6['result_head'],
+                                  'backend': _attempt_backend_label(failure_receipt)}
                 if step in ('REPAIR_REVIEW', 'REPAIR_RETRY'):
                     if plan:
                         return _plan_action(record, step, codes)
@@ -9329,6 +9394,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             step, codes = 'WAITING_REPAIR', [code]
                         elif code == 'REPAIR_LIMIT_REACHED' and remote_status == 'FAIL':
                             step, codes = 'STOPPED', ['TEST_FAIL_LIMIT_REACHED']
+                            result = {'head': d6['result_head'],
+                                      'backend': _attempt_backend_label(failure_receipt)}
                         elif code == 'REVIEW_REPAIR_PM_REQUIRED':
                             step, codes = 'STOPPED', ['REVIEW_REPAIR_PM_REQUIRED']
                         elif code in ('REPAIR_READ_SCOPE_MISSING', 'REPAIR_NO_CODE_FINDING'):
@@ -9560,20 +9627,30 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         except selfdev_test_backend.SelfdevTestBackendError as exc:
             ack_context['failed'] = True
             return _advance_refused(task_id, exc.code)
-        remote_status, _, _ = _remote_test_status(record, d6)
+        remote_status, _, status_receipt = _remote_test_status(record, d6)
+        attempt_backend = (_attempt_backend_label(status_receipt)
+                           if status_receipt is not None
+                           else _remote_test_attempt_backend(record, d6))
         waiting_codes, result = _remote_test_waiting_result(
-            task_id, number, d6, remote_status, backend=backend)
+            task_id, number, d6, remote_status, backend=backend,
+            attempt_backend=attempt_backend)
         codes.extend(waiting_codes)
         if type(result) is dict and type(result.get('instruction')) is str:
             review_unknown_next = result['instruction']
     elif step == 'NEEDS_ATTENTION':
-        remote_status, _, _ = _remote_test_status(record, d6)
+        remote_status, _, status_receipt = _remote_test_status(record, d6)
         if remote_status == 'NOT_EXECUTED':
             codes.append('TEST_REMOTE_MODULE_NOT_EXECUTED')
         elif remote_status in ('TIMEOUT', 'SHA_MISMATCH'):
             codes.append('REMOTE_TEST_' + remote_status)
         else:
             codes.append('NEEDS_ATTENTION')
+        if remote_status in ('NOT_EXECUTED', 'TIMEOUT', 'SHA_MISMATCH'):
+            attempt_backend = (_attempt_backend_label(status_receipt)
+                               if status_receipt is not None
+                               else _remote_test_attempt_backend(record, d6))
+            result = {'head': d6.get('result_head') if type(d6) is dict else None,
+                      'backend': attempt_backend}
     elif step == 'PR_MERGED_NO_REVIEW':
         codes.append('PR_MERGED_NO_REVIEW')
     elif step in ('REVIEW_OUTCOME_UNKNOWN', 'REVIEW_UNUSABLE_STOPPED'):

@@ -16,21 +16,27 @@ __all__ = (
     'ALLOWED_KEYS',
     'BACKEND_EC2',
     'BACKEND_GITHUB_HOSTED',
+    'BACKEND_LABEL_EC2',
+    'BACKEND_LABEL_GITHUB_HOSTED',
     'DEFAULT_BACKEND',
     'DEFAULT_EC2_BUSY_LIMIT',
     'KNOWN_BACKENDS',
     'MAX_CONFIG_BYTES',
     'SELFDEV_TEST_BACKEND_INVALID',
     'SelfdevTestBackendError',
+    'backend_label',
     'default_config_path',
     'is_hosted_backend',
     'read_backend',
     'read_setting',
+    'switch_to_ec2_instruction',
     'switch_to_hosted_instruction',
 )
 
 BACKEND_EC2 = 'ec2'
 BACKEND_GITHUB_HOSTED = 'github-hosted'
+BACKEND_LABEL_EC2 = 'EC2'
+BACKEND_LABEL_GITHUB_HOSTED = 'GitHub-hosted'
 DEFAULT_BACKEND = BACKEND_EC2
 DEFAULT_EC2_BUSY_LIMIT = 3
 KNOWN_BACKENDS = frozenset((BACKEND_EC2, BACKEND_GITHUB_HOSTED))
@@ -58,6 +64,22 @@ def default_config_path():
 def is_hosted_backend(backend):
     """Return True when ``backend`` selects the GitHub-hosted runner."""
     return type(backend) is str and backend == BACKEND_GITHUB_HOSTED
+
+
+def backend_label(backend=None):
+    """Return the display backend name ('EC2' or 'GitHub-hosted')."""
+    if is_hosted_backend(backend) or backend == BACKEND_LABEL_GITHUB_HOSTED:
+        return BACKEND_LABEL_GITHUB_HOSTED
+    return BACKEND_LABEL_EC2
+
+
+def switch_to_ec2_instruction(config_path=None):
+    """Return the user instruction for explicitly selecting the EC2 backend."""
+    path = default_config_path() if config_path is None else Path(config_path)
+    return (
+        f'To switch exact-head tests to the EC2 backend, set '
+        f'{{"backend": "{BACKEND_EC2}"}} in {path} and run task advance again.'
+    )
 
 
 def switch_to_hosted_instruction(config_path=None):
