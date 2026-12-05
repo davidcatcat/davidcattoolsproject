@@ -19,6 +19,7 @@ from llmtool.task_store import DRIVER_LOCK_SUFFIX, TaskStore, new_id
 
 NATIVE = '3f2b8c1e-4d5a-4b6c-8d7e-9f0a1b2c3d4e'
 _ENV = {'CLAUDE_CODE_SESSION_ID': '', 'CODEX_THREAD_ID': ''}
+_STEADY_TREE = 'steady-code-tree'
 
 
 class _OwnedStore:
@@ -168,10 +169,14 @@ class DriverLockCliTests(unittest.TestCase):
                 second()
             seen.append(caught.exception.task_store_error_code)
             return {'task_id': self.task_id, 'step': 'CLOSED', 'codes': []}
+        # The drive refuses LLMTOOL_SOURCE_UNKNOWN when it cannot read the code
+        # tree, as in a Git-free source archive (the EC2 test host). Inject a
+        # steady tree read so this lock test runs the same with or without Git.
         with patch('llmtool.gw_agent_sessions.sweep_quietly'):
             code, _output = self._run(
                 ['task', 'drive', self.task_id, '--pm-session', NATIVE],
-                task_submission_cli.run_task_drive, advance_call=step)
+                task_submission_cli.run_task_drive, advance_call=step,
+                code_tree_read=lambda: _STEADY_TREE)
         self.assertEqual(code, 0)
         self.assertEqual(seen, ['TASK_DRIVER_BUSY'])
         with self.real.driver_lock(self.task_id):
