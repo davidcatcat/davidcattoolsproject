@@ -44,6 +44,9 @@ class TrustRootTests(unittest.TestCase):
     def test_no_legacy_root_constants_remain(self):
         self.assertFalse(hasattr(x, 'AUTHOR_ROOT') or hasattr(x, 'REVIEW_ROOT'))
 
+    def test_no_fixed_session_identifiers_remain(self):
+        self.assertFalse(hasattr(x, 'AUTHOR') or hasattr(x, 'REVIEWER'))
+
 
 class ExchangeTests(unittest.TestCase):
     def setUp(self):
@@ -51,10 +54,10 @@ class ExchangeTests(unittest.TestCase):
         self.folder = Path(self.tmp.name); self.folder.chmod(0o700)
         self.root = Path.cwd()
         contract, expect, events = records(Path(AUTHOR_ROOT),'1'*40,'feat/synthetic')
-        dev = replace(expect.agents[0],session_id=x.AUTHOR,
-                      common_dir=REVIEW_ROOT+'/.git')
-        reviewer = replace(expect.agents[1],session_id=x.REVIEWER,root=REVIEW_ROOT,
+        dev = replace(expect.agents[0],common_dir=REVIEW_ROOT+'/.git')
+        reviewer = replace(expect.agents[1],root=REVIEW_ROOT,
                            common_dir=dev.common_dir,branch='main')
+        self.dev_session, self.reviewer_session = dev.session_id, reviewer.session_id
         expect = replace(expect,agents=(dev,reviewer),authored_by=(dev,))
         changed = []
         for event in events:
@@ -97,7 +100,7 @@ class ExchangeTests(unittest.TestCase):
     def prepare(self):
         # Synthetic original-Session DATA, not a production identity bypass.
         with patch.object(x.Path,'cwd',return_value=Path(AUTHOR_ROOT)), \
-             patch.dict(os.environ,{'CODEX_THREAD_ID':x.AUTHOR}):
+             patch.dict(os.environ,{'CODEX_THREAD_ID':self.dev_session}):
             result = x.prepare_request(self.request_args,time.monotonic()+10)
         self.request = json.loads(self.request_path.read_text())
         self.request_sha = result['request_sha256']
@@ -163,8 +166,8 @@ class ExchangeTests(unittest.TestCase):
         result = self.prepare()
         self.assertEqual(result['status'],'REQUEST_PREPARED')
         self.assertNotIn('RECEIVED',json.dumps(result))
-        self.assertEqual(self.request['reviewer']['session_id'],x.REVIEWER)
-        self.assertEqual(self.request['developer']['session_id'],x.AUTHOR)
+        self.assertEqual(self.request['reviewer']['session_id'],self.reviewer_session)
+        self.assertEqual(self.request['developer']['session_id'],self.dev_session)
         self.assertIn('Never overwrite',self.request['instructions'])
         self.assertEqual(self.request_path.stat().st_mode & 0o777,0o600)
         self.assertLessEqual((x.utc_time(self.request['expires_at'])-x.utc_time(self.request['created_at'])).total_seconds(),900)
@@ -202,7 +205,7 @@ class ExchangeTests(unittest.TestCase):
         self.assertTrue(result['observations']['VERDICT_REPORTED'])
         self.assertEqual(result['runtime_evidence_status'],'NOT_VERIFIED')
         self.assertFalse(result['authorized'])
-        self.assertNotIn(x.REVIEWER,json.dumps(result))
+        self.assertNotIn(self.reviewer_session,json.dumps(result))
 
     def test_immediate_and_finite_timeout_preserve_partial_receipt(self):
         self.prepare()
@@ -354,7 +357,7 @@ class ExchangeTests(unittest.TestCase):
     def test_request_or_result_output_cannot_overwrite_original(self):
         self.prepare()
         with patch.object(x.Path,'cwd',return_value=Path(AUTHOR_ROOT)), \
-             patch.dict(os.environ,{'CODEX_THREAD_ID':x.AUTHOR}):
+             patch.dict(os.environ,{'CODEX_THREAD_ID':self.dev_session}):
             with self.assertRaises(OSError): x.prepare_request(self.request_args,time.monotonic()+1)
         self.write(self.wait_args.output,b'preserved')
         with self.assertRaises(OSError): x.wait_report(self.wait_args,time.monotonic()+1)
@@ -394,7 +397,7 @@ class ExchangeTests(unittest.TestCase):
         public = json.loads(child.stdout)
         self.assertFalse(public['authorized'])
         self.assertNotIn(str(self.folder),child.stdout.decode())
-        self.assertNotIn(x.REVIEWER,child.stdout.decode())
+        self.assertNotIn(self.reviewer_session,child.stdout.decode())
         return child,public
 
     def test_public_consumer_all_nine_pairs_and_private_projection(self):
@@ -466,7 +469,7 @@ class ExchangeTests(unittest.TestCase):
         self.prepare(); receipt,good = self.envelopes()
         self.publish(self.wait_args.receipt,receipt)
         changes = {'source_sha':'9'*40,'request_sha256':'9'*64,'bundle_sha256':'9'*64,
-                   'epoch':2,'reviewer':{**good['reviewer'],'session_id':x.AUTHOR},
+                   'epoch':2,'reviewer':{**good['reviewer'],'session_id':self.dev_session},
                    'task':{**good['task'],'run_id':'other-run'},'functional':False}
         for field,value in changes.items():
             verdict = {**good,field:value}
@@ -499,6 +502,45 @@ class ExchangeTests(unittest.TestCase):
         self.assertNotIn(str(self.folder),out.getvalue())
         with patch.object(x,'wait_report',side_effect=KeyboardInterrupt),patch('sys.stdout',io.StringIO()):
             self.assertEqual(x.run_exchange(SimpleNamespace(action='review-wait',timeout=1)),130)
+
+    def test_caller_thread_check_matches_record_and_allows_unset(self):
+        env = dict(os.environ)
+        env.pop('CODEX_THREAD_ID', None)
+        with patch.object(x.Path,'cwd',return_value=Path(AUTHOR_ROOT)), \
+             patch.dict(os.environ,env,clear=True):
+            result = x.prepare_request(self.request_args,time.monotonic()+10)
+        self.assertEqual(result['status'],'REQUEST_PREPARED')
+        self.request_args.output = str(self.folder/'request-wrong-thread.json')
+        with patch.object(x.Path,'cwd',return_value=Path(AUTHOR_ROOT)), \
+             patch.dict(os.environ,{'CODEX_THREAD_ID':'wrong-thread'}):
+            with self.assertRaises(LLMToolError) as caught:
+                x.prepare_request(self.request_args,time.monotonic()+10)
+        self.assertEqual(caught.exception.review_code,'EXCHANGE_RECIPIENT_INVALID')
+
+    def test_same_session_developer_and_reviewer_is_refused(self):
+        state = t.inspect_task(self.contract,self.expect,self.events,x.stamp(x.now()))
+        same_reviewer = replace(state.handoff_preview.to_agent,session_id=self.dev_session)
+        same_state = replace(state,handoff_preview=replace(state.handoff_preview,to_agent=same_reviewer))
+        self.bundle['handoff_preview'] = same_state.to_dict()['handoff_preview']
+        self.write(self.bundle_path,x.canonical(self.bundle))
+        self.request_args.bundle_sha256 = self.ref(self.bundle_path)['sha256']
+        with patch.object(x.b,'_ready',return_value=same_state), \
+             patch.object(x.Path,'cwd',return_value=Path(AUTHOR_ROOT)), \
+             patch.dict(os.environ,{'CODEX_THREAD_ID':self.dev_session}):
+            with self.assertRaises(LLMToolError) as caught:
+                x.prepare_request(self.request_args,time.monotonic()+10)
+        self.assertEqual(caught.exception.review_code,'EXCHANGE_RECIPIENT_INVALID')
+        expected_path = Path(self.request_args.expect)
+        data = json.loads(expected_path.read_text())
+        data['agents'][1]['session_id'] = self.dev_session
+        self.write(expected_path,x.canonical(data))
+        self.bundle['inputs']['expect'] = self.ref(expected_path)
+        self.write(self.bundle_path,x.canonical(self.bundle))
+        self.request_args.bundle_sha256 = self.ref(self.bundle_path)['sha256']
+        with patch.object(x.Path,'cwd',return_value=Path(AUTHOR_ROOT)), \
+             patch.dict(os.environ,{'CODEX_THREAD_ID':self.dev_session}):
+            with self.assertRaises(LLMToolError):
+                x.prepare_request(self.request_args,time.monotonic()+10)
 
 
 if __name__ == '__main__': unittest.main()
