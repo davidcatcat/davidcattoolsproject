@@ -16,6 +16,7 @@ Where a fact cannot be read, the card says UNKNOWN; no state is guessed.
     python3 scripts/llmtool_board.py            # prints the local URL
     python3 scripts/llmtool_board.py --once     # one JSON snapshot, then exit
     python3 scripts/llmtool_board.py --text     # one short text table (for the PM terminal)
+    python3 scripts/llmtool_board.py --phone-host 192.168.1.20   # plus a phone URL (see PhoneServer)
 
 CI chips: once a minute the board asks GitHub (through ``gh``, the monitor's
 own read, one GraphQL call) for every open PR's exact-head checks;
@@ -24,6 +25,8 @@ own read, one GraphQL call) for every open PR's exact-head checks;
 from __future__ import annotations
 
 import argparse
+import http.server
+import ipaddress
 import json
 import math
 import os
@@ -1771,6 +1774,97 @@ def make_board_server(get_bytes, port: int = 0, token: str | None = None,
     return server, f"http://127.0.0.1:{server.server_port}/{token}/"
 
 
+# ---------------------------------------------------------------------------
+# Phone view (Owner 2026-12-05, chat: 「那弄個手機url吧」). Off unless
+# --phone-host names one private address of this machine. It is a second
+# listener with its own access value, and it serves the read-only pages only:
+# no terminal page, no terminal route, no POST. The loopback server above is
+# unchanged. The page is plain HTTP, so anyone who can read the traffic of
+# that network can read the access value and the board.
+# ---------------------------------------------------------------------------
+
+PHONE_PORT = 8765
+PHONE_TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool",
+                                "gui-board-phone-token")
+# Home or office networks and the carrier-grade range private overlays use.
+PHONE_NETWORKS = tuple(ipaddress.ip_network(net) for net in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
+PHONE_PAGES = {"": "home.html", "home": "home.html", "board": "board.html",
+               "office": "office.html"}
+PHONE_STATIC = tuple(name for name in STATIC if not name.startswith("terminal"))
+
+
+def phone_host(text: str) -> str:
+    """``text`` as one private IPv4 address, or ValueError("PHONE_HOST_REFUSED").
+
+    A name, every-address binds (0.0.0.0), loopback, link-local and public
+    addresses are refused: the listener is on one named private address."""
+    try:
+        address = ipaddress.IPv4Address(str(text).strip())
+    except ValueError:
+        raise ValueError("PHONE_HOST_REFUSED") from None
+    if not any(address in net for net in PHONE_NETWORKS):
+        raise ValueError("PHONE_HOST_REFUSED")
+    return str(address)
+
+
+class PhoneRequestHandler(BoardRequestHandler):
+    """The read-only pages for a phone on the same private network."""
+
+    def _check_host(self, send_body: bool = True) -> bool:
+        host_header = self.headers.get("Host")
+        allowed = f"{self.server.phone_host}:{self.server.server_port}"
+        if not host_header or host_header.strip().lower() != allowed:
+            self._send_reply(403, b"Forbidden\n", send_body=send_body)
+            return False
+        return True
+
+    def do_POST(self) -> None:
+        if not self._check_host(send_body=True):
+            return
+        self._send_reply(405, b"Method Not Allowed\n", extra_headers={"Allow": "GET, HEAD"})
+
+    def _handle_get_or_head(self, send_body: bool) -> None:
+        if not self._check_host(send_body=send_body):
+            return
+        route = self._route(send_body)
+        if route is None:
+            return
+        name = route[0]
+        if name in PHONE_PAGES:
+            self._send_page(PHONE_PAGES[name], BOARD_CSP, send_body)
+        elif name == "board.json":
+            self._send_reply(200, self.server.get_bytes(), "application/json",
+                             send_body=send_body)
+        elif name in PHONE_STATIC:
+            self._send_reply(200, _static(name), STATIC[name], send_body=send_body)
+        else:
+            self._send_reply(404, b"Not Found\n", send_body=send_body)
+
+
+class PhoneServer(monitor.StateServer):
+    """A StateServer on one private address instead of loopback. The monitor's
+    own StateServer still refuses every host but 127.0.0.1."""
+
+    def __init__(self, host: str, port: int, get_bytes, token: str):
+        if not TOKEN_SHAPE.fullmatch(token or ""):
+            raise ValueError("PHONE_TOKEN_REFUSED")
+        self.phone_host = phone_host(host)
+        self.get_bytes = get_bytes
+        self.token = token
+        http.server.ThreadingHTTPServer.__init__(self, (self.phone_host, port),
+                                                 PhoneRequestHandler)
+        self.server_port = int(self.server_address[1])
+        self.mode = "phone"
+
+
+def make_phone_server(get_bytes, host: str, port: int = PHONE_PORT, token: str | None = None):
+    """(server, URL). ``token`` must not be the loopback server's access value."""
+    token = token or monitor.secrets.token_urlsafe(16)
+    server = PhoneServer(host, port, get_bytes, token)
+    return server, f"http://{server.phone_host}:{server.server_port}/{token}/"
+
+
 TERMINAL_LOG = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool",
                             "gui-terminal-server.log")
 
@@ -1879,7 +1973,21 @@ def main(argv: list[str] | None = None) -> int:
                              "outlives this board. Default 0: this process serves it")
     parser.add_argument("--terminal-only", action="store_true",
                         help="serve only the terminal page on --port (started by --terminal-port)")
+    parser.add_argument("--phone-host", default="",
+                        help="also serve the read-only pages (no terminal) on this private "
+                             "address of this machine, for a phone on the same network; "
+                             "plain HTTP with its own access value. Default: off")
+    parser.add_argument("--phone-port", type=int, default=PHONE_PORT,
+                        help=f"port of the phone view (default {PHONE_PORT})")
     args = parser.parse_args(argv)
+    if args.phone_host:
+        try:
+            args.phone_host = phone_host(args.phone_host)
+        except ValueError:
+            parser.error("--phone-host must be one private IPv4 address of this machine "
+                         "(10.x, 172.16-31.x, 192.168.x or 100.64-127.x)")
+        if args.terminal_only or args.once or args.text:
+            parser.error("--phone-host goes with the running board only")
     if args.terminal_only:
         if not args.port:
             parser.error("--terminal-only needs --port")
@@ -1912,6 +2020,20 @@ def main(argv: list[str] | None = None) -> int:
     if ci is not None:
         threading.Thread(target=ci.run_forever, args=(stop,), daemon=True).start()
     print(f"llmtool 任務白板（唯讀，只開在本機）：{url}", flush=True)
+    phone = None
+    if args.phone_host:
+        try:
+            phone, phone_url = make_phone_server(
+                board.get_bytes, args.phone_host, args.phone_port,
+                token=board_token(PHONE_TOKEN_FILE, renew=args.new_token))
+        except OSError as exc:
+            print(f"手機網址沒有開起來（{args.phone_host}:{args.phone_port}：{exc.strerror or exc}）；"
+                  "本機白板照常。", file=sys.stderr, flush=True)
+        else:
+            threading.Thread(target=phone.serve_forever, kwargs={"poll_interval": 0.5},
+                             daemon=True).start()
+            print(f"手機網址（唯讀，沒有終端機；同一個網路上的裝置拿到這個網址就能看）：{phone_url}",
+                  flush=True)
     if args.open:
         import webbrowser
         webbrowser.open(url)
@@ -1921,6 +2043,9 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         stop.set()
+        if phone is not None:
+            phone.shutdown()
+            phone.server_close()
         server.server_close()
     print("白板已停止；沒有修改任何任務。")
     return 0

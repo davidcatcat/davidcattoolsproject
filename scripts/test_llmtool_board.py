@@ -974,6 +974,96 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(request.call_count, len(accepted_headers))
 
 
+class PhoneServerTests(unittest.TestCase):
+    """Owner 2026-12-05: an opt-in, read-only listener for a phone."""
+
+    def setUp(self):
+        # The tests bind loopback; outside a test loopback is refused (below).
+        import ipaddress
+        nets = board.PHONE_NETWORKS + (ipaddress.ip_network("127.0.0.0/8"),)
+        with mock.patch.object(board, "PHONE_NETWORKS", nets):
+            self.server, self.url = board.make_phone_server(lambda: b'{"cards":[]}', "127.0.0.1", 0)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_port
+        self.token = self.url.rstrip("/").rsplit("/", 1)[1]
+
+    def get(self, path, method="GET", host=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.putrequest(method, path, skip_host=True)
+        conn.putheader("Host", host or f"127.0.0.1:{self.port}")
+        conn.endheaders()
+        response = conn.getresponse()
+        body = response.read()
+        conn.close()
+        return response.status, response.getheader("Content-Type"), body
+
+    def test_only_private_addresses_are_accepted(self):
+        for good in ("192.168.1.20", "10.0.0.5", "172.16.3.4", "100.64.0.1", " 192.168.1.20 "):
+            self.assertEqual(board.phone_host(good), good.strip())
+        for bad in ("0.0.0.0", "127.0.0.1", "169.254.1.1", "8.8.8.8", "172.32.0.1", "100.128.0.1",
+                    "localhost", "::", "::1", "fd00::1", "", "192.168.1.20:80", "192.168.1"):
+            with self.assertRaises(ValueError, msg=bad) as caught:
+                board.phone_host(bad)
+            self.assertEqual(str(caught.exception), "PHONE_HOST_REFUSED")
+        with self.assertRaises(ValueError):
+            board.make_phone_server(lambda: b"{}", "0.0.0.0", 0)
+        with self.assertRaises(ValueError):
+            board.PhoneServer("192.168.1.20", 0, lambda: b"{}", "")
+
+    def test_url_names_the_address_and_the_value(self):
+        self.assertEqual(self.url, f"http://127.0.0.1:{self.port}/{self.token}/")
+        self.assertRegex(self.token, board.TOKEN_SHAPE)
+
+    def test_read_only_pages_are_served(self):
+        t = self.token
+        self.assertEqual(self.get(f"/{t}/")[2], self.get(f"/{t}/home")[2])
+        for page, script in (("home", b'src="home.js"'), ("board", b'src="board.js"'),
+                             ("office", b'src="office.js"')):
+            status, kind, body = self.get(f"/{t}/{page}")
+            self.assertEqual((status, kind), (200, "text/html; charset=utf-8"))
+            self.assertIn(script, body)
+        self.assertEqual(self.get(f"/{t}/board.json")[2], b'{"cards":[]}')
+        self.assertIn("javascript", self.get(f"/{t}/board.js")[1])
+        self.assertIn("css", self.get(f"/{t}/board.css")[1])
+        self.assertEqual(self.get(f"/{t}/board", method="HEAD")[::2], (200, b""))
+
+    def test_no_terminal_and_no_write(self):
+        t = self.token
+        for name in ("terminal", "terminal.js", "terminal.css", "term-list", "term-ws",
+                     "term-new", "vendor/xterm.js", "board.html", "nope"):
+            self.assertEqual(self.get(f"/{t}/{name}")[0], 404, name)
+        for name in ("term-new", "term-rename", "term-close", "board", ""):
+            self.assertEqual(self.get(f"/{t}/{name}", method="POST")[0], 405, name)
+        for method in ("PUT", "PATCH", "DELETE", "OPTIONS"):
+            self.assertEqual(self.get(f"/{t}/board", method=method)[0], 405, method)
+
+    def test_value_and_host_are_checked(self):
+        t = self.token
+        self.assertEqual(self.get("/")[0], 404)
+        self.assertEqual(self.get("/wrong-value/")[0], 404)
+        self.assertEqual(self.get("/wrong-value/board.json")[0], 404)
+        for host in (f"localhost:{self.port}", f"evil.example:{self.port}", "127.0.0.1",
+                     f"127.0.0.1:{self.port + 1}"):
+            self.assertEqual(self.get(f"/{t}/", host=host)[0], 403, host)
+            self.assertEqual(self.get(f"/{t}/", method="POST", host=host)[0], 403, host)
+
+    def test_loopback_server_is_unchanged(self):
+        with self.assertRaises(ValueError) as caught:
+            board.monitor.StateServer(("192.168.1.20", 0), board.BoardRequestHandler)
+        self.assertEqual(str(caught.exception), "SERVE_HOST_REFUSED")
+
+    def test_command_line_refuses_a_bad_address(self):
+        for argv in (["--phone-host", "0.0.0.0"], ["--phone-host", "8.8.8.8"],
+                     ["--phone-host", "192.168.1.20", "--once"],
+                     ["--phone-host", "192.168.1.20", "--text"],
+                     ["--phone-host", "192.168.1.20", "--terminal-only", "--port", "1"]):
+            with mock.patch.object(sys, "stderr"), self.assertRaises(SystemExit) as caught:
+                board.main(argv)
+            self.assertEqual(caught.exception.code, 2, argv)
+
+
 class PmStatusTests(unittest.TestCase):
     """The office page's PM figure: who owns the work, and is its CLI running."""
 
