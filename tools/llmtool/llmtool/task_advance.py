@@ -9109,8 +9109,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         remote_result.get('result') in ('ADMISSION_DENIED', 'UNKNOWN')):
                     ack_context['failed'] = True
                 result = {'task_id': task_id, 'executor_task': executor_task,
-                          'head': d6['result_head'],
-                          'backend': selfdev_test_backend.backend_label(backend)}
+                          'head': d6['result_head']}
                 try:
                     fresh_record = store.get(task_id)
                 except Exception:
@@ -9118,6 +9117,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 summary = _remote_test_receipt_summary(fresh_record, d6['result_head'])
                 if summary is not None:
                     result['remote_test'] = summary
+                    if summary.get('result') != 'PASS':
+                        result['backend'] = selfdev_test_backend.backend_label(backend)
                     if number is not None:
                         try:
                             _post_remote_test_comment(
@@ -9128,6 +9129,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             ack_context['failed'] = True
                             codes.append('REMOTE_TEST_COMMENT_FAILED')
                 else:
+                    result['backend'] = selfdev_test_backend.backend_label(backend)
                     if not hosted:
                         if code in _UNREACHABLE_OUTCOME_CODES:
                             instruction = selfdev_test_backend.switch_to_hosted_instruction()

@@ -424,7 +424,7 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
             self.assertEqual(res_ec2_fail['step'], 'RUN_REMOTE_TEST')
             self.assertEqual(res_ec2_fail['result']['backend'], 'EC2')
 
-            # Issue #3560: EC2 PASS run names EC2.
+            # Issue #3560: EC2 PASS run preserves the existing result shape without backend.
             store_ec2_pass = _FakeStore(_base_record())
 
             def fake_ec2_pass(args, *, store):
@@ -441,9 +441,9 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
                 res_ec2_pass = _run_advance(store_ec2_pass, config_path=ec2_cfg)
             self.assertEqual(res_ec2_pass['step'], 'RUN_REMOTE_TEST')
             self.assertEqual(res_ec2_pass['result']['remote_test']['result'], 'PASS')
-            self.assertEqual(res_ec2_pass['result']['backend'], 'EC2')
+            self.assertNotIn('backend', res_ec2_pass['result'])
 
-            # Issue #3560: GitHub-hosted PASS run names GitHub-hosted.
+            # Issue #3560: GitHub-hosted PASS run preserves the existing result shape without backend.
             hosted_cfg = Path(tmp) / 'hosted.json'
             _write_backend(hosted_cfg, 'github-hosted')
             store_hosted_pass = _FakeStore(_base_record())
@@ -462,7 +462,7 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
                 res_hosted_pass = _run_advance(store_hosted_pass, config_path=hosted_cfg)
             self.assertEqual(res_hosted_pass['step'], 'RUN_REMOTE_TEST')
             self.assertEqual(res_hosted_pass['result']['remote_test']['result'], 'PASS')
-            self.assertEqual(res_hosted_pass['result']['backend'], 'GitHub-hosted')
+            self.assertNotIn('backend', res_hosted_pass['result'])
 
     def test_switching_backend_after_twice_unavailable_starts_selected_backend(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -530,7 +530,7 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
             self.assertEqual(hosted_calls, [True])
             self.assertEqual(res_hosted['step'], 'RUN_REMOTE_TEST')
             self.assertEqual(res_hosted['result']['remote_test']['result'], 'PASS')
-            self.assertEqual(res_hosted['result']['backend'], 'GitHub-hosted')
+            self.assertNotIn('backend', res_hosted['result'])
 
 
 if __name__ == '__main__':
