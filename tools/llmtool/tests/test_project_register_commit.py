@@ -25,6 +25,7 @@ from llmtool.project_register_commit import (
 )
 from llmtool.project_register_plan import build_register_plan
 from llmtool.project_registry_lock import acquire_registry_lock
+from llmtool.trust import TrustError
 
 _SAME = object()
 _ROOT = ".config/llmtool"
@@ -32,6 +33,16 @@ _ROOT = ".config/llmtool"
 
 class _Interrupted(Exception):
     """Stands in for a crash or signal at one write step."""
+
+
+def _reader_refusal(home):
+    """Return the code the plan's step-3 readers give for ``home``, or None."""
+    try:
+        project_files_read.read_registry(home)
+        project_files_read.projects_directory_has_entries(home)
+    except TrustError as error:
+        return error.code
+    return None
 
 
 def _planned_trust_bytes(plan):
@@ -221,13 +232,46 @@ class RefusalBeforeWriteTests(CommitBase):
         self.assertEqual(fixture._snapshot(self.home), before)
         self.assertEqual(self.calls, [])
 
-    def test_a_missing_configuration_directory_is_refused_as_locked(self):
+    def test_a_missing_configuration_directory_is_refused_before_any_write(self):
         plan = self.build()
         shutil.rmtree(self.root)
         before = fixture._snapshot(self.home)
-        self.assert_refused("PROJECT_REGISTRY_LOCKED",
-                            lambda: self.commit(plan))
+        # The shared readers check the directory first; when they accept a
+        # missing one, the lock module refuses it.
+        expected = _reader_refusal(str(self.home)) or "PROJECT_REGISTRY_LOCKED"
+        self.calls.clear()
+        self.assert_refused(expected, lambda: self.commit(plan))
         self.assertEqual(fixture._snapshot(self.home), before)
+        self.assertEqual(self.calls, [])
+
+    def test_a_home_inside_a_repository_is_refused_before_the_lock(self):
+        # A valid plan, but a home whose configuration directory lies below
+        # a synthetic repository (``repo`` has a ``.git`` directory).
+        plan = self.build()
+        nested = self.repo / "nested-home"
+        config_directory = nested / ".config" / "llmtool"
+        config_directory.mkdir(parents=True)
+        for path in (nested, nested / ".config"):
+            path.chmod(0o755)
+        config_directory.chmod(0o700)
+        # A registry so the shared reader walks to it.
+        registry = config_directory / "registry.json"
+        registry.write_bytes(json.dumps(
+            {"schema_version": 1, "projects": {},
+             "legacy_migration": None}).encode("ascii"))
+        registry.chmod(0o600)
+        expected = _reader_refusal(str(nested))
+        self.assertIsNotNone(expected)
+        before = fixture._snapshot(nested)
+        self.calls.clear()
+
+        self.assert_refused(expected, lambda: commit_register_plan(
+            plan, plan.plan_digest, config_path=str(self.config_path),
+            home=str(nested), **self.seams()))
+
+        self.assertFalse((config_directory / "registry.lock").exists())
+        self.assertEqual(fixture._snapshot(nested), before)
+        self.assertEqual(self.calls, [])
 
     def test_the_checks_are_repeated_and_their_own_code_is_kept(self):
         plan = self.build()
@@ -319,6 +363,45 @@ class RegistryChangedTests(CommitBase):
 
         self.assertEqual(self.registry_bytes(), changed)
         self.assertEqual(fixture._snapshot(self.home), before)
+
+    def test_a_registry_changed_during_a_later_plan_check_is_refused(self):
+        # The repeated plan reads the registry in its step 3; a writer that
+        # ignores the lock changes it while a later permission probe runs.
+        # The repeated digest still equals the confirmed one, so only the
+        # comparison with the first read under the lock can refuse it.
+        self.register_other()
+        plan = self.build()
+        self.prepare_lock()
+        changed = []
+
+        def changing_probe(name):
+            original = fixture.ALL_PASS[name]
+
+            def probe(project):
+                if not changed:
+                    self.register_project("another", 98, "example/another",
+                                          str(self.home / "another"))
+                    changed.append(fixture._snapshot(self.home))
+                return original(project)
+            return probe
+
+        probes = dict(fixture.ALL_PASS)
+        last = list(probes)[-1]
+        probes[last] = changing_probe(last)
+        self.calls.clear()
+
+        self.assert_refused(
+            "TRUST_CHANGED_DURING_RUN",
+            lambda: self.commit(plan, permission_probes=probes))
+
+        self.assertEqual(len(changed), 1)
+        # Nothing was written after the change: no project directory and the
+        # registry is the one the other writer left.
+        self.assertEqual(fixture._snapshot(self.home), changed[0])
+        self.assertFalse((self.root / "projects/demo").exists())
+        self.assertEqual(
+            list(json.loads(self.registry_bytes())["projects"]), ["another"])
+        self.assert_lock_free()
 
     def test_a_registry_changed_before_the_commit_point_is_not_replaced(self):
         # A writer that ignores the lock replaces the registry after the

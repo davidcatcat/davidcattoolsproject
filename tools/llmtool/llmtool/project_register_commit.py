@@ -15,7 +15,9 @@ Which existing function serves which step (no second implementation):
   mutation preflight, permission probes): ``build_register_plan`` again with
   the same key, config and seams; its digest binds the registry digest and
   every observed value, so it must equal the confirmed digest;
-- registry read: ``project_files_read.read_registry``; ``projects/`` entry
+- configuration directory check before the lock and registry read:
+  ``project_files_read.read_registry`` and
+  ``project_files_read.projects_directory_has_entries``; ``projects/`` entry
   names: the plan module's listing (or the caller's ``list_project_entries``);
 - new registry document (validation, key order, collision):
   ``project_registry_update.update_registry``;
@@ -26,10 +28,16 @@ Which existing function serves which step (no second implementation):
   (exclusive ``0600`` temporary file, sync, rename, directory sync).
 
 Order: the confirmed digest is compared first, without any I/O.  Then the
-lock is taken, the checks are repeated, the new registry is built and the size
-and ``projects/`` directory checks run; every refusal up to here happens
-before any file is written (the existing lock module may create the empty
-``registry.lock`` itself).  Writes follow: ``projects/`` when absent, the
+configuration directory is checked by the plan's own step-3 readers
+(``read_registry``, ``projects_directory_has_entries``), so a home inside a
+repository is refused before the lock module could create ``registry.lock``
+there; their results are discarded.  Then the lock is taken and the registry
+is read; the checks are repeated (the repeated plan's digest binds its own
+registry read); the registry is read again and must equal the first read
+under the lock, so a change during a later check is refused; the new
+registry is built and the size and ``projects/`` directory checks run.  Every
+refusal up to here happens before any file is written (the existing lock
+module may create the empty ``registry.lock`` itself).  Writes follow: ``projects/`` when absent, the
 project directory, the trust file, then the registry replacement, which is
 the single commit point.  An interruption before it leaves ``registry.json``
 byte-identical and at most an unreferenced project directory (an orphan),
@@ -158,9 +166,27 @@ def _check_confirmation(plan, confirmed_digest):
         _refuse(PROJECT_INPUT_REQUIRED)
 
 
+def _check_configuration_directory(home):
+    """Validate ``home``'s configuration directory before the lock is taken.
+
+    The lock module creates ``registry.lock`` in the directory it is given, so
+    the directory is first checked by the readers the repeated plan applies
+    in its step 3 (``project_files_read.read_registry`` and
+    ``projects_directory_has_entries``): the no-follow walk, the ``.git``
+    ancestor check and the owner-only rule.  Their results are discarded;
+    nothing read here is used for any decision of the commit.
+    """
+    project_files_read.read_registry(home)
+    project_files_read.projects_directory_has_entries(home)
+
+
 def _commit_locked(plan, confirmed_digest, config_path, home, create_directory,
                    write_file, plan_seams):
     key = plan.project_id
+    # First registry read under the lock.  The repeated plan below reads the
+    # registry again and binds that read into its digest, so a digest equal
+    # to the confirmed one means the plan saw the confirmed registry state.
+    _, registry_sha256_before = _registry_state(home)
     # Design 2.4 step 5: repeat the checks of step 3 under the lock.  The
     # plan module raises the first refusal with its own code.
     again = project_register_plan.build_register_plan(
@@ -173,7 +199,12 @@ def _commit_locked(plan, confirmed_digest, config_path, home, create_directory,
     project_directory = trust_path.parent
     projects_directory = project_directory.parent
 
+    # The registry the update is built from must be the one read before the
+    # repeated plan; a change during a later plan check (a probe, say) is a
+    # change between the confirmed state and the commit.
     registry, registry_sha256 = _registry_state(home)
+    if registry_sha256 != registry_sha256_before:
+        _refuse(TRUST_CHANGED_DURING_RUN)
     list_entries = plan_seams.get("list_project_entries")
     if list_entries is None:
         list_entries = project_register_plan._list_project_entries
@@ -227,6 +258,7 @@ def commit_register_plan(plan, confirmed_digest, *, config_path, home,
                   if write_file is None else write_file)
     try:
         _check_confirmation(plan, confirmed_digest)
+        _check_configuration_directory(home)
         lock_directory = registry_paths(home, plan.project_id)[2].parent
         with acquire_registry_lock(lock_directory, timeout=lock_timeout):
             return _commit_locked(plan, confirmed_digest, config_path, home,
