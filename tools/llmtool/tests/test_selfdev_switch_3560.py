@@ -448,12 +448,25 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
             self.assertIn('"ec2"', instruction)
             self.assertNotIn('github-hosted', instruction)
 
-            # Repeated unreachable outcomes with hosted selected do not emit switch instruction
-            store_unreach = _FakeStore(_base_record(remote_test_outcomes=[
+            # Issue #3560: prior EC2 unreachable outcomes do not block github-hosted
+            # when explicitly selected, and repeated hosted unavailables do not emit
+            # a switch-to-hosted instruction.
+            store_ec2_unreach = _FakeStore(_base_record(remote_test_outcomes=[
                 _outcome('SSH_UNAVAILABLE'),
                 _outcome('SSH_UNAVAILABLE'),
             ]))
-            res_unreach = _run_advance(store_unreach, config_path=cfg_path)
+            hosted_flags.clear()
+            with patch.object(task_submission_cli, 'run_task_remote_test',
+                              side_effect=fake_hosted):
+                res_switched = _run_advance(store_ec2_unreach, config_path=cfg_path)
+            self.assertEqual(hosted_flags, [True])
+            self.assertEqual(res_switched['step'], 'RUN_REMOTE_TEST')
+
+            store_hosted_unreach = _FakeStore(_base_record(remote_test_outcomes=[
+                _outcome('HOSTED_PENDING'),
+                _outcome('HOSTED_PENDING'),
+            ]))
+            res_unreach = _run_advance(store_hosted_unreach, config_path=cfg_path)
             self.assertEqual(res_unreach['step'], 'WAITING_OWNER')
             self.assertEqual(res_unreach['codes'], ['REMOTE_TEST_UNREACHABLE', 'OWNER_NOTICE'])
             _assert_no_switch_instruction(self, res_unreach)

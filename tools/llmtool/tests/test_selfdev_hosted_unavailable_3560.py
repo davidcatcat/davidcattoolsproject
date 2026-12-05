@@ -424,7 +424,7 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
             self.assertEqual(res_ec2_fail['step'], 'RUN_REMOTE_TEST')
             self.assertEqual(res_ec2_fail['result']['backend'], 'EC2')
 
-            # EC2 PASS run keeps the existing result shape without adding 'backend'.
+            # Issue #3560: EC2 PASS run also names EC2 in the step result.
             store_ec2_pass = _FakeStore(_base_record())
 
             def fake_ec2_pass(args, *, store):
@@ -441,7 +441,95 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
                 res_ec2_pass = _run_advance(store_ec2_pass, config_path=ec2_cfg)
             self.assertEqual(res_ec2_pass['step'], 'RUN_REMOTE_TEST')
             self.assertEqual(res_ec2_pass['result']['remote_test']['result'], 'PASS')
-            self.assertNotIn('backend', res_ec2_pass['result'])
+            self.assertEqual(res_ec2_pass['result']['backend'], 'EC2')
+
+            # Issue #3560: GitHub-hosted PASS run names GitHub-hosted in the step result.
+            hosted_cfg = Path(tmp) / 'hosted.json'
+            _write_backend(hosted_cfg, 'github-hosted')
+            store_hosted_pass = _FakeStore(_base_record())
+
+            def fake_hosted_pass(args, *, store):
+                store.append_remote_test_receipt(
+                    args.task_id,
+                    _receipt('PASS', sha=args.sha, hosted_run_id=102,
+                             final=['test_selfdev_hosted_unavailable_3560 ... OK'],
+                             failures=[]),
+                )
+                return {'result': 'PASS', 'code': 0}
+
+            with patch.object(task_submission_cli, 'run_task_remote_test',
+                              side_effect=fake_hosted_pass):
+                res_hosted_pass = _run_advance(store_hosted_pass, config_path=hosted_cfg)
+            self.assertEqual(res_hosted_pass['step'], 'RUN_REMOTE_TEST')
+            self.assertEqual(res_hosted_pass['result']['remote_test']['result'], 'PASS')
+            self.assertEqual(res_hosted_pass['result']['backend'], 'GitHub-hosted')
+
+    def test_switching_backend_after_twice_unavailable_starts_selected_backend(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / 'selfdev-test-backend.json'
+
+            # Two HOSTED_PENDING outcomes stop at WAITING_OWNER on github-hosted;
+            # following the instruction to switch to ec2 starts an EC2 attempt.
+            _write_backend(cfg_path, 'github-hosted')
+            store = _FakeStore(_base_record(remote_test_outcomes=[
+                _outcome('HOSTED_PENDING'),
+                _outcome('HOSTED_PENDING'),
+            ]))
+            waiting = _run_advance(store, config_path=cfg_path)
+            self.assertEqual(waiting['step'], 'WAITING_OWNER')
+            _assert_has_ec2_instruction(self, waiting, cfg_path)
+
+            _write_backend(cfg_path, 'ec2')
+            planned_ec2 = _run_advance(store, config_path=cfg_path, plan=True)
+            self.assertEqual(planned_ec2['step'], 'RUN_REMOTE_TEST')
+
+            ec2_calls = []
+
+            def fake_ec2_unavailable(args, *, store):
+                ec2_calls.append(bool(getattr(args, 'hosted', False)))
+                store.append_remote_test_outcome(
+                    args.task_id, _outcome('SSH_UNAVAILABLE', sha=args.sha))
+                return {'result': 'UNAVAILABLE', 'code': 'SSH_UNAVAILABLE'}
+
+            with patch.object(task_submission_cli, 'run_task_remote_test',
+                              side_effect=fake_ec2_unavailable):
+                first_ec2 = _run_advance(store, config_path=cfg_path)
+                self.assertEqual(first_ec2['step'], 'RUN_REMOTE_TEST')
+                self.assertEqual(first_ec2['codes'], ['SSH_UNAVAILABLE'])
+                self.assertEqual(first_ec2['result']['backend'], 'EC2')
+
+                second_ec2 = _run_advance(store, config_path=cfg_path)
+                self.assertEqual(second_ec2['step'], 'RUN_REMOTE_TEST')
+                self.assertEqual(second_ec2['codes'], ['SSH_UNAVAILABLE'])
+                self.assertEqual(second_ec2['result']['backend'], 'EC2')
+
+            self.assertEqual(ec2_calls, [False, False])
+
+            ec2_waiting = _run_advance(store, config_path=cfg_path)
+            self.assertEqual(ec2_waiting['step'], 'WAITING_OWNER')
+            self.assertEqual(ec2_waiting['result']['backend'], 'EC2')
+            self.assertIn('github-hosted', ec2_waiting['result']['instruction'])
+
+            # Switching back to github-hosted after two EC2 unavailables starts hosted.
+            _write_backend(cfg_path, 'github-hosted')
+            hosted_calls = []
+
+            def fake_hosted_pass(args, *, store):
+                hosted_calls.append(bool(getattr(args, 'hosted', False)))
+                store.append_remote_test_receipt(
+                    args.task_id,
+                    _receipt('PASS', sha=args.sha, hosted_run_id=103,
+                             final=['test_selfdev_hosted_unavailable_3560 ... OK'],
+                             failures=[]),
+                )
+                return {'result': 'PASS', 'code': 0}
+
+            with patch.object(task_submission_cli, 'run_task_remote_test',
+                              side_effect=fake_hosted_pass):
+                res_hosted = _run_advance(store, config_path=cfg_path)
+            self.assertEqual(hosted_calls, [True])
+            self.assertEqual(res_hosted['step'], 'RUN_REMOTE_TEST')
+            self.assertEqual(res_hosted['result']['backend'], 'GitHub-hosted')
 
 
 if __name__ == '__main__':
