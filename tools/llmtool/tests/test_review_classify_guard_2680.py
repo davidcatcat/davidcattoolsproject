@@ -265,6 +265,9 @@ MIGRATED = frozenset((
     # dispute_arbiter
     # repair_policy
     # review_dispatch
+    ('review_dispatch', '_match_posted'),
+    ('review_dispatch', '_replays_bound_verdict'),
+    ('review_dispatch', '_review_return'),
     # review_repair
     # review_result
     # review_transcript

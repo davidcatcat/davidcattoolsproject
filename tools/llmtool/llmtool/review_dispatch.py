@@ -18,7 +18,7 @@ import tempfile
 import time
 
 from .errors import LLMToolError
-from . import developer_routes, github_identity, repair_policy, role_config, skill_manifest, task_completion, worker_availability, worker_dispatch
+from . import developer_routes, github_identity, repair_policy, review_classify, role_config, skill_manifest, task_completion, worker_availability, worker_dispatch
 from .resource_locator import (AMBIGUOUS_RESOURCE_CODE, ResourceLocatorError,
                                locate_resource, script_candidate_dirs)
 
@@ -1231,14 +1231,25 @@ def _parse_codex_review(raw, *, task_id, run_id, contract_digest, head, version=
 
 
 def _review_return(claim, result):
-    """Return a Codex verdict with review text screened at the CLI boundary."""
+    """Return a Codex verdict with review text screened at the CLI boundary.
+
+    #2680: the claim kind and the verdict word come from review_classify, read
+    as the claim's stored result. A claim of unknown kind, a result that is not
+    a dict, or a word not listed for the place gives no verdict built from it:
+    the return is BLOCKED with REVIEW_VERDICT_UNKNOWN and carries no text.
+    """
     output = dict(claim)
     output.pop('review_result', None)
-    if result.get('verdict') == 'BLOCKED' and result.get('review_text') == '':
-        output['verdict'] = 'BLOCKED'
+    word = review_classify.classify_stored_verdict(dict(claim, review_result=result))
+    if not review_classify.is_known(word):
+        output['verdict'] = review_classify.WORD_BLOCKED
+        output['review_dispatch_code'] = 'REVIEW_VERDICT_UNKNOWN'
+        return output
+    if word == review_classify.WORD_BLOCKED and result.get('review_text') == '':
+        output['verdict'] = review_classify.WORD_BLOCKED
         output['review_dispatch_code'] = 'REVIEW_TEXT_WITHHELD'
         return output
-    output['verdict'] = result['verdict']
+    output['verdict'] = word
     try:
         from .task_submission_cli import _screen_text
         output['review_text'] = _screen_text(result['review_text'], 65536)
@@ -2489,21 +2500,31 @@ def _find_posted_ruling(comments, login, text, binding_line, *,
 
 
 def _match_posted(comments, login, text, binding_line, claim):
-    if type(claim) is dict and claim.get('purpose') == 'dispute_ruling':
-        dispute = claim.get('dispute')
-        if type(dispute) is not dict:
-            return None, True, False
+    """Return (exact comment, conflict, duplicate) for a claim's stored text.
+
+    #2680: the claim kind and version come from review_classify. A ruling
+    claim is matched on the ruling path, a formal or security claim on the
+    verdict path at its version. A claim of unknown kind, or of a known kind
+    whose version review_classify does not return, matches nothing and is a
+    conflict, so no post and no already-posted answer is built from it.
+    """
+    kind = review_classify.classify_item_kind(claim)
+    if kind == review_classify.KIND_RULING:
+        # The classified ruling shape holds a dispute dict with these keys.
+        dispute = claim['dispute']
         return _find_posted_ruling(
             comments, login, text, binding_line,
-            finding_id=dispute.get('finding_id'),
-            pr=dispute.get('pr'),
-            head=dispute.get('head_sha'),
-            review_version=dispute.get('review_version'),
+            finding_id=dispute['finding_id'],
+            pr=dispute['pr'],
+            head=dispute['head_sha'],
+            review_version=dispute['review_version'],
         )
-    version = claim.get('version') if type(claim) is dict else None
-    head = claim.get('head_sha') if type(claim) is dict else None
+    version = review_classify.classify_item_version(claim)
+    if (kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY) or
+            version == review_classify.UNKNOWN):
+        return None, True, False
     return _find_posted_verdict(
-        comments, login, text, binding_line, version=version, head=head)
+        comments, login, text, binding_line, version=version, head=claim.get('head_sha'))
 
 
 def _comment_id(comment):
@@ -2755,16 +2776,29 @@ def _replays_bound_verdict(record, executor_task, pr_number, head, version):
     With such a claim dispatch_review can only replay it or refuse; it cannot
     create a claim, a Reviewer D6 or a session for this executor, PR and version.
     A claim for another head is not a replay, so the test gate still applies.
+
+    #2680: the claim kind, version and stored verdict word come from
+    review_classify. Only a formal or security claim whose stored word is
+    listed counts; a claim review_classify answers unknown for is skipped by
+    itself and does not change the answer built from the other claims.
     """
     claims = record.get('review_dispatch_claim')
     claims = [claims] if type(claims) is dict else claims
-    return type(claims) is list and any(
-        type(claim) is dict and 'purpose' not in claim and
-        claim.get('state') == 'COMPLETED' and
-        type(claim.get('review_result')) is dict and
-        (claim.get('executor_task'), claim.get('pr'), claim.get('head_sha'),
-         claim.get('version')) == (executor_task, pr_number, head, version)
-        for claim in claims)
+    if type(claims) is not list:
+        return False
+    for claim in claims:
+        kind = review_classify.classify_item_kind(claim)
+        if kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY):
+            continue
+        claim_version = review_classify.classify_item_version(claim)
+        if (claim_version == review_classify.UNKNOWN or
+                not review_classify.is_known(review_classify.classify_stored_verdict(claim))):
+            continue
+        if (claim.get('state') == 'COMPLETED' and
+                (claim.get('executor_task'), claim.get('pr'), claim.get('head_sha'),
+                 claim_version) == (executor_task, pr_number, head, version)):
+            return True
+    return False
 
 
 def _head_passes_test_gate(store, record, pr_number, head):
