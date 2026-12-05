@@ -260,17 +260,24 @@
   // ---- what the board says, sorted into the room ---------------------------
   function sortInto(d) {
     var m = { inbox: [], pm: [], dev: [], test: [], review: [], repair: [], ship: [], blocked: [], external: [],
-      done: [], zoneOf: {}, ciRunning: {}, linuxCI: {}, ec2: 0 };
+      done: [], zoneOf: {}, ciRunning: {}, linuxRunning: {}, linuxCards: {}, ec2: 0 };
     d.cards.forEach(function (c) {
       var col = c.column === "external" ? c.stage : c.column;
       var z = ZONE[col] || "blocked";
+      var linux = c.pr && c.ci && c.ci.linux;
+      var waitingForReview = c.step === "DISPATCH_REVIEW" || c.step === "REVIEW_REDISPATCH";
+      if (z === "review" && waitingForReview && (linux === "running" || linux === "waiting")) {
+        m.linuxCards[c.id] = c;
+        z = "test";
+      } else {
+        m[z].push(c);
+      }
       m.zoneOf[c.id] = z;
-      m[z].push(c);
       if (c.column === "external") m.external.push(c);
       if (c.running === "ec2") m.ec2++;
       if (c.ci && c.pr && z !== "done") {
         Object.keys(c.ci).forEach(function (k) { if (c.ci[k] === "running") m.ciRunning[c.pr] = 1; });
-        if (c.ci.linux === "running" || c.ci.linux === "waiting") m.linuxCI[c.pr] = c;
+        if (linux === "running") m.linuxRunning[c.pr] = true;
       }
     });
     return m;
@@ -388,16 +395,18 @@
   }
   function drawTest(m) {
     var ci = Object.keys(m.ciRunning).length;
-    var hold = m.test.filter(function (c) { return c.column === "external"; }).length;
+    var linuxCount = Object.keys(m.linuxRunning).length;
+    var linux = Object.keys(m.linuxCards).map(function (id) { return m.linuxCards[id]; });
+    var tests = m.test.concat(linux);
+    var hold = tests.filter(function (c) { return c.column === "external"; }).length;
     var entrance = m.test.filter(function (c) { return !c.pr; });
     var ec2 = m.test.filter(function (c) { return c.pr; });
     var ec2Running = ec2.filter(function (c) { return c.running === "ec2"; });
     var ec2Queued = ec2.filter(function (c) { return c.running !== "ec2"; });
-    var linux = Object.keys(m.linuxCI).map(function (pr) { return m.linuxCI[pr]; });
     var linuxRunning = linux.filter(function (c) { return c.ci.linux === "running"; });
     var linuxQueued = linux.filter(function (c) { return c.ci.linux === "waiting"; });
-    zones.test.count.textContent = "測試中 " + (m.test.length - hold) + (hold ? "＋⏳" + hold : "");
-    fill("test", [sig(entrance), sig(ec2Running), sig(ec2Queued), sig(linuxRunning), sig(linuxQueued), m.ec2, ci].join("/"), function (b) {
+    zones.test.count.textContent = "測試中 " + (tests.length - hold) + (hold ? "＋⏳" + hold : "");
+    fill("test", [sig(entrance), sig(ec2Running), sig(ec2Queued), sig(linuxRunning), sig(linuxQueued), m.ec2, ci, linuxCount].join("/"), function (b) {
       function machine(title, n, unit, key) {
         return ask(el("div", "machine" + (n ? " on" : ""), null,
           sprite(n ? ROBOT_ON : ROBOT_OFF, body(n ? "#5bbfb5" : "#a9b5b3"), 5), name(title), el("span", "note", n ? n + unit : "閒置")), key);
@@ -412,10 +421,10 @@
           tickets(ec2Running.concat(ec2Queued), CAP.test / 2, function (c) {
             return c.running === "ec2" ? "test-active" : "";
           }), el("div", "belt" + (ec2Running.length ? " on" : ""))),
-        el("div", "test-lane test-ci", null, el("div", "cap", "Linux CI · " + linuxRunning.length + " 在跑"),
+        el("div", "test-lane test-ci", null, el("div", "cap", "Linux CI · " + linuxCount + " 在跑"),
           tickets(linuxRunning.concat(linuxQueued), CAP.test / 2, function (c) {
-            return c.ci.linux === "running" ? "ci-copy test-active" : "ci-copy";
-          }), el("div", "belt" + (linuxRunning.length ? " on" : "")))));
+            return c.ci.linux === "running" ? "ci-card test-active" : "ci-card";
+          }), el("div", "belt" + (linuxCount ? " on" : "")))));
     });
   }
   function drawReview(m) {
@@ -545,7 +554,7 @@
   var flights = 0;
   function rects() {
     var out = {};
-    Array.prototype.forEach.call(office.querySelectorAll(".tk[data-id]:not(.ci-copy)"), function (t) {
+    Array.prototype.forEach.call(office.querySelectorAll(".tk[data-id]"), function (t) {
       var r = t.getBoundingClientRect();
       if (r.width) out[t.getAttribute("data-id")] = r;
     });
@@ -556,18 +565,19 @@
     var zn = zones[z] || wall[z];
     return zn ? (zn.count || zn.num) : null;
   }
-  function find(id) { return office.querySelector('.tk[data-id="' + id + '"]:not(.ci-copy)'); }
+  function find(id) { return office.querySelector('.tk[data-id="' + id + '"]'); }
   function flash(node, cls, ms) {
     if (!node) return;
     node.classList.remove(cls); void node.offsetWidth; node.classList.add(cls);
     setTimeout(function () { node.classList.remove(cls); }, ms);
   }
-  function fly(from, target, c, then, publishedFrom) {
+  function fly(from, target, c, then, options) {
     if (!from || !target || reduce || flights >= 6 || !target.animate) { if (then) then(); return; }
     var to = target.getBoundingClientRect();
     if (!to.width) { if (then) then(); return; }
     var ghost = ticket(c, "ghost");
     var labelNode = ghost.querySelector(".t");
+    var publishedFrom = options && options.publishedFrom;
     var duration = publishedFrom ? 2000 : 2500;
     var labelTimer;
     if (publishedFrom) {
@@ -585,7 +595,7 @@
     flights++;
     var start = { transform: "translate(0,0)" + zoom };
     var end = { transform: "translate(" + dx + "px," + dy + "px)" + zoom };
-    var anim = ghost.animate(publishedFrom ? [start, end] : [
+    var anim = ghost.animate(options && options.direct ? [start, end] : [
       start,
       { transform: "translate(0," + wy + "px)" + zoom, offset: 0.22 },
       { transform: "translate(" + dx + "px," + wy + "px)" + zoom, offset: 0.78 },
@@ -608,7 +618,7 @@
     var now = {};
     d.cards.forEach(function (c) {
       var zone = m.zoneOf[c.id];
-      now[c.id] = { zone: zone, waitingForPR: zone === "test" && !c.pr, label: label(c),
+      now[c.id] = { zone: zone, waitingForPR: zone === "test" && !c.pr, linux: !!m.linuxCards[c.id], label: label(c),
         verdict: c.verdict, blocked: c.column === "blocked" };
     });
     var old = prev;
@@ -634,8 +644,8 @@
             else if (is.zone === "ship") flash(landed, "fx-pass", 1500);
           });
         }
-      } else if (was.waitingForPR && c.pr) {
-        fly(before[c.id], node, c, null, was.label);
+      } else if ((was.waitingForPR && c.pr) || was.linux !== is.linux) {
+        fly(before[c.id], node, c, null, { direct: true, publishedFrom: was.waitingForPR ? was.label : "" });
       } else if (was.verdict !== is.verdict && is.verdict) {
         flash(node, is.verdict === "PASS" ? "fx-pass" : "fx-fail", 1500);
       }
@@ -656,9 +666,10 @@
     tip.appendChild(el("p", "", c.title || ""));
     function row(k, v) { tip.appendChild(el("div", "kv", null, el("span", "", k), el("span", "", v))); }
     var col = c.column === "external" ? c.stage : c.column;
-    row("位置", (ZNAME[ZONE[col] || "blocked"] || "") + (c.column === "external" ? "・等外部" : ""));
+    var inLinuxLane = node.classList.contains("ci-card");
+    row("位置", (inLinuxLane ? ZNAME.test : ZNAME[ZONE[col] || "blocked"]) + (c.column === "external" ? "・等外部" : ""));
     row("現在", c.wait || c.step_text || "UNKNOWN");
-    if (node.classList.contains("ci-copy")) row("Linux CI", c.ci.linux === "running" ? "執行中" : "等待中");
+    if (inLinuxLane) row("Linux CI", c.ci.linux === "running" ? "執行中" : "等待中");
     if (c.kind !== "issue") {
       row("在此區", (c.since_known ? "" : "約 ") + dur(c.column_seconds) + (c.stuck ? "（超過 30 分鐘）" : ""));
       row("開發 AI", (c.route || "UNKNOWN") + (c.model ? "・" + c.model : ""));
