@@ -2779,12 +2779,14 @@ def _replays_bound_verdict(record, executor_task, pr_number, head, version):
     create a claim, a Reviewer D6 or a session for this executor, PR and version.
     A claim for another head is not a replay, so the test gate still applies.
 
-    #2680: the claim kind, version and stored verdict word come from
-    review_classify. Only a formal or security claim whose stored
-    ``review_result`` verdict ``classify_stored_verdict`` recognises counts; a
-    claim of unknown kind or version, a ``review_result`` that is not a dict
-    and an unlisted or missing word are each skipped by themselves and do not
-    change the answer built from the other claims.
+    #2680: the claim kind and version come from review_classify. Only a
+    formal or security claim with a version ``classify_item_version`` returns
+    counts; a ruling claim and a claim of unknown kind or version are each
+    skipped by themselves and do not change the answer built from the other
+    claims. The reader compares no verdict word: as before, a COMPLETED claim
+    with a stored ``review_result`` is bound whatever its word, because the
+    replay itself (``dispatch_review`` and ``_review_return``) classifies the
+    word and fails closed.
     """
     claims = record.get('review_dispatch_claim')
     claims = [claims] if type(claims) is dict else claims
@@ -2797,10 +2799,8 @@ def _replays_bound_verdict(record, executor_task, pr_number, head, version):
         claim_version = review_classify.classify_item_version(claim)
         if claim_version == review_classify.UNKNOWN:
             continue
-        word = review_classify.classify_stored_verdict(claim)
-        if not review_classify.eligible_to_count(word):
-            continue
         if (claim.get('state') == 'COMPLETED' and
+                claim.get('review_result') is not None and
                 (claim.get('executor_task'), claim.get('pr'), claim.get('head_sha'),
                  claim_version) == (executor_task, pr_number, head, version)):
             return True
