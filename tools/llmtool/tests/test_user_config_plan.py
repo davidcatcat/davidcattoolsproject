@@ -474,7 +474,7 @@ class UserConfigPlanTests(unittest.TestCase):
             build_user_config_plan(
                 str(self.config_path), env={}, home=str(self.home)
             )
-        self.assertEqual(raised_dir.exception.code, "TRUST_ANCESTOR_INVALID")
+        self.assertEqual(raised_dir.exception.code, "TRUST_DIRECTORY_NOT_PRIVATE")
 
     def test_refuses_malformed_existing_files(self):
         self._write_input_config()
@@ -496,7 +496,7 @@ class UserConfigPlanTests(unittest.TestCase):
             build_user_config_plan(
                 str(self.config_path), env={}, home=str(self.home)
             )
-        self.assertEqual(str(raised_routes.exception), ROUTE_CONFIG_INVALID)
+        self.assertEqual(raised_routes.exception.code, ROUTE_CONFIG_INVALID)
 
     def test_refuses_file_changed_during_read(self):
         self._write_input_config()
