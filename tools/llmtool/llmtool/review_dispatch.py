@@ -1909,7 +1909,12 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
         if receipt_reason in ('QUOTA_OR_USAGE_LIMIT', 'LOGIN_REFUSED'):
             error.review_claim_reason = receipt_reason
         elif not has_session and receipt_reason == 'REVIEWER_NOT_STARTED':
-            error.review_claim_reason = 'REVIEWER_NOT_STARTED'
+            # #3572 F1: a generic not-started receipt is still a usage-limit
+            # refusal when the launch output carries the account limit message.
+            if _claude_launch_quota_refusal(result.stdout, result.stderr):
+                error.review_claim_reason = 'QUOTA_OR_USAGE_LIMIT'
+            else:
+                error.review_claim_reason = 'REVIEWER_NOT_STARTED'
         else:
             classified = _nonzero_exit_claim_reason(
                 result.stdout, result.stderr, returncode=result.returncode,

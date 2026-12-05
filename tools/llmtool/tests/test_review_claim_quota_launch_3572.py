@@ -184,6 +184,13 @@ class ReviewerQuotaLaunchClaimTests(unittest.TestCase):
                  stdout=json.dumps({'result': 'NOT_DELIVERED',
                                     'reason': 'SESSION_NOT_STARTED'}).encode('utf-8'),
                  stderr=message)),
+            # A JSON receipt with a generic not-started reason and no session.
+            ('launch_receipt_generic_not_started',
+             SimpleNamespace(
+                 returncode=1,
+                 stdout=json.dumps({'result': 'NOT_DELIVERED',
+                                    'reason': 'REVIEWER_NOT_STARTED'}).encode('utf-8'),
+                 stderr=message)),
             # The launch command exited non-zero with an unusable receipt reason.
             ('launch_command_exits_non_zero',
              SimpleNamespace(
