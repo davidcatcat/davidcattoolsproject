@@ -261,6 +261,8 @@ MIGRATED = frozenset((
     # board_check_part3
     ('board_check_part3', '_classify_task'),
     # chat_tui_events
+    ('chat_tui_events', '_dispute_entry_state'),
+    ('chat_tui_events', '_other_events'),
     # chat_tui_status
     # dispute_arbiter
     ('dispute_arbiter', 'collect_claude_ruling'),
