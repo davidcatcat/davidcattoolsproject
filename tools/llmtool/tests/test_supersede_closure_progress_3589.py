@@ -23,7 +23,10 @@ class SupersedeProgressBase(closure.SupersedeBase):
 
     def progress_path(self):
         root = Path(self.store.root)
-        root.mkdir(parents=True, exist_ok=True)
+        # The TaskStore validates its root as an owner-only 0700 directory, so
+        # the fixture creates it with that mode before writing the sidecar.
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        root.chmod(0o700)
         return root / supersede_closure.PROGRESS_FILE
 
     def open_candidate(self, pr, issue):
