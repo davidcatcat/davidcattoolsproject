@@ -564,6 +564,15 @@ def _fail_count_outcome_rows():
     for value in ('FAILED', 'FAIL_NO_BLOCK', 'fail', ' FAIL', 'FAIL ', 'REVIEW_FAIL',
                   '', None, True, False, 1, 1.0, ['FAIL'], ('FAIL',), b'FAIL'):
         rows.append(('unknown outcome %r' % (value,), value, UNKNOWN))
+    # A str subclass equal to a listed word keeps the result the old
+    # tuple-membership check gave (#2680 repair of review verdict comment
+    # 7444857302, F2).
+    for value, expected in (
+            (_FormalStr('FAIL'), review_classify.WORD_FAIL),
+            (_FormalStr('PASS'), review_classify.FAIL_COUNT_NOT_COUNTED),
+            (_FormalStr('FAIL_NO_BLOCKING'), review_classify.FAIL_COUNT_NOT_COUNTED),
+            (_FormalStr('MAYBE'), UNKNOWN)):
+        rows.append(('str subclass %r' % (value,), value, expected))
     return rows
 
 

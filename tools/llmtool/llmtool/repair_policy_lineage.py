@@ -25,25 +25,60 @@ def _used(value, limit):
     return value if type(value) is int and value >= 0 else limit
 
 
-def review_fail_count(heads):
+def review_fail_count(source):
     """Count valid review FAILs, at most one per reviewed HEAD (spec section 3-3).
 
-    #2680: each outcome word is interpreted by
-    ``review_classify.classify_fail_count_outcome``. The reader compares no
-    verdict word itself; a word it answers unknown for makes the count UNKNOWN,
-    as any other value did before.
+    #2680: two inputs are accepted and every claim kind, version and word is
+    decided by ``review_classify``. A ``heads`` map (the derived map its callers
+    build) gives one outcome word per HEAD and is read through
+    ``review_classify.classify_fail_count_outcome``. A non-empty sequence of
+    review claim items is read through ``review_classify.classify_item_kind``,
+    ``classify_item_version`` and ``classify_stored_verdict``. The reader reads
+    no claim purpose, kind, version or verdict word itself and compares no word
+    itself. An item ``review_classify`` answers unknown for is skipped by itself:
+    it does not change the result built from other recognised items, and it does
+    not stop a recognised claim on the same HEAD from being counted. When there
+    is no recognised item the count is UNKNOWN; an empty heads map counts 0.
     """
-    if not isinstance(heads, dict):
-        return _m.UNKNOWN
+    if isinstance(source, dict):
+        return _fail_count_from_heads(source)
+    if isinstance(source, (list, tuple)) and source:
+        return _fail_count_from_claims(source)
+    return _m.UNKNOWN
+
+
+def _fail_count_from_heads(heads):
+    """Count the recognised FAIL outcomes; skip an unknown outcome on its own."""
     outcomes = []
     for head, outcome in heads.items():
         if type(head) is not str:
             return _m.UNKNOWN
-        outcome = review_classify.classify_fail_count_outcome(outcome)
-        if outcome == review_classify.UNKNOWN:
+        category = review_classify.classify_fail_count_outcome(outcome)
+        if category != review_classify.UNKNOWN:
+            outcomes.append(category)
+    if outcomes:
+        return sum(category == review_classify.WORD_FAIL for category in outcomes)
+    return _m.UNKNOWN if heads else 0
+
+
+def _fail_count_from_claims(claims):
+    """Count recognised FAIL claims, once per HEAD, from a claim sequence."""
+    heads = {}
+    for claim in claims:
+        if review_classify.classify_item_kind(claim) == review_classify.UNKNOWN:
+            continue
+        if review_classify.classify_item_version(claim) == review_classify.UNKNOWN:
+            continue
+        category = review_classify.classify_stored_verdict(claim)
+        if category == review_classify.UNKNOWN:
+            continue
+        head = claim.get('head_sha')
+        if type(head) is not str:
             return _m.UNKNOWN
-        outcomes.append(outcome)
-    return sum(outcome == review_classify.WORD_FAIL for outcome in outcomes)
+        heads[head] = heads.get(head, False) or category == review_classify.WORD_FAIL
+    if not heads:
+        return _m.UNKNOWN
+    return sum(heads.values())
 
 
 REVIEW_REPAIRS_WITHOUT_DEBUG = 3

@@ -270,9 +270,11 @@ def classify_fail_count_outcome(value):
     ``repair_policy_lineage``) reads a derived ``heads`` map built from review
     repair claims. ``PASS`` and ``FAIL_NO_BLOCKING`` are known outcomes that
     are not a counted FAIL; ``FAIL`` is the one counted word. Any other value,
-    including a non-str, is 'unknown' and makes the whole count unknown.
+    including a non-str, is 'unknown'. A ``str`` subclass that equals a listed
+    word is classified as that word, so it keeps the result the old
+    tuple-membership check gave.
     """
-    if type(value) is not str:
+    if not isinstance(value, str):
         return UNKNOWN
     return _FAIL_COUNT_OUTCOMES.get(value, UNKNOWN)
 
