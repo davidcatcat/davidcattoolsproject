@@ -3,9 +3,10 @@
 Every test uses a temporary HOME only.  Git, ``gh``, the legacy trust file and
 the GitHub permission probes are the fakes of the plan tests, passed through
 the keyword seams; interruptions are injected through the commit function's
-own ``create_directory`` and ``write_file`` seams.  No shared module state is
-replaced and no production check is disabled.  All fixture values are
-synthetic.
+own ``create_directory`` and ``write_file`` seams.  The lock-order tests wrap
+the shared registry reader with a spy that calls the real reader and only
+records whether the writer lock was held; no production check is disabled.
+All fixture values are synthetic.
 """
 
 import hashlib
@@ -16,6 +17,7 @@ import shutil
 import stat
 import threading
 import unittest
+from unittest import mock
 
 import test_project_register_plan as fixture
 from llmtool import project_atomic_write, project_files_read
@@ -24,8 +26,10 @@ from llmtool.project_register_commit import (
     commit_register_plan,
 )
 from llmtool.project_register_plan import build_register_plan
-from llmtool.project_registry_lock import acquire_registry_lock
-from llmtool.trust import TrustError
+from llmtool.project_registry_lock import (
+    RegistryLockError,
+    acquire_registry_lock,
+)
 
 _SAME = object()
 _ROOT = ".config/llmtool"
@@ -33,16 +37,6 @@ _ROOT = ".config/llmtool"
 
 class _Interrupted(Exception):
     """Stands in for a crash or signal at one write step."""
-
-
-def _reader_refusal(home):
-    """Return the code the plan's step-3 readers give for ``home``, or None."""
-    try:
-        project_files_read.read_registry(home)
-        project_files_read.projects_directory_has_entries(home)
-    except TrustError as error:
-        return error.code
-    return None
 
 
 def _planned_trust_bytes(plan):
@@ -91,12 +85,49 @@ class CommitBase(fixture.RegisterPlanBase):
     def assert_lock_free(self):
         acquire_registry_lock(str(self.root), timeout=0).release()
 
+    def lock_is_held(self, config_directory=None):
+        """Return whether another holder has ``registry.lock`` right now.
+
+        ``flock`` locks belong to the open file description, so a second
+        non-blocking attempt in this process fails while the commit holds it.
+        """
+        directory = self.root if config_directory is None else config_directory
+        try:
+            acquire_registry_lock(str(directory), timeout=0).release()
+        except RegistryLockError:
+            return True
+        return False
+
+    def spy_registry_reads(self, config_directory=None):
+        """Record, for each shared registry read, whether the lock was held.
+
+        The spy calls the real reader with the real arguments and returns its
+        result unchanged; it only observes the order of read and lock.
+        """
+        observed = []
+        real = project_files_read.read_registry
+
+        def spy(*args, **kwargs):
+            observed.append(self.lock_is_held(config_directory))
+            return real(*args, **kwargs)
+
+        patcher = mock.patch.object(project_files_read, "read_registry", spy)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return observed
+
     def assert_refused(self, code, call):
+        error = self.assert_refused_code(call)
+        self.assertEqual(error.code, code)
+        return error
+
+    def assert_refused_code(self, call):
+        """Assert a sanitized refusal: a fixed code and nothing else."""
         with self.assertRaises(RegisterCommitError) as caught:
             call()
         error = caught.exception
-        self.assertEqual(error.code, code)
-        self.assertEqual(error.args, (code,))
+        self.assertIsInstance(error.code, str)
+        self.assertEqual(error.args, (error.code,))
         self.assertFalse(getattr(error, "probe", None))
         for text in (str(error), repr(error)):
             self.assertNotIn(str(self.home), text)
@@ -188,6 +219,46 @@ class SuccessfulCommitTests(CommitBase):
             _planned_trust_bytes(plan))
 
 
+class LockOrderTests(CommitBase):
+    """Design 2.3: the writer holds the lock from reading the registry."""
+
+    def check_every_read_under_the_lock(self):
+        plan = self.build()
+        self.prepare_lock()
+        self.assertFalse(self.lock_is_held())
+        reads = self.spy_registry_reads()
+
+        self.commit(plan)
+
+        # The first registry read, and every later one, saw the lock held.
+        self.assertTrue(reads)
+        self.assertTrue(reads[0])
+        self.assertEqual(reads, [True] * len(reads))
+        self.assert_lock_free()
+
+    def test_with_an_existing_registry_the_first_read_holds_the_lock(self):
+        self.register_other()
+        self.check_every_read_under_the_lock()
+
+    def test_for_a_first_registration_the_first_read_holds_the_lock(self):
+        self.check_every_read_under_the_lock()
+
+    def test_a_refused_commit_reads_the_registry_only_under_the_lock(self):
+        self.register_other()
+        plan = self.build()
+        self.prepare_lock()
+        reads = self.spy_registry_reads()
+
+        self.assert_refused(
+            "TRUST_CHANGED_DURING_RUN",
+            lambda: self.commit(plan, readers=self.readers(
+                repository_ids={fixture.SLUG: fixture.REPOSITORY_ID + 1})))
+
+        self.assertTrue(reads)
+        self.assertEqual(reads, [True] * len(reads))
+        self.assert_lock_free()
+
+
 class RefusalBeforeWriteTests(CommitBase):
     def setUp(self):
         super().setUp()
@@ -236,13 +307,14 @@ class RefusalBeforeWriteTests(CommitBase):
         plan = self.build()
         shutil.rmtree(self.root)
         before = fixture._snapshot(self.home)
-        # The shared readers check the directory first; when they accept a
-        # missing one, the lock module refuses it.
-        expected = _reader_refusal(str(self.home)) or "PROJECT_REGISTRY_LOCKED"
+        reads = self.spy_registry_reads()
         self.calls.clear()
-        self.assert_refused(expected, lambda: self.commit(plan))
+        # The directory walk before the lock cannot open ``llmtool``.
+        self.assert_refused("TRUST_ANCESTOR_INVALID",
+                            lambda: self.commit(plan))
         self.assertEqual(fixture._snapshot(self.home), before)
         self.assertEqual(self.calls, [])
+        self.assertEqual(reads, [])
 
     def test_a_home_inside_a_repository_is_refused_before_the_lock(self):
         # A valid plan, but a home whose configuration directory lies below
@@ -254,24 +326,27 @@ class RefusalBeforeWriteTests(CommitBase):
         for path in (nested, nested / ".config"):
             path.chmod(0o755)
         config_directory.chmod(0o700)
-        # A registry so the shared reader walks to it.
+        # A registry exists there, and the refusal must not come from reading
+        # it: the walk refuses the directory without opening any file.
         registry = config_directory / "registry.json"
         registry.write_bytes(json.dumps(
             {"schema_version": 1, "projects": {},
              "legacy_migration": None}).encode("ascii"))
         registry.chmod(0o600)
-        expected = _reader_refusal(str(nested))
-        self.assertIsNotNone(expected)
         before = fixture._snapshot(nested)
+        reads = self.spy_registry_reads(config_directory)
         self.calls.clear()
 
-        self.assert_refused(expected, lambda: commit_register_plan(
+        error = self.assert_refused_code(lambda: commit_register_plan(
             plan, plan.plan_digest, config_path=str(self.config_path),
             home=str(nested), **self.seams()))
 
+        self.assertTrue(error.code.startswith("TRUST_"), error.code)
+        self.assertNotIn(str(nested), str(error))
         self.assertFalse((config_directory / "registry.lock").exists())
         self.assertEqual(fixture._snapshot(nested), before)
         self.assertEqual(self.calls, [])
+        self.assertEqual(reads, [])
 
     def test_the_checks_are_repeated_and_their_own_code_is_kept(self):
         plan = self.build()

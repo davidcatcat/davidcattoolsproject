@@ -15,10 +15,13 @@ Which existing function serves which step (no second implementation):
   mutation preflight, permission probes): ``build_register_plan`` again with
   the same key, config and seams; its digest binds the registry digest and
   every observed value, so it must equal the confirmed digest;
-- configuration directory check before the lock and registry read:
-  ``project_files_read.read_registry`` and
-  ``project_files_read.projects_directory_has_entries``; ``projects/`` entry
-  names: the plan module's listing (or the caller's ``list_project_entries``);
+- configuration directory check before the lock, without reading the
+  registry: the reader walk of ``project_register_plan._list_project_entries``
+  (``project_files_read._FLAGS_DIR``, ``trust._check_directory``) and
+  ``project_files_read.projects_directory_has_entries``;
+- registry reads, all under the lock: ``project_files_read.read_registry``;
+  ``projects/`` entry names: the plan module's listing (or the caller's
+  ``list_project_entries``);
 - new registry document (validation, key order, collision):
   ``project_registry_update.update_registry``;
 - paths: ``project_paths.registry_paths``;
@@ -28,11 +31,10 @@ Which existing function serves which step (no second implementation):
   (exclusive ``0600`` temporary file, sync, rename, directory sync).
 
 Order: the confirmed digest is compared first, without any I/O.  Then the
-configuration directory is checked by the plan's own step-3 readers
-(``read_registry``, ``projects_directory_has_entries``), so a home inside a
-repository is refused before the lock module could create ``registry.lock``
-there; their results are discarded.  Then the lock is taken and the registry
-is read; the checks are repeated (the repeated plan's digest binds its own
+configuration directory is checked by the reader walk, which opens
+directories only and never ``registry.json``, so a home inside a repository
+is refused before the lock module could create ``registry.lock`` there.  Then
+the lock is taken and the registry is read for the first time; the checks are repeated (the repeated plan's digest binds its own
 registry read); the registry is read again and must equal the first read
 under the lock, so a change during a later check is refused; the new
 registry is built and the size and ``projects/`` directory checks run.  Every
@@ -67,6 +69,7 @@ from . import (
     project_files_read,
     project_listing,
     project_register_plan,
+    trust,
 )
 from .project_github_user import ProjectGitHubUserError
 from .project_key import ProjectKeyError
@@ -170,14 +173,42 @@ def _check_configuration_directory(home):
     """Validate ``home``'s configuration directory before the lock is taken.
 
     The lock module creates ``registry.lock`` in the directory it is given, so
-    the directory is first checked by the readers the repeated plan applies
-    in its step 3 (``project_files_read.read_registry`` and
-    ``projects_directory_has_entries``): the no-follow walk, the ``.git``
-    ancestor check and the owner-only rule.  Their results are discarded;
-    nothing read here is used for any decision of the commit.
+    the directory is checked first, without reading ``registry.json`` (design
+    2.3: the writer reads the registry only while it holds the lock).  The
+    walk is the reader walk ``project_register_plan._list_project_entries``
+    applies: every component opened from ``/`` without following links
+    (``project_files_read._FLAGS_DIR``) and checked by
+    ``trust._check_directory`` (the ``.git`` ancestor check, and the
+    owner-only rule for ``llmtool``).  Then
+    ``project_files_read.projects_directory_has_entries`` checks
+    ``projects/``.  Only directories are opened; nothing read here is used
+    for any decision of the commit.
     """
-    project_files_read.read_registry(home)
-    project_files_read.projects_directory_has_entries(home)
+    files = project_files_read
+    path = registry_paths(home, "a")[2].parent
+    parts = [part for part in path.parts if part not in ("", "/")]
+    first_private = len(parts) - 1
+    uid = os.geteuid()
+    open_fds = []
+    try:
+        fd = os.open("/", files._FLAGS_DIR)
+        open_fds.append(fd)
+        for index, part in enumerate(parts):
+            fd = os.open(part, files._FLAGS_DIR, dir_fd=fd)
+            open_fds.append(fd)
+            trust._check_directory(fd, uid, _ANCESTOR_INVALID,
+                                   private=index >= first_private)
+    except TrustError:
+        raise
+    except (OSError, ValueError, TypeError, NotImplementedError):
+        raise RegisterCommitError(_ANCESTOR_INVALID) from None
+    finally:
+        for item in reversed(open_fds):
+            try:
+                os.close(item)
+            except OSError:
+                pass
+    files.projects_directory_has_entries(home)
 
 
 def _commit_locked(plan, confirmed_digest, config_path, home, create_directory,
