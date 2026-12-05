@@ -185,7 +185,14 @@ class SpecPreflightCompanionTests(unittest.TestCase):
         self.assertEqual(self._run_main(with_read, repo), (0, "SPEC_PREFLIGHT_OK\n", ""))
 
         # Adding the named companion file to write also makes the failing spec pass.
-        with_write = _base_spec(write=[RULE_JSON, COMPANION_SCRIPT])
+        # Writing a .py file under tools/ also requires a test module in read.
+        dummy_test = "tools/llmtool/tests/test_dummy.py"
+        (repo / "tools" / "llmtool" / "tests").mkdir(parents=True)
+        (repo / dummy_test).write_text("# test\n", encoding="utf-8")
+        with_write = _base_spec(
+            read=[RULE_JSON, dummy_test],
+            write=[RULE_JSON, COMPANION_SCRIPT],
+        )
         self.assertEqual(spec_preflight.check_read_scope(with_write, repo), [])
         self.assertEqual(self._run_main(with_write, repo), (0, "SPEC_PREFLIGHT_OK\n", ""))
 
