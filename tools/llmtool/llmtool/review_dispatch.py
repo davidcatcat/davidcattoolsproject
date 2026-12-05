@@ -28,9 +28,10 @@ from .resource_locator import (AMBIGUOUS_RESOURCE_CODE, ResourceLocatorError,
 _CODEX_REVIEW_EFFORT = 'high'
 # #289: the formal Reviewer keys and the model family each one authors in.
 # formal_reviewer_order, when present, lists the keys of an implicit selection;
-# an absent key keeps the legacy default below. #1019: an implicit selection
-# first tries the Reviewer policy.json maps to the Developer route, then spreads
-# PRs over the eligible keys of that order by PR number.
+# an absent key keeps the legacy default below. #1019, #3572: an implicit
+# selection first tries the Reviewer policy.json maps to the Developer route
+# (preferring codex-reviewer whenever it is eligible for non-Claude routes),
+# then picks from that order (codex-reviewer first when eligible).
 # #1019 (Owner 2026-11-28): agy-reviewer is a third formal Reviewer that runs
 # through the AGY CLI with a Claude-family model. It is selectable only by an
 # explicit request; it is never an implicit default and it is not in the
@@ -344,11 +345,12 @@ def _formal_reviewer_order():
 
 
 def _mapped_reviewer(task, family, *, store=None):
-    """#1019: the eligible Reviewer policy.json maps to this Developer route.
+    """#1019, #3572: the eligible Reviewer policy.json maps to this Developer route.
 
-    None when the route has no mapping or its Reviewer is same-family or not
-    allowed (or quota-blocked); the caller then makes its normal implicit
-    selection. agy-reviewer is explicit-only, so a mapping never selects it.
+    None when the route has no mapping or its Reviewer is same-family
+    or not allowed (or quota-blocked); the caller then makes its normal
+    implicit selection. agy-reviewer is explicit-only, so a mapping never
+    selects it.
     """
     developer = task.get('developer')
     # A stored record may still carry a retired worker id (#1502 WP-E).
@@ -362,22 +364,6 @@ def _mapped_reviewer(task, family, *, store=None):
     return reviewer_key
 
 
-def _spread_reviewer(task, candidates):
-    """#1019: pick one eligible key by the published PR number, or None.
-
-    candidates yields the eligible keys in order. The same PR always reads the
-    same recorded number, so its re-reviews stay in one lane while the eligible
-    keys are unchanged. With no recorded PR number the first eligible key is
-    chosen and no later key is evaluated.
-    """
-    published = task.get('published_pr')
-    number = published.get('pr') if type(published) is dict else None
-    if type(number) is not int or number < 1:
-        return next(iter(candidates), None)
-    eligible = list(candidates)
-    return eligible[number % len(eligible)] if eligible else None
-
-
 def _select_reviewer(task, requested=None, *, store=None):
     """Choose the implicit or explicit Reviewer and enforce family separation."""
     developer = task.get('developer') if type(task) is dict else None
@@ -385,39 +371,48 @@ def _select_reviewer(task, requested=None, *, store=None):
     if family is None:
         _refuse('REVIEWER_FAMILY_UNSUPPORTED')
     if requested is None:
-        mapped = _mapped_reviewer(task, family, store=store)
-        if mapped is not None:
-            return mapped
         order = _formal_reviewer_order()
-        if order is not None:
-            # #289, #1019: the eligible keys are the cross-family keys of the
-            # order whose route is ALLOWED. agy-reviewer is explicit-only, so
-            # it is never an implicit candidate even when the order lists it.
-            # If none qualifies, the existing Reviewer refusal applies; no key
-            # outside the order is chosen.
-            quota_blocked = False
-
-            def _eligible_in_order():
-                nonlocal quota_blocked
-                for key in order:
-                    if key == 'agy-reviewer' or _reviewer_family(key) == family:
-                        continue
-                    if not _policy(task, key).allowed:
-                        continue
-                    if store is not None and worker_availability.fresh_quota_fail(store, key):
-                        quota_blocked = True
-                        continue
-                    yield key
-
-            chosen = _spread_reviewer(task, _eligible_in_order())
-            if chosen is None:
-                if quota_blocked:
-                    _refuse(worker_availability.REFUSAL_CODE)
-                _refuse('REVIEWER_NOT_ALLOWED')
-            return chosen
+        mapped = _mapped_reviewer(task, family, store=store)
+        if mapped == 'codex-reviewer':
+            return mapped
+        if mapped is not None:
+            # #3572: for non-Claude routes, an eligible codex-reviewer takes
+            # precedence over a mapped claude-reviewer unless order excludes it.
+            if (family != 'codex' and
+                    (order is None or 'codex-reviewer' in order) and
+                    _policy(task, 'codex-reviewer').allowed and
+                    not (store is not None and
+                         worker_availability.fresh_quota_fail(store, 'codex-reviewer'))):
+                return 'codex-reviewer'
+            return mapped
+        # #289, #1019, #3572: when formal_reviewer_order is absent, default to
+        # codex-reviewer first then claude-reviewer so non-Claude authors still
+        # prefer codex-reviewer whenever it is eligible.
+        effective_order = ('codex-reviewer', 'claude-reviewer') if order is None else order
+        # The eligible keys are the cross-family keys of the order whose route
+        # is ALLOWED and not quota-blocked. agy-reviewer is explicit-only, so it
+        # is never an implicit candidate even when the order lists it. For
+        # non-Claude authors, codex-reviewer is preferred over claude-reviewer
+        # whenever both are eligible in the order; evaluate in preference order
+        # so an eligible codex-reviewer short-circuits without extra policy calls.
+        candidates = [
+            key for key in effective_order
+            if key != 'agy-reviewer' and _reviewer_family(key) != family]
+        if 'codex-reviewer' in candidates:
+            candidates = ['codex-reviewer'] + [
+                key for key in candidates if key != 'codex-reviewer']
+        quota_blocked = False
+        for key in candidates:
+            if not _policy(task, key).allowed:
+                continue
+            if store is not None and worker_availability.fresh_quota_fail(store, key):
+                quota_blocked = True
+                continue
+            return key
+        if quota_blocked:
+            _refuse(worker_availability.REFUSAL_CODE)
+        _refuse('REVIEWER_NOT_ALLOWED')
     reviewer_key = requested
-    if reviewer_key is None:
-        reviewer_key = 'codex-reviewer' if family == 'claude' else 'claude-reviewer'
     if reviewer_key not in _FORMAL_REVIEWERS:
         _refuse('REVIEWER_INVALID')
     reviewer_family = _reviewer_family(reviewer_key)

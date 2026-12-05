@@ -80,8 +80,8 @@ class ReviewerSelectionOrderTests(unittest.TestCase):
         self.assertEqual(self._select(_task('agy', 'gemini-2.5-pro')),
                          'codex-reviewer')
         self.assertEqual(self._select(_task('opencode')), 'codex-reviewer')
-        # #1019: the shipped policy maps the gw-agent route to claude-reviewer.
-        self.assertEqual(self._select(_task('gw-agent')), 'claude-reviewer')
+        # #3572: the shipped policy maps the gw-agent route to codex-reviewer.
+        self.assertEqual(self._select(_task('gw-agent')), 'codex-reviewer')
 
     def test_first_allowed_cross_family_key_wins(self):
         task = _task('agy', 'gemini-2.5-pro')
@@ -107,8 +107,14 @@ class ReviewerSelectionOrderTests(unittest.TestCase):
         self.assertEqual(caught.exception.review_dispatch_code, 'REVIEWER_INVALID')
 
     def test_absent_key_keeps_the_legacy_default(self):
+        # #3572: even when formal_reviewer_order is absent, non-Claude authors
+        # prefer codex-reviewer whenever eligible and fall back to claude-reviewer.
         self.assertEqual(self._select(_task('agy', 'gemini-2.5-pro'), order=None),
-                         'claude-reviewer')
+                         'codex-reviewer')
+        self.assertEqual(self._select(
+            _task('agy', 'gemini-2.5-pro'), order=None,
+            allowed={'codex-reviewer': False, 'claude-reviewer': True}),
+            'claude-reviewer')
         self.assertEqual(self._select(_task('claude'), order=None),
                          'codex-reviewer')
 

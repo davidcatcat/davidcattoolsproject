@@ -444,11 +444,11 @@ class GwAgentRouteWiringTests(unittest.TestCase):
             'route': 'gw-agent', 'reason_code': 'ROUTE_NOT_SUPPORTED'})
 
     def test_gw_agent_uses_claude_formal_reviewer(self):
-        # #1019: policy.json maps the gw-agent route to claude-reviewer. This is
-        # the default Reviewer route for a gw-agent author, under the shared
-        # all-ALLOWED test policy (#1692), never the live worker-dispatch.json
-        # (its claude-reviewer row is an Owner decision; the real-file cases are
-        # RealPolicyReviewerFallbackTests).
+        # #3572 (updating #1019): policy.json maps the gw-agent route to
+        # codex-reviewer. This is the default Reviewer route for a gw-agent
+        # author, under the shared all-ALLOWED test policy (#1692), never the
+        # live worker-dispatch.json (its rows are Owner decisions; the
+        # real-file cases are RealPolicyReviewerFallbackTests).
         worker_policy_fixture.install(self)
         task = {'task_id': 'a' * 32, 'run_id': 'b' * 32,
             'task_binding': {'contract_digest': 'c' * 64},
@@ -465,7 +465,7 @@ class GwAgentRouteWiringTests(unittest.TestCase):
              patch.object(task_completion, 'collect_git_snapshot', return_value=snapshot), \
              patch.object(task_completion, '_github_get', return_value=pull):
             result = review_dispatch._preflight(None, 'a' * 32, 'executor-d6', 7, 1, task=task)
-        self.assertEqual(result[-1], 'claude-reviewer')
+        self.assertEqual(result[-1], 'codex-reviewer')
 
     def test_paused_dispatch_claims_once_without_running_provider(self):
         task = {'schema_version': 2, 'task_id': 'a' * 32, 'run_id': 'b' * 32,
@@ -1467,9 +1467,9 @@ class RealPolicyReviewerFallbackTests(unittest.TestCase):
         self.assertEqual(refused.exception.review_dispatch_code, code)
 
     def test_non_claude_authors_get_codex_reviewer_and_claude_is_admitted(self):
-        # #1019: the shipped policy maps the gw-agent route to claude-reviewer.
+        # #3572: the shipped policy maps the gw-agent route to codex-reviewer.
         for developer, implicit in (
-                ({'provider_profile': 'gw-agent'}, 'claude-reviewer'),
+                ({'provider_profile': 'gw-agent'}, 'codex-reviewer'),
                 ({'provider_profile': 'agy', 'model': 'gemini-2.5-pro'}, 'codex-reviewer'),
                 ({'provider_profile': 'opencode'}, 'codex-reviewer')):
             with self.subTest(developer=developer):
