@@ -341,6 +341,81 @@ class ReadOnlyAndScopeTests(UserConfigPlanBase):
         self.assertEqual(routes_plan.current_sha256, routes_plan.planned_sha256)
         self.assertIn("developer-routes.json: present (unchanged)", plan.text)
 
+    def test_unknown_keys_in_existing_routes_profile_preserved_and_loadable(self):
+        doc = _sample_input_doc()
+        existing_routes = copy.deepcopy(doc["developer_routes"])
+        existing_routes["routes"]["gw-agent"]["profile"]["custom_profile_note"] = {
+            "keep": True
+        }
+        existing_routes["routes"]["agy"]["default_model"] = "gemini-2.0-flash"
+        routes_bytes = (
+            json.dumps(existing_routes, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        self.write_private_file(self.config_dir / ROUTES_FILENAME, routes_bytes)
+
+        plan = build_user_config_plan(
+            self.input_bytes(doc), env={}, home=str(self.home)
+        )
+        routes_plan = next(f for f in plan.files if f.name == ROUTES_FILENAME)
+        self.assertEqual(routes_plan.status, "present_update")
+        merged = json.loads(routes_plan.planned_bytes.decode("utf-8"))
+        self.assertEqual(
+            merged["routes"]["gw-agent"]["profile"]["custom_profile_note"],
+            {"keep": True},
+        )
+        probe = self.scratch / "routes_with_unknown_profile_key.json"
+        probe.write_bytes(routes_plan.planned_bytes)
+        loaded = developer_routes.load_route_config(probe)
+        self.assertEqual(
+            loaded["routes"]["gw-agent"]["profile"]["custom_profile_note"],
+            {"keep": True},
+        )
+
+    def test_unknown_keys_at_all_levels_in_existing_routes_preserved(self):
+        doc = _sample_input_doc()
+        existing_routes = copy.deepcopy(doc["developer_routes"])
+        existing_routes["custom_top_level"] = {"note": "keep-me"}
+        existing_routes["routes"]["custom_route"] = {"enabled": False}
+        existing_routes["routes"]["agy"]["custom_agy_key"] = "keep-agy"
+        existing_routes["roles"]["custom_role"] = {"default_model": "x"}
+        existing_routes["roles"]["codex-reviewer"]["custom_role_key"] = 42
+        unchanged_bytes = (
+            json.dumps(existing_routes, indent=4, sort_keys=False) + "\n"
+        ).encode("utf-8")
+        self.write_private_file(self.config_dir / ROUTES_FILENAME, unchanged_bytes)
+
+        plan_unchanged = build_user_config_plan(
+            self.input_bytes(doc), env={}, home=str(self.home)
+        )
+        routes_unchanged = next(
+            f for f in plan_unchanged.files if f.name == ROUTES_FILENAME
+        )
+        self.assertEqual(routes_unchanged.status, "present_unchanged")
+        self.assertEqual(routes_unchanged.planned_bytes, unchanged_bytes)
+
+        updated_doc = _sample_input_doc()
+        updated_doc["developer_routes"]["routes"]["agy"]["default_model"] = (
+            "gemini-2.0-flash"
+        )
+        plan_updated = build_user_config_plan(
+            self.input_bytes(updated_doc), env={}, home=str(self.home)
+        )
+        routes_updated = next(
+            f for f in plan_updated.files if f.name == ROUTES_FILENAME
+        )
+        self.assertEqual(routes_updated.status, "present_update")
+        self.assertEqual(
+            routes_updated.changed_fields, ("routes.agy.default_model",)
+        )
+        merged = json.loads(routes_updated.planned_bytes.decode("utf-8"))
+        self.assertEqual(merged["custom_top_level"], {"note": "keep-me"})
+        self.assertEqual(merged["routes"]["custom_route"], {"enabled": False})
+        self.assertEqual(merged["routes"]["agy"]["custom_agy_key"], "keep-agy")
+        self.assertEqual(merged["roles"]["custom_role"], {"default_model": "x"})
+        self.assertEqual(
+            merged["roles"]["codex-reviewer"]["custom_role_key"], 42
+        )
+
 
 class DigestDeterminismTests(UserConfigPlanBase):
     def test_digest_matches_exact_specification(self):
@@ -488,6 +563,55 @@ class FailClosedExistingFilesTests(UserConfigPlanBase):
         with mock.patch.object(os, "fstat", side_effect=mutating_fstat):
             with self.assertRaises(TrustError) as ctx:
                 build_user_config_plan(self.input_bytes(), env={}, home=str(self.home))
+        self.assertEqual(ctx.exception.code, "TRUST_CHANGED_DURING_READ")
+
+    def test_routes_changed_during_read_refused_and_not_read_twice(self):
+        doc = _sample_input_doc()
+        routes_bytes = (
+            json.dumps(doc["developer_routes"], sort_keys=True) + "\n"
+        ).encode("utf-8")
+        path = self.config_dir / ROUTES_FILENAME
+        self.write_private_file(path, routes_bytes)
+
+        with (
+            mock.patch.object(
+                developer_routes,
+                "load_route_config",
+                side_effect=AssertionError("unprotected second read forbidden"),
+            ),
+            mock.patch.object(
+                Path,
+                "read_text",
+                side_effect=AssertionError("unprotected second read forbidden"),
+            ),
+        ):
+            plan = build_user_config_plan(
+                self.input_bytes(doc), env={}, home=str(self.home)
+            )
+        self.assertEqual(
+            next(f for f in plan.files if f.name == ROUTES_FILENAME).status,
+            "present_unchanged",
+        )
+
+        real_fstat = os.fstat
+        file_calls = 0
+
+        def mutating_fstat(fd):
+            nonlocal file_calls
+            info = real_fstat(fd)
+            if stat.S_ISREG(info.st_mode):
+                file_calls += 1
+                if file_calls == 2:
+                    values = list(info)
+                    values[stat.ST_SIZE] = info.st_size + 1
+                    return os.stat_result(values)
+            return info
+
+        with mock.patch.object(os, "fstat", side_effect=mutating_fstat):
+            with self.assertRaises(TrustError) as ctx:
+                build_user_config_plan(
+                    self.input_bytes(doc), env={}, home=str(self.home)
+                )
         self.assertEqual(ctx.exception.code, "TRUST_CHANGED_DURING_READ")
 
     def test_invalid_existing_policy_refused(self):

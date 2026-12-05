@@ -441,10 +441,178 @@ def _validate_cross_field_rules(doc: dict[str, Any]) -> None:
     _validate_route_config_dict(dev_routes)
 
 
+def _route_config_invalid() -> RouteError:
+    return RouteError("ROUTE_CONFIG_INVALID")
+
+
+def _validate_roles_mapping(
+    roles: Any, *, error_factory: Callable[[], Exception]
+) -> None:
+    if type(roles) is not dict or not (
+        set(developer_routes._ROLE_MODEL_CHECKS) <= set(roles)
+    ):
+        raise error_factory()
+    for role, model_ok in developer_routes._ROLE_MODEL_CHECKS.items():
+        entry = roles[role]
+        if type(entry) is not dict or not (
+            {"default_model", "allowed_models"} & set(entry)
+        ):
+            raise error_factory()
+        if "default_model" in entry and not model_ok(entry["default_model"]):
+            raise error_factory()
+        if "allowed_models" in entry and not developer_routes._listed_models_ok(
+            entry["allowed_models"], model_ok
+        ):
+            raise error_factory()
+        if "timeout" in entry and not developer_routes._timeout_value_ok(
+            entry["timeout"]
+        ):
+            raise error_factory()
+
+
+def _validate_route_limits(entry: Mapping[str, Any]) -> bool:
+    if not developer_routes._route_timeouts_ok(entry):
+        return False
+    checks = (
+        ("max_diff_bytes", max_diff_bytes_ok),
+        ("max_task_paths", max_task_paths_ok),
+        ("max_prompt_bytes", max_prompt_bytes_ok),
+        ("max_source_file_bytes", max_source_file_bytes_ok),
+        ("max_source_total_bytes", max_source_total_bytes_ok),
+    )
+    return all(key not in entry or check(entry[key]) for key, check in checks)
+
+
+def _validate_existing_routes_doc(existing: Any) -> None:
+    """Validate known fields of an existing routes document without rejecting unknown keys."""
+    if (
+        type(existing) is not dict
+        or type(existing.get("schema_version")) is not int
+        or existing["schema_version"] != 1
+        or type(existing.get("routes")) is not dict
+    ):
+        raise _route_config_invalid()
+    if "remote_test_timeout" in existing and not _remote_test_timeout_ok(
+        existing["remote_test_timeout"]
+    ):
+        raise _route_config_invalid()
+    routes = existing["routes"]
+    if "agy" not in routes or type(routes["agy"]) is not dict:
+        raise _route_config_invalid()
+    for route_name in ("claude", "gw-agent", "opencode"):
+        if route_name in routes and type(routes[route_name]) is not dict:
+            raise _route_config_invalid()
+    for route_name in ("agy", "claude", "gw-agent", "opencode"):
+        if route_name in routes and not _validate_route_limits(routes[route_name]):
+            raise _route_config_invalid()
+
+    agy = routes["agy"]
+    if (
+        not {"executable", "default_model", "default_effort", "denied_dirs", "state_dirs"}
+        <= set(agy)
+        or agy["executable"] != "agy"
+        or not developer_routes._agy_model_ok(agy["default_model"])
+        or agy["default_effort"] not in ("minimal", "low", "medium", "high")
+        or type(agy["denied_dirs"]) is not list
+        or agy["denied_dirs"] != [".gemini"]
+        or agy["state_dirs"] != {"policy": "private-temp-only"}
+        or not developer_routes._optional_listed_models_ok(
+            agy, developer_routes._agy_model_ok
+        )
+    ):
+        raise _route_config_invalid()
+
+    if "claude" in routes:
+        claude = routes["claude"]
+        if (
+            not {"executable", "default_model", "default_effort", "denied_dirs", "state_dirs"}
+            <= set(claude)
+            or claude["executable"] != "claude"
+            or not developer_routes._developer_model_ok(claude["default_model"])
+            or type(claude["default_effort"]) is not str
+            or claude["default_effort"] not in ("low", "medium", "high", "xhigh", "max")
+            or type(claude["denied_dirs"]) is not list
+            or claude["denied_dirs"] != [".claude"]
+            or claude["state_dirs"] != {"policy": "private-temp-only"}
+            or not developer_routes._optional_listed_models_ok(
+                claude, developer_routes._developer_model_ok
+            )
+        ):
+            raise _route_config_invalid()
+
+    if "gw-agent" in routes:
+        gw = routes["gw-agent"]
+        expected_gw = {
+            "package_path",
+            "default_model",
+            "allowed_models",
+            "default_effort",
+            "profile_name",
+            "profile",
+            "authorization_ref",
+            "allowed_data_classes",
+            "budgets",
+        }
+        if (
+            not expected_gw <= set(gw)
+            or type(gw["package_path"]) is not str
+            or not (
+                gw["package_path"].startswith("/") or gw["package_path"].startswith("~/")
+            )
+            or type(gw["default_model"]) is not str
+            or re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", gw["default_model"]
+            )
+            is None
+            or gw["default_effort"] not in ("minimal", "low", "medium", "high")
+            or type(gw["profile_name"]) is not str
+            or not gw["profile_name"]
+            or type(gw["profile"]) is not dict
+            or "auth_env" not in gw["profile"]
+            or gw["profile"].get("auth_env") not in (None, "GW_AGENT_API_KEY")
+            or gw["profile"].get("model") != gw["default_model"]
+            or type(gw["allowed_data_classes"]) is not list
+            or not gw["allowed_data_classes"]
+            or any(
+                type(item) is not str or not item for item in gw["allowed_data_classes"]
+            )
+            or len(set(gw["allowed_data_classes"])) != len(gw["allowed_data_classes"])
+            or type(gw["authorization_ref"]) is not str
+            or not gw["authorization_ref"].strip()
+            or not developer_routes._allowed_models_ok(
+                gw["allowed_models"],
+                gw["default_model"],
+                developer_routes._generic_model_ok,
+            )
+            or not developer_routes._gw_agent_budgets_ok(gw["budgets"], gw["profile"])
+            or gw["profile"].get("model") not in gw["allowed_models"]
+        ):
+            raise _route_config_invalid()
+
+    if "opencode" in routes:
+        opencode = routes["opencode"]
+        if (
+            not {"executable", "default_model", "default_effort"} <= set(opencode)
+            or opencode["executable"] != "opencode"
+            or not developer_routes._opencode_model_ok(opencode["default_model"])
+            or type(opencode["default_effort"]) is not str
+            or opencode["default_effort"] not in ("low", "medium", "high")
+            or not developer_routes._optional_listed_models_ok(
+                opencode, developer_routes._opencode_model_ok
+            )
+        ):
+            raise _route_config_invalid()
+
+    if "roles" in existing:
+        _validate_roles_mapping(existing["roles"], error_factory=_route_config_invalid)
+
+
 def _validate_route_config_dict(value: dict[str, Any]) -> None:
     routes = value["routes"]
-    for entry in routes.values():
-        if not developer_routes._route_timeouts_ok(entry):
+    for route_name in ("agy", "claude", "gw-agent", "opencode"):
+        if route_name in routes and not developer_routes._route_timeouts_ok(
+            routes[route_name]
+        ):
             raise _plan_invalid()
     if "gw-agent" in routes:
         gw = routes["gw-agent"]
@@ -452,18 +620,21 @@ def _validate_route_config_dict(value: dict[str, Any]) -> None:
         if (
             profile["model"] != gw["default_model"]
             or not developer_routes._allowed_models_ok(
-                gw["allowed_models"], gw["default_model"], developer_routes._generic_model_ok
+                gw["allowed_models"],
+                gw["default_model"],
+                developer_routes._generic_model_ok,
             )
             or profile["model"] not in gw["allowed_models"]
-            or profile["max_output_tokens"] >= profile["context_cap_tokens"]
+            or (
+                "max_output_tokens" in profile
+                and "context_cap_tokens" in profile
+                and profile["max_output_tokens"] >= profile["context_cap_tokens"]
+            )
             or not developer_routes._gw_agent_budgets_ok(gw["budgets"], profile)
         ):
             raise _plan_invalid()
     if "roles" in value:
-        try:
-            developer_routes._role_models(value["roles"])
-        except RouteError:
-            raise _plan_invalid() from None
+        _validate_roles_mapping(value["roles"], error_factory=_plan_invalid)
 
 
 def _validate_input(config_raw: Any) -> dict[str, Any]:
@@ -620,9 +791,7 @@ def _plan_routes_file(config_dir: str, validated: dict[str, Any]) -> PlannedFile
             )
         except (ValueError, RecursionError):
             raise TrustError("TRUST_MALFORMED") from None
-        if type(existing) is not dict:
-            raise RouteError("ROUTE_CONFIG_INVALID")
-        developer_routes.load_route_config(routes_path)
+        _validate_existing_routes_doc(existing)
         merged = _merge_routes_docs(existing, incoming)
         _validate_route_config_dict(merged)
         current_sha = hashlib.sha256(raw).hexdigest()
