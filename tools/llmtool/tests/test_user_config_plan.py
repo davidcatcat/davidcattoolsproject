@@ -371,14 +371,13 @@ class ReadOnlyAndScopeTests(UserConfigPlanBase):
             {"keep": True},
         )
 
-    def test_unknown_keys_at_all_levels_in_existing_routes_preserved(self):
+    def test_unknown_keys_in_existing_routes_profile_preserved_unchanged_and_on_update(self):
         doc = _sample_input_doc()
         existing_routes = copy.deepcopy(doc["developer_routes"])
-        existing_routes["custom_top_level"] = {"note": "keep-me"}
-        existing_routes["routes"]["custom_route"] = {"enabled": False}
-        existing_routes["routes"]["agy"]["custom_agy_key"] = "keep-agy"
-        existing_routes["roles"]["custom_role"] = {"default_model": "x"}
-        existing_routes["roles"]["codex-reviewer"]["custom_role_key"] = 42
+        existing_routes["routes"]["gw-agent"]["profile"]["custom_profile_note"] = {
+            "keep": True,
+            "nested": [1, 2],
+        }
         unchanged_bytes = (
             json.dumps(existing_routes, indent=4, sort_keys=False) + "\n"
         ).encode("utf-8")
@@ -408,13 +407,72 @@ class ReadOnlyAndScopeTests(UserConfigPlanBase):
             routes_updated.changed_fields, ("routes.agy.default_model",)
         )
         merged = json.loads(routes_updated.planned_bytes.decode("utf-8"))
-        self.assertEqual(merged["custom_top_level"], {"note": "keep-me"})
-        self.assertEqual(merged["routes"]["custom_route"], {"enabled": False})
-        self.assertEqual(merged["routes"]["agy"]["custom_agy_key"], "keep-agy")
-        self.assertEqual(merged["roles"]["custom_role"], {"default_model": "x"})
         self.assertEqual(
-            merged["roles"]["codex-reviewer"]["custom_role_key"], 42
+            merged["routes"]["gw-agent"]["profile"]["custom_profile_note"],
+            {"keep": True, "nested": [1, 2]},
         )
+        probe = self.scratch / "routes_profile_unknown_updated.json"
+        probe.write_bytes(routes_updated.planned_bytes)
+        loaded = developer_routes.load_route_config(probe)
+        self.assertEqual(
+            loaded["routes"]["gw-agent"]["profile"]["custom_profile_note"],
+            {"keep": True, "nested": [1, 2]},
+        )
+
+    def test_extra_keys_rejected_by_load_route_config_are_refused_in_existing_routes(self):
+        doc = _sample_input_doc()
+        cases = []
+        for label, mutator in (
+            ("top_level", lambda d: d.__setitem__("custom_top_level", {"note": "x"})),
+            ("routes", lambda d: d["routes"].__setitem__("custom_route", {"enabled": False})),
+            ("agy", lambda d: d["routes"]["agy"].__setitem__("custom_agy_key", "x")),
+            ("claude", lambda d: d["routes"]["claude"].__setitem__("custom_claude_key", "x")),
+            ("gw_agent", lambda d: d["routes"]["gw-agent"].__setitem__("custom_gw_key", "x")),
+            ("opencode", lambda d: d["routes"]["opencode"].__setitem__("custom_oc_key", "x")),
+            ("roles", lambda d: d["roles"].__setitem__("custom_role", {"default_model": "x"})),
+            (
+                "role_entry",
+                lambda d: d["roles"]["codex-reviewer"].__setitem__("custom_role_key", 42),
+            ),
+        ):
+            cases.append((label, mutator))
+
+        for label, mutator in cases:
+            with self.subTest(case=label):
+                existing_routes = copy.deepcopy(doc["developer_routes"])
+                mutator(existing_routes)
+                self.write_private_file(
+                    self.config_dir / ROUTES_FILENAME,
+                    (json.dumps(existing_routes, sort_keys=True) + "\n").encode("utf-8"),
+                )
+                with self.assertRaises(RouteError) as ctx:
+                    build_user_config_plan(
+                        self.input_bytes(doc), env={}, home=str(self.home)
+                    )
+                self.assertEqual(ctx.exception.code, "ROUTE_CONFIG_INVALID")
+
+    def test_unhashable_fields_in_existing_routes_refused_as_route_config_invalid(self):
+        doc = _sample_input_doc()
+        for label, mutator in (
+            ("agy_effort_dict", lambda d: d["routes"]["agy"].__setitem__("default_effort", {})),
+            ("gw_effort_dict", lambda d: d["routes"]["gw-agent"].__setitem__("default_effort", {})),
+            (
+                "gw_auth_env_dict",
+                lambda d: d["routes"]["gw-agent"]["profile"].__setitem__("auth_env", {}),
+            ),
+        ):
+            with self.subTest(case=label):
+                existing_routes = copy.deepcopy(doc["developer_routes"])
+                mutator(existing_routes)
+                self.write_private_file(
+                    self.config_dir / ROUTES_FILENAME,
+                    (json.dumps(existing_routes, sort_keys=True) + "\n").encode("utf-8"),
+                )
+                with self.assertRaises(RouteError) as ctx:
+                    build_user_config_plan(
+                        self.input_bytes(doc), env={}, home=str(self.home)
+                    )
+                self.assertEqual(ctx.exception.code, "ROUTE_CONFIG_INVALID")
 
 
 class DigestDeterminismTests(UserConfigPlanBase):

@@ -448,14 +448,14 @@ def _route_config_invalid() -> RouteError:
 def _validate_roles_mapping(
     roles: Any, *, error_factory: Callable[[], Exception]
 ) -> None:
-    if type(roles) is not dict or not (
-        set(developer_routes._ROLE_MODEL_CHECKS) <= set(roles)
-    ):
+    if type(roles) is not dict or set(roles) != set(developer_routes._ROLE_MODEL_CHECKS):
         raise error_factory()
     for role, model_ok in developer_routes._ROLE_MODEL_CHECKS.items():
         entry = roles[role]
-        if type(entry) is not dict or not (
-            {"default_model", "allowed_models"} & set(entry)
+        if (
+            type(entry) is not dict
+            or set(entry) - developer_routes._ROLE_ENTRY_KEYS
+            or not ({"default_model", "allowed_models"} & set(entry))
         ):
             raise error_factory()
         if "default_model" in entry and not model_ok(entry["default_model"]):
@@ -484,9 +484,10 @@ def _validate_route_limits(entry: Mapping[str, Any]) -> bool:
 
 
 def _validate_existing_routes_doc(existing: Any) -> None:
-    """Validate known fields of an existing routes document without rejecting unknown keys."""
+    """Validate an existing routes document against developer_routes.load_route_config rules."""
     if (
         type(existing) is not dict
+        or set(existing) - {"roles", "remote_test_timeout"} != {"schema_version", "routes"}
         or type(existing.get("schema_version")) is not int
         or existing["schema_version"] != 1
         or type(existing.get("routes")) is not dict
@@ -497,7 +498,9 @@ def _validate_existing_routes_doc(existing: Any) -> None:
     ):
         raise _route_config_invalid()
     routes = existing["routes"]
-    if "agy" not in routes or type(routes["agy"]) is not dict:
+    if "agy" not in routes or set(routes) - {"agy", "claude", "gw-agent", "opencode"}:
+        raise _route_config_invalid()
+    if type(routes["agy"]) is not dict:
         raise _route_config_invalid()
     for route_name in ("claude", "gw-agent", "opencode"):
         if route_name in routes and type(routes[route_name]) is not dict:
@@ -507,11 +510,12 @@ def _validate_existing_routes_doc(existing: Any) -> None:
             raise _route_config_invalid()
 
     agy = routes["agy"]
+    expected_agy = {"executable", "default_model", "default_effort", "denied_dirs", "state_dirs"}
     if (
-        not {"executable", "default_model", "default_effort", "denied_dirs", "state_dirs"}
-        <= set(agy)
+        set(agy) - ROUTE_LIMIT_KEYS - {"allowed_models"} != expected_agy
         or agy["executable"] != "agy"
         or not developer_routes._agy_model_ok(agy["default_model"])
+        or type(agy["default_effort"]) is not str
         or agy["default_effort"] not in ("minimal", "low", "medium", "high")
         or type(agy["denied_dirs"]) is not list
         or agy["denied_dirs"] != [".gemini"]
@@ -524,9 +528,15 @@ def _validate_existing_routes_doc(existing: Any) -> None:
 
     if "claude" in routes:
         claude = routes["claude"]
+        expected_claude = {
+            "executable",
+            "default_model",
+            "default_effort",
+            "denied_dirs",
+            "state_dirs",
+        }
         if (
-            not {"executable", "default_model", "default_effort", "denied_dirs", "state_dirs"}
-            <= set(claude)
+            set(claude) - ROUTE_LIMIT_KEYS - {"allowed_models"} != expected_claude
             or claude["executable"] != "claude"
             or not developer_routes._developer_model_ok(claude["default_model"])
             or type(claude["default_effort"]) is not str
@@ -554,7 +564,7 @@ def _validate_existing_routes_doc(existing: Any) -> None:
             "budgets",
         }
         if (
-            not expected_gw <= set(gw)
+            set(gw) - ROUTE_LIMIT_KEYS != expected_gw
             or type(gw["package_path"]) is not str
             or not (
                 gw["package_path"].startswith("/") or gw["package_path"].startswith("~/")
@@ -564,11 +574,16 @@ def _validate_existing_routes_doc(existing: Any) -> None:
                 r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", gw["default_model"]
             )
             is None
+            or type(gw["default_effort"]) is not str
             or gw["default_effort"] not in ("minimal", "low", "medium", "high")
             or type(gw["profile_name"]) is not str
             or not gw["profile_name"]
             or type(gw["profile"]) is not dict
             or "auth_env" not in gw["profile"]
+            or (
+                gw["profile"].get("auth_env") is not None
+                and type(gw["profile"].get("auth_env")) is not str
+            )
             or gw["profile"].get("auth_env") not in (None, "GW_AGENT_API_KEY")
             or gw["profile"].get("model") != gw["default_model"]
             or type(gw["allowed_data_classes"]) is not list
@@ -592,7 +607,8 @@ def _validate_existing_routes_doc(existing: Any) -> None:
     if "opencode" in routes:
         opencode = routes["opencode"]
         if (
-            not {"executable", "default_model", "default_effort"} <= set(opencode)
+            set(opencode) - ROUTE_LIMIT_KEYS - {"allowed_models"}
+            != {"executable", "default_model", "default_effort"}
             or opencode["executable"] != "opencode"
             or not developer_routes._opencode_model_ok(opencode["default_model"])
             or type(opencode["default_effort"]) is not str
