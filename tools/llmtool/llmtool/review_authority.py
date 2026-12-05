@@ -362,6 +362,15 @@ def verify_worker_executable(reg, deadline):
     if time.monotonic() >= deadline: reject('REVIEW_TIMEOUT')
 
 
+def forbidden_review_sessions(expect):
+    """Sessions the Reviewer job may not resume: every session the context names.
+
+    Every agent session and every author session of the issuer context, taken
+    only from the context; no fixed session identifier is added (#2793).
+    """
+    return tuple(a.session_id for a in (*expect.agents,*expect.authored_by))
+
+
 class ProductionReviewIssuer(HostIssuer):
     def __init__(self,pin,clock,observer,context):
         if type(pin) is not HostPin or type(context) is not ReviewContext:
@@ -585,9 +594,7 @@ class ProductionReviewerLauncher:
         # Keep pending ownership reachable even when provider raises/BaseException.
         self.pending_job=None
         try:
-            forbidden=tuple(a.session_id for a in (*self.authority.issuer.context.expect.agents,
-                *self.authority.issuer.context.expect.authored_by)) + (
-                '081de22e-d514-4288-9d1f-48f488979271',)
+            forbidden=forbidden_review_sessions(self.authority.issuer.context.expect)
             prompt=provider._prompt(ReviewPacket(packet).messages())
             if time.monotonic() >= deadline: reject('REVIEW_TIMEOUT')
             result=provider._invoke_review_job(reg.reviewer_executable,
