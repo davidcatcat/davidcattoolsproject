@@ -9079,8 +9079,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         remote_result.get('result') in ('ADMISSION_DENIED', 'UNKNOWN')):
                     ack_context['failed'] = True
                 result = {'task_id': task_id, 'executor_task': executor_task,
-                          'head': d6['result_head'],
-                          'backend': selfdev_test_backend.backend_label(backend)}
+                          'head': d6['result_head']}
                 try:
                     fresh_record = store.get(task_id)
                 except Exception:
@@ -9088,6 +9087,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 summary = _remote_test_receipt_summary(fresh_record, d6['result_head'])
                 if summary is not None:
                     result['remote_test'] = summary
+                    if summary.get('result') != 'PASS':
+                        result['backend'] = selfdev_test_backend.backend_label(backend)
                     if number is not None:
                         try:
                             _post_remote_test_comment(
@@ -9097,22 +9098,24 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         except Exception:
                             ack_context['failed'] = True
                             codes.append('REMOTE_TEST_COMMENT_FAILED')
-                elif not hosted:
-                    if code in _UNREACHABLE_OUTCOME_CODES:
-                        instruction = selfdev_test_backend.switch_to_hosted_instruction()
+                else:
+                    result['backend'] = selfdev_test_backend.backend_label(backend)
+                    if not hosted:
+                        if code in _UNREACHABLE_OUTCOME_CODES:
+                            instruction = selfdev_test_backend.switch_to_hosted_instruction()
+                            result['instruction'] = instruction
+                            review_unknown_next = instruction
+                        elif code == 'REMOTE_BUSY':
+                            busy_count = _remote_test_busy_count(fresh_record, d6)
+                            if busy_count >= setting['ec2_busy_limit']:
+                                step = 'STOPPED'
+                                codes, result, review_unknown_next = _remote_test_busy_stop_result(
+                                    task_id, number, d6['result_head'],
+                                    busy_count, setting['ec2_busy_limit'])
+                    elif code in _HOSTED_UNAVAILABLE_OUTCOME_CODES:
+                        instruction = selfdev_test_backend.switch_to_ec2_instruction()
                         result['instruction'] = instruction
                         review_unknown_next = instruction
-                    elif code == 'REMOTE_BUSY':
-                        busy_count = _remote_test_busy_count(fresh_record, d6)
-                        if busy_count >= setting['ec2_busy_limit']:
-                            step = 'STOPPED'
-                            codes, result, review_unknown_next = _remote_test_busy_stop_result(
-                                task_id, number, d6['result_head'],
-                                busy_count, setting['ec2_busy_limit'])
-                elif code in _HOSTED_UNAVAILABLE_OUTCOME_CODES:
-                    instruction = selfdev_test_backend.switch_to_ec2_instruction()
-                    result['instruction'] = instruction
-                    review_unknown_next = instruction
             except Exception as exc:
                 ack_context['failed'] = True
                 codes.append(_refusal(exc, 'remote_test_code'))

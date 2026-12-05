@@ -408,7 +408,23 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
             self.assertEqual(res_busy['codes'], [task_advance.REMOTE_TEST_BUSY_LIMIT])
             self.assertEqual(res_busy['result']['backend'], 'EC2')
 
-            # EC2 PASS run names EC2.
+            # EC2 FAIL run names EC2.
+            store_ec2_fail = _FakeStore(_base_record())
+
+            def fake_ec2_fail(args, *, store):
+                store.append_remote_test_receipt(
+                    args.task_id,
+                    _receipt('FAIL', sha=args.sha, failure_excerpt='AssertionError'),
+                )
+                return {'result': 'FAIL', 'code': 1}
+
+            with patch.object(task_submission_cli, 'run_task_remote_test',
+                              side_effect=fake_ec2_fail):
+                res_ec2_fail = _run_advance(store_ec2_fail, config_path=ec2_cfg)
+            self.assertEqual(res_ec2_fail['step'], 'RUN_REMOTE_TEST')
+            self.assertEqual(res_ec2_fail['result']['backend'], 'EC2')
+
+            # EC2 PASS run keeps the existing result shape without adding 'backend'.
             store_ec2_pass = _FakeStore(_base_record())
 
             def fake_ec2_pass(args, *, store):
@@ -422,7 +438,7 @@ class SelfdevHostedUnavailable3560Tests(unittest.TestCase):
                               side_effect=fake_ec2_pass):
                 res_ec2_pass = _run_advance(store_ec2_pass, config_path=ec2_cfg)
             self.assertEqual(res_ec2_pass['step'], 'RUN_REMOTE_TEST')
-            self.assertEqual(res_ec2_pass['result']['backend'], 'EC2')
+            self.assertNotIn('backend', res_ec2_pass['result'])
 
 
 if __name__ == '__main__':
