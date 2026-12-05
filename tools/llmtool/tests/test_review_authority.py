@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -78,7 +79,7 @@ class FixtureLauncher(a.ProductionReviewerLauncher):
 
 
 class Harness:
-    def __init__(self,*,cap=2,provider_layout=1,model=REVIEW_MODEL):
+    def __init__(self,*,cap=2,provider_layout=1,model=REVIEW_MODEL,sessions=None):
         self.tmp=tempfile.TemporaryDirectory(prefix='b1-authority-',dir=str(Path(tempfile.gettempdir()).resolve()))
         self.root=Path(self.tmp.name)
         self.author=self.root/'author';self.common=self.root/'common/.git'
@@ -89,6 +90,10 @@ class Harness:
         self.ready,self.final,expect,events=fixture()
         dev=replace(expect.agents[0],root=str(self.author),common_dir=str(self.common),branch='feat/writer-a')
         rev=replace(expect.agents[1],root=str(self.reviewer),common_dir=str(self.common),branch='review/host-a')
+        if sessions is not None:
+            # Runtime-shaped (UUID) context sessions for tests that make the
+            # fake Reviewer reply as a session the context names.
+            dev=replace(dev,session_id=sessions[0]);rev=replace(rev,session_id=sessions[1])
         self.expect=replace(expect,agents=(dev,rev),authored_by=(dev,))
         self.events=tuple(replace(e,agent=dev,handoff=replace(e.handoff,from_agent=dev,to_agent=rev) if e.handoff else None)
                           for e in events)
@@ -421,7 +426,11 @@ class WorkerRoleTests(unittest.TestCase):
 
 class WorkerHarness(Harness):
     def __init__(self, *, mode='success', timeout=2, model=REVIEW_MODEL):
-        super().__init__(model=model)
+        # 'spoof': the fake Reviewer replies as the context's own Reviewer
+        # session (#2793: no fixed session identifier), so the context needs
+        # runtime-shaped session values for the reply to reach the forbidden check.
+        super().__init__(model=model,
+            sessions=(str(uuid.uuid4()),str(uuid.uuid4())) if mode=='spoof' else None)
         # Same accepted synthetic fixture authority; new role/runtime policy is
         # independently host-pinned, never a model/CLI flag or old Session grant.
         self.argv_file=self.hostdir/'argv.json'
@@ -457,7 +466,7 @@ if mode == 'silent-descendant':
 print(json.dumps(dict(type='result',subtype='success',is_error=False,
  session_id=SESSION,result=json.dumps(out),usage=dict(input_tokens=12,output_tokens=8))))
 """).replace('DESCENDANT_SCRIPT',repr(descendant_script)).replace('DESCENDANT_READY',repr(str(self.descendant_ready))).replace('INTERPRETER',sys.executable).replace('mode=MODE','mode='+repr(mode)).replace('session_id=SESSION',
- 'session_id='+repr('081de22e-d514-4288-9d1f-48f488979271' if mode=='spoof' else 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'))
+ 'session_id='+repr(self.expect.agents[1].session_id if mode=='spoof' else 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'))
         script=script.replace('v=json.loads', 'open('+repr(str(self.argv_file))+',"w").write(json.dumps(sys.argv[1:]))\nv=json.loads')
         self.exe.write_text(script)
         runtime_reg=replace(a.load_host_registration(self.pin),reviewer_role='llmtool-worker/claude-cli',
@@ -483,6 +492,50 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,
     def binding(self,**changes):
         changes.setdefault('reviewer_role',self.policy.reviewer_role)
         return super().binding(**changes)
+
+
+class ForbiddenReviewSessionTests(unittest.TestCase):
+    """#2793: the Reviewer job may not resume any session the context names."""
+    def harness(self,**changes):
+        h=WorkerHarness(**changes);self.addCleanup(h.close);return h
+
+    def test_every_agent_and_author_session_of_a_multi_agent_context_is_forbidden(self):
+        from llmtool.providers.claude_cli import decode_review_envelope
+        from llmtool.task_lifecycle import Role
+        h=Harness();self.addCleanup(h.close)
+        dev,rev=h.expect.agents
+        new=lambda base,name:replace(base,agent_id=name,session_id=str(uuid.uuid4()))
+        devs=(new(dev,'writer-a'),new(dev,'writer-b'))
+        revs=(new(rev,'reviewer-a'),new(rev,'reviewer-b'))
+        # One author also listed as an agent, one author only in authored_by.
+        extra_author=new(dev,'writer-c')
+        expect=replace(h.expect,agents=(*devs,*revs),authored_by=(devs[0],extra_author))
+        self.assertEqual({x.role for x in expect.agents},{Role.DEVELOPER,Role.REVIEWER})
+        named=[x.session_id for x in (*expect.agents,*expect.authored_by)]
+        forbidden=a.forbidden_review_sessions(expect)
+        self.assertEqual(sorted(forbidden),sorted(named))
+        self.assertEqual(len(set(named)),5)
+        for session in sorted(set(named)):
+            with self.subTest(session=session):
+                self.assertIn(session,forbidden)
+                reply=json.dumps(dict(type='result',subtype='success',is_error=False,
+                    session_id=session,result='{}'))
+                with self.assertRaises(LLMToolError) as caught:
+                    decode_review_envelope(reply,forbidden_sessions=forbidden)
+                self.assertEqual(caught.exception.review_code,'REVIEW_WORKER_ENVELOPE_INVALID')
+
+    def test_worker_launch_passes_exactly_the_context_sessions(self):
+        from llmtool.providers.claude_cli import ClaudeCLIProvider
+        h=self.harness()
+        seen=[]
+        original=ClaudeCLIProvider._invoke_review_job
+        def capture(provider,*args,**kwargs):
+            seen.append(kwargs['forbidden_sessions']);return original(provider,*args,**kwargs)
+        with patch.object(ClaudeCLIProvider,'_invoke_review_job',capture):
+            result=h.run()
+        self.assertEqual(result['code'],'REVIEW_FAKE_APPROVED',result)
+        expected=tuple(x.session_id for x in (*h.expect.agents,*h.expect.authored_by))
+        self.assertEqual(seen,[expected])
 
 
 class WorkerJobIntegrationTests(unittest.TestCase):

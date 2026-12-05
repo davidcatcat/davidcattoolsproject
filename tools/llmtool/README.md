@@ -3217,10 +3217,10 @@ llmtool task review-wait --request ABS_REQUEST --request-sha256 FULL_SHA256 \
   --output ABS_NEW_REPORT --json
 ```
 
-This task-scoped local DATA protocol binds the original Codex author Session
-`01a12f8c-6a46-71c2-a7b3-3e6211ec2e9c` in its fixed Codex root and original
-Claude Independent Reviewer `081de22e-d514-4288-9d1f-48f488979271` in canonical.
-These fixed pins cannot be replaced by a response's claimed role or a new model
+This task-scoped local DATA protocol binds the Developer author Session that
+the task context names (one of the EXPECT authors) in its fixed Codex root and
+the Independent Reviewer agent that the task context names, in canonical.
+These pins cannot be replaced by a response's claimed role or a new model
 process. Caller and environment identities remain cooperative claims, not Host
 authentication. The original Reviewer must separately attest actual receipt/use
 and source review in its signed-in GitHub review. Do not synthesize its real
