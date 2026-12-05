@@ -26,13 +26,16 @@ the repository's verified AI gh reader. Any read doubt skips the Task and is
 counted. Nothing is ever written to GitHub, Git or a D6. A dry run (the
 default) writes nothing at all.
 
-#3589: an execute run that reaches the read cap records where the next run
-should start in an owner-private sidecar file beside the Task records. That
-cursor is not Task state and no record field carries it. A missing, unreadable
-or malformed cursor is a fresh start, so consecutive runs together visit every
-candidate Task while one run stays inside the read cap.
+#3589: an execute run that stops before the end records the first Task it could
+not finish in an owner-private sidecar file beside the Task records. That cursor
+is not Task state and no record field carries it. The next run starts at that
+Task, so consecutive runs together visit every candidate Task while one run
+stays inside the read cap. Each PM session keeps its own cursor file, so another
+session's run never overwrites or clears it. A missing, unreadable or malformed
+cursor is a fresh start.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -267,19 +270,26 @@ def _replaced(record, pr, index, reader):
     return _valid_number(issue) and reader.issue(issue) == 'CLOSED'
 
 
-def _progress_path(store):
-    """The sidecar cursor path beside the Task records, or None without a root."""
+def _progress_path(store, pm_session):
+    """This PM session's sidecar cursor path, or None without a root or session.
+
+    The session ID is hashed so the file name is safe whatever the ID contains.
+    One file per session keeps another session's run from clearing the cursor.
+    """
     root = getattr(store, 'root', None)
-    return None if root is None else os.path.join(str(root), PROGRESS_FILE)
+    if root is None or type(pm_session) is not str:
+        return None
+    digest = hashlib.sha256(pm_session.encode('utf-8')).hexdigest()[:32]
+    return os.path.join(str(root), f'{PROGRESS_FILE}-{digest}')
 
 
 def _load_progress(store, pm_session):
     """The Task ID to start at, or None for a fresh start.
 
-    A missing, unreadable, malformed, oversized or other-session cursor is a
-    fresh start. No read error escapes the command.
+    A missing, unreadable, malformed, oversized or mismatched-session cursor is
+    a fresh start. No read error escapes the command.
     """
-    path = _progress_path(store)
+    path = _progress_path(store, pm_session)
     if path is None:
         return None
     try:
@@ -315,7 +325,7 @@ def _save_progress(store, pm_session, start_task_id):
     A write or clear failure is ignored: the command still finishes, and the
     next run simply starts from the beginning.
     """
-    path = _progress_path(store)
+    path = _progress_path(store, pm_session)
     if path is None:
         return
     if start_task_id is None:
@@ -354,12 +364,16 @@ def _save_progress(store, pm_session, start_task_id):
 
 
 def _ordered_task_ids(index, start):
-    """All Task IDs in visiting order, rotating to start just after the cursor."""
+    """All Task IDs in visiting order, rotating to start at the cursor.
+
+    The cursor is the first Task the previous run could not finish, so it is
+    visited first; this lets consecutive runs reach every Task behind the cap.
+    """
     task_ids = sorted(index.records)
     if start is None:
         return task_ids
-    return [task_id for task_id in task_ids if task_id > start] + [
-        task_id for task_id in task_ids if task_id <= start]
+    return [task_id for task_id in task_ids if task_id >= start] + [
+        task_id for task_id in task_ids if task_id < start]
 
 
 def _select(index, pm_session, reader, limit, start=None):
