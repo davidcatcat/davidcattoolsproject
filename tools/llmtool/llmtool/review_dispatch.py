@@ -91,7 +91,12 @@ _PRE_START_DISPATCH_CODES = frozenset((
     'REVIEW_PROMPT_EXECUTOR_HEAD_MISMATCH', 'REVIEW_PROMPT_BINDING_MISSING'))
 _QUOTA_OR_USAGE_LIMIT_RE = re.compile(
     r'(?:\b(?:rate[ -]?limit|usage[ -]?limit|quota|too many requests|'
-    r'resource[_ -]?exhausted)\b|(?:status|code|http|error)\s*[:=]?\s*429\b)',
+    r'resource[_ -]?exhausted)\b|(?:status|code|http|error)\s*[:=]?\s*429\b|'
+    # #3572: the Claude account's 5-hour usage-limit refusal, for example
+    # "You've hit your 5-hour limit" or "5-hour limit reached; resets at 18:00".
+    r'\b(?:5|five)[ _-]?hour(?:ly)?\b[^\n]{0,80}\b(?:limit|usage|reset)|'
+    r'\b(?:hit|reached|exceeded)\s+your\s+(?:5[ _-]?hour\s+)?'
+    r'(?:usage\s+)?limit\b|\blimit\b[^\n]{0,80}\bresets?\b)',
     re.IGNORECASE)
 _LOGIN_REFUSAL_RE = re.compile(
     r'(?:\b(?:not logged in|(?:please|run)\s+/?log ?in|log ?in required|'
