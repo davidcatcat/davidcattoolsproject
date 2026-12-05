@@ -5159,6 +5159,86 @@ def _named_next_review_dispatch(record, claim):
     return {'version': next_version}
 
 
+# #3572: a usage-limit UNKNOWN review claim waits while the Reviewer's
+# availability record blocks it, then continues through the normal review path.
+WAITING_REVIEW_QUOTA = 'WAITING_REVIEW_QUOTA'
+
+
+def _usage_limit_claim_reviewer(record, claim):
+    """Return the Reviewer key a usage-limit UNKNOWN claim belongs to, or None.
+
+    The key is proved from the claim's stored reviewer, its verdict text or
+    account mode, or its Reviewer D6 registration, in that order. A claim that
+    names none falls back to the Claude Reviewer, whose quota observation is the
+    one part (i) records (#3407).
+    """
+    reviewer = claim.get('reviewer') if type(claim) is dict else None
+    if reviewer in review_dispatch._FORMAL_REVIEWERS:
+        return reviewer
+    reviewer = review_dispatch._claim_reviewer_key(claim)
+    if reviewer in review_dispatch._FORMAL_REVIEWERS:
+        return reviewer
+    reviewer = _review_claim_reviewer(record, claim)
+    if reviewer in review_dispatch._FORMAL_REVIEWERS:
+        return reviewer
+    account_mode = claim.get('account_mode') if type(claim) is dict else None
+    if account_mode == 'CODEX_CLI':
+        return 'codex-reviewer'
+    if account_mode in ('EXPLICIT_CLAUDE_CONFIG_DIR', 'DEFAULT_SECOND_ACCOUNT'):
+        return 'claude-reviewer'
+    return ('claude-reviewer'
+            if type(claim) is dict and
+            claim.get('unknown_reason') == 'QUOTA_OR_USAGE_LIMIT' else None)
+
+
+def _usage_limit_redispatch(store, record, claim):
+    """Wait for, or allow, the next review after a usage-limit UNKNOWN claim.
+
+    None keeps the existing REVIEW_OUTCOME_UNKNOWN step: the claim is not an
+    UNKNOWN usage-limit claim, its Reviewer cannot be established, or another
+    attempt on its head may still be live. Otherwise the result names the wait
+    while the Reviewer availability record blocks, or the next free review
+    version once it no longer blocks. Nothing is written here.
+    """
+    if (type(claim) is not dict or claim.get('state') != 'UNKNOWN' or
+            claim.get('unknown_reason') != 'QUOTA_OR_USAGE_LIMIT' or
+            claim.get('review_kind') == 'security' or
+            'failure_reason' in claim or 'bind_failure_reason' in claim):
+        return None
+    reviewer = _usage_limit_claim_reviewer(record, claim)
+    if reviewer is None:
+        return None
+    named = _named_next_review_dispatch(record, claim)
+    if named is None or named.get('range_stop'):
+        return None
+    try:
+        blocked = review_dispatch.worker_availability.fresh_quota_fail(store, reviewer)
+    except Exception:
+        return None
+    if not blocked:
+        return {'dispatch': True, 'version': named['version']}
+    reset_at = None
+    try:
+        entry = store.get_worker_observations()[reviewer]['quota']
+        fresh_until = entry.get('fresh_until') if type(entry) is dict else None
+        if type(fresh_until) is str and fresh_until:
+            reset_at = fresh_until
+    except Exception:
+        pass
+    result = {
+        'reviewer': reviewer,
+        'reviewer_task': claim.get('reviewer_task'),
+        'pr': claim.get('pr'),
+        'head_sha': claim.get('head_sha'),
+        'after_version': claim.get('version'),
+        'version': named['version'],
+        'reason': 'QUOTA_OR_USAGE_LIMIT',
+    }
+    if reset_at is not None:
+        result['reset_at'] = reset_at
+    return {'dispatch': False, 'result': result}
+
+
 # #3270: a COMPLETED formal claim whose own stored result can never be recorded.
 COMPLETED_REVIEW_RESULT_UNRECORDABLE = 'COMPLETED_REVIEW_RESULT_UNRECORDABLE'
 # The step drive already returns on (its codes rule); see _stop_for_unrecordable.
@@ -8653,6 +8733,20 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # still runs before any Reviewer is dispatched. A head with a Reviewer
         # claim decides identically with docs_only, so those steps are unchanged.
         step = decide(record, d6, pr, related, docs_only=True)
+    if (step == 'REVIEW_OUTCOME_UNKNOWN' and type(number) is int and
+            type(d6.get('result_head')) is str):
+        # #3572: a usage-limit UNKNOWN claim waits out the recorded Reviewer
+        # block, then starts its next review version on the same head through
+        # the ordinary dispatch path below (so every existing gate still runs).
+        usage_limit = _usage_limit_redispatch(
+            store, record, _head_review_claim(record, number, d6['result_head']))
+        if usage_limit is not None:
+            if usage_limit.get('dispatch'):
+                step = 'DISPATCH_REVIEW'
+            else:
+                step = WAITING_REVIEW_QUOTA
+                codes = [WAITING_REVIEW_QUOTA, 'QUOTA_OR_USAGE_LIMIT']
+                result = usage_limit['result']
     # A crash after GitHub creates the PR can leave the Task without its binding.
     # Only an exact-head open PR recovered from this D6 branch may fill it.
     if (not plan and recovered_pr and step not in ('PUBLISH', 'DEVELOPER_ATTENTION') and
