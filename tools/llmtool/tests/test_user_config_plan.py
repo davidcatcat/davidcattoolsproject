@@ -557,7 +557,15 @@ class ExistingFileTest(PlanTestBase):
         self.assertRefused('TRUST_FILE_NOT_PRIVATE')
 
     def test_directory_with_wrong_permissions_is_refused(self):
+        # The safe reader requires the configuration directory itself to be
+        # an owner-only 0700 directory (private_tail=1).
         self.config_dir.chmod(0o755)
+        self.assertRefused('TRUST_DIRECTORY_NOT_PRIVATE')
+
+    def test_writable_ancestor_directory_is_refused(self):
+        # An ancestor above the configuration directory must not be group
+        # or world writable.
+        self.config_dir.parent.chmod(0o775)
         self.assertRefused('TRUST_ANCESTOR_INVALID')
 
     def test_malformed_routes_are_refused(self):
