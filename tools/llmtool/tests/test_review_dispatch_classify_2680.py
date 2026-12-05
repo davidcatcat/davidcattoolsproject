@@ -180,12 +180,19 @@ class ReplaysBoundVerdictTests(unittest.TestCase):
                 version = claim['version']
                 self.assertFalse(self.replays([self.stored(claim)], version=version))
 
-    def test_unknown_version_or_word_does_not_replay(self):
+    def test_unknown_version_does_not_replay(self):
         self.assertFalse(self.replays([self.stored(_formal(version=True))]))
         self.assertFalse(self.replays([self.stored(_formal(version=0))], version=0))
+
+    def test_recognised_claim_replays_whatever_its_bound_word(self):
+        # As before #2680: the reader makes no word decision; any bound
+        # review_result of a recognised claim counts. The replayed word is
+        # classified later by _review_return.
         for word in ('MAYBE', 'pass', 'RULING', None):
             with self.subTest(word=word):
-                self.assertFalse(self.replays([self.stored(_formal(), word)]))
+                self.assertTrue(self.replays([self.stored(_formal(), word)]))
+        self.assertTrue(self.replays([dict(_formal(), review_result={})]))
+        self.assertFalse(self.replays([dict(_formal(), review_result=None)]))
 
     def test_unknown_claim_is_skipped_by_itself(self):
         good = self.stored(_formal())
