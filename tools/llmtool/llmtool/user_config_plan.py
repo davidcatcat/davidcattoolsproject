@@ -439,6 +439,8 @@ def _plan_worker_policy(config_dir, input_config):
         worker_dispatch._parse_policy(current_bytes, patterns)
     except (ValueError, UnicodeError, TypeError, RecursionError):
         raise UserConfigPlanError(WORKER_POLICY_INVALID) from None
+    except Exception:
+        raise _config_invalid() from None
 
     digest = hashlib.sha256(current_bytes).hexdigest()
     return PlannedFile(
@@ -457,7 +459,10 @@ def _plan_developer_routes(config_dir, input_config):
     override = input_config["developer_routes"]
     current_bytes = _read_existing_file(config_dir, DEVELOPER_ROUTES_FILENAME)
     if current_bytes is None:
-        _validate_route_config(override)
+        try:
+            _validate_route_config(override)
+        except Exception:
+            raise _config_invalid() from None
         planned_bytes = _serialize_json(override)
         return PlannedFile(
             name=DEVELOPER_ROUTES_FILENAME,
@@ -474,10 +479,20 @@ def _plan_developer_routes(config_dir, input_config):
         current_doc = _parse_strict_json(current_bytes, ROUTE_CONFIG_INVALID)
     except UserConfigPlanError:
         raise RouteError(ROUTE_CONFIG_INVALID) from None
-    _validate_route_config(current_doc)
+    try:
+        _validate_route_config(current_doc)
+    except RouteError:
+        raise
+    except Exception:
+        raise _config_invalid() from None
 
     planned_doc = _merge_route_dicts(current_doc, override)
-    _validate_route_config(planned_doc)
+    try:
+        _validate_route_config(planned_doc)
+    except RouteError:
+        raise
+    except Exception:
+        raise _config_invalid() from None
     changed_fields = _diff_fields(current_doc, planned_doc)
     current_sha256 = hashlib.sha256(current_bytes).hexdigest()
     if not changed_fields:

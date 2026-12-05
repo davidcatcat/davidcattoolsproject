@@ -933,6 +933,22 @@ class UserConfigPlanTests(unittest.TestCase):
             fn(doc)
             return (json.dumps(doc) + "\n").encode("utf-8")
 
+        def mutate_gw_multiplier(fn):
+            doc = base_doc()
+            gw = doc["developer_routes"]["routes"]["gw-agent"]
+            gw["profile"]["context_cap_tokens"] = 32768
+            gw["profile"]["max_output_tokens"] = 4096
+            gw["budgets"] = {
+                "max_turns": 10,
+                "max_input_tokens_multiplier": 2,
+                "max_output_tokens_multiplier": 1,
+                "max_wall_seconds": 10800,
+                "max_tool_result_bytes": 4096,
+                "max_sent_bytes": 65536,
+            }
+            fn(doc)
+            return (json.dumps(doc) + "\n").encode("utf-8")
+
         cases = [
             # Top-level keys
             ("repository missing", mutate(lambda d: d.pop("repository"))),
@@ -971,9 +987,28 @@ class UserConfigPlanTests(unittest.TestCase):
             ("routes wrong type", mutate(lambda d: d["developer_routes"].__setitem__("routes", []))),
             ("roles null", mutate(lambda d: d["developer_routes"].__setitem__("roles", None))),
             ("roles wrong type", mutate(lambda d: d["developer_routes"].__setitem__("roles", []))),
-            ("roles.codex-reviewer.timeout null", mutate(lambda d: d["developer_routes"]["roles"]["codex-reviewer"].__setitem__("timeout", None))),
-            ("roles.codex-reviewer.timeout wrong type", mutate(lambda d: d["developer_routes"]["roles"]["codex-reviewer"].__setitem__("timeout", "60"))),
-            ("roles.codex-reviewer.timeout bool", mutate(lambda d: d["developer_routes"]["roles"]["codex-reviewer"].__setitem__("timeout", True))),
+            *(
+                row
+                for role, wrong_model in (
+                    ("codex-reviewer", "claude-sonnet-4-5"),
+                    ("claude-reviewer", "gpt-5.4"),
+                    ("agy-reviewer", "gpt-5.4"),
+                    ("codex-debug", "claude-sonnet-4-5"),
+                    ("claude-debug", "gpt-5.4"),
+                )
+                for row in (
+                    (f"roles.{role} missing", mutate(lambda d, r=role: d["developer_routes"]["roles"].pop(r))),
+                    (f"roles.{role} null", mutate(lambda d, r=role: d["developer_routes"]["roles"].__setitem__(r, None))),
+                    (f"roles.{role} wrong type", mutate(lambda d, r=role: d["developer_routes"]["roles"].__setitem__(r, []))),
+                    (f"roles.{role}.default_model null", mutate(lambda d, r=role: d["developer_routes"]["roles"][r].__setitem__("default_model", None))),
+                    (f"roles.{role}.default_model wrong type", mutate(lambda d, r=role, m=wrong_model: d["developer_routes"]["roles"][r].__setitem__("default_model", m))),
+                    (f"roles.{role}.allowed_models null", mutate(lambda d, r=role: d["developer_routes"]["roles"][r].__setitem__("allowed_models", None))),
+                    (f"roles.{role}.allowed_models wrong type", mutate(lambda d, r=role: d["developer_routes"]["roles"][r].__setitem__("allowed_models", "bad"))),
+                    (f"roles.{role}.timeout null", mutate(lambda d, r=role: d["developer_routes"]["roles"][r].__setitem__("timeout", None))),
+                    (f"roles.{role}.timeout wrong type", mutate(lambda d, r=role: d["developer_routes"]["roles"][r].__setitem__("timeout", "60"))),
+                    (f"roles.{role}.timeout bool", mutate(lambda d, r=role: d["developer_routes"]["roles"][r].__setitem__("timeout", True))),
+                )
+            ),
             # routes.agy keys
             ("routes.agy missing", mutate(lambda d: d["developer_routes"]["routes"].pop("agy"))),
             ("routes.agy null", mutate(lambda d: d["developer_routes"]["routes"].__setitem__("agy", None))),
@@ -993,6 +1028,9 @@ class UserConfigPlanTests(unittest.TestCase):
             ("agy.state_dirs missing", mutate(lambda d: d["developer_routes"]["routes"]["agy"].pop("state_dirs"))),
             ("agy.state_dirs null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("state_dirs", None))),
             ("agy.state_dirs wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("state_dirs", []))),
+            ("agy.state_dirs.policy missing", mutate(lambda d: d["developer_routes"]["routes"]["agy"]["state_dirs"].pop("policy"))),
+            ("agy.state_dirs.policy null", mutate(lambda d: d["developer_routes"]["routes"]["agy"]["state_dirs"].__setitem__("policy", None))),
+            ("agy.state_dirs.policy wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"]["state_dirs"].__setitem__("policy", 1))),
             ("agy.allowed_models null", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("allowed_models", None))),
             ("agy.allowed_models wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("allowed_models", "gemini-2.5-pro"))),
             # Route limit keys (including bool in place of number)
@@ -1018,19 +1056,72 @@ class UserConfigPlanTests(unittest.TestCase):
             ("agy.max_source_total_bytes wrong type", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_source_total_bytes", "8192"))),
             ("agy.max_source_total_bytes bool", mutate(lambda d: d["developer_routes"]["routes"]["agy"].__setitem__("max_source_total_bytes", True))),
             # routes.claude, routes.opencode, routes.gw-agent
+            ("routes.claude null", mutate(lambda d: d["developer_routes"]["routes"].__setitem__("claude", None))),
+            ("routes.claude wrong type", mutate(lambda d: d["developer_routes"]["routes"].__setitem__("claude", []))),
             ("claude.executable missing", mutate(lambda d: d["developer_routes"]["routes"]["claude"].pop("executable"))),
             ("claude.executable null", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("executable", None))),
             ("claude.executable wrong type", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("executable", 1))),
+            ("claude.default_model missing", mutate(lambda d: d["developer_routes"]["routes"]["claude"].pop("default_model"))),
+            ("claude.default_model null", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("default_model", None))),
+            ("claude.default_model wrong type", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("default_model", 1))),
+            ("claude.default_effort missing", mutate(lambda d: d["developer_routes"]["routes"]["claude"].pop("default_effort"))),
+            ("claude.default_effort null", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("default_effort", None))),
+            ("claude.default_effort wrong type", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("default_effort", 1))),
+            ("claude.denied_dirs missing", mutate(lambda d: d["developer_routes"]["routes"]["claude"].pop("denied_dirs"))),
+            ("claude.denied_dirs null", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("denied_dirs", None))),
+            ("claude.denied_dirs wrong type", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("denied_dirs", ".claude"))),
+            ("claude.state_dirs missing", mutate(lambda d: d["developer_routes"]["routes"]["claude"].pop("state_dirs"))),
+            ("claude.state_dirs null", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("state_dirs", None))),
+            ("claude.state_dirs wrong type", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("state_dirs", []))),
+            ("claude.state_dirs.policy missing", mutate(lambda d: d["developer_routes"]["routes"]["claude"]["state_dirs"].pop("policy"))),
+            ("claude.state_dirs.policy null", mutate(lambda d: d["developer_routes"]["routes"]["claude"]["state_dirs"].__setitem__("policy", None))),
+            ("claude.state_dirs.policy wrong type", mutate(lambda d: d["developer_routes"]["routes"]["claude"]["state_dirs"].__setitem__("policy", 1))),
+            ("claude.allowed_models null", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("allowed_models", None))),
+            ("claude.allowed_models wrong type", mutate(lambda d: d["developer_routes"]["routes"]["claude"].__setitem__("allowed_models", "claude-sonnet-4-5"))),
+            ("routes.opencode null", mutate(lambda d: d["developer_routes"]["routes"].__setitem__("opencode", None))),
+            ("routes.opencode wrong type", mutate(lambda d: d["developer_routes"]["routes"].__setitem__("opencode", []))),
             ("opencode.executable missing", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].pop("executable"))),
             ("opencode.executable null", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].__setitem__("executable", None))),
             ("opencode.executable wrong type", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].__setitem__("executable", 1))),
+            ("opencode.default_model missing", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].pop("default_model"))),
+            ("opencode.default_model null", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].__setitem__("default_model", None))),
+            ("opencode.default_model wrong type", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].__setitem__("default_model", 1))),
+            ("opencode.default_effort missing", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].pop("default_effort"))),
+            ("opencode.default_effort null", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].__setitem__("default_effort", None))),
+            ("opencode.default_effort wrong type", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].__setitem__("default_effort", 1))),
+            ("opencode.allowed_models null", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].__setitem__("allowed_models", None))),
+            ("opencode.allowed_models wrong type", mutate(lambda d: d["developer_routes"]["routes"]["opencode"].__setitem__("allowed_models", "openai/gpt-5"))),
+            ("routes.gw-agent null", mutate(lambda d: d["developer_routes"]["routes"].__setitem__("gw-agent", None))),
+            ("routes.gw-agent wrong type", mutate(lambda d: d["developer_routes"]["routes"].__setitem__("gw-agent", []))),
             ("gw-agent.package_path missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].pop("package_path"))),
             ("gw-agent.package_path null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("package_path", None))),
             ("gw-agent.package_path wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("package_path", 1))),
+            ("gw-agent.default_model missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].pop("default_model"))),
+            ("gw-agent.default_model null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("default_model", None))),
+            ("gw-agent.default_model wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("default_model", 1))),
+            ("gw-agent.allowed_models missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].pop("allowed_models"))),
+            ("gw-agent.allowed_models null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("allowed_models", None))),
+            ("gw-agent.allowed_models wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("allowed_models", "qwen-2.5-coder-32b"))),
+            ("gw-agent.default_effort missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].pop("default_effort"))),
+            ("gw-agent.default_effort null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("default_effort", None))),
+            ("gw-agent.default_effort wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("default_effort", 1))),
             ("gw-agent.profile_name missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].pop("profile_name"))),
+            ("gw-agent.profile_name null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("profile_name", None))),
+            ("gw-agent.profile_name wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("profile_name", 1))),
             ("gw-agent.profile missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].pop("profile"))),
+            ("gw-agent.profile null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("profile", None))),
+            ("gw-agent.profile wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("profile", []))),
             ("gw-agent.profile.auth_env missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].pop("auth_env"))),
+            ("gw-agent.profile.auth_env wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].__setitem__("auth_env", 123))),
             ("gw-agent.profile.model missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].pop("model"))),
+            ("gw-agent.profile.model null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].__setitem__("model", None))),
+            ("gw-agent.profile.model wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].__setitem__("model", 1))),
+            ("gw-agent.authorization_ref missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].pop("authorization_ref"))),
+            ("gw-agent.authorization_ref null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("authorization_ref", None))),
+            ("gw-agent.authorization_ref wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("authorization_ref", 1))),
+            ("gw-agent.allowed_data_classes missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].pop("allowed_data_classes"))),
+            ("gw-agent.allowed_data_classes null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("allowed_data_classes", None))),
+            ("gw-agent.allowed_data_classes wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("allowed_data_classes", "public"))),
             ("gw-agent.budgets missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].pop("budgets"))),
             ("gw-agent.budgets null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("budgets", None))),
             ("gw-agent.budgets wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"].__setitem__("budgets", []))),
@@ -1038,11 +1129,42 @@ class UserConfigPlanTests(unittest.TestCase):
             ("gw-agent.budgets.max_turns null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_turns", None))),
             ("gw-agent.budgets.max_turns wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_turns", "10"))),
             ("gw-agent.budgets.max_turns bool", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_turns", True))),
+            ("gw-agent.budgets.max_input_tokens missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].pop("max_input_tokens"))),
+            ("gw-agent.budgets.max_input_tokens null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_input_tokens", None))),
+            ("gw-agent.budgets.max_input_tokens wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_input_tokens", "10000"))),
             ("gw-agent.budgets.max_input_tokens bool", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_input_tokens", True))),
+            ("gw-agent.budgets.max_output_tokens missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].pop("max_output_tokens"))),
+            ("gw-agent.budgets.max_output_tokens null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_output_tokens", None))),
+            ("gw-agent.budgets.max_output_tokens wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_output_tokens", "2000"))),
             ("gw-agent.budgets.max_output_tokens bool", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_output_tokens", True))),
+            ("gw-agent.budgets.max_wall_seconds missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].pop("max_wall_seconds"))),
+            ("gw-agent.budgets.max_wall_seconds null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_wall_seconds", None))),
+            ("gw-agent.budgets.max_wall_seconds wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_wall_seconds", "10800"))),
             ("gw-agent.budgets.max_wall_seconds bool", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_wall_seconds", True))),
+            ("gw-agent.budgets.max_tool_result_bytes missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].pop("max_tool_result_bytes"))),
+            ("gw-agent.budgets.max_tool_result_bytes null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_tool_result_bytes", None))),
+            ("gw-agent.budgets.max_tool_result_bytes wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_tool_result_bytes", "4096"))),
             ("gw-agent.budgets.max_tool_result_bytes bool", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_tool_result_bytes", True))),
+            ("gw-agent.budgets.max_sent_bytes missing", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].pop("max_sent_bytes"))),
+            ("gw-agent.budgets.max_sent_bytes null", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_sent_bytes", None))),
+            ("gw-agent.budgets.max_sent_bytes wrong type", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_sent_bytes", "65536"))),
             ("gw-agent.budgets.max_sent_bytes bool", mutate(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_sent_bytes", True))),
+            ("gw-agent.budgets.max_input_tokens_multiplier missing", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].pop("max_input_tokens_multiplier"))),
+            ("gw-agent.budgets.max_input_tokens_multiplier null", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_input_tokens_multiplier", None))),
+            ("gw-agent.budgets.max_input_tokens_multiplier wrong type", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_input_tokens_multiplier", "2"))),
+            ("gw-agent.budgets.max_input_tokens_multiplier bool", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_input_tokens_multiplier", True))),
+            ("gw-agent.budgets.max_output_tokens_multiplier missing", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].pop("max_output_tokens_multiplier"))),
+            ("gw-agent.budgets.max_output_tokens_multiplier null", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_output_tokens_multiplier", None))),
+            ("gw-agent.budgets.max_output_tokens_multiplier wrong type", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_output_tokens_multiplier", "1"))),
+            ("gw-agent.budgets.max_output_tokens_multiplier bool", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["budgets"].__setitem__("max_output_tokens_multiplier", True))),
+            ("gw-agent.profile.context_cap_tokens missing", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].pop("context_cap_tokens"))),
+            ("gw-agent.profile.context_cap_tokens null", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].__setitem__("context_cap_tokens", None))),
+            ("gw-agent.profile.context_cap_tokens wrong type", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].__setitem__("context_cap_tokens", "32768"))),
+            ("gw-agent.profile.context_cap_tokens bool", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].__setitem__("context_cap_tokens", True))),
+            ("gw-agent.profile.max_output_tokens missing", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].pop("max_output_tokens"))),
+            ("gw-agent.profile.max_output_tokens null", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].__setitem__("max_output_tokens", None))),
+            ("gw-agent.profile.max_output_tokens wrong type", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].__setitem__("max_output_tokens", "4096"))),
+            ("gw-agent.profile.max_output_tokens bool", mutate_gw_multiplier(lambda d: d["developer_routes"]["routes"]["gw-agent"]["profile"].__setitem__("max_output_tokens", True))),
             # Raw byte bounds & JSON decoding
             ("too deep", b"[" * 4000 + b"0" + b"]" * 4000),
             ("too large", b" " * (trust.MAX_TRUST_BYTES + 1)),
@@ -1104,6 +1226,34 @@ class UserConfigPlanTests(unittest.TestCase):
                         )
                 self.assertEqual(raised.exception.code, PLAN_CONFIG_INVALID)
                 self.assertEqual(_snapshot(self.home), before)
+
+        cfg_dir = self._ensure_config_dir()
+        self._write_private_json(
+            cfg_dir / WORKER_POLICY_FILENAME,
+            policy_template.build_all_paused_policy(_repository(), EVIDENCE_REF),
+        )
+        real_parse_policy = worker_dispatch._parse_policy
+        parse_calls = 0
+
+        def fail_second_parse_policy(raw, patterns=None):
+            nonlocal parse_calls
+            parse_calls += 1
+            if parse_calls >= 2:
+                raise RuntimeError("unexpected helper failure")
+            return real_parse_policy(raw, patterns)
+
+        with self.subTest(helper="worker_dispatch._parse_policy[existing]"):
+            before = _snapshot(self.home)
+            with mock.patch.object(
+                worker_dispatch, "_parse_policy", side_effect=fail_second_parse_policy
+            ):
+                with self.assertRaises(UserConfigPlanError) as raised:
+                    build_user_config_plan(
+                        str(self.config_path), env={}, home=str(self.home)
+                    )
+            self.assertEqual(parse_calls, 2)
+            self.assertEqual(raised.exception.code, PLAN_CONFIG_INVALID)
+            self.assertEqual(_snapshot(self.home), before)
 
 
 if __name__ == "__main__":
