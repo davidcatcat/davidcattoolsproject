@@ -34,12 +34,17 @@ Order: the confirmed digest is compared first, without any I/O.  Then the
 configuration directory is checked by the reader walk, which opens
 directories only and never ``registry.json``, so a home inside a repository
 is refused before the lock module could create ``registry.lock`` there.  Then
-the lock is taken and the registry is read for the first time; the checks are repeated (the repeated plan's digest binds its own
-registry read); the registry is read again and must equal the first read
+the lock is taken and the registry is read for the first time; the checks are
+repeated (the repeated plan's digest binds its own registry read), and the
+trust bytes are serialized at once from the rebuilt document and compared
+with the confirmed one, so a later change to either document dict cannot
+reach the disk; the registry is read again and must equal the first read
 under the lock, so a change during a later check is refused; the new
-registry is built and the size and ``projects/`` directory checks run.  Every
-refusal up to here happens before any file is written (the existing lock
-module may create the empty ``registry.lock`` itself).  Writes follow: ``projects/`` when absent, the
+registry is built and the size and ``projects/`` directory checks run; the
+registry is read a last time, right before the first write, so a change made
+by the entry listing is refused too.  Every refusal up to here happens
+before any file is written (the existing lock module may create the empty
+``registry.lock`` itself).  Writes follow: ``projects/`` when absent, the
 project directory, the trust file, then the registry replacement, which is
 the single commit point.  An interruption before it leaves ``registry.json``
 byte-identical and at most an unreferenced project directory (an orphan),
@@ -222,8 +227,14 @@ def _commit_locked(plan, confirmed_digest, config_path, home, create_directory,
     # plan module raises the first refusal with its own code.
     again = project_register_plan.build_register_plan(
         key, config_path, home=home, **plan_seams)
+    # Immutable snapshot: the trust bytes are serialized from the rebuilt,
+    # validated document at once, before any further caller code (a seam)
+    # runs, and must equal the serialization of the confirmed document.  The
+    # written file and the digest ``update_registry`` records both come from
+    # these bytes, so a later change to either dict cannot reach the disk.
+    trust_raw = trust_file_bytes(again.document)
     if (again.plan_digest != confirmed_digest or
-            again.document != plan.document):
+            trust_raw != trust_file_bytes(plan.document)):
         _refuse(TRUST_CHANGED_DURING_RUN)
 
     _, registry_path, _, trust_path = registry_paths(home, key)
@@ -241,7 +252,6 @@ def _commit_locked(plan, confirmed_digest, config_path, home, create_directory,
         list_entries = project_register_plan._list_project_entries
     entry_names = tuple(list_entries(home))
 
-    trust_raw = trust_file_bytes(plan.document)
     new_registry = update_registry(registry, key, trust_raw, entry_names)
     registry_raw = _registry_bytes(new_registry)
     limit = project_files_read.MAX_FILE_BYTES
@@ -249,13 +259,22 @@ def _commit_locked(plan, confirmed_digest, config_path, home, create_directory,
         _refuse(project_listing.TRUST_TOO_LARGE)
     projects_exist = _check_projects_directory(projects_directory)
 
+    # Final state check before the first write: no caller code runs between
+    # this read and the writes below, so a registry changed by the entry
+    # listing (or anything after the second read) is refused before any file
+    # is written.
+    if _registry_state(home)[1] != registry_sha256:
+        _refuse(TRUST_CHANGED_DURING_RUN)
+
     # Writes (design 2.3): directory exclusively, trust file first.
     if not projects_exist:
         create_directory(projects_directory)
     create_directory(project_directory)
     write_file(trust_path, trust_raw)
 
-    # The registry must still be the one the repeated checks read.
+    # Defence in depth against a writer that ignores the lock: the registry
+    # must still be the one the repeated checks read.  A refusal here leaves
+    # at most an orphan project directory (design 2.3), never a commit.
     if _registry_state(home)[1] != registry_sha256:
         _refuse(TRUST_CHANGED_DURING_RUN)
     # Single commit point.

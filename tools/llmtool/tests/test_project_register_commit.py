@@ -20,7 +20,11 @@ import unittest
 from unittest import mock
 
 import test_project_register_plan as fixture
-from llmtool import project_atomic_write, project_files_read
+from llmtool import (
+    project_atomic_write,
+    project_files_read,
+    project_register_plan,
+)
 from llmtool.project_register_commit import (
     RegisterCommitError,
     commit_register_plan,
@@ -115,6 +119,27 @@ class CommitBase(fixture.RegisterPlanBase):
         patcher.start()
         self.addCleanup(patcher.stop)
         return observed
+
+    def spy_rebuilt_plans(self):
+        """Record each plan the commit rebuilds, once it has been returned.
+
+        The spy calls the real ``build_register_plan`` with the real
+        arguments and returns its result unchanged; a seam can use the list to
+        act only on its invocations after the repeated plan.
+        """
+        built = []
+        real = project_register_plan.build_register_plan
+
+        def spy(*args, **kwargs):
+            result = real(*args, **kwargs)
+            built.append(result)
+            return result
+
+        patcher = mock.patch.object(project_register_plan,
+                                    "build_register_plan", spy)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return built
 
     def assert_refused(self, code, call):
         error = self.assert_refused_code(call)
@@ -478,6 +503,35 @@ class RegistryChangedTests(CommitBase):
             list(json.loads(self.registry_bytes())["projects"]), ["another"])
         self.assert_lock_free()
 
+    def test_a_registry_changed_by_the_entry_listing_is_refused_unwritten(self):
+        # The commit lists ``projects/`` after the repeated plan and after its
+        # second registry read.  A listing that changes the registry on that
+        # post-plan invocation must be refused before any file is written.
+        self.register_other()
+        plan = self.build()
+        self.prepare_lock()
+        built = self.spy_rebuilt_plans()
+        changed = []
+
+        def changing_listing(home):
+            names = project_register_plan._list_project_entries(home)
+            if built and not changed:
+                self.register_project("another", 98, "example/another",
+                                      str(self.home / "another"))
+                changed.append(fixture._snapshot(self.home))
+            return names
+
+        self.assert_refused(
+            "TRUST_CHANGED_DURING_RUN",
+            lambda: self.commit(plan, list_project_entries=changing_listing))
+
+        self.assertEqual(len(built), 1)
+        self.assertEqual(len(changed), 1)
+        self.assertEqual(fixture._snapshot(self.home), changed[0])
+        self.assertFalse((self.root / "projects/demo").exists())
+        self.assertNotIn("demo", json.loads(self.registry_bytes())["projects"])
+        self.assert_lock_free()
+
     def test_a_registry_changed_before_the_commit_point_is_not_replaced(self):
         # A writer that ignores the lock replaces the registry after the
         # repeated checks; the commit point sees it and refuses.
@@ -497,6 +551,57 @@ class RegistryChangedTests(CommitBase):
             "TRUST_CHANGED_DURING_RUN",
             lambda: self.commit(plan, write_file=write_then_tamper))
         self.assertEqual(registry.read_bytes(), tampered)
+        self.assert_lock_free()
+
+
+class DocumentSnapshotTests(CommitBase):
+    """The written trust file is the repeated, validated, confirmed content."""
+
+    def test_a_document_changed_after_the_comparison_is_not_written(self):
+        # The entry listing runs after the rebuilt plan was compared with the
+        # confirmed one; on that invocation it alters both document dicts.
+        self.register_other()
+        plan = self.build()
+        planned = _planned_trust_bytes(plan)
+        self.prepare_lock()
+        built = self.spy_rebuilt_plans()
+        mutated = []
+
+        def mutating_listing(home):
+            names = project_register_plan._list_project_entries(home)
+            if built and not mutated:
+                for document in (plan.document, built[0].document):
+                    document["target_branch"] = "synthetic-unconfirmed"
+                    document["synthetic_extra"] = "unvalidated"
+                mutated.append(True)
+            return names
+
+        result = self.commit(plan, list_project_entries=mutating_listing)
+
+        self.assertEqual(mutated, [True])
+        written = (self.root / "projects/demo/trust.json").read_bytes()
+        self.assertEqual(written, planned)
+        digest = hashlib.sha256(planned).hexdigest()
+        self.assertEqual(result.trust_sha256, digest)
+        self.assertEqual(
+            json.loads(self.registry_bytes())["projects"]["demo"],
+            {"trust_sha256": digest})
+        self.assertNotIn(b"synthetic-unconfirmed", written)
+        self.assertNotIn(b"synthetic_extra", written)
+        self.assert_lock_free()
+
+    def test_a_document_changed_before_the_commit_is_refused(self):
+        self.register_other()
+        plan = self.build()
+        self.prepare_lock()
+        plan.document["target_branch"] = "synthetic-unconfirmed"
+        before = fixture._snapshot(self.home)
+
+        self.assert_refused("TRUST_CHANGED_DURING_RUN",
+                            lambda: self.commit(plan))
+
+        self.assertEqual(fixture._snapshot(self.home), before)
+        self.assertFalse((self.root / "projects/demo").exists())
         self.assert_lock_free()
 
 
