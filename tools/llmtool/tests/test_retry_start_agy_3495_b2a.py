@@ -36,6 +36,8 @@ from llmtool.developer_routes import RouteError
 from llmtool.errors import LLMToolError
 from llmtool.task_store import TaskStoreConflict
 
+import review_trust_fixture
+
 
 def _sha1(text):
     return hashlib.sha1(text.encode('utf-8')).hexdigest()
@@ -250,6 +252,14 @@ def rca_entry(report):
     return {'family': FAMILY, 'status': 'RCA_CONFIRMED', 'examined_sha': HEAD,
             'report': report, 'report_sha256': _sha256(report),
             'recorded_at': '2026-12-06T01:30:00Z'}
+
+
+def setUpModule():
+    review_trust_fixture.start_module()
+
+
+def tearDownModule():
+    review_trust_fixture.stop_module()
 
 
 class AgyRetryStartTests(unittest.TestCase):
