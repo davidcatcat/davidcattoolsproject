@@ -269,6 +269,8 @@ MIGRATED = frozenset((
     # dispute_arbiter
     ('dispute_arbiter', 'collect_claude_ruling'),
     # repair_policy
+    # repair_policy_lineage (#2680: review_fail_count)
+    ('repair_policy_lineage', 'review_fail_count'),
     # review_dispatch
     ('review_dispatch', '_match_posted'),
     ('review_dispatch', '_replays_bound_verdict'),
@@ -307,8 +309,9 @@ MIGRATED = frozenset((
 # stored verdict and no claim's kind. Each is also in EXCEPTIONS with a row in
 # section 12 of the inventory. start_failure._matches and
 # repair_packet_shape_ok read the version key of a repair packet.
-# repair_policy_lineage.review_fail_count stays in the baseline after the #2793
-# split: it reads the heads map its callers build (that map's own words).
+# repair_policy_lineage.review_fail_count is migrated (MIGRATED above): it
+# classifies the heads map its callers build and a claim sequence through
+# review_classify.
 # An addition here needs an Advisor ruling recorded on Issue #2680.
 RECLASSIFIED = frozenset((
     ('start_failure', '_matches'),
@@ -1202,8 +1205,8 @@ class RepositoryGuardTests(unittest.TestCase):
     def test_reclassified_readers_are_the_ruled_three(self):
         # Advisor ruling on Issue #2680: exactly these two merge-time
         # readers read another vocabulary. Any other member fails.
-        # repair_policy_lineage.review_fail_count moved with #2793 and stays
-        # on the baseline, not in this reclassified set.
+        # repair_policy_lineage.review_fail_count moved with #2793; it is
+        # migrated, not in this reclassified set.
         self.assertEqual(
             RECLASSIFIED,
             frozenset((('start_failure', '_matches'),
