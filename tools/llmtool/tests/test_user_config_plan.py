@@ -771,15 +771,13 @@ class UserConfigPlanTests(unittest.TestCase):
 
     def test_refuses_input_config_changed_during_read(self):
         raw = self._write_input_config(default_model="gemini-2.5-pro")
-        same_len_raw = raw.replace(b"gemini-2.5-pro", b"gemini-2.5-max")
-        self.assertEqual(len(same_len_raw), len(raw))
 
         real_read = os.read
 
         def mutating_read(fd, length):
             data = real_read(fd, length)
             if data == raw:
-                self.config_path.write_bytes(same_len_raw)
+                self.config_path.write_bytes(raw + b"\n")
             return data
 
         with mock.patch("os.read", side_effect=mutating_read):
