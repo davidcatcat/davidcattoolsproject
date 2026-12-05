@@ -124,9 +124,9 @@
     board: { f: 4, x: 470, y: 6, w: 540, h: 50, t: "阻塞公告板", bg: "#ffd9d9", tag: "#d64545", qa: [150, 6, 380, 38, 95], cap: "" },
     inbox: { f: 3, x: 160, y: 12, w: 200, h: 200, t: "收件區", bg: "#e3d3b3", tag: "#c08a2b", qa: [10, 38, 180, 76, 88], cap: "GitHub 開著、還沒建任務的 Issue" },
     pm: { f: 3, x: 370, y: 12, w: 290, h: 200, t: "PM 派工台", bg: "#ffc48c", tag: "#f2643c", qa: [110, 40, 172, 98, 86], cap: "已建任務、等派工的單" },
-    consult: { f: 3, x: 670, y: 12, w: 300, h: 200, t: "會診室", bg: "#b7c3ff", tag: "#5b61d6", cap: "拆單、PM 決定：白板還沒有這間的資料", empty: true },
-    advisor: { f: 3, x: 980, y: 12, w: 230, h: 200, t: "顧問室", bg: "#8fdcc9", tag: "#2a9d8f", cap: "獨立開發線：白板還沒有這間的資料", empty: true },
-    owner: { f: 3, x: 1220, y: 12, w: 212, h: 200, t: "Owner 信箱", bg: "#ff9f9f", tag: "#e0466e", qa: [82, 40, 124, 118, 124], cap: "等你決定的事：在 PM 對話回覆" },
+    consult: { f: 3, x: 670, y: 12, w: 300, h: 200, t: "會診室", bg: "#b7c3ff", tag: "#5b61d6", qa: [160, 44, 132, 96, 132], cap: "已拆單的主單，等子單結束" },
+    advisor: { f: 3, x: 980, y: 12, w: 230, h: 200, t: "顧問室", bg: "#8fdcc9", tag: "#2a9d8f", qa: [84, 40, 140, 40, 70], cap: "獨立開發線開著的 PR（owner/ 分支）" },
+    owner: { f: 3, x: 1220, y: 12, w: 212, h: 200, t: "Owner 信箱", bg: "#ff9f9f", tag: "#e0466e", qa: [82, 40, 124, 118, 124], cap: "★ 等你決定（PM 對話回覆）✉ 通知" },
     dev: { f: 2, x: 160, y: 272, w: 540, h: 206, t: "開發區", bg: "#a6d6ff", tag: "#2f8fe0", qa: [10, 172, 520, 18, 104], cap: "" },
     rest: { f: 2, x: 710, y: 272, w: 278, h: 206, t: "休息區", bg: "#cfee9c", tag: "#2f9e58", cap: "沒有程序在跑的開發 AI" },
     test: { f: 2, x: 998, y: 272, w: 300, h: 206, t: "測試機房", bg: "#c5cede", tag: "#169e8e", qa: [10, 156, 282, 20, 94], cap: "EC2 測試和 GitHub CI" },
@@ -177,7 +177,7 @@
   // A figure or machine that can be clicked: the key says whose facts to show.
   function ask(node, key) { node.setAttribute("data-info", key); return node; }
 
-  var belts = {}, lamps = {}, car, ibelt, truck, puff, shipBig, wall = {}, MACH, REV, DESKS = [], pmFig, pmLab, docFig, docLab;
+  var belts = {}, lamps = {}, car, ibelt, truck, puff, shipBig, wall = {}, MACH, REV, DESKS = [], pmFig, pmLab, docFig, docLab, advFig;
   var BEDS = [[R.clinic.x + 18, R.clinic.y + 118], [R.clinic.x + 184, R.clinic.y + 118]];
   var winN = 0;
   function win(room, dx, w) {
@@ -274,6 +274,8 @@
     // the Debug doctor: a nurse hat and a magnifier; busy only while a Debug is open
     docFig = figure("#ffffff", "Debug 醫生", true); ask(docFig, "dbg"); place(docFig, R.clinic.x + 110, R.clinic.y + 62);
     docLab = lab("Debug 醫生", R.clinic.x + 134, R.clinic.y + 104);
+    advFig = figure("#58c7b3", "顧問（獨立開發線）"); ask(advFig, "adv"); place(advFig, R.advisor.x + 22, R.advisor.y + 64);
+    lab("顧問", R.advisor.x + 46, R.advisor.y + 134);
     pmFig = figure("#f7a07a", "PM"); ask(pmFig, "pm"); place(pmFig, R.pm.x + 26, R.pm.y + 54);
     pmLab = lab("PM", R.pm.x + 50, R.pm.y + 124);
     stage = el("div", "stage", null, bldg);
@@ -385,8 +387,15 @@
   // ---- what the board says, sorted into the rooms --------------------------
   var COLROOM = { issues: "inbox", queued: "pm", developing: "dev", testing: "test", reviewing: "review",
     repairing: "repair", merging: "ship" };
+  // Work that is not a board card: a split ROOT, an Owner notice, a PR of the independent line.
+  var XMARK = { consult: "✂ ", notice: "✉ ", advisor: "" };
+  var XCOLOR = { consult: "#5b61d6", notice: "#e0466e", advisor: "#2a9d8f" };
+  function stripeOf(c) {
+    return c.ask ? "#d64545" : c.x ? XCOLOR[c.x.room] || OTHER : c.kind === "issue" ? OTHER : routeColor(c.route);
+  }
   function label(c) {
     if (c.ask) return "★ " + c.ask.ref;
+    if (c.x) return (XMARK[c.x.room] || "") + c.x.ref;
     if (c.kind === "issue") return "#" + c.issue;
     if (c.pr) return "PR #" + c.pr;
     if (c.issue) return "#" + c.issue;
@@ -397,7 +406,10 @@
   // get a fixed spot next to it. The rest wait in the room's queue area.
   function sortInto(d) {
     var m = { rooms: {}, at: {}, spot: {}, blocked: [], external: [], ec2: 0, ciRunning: {}, linuxRunning: 0, macRunning: 0,
-      devs: DESKS.map(function () { return { dev: [], fix: [] }; }), rev: {}, asksKnown: !BoardCheck.unavailable(d.asks) };
+      devs: DESKS.map(function () { return { dev: [], fix: [] }; }), rev: {}, asksKnown: !BoardCheck.unavailable(d.asks),
+      consult: d.consult || [], notices: d.notices || [], advisorKnown: !BoardCheck.unavailable(d.advisor),
+      advisor: (d.advisor || []).filter(function (x) { return x.state === "OPEN"; }),
+      shipped: (d.advisor || []).filter(function (x) { return x.state !== "OPEN"; }) };
     Object.keys(R).forEach(function (k) { m.rooms[k] = []; });
     d.cards.forEach(function (c) {
       var room;
@@ -476,11 +488,11 @@
     if (n._k === key) return;
     n._k = key; n.textContent = "";
     var bar = el("span", "v-stripe");
-    bar.style.background = c.ask ? "#d64545" : c.kind === "issue" ? OTHER : routeColor(c.route);
+    bar.style.background = stripeOf(c);
     n.appendChild(bar);
-    n.appendChild(el("span", "v-n", mini && !c.ask ? "#" + (c.pr || c.issue || c.short) : label(c)));
+    n.appendChild(el("span", "v-n", mini && !c.ask && !c.x ? "#" + (c.pr || c.issue || c.short) : label(c)));
     function chip(text, color) { var s = el("span", "v-c", text); s.style.background = color; n.appendChild(s); }
-    if (!mini) {
+    if (!mini && !c.x) {
       if (c.repairs) chip("修" + c.repairs, CH.fix);
       if (c.debugs) chip("D" + c.debugs + (c.rca ? "✓" : ""), CH.dbg);
       if (c.ready) chip("PASS", CH.ok);
@@ -534,7 +546,7 @@
       p._k = sigk; p.textContent = "";
       list.slice(show).forEach(function (t) {
         var b = el("button", "", label(t.c)); b.type = "button"; b.setAttribute("data-id", t.id);
-        b.style.borderLeftColor = t.c.ask ? "#d64545" : t.c.kind === "issue" ? OTHER : routeColor(t.c.route);
+        b.style.borderLeftColor = stripeOf(t.c);
         p.appendChild(b);
       });
     }
@@ -693,6 +705,12 @@
       next.push(t);
     }
     if (m.asksKnown) d.asks.slice().reverse().forEach(function (a) { take("ask:" + a.ref, { ask: a, title: a.title }, "owner"); });
+    function extra(list, room) {
+      list.slice().reverse().forEach(function (x) { take("x:" + x.room + ":" + x.id, { x: x, title: x.title }, room); });
+    }
+    extra(m.notices, "owner"); extra(m.consult, "consult"); extra(m.advisor, "advisor");
+    // a PR of the independent line that merged goes straight to the truck, if the page saw it open
+    extra(m.shipped, "truck");
     d.cards.forEach(function (c) { take(c.id, c, m.at[c.id]); });
     Object.keys(tickets).forEach(function (id) {
       if (seen[id]) return;
@@ -750,7 +768,11 @@
     setMood(docFig, rooms.clinic.length > 0, !rooms.clinic.length, rooms.clinic.length ? "focus" : "sleep");
     docLab.textContent = "Debug 醫生" + (rooms.clinic.length ? " " + Object.keys(by).join("、") : "");
     var asks = m.asksKnown ? d.asks.length : 0;
-    R.owner.cnt.textContent = m.asksKnown ? "等你 " + (asks + rooms.owner.length) : "等你 " + BoardCheck.shown(d.asks);
+    R.owner.cnt.textContent = (m.asksKnown ? "等你 " + (asks + rooms.owner.length) : "等你 " + BoardCheck.shown(d.asks)) +
+      (m.notices.length ? "・通知 " + m.notices.length : "");
+    R.consult.cnt.textContent = "已拆單 " + m.consult.length;
+    R.advisor.cnt.textContent = m.advisorKnown ? "開著 " + m.advisor.length : BoardCheck.shown(d.advisor);
+    setMood(advFig, m.advisor.length > 0, !m.advisor.length, m.advisor.length ? "focus" : "sleep");
     R.board.cnt.textContent = String(rooms.board.length);
     R.board.el.classList.toggle("clear", !rooms.board.length);
     R.owner.el.classList.toggle("alarm", asks + rooms.owner.length > 0);
@@ -840,6 +862,7 @@
     var id = node.getAttribute("data-id"), t = tickets[id];
     if (!t || !data) return;
     if (t.c.ask) { showAsk(t.c.ask, node); return; }
+    if (t.c.x) { showExtra(t, node); return; }
     var c = t.c;
     tip.textContent = "";
     tip.appendChild(el("b", "", label(c) + (c.issue && c.pr ? "（Issue #" + c.issue + "）" : "")));
@@ -859,6 +882,20 @@
       (c.events || []).slice(-3).forEach(function (e, i) { row(i ? "" : "最近紀錄", e.text); });
     }
     tip.appendChild(el("div", "hint", "完整紀錄在「任務白板」頁點同一張卡"));
+    tipAt(node);
+  }
+  var XHEAD = { consult: "✂ 已拆單的主單", notice: "✉ 通知：這張單沒有成功結束", advisor: "獨立開發線的 PR" };
+  var XHINT = { consult: "子單各有自己的卡片；全部結束後主單才收尾", notice: "只是通知，不用你回覆；細節問 PM",
+    advisor: "獨立開發線自己開發、測試、審查、合併，不經過測試機房和審查區" };
+  function showExtra(t, node) {
+    var x = t.c.x;
+    tip.textContent = "";
+    tip.appendChild(el("b", "", (XHEAD[x.room] || "") + "　" + x.ref));
+    tip.appendChild(el("p", "", x.title || ""));
+    row("位置", whereOf(t));
+    row("狀態", x.text);
+    row(x.state === "OPEN" ? "已開" : "距今", typeof x.since === "number" ? dur(Math.max(0, data.now - x.since)) : "UNKNOWN");
+    tip.appendChild(el("div", "hint", XHINT[x.room] || ""));
     tipAt(node);
   }
   function debugSay(c) {
@@ -917,6 +954,11 @@
       var v = m.rev[arg] || { list: [], now: [] };
       head("審查員 " + arg, v.now.length ? "正在審 " + v.now.map(label).join("、") : v.list.length ? "桌上有單子，沒有審查在跑" : "桌上沒有單子");
       many("桌上", v.list.map(line), "沒有");
+    } else if (kind === "adv") {
+      head("顧問（獨立開發線）", !m.advisorKnown ? "讀不到 GitHub，不知道有沒有開著的 PR" :
+        m.advisor.length ? "有 " + m.advisor.length + " 個 PR 開著" : "沒有開著的 PR");
+      many("開著的 PR", m.advisor.map(function (x) { return x.ref + "　" + (x.title || ""); }), m.advisorKnown ? "沒有" : "UNKNOWN");
+      row("說明", "只看得到 owner/ 分支的 PR；還沒開 PR 的工作白板看不到");
     } else if (kind === "dbg") {
       var sick = m.rooms.clinic;
       head("Debug 醫生", sick.length ? "有 " + sick.length + " 張單的 AI Debug 開著，結果還沒記錄" : "沒有開著的 AI Debug");
