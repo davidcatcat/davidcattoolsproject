@@ -6077,13 +6077,13 @@ def _pinned_test_modules_for_repo(root, base, head, *, profile=_PROFILE_UNSET):
     batch = {'tried': False}
 
     def load_head_tests():
-        # One git process reads every test file of the head.  One process per
+        # One git process reads every Python file of the head.  One process per
         # file took longer than the whole deadline on a large repository, so
         # every Task that changed a production definition stopped here.  Any
         # doubt about the batch answer leaves the per-file read in charge.
         batch['tried'] = True
         paths = [path for path in list_files(head)
-                 if '\n' not in path and is_test_path(path)]
+                 if '\n' not in path and path.endswith('.py')]
         remaining = deadline - time.monotonic()
         if not paths or remaining <= 0:
             return
@@ -6113,7 +6113,7 @@ def _pinned_test_modules_for_repo(root, base, head, *, profile=_PROFILE_UNSET):
             head_tests.update(loaded)
 
     def read(revision, path):
-        if revision == head and not batch['tried'] and is_test_path(path):
+        if revision == head and not batch['tried'] and path.endswith('.py'):
             try:
                 load_head_tests()
             except Exception:
