@@ -388,7 +388,7 @@ def _claim_for(task, *, executor_task, pr_number, version, kind='formal'):
     the shared classifier reads the same content.
     """
     claims = task.get('review_dispatch_claim')
-    if type(claims) is dict:
+    if isinstance(claims, dict):
         claims = [claims]
     if type(claims) is not list:
         _refuse('REVIEW_RESULT_CLAIM_MISSING')
@@ -504,7 +504,7 @@ def _settle_unknown_claim(store, task, claim, comments, *, head, version):
         return False
     from .review_dispatch import _now
     stored = task.get('review_dispatch_claim')
-    claims = [stored] if type(stored) is dict else stored
+    claims = [stored] if isinstance(stored, dict) else stored
     settled = dict(claim, state='DISPATCHED', updated_at=_now())
     settled.pop('unknown_reason', None)
     updated = [settled if item is claim else item for item in claims]
@@ -643,7 +643,7 @@ def _record_claude_claim_usage(store, task_id, *, executor_task, pr_number, vers
             if patch is None:
                 patch = {'usage_unknown': {'reason': reason}}
         stored = task.get('review_dispatch_claim')
-        claims = [stored] if type(stored) is dict else stored
+        claims = [stored] if isinstance(stored, dict) else stored
         updated = [dict(claim, **patch) if item is claim else item for item in claims]
         try:
             store.compare_and_update(task_id, expected={'review_dispatch_claim': stored},
@@ -786,7 +786,7 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
     ``REVIEW_KIND_UNSUPPORTED`` before the store or GitHub is read and before
     any event is written.
     """
-    if type(kind) is not str or kind != 'formal':
+    if type(kind) is not str or kind != review_classify.KIND_FORMAL:
         _refuse('REVIEW_KIND_UNSUPPORTED')
     if (type(version) is not int or not 1 <= version <= 9999 or
             type(pr_number) is not int or not 1 <= pr_number <= 9999999 or
@@ -800,24 +800,25 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
         claim, head = _claim_for(task, executor_task=executor_task,
                                  pr_number=pr_number, version=version, kind=kind)
     except LLMToolError as error:
-        # #2087: a stored purpose claim at this executor, PR and version that
-        # review_classify answers unknown for is still refused as an invalid
-        # claim rather than reported missing. The purpose refusal below is
-        # reached only for a claim _claim_for returns, so this keeps it reachable.
+        # #2087: a stored ruling claim at this executor, PR and version is still
+        # refused as an invalid claim rather than reported missing. #2680: the
+        # ruling kind and the version come from review_classify, so a claim it
+        # answers unknown for is not read as a purpose claim and stays missing.
         if getattr(error, 'review_dispatch_code', None) != 'REVIEW_RESULT_CLAIM_MISSING':
             raise
         stored = task.get('review_dispatch_claim')
-        claims = [stored] if type(stored) is dict else stored
-        purpose_claims = [
+        claims = [stored] if isinstance(stored, dict) else stored
+        ruling_claims = [
             item for item in claims
-            if type(item) is dict and 'purpose' in item and
+            if review_classify.classify_item_kind(item) == review_classify.KIND_RULING and
+            review_classify.classify_item_version(item) == version and
             item.get('executor_task') == executor_task and
-            item.get('pr') == pr_number and item.get('version') == version
+            item.get('pr') == pr_number
         ] if type(claims) is list else []
-        if len(purpose_claims) == 1:
+        if len(ruling_claims) == 1:
             _refuse('REVIEW_RESULT_CLAIM_INVALID')
         raise
-    if 'purpose' in claim:
+    if review_classify.classify_item_kind(claim) != review_classify.KIND_FORMAL:
         _refuse('REVIEW_RESULT_CLAIM_INVALID')
     if (task.get('schema_version') != 2 or
             type(task.get('run_id')) is not str or _HEX32.fullmatch(task['run_id']) is None or

@@ -14,7 +14,7 @@ PR = 17
 
 
 def _claim(version, state, **extra):
-    claim = {'pr': PR, 'head_sha': HEAD, 'state': state}
+    claim = {'pr': PR, 'head_sha': HEAD, 'state': state, 'review_kind': 'formal'}
     if version is not None:
         claim['version'] = version
     claim.update(extra)

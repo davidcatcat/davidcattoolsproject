@@ -81,11 +81,8 @@ class SizeTest(unittest.TestCase):
                          [('WRITE_FILE_TOO_LONG', 'long.py')])
 
     def test_limits_come_from_existing_configuration(self):
-        from llmtool.opencode_direct_developer import (resolved_max_source_file_bytes,
-                                                       resolved_max_source_total_bytes)
-        self.assertEqual(advice.route_size_limits('opencode'),
-                         {'read_file_bytes': resolved_max_source_file_bytes(),
-                          'read_total_bytes': resolved_max_source_total_bytes()})
+        self.assertEqual(advice.route_size_limits('opencode'), {})
+        self.assertEqual(advice.size_items('opencode', self.tmp.name, ['big.py'], []), [])
         self.assertEqual(set(advice.route_size_limits('gw-agent')), {'write_file_lines'})
         self.assertEqual(advice.route_size_limits('claude'), {})
         self.assertEqual(advice.route_size_limits('agy'), {})

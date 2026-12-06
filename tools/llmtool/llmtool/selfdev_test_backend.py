@@ -3,6 +3,12 @@
 Issue #3560 section 4, slice S1 (ruling R1): task advance reads at most one
 validated setting naming either the existing EC2 SSH backend (default when no
 setting file is present) or the existing GitHub-hosted backend.
+
+Slice S2 (ruling R5): a third backend, ``local``, runs the exact-head tests on
+the user's own machine. It is accepted only when the same setting also holds
+``"local_risk_acknowledged": true``; ``local`` without it, the acknowledgement
+with any other value, or the acknowledgement next to any other backend is the
+existing invalid-setting refusal. Nothing selects ``local`` by itself.
 """
 
 import json
@@ -16,17 +22,21 @@ __all__ = (
     'ALLOWED_KEYS',
     'BACKEND_EC2',
     'BACKEND_GITHUB_HOSTED',
+    'BACKEND_LOCAL',
     'DEFAULT_BACKEND',
     'DEFAULT_EC2_BUSY_LIMIT',
     'HOSTED_UNAVAILABLE_CODES',
     'HOSTED_UNAVAILABLE_LIMIT',
     'KNOWN_BACKENDS',
+    'LOCAL_OUTCOME_CODE_PREFIX',
+    'LOCAL_RISK_KEY',
     'MAX_CONFIG_BYTES',
     'SELFDEV_TEST_BACKEND_INVALID',
     'SelfdevTestBackendError',
     'attempt_backend',
     'default_config_path',
     'is_hosted_backend',
+    'is_local_backend',
     'read_backend',
     'read_setting',
     'switch_to_ec2_instruction',
@@ -35,10 +45,20 @@ __all__ = (
 
 BACKEND_EC2 = 'ec2'
 BACKEND_GITHUB_HOSTED = 'github-hosted'
+# #3560 slice S2 (R5): the same value as selfdev_local_check.BACKEND_LOCAL.
+BACKEND_LOCAL = 'local'
 DEFAULT_BACKEND = BACKEND_EC2
 DEFAULT_EC2_BUSY_LIMIT = 3
-KNOWN_BACKENDS = frozenset((BACKEND_EC2, BACKEND_GITHUB_HOSTED))
-ALLOWED_KEYS = frozenset(('backend', 'ec2_busy_limit'))
+KNOWN_BACKENDS = frozenset((BACKEND_EC2, BACKEND_GITHUB_HOSTED, BACKEND_LOCAL))
+# attempt_backend takes an explicit "backend" key only for these two, as in S1.
+_ATTEMPT_NAMED_BACKENDS = frozenset((BACKEND_EC2, BACKEND_GITHUB_HOSTED))
+# #3560 slice S2 (R5): the explicit acknowledgement of the local risk. Only the
+# JSON value true next to "backend": "local" is accepted.
+LOCAL_RISK_KEY = 'local_risk_acknowledged'
+ALLOWED_KEYS = frozenset(('backend', 'ec2_busy_limit', LOCAL_RISK_KEY))
+# Every outcome code of a local attempt starts with this prefix (the codes of
+# selfdev_local_check and those remote_test adds for local attempts).
+LOCAL_OUTCOME_CODE_PREFIX = 'SELFDEV_LOCAL_'
 # #3560 slice S1 (R3): hosted outcomes meaning the run could not be confirmed as
 # started or stayed pending. Like an unreachable EC2 runner, the first one is
 # rerun on the same commit and the second waits with an Owner notice.
@@ -69,6 +89,11 @@ def is_hosted_backend(backend):
     return type(backend) is str and backend == BACKEND_GITHUB_HOSTED
 
 
+def is_local_backend(backend):
+    """Return True when ``backend`` selects the user's own machine (#3560 S2)."""
+    return type(backend) is str and backend == BACKEND_LOCAL
+
+
 def switch_to_hosted_instruction(config_path=None):
     """Return the user instruction for explicitly selecting the hosted backend."""
     path = default_config_path() if config_path is None else Path(config_path)
@@ -90,18 +115,23 @@ def switch_to_ec2_instruction(config_path=None):
 def attempt_backend(attempt):
     """Name the backend that ran one recorded exact-head test attempt.
 
-    ``attempt`` is a remote-test receipt or outcome. An explicit known
-    ``backend`` value is used as is. Otherwise the attempt is GitHub-hosted only
+    ``attempt`` is a remote-test receipt or outcome. An explicit ``backend``
+    value of EC2 or GitHub-hosted is used as is; a stored attempt never
+    carries the key, so a local attempt is named only by its own marks below. Otherwise the attempt is GitHub-hosted only
     when it carries a hosted mark: a receipt ``actions`` block with a positive
     integer ``run_id`` (the same rule the PR comment uses) or an outcome code
-    starting with ``HOSTED_``. Anything else, including every attempt recorded
-    before backends were named, is reported as EC2. This only names the
-    backend; it never decides whether a receipt or outcome is valid.
+    starting with ``HOSTED_``. It is local (#3560 slice S2) when it is an
+    outcome whose code starts with ``LOCAL_OUTCOME_CODE_PREFIX``, or a receipt
+    without an ``actions`` block whose ``command_digest`` is the local command
+    digest of its own ``source_sha`` and ``modules``
+    (``remote_test.local_command_digest``). Anything else, including every
+    attempt recorded before backends were named, is reported as EC2. This only
+    names the backend; it never decides whether a receipt or outcome is valid.
     """
     if type(attempt) is not dict:
         return BACKEND_EC2
     named = attempt.get('backend')
-    if type(named) is str and named in KNOWN_BACKENDS:
+    if type(named) is str and named in _ATTEMPT_NAMED_BACKENDS:
         return named
     actions = attempt.get('actions')
     if type(actions) is dict:
@@ -111,7 +141,26 @@ def attempt_backend(attempt):
     code = attempt.get('code')
     if type(code) is str and code.startswith('HOSTED_'):
         return BACKEND_GITHUB_HOSTED
+    if type(code) is str and code.startswith(LOCAL_OUTCOME_CODE_PREFIX):
+        return BACKEND_LOCAL
+    if actions is None and _local_receipt_digest(attempt):
+        return BACKEND_LOCAL
     return BACKEND_EC2
+
+
+def _local_receipt_digest(receipt):
+    """True when the receipt's command digest is the local one for its content."""
+    digest = receipt.get('command_digest')
+    if type(digest) is not str or len(digest) != 64:
+        return False
+    try:
+        # remote_test imports this module's users; it is loaded on use only.
+        from . import remote_test
+        expected = remote_test.local_command_digest(
+            receipt.get('source_sha'), receipt.get('modules'))
+    except Exception:
+        return False
+    return expected is not None and expected == digest
 
 
 def _reject_constant(_token):
@@ -167,9 +216,11 @@ def read_setting(config_path=None):
     ``{'backend': <str>, 'ec2_busy_limit': <int >= 1>}`` using
     ``DEFAULT_BACKEND`` (EC2) when the file is absent and
     ``DEFAULT_EC2_BUSY_LIMIT`` (3) when the file is absent or omits
-    ``ec2_busy_limit``. For any other input, raises
-    :class:`SelfdevTestBackendError` with code ``SELFDEV_TEST_BACKEND_INVALID``.
-    No other exception leaves this function.
+    ``ec2_busy_limit``. ``"backend": "local"`` is accepted only together with
+    ``"local_risk_acknowledged": true`` and then adds that key, set to True, to
+    the returned dict; the key is refused with any other value or backend. For
+    any other input, raises :class:`SelfdevTestBackendError` with code
+    ``SELFDEV_TEST_BACKEND_INVALID``. No other exception leaves this function.
     """
     try:
         path = default_config_path() if config_path is None else Path(config_path)
@@ -196,6 +247,18 @@ def read_setting(config_path=None):
                 raise SelfdevTestBackendError()
         else:
             busy_limit = DEFAULT_EC2_BUSY_LIMIT
+        # #3560 slice S2 (R5): local needs the acknowledgement in this same
+        # setting, and the acknowledgement belongs to local alone.
+        if backend == BACKEND_LOCAL:
+            if doc.get(LOCAL_RISK_KEY, None) is not True:
+                raise SelfdevTestBackendError()
+            return {
+                'backend': backend,
+                'ec2_busy_limit': busy_limit,
+                LOCAL_RISK_KEY: True,
+            }
+        if LOCAL_RISK_KEY in doc:
+            raise SelfdevTestBackendError()
         return {
             'backend': backend,
             'ec2_busy_limit': busy_limit,

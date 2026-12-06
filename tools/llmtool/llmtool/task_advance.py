@@ -1916,7 +1916,7 @@ def _remote_receipt_module_candidates(receipt, excerpt_str):
 
 
 def _remote_test_failure_details(receipt, executor_task, d6_root):
-    """Build remote_test_details and extra_read_paths for an EC2/hosted FAIL receipt."""
+    """Build remote_test_details and extra_read_paths for an EC2/hosted/local FAIL receipt."""
     if type(receipt) is not dict:
         return {'check_name': 'EC2 remote-test', 'run_identity': f'executor={executor_task}',
                 'failing_tests': [], 'failing_modules': [], 'details_unavailable': True}, []
@@ -1925,13 +1925,24 @@ def _remote_test_failure_details(receipt, executor_task, d6_root):
                      if type(actions) is dict and type(actions.get('run_id')) is int and
                      not isinstance(actions.get('run_id'), bool) and actions['run_id'] > 0
                      else None)
-    check_name = (f'remote-test (GitHub-hosted run {hosted_run_id})'
-                  if hosted_run_id is not None else 'EC2 remote-test')
+    # #3560 slice S2 (R5), review F2: a local FAIL receipt names the local
+    # backend in the repair details; EC2 and hosted names are unchanged.
+    local = (hosted_run_id is None and
+             selfdev_test_backend.is_local_backend(
+                 selfdev_test_backend.attempt_backend(receipt)))
+    if hosted_run_id is not None:
+        check_name = f'remote-test (GitHub-hosted run {hosted_run_id})'
+    elif local:
+        check_name = 'local exact-head test'
+    else:
+        check_name = 'EC2 remote-test'
     digest = receipt.get('receipt_digest')
     short_digest = digest[:8] if type(digest) is str and len(digest) >= 8 else 'unknown'
     run_parts = [f'receipt={short_digest}']
     if hosted_run_id is not None:
         run_parts.append(f'run={hosted_run_id}')
+    elif local:
+        run_parts.append('backend=local')
     run_parts.append(f'executor={executor_task}')
     excerpt = receipt.get('failure_excerpt')
     excerpt_str = excerpt if type(excerpt) is str else ''
@@ -2935,7 +2946,7 @@ def _remote_test_receipt_summary(record, head):
         summary_result = ('NOT_EXECUTED'
                           if _receipt_not_executed(receipt)
                           else receipt.get('result'))
-        return {
+        summary = {
             'result': summary_result,
             'modules': receipt.get('modules'),
             'ran_total': receipt.get('ran_total'),
@@ -2943,6 +2954,13 @@ def _remote_test_receipt_summary(record, head):
             'receipt_digest': digest[:8],
             'hosted_run_id': hosted_run_id,
         }
+        # #3560 slice S2 (R5): a local receipt's summary names its backend; EC2
+        # and hosted summaries keep their keys.
+        if (hosted_run_id is None and
+                selfdev_test_backend.is_local_backend(
+                    selfdev_test_backend.attempt_backend(receipt))):
+            summary['backend'] = selfdev_test_backend.BACKEND_LOCAL
+        return summary
     return None
 
 
@@ -2952,6 +2970,9 @@ def _post_remote_test_comment(gh_runner, root, number, task_id, d6, head, summar
     prefix = (f"remote-test (GitHub-hosted run {hosted_run_id}), result="
               if hosted_run_id is not None
               else "EC2 remote-test, result=")
+    if hosted_run_id is None and summary.get('backend') == selfdev_test_backend.BACKEND_LOCAL:
+        # #3560 slice S2 (R5): a local attempt ran on the user's own machine.
+        prefix = "local exact-head test (own machine), result="
     body = ('<!-- activity: type=task actor=PM target=PR status=TRACKING -->\n'
             f"{prefix}{summary['result']}, modules={modules}, "
             f"tests run={summary['ran_total']}, seconds={summary['elapsed_s']}, "
@@ -5031,8 +5052,14 @@ def _claims(record):
 
 
 def _is_ruling_claim(claim):
-    """#2087: a ruling claim is a dict with a purpose key, whatever its value."""
-    return type(claim) is dict and 'purpose' in claim
+    """#2087, #2680: True when claim is a ruling or unknown kind per review_classify.
+
+    Only claims classified as 'formal' or 'security' are non-ruling claims
+    that a step may choose from; 'ruling' and 'unknown' stay excluded
+    (fail-closed).
+    """
+    return review_classify.classify_item_kind(claim) not in (
+        review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)
 
 
 def _non_ruling_claims(record):
@@ -5585,20 +5612,25 @@ def _names_attempt_backend(selected_backend, attempt_backend):
 
     #3560 slice S1 (R3): on the default EC2 path the result keeps the keys it
     had, so the backend is named when the GitHub-hosted backend is selected or
-    the attempt itself ran on it.
+    the attempt itself ran on it. Slice S2 (R5): the same holds for the local
+    backend.
     """
     return (selfdev_test_backend.is_hosted_backend(selected_backend) or
-            selfdev_test_backend.is_hosted_backend(attempt_backend))
+            selfdev_test_backend.is_hosted_backend(attempt_backend) or
+            selfdev_test_backend.is_local_backend(selected_backend) or
+            selfdev_test_backend.is_local_backend(attempt_backend))
 
 
 def _with_hosted_failure_backend(result, failure_receipt):
-    """Name the hosted backend on a FAIL stop result; EC2 results keep their keys.
+    """Name a non-EC2 backend on a FAIL stop result; EC2 results keep their keys.
 
     #3560 slice S1 (R3): every failure stop on a hosted FAIL receipt names the
     backend that ran the attempt, whether or not a result was already built.
+    Slice S2 (R5): a local FAIL receipt names the local backend the same way.
     """
     backend = selfdev_test_backend.attempt_backend(failure_receipt)
-    if not selfdev_test_backend.is_hosted_backend(backend):
+    if not (selfdev_test_backend.is_hosted_backend(backend) or
+            selfdev_test_backend.is_local_backend(backend)):
         return result
     if result is None:
         return {'backend': backend}
@@ -5688,9 +5720,20 @@ def _remote_test_timeout_count(record, d6):
     return count
 
 
-def _run_remote_test(store, task_id, executor_task, head, ref, pr, *, hosted=False):
-    """Run one remote test through the CLI adapter and return its emitted result."""
-    args_kwargs = dict(task_id=task_id, executor_task=executor_task, sha=head,
+def _run_remote_test(store, task_id, executor_task, head, ref, pr, *, hosted=False,
+                     local=False):
+    """Run one remote test through the CLI adapter and return its emitted result.
+
+    #3560 slice S2 (R5): a local attempt has no CLI option; it calls
+    remote_test.run_remote_test with local=True, which admits it exactly as
+    the CLI path does and runs it through selfdev_local_check only.
+    """
+    if local:
+        value = remote_test.run_remote_test(
+            task_id, executor_task=executor_task, sha=head, ref=ref, modules=[],
+            pr=pr, store=store, local=True)
+        return value if type(value) is dict else {}
+    args_kwargs =dict(task_id=task_id, executor_task=executor_task, sha=head,
                        ref=ref, module=[], pr=pr)
     if hosted:
         args_kwargs['hosted'] = True
@@ -6109,8 +6152,10 @@ def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=N
     if _names_attempt_backend(selected, ran_on):
         owner_notice['backend'] = ran_on
         result['backend'] = ran_on
+    # #3560 slice S2 (R5): only the EC2 selection names a switch; a local
+    # selection gets no instruction to switch backends.
     if (remote_status == 'UNREACHABLE' and
-            not selfdev_test_backend.is_hosted_backend(selected)):
+            selected == selfdev_test_backend.BACKEND_EC2):
         result['instruction'] = selfdev_test_backend.switch_to_hosted_instruction()
     elif (remote_status == _HOSTED_UNAVAILABLE_STATUS and
             selfdev_test_backend.is_hosted_backend(selected)):
@@ -6166,7 +6211,9 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
         return 'PR_MERGED_NO_REVIEW'
     if not docs_only and remote_status is None:
         setting = selfdev_test_backend.read_setting()
-        if (not selfdev_test_backend.is_hosted_backend(setting['backend']) and
+        # #3560 slice S2 (R5): the EC2 busy stop applies to the EC2 selection
+        # only, so a local selection never gets its switch instruction.
+        if (setting['backend'] == selfdev_test_backend.BACKEND_EC2 and
                 _remote_test_busy_count(record, d6) >= setting['ec2_busy_limit']):
             return REMOTE_TEST_BUSY_LIMIT
         # #3560 slice S1 (R3): the hosted wait with no older attempt on the head.
@@ -9284,11 +9331,14 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         else:
             backend = setting['backend']
             hosted = selfdev_test_backend.is_hosted_backend(backend)
+            # #3560 slice S2 (R5): selected only by the acknowledged setting.
+            local = selfdev_test_backend.is_local_backend(backend)
+            run_backend = {'local': True} if local else {'hosted': hosted}
             try:
                 remote_result = _run_remote_test(
                     store, task_id, executor_task, d6['result_head'],
                     f'refs/pull/{number}/head', number,
-                    hosted=hosted)
+                    **run_backend)
                 code = remote_result.get('code') if type(remote_result) is dict else None
                 if type(code) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', code):
                     codes.append(code)
@@ -9310,7 +9360,13 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 # outcome, never that older receipt.
                 hosted_unavailable = (hosted and code in
                                       selfdev_test_backend.HOSTED_UNAVAILABLE_CODES)
-                summary = (None if hosted_unavailable else
+                # #3560 slice S2 (R5): likewise a local attempt that ended
+                # without a receipt reports its own outcome, never an older
+                # receipt on the head.
+                local_no_receipt = local and not (
+                    type(remote_result) is dict and
+                    type(remote_result.get('receipt_digest')) is str)
+                summary = (None if hosted_unavailable or local_no_receipt else
                            _remote_test_receipt_summary(fresh_record, d6['result_head']))
                 if summary is not None:
                     result['remote_test'] = summary
@@ -9323,7 +9379,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         except Exception:
                             ack_context['failed'] = True
                             codes.append('REMOTE_TEST_COMMENT_FAILED')
-                elif not hosted:
+                elif backend == selfdev_test_backend.BACKEND_EC2:
+                    # A local outcome gets no instruction to switch backends.
                     if code in _UNREACHABLE_OUTCOME_CODES:
                         instruction = selfdev_test_backend.switch_to_hosted_instruction()
                         result['instruction'] = instruction
@@ -9586,7 +9643,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         step, codes = 'STOPPED', [_same_failure_code(same_failure)]
                         result = same_failure
                         if (type(result) is dict and
-                                selfdev_test_backend.is_hosted_backend(failure_backend)):
+                                (selfdev_test_backend.is_hosted_backend(failure_backend) or
+                                 selfdev_test_backend.is_local_backend(failure_backend))):
+                            # #3560 slice S2 (R5): a local FAIL stop names local.
                             result = dict(result, backend=failure_backend)
                     elif _test_family_used_up(record, number, d6['result_head'], store):
                         # #1502 WP-D D11: the shared EC2/CI count is used up.
