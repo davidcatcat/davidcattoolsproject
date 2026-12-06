@@ -56,7 +56,7 @@ _PROPOSAL_FILE_LIMIT = 128
 _PROPOSAL_TREE_LIMIT = 8 * 1024 * 1024
 # #2281 (Owner 2026-11-19): read and write path counts of a Developer Task scope.
 _TASK_PATH_LIMIT = 1024
-_TIMEOUT = 10
+_TIMEOUT = None  # seconds per Git read; None = no limit (Owner 2026-12-06)
 # Seconds per test module (#1703: the slowest needs ~310 s on the Mac); #2281 row
 # 10: policy.json local_test_timeout_seconds overrides it.
 _TEST_TIMEOUT = 600
@@ -373,7 +373,7 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
         _stop_git('GIT_INSPECTION_UNAVAILABLE', started=False)
     selector = None
     out, errors = bytearray(), 0
-    deadline = time.monotonic() + _TIMEOUT
+    deadline = time.monotonic() + (float('inf') if _TIMEOUT is None else _TIMEOUT)
     try:
         selector = selectors.DefaultSelector()
         for stream, kind in ((process.stdout, 'out'), (process.stderr, 'err')):
