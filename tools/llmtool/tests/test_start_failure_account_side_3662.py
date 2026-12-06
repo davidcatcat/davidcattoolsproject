@@ -356,9 +356,6 @@ class RealStoreArchiveMaxTests(unittest.TestCase):
                 dispatching,
                 state='BLOCKED',
                 error_code='CLAUDE_QUOTA_EXHAUSTED',
-                changed_files=None,
-                no_changes_diagnosis=None,
-                blocked_reason=None,
                 progress={'state': 'QUOTA_EXHAUSTED', 'head_sha': gate_mod.SOURCE,
                           'changed_files': [], 'unfinished_checks': ['UNKNOWN'],
                           'session_id': f'quota-sess-{idx}'},
@@ -371,6 +368,7 @@ class RealStoreArchiveMaxTests(unittest.TestCase):
             self.store.update(task_id, developer=quota_dev)
             cur = self.store.get(task_id)
             retry = gate_mod.retry_of(quota_dev)
+            retry.pop('progress', None)
             self.store.d6_bind_compare_and_update(
                 task_id, executor_task_id=gate_mod.D6,
                 expected={'schema_version': 2, 'state': 'PM_RESPONDED',
