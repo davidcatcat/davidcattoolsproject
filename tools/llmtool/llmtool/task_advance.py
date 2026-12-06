@@ -26,6 +26,7 @@ from . import guidance_refresh
 from . import main_incident_graph
 from . import merge_import_gate
 from . import test_profile
+from . import pinned_tests
 from .test_profile import TestProfile
 from . import dispute_arbiter
 from .ai_github_exec import AiIdentityError, verified_ai_env
@@ -5721,20 +5722,21 @@ def _remote_test_timeout_count(record, d6):
 
 
 def _run_remote_test(store, task_id, executor_task, head, ref, pr, *, hosted=False,
-                     local=False):
+                     local=False, modules=()):
     """Run one remote test through the CLI adapter and return its emitted result.
 
     #3560 slice S2 (R5): a local attempt has no CLI option; it calls
     remote_test.run_remote_test with local=True, which admits it exactly as
     the CLI path does and runs it through selfdev_local_check only.
     """
+    mod_list = list(modules) if modules else []
     if local:
         value = remote_test.run_remote_test(
-            task_id, executor_task=executor_task, sha=head, ref=ref, modules=[],
+            task_id, executor_task=executor_task, sha=head, ref=ref, modules=mod_list,
             pr=pr, store=store, local=True)
         return value if type(value) is dict else {}
-    args_kwargs =dict(task_id=task_id, executor_task=executor_task, sha=head,
-                       ref=ref, module=[], pr=pr)
+    args_kwargs = dict(task_id=task_id, executor_task=executor_task, sha=head,
+                       ref=ref, module=mod_list, pr=pr)
     if hosted:
         args_kwargs['hosted'] = True
     args = Namespace(**args_kwargs)
@@ -5990,6 +5992,7 @@ _PR_RENAME_STATUSES = frozenset(('renamed', 'copied'))
 # modules the PR adds or changes. The pre-review EC2 gate fails closed with this
 # code; remote-test admission instead falls back to the declared modules.
 PR_CHANGED_TESTS_UNAVAILABLE = 'PR_CHANGED_TESTS_UNAVAILABLE'
+PINNED_TESTS_INCOMPLETE = pinned_tests.PINNED_TESTS_INCOMPLETE
 # #2793: admission now derives changed test modules from the project
 # TestProfile. The existing lowercase module-stem constraint stays on top.
 _PR_TEST_MODULE_STEM = re.compile(r'test_[a-z0-9_]{1,80}\Z')
@@ -6035,6 +6038,25 @@ def _admission_test_module_stem(profile, path):
     return stem if profile.kind_for(path) == 'unittest' else None
 
 
+def _pr_changed_files_for_head(number, head, github_get, pr):
+    """Validate PR snapshot and return (files_list, None) or (None, PR_CHANGED_TESTS_UNAVAILABLE)."""
+    if (type(pr) is not dict or type(number) is not int or pr.get('number') != number or
+            type(pr.get('head')) is not dict or pr['head'].get('sha') != head or
+            pr.get('state') not in (None, 'open') or pr.get('merged') is True):
+        return None, PR_CHANGED_TESTS_UNAVAILABLE
+    count = pr.get('changed_files')
+    if count is not None and (type(count) is not int or isinstance(count, bool) or count < 0):
+        return None, PR_CHANGED_TESTS_UNAVAILABLE
+    try:
+        files, files_code = _pr_files(number, github_get)
+    except Exception:
+        return None, PR_CHANGED_TESTS_UNAVAILABLE
+    if (files_code is not None or type(files) is not list or
+            (count is not None and count != len(files))):
+        return None, PR_CHANGED_TESTS_UNAVAILABLE
+    return files, None
+
+
 def _pr_changed_test_modules(number, head, github_get, pr, profile=_PROFILE_UNSET):
     """Return (test module stems, None) the PR adds or changes at this exact head.
 
@@ -6052,20 +6074,9 @@ def _pr_changed_test_modules(number, head, github_get, pr, profile=_PROFILE_UNSE
     resolved = _admission_test_profile(profile)
     if resolved is None:
         return None, PR_CHANGED_TESTS_UNAVAILABLE
-    if (type(pr) is not dict or type(number) is not int or pr.get('number') != number or
-            type(pr.get('head')) is not dict or pr['head'].get('sha') != head or
-            pr.get('state') not in (None, 'open') or pr.get('merged') is True):
-        return None, PR_CHANGED_TESTS_UNAVAILABLE
-    count = pr.get('changed_files')
-    if count is not None and (type(count) is not int or isinstance(count, bool) or count < 0):
-        return None, PR_CHANGED_TESTS_UNAVAILABLE
-    try:
-        files, files_code = _pr_files(number, github_get)
-    except Exception:
-        return None, PR_CHANGED_TESTS_UNAVAILABLE
-    if (files_code is not None or type(files) is not list or
-            (count is not None and count != len(files))):
-        return None, PR_CHANGED_TESTS_UNAVAILABLE
+    files, files_code = _pr_changed_files_for_head(number, head, github_get, pr)
+    if files_code is not None:
+        return None, files_code
     modules = set()
     for item in files:
         if type(item) is not dict:
@@ -6085,6 +6096,66 @@ def _pr_changed_test_modules(number, head, github_get, pr, profile=_PROFILE_UNSE
             return None, PR_CHANGED_TESTS_UNAVAILABLE
         modules.add(stem)
     return tuple(sorted(modules)), None
+
+
+def _extra_modules_for_head(number, head, github_get, pr, *, root=None, base_sha=None,
+                            profile=_PROFILE_UNSET, read_file=None, list_files=None,
+                            deadline=None, monotonic=None):
+    """Return (PR-changed + pinned test module stems, None) or (None, code).
+
+    #3662 item 6: the one place advance builds extra modules for a head, used
+    for the run request, admission and receipt coverage alike. Returns
+    (None, PINNED_TESTS_INCOMPLETE) when the pinned set cannot be computed
+    completely; never returns a partial list.
+    """
+    resolved = _admission_test_profile(profile)
+    if resolved is None:
+        return None, PR_CHANGED_TESTS_UNAVAILABLE
+    files, files_code = _pr_changed_files_for_head(number, head, github_get, pr)
+    if files_code is not None:
+        return None, files_code
+    changed_modules = set()
+    changed_paths = []
+    for item in files:
+        if type(item) is not dict:
+            return None, PR_CHANGED_TESTS_UNAVAILABLE
+        path, status = item.get('filename'), item.get('status')
+        if type(path) is not str or not path:
+            return None, PR_CHANGED_TESTS_UNAVAILABLE
+        changed_paths.append(path)
+        previous = item.get('previous_filename')
+        if type(previous) is str and previous:
+            changed_paths.append(previous)
+        try:
+            stem = _admission_test_module_stem(resolved, path)
+        except Exception:
+            return None, PR_CHANGED_TESTS_UNAVAILABLE
+        if stem is None:
+            continue
+        if status == 'removed':
+            continue
+        if type(status) is not str or status not in _PR_FILE_STATUSES:
+            return None, PR_CHANGED_TESTS_UNAVAILABLE
+        changed_modules.add(stem)
+    if not any(pinned_tests._is_production_python(resolved, p) for p in changed_paths):
+        return tuple(sorted(changed_modules)), None
+    effective_base = base_sha
+    if not effective_base and type(pr.get('base')) is dict:
+        effective_base = pr['base'].get('sha')
+    pinned, pinned_code = pinned_tests.pinned_test_modules(
+        base_sha=effective_base,
+        head_sha=head,
+        changed_paths=changed_paths,
+        read_file=read_file,
+        list_files=list_files,
+        root=root,
+        profile=resolved,
+        deadline=deadline,
+        monotonic=monotonic,
+    )
+    if pinned_code is not None:
+        return None, pinned_code
+    return tuple(sorted(changed_modules | set(pinned))), None
 
 
 def _pr_docs_only(number, head, github_get):
@@ -6709,7 +6780,7 @@ _REMOTE_TEST_EVENT_SOURCES = ('EC2_REMOTE_TEST', 'GITHUB_REMOTE_TEST')
 _ADVANCE_REFUSAL_STEPS = frozenset((
     'REFUSED', 'MERGE_REFUSED', 'D6_BINDING_UNAVAILABLE', 'REVIEWER_UNAVAILABLE',
     'RUNTIME_NOT_ON_PATH', 'NEEDS_CWD', REVIEW_SECURITY_NOT_PASS,
-    REVIEW_SECURITY_UNKNOWN, PR_CHANGED_TESTS_UNAVAILABLE))
+    REVIEW_SECURITY_UNKNOWN, PR_CHANGED_TESTS_UNAVAILABLE, PINNED_TESTS_INCOMPLETE))
 # #1019: outcome results that name no tested commit; UNKNOWN only without one.
 _NO_COMMIT_OUTCOMES = ('ADMISSION_DENIED', 'TIMEOUT', 'UNAVAILABLE')
 
@@ -9228,6 +9299,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     gate_latest = {}
     ci_code = None
     gate_read = {}
+    extra_modules = ()
     if step == 'DISPATCH_REVIEW':
         gate_step, ci_code = _review_ci_gate(
             number, d6['result_head'], get, latest_out=gate_latest,
@@ -9267,17 +9339,19 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # A CI read that itself failed keeps its existing WAITING_CI outcome.
         if (step in ('DISPATCH_REVIEW', 'WAITING_CI') and type(pr) is dict and
                 gate_read.get('checks_readable') is True):
-            pr_test_modules, pr_test_modules_code = _pr_changed_test_modules(
-                number, d6['result_head'], get, pr)
-            if pr_test_modules_code is not None:
-                step = PR_CHANGED_TESTS_UNAVAILABLE
+            extra_modules, extra_code = _extra_modules_for_head(
+                number, d6['result_head'], get, pr,
+                root=d6.get('root'), base_sha=d6.get('base_sha'))
+            if extra_code is not None:
+                step = extra_code
+                extra_modules = ()
                 if ci_code is not None and ci_code in codes:
                     codes.remove(ci_code)
-                codes.append(pr_test_modules_code)
-            elif pr_test_modules:
+                codes.append(extra_code)
+            elif extra_modules:
                 try:
                     action = _pre_review_action(record, d6, pr, related, d6['result_head'],
-                                                extra_modules=pr_test_modules)
+                                                extra_modules=extra_modules)
                 except selfdev_test_backend.SelfdevTestBackendError as exc:
                     ack_context['failed'] = True
                     return _advance_refused(task_id, exc.code)
@@ -9335,6 +9409,16 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 mac_stop.get('codes') == [MAC_CI_LABEL_NO_RUN]):
             return {'task_id': task_id, 'step': 'STOPPED', 'result': mac_stop.get('result'),
                     'next': MAC_CI_LABEL_NO_RUN_NEXT, 'codes': [MAC_CI_LABEL_NO_RUN]}
+    if (step == 'RUN_REMOTE_TEST' and not extra_modules and type(pr) is dict and
+            _admission_test_profile() is not None):
+        computed_modules, extra_code = _extra_modules_for_head(
+            number, d6['result_head'], get, pr,
+            root=d6.get('root'), base_sha=d6.get('base_sha'))
+        if extra_code == PINNED_TESTS_INCOMPLETE:
+            step = extra_code
+            codes.append(extra_code)
+        elif extra_code is None:
+            extra_modules = computed_modules
     if plan and not ci_routed and step in _PLAN_ACTION_STEPS:
         # #1019: the decision is made; everything below here acts on it.
         if step == 'DISPATCH_REVIEW' and redispatch_reason is not None:
@@ -9360,10 +9444,16 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # #3560 slice S2 (R5): selected only by the acknowledged setting.
             local = selfdev_test_backend.is_local_backend(backend)
             run_backend = {'local': True} if local else {'hosted': hosted}
+            run_modules = ()
+            if extra_modules:
+                required_for_run = remote_test.remote_required_modules(record, extra_modules)
+                if required_for_run:
+                    run_modules = required_for_run
             try:
                 remote_result = _run_remote_test(
                     store, task_id, executor_task, d6['result_head'],
                     f'refs/pull/{number}/head', number,
+                    **({'modules': list(run_modules)} if run_modules else {}),
                     **run_backend)
                 code = remote_result.get('code') if type(remote_result) is dict else None
                 if type(code) is str and re.fullmatch(r'[A-Z0-9_]{1,64}', code):
