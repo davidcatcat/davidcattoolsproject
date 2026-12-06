@@ -21,8 +21,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(
-    0, str(Path(__file__).resolve().parent.parent / 'treeguard'))
+_TESTS_DIR = Path(__file__).resolve().parent
+# unittest discovery may import this file as a top-level module with
+# only the tests directory on sys.path, so make the module under test
+# importable however the runner is invoked (nothing is created on
+# disk):
+#   tools/treeguard           -> ``import treeguard.worktree_list``
+#   tools/treeguard/treeguard -> fallback: ``import worktree_list``
+for _entry in (_TESTS_DIR.parent, _TESTS_DIR.parent / 'treeguard'):
+    _key = str(_entry)
+    if _key not in sys.path:
+        sys.path.insert(0, _key)
 
 from treeguard import worktree_list  # noqa: E402
 
