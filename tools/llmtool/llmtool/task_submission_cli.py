@@ -67,6 +67,9 @@ from .developer_routes import (AgyRoute, ClaudeRoute, GwAgentRoute, RouteError, 
                                resolve_route_timeout, run_route)
 from .developer_routes.base import (WORKFLOW_GRANT_REFUSED, _git_status_paths,
                                     validate_workflow_grants)
+from .developer_routes.base import (_FIXED_CODE_RE as _SNAPSHOT_INNER_CODE,
+                                    _FIXED_STEP_RE as _SNAPSHOT_STEP,
+                                    _GIT_SUBCOMMAND_RE as _SNAPSHOT_GIT_SUBCOMMAND)
 from .developer_routes.gw_agent import (_GATEWAY_DATA_CLASS, _normalize_gw_agent_usage,
                                         _normalize_gw_agent_partial_usage,
                                         GATEWAY_SOURCE_DIR, GATEWAY_STALE_CODE,
@@ -6173,6 +6176,98 @@ def _error_cause(exc):
     return 'UNCLASSIFIED'
 
 
+# #3347: the TaskStore error_cause bound (task_store._ERROR_CAUSE, 64 chars).
+_SNAPSHOT_CAUSE_MAX = 64
+# Room for the leading step and inner-code parts when both do not fit:
+# 64 - len('__') - len('__H') - _SNAPSHOT_CAUSE_DIGEST_CHARS.
+_SNAPSHOT_CAUSE_DIGEST_CHARS = 8
+_SNAPSHOT_CAUSE_SHORT_ROOM = (_SNAPSHOT_CAUSE_MAX - 2 - 3 - _SNAPSHOT_CAUSE_DIGEST_CHARS)
+# An exit status longer than this can never fit; it is left out unread.
+_SNAPSHOT_EXIT_STATUS_BOUND = 10 ** 18
+
+
+def _snapshot_failure_cause(exc):
+    """#3347: one fixed error_cause code from a route refusal's snapshot facts, else None.
+
+    Only a RouteError whose facts hold a snapshot_step and an inner_code that
+    pass the route's own closed forms (developer_routes.base _FIXED_STEP_RE,
+    _FIXED_CODE_RE) gives a cause. git_subcommand (_GIT_SUBCOMMAND_RE) and
+    git_exit_status (an int, not bool) are added only when they pass the same
+    checks; a fact that fails its check is left out. Nothing else of the
+    refusal is read, so no path, ref, commit, message or Git output can reach
+    the record.
+
+    Form: STEP__INNER[__SUBCOMMAND][__X<status>] in upper case, with '-' in
+    the subcommand written '_' and a negative status written XN<abs>. When it
+    does not fit the 64-character field, the exit status and then the
+    subcommand are left out. When step and inner code alone do not fit, the
+    result is STEP-START__INNER-START__H<8 hex of both full values>, which
+    still names both and stays one valid code.
+    """
+    if not isinstance(exc, RouteError):
+        return None
+    facts = getattr(exc, 'observed_facts', None)
+    if not isinstance(facts, dict):
+        facts = getattr(exc, 'facts', None)
+    if not isinstance(facts, dict):
+        return None
+    step = facts.get('snapshot_step')
+    inner = facts.get('inner_code')
+    if (type(step) is not str or _SNAPSHOT_STEP.fullmatch(step) is None or
+            type(inner) is not str or _SNAPSHOT_INNER_CODE.fullmatch(inner) is None):
+        return None
+    base = step.upper() + '__' + inner
+    optional = []
+    subcommand = facts.get('git_subcommand')
+    if type(subcommand) is str and _SNAPSHOT_GIT_SUBCOMMAND.fullmatch(subcommand) is not None:
+        optional.append('__' + subcommand.upper().replace('-', '_'))
+    else:
+        optional.append(None)
+    status = facts.get('git_exit_status')
+    if (type(status) is int and
+            -_SNAPSHOT_EXIT_STATUS_BOUND < status < _SNAPSHOT_EXIT_STATUS_BOUND):
+        optional.append('__X' + ('N%d' % -status if status < 0 else '%d' % status))
+    else:
+        optional.append(None)
+    sub_part, status_part = optional
+    for parts in ((sub_part, status_part), (sub_part,), (status_part,), ()):
+        candidate = base + ''.join(part for part in parts if part is not None)
+        if len(candidate) <= _SNAPSHOT_CAUSE_MAX:
+            break
+    else:
+        # Step and inner code alone exceed the field: keep the start of each
+        # and a digest of both full values.
+        upper_step = step.upper()
+        step_room = min(len(upper_step),
+                        max(_SNAPSHOT_CAUSE_SHORT_ROOM - len(inner),
+                            _SNAPSHOT_CAUSE_SHORT_ROOM - _SNAPSHOT_CAUSE_SHORT_ROOM // 2))
+        inner_room = min(len(inner), _SNAPSHOT_CAUSE_SHORT_ROOM - step_room)
+        digest = hashlib.sha256(
+            (step + '\0' + inner).encode('ascii')).hexdigest()[:_SNAPSHOT_CAUSE_DIGEST_CHARS]
+        candidate = (upper_step[:step_room] + '__' + inner[:inner_room] + '__H' +
+                     digest.upper())
+    if _ERROR_CAUSE_CODE.fullmatch(candidate) is None:
+        return None
+    return candidate
+
+
+def _attach_snapshot_failure_cause(developer, exc):
+    """#3347: keep a route refusal's snapshot facts as developer.error_cause.
+
+    A cause already on the record is never replaced, and a refusal without
+    valid snapshot facts leaves the record unchanged. The error_code is not
+    touched. Never raises, so it cannot block the failure write.
+    """
+    try:
+        if type(developer) is not dict or 'error_cause' in developer:
+            return
+        cause = _snapshot_failure_cause(exc)
+        if cause is not None:
+            developer['error_cause'] = cause
+    except Exception:
+        pass
+
+
 def _direct_execution(result, *, status='SUCCEEDED', evidence=False):
     execution = {
         'status': status,
@@ -7757,6 +7852,9 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         else:
             developer.update(state='DEVELOPER_UNAVAILABLE',
                               error_code=exc.direct_opencode_code)
+        # #3347: same rule as the run_route routes; a no-op unless the
+        # refusal carries fixed snapshot facts.
+        _attach_snapshot_failure_cause(developer, exc)
         if (exc.stopped_before_prompt and
                 (expected_developer.get('execution') or {}).get('status') == 'RUNNING'):
             saved = store.record_direct_stop(
@@ -7776,7 +7874,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
             expected_developer=expected_developer)
         _print_without_masking_interrupt(saved)
         raise
-    except Exception:
+    except Exception as exc:
         developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
             provider_type='opencode-cli', model=model,
             max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
@@ -7789,6 +7887,9 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
                 'source_bytes': None, 'source_file_count': None,
                 'source_manifest_sha256': None,
             })
+        # #3347: a route refusal (RouteError) with fixed snapshot facts that
+        # reaches the adapter keeps them; any other failure is unchanged.
+        _attach_snapshot_failure_cause(developer, exc)
         try:
             saved = store.compare_and_update(
                 task['task_id'], expected={'developer': expected_developer},
@@ -8434,6 +8535,8 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
             if execution is not None:
                 developer['execution'] = execution
         _attach_partial_work(developer, exc, error_code)
+        # #3347: the refusal's fixed snapshot facts, when it carries them.
+        _attach_snapshot_failure_cause(developer, exc)
         store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
                                  developer=developer)
         _print(_task_view(store.get(task['task_id'])))
@@ -9275,6 +9378,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         if exc.progress is not None:
             developer['progress'] = exc.progress
         _attach_partial_work(developer, exc, error_code)
+        # #3347: the refusal's fixed snapshot facts, when it carries them.
+        _attach_snapshot_failure_cause(developer, exc)
         store.update(task['task_id'], developer=developer)
         _print(_task_view(store.get(task['task_id'])))
         return 1
@@ -9924,8 +10029,9 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         route.validate_profile(model, effort)
     except worker_dispatch.WorkerDispatchDenied as exc:
         return persist_failure('DEVELOPER_' + exc.dispatch_code)
-    except RouteError:
-        return persist_failure('DEVELOPER_GW_AGENT_CONFIG_INVALID')
+    except RouteError as exc:
+        return persist_failure('DEVELOPER_GW_AGENT_CONFIG_INVALID',
+                               error_cause=_snapshot_failure_cause(exc))
     except Exception:
         return persist_failure('DEVELOPER_DISPATCH_FAILED')
     except BaseException:
@@ -10044,7 +10150,10 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
             retry_after=(getattr(exc, 'retry_after', None) or
                          facts.get('retry_after') or facts.get('retry_after_seconds')),
             usage=_gw_agent_refusal_usage(exc, route) if budget else None,
-            budget=budget)
+            budget=budget,
+            # #3347: the refusal's fixed snapshot facts, when it carries them.
+            # A partial-usage mark set by persist_failure still wins.
+            error_cause=_snapshot_failure_cause(exc))
     except Exception:
         return persist_failure('DEVELOPER_RESULT_UNKNOWN',
                                state='DEVELOPER_OUTCOME_UNKNOWN')
