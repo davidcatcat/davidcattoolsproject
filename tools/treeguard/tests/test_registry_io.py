@@ -502,6 +502,145 @@ class RegistryIOTests(unittest.TestCase):
             allowed_fields={"record_id"},
         )
 
+    def test_cancelled_symlink_component_refused_for_prepare_write_and_read(self):
+        real_dir = self.base / "real_dir"
+        real_dir.mkdir(mode=0o700)
+        os.symlink(real_dir, self.base / "link")
+
+        abs_cancelled = self.base / "link" / ".." / "registry"
+        rel_cancelled = Path("link/../registry")
+        real_registry = self.base / "registry"
+
+        old_cwd = os.getcwd()
+        os.chdir(self.base)
+        self.addCleanup(os.chdir, old_cwd)
+
+        for candidate in (abs_cancelled, rel_cancelled):
+            for base_arg in (self.base, None):
+                with self.subTest(op="prepare", candidate=str(candidate), base_dir=base_arg):
+                    self.assertReason(
+                        "REGISTRY_DIR_SYMLINK",
+                        prepare_registry_dir,
+                        candidate,
+                        base_dir=base_arg,
+                    )
+                    self.assertFalse(real_registry.exists())
+
+        prepare_registry_dir(real_registry, base_dir=self.base)
+        original = {"schema_version": 1, "record_id": "seed"}
+        record_path = write_record(real_registry, "entry.json", original, base_dir=self.base)
+        original_bytes = record_path.read_bytes()
+
+        for candidate in (abs_cancelled, rel_cancelled):
+            for base_arg in (self.base, None):
+                with self.subTest(op="write", candidate=str(candidate), base_dir=base_arg):
+                    self.assertReason(
+                        "REGISTRY_DIR_SYMLINK",
+                        write_record,
+                        candidate,
+                        "entry.json",
+                        {"schema_version": 1, "record_id": "overwrite"},
+                        base_dir=base_arg,
+                    )
+                    self.assertEqual(record_path.read_bytes(), original_bytes)
+                    self.assertEqual(
+                        [p for p in real_registry.iterdir() if p.name.startswith(".tmp.")],
+                        [],
+                    )
+                with self.subTest(op="read", candidate=str(candidate), base_dir=base_arg):
+                    self.assertReason(
+                        "REGISTRY_DIR_SYMLINK",
+                        read_record,
+                        candidate,
+                        "entry.json",
+                        expected_schema_version=1,
+                        allowed_fields={"record_id"},
+                        base_dir=base_arg,
+                    )
+
+    def test_genuine_parent_dotdot_and_base_escape_and_base_cancelled_symlink(self):
+        real_dir = self.base / "real_dir"
+        real_dir.mkdir(mode=0o700)
+        os.symlink(real_dir, self.base / "link")
+
+        genuine_cancelled = self.base / "real_dir" / ".." / "registry"
+        real_registry = self.base / "registry"
+
+        for base_arg in (self.base, None):
+            with self.subTest(base_dir=base_arg):
+                prepared = prepare_registry_dir(genuine_cancelled, base_dir=base_arg)
+                self.assertEqual(prepared, real_registry)
+
+        payload = {"schema_version": 1, "record_id": "ok"}
+        written = write_record(genuine_cancelled, "entry.json", payload, base_dir=self.base)
+        self.assertEqual(written, real_registry / "entry.json")
+        loaded = read_record(
+            genuine_cancelled,
+            "entry.json",
+            expected_schema_version=1,
+            allowed_fields={"record_id"},
+            base_dir=self.base,
+        )
+        self.assertEqual(loaded, payload)
+
+        # Escaping base_dir via .. is refused even if it re-enters base_dir.
+        for escaped in (
+            self.base / "real_dir" / ".." / ".." / "outside",
+            self.base / ".." / self.base.name / "registry",
+        ):
+            with self.subTest(escaped=str(escaped)):
+                self.assertReason(
+                    "REGISTRY_PATH_OUTSIDE_BASE",
+                    prepare_registry_dir,
+                    escaped,
+                    base_dir=self.base,
+                )
+                self.assertReason(
+                    "REGISTRY_PATH_OUTSIDE_BASE",
+                    write_record,
+                    escaped,
+                    "entry.json",
+                    payload,
+                    base_dir=self.base,
+                )
+                self.assertReason(
+                    "REGISTRY_PATH_OUTSIDE_BASE",
+                    read_record,
+                    escaped,
+                    "entry.json",
+                    expected_schema_version=1,
+                    allowed_fields={"record_id"},
+                    base_dir=self.base,
+                )
+
+        # Cancelled symlink in base_dir itself is also refused.
+        real_base = self.base / "real_base"
+        real_base.mkdir(mode=0o700)
+        cancelled_base = self.base / "link" / ".." / "real_base"
+        self.assertReason(
+            "REGISTRY_BASE_SYMLINK",
+            prepare_registry_dir,
+            real_base / "registry",
+            base_dir=cancelled_base,
+        )
+        self.assertReason(
+            "REGISTRY_BASE_SYMLINK",
+            write_record,
+            real_base / "registry",
+            "entry.json",
+            payload,
+            base_dir=cancelled_base,
+        )
+        self.assertReason(
+            "REGISTRY_BASE_SYMLINK",
+            read_record,
+            real_base / "registry",
+            "entry.json",
+            expected_schema_version=1,
+            allowed_fields={"record_id"},
+            base_dir=cancelled_base,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

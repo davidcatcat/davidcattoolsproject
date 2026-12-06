@@ -103,78 +103,145 @@ def _open_validated_dir_fd(
     return fd
 
 
-def _open_validated_ancestors_fd(dir_path: Path) -> int:
-    """Open and validate every existing ancestor component of ``dir_path`` without following symlinks."""
-    parts = dir_path.parts
+def _to_raw_abs_path(path: str | os.PathLike[str]) -> Path:
+    """Convert ``path`` to an absolute Path without collapsing ``..`` components."""
+    raw = os.fspath(path)
+    if os.path.isabs(raw):
+        return Path(raw)
+    return Path(os.getcwd()) / raw
+
+
+def _close_stack(stack: list[tuple[int, Path]], *, keep_top: bool = False) -> None:
+    end = len(stack) - 1 if keep_top else len(stack)
+    for fd, _ in reversed(stack[:end]):
+        os.close(fd)
+
+
+def _open_validated_raw_path_fd(
+    raw_abs: Path,
+    *,
+    is_base: bool = False,
+) -> tuple[int, Path]:
+    """Walk ``raw_abs`` from its anchor without following symlinks and return ``(fd, resolved_path)``."""
+    parts = raw_abs.parts
     anchor = Path(parts[0])
-    cur_fd = _open_validated_dir_fd(anchor, check_owner_and_mode=False)
+    stack: list[tuple[int, Path]] = [
+        (_open_validated_dir_fd(anchor, check_owner_and_mode=False, is_base=is_base), anchor)
+    ]
     try:
-        cur_path = anchor
-        for part in parts[1:-1]:
-            cur_path = cur_path / part
+        for part in parts[1:]:
+            if part == ".":
+                continue
+            if part == "..":
+                if len(stack) > 1:
+                    fd, _ = stack.pop()
+                    os.close(fd)
+                continue
+            cur_fd, cur_path = stack[-1]
+            next_path = cur_path / part
             next_fd = _open_validated_dir_fd(
-                cur_path,
+                next_path,
                 check_owner_and_mode=False,
+                is_base=is_base,
                 dir_fd=cur_fd,
             )
-            prev_fd = cur_fd
-            cur_fd = next_fd
-            os.close(prev_fd)
-        return cur_fd
+            stack.append((next_fd, next_path))
+        top_fd, top_path = stack[-1]
+        _close_stack(stack, keep_top=True)
+        return top_fd, top_path
     except Exception:
-        os.close(cur_fd)
+        _close_stack(stack)
         raise
 
 
-def _open_validated_registry_dir_fd(
-    dir_path: Path,
+def _open_or_prepare_registry_dir_fd(
+    registry_dir: str | os.PathLike[str],
     *,
-    base_dir: Path | None = None,
-) -> int:
+    base_dir: str | os.PathLike[str] | None = None,
+    create_final: bool = False,
+) -> tuple[int, Path]:
+    """Validate (and optionally create) ``registry_dir`` without collapsing ``..`` before checks."""
+    dir_raw_abs = _to_raw_abs_path(registry_dir)
+
     if base_dir is not None:
+        base_raw_abs = _to_raw_abs_path(base_dir)
+        base_fd, base_abs = _open_validated_raw_path_fd(base_raw_abs, is_base=True)
+        stack: list[tuple[int, Path]] = [(base_fd, base_abs)]
         try:
-            rel = dir_path.relative_to(base_dir)
-        except ValueError as exc:
-            raise RegistryIOError(
-                "REGISTRY_PATH_OUTSIDE_BASE",
-                f"registry path {dir_path} is outside base {base_dir}",
-            ) from exc
-
-        cur_fd = _open_validated_dir_fd(base_dir, check_owner_and_mode=False, is_base=True)
-        try:
-            if not rel.parts:
-                _check_dir_stat(os.fstat(cur_fd), dir_path, check_owner_and_mode=True)
-                return cur_fd
-
-            cur_path = base_dir
-            for part in rel.parts:
-                cur_path = cur_path / part
-                next_fd = _open_validated_dir_fd(
-                    cur_path,
-                    check_owner_and_mode=True,
-                    dir_fd=cur_fd,
+            base_parts = base_abs.parts
+            dir_parts = dir_raw_abs.parts
+            if dir_parts[: len(base_parts)] != base_parts:
+                raise RegistryIOError(
+                    "REGISTRY_PATH_OUTSIDE_BASE",
+                    f"registry path {dir_raw_abs} is outside base {base_abs}",
                 )
-                prev_fd = cur_fd
-                cur_fd = next_fd
-                os.close(prev_fd)
-            return cur_fd
+
+            for part in dir_parts[len(base_parts) :]:
+                if part == ".":
+                    continue
+                if part == "..":
+                    if len(stack) <= 1:
+                        raise RegistryIOError(
+                            "REGISTRY_PATH_OUTSIDE_BASE",
+                            f"registry path {dir_raw_abs} is outside base {base_abs}",
+                        )
+                    fd, _ = stack.pop()
+                    os.close(fd)
+                    continue
+                cur_fd, cur_path = stack[-1]
+                next_path = cur_path / part
+                if create_final:
+                    next_fd = _ensure_dir_fd(next_path, dir_fd=cur_fd)
+                else:
+                    next_fd = _open_validated_dir_fd(
+                        next_path,
+                        check_owner_and_mode=True,
+                        dir_fd=cur_fd,
+                    )
+                stack.append((next_fd, next_path))
+
+            top_fd, top_path = stack[-1]
+            _check_dir_stat(os.fstat(top_fd), top_path, check_owner_and_mode=True)
+            _close_stack(stack, keep_top=True)
+            return top_fd, top_path
         except Exception:
-            os.close(cur_fd)
+            _close_stack(stack)
             raise
 
-    parts = dir_path.parts
-    if len(parts) == 1:
-        return _open_validated_dir_fd(Path(parts[0]), check_owner_and_mode=True)
-
-    parent_fd = _open_validated_ancestors_fd(dir_path)
+    parts = dir_raw_abs.parts
+    anchor = Path(parts[0])
+    stack = [(_open_validated_dir_fd(anchor, check_owner_and_mode=False), anchor)]
     try:
-        return _open_validated_dir_fd(
-            dir_path,
-            check_owner_and_mode=True,
-            dir_fd=parent_fd,
-        )
-    finally:
-        os.close(parent_fd)
+        last_idx = len(parts) - 1
+        for idx in range(1, len(parts)):
+            part = parts[idx]
+            if part == ".":
+                continue
+            if part == "..":
+                if len(stack) > 1:
+                    fd, _ = stack.pop()
+                    os.close(fd)
+                continue
+            cur_fd, cur_path = stack[-1]
+            next_path = cur_path / part
+            is_last = idx == last_idx
+            if is_last and create_final:
+                next_fd = _ensure_dir_fd(next_path, dir_fd=cur_fd)
+            else:
+                next_fd = _open_validated_dir_fd(
+                    next_path,
+                    check_owner_and_mode=is_last,
+                    dir_fd=cur_fd,
+                )
+            stack.append((next_fd, next_path))
+
+        top_fd, top_path = stack[-1]
+        _check_dir_stat(os.fstat(top_fd), top_path, check_owner_and_mode=True)
+        _close_stack(stack, keep_top=True)
+        return top_fd, top_path
+    except Exception:
+        _close_stack(stack)
+        raise
 
 
 def _ensure_dir_fd(path: Path, *, dir_fd: int | None = None) -> int:
@@ -216,47 +283,12 @@ def prepare_registry_dir(
     be a symbolic link, must be a directory owned by the current user, and must
     grant no permissions to group or others.
     """
-    target_abs = Path(os.path.abspath(os.fspath(registry_dir)))
-
-    if base_dir is not None:
-        base_abs = Path(os.path.abspath(os.fspath(base_dir)))
-        try:
-            rel = target_abs.relative_to(base_abs)
-        except ValueError as exc:
-            raise RegistryIOError(
-                "REGISTRY_PATH_OUTSIDE_BASE",
-                f"registry path {target_abs} is outside base {base_abs}",
-            ) from exc
-
-        cur_fd = _open_validated_dir_fd(base_abs, check_owner_and_mode=False, is_base=True)
-        try:
-            if not rel.parts:
-                _check_dir_stat(os.fstat(cur_fd), target_abs, check_owner_and_mode=True)
-                return target_abs
-
-            cur_path = base_abs
-            for part in rel.parts:
-                cur_path = cur_path / part
-                next_fd = _ensure_dir_fd(cur_path, dir_fd=cur_fd)
-                os.close(cur_fd)
-                cur_fd = next_fd
-
-            _check_dir_stat(os.fstat(cur_fd), target_abs, check_owner_and_mode=True)
-        finally:
-            os.close(cur_fd)
-    else:
-        parts = target_abs.parts
-        if len(parts) == 1:
-            fd = _open_validated_dir_fd(Path(parts[0]), check_owner_and_mode=True)
-            os.close(fd)
-        else:
-            parent_fd = _open_validated_ancestors_fd(target_abs)
-            try:
-                fd = _ensure_dir_fd(target_abs, dir_fd=parent_fd)
-                os.close(fd)
-            finally:
-                os.close(parent_fd)
-
+    dir_fd, target_abs = _open_or_prepare_registry_dir_fd(
+        registry_dir,
+        base_dir=base_dir,
+        create_final=True,
+    )
+    os.close(dir_fd)
     return target_abs
 
 
@@ -281,11 +313,12 @@ def write_record(
 ) -> Path:
     """Atomically write ``record`` as JSON with mode 0600 into ``registry_dir``."""
     safe_name = _validate_filename(name)
-    dir_path = Path(os.path.abspath(os.fspath(registry_dir)))
-    base_abs = Path(os.path.abspath(os.fspath(base_dir))) if base_dir is not None else None
+    dir_fd, dir_path = _open_or_prepare_registry_dir_fd(
+        registry_dir,
+        base_dir=base_dir,
+        create_final=False,
+    )
     target_path = dir_path / safe_name
-
-    dir_fd = _open_validated_registry_dir_fd(dir_path, base_dir=base_abs)
     try:
         if not isinstance(record, dict):
             raise RegistryIOError("REGISTRY_RECORD_NOT_OBJECT", "record must be a JSON object")
@@ -376,11 +409,12 @@ def read_record(
 ) -> dict[str, Any]:
     """Read and validate one JSON object record without following symbolic links."""
     safe_name = _validate_filename(name)
-    dir_path = Path(os.path.abspath(os.fspath(registry_dir)))
-    base_abs = Path(os.path.abspath(os.fspath(base_dir))) if base_dir is not None else None
+    dir_fd, dir_path = _open_or_prepare_registry_dir_fd(
+        registry_dir,
+        base_dir=base_dir,
+        create_final=False,
+    )
     target_path = dir_path / safe_name
-
-    dir_fd = _open_validated_registry_dir_fd(dir_path, base_dir=base_abs)
     try:
         try:
             pre_st = os.stat(safe_name, dir_fd=dir_fd, follow_symlinks=False)
