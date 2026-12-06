@@ -316,10 +316,11 @@ class TaskRetryStartTests(unittest.TestCase):
             store=self.store, route_runner=route, d6_unchanged=probe)
         return status, route
 
-    def assert_refused(self, task_id, code, *, probe=clean_probe, executor_task=D6):
+    def assert_refused(self, task_id, code, *, probe=clean_probe, executor_task=D6,
+                       error=LLMToolError):
         before = self.store.get(task_id)
         route = Route()
-        with self.assertRaises(LLMToolError) as raised:
+        with self.assertRaises(error) as raised:
             self.retry(task_id, route=route, probe=probe, executor_task=executor_task)
         self.assertTrue(str(raised.exception).startswith(code), str(raised.exception))
         self.assertEqual(route.requests, [])

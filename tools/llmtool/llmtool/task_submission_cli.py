@@ -12584,17 +12584,14 @@ def _start_retry_callback_kept(failed, developer):
 
 
 def _start_retry_count(record):
-    """Earlier start retries of one Task: archive entries or ALLOWED START_RETRY audits.
+    """Earlier true start retries of one Task (#3662).
 
-    The larger count is used; anything unreadable counts as the limit.
+    Account-side failures (no-change quota stops and empty status failures) do
+    not count toward the Task's start allowance; anything unreadable counts as
+    reaching the limit.
     """
-    stored = record.get('start_failures', []) if type(record) is dict else None
-    audit = record.get('dispatch_audit', []) if type(record) is dict else None
-    if type(stored) is not list or type(audit) is not list:
-        return worker_dispatch.MAX_START_RETRIES_PER_TASK
-    allowed = sum(1 for item in audit if type(item) is dict and
-                  item.get('action') == 'START_RETRY' and item.get('decision') == 'ALLOWED')
-    return max(len(stored), allowed)
+    return start_failure.count_true_start_retries(
+        record, limit=worker_dispatch.MAX_START_RETRIES_PER_TASK)
 
 
 def _not_start_failure(verdict):
@@ -12714,20 +12711,38 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
         if _start_retry_repair_packet(store, current) != validated_packet:
             raise LLMToolError('START_RETRY_REPAIR_PACKET_MISMATCH')
         stored = current.get('start_failures', [])
-        entry = {
-            'failed_developer': failed, 'record_sha256': current.get('record_sha256'),
-            'retry_assignment_id': developer['assignment_id'], 'd6_head': snapshot.head,
-            'retried_at': _timestamp(), 'pm_session_id': current.get('pm_session_id'),
-        }
+        if type(stored) is not list:
+            raise LLMToolError('START_RETRY_LIMIT_REACHED: a third start failure goes to the PM')
+        updates = {'developer': developer}
+        if len(stored) < worker_dispatch.MAX_START_RETRIES_PER_TASK:
+            entry = {
+                'failed_developer': failed, 'record_sha256': current.get('record_sha256'),
+                'retry_assignment_id': developer['assignment_id'], 'd6_head': snapshot.head,
+                'retried_at': _timestamp(), 'pm_session_id': current.get('pm_session_id'),
+            }
+            updates['start_failures'] = list(stored) + [entry]
         return store.d6_bind_compare_and_update(
             task['task_id'], executor_task_id=registration.task_id,
             expected={'schema_version': 2, 'state': 'PM_RESPONDED', 'developer': failed,
                       'completion': stored_completion,
                       'record_sha256': current.get('record_sha256')},
-            d6_unchanged=probe, developer=developer,
-            start_failures=list(stored) + [entry])
+            d6_unchanged=probe, **updates)
 
     return claim
+
+
+def _account_side_retry_error(exc):
+    """Ensure a refused or failed account-side retry states that the account did not answer."""
+    if 'the account did not answer' in str(exc):
+        return exc
+    if isinstance(exc, worker_dispatch.WorkerDispatchDenied):
+        return worker_dispatch.WorkerDispatchDenied(
+            exc.dispatch_code, f'{exc}; the account did not answer')
+    updated = LLMToolError(f'{exc}; the account did not answer')
+    for attr in ('code', 'task_store_code', 'task_store_error_code', 'completion_code'):
+        if hasattr(exc, attr):
+            setattr(updated, attr, getattr(exc, attr))
+    return updated
 
 
 def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=None):
@@ -12763,95 +12778,105 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         return 1
     task = store.get(task_id)
     failed = task.get('developer')
-    # #3495 B2: an AGY or home LLM start failure is judged by its route's
-    # definition; every other record (Claude, OpenCode, none) keeps
-    # retry_checks, so only Claude passes check 1 there, as before.
-    profile = failed.get('provider_profile') if type(failed) is dict else None
-    agy = profile == 'agy'
-    gw_agent = profile == 'gw-agent'
-    verdict = (start_failure.agy_record_checks(task) if agy
-               else _gw_agent_retry_checks(task) if gw_agent
-               else start_failure.retry_checks(task))
-    if not verdict.start_failure:
-        raise _not_start_failure(verdict)
-    executor_task = _start_retry_executor(task)
-    if (((agy or gw_agent) and executor_task is None) or
-            getattr(args, 'executor_task', None) != executor_task):
-        raise LLMToolError('START_RETRY_D6_CHANGED: --executor-task is not the D6 of the '
-                           'failed start; no Task or D6 write was made')
-    limit = min(repair_policy.start_retries_max(),
-                worker_dispatch.MAX_START_RETRIES_PER_TASK)
-    if _start_retry_count(task) >= limit:
-        raise LLMToolError('START_RETRY_LIMIT_REACHED: a third start failure goes to the PM')
-    owner_ref = failed.get('owner_assignment_ref')
-    # The route's own dispatch key, as on a first dispatch: Claude is keyed
-    # by its D6, AGY and gw-agent by the llmtool Task (run_task_agy_delegate,
-    # run_task_gw_agent_delegate and run_task_delegate_checked).
-    provider = 'agy' if agy else 'gw-agent' if gw_agent else 'claude'
-    worker = worker_dispatch.worker_key_for(provider)
-    policy_task = executor_task if provider == 'claude' else task_id
-    if gw_agent:
-        # #2367, as run_task_delegate_checked: a gw-agent hold refuses
-        # admission before the Owner policy and quota checks.
-        refusal = worker_availability.gw_agent_refusal(store)
-        if refusal is not None:
-            raise LLMToolError(
-                f'{refusal}: gw-agent dispatch is held; no Task or D6 write was made')
-    decision = worker_dispatch.evaluate(worker, owner_ref, policy_task)
-    if not decision.allowed:
-        raise worker_dispatch.WorkerDispatchDenied(decision.reason_code)
-    code, quota_basis = _quota_gate(
-        store, provider, owner_assignment_ref=owner_ref,
-        policy_task_id=policy_task)
-    if code is not None:
-        raise LLMToolError(f'{code}: a fresh quota observation for {worker} is FAIL; '
-                           'no Task or D6 write was made')
-    assignment = task.get('pm_assignment')
-    acceptance = failed.get('acceptance')
-    if type(assignment) is not dict or assignment.get('acceptance') != acceptance:
-        raise LLMToolError('START_RETRY_CONFLICT: the PM assignment acceptance differs from '
-                           'the failed start; no Task or D6 write was made')
-    packet = _start_retry_repair_packet(store, task)
-    timeout = failed.get('timeout_seconds')
-    delegate_args = SimpleNamespace(
-        task_id=task_id, provider=provider, mode='direct', background=False,
-        context_stdin=False, selection_source=failed.get('selection_source'),
-        executor_task=executor_task,
-        # The D6 root recorded at the failed start; the binding re-checks it.
-        cwd=task['completion']['evidence'].get('root'),
-        read_path=failed.get('read_paths'), write_path=failed.get('write_paths'),
-        acceptance=acceptance, egress_basis=failed.get('egress_basis'),
-        owner_ref=owner_ref, repair_packet=packet, quota_basis=quota_basis,
-        timeout=timeout if type(timeout) is int and not isinstance(timeout, bool) else None,
-        pm_session=getattr(args, 'pm_session', None),
-        # #3471: the caller's High Debug binding, checked by the delegate cap
-        # exactly as on a first delegate; absent, the cap decides as before.
-        high_debug_ref=getattr(args, 'high_debug_ref', None),
-        high_debug_task=getattr(args, 'high_debug_task', None),
-        high_debug_family=getattr(args, 'high_debug_family', None))
-    _validate_acceptance_scope(acceptance)
-    _check_delegate_repair_cap(delegate_args, store)
-    if gw_agent:
-        # #3495 B2: the home LLM delegate with every refusal of a first
-        # dispatch and the failed start's validated --data-class; the route
-        # is never changed.
-        delegate_args.data_class = failed['data_class']
-        return _with_quota_observation(
-            store, task_id, lambda: run_task_gw_agent_delegate(
-                delegate_args, store=store, route_runner=route_runner,
-                expected_failed_developer=failed, d6_unchanged=d6_unchanged))
-    if agy:
-        # #3495 B2: the AGY delegate with every refusal of a first dispatch;
-        # the route is never changed and no reassignment is made.
-        delegate_args.reassign_from = None
-        return _with_quota_observation(
-            store, task_id, lambda: run_task_agy_delegate(
-                delegate_args, store=store, route_runner=route_runner,
-                expected_failed_developer=failed, d6_unchanged=d6_unchanged))
-    return _with_quota_observation(
-        store, task_id, lambda: run_task_claude_delegate(
-            delegate_args, store=store, route_runner=route_runner,
-            expected_failed_developer=failed, d6_unchanged=d6_unchanged))
+    account_side = start_failure.is_account_side_failure(failed)
+    try:
+        # #3495 B2: an AGY or home LLM start failure is judged by its route's
+        # definition; every other record (Claude, OpenCode, none) keeps
+        # retry_checks, so only Claude passes check 1 there, as before.
+        profile = failed.get('provider_profile') if type(failed) is dict else None
+        agy = profile == 'agy'
+        gw_agent = profile == 'gw-agent'
+        verdict = (start_failure.agy_record_checks(task) if agy
+                   else _gw_agent_retry_checks(task) if gw_agent
+                   else start_failure.retry_checks(task))
+        if not verdict.start_failure:
+            raise _not_start_failure(verdict)
+        executor_task = _start_retry_executor(task)
+        if (((agy or gw_agent) and executor_task is None) or
+                getattr(args, 'executor_task', None) != executor_task):
+            raise LLMToolError('START_RETRY_D6_CHANGED: --executor-task is not the D6 of the '
+                               'failed start; no Task or D6 write was made')
+        limit = min(repair_policy.start_retries_max(),
+                    worker_dispatch.MAX_START_RETRIES_PER_TASK)
+        if _start_retry_count(task) >= limit:
+            raise LLMToolError('START_RETRY_LIMIT_REACHED: a third start failure goes to the PM')
+        owner_ref = failed.get('owner_assignment_ref')
+        # The route's own dispatch key, as on a first dispatch: Claude is keyed
+        # by its D6, AGY and gw-agent by the llmtool Task (run_task_agy_delegate,
+        # run_task_gw_agent_delegate and run_task_delegate_checked).
+        provider = 'agy' if agy else 'gw-agent' if gw_agent else 'claude'
+        worker = worker_dispatch.worker_key_for(provider)
+        policy_task = executor_task if provider == 'claude' else task_id
+        if gw_agent:
+            # #2367, as run_task_delegate_checked: a gw-agent hold refuses
+            # admission before the Owner policy and quota checks.
+            refusal = worker_availability.gw_agent_refusal(store)
+            if refusal is not None:
+                raise LLMToolError(
+                    f'{refusal}: gw-agent dispatch is held; no Task or D6 write was made')
+        decision = worker_dispatch.evaluate(worker, owner_ref, policy_task)
+        if not decision.allowed:
+            raise worker_dispatch.WorkerDispatchDenied(decision.reason_code)
+        code, quota_basis = _quota_gate(
+            store, provider, owner_assignment_ref=owner_ref,
+            policy_task_id=policy_task)
+        if code is not None:
+            raise LLMToolError(f'{code}: a fresh quota observation for {worker} is FAIL; '
+                               'no Task or D6 write was made')
+        assignment = task.get('pm_assignment')
+        acceptance = failed.get('acceptance')
+        if type(assignment) is not dict or assignment.get('acceptance') != acceptance:
+            raise LLMToolError('START_RETRY_CONFLICT: the PM assignment acceptance differs from '
+                               'the failed start; no Task or D6 write was made')
+        packet = _start_retry_repair_packet(store, task)
+        timeout = failed.get('timeout_seconds')
+        delegate_args = SimpleNamespace(
+            task_id=task_id, provider=provider, mode='direct', background=False,
+            context_stdin=False, selection_source=failed.get('selection_source'),
+            executor_task=executor_task,
+            # The D6 root recorded at the failed start; the binding re-checks it.
+            cwd=task['completion']['evidence'].get('root'),
+            read_path=failed.get('read_paths'), write_path=failed.get('write_paths'),
+            acceptance=acceptance, egress_basis=failed.get('egress_basis'),
+            owner_ref=owner_ref, repair_packet=packet, quota_basis=quota_basis,
+            timeout=timeout if type(timeout) is int and not isinstance(timeout, bool) else None,
+            pm_session=getattr(args, 'pm_session', None),
+            # #3471: the caller's High Debug binding, checked by the delegate cap
+            # exactly as on a first delegate; absent, the cap decides as before.
+            high_debug_ref=getattr(args, 'high_debug_ref', None),
+            high_debug_task=getattr(args, 'high_debug_task', None),
+            high_debug_family=getattr(args, 'high_debug_family', None))
+        _validate_acceptance_scope(acceptance)
+        _check_delegate_repair_cap(delegate_args, store)
+        if gw_agent:
+            # #3495 B2: the home LLM delegate with every refusal of a first
+            # dispatch and the failed start's validated --data-class; the route
+            # is never changed.
+            delegate_args.data_class = failed['data_class']
+            status = _with_quota_observation(
+                store, task_id, lambda: run_task_gw_agent_delegate(
+                    delegate_args, store=store, route_runner=route_runner,
+                    expected_failed_developer=failed, d6_unchanged=d6_unchanged))
+        elif agy:
+            # #3495 B2: the AGY delegate with every refusal of a first dispatch;
+            # the route is never changed and no reassignment is made.
+            delegate_args.reassign_from = None
+            status = _with_quota_observation(
+                store, task_id, lambda: run_task_agy_delegate(
+                    delegate_args, store=store, route_runner=route_runner,
+                    expected_failed_developer=failed, d6_unchanged=d6_unchanged))
+        else:
+            status = _with_quota_observation(
+                store, task_id, lambda: run_task_claude_delegate(
+                    delegate_args, store=store, route_runner=route_runner,
+                    expected_failed_developer=failed, d6_unchanged=d6_unchanged))
+        if account_side and status != 0:
+            print('llmtool: retry-start failed; the account did not answer', file=sys.stderr)
+        return status
+    except LLMToolError as exc:
+        if account_side:
+            raise _account_side_retry_error(exc) from exc
+        raise
 
 
 def run_task_submit(args, *, store=None, stdout=None):

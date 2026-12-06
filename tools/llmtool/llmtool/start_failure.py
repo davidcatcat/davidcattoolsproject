@@ -12,6 +12,7 @@ match.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -317,6 +318,215 @@ def quota_stop_no_change(developer):
         return False
 
 
+def _quota_stop_evidence_check(developer):
+    """Return the first failing check (2, 3, 4) for a no-change quota stop, else None."""
+    if (type(developer) is not dict or
+            developer.get('backend_session_semantics') != 'CLI_REPORTED_SESSION_ID' or
+            not quota_stop_no_change(developer)):
+        return 2
+    if not (all(field in developer and developer[field] is None
+                for field in _EMPTY_RESULT_FIELDS) and
+            all(developer.get(field) is None
+                for field in ('no_changes_diagnosis', 'blocked_reason')) and
+            developer.get('changed_files') in (None, [])):
+        return 3
+    if developer['execution'].get('cleanup_status') != 'CONFIRMED':
+        return 4
+    return None
+
+
+def _status_failure_evidence_check(developer):
+    """Return the first failing check (1-4) for an empty status failure, else None."""
+    if not (type(developer) is dict and
+            developer.get('provider_profile') == 'claude' and
+            developer.get('backend_session_semantics') == 'CLI_REPORTED_SESSION_ID' and
+            developer.get('state') == 'BLOCKED'):
+        return 1
+    evidence = developer.get('claude_failure_evidence')
+    turns = evidence.get('num_turns') if type(evidence) is dict else None
+    if (developer.get('error_code') != STATUS_FAILURE_CODE or
+            type(evidence) is not dict or evidence.get('is_error') is not True or
+            type(turns) is not int or not 0 <= turns <= STATUS_FAILURE_MAX_TURNS):
+        return 2
+    if not (all(field in developer and developer[field] is None
+                for field in _EMPTY_RESULT_FIELDS) and
+            not any(developer.get(field) is not None for field in _ABSENT_RESULT_FIELDS) and
+            developer.get('changed_files') in (None, [])):
+        return 3
+    execution = developer.get('execution')
+    if not (type(execution) is dict and execution.get('status') == 'BLOCKED' and
+            'native_session_id' in execution and execution['native_session_id'] is None and
+            execution.get('cleanup_status') == 'CONFIRMED'):
+        return 4
+    return None
+
+
+def is_account_side_failure(developer):
+    """True only when a stored failed Developer record proves an account-side run.
+
+    #3662: accepts exactly the two shapes retry_checks admits beyond a true
+    start failure (a no-change quota stop on any route in QUOTA_STOP_CODES, or
+    an empty status failure), with the same evidence those checks require.
+    Fails closed on any missing, malformed or unreadable record.
+    """
+    try:
+        return (_quota_stop_evidence_check(developer) is None or
+                _status_failure_evidence_check(developer) is None)
+    except Exception:
+        return False
+
+
+# #3662: dispatch_audit reason_code for an ALLOWED START_RETRY of an
+# account-side failure, so unarchived retries (when start_failures is already at
+# MAX_START_FAILURES) still do not count toward the Task's start allowance.
+ACCOUNT_SIDE_RETRY_REASON_CODE = 'ACCOUNT_SIDE_START_RETRY'
+
+_START_FAILURE_ENTRY_FIELDS = frozenset((
+    'failed_developer', 'record_sha256', 'retry_assignment_id', 'd6_head',
+    'retried_at', 'pm_session_id',
+))
+_START_FAILURE_ROUTE_STATES = {
+    'claude': 'BLOCKED',
+    'agy': 'BLOCKED',
+    'gw-agent': 'DEVELOPER_UNAVAILABLE',
+}
+_DISPATCH_AUDIT_FIELDS = frozenset((
+    'attempt_id', 'worker_key', 'action', 'decision', 'reason_code',
+    'policy_sha256', 'at',
+))
+_DISPATCH_AUDIT_BINDING_FIELDS = frozenset((
+    'assignment_id', 'source_sha', 'contract_digest',
+))
+_DISPATCH_AUDIT_PHASE_FIELDS = frozenset(('retry_phase',))
+_DISPATCH_AUDIT_ACTIONS = frozenset((
+    'DISPATCH', 'RETRY', 'REASSIGN', 'RECOVERY', 'REPAIR',
+    'TIMEOUT_CONTINUATION', 'REVIEWER_HANDOFF', 'REVIEWER_RETRY',
+    'COMMITTED_RESULT_CARRY', 'ROLE_TIMEOUT_RETRY', 'START_RETRY',
+))
+
+
+def _hex_n(value, length):
+    return (type(value) is str and len(value) == length and
+            all(ch in '0123456789abcdef' for ch in value))
+
+
+def _valid_utc_seconds(value):
+    if (type(value) is not str or
+            re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', value) is None):
+        return False
+    try:
+        stamp = datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ')
+    except ValueError:
+        return False
+    return stamp.strftime('%Y-%m-%dT%H:%M:%SZ') == value
+
+
+def _valid_archive_entry(entry, retry_ids):
+    if type(entry) is not dict or set(entry) != _START_FAILURE_ENTRY_FIELDS:
+        return False
+    failed = entry.get('failed_developer')
+    if type(failed) is not dict:
+        return False
+    expected_state = _START_FAILURE_ROUTE_STATES.get(failed.get('provider_profile'))
+    failed_assignment = failed.get('assignment_id')
+    retry_id = entry.get('retry_assignment_id')
+    return (
+        expected_state is not None and
+        failed.get('state') == expected_state and
+        _hex_n(failed_assignment, 32) and
+        _hex_n(entry.get('record_sha256'), 64) and
+        _hex_n(retry_id, 32) and
+        retry_id != failed_assignment and
+        retry_id not in retry_ids and
+        _hex_n(entry.get('d6_head'), 40) and
+        _valid_utc_seconds(entry.get('retried_at')) and
+        type(entry.get('pm_session_id')) is str and
+        re.fullmatch(r'pm-[a-z0-9-]{1,60}', entry['pm_session_id']) is not None
+    )
+
+
+def _valid_audit_entry(item, seen_attempts):
+    if type(item) is not dict:
+        return False
+    action = item.get('action')
+    if type(action) is not str or action not in _DISPATCH_AUDIT_ACTIONS:
+        return False
+    role_retry = action == 'ROLE_TIMEOUT_RETRY'
+    phase_field = _DISPATCH_AUDIT_PHASE_FIELDS if role_retry else frozenset()
+    if set(item) not in (
+            _DISPATCH_AUDIT_FIELDS | phase_field,
+            _DISPATCH_AUDIT_FIELDS | _DISPATCH_AUDIT_BINDING_FIELDS | phase_field,
+            _DISPATCH_AUDIT_FIELDS | _DISPATCH_AUDIT_BINDING_FIELDS | phase_field |
+            frozenset(('authorization_id',))):
+        return False
+    attempt_id = item.get('attempt_id')
+    if not _hex_n(attempt_id, 32) or attempt_id in seen_attempts:
+        return False
+    if (type(item.get('worker_key')) is not str or
+            re.fullmatch(r'[a-z][a-z0-9-]{0,63}', item['worker_key']) is None or
+            item.get('decision') not in ('ALLOWED', 'BLOCKED') or
+            type(item.get('reason_code')) is not str or
+            re.fullmatch(r'[A-Z0-9_]{1,64}', item['reason_code']) is None or
+            (item.get('policy_sha256') is not None and
+             not _hex_n(item.get('policy_sha256'), 64)) or
+            not _valid_utc_seconds(item.get('at'))):
+        return False
+    if role_retry and (
+            type(item.get('retry_phase')) is not str or
+            item['retry_phase'] not in ('TRANSITION', 'ADAPTER') or
+            ('authorization_id' in item and item['retry_phase'] != 'ADAPTER')):
+        return False
+    if _DISPATCH_AUDIT_BINDING_FIELDS.issubset(item) and not (
+            _hex_n(item.get('assignment_id'), 32) and
+            _hex_n(item.get('source_sha'), 40) and
+            _hex_n(item.get('contract_digest'), 64)):
+        return False
+    if 'authorization_id' in item and not _hex_n(item.get('authorization_id'), 32):
+        return False
+    return True
+
+
+def count_true_start_retries(record, *, limit):
+    """Count earlier true start retries of one Task (#3662).
+
+    Archived account-side failures (and their matching ALLOWED START_RETRY
+    audit entries) do not count toward the Task's start allowance. Any
+    unreadable archive entry or audit record counts as reaching ``limit``
+    (fail closed).
+    """
+    if type(record) is not dict:
+        return limit
+    stored = record.get('start_failures', [])
+    audit = record.get('dispatch_audit', [])
+    if type(stored) is not list or type(audit) is not list:
+        return limit
+    stored_true = 0
+    account_side_retry_ids = set()
+    retry_ids = set()
+    for entry in stored:
+        if not _valid_archive_entry(entry, retry_ids):
+            return limit
+        retry_id = entry['retry_assignment_id']
+        retry_ids.add(retry_id)
+        if is_account_side_failure(entry['failed_developer']):
+            account_side_retry_ids.add(retry_id)
+        else:
+            stored_true += 1
+    audit_true = 0
+    seen_attempts = set()
+    for item in audit:
+        if not _valid_audit_entry(item, seen_attempts):
+            return limit
+        seen_attempts.add(item['attempt_id'])
+        if item['action'] == 'START_RETRY' and item['decision'] == 'ALLOWED':
+            if item['reason_code'] == ACCOUNT_SIDE_RETRY_REASON_CODE:
+                if not _DISPATCH_AUDIT_BINDING_FIELDS.issubset(item):
+                    return limit
+            elif item.get('assignment_id') not in account_side_retry_ids:
+                audit_true += 1
+    return max(stored_true, audit_true)
+
+
 def _quota_retry_checks(record):
     """Checks 2-5 for a Claude quota stop whose stored progress proves no change.
 
@@ -326,19 +536,11 @@ def _quota_retry_checks(record):
     """
     developer = record['developer']
     # Check 2: the route's quota code with complete no-change progress.
-    if (developer.get('error_code') != QUOTA_STOP_CODES['claude'] or
-            not quota_stop_no_change(developer)):
+    if developer.get('error_code') != QUOTA_STOP_CODES['claude']:
         return _not(2)
-    # Check 3: no result and no diagnosis.
-    if not (all(field in developer and developer[field] is None
-                for field in _EMPTY_RESULT_FIELDS) and
-            all(developer.get(field) is None
-                for field in ('no_changes_diagnosis', 'blocked_reason')) and
-            developer.get('changed_files') in (None, [])):
-        return _not(3)
-    # Check 4: the blocked process was cleaned up.
-    if developer['execution'].get('cleanup_status') != 'CONFIRMED':
-        return _not(4)
+    failed = _quota_stop_evidence_check(developer)
+    if failed is not None:
+        return _not(failed)
     # Check 5: as for a start failure.
     return _check_5(record)
 
@@ -353,26 +555,9 @@ def _status_failure_retry_checks(record):
     usage, no native session, no progress and no result, and its process was
     cleaned up. Check 6 (the live D6 is unchanged) still applies in classify.
     """
-    developer = record['developer']
-    # Check 2: the status code with the CLI's own error evidence of an empty run.
-    evidence = developer.get('claude_failure_evidence')
-    turns = evidence.get('num_turns') if type(evidence) is dict else None
-    if (developer.get('error_code') != STATUS_FAILURE_CODE or
-            type(evidence) is not dict or evidence.get('is_error') is not True or
-            type(turns) is not int or not 0 <= turns <= STATUS_FAILURE_MAX_TURNS):
-        return _not(2)
-    # Check 3: no result, usage, progress or diagnosis.
-    if not (all(field in developer and developer[field] is None
-                for field in _EMPTY_RESULT_FIELDS) and
-            not any(developer.get(field) is not None for field in _ABSENT_RESULT_FIELDS) and
-            developer.get('changed_files') in (None, [])):
-        return _not(3)
-    # Check 4: the blocked process never opened a session and was cleaned up.
-    execution = developer.get('execution')
-    if not (type(execution) is dict and execution.get('status') == 'BLOCKED' and
-            'native_session_id' in execution and execution['native_session_id'] is None and
-            execution.get('cleanup_status') == 'CONFIRMED'):
-        return _not(4)
+    failed = _status_failure_evidence_check(record['developer'])
+    if failed is not None:
+        return _not(failed)
     return _check_5(record)
 
 
