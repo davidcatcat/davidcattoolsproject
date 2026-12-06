@@ -5052,8 +5052,17 @@ def _claims(record):
 
 
 def _is_ruling_claim(claim):
-    """#2087: a ruling claim is a dict with a purpose key, whatever its value."""
-    return type(claim) is dict and 'purpose' in claim
+    """#2087, #2680: True for a ruling claim or a claim of unrecognised kind.
+
+    The kind of the one claim comes from review_classify.classify_item_kind;
+    this reader reads no purpose, kind or version of its own and adds no shape
+    check. A formal or security claim is not a ruling claim. A ruling claim
+    is one. A claim review_classify answers unknown for is treated the same
+    way, so _non_ruling_claims never offers it to a step (fail-closed).
+    """
+    kind = review_classify.classify_item_kind(claim)
+    return (kind != review_classify.KIND_FORMAL and
+            kind != review_classify.KIND_SECURITY)
 
 
 def _non_ruling_claims(record):

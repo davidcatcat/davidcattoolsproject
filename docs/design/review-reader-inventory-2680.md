@@ -166,7 +166,7 @@ Mark: fail-closed, NOT fail-closed (also listed in section 7), intentional
 | Function | Kinds accepted | Verdict words accepted | Unrecognised kind or word | Mark |
 | --- | --- | --- | --- | --- |
 | `_claims` | Any claim | none | A missing or malformed field gives an empty list | NOT fail-closed (store-validated) |
-| `_is_ruling_claim`, `_non_ruling_claims` | R is any dict with a `purpose` key, whatever its value; the rest pass through | none | A future `purpose` value counts as ruling | fail-closed |
+| `_is_ruling_claim`, `_non_ruling_claims` | Classified by `review_classify`: `_is_ruling_claim` takes the kind of the one claim it is given from `classify_item_kind` and reads no `purpose`, kind or version of its own; `_non_ruling_claims` leaves out every claim `_is_ruling_claim` answers True for. A `formal` or `security` claim is not a ruling claim and passes through, as before; a `ruling` claim is one and is left out, as before | none | A claim `review_classify` answers `unknown` for is treated as a ruling claim and left out, so it never becomes a claim a step may choose from (fail-closed); this includes any `purpose` value or ruling shape other than the stored `dispute_ruling` shape, as before | migrated (fail-closed). Visible changes, old result then new result of `_is_ruling_claim`: a dict without a `purpose` key that `review_classify` answers `unknown` for (an unkinded claim at version 91 or above; a missing, bool or non-int version; a `review_kind` other than `formal` or `security`, or a `review_kind` `str` subclass) was False (offered to a step) and is now True (left out); a value that is not a dict was False and is now True. As a result `_head_review_claim`, `decide` and the other callers of `_non_ruling_claims` no longer choose such a claim and choose among the recognised claims at the head; `_pr_number` no longer returns `None` for a trailing non-dict claim. The task store rejects every one of these claims except an unkinded claim at version 91 or above without a `purpose` key, which no dispatch path writes (formal dispatch needs version 1 to 90); the merge-side readers read `_claims` and still veto on any newer claim. A claim that is a dictionary subclass gives the result the shared classifier gives for the same content as a plain dictionary: a subclass with a `purpose` key was False under the old `type(claim) is dict` test and is now True; a subclass of a `formal` or `security` claim stays False. Stored records always decode to plain dictionaries, so the subclass case is reachable only from in-process callers and tests. The reader adds no shape check of its own |
 | `_head_review_claim` | Non-ruling claims; no kind test | none | Treats F, S and X as formal | NOT fail-closed |
 | `decide` | Non-ruling claims; no kind test; takes the highest version at the PR and head | Event outcomes `REVIEW_BLOCKED`, `REVIEW_FAIL`, `REVIEW_PASS`. Claim states CLAIMED and UNKNOWN stop | Another outcome gives `REVIEW_OUTCOME_UNKNOWN`. Kind X and S are treated as formal | NOT fail-closed for kind, fail-closed for words |
 | `_events_for_claim` | REVIEWER events at the head; versioned events only for the same version; a versionless event only for the sole version 1 claim | none | Skips | fail-closed |
@@ -521,7 +521,6 @@ in section 12.
 | `task_advance` | `_events_for_claim` | 4.3 `_events_for_claim` |
 | `task_advance` | `_formal_claim_on` | 4.3 `_formal_claim_on` |
 | `task_advance` | `_head_review_claim` | 4.3 `_head_review_claim` (the test finds the read of the claim `version` that picks the highest version) |
-| `task_advance` | `_is_ruling_claim` | 4.3 `_is_ruling_claim`, `_non_ruling_claims` |
 | `task_advance` | `_is_ruling_comment` | 4.3 `_is_ruling_comment` |
 | `task_advance` | `_merge_pass_claim` | 4.3 `_merge_pass_claim` |
 | `task_advance` | `_merge_security_claim` | 4.3 `_merge_security_claim` |
@@ -572,8 +571,10 @@ in section 12.
 
 Readers named in section 4 that this table does not list are not found by the
 test (for example `task_advance._non_ruling_claims`, which reads no key or word
-of its own and calls `_is_ruling_claim`). They are not migrated either;
-section 4 and section 7 stay the record for them.
+of its own and calls `_is_ruling_claim`). They are not migrated either, unless
+their section 4 row says so (`task_advance._non_ruling_claims` is migrated with
+`_is_ruling_claim`, section 4.3); section 4 and section 7 stay the record for
+them.
 
 ## 12. Guard exceptions
 
