@@ -211,7 +211,9 @@ class ArbiterUnknownStoreSchemaTests(tdss.DisputeStoreSchemaTests):
             dict(base_unknown, unknown_reason='REVIEWER_NOT_STARTED', session_status=None),
             dict(base_unknown, unknown_reason='CAUSE_NOT_ESTABLISHED',
                  native_session_id=tdss.CODEX_THREAD, session_status='NOT_STARTED'),
-            dict(rec['review_dispatch_claim'][1], session_status='NOT_STARTED'),
+            dict(rec['review_dispatch_claim'][1], state='DISPATCHED',
+                 native_session_id=tdss.CODEX_THREAD, updated_at=tdss.STAMP_3,
+                 session_status='NOT_STARTED'),
         )
         for bad_claim in bad_claims:
             with self.subTest(bad_claim=bad_claim):
@@ -229,26 +231,36 @@ class ArbiterUnknownStoreSchemaTests(tdss.DisputeStoreSchemaTests):
     def test_store_refuses_session_status_on_non_ruling_claim(self):
         store, path = self._new_store(with_dispute=False)
         rec = store.get(tdss.TASK)
-        formal_unknown = {
+        formal_claimed = {
             'executor_task': tdss.EXECUTOR,
             'pr': tdss.PR,
             'head_sha': tdss.HEAD,
             'version': 2,
-            'state': 'UNKNOWN',
+            'state': 'CLAIMED',
             'reviewer_task': tdss.FORMAL_REVIEWER,
             'native_session_id': None,
             'account_mode': 'ROLES',
             'claimed_at': tdss.STAMP_2,
-            'updated_at': tdss.STAMP_3,
-            'unknown_reason': 'REVIEWER_NOT_STARTED',
-            'session_status': 'NOT_STARTED',
+            'updated_at': tdss.STAMP_2,
         }
+        rec = store.compare_and_update(
+            tdss.TASK,
+            expected={'record_sha256': rec['record_sha256']},
+            review_dispatch_claim=rec['review_dispatch_claim'] + [formal_claimed],
+        )
+        formal_unknown = dict(
+            formal_claimed,
+            state='UNKNOWN',
+            updated_at=tdss.STAMP_3,
+            unknown_reason='REVIEWER_NOT_STARTED',
+            session_status='NOT_STARTED',
+        )
         before = path.read_bytes()
         with self.assertRaises(LLMToolError) as caught:
             store.compare_and_update(
                 tdss.TASK,
                 expected={'record_sha256': rec['record_sha256']},
-                review_dispatch_claim=rec['review_dispatch_claim'] + [formal_unknown],
+                review_dispatch_claim=[rec['review_dispatch_claim'][0], formal_unknown],
             )
         self.assertEqual(caught.exception.task_store_error_code,
                          'REVIEW_DISPATCH_CLAIM_INVALID')
