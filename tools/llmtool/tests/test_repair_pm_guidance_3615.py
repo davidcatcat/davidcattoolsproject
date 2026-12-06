@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from llmtool import (
+    gw_agent_sessions,
     lineage_counts,
     pm_caller,
     repair_policy,
@@ -592,7 +593,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             egress_basis='Plain prose egress basis.',
             data_class='SYNTHETIC', timeout=60, repair_packet=packet, quota_basis=None,
         )
-        with patch.object(task_submission_cli.gw_agent_sessions, 'sweep_quietly'), \
+        with patch.object(gw_agent_sessions, 'sweep_quietly'), \
              patch.object(worker_availability, 'gw_agent_refusal', return_value=None), \
              patch.object(worker_availability, 'record_gw_agent_failure'), \
              patch.object(task_submission_cli, '_delegate_d6_binding',
