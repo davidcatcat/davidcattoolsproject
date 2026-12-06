@@ -376,8 +376,9 @@ def build_remote_runner(
         ).decode('ascii')
         script = _REMOTE_SCRIPT_TEMPLATE.replace('__PAYLOAD_B64__', encoded_payload, 1)
 
+        transport_timeout = valid_timeout * 2
         try:
-            result = execute_transport(tuple(ssh_argv), script, valid_timeout)
+            result = execute_transport(tuple(ssh_argv), script, transport_timeout)
         except (subprocess.TimeoutExpired, TimeoutError) as exc:
             partial_stdout = getattr(exc, 'stdout', None)
             if type(partial_stdout) is bytes and partial_stdout.startswith(_STARTED_HEADER):

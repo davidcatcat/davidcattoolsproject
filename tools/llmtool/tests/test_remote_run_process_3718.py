@@ -28,8 +28,7 @@ def _make_standin_executable(directory: Path, name: str, body: str) -> Path:
 
 
 def _local_script_transport(*, env_override: dict[str, str] | None = None,
-                            observed_calls: list[tuple[tuple[str, ...], str, int | float]] | None = None,
-                            harness_grace: float = 0.0):
+                            observed_calls: list[tuple[tuple[str, ...], str, int | float]] | None = None):
     def transport(argv, script, timeout):
         if observed_calls is not None:
             observed_calls.append((tuple(argv), script, timeout))
@@ -40,7 +39,7 @@ def _local_script_transport(*, env_override: dict[str, str] | None = None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
-            timeout=timeout + harness_grace,
+            timeout=timeout,
             shell=False,
             check=False,
         )
@@ -147,7 +146,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
-                transport=_local_script_transport(observed_calls=calls, harness_grace=2.0),
+                transport=_local_script_transport(observed_calls=calls),
             )
             tricky_prompt = (
                 "-leading-dash\n"
@@ -312,18 +311,69 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
-                transport=_local_script_transport(observed_calls=calls, harness_grace=2.0),
+                transport=_local_script_transport(observed_calls=calls),
             )
             caller_timeout = 0.4
             with self.assertRaises(TimeoutError):
                 runner(['/local/claude'], '/local/d6', {}, caller_timeout)
 
             self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
-            self.assertEqual(calls[0][2], caller_timeout)
+            self.assertEqual(calls[0][2], caller_timeout * 2)
+            self.assertGreater(calls[0][2], caller_timeout)
             match = re.search(r"base64\.b64decode\('([^']+)'\)", calls[0][1])
             self.assertIsNotNone(match)
             sent_payload = json.loads(base64.b64decode(match.group(1)).decode('utf-8'))
             self.assertEqual(sent_payload['timeout'], caller_timeout)
+            time.sleep(0.05)
+            pids = json.loads(pid_file.read_text(encoding='utf-8'))
+            for pid in pids:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
+    def test_default_ssh_transport_timeout_returns_timeout_error_not_connection_lost(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            pid_file = tmp_path / 'pids.json'
+            standin = _make_standin_executable(
+                tmp_path,
+                'hang_until_killed.py',
+                'import json, os, subprocess, sys, time\n'
+                'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
+                f'open({str(pid_file)!r}, "w").write(json.dumps([os.getpid(), child.pid]))\n'
+                'time.sleep(30)\n',
+            )
+            real_run = subprocess.run
+            observed_runs = []
+
+            def fake_ssh_run(argv, *, input, stdout, stderr, timeout, shell, check):
+                observed_runs.append((list(argv), timeout))
+                return real_run(
+                    [sys.executable, '-'],
+                    input=input,
+                    stdout=stdout,
+                    stderr=stderr,
+                    timeout=timeout,
+                    shell=shell,
+                    check=check,
+                )
+
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+            )
+            caller_timeout = 0.4
+            with mock.patch.object(rrp.subprocess, 'run', side_effect=fake_ssh_run):
+                with self.assertRaises(TimeoutError):
+                    runner(['/local/claude'], '/local/d6', {}, caller_timeout)
+
+            self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+            self.assertEqual(len(observed_runs), 1)
+            self.assertEqual(observed_runs[0][0], ['ssh', '-o', 'BatchMode=yes', 'runner@host.example', 'python3', '-'])
+            self.assertEqual(observed_runs[0][1], caller_timeout * 2)
             time.sleep(0.05)
             pids = json.loads(pid_file.read_text(encoding='utf-8'))
             for pid in pids:
@@ -347,7 +397,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
-                transport=_local_script_transport(harness_grace=2.0),
+                transport=_local_script_transport(),
             )
             code, out, err = runner(['/local/claude'], '/local/d6', {}, 0.5)
             self.assertEqual(code, 0)
