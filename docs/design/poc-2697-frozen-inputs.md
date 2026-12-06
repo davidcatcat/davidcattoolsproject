@@ -181,17 +181,21 @@ the files listed.
 - Kind: importer of a named module.
 - Target module: `llmtool.task_submission_cli`.
 - Commit: `2bc3799b87bca3f79c4dea8649758b40b4dd4042`.
-- Expected answer set: three importers.
+- Expected answer set: four importers.
   - `tools/llmtool/llmtool/remote_test_part2.py`: function `run_remote_test`
     has a function-local import `from .task_submission_cli import
     result_head_admitted`.
+  - `tools/llmtool/llmtool/developer_routes/base.py`: function
+    `_exit_diagnostic` has a function-local import `from ..task_submission_cli
+    import _redact_rejected_output`.
   - `tools/llmtool/tests/test_developer_route_task_paths.py`: module-scope
     import as `cli`.
   - `tools/llmtool/tests/test_task_delegate_repair_cap.py`: module-scope
     import.
 - Basis: read the module-scope imports of every file in the read set and the
-  body of `run_remote_test` in `remote_test_part2.py`; manual check found no
-  other import of this module. No command was used.
+  bodies of `run_remote_test` in `remote_test_part2.py` and `_exit_diagnostic`
+  in `developer_routes/base.py`; manual check found no other import of this
+  module. No command was used.
 
 #### I2. Importers of the module `llmtool.developer_routes.base`
 
@@ -280,13 +284,17 @@ the files listed.
 - Kind: function-local importer of a named module.
 - Target module: `llmtool.high_debug`.
 - Commit: `2bc3799b87bca3f79c4dea8649758b40b4dd4042`.
-- Expected answer set: two functions in
+- Expected answer set: four functions in
   `tools/llmtool/tests/test_task_delegate_repair_cap.py` import from it
   locally:
   - `_entry` imports `_d6_name`.
   - `test_missing_report_section_refuses` imports `REPORT_SECTIONS`.
+  - `test_entry_and_event_from_run_high_debug_pass` imports the module as
+    `high_debug` with `from llmtool import high_debug`.
+  - `test_d6_derived_from_another_head_refuses` imports `_d6_name`.
 - Basis: read the whole test module and checked every function for local
-  imports from that module. No command was used.
+  imports from that module, including each named function above. No command
+  was used.
 
 #### I9. Function-local importers of other llmtool modules in `remote_test_part2`
 
