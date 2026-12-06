@@ -135,12 +135,15 @@ def _digest_regular_file(path: str) -> Tuple[str, int]:
             raise ManifestError(reason, name)
         digest = hashlib.sha256()
         size = 0
-        while True:
-            chunk = handle.read(CHUNK_SIZE)
-            if not chunk:
-                break
-            size += len(chunk)
-            digest.update(chunk)
+        try:
+            while True:
+                chunk = handle.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                size += len(chunk)
+                digest.update(chunk)
+        except OSError as error:
+            raise ManifestError(UNREADABLE, name) from error
     return digest.hexdigest(), size
 
 

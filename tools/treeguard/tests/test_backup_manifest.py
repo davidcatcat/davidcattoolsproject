@@ -2,10 +2,14 @@
 
 The tests use only the standard library.  Every file and directory they create
 lives under a temporary directory made in ``setUp`` and removed by ``cleanup``.
+Because the interpreter caches this module and the package before any test can
+make a temporary directory, discovery removes those import caches (only) so the
+source tree is left unchanged.
 """
 
 import ast
 import hashlib
+import importlib.util
 import json
 import os
 import sys
@@ -17,6 +21,50 @@ from unittest import mock
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+_TESTS_DIR = Path(__file__).resolve().parent
+_PACKAGE_DIR = PROJECT_ROOT / 'treeguard'
+
+
+def _cache_path(source):
+    """The import-cache path for ``source``, or None when unsupported."""
+    try:
+        return Path(importlib.util.cache_from_source(str(Path(source).resolve())))
+    except (NotImplementedError, ValueError):
+        return None
+
+
+def _discard_import_caches():
+    """Remove caches written next to these modules during discovery.
+
+    The interpreter writes this module's cache before its first line runs and
+    the imports below add the package's caches.  Deleting them keeps discovery
+    from leaving anything in the source tree; how the interpreter writes caches
+    is not changed.
+    """
+    for directory in (_TESTS_DIR, _PACKAGE_DIR):
+        cache_dir = directory / '__pycache__'
+        try:
+            entries = list(cache_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+        try:
+            cache_dir.rmdir()
+        except OSError:
+            pass
+
+
+_own_cache = _cache_path(__file__)
+if _own_cache is not None:
+    try:
+        _own_cache.unlink()
+    except OSError:
+        pass
 
 from treeguard import backup_manifest
 from treeguard.backup_manifest import (  # noqa: E402
@@ -30,12 +78,15 @@ from treeguard.backup_manifest import (  # noqa: E402
     SYMLINK,
     UNKNOWN_FIELD,
     UNKNOWN_SCHEMA_VERSION,
+    UNREADABLE,
     ManifestError,
     build_manifest,
     manifest_from_json,
     manifest_to_json,
     verify_manifest,
 )
+
+_discard_import_caches()
 
 
 class BackupManifestTests(unittest.TestCase):
@@ -115,6 +166,70 @@ class BackupManifestTests(unittest.TestCase):
             with self.assertRaises(ManifestError) as caught:
                 build_manifest(self.backup, ['victim.bin'])
         self.assertEqual(caught.exception.reason, SYMLINK)
+
+    def test_build_refuses_read_error_with_a_module_reason(self):
+        self.write('broken.bin', b'data')
+        real_open = open
+
+        class FailingRead:
+            def __init__(self, handle):
+                self._handle = handle
+
+            def __enter__(self):
+                self._handle.__enter__()
+                return self
+
+            def __exit__(self, *exc_info):
+                return self._handle.__exit__(*exc_info)
+
+            def fileno(self):
+                return self._handle.fileno()
+
+            def read(self, size=-1):
+                raise OSError('synthetic read failure')
+
+        def failing_open(*args, **kwargs):
+            return FailingRead(real_open(*args, **kwargs))
+
+        with mock.patch('treeguard.backup_manifest.open', create=True,
+                        side_effect=failing_open):
+            with self.assertRaises(ManifestError) as caught:
+                build_manifest(self.backup, ['broken.bin'])
+        self.assertEqual(caught.exception.reason, UNREADABLE)
+
+    def test_verify_reports_read_error_with_a_module_reason(self):
+        self.write('broken.bin', b'data')
+        manifest = build_manifest(self.backup, ['broken.bin'])
+        real_open = open
+
+        class FailingRead:
+            def __init__(self, handle):
+                self._handle = handle
+
+            def __enter__(self):
+                self._handle.__enter__()
+                return self
+
+            def __exit__(self, *exc_info):
+                return self._handle.__exit__(*exc_info)
+
+            def fileno(self):
+                return self._handle.fileno()
+
+            def read(self, size=-1):
+                raise OSError('synthetic read failure')
+
+        def failing_open(*args, **kwargs):
+            return FailingRead(real_open(*args, **kwargs))
+
+        with mock.patch('treeguard.backup_manifest.open', create=True,
+                        side_effect=failing_open):
+            result = verify_manifest(self.backup, manifest)
+        self.assertFalse(result.verified)
+        self.assertEqual(
+            [(difference.name, difference.reason)
+             for difference in result.differences],
+            [('broken.bin', UNREADABLE)])
 
     def test_verify_refuses_symlink_swapped_in_after_lstat(self):
         self.write('item.bin', b'same bytes')
@@ -234,6 +349,13 @@ class BackupManifestTests(unittest.TestCase):
         self.assertEqual(manifest.files['large.bin'].size, length)
         self.assertEqual(manifest.files['large.bin'].digest,
                          hashlib.sha256(data).hexdigest())
+
+    def test_discovery_leaves_no_import_cache_in_the_source_tree(self):
+        for source in (Path(__file__).resolve(),
+                       Path(backup_manifest.__file__).resolve()):
+            cache = _cache_path(source)
+            if cache is not None:
+                self.assertFalse(cache.exists(), str(cache))
 
     def test_module_is_standalone_and_has_no_bytecode_switch(self):
         source = Path(
