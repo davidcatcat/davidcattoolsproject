@@ -119,19 +119,20 @@
   };
   var LEVELS = [1, 2, 3, 4];
   var CAR_Y = { 4: 2, 3: 118 + OY, 2: 384 + OY, 1: 668 + OY };
-  // qa = queue area [dx, dy, w, h, columnWidth] inside the room; no furniture is drawn there.
+  // qa = queue area [dx, dy, w, h, columnWidth, openHeight] inside the room; no furniture is drawn there.
+  // openHeight: how tall the opened fold panel may be where the strip under a low area is free.
   var R = {
     board: { f: 4, x: 470, y: 6, w: 540, h: 50, t: "阻塞公告板", bg: "#ffd9d9", tag: "#d64545", qa: [150, 6, 380, 38, 95], cap: "" },
     inbox: { f: 3, x: 160, y: 12, w: 200, h: 200, t: "收件區", bg: "#e3d3b3", tag: "#c08a2b", qa: [10, 38, 180, 76, 88], cap: "GitHub 開著、還沒建任務的 Issue" },
     pm: { f: 3, x: 370, y: 12, w: 290, h: 200, t: "PM 派工台", bg: "#ffc48c", tag: "#f2643c", qa: [110, 40, 172, 98, 86], cap: "已建任務、等派工的單" },
     consult: { f: 3, x: 670, y: 12, w: 300, h: 200, t: "會診室", bg: "#b7c3ff", tag: "#5b61d6", qa: [160, 44, 132, 96, 132], cap: "已拆單的主單，等子單結束" },
     advisor: { f: 3, x: 980, y: 12, w: 230, h: 200, t: "顧問室", bg: "#8fdcc9", tag: "#2a9d8f", qa: [84, 40, 140, 40, 70], cap: "獨立開發線開著的 PR（owner/ 分支）" },
-    owner: { f: 3, x: 1220, y: 12, w: 212, h: 200, t: "Owner 信箱", bg: "#ff9f9f", tag: "#e0466e", qa: [82, 40, 124, 118, 124], cap: "★ 等你決定（PM 對話回覆）✉ 通知" },
-    dev: { f: 2, x: 160, y: 272, w: 540, h: 206, t: "開發區", bg: "#a6d6ff", tag: "#2f8fe0", qa: [10, 172, 520, 18, 104], cap: "" },
+    owner: { f: 3, x: 1220, y: 12, w: 212, h: 200, t: "Owner 信箱", bg: "#ff9f9f", tag: "#e0466e", qa: [82, 54, 124, 100, 124], stack: true, cap: "★ 等你決定（PM 對話回覆）✉ 通知" },
+    dev: { f: 2, x: 160, y: 272, w: 540, h: 206, t: "開發區", bg: "#a6d6ff", tag: "#2f8fe0", qa: [10, 172, 520, 18, 104, 28], cap: "" },
     rest: { f: 2, x: 710, y: 272, w: 278, h: 206, t: "休息區", bg: "#cfee9c", tag: "#2f9e58", cap: "沒有程序在跑的開發 AI" },
-    test: { f: 2, x: 998, y: 272, w: 300, h: 206, t: "測試機房", bg: "#c5cede", tag: "#169e8e", qa: [10, 156, 282, 20, 94], cap: "EC2 測試和 GitHub CI" },
+    test: { f: 2, x: 998, y: 272, w: 300, h: 206, t: "測試機房", bg: "#c5cede", tag: "#169e8e", qa: [10, 156, 282, 20, 94, 30], cap: "EC2 測試和 GitHub CI" },
     ext: { f: 2, x: 1308, y: 272, w: 124, h: 206, t: "等外部", bg: "#d8d0c8", tag: "#7a7a7a", qa: [10, 40, 104, 100, 104], cap: "等 CI・EC2・額度" },
-    review: { f: 1, x: 160, y: 542, w: 300, h: 228, t: "審查區", bg: "#d2b5ff", tag: "#8a55e0", qa: [10, 168, 240, 40, 120], cap: "正式審查" },
+    review: { f: 1, x: 160, y: 542, w: 300, h: 228, t: "審查區", bg: "#d2b5ff", tag: "#8a55e0", qa: [10, 162, 240, 40, 120], cap: "正式審查" },
     repair: { f: 1, x: 470, y: 542, w: 380, h: 228, t: "修復區", bg: "#ffe066", tag: "#d9920f", qa: [10, 174, 360, 36, 120], cap: "審查沒過，原作者來修" },
     clinic: { f: 1, x: 860, y: 542, w: 340, h: 228, t: "Debug 診所", bg: "#f7a6e3", tag: "#c0369b", qa: [10, 168, 320, 38, 106], cap: "AI Debug 開著、結果還沒記錄的單" },
     ship: { f: 1, x: 1210, y: 542, w: 222, h: 228, t: "出貨口", bg: "#9be3a0", tag: "#3c9a3c", qa: [10, 40, 200, 76, 100], cap: "審查 PASS，等合併上車" }
@@ -177,7 +178,7 @@
   // A figure or machine that can be clicked: the key says whose facts to show.
   function ask(node, key) { node.setAttribute("data-info", key); return node; }
 
-  var belts = {}, lamps = {}, car, ibelt, truck, puff, shipBig, wall = {}, MACH, REV, DESKS = [], pmFig, pmLab, docFig, docLab, advFig;
+  var belts = {}, lamps = {}, car, ibelt, truck, puff, shipBig, wall = {}, MACH, REV, DESKS = [], pmFig, pmLab, DOCS = [], advFig;
   var BEDS = [[R.clinic.x + 18, R.clinic.y + 118], [R.clinic.x + 184, R.clinic.y + 118]];
   var winN = 0;
   function win(room, dx, w) {
@@ -206,7 +207,7 @@
     var shaft = el("div", "v-shaft"); shaft.style.height = (DESIGN_H - 8) + "px"; bldg.appendChild(shaft);
     car = el("div", "v-car", null, el("div", "v-carlbl", "電梯")); bldg.appendChild(car);
     Object.keys(R).forEach(function (k) {
-      var r = R[k], d = el("div", "v-room" + (r.empty ? " nodata" : ""));
+      var r = R[k], d = el("div", "v-room" + (r.empty ? " nodata" : "") + (r.stack ? " stack" : ""));
       d.style.left = r.x + "px"; d.style.top = r.y + "px"; d.style.width = r.w + "px"; d.style.height = r.h + "px"; d.style.backgroundColor = r.bg;
       var sq = el("i"); sq.style.background = r.tag;
       r.cnt = el("span", "v-cnt", r.empty ? "還沒有資料" : "0");
@@ -246,7 +247,7 @@
     dec("sign", R.ext.x + 76, R.ext.y + 150, 4); dec("bench2", R.ext.x + 10, R.ext.y + 160, 4);
     dec("lamp", R.review.x + 262, R.review.y + 118, 4); dec("stamp", R.review.x + 136, R.review.y + 100, 3);
     dec("toolbox", R.repair.x + 150, R.repair.y + 40, 4);
-    dec("medbox", R.clinic.x + 232, R.clinic.y + 46, 4);
+    dec("medbox", R.clinic.x + 142, R.clinic.y + 52, 4);
     BEDS.forEach(function (b) { dec("bed", b[0], b[1], 5); });
     dec("boxes", R.ship.x + 158, R.ship.y + 124, 4);
     truck = el("div", "v-truck", null, el("div", "v-load"), sprite(ART.truck[0], ART.truck[1], 5));
@@ -271,9 +272,11 @@
       dec("desk", r.pos[0] - 10, R.review.y + 108, 4); lab("審查員 " + r.key, r.pos[0] + 26, R.review.y + 146);
       r.fig = figure(r.color, "審查員 " + r.key); ask(r.fig, "rev:" + r.key); place(r.fig, r.pos[0], R.review.y + 66);
     });
-    // the Debug doctor: a nurse hat and a magnifier; busy only while a Debug is open
-    docFig = figure("#ffffff", "Debug 醫生", true); ask(docFig, "dbg"); place(docFig, R.clinic.x + 110, R.clinic.y + 62);
-    docLab = lab("Debug 醫生", R.clinic.x + 134, R.clinic.y + 104);
+    // the Debug doctors, one a bed: a nurse hat and a magnifier; busy only while that bed's Debug is open
+    BEDS.forEach(function (b) {
+      var fig = figure("#ffffff", "Debug 醫生", true); ask(fig, "dbg"); place(fig, b[0] + 4, R.clinic.y + 54);
+      DOCS.push({ fig: fig, lab: lab("Debug 醫生", b[0] + 28, R.clinic.y + 97) });
+    });
     advFig = figure("#58c7b3", "顧問（獨立開發線）"); ask(advFig, "adv"); place(advFig, R.advisor.x + 22, R.advisor.y + 64);
     lab("顧問", R.advisor.x + 46, R.advisor.y + 134);
     pmFig = figure("#f7a07a", "PM"); ask(pmFig, "pm"); place(pmFig, R.pm.x + 26, R.pm.y + 54);
@@ -458,13 +461,13 @@
       v.list.push(c);
       if (reviewing(c)) { if (!v.now.length) m.spot[c.id] = [seat.pos[0] - 6, R.review.y + 44, 130]; v.now.push(c); }
     });
-    m.rooms.clinic.slice(0, BEDS.length).forEach(function (c, i) { m.spot[c.id] = [BEDS[i][0] + 2, BEDS[i][1] - 20, 130]; });
+    m.rooms.clinic.slice(0, BEDS.length).forEach(function (c, i) { m.spot[c.id] = [BEDS[i][0] + 2, BEDS[i][1] + 2, 130]; });
     var onMach = { ec2: 0, linux: 0 };
     m.rooms.test.forEach(function (c) {
       var k = c.running === "ec2" ? "ec2" : c._linux === "running" ? "linux" : "";
       if (!k || onMach[k] >= 2) return;
       var mach = MACH[k === "ec2" ? 0 : 1];
-      m.spot[c.id] = [mach.pos[0] - 4, R.test.y + 104 + onMach[k] * 16, 84];
+      m.spot[c.id] = [mach.pos[0] - 4, R.test.y + 110 + onMach[k] * 16, 84];
       onMach[k]++;
     });
     return m;
@@ -518,18 +521,20 @@
     place(f.btn, x, y); f.btn.hidden = false;
     return f;
   }
-  function layoutQueue(key, list, ax, ay, aw, ah, colW) {
+  function layoutQueue(key, list, ax, ay, aw, ah, colW, openH) {
     var cols = Math.max(1, Math.floor(aw / colW)), rows = Math.max(1, Math.floor((ah + 2) / 19)), slots = cols * rows;
     var cap = Math.min(slots, 8), fold = list.length > cap, show = fold ? cap - 1 : list.length;
+    var open = fold && !!openFold[key];
     list.forEach(function (t, i) {
       var j = Math.min(i, show);
       t.tx = ax + (j % cols) * colW; t.ty = ay + Math.floor(j / cols) * 19; t.key = key; t.maxW = colW - 6;
-      t.hidden = i >= show;
+      // an open panel lists the whole queue, so no ticket is left half covered under it
+      t.hidden = open || i >= show;
     });
     var f = folds[key];
     if (!fold) { if (f) { f.btn.hidden = true; if (f.panel) f.panel.hidden = true; } openFold[key] = false; return; }
     var fx = ax + (show % cols) * colW, fy = ay + Math.floor(show / cols) * 19;
-    var fo = foldFor(key, fx, fy), open = !!openFold[key], more = list.length - show;
+    var fo = foldFor(key, open ? ax + 3 : fx, open ? ay + 3 : fy), more = list.length - show;
     fo.btn.textContent = open ? "▲ 摺回" : "▤ +" + more;
     fo.btn.classList.toggle("open", open);
     fo.btn.setAttribute("aria-expanded", open ? "true" : "false");
@@ -537,14 +542,14 @@
     if (!open) { if (fo.panel) fo.panel.hidden = true; return; }
     if (!fo.panel) { fo.panel = el("div", "v-qpanel"); bldg.appendChild(fo.panel); }
     var p = fo.panel; p.hidden = false;
-    // the panel stays inside the queue area, under the fold button's row
-    var top = fy + 18, h = Math.max(ay + ah - top, 0), tight = h < 20;
-    p.style.left = ax + "px"; p.style.top = (tight ? ay : top) + "px";
-    p.style.width = (tight && fx - ax - 4 > 60 ? fx - ax - 4 : aw) + "px"; p.style.height = (tight ? ah : h) + "px";
+    // the panel takes the queue area itself: never furniture, a wall or the lift
+    p.style.left = ax + "px"; p.style.top = ay + "px";
+    p.style.width = aw + "px"; p.style.height = Math.max(ah, openH || 0) + "px";
     var sigk = list.map(function (t) { return t.id + label(t.c); }).join(",");
     if (p._k !== sigk) {
       p._k = sigk; p.textContent = "";
-      list.slice(show).forEach(function (t) {
+      p.appendChild(el("span", "v-qgap"));   // the fold button sits here
+      list.forEach(function (t) {
         var b = el("button", "", label(t.c)); b.type = "button"; b.setAttribute("data-id", t.id);
         b.style.borderLeftColor = stripeOf(t.c);
         p.appendChild(b);
@@ -575,7 +580,7 @@
       wait[f].forEach(function (t) { t.maxW = 62; });
     });
     lift.riders.forEach(function (t, i) { t.key = "car"; t.slot = i; t.hidden = false; });
-    Object.keys(lists).forEach(function (k) { var r = R[k], q = r.qa; layoutQueue(k, lists[k], r.x + q[0], r.y + q[1], q[2], q[3], q[4]); });
+    Object.keys(lists).forEach(function (k) { var r = R[k], q = r.qa; layoutQueue(k, lists[k], r.x + q[0], r.y + q[1], q[2], q[3], q[4], q[5]); });
     waiting = wait;
   }
   function plan(t) {
@@ -763,10 +768,11 @@
       rooms.repair.filter(function (x) { return !x.running; }).length;
     R.ship.cnt.textContent = "等合併 " + rooms.ship.length;
     R.clinic.cnt.textContent = "看診中 " + rooms.clinic.length;
-    var by = {};
-    rooms.clinic.forEach(function (x) { by[x.debug_now] = 1; });
-    setMood(docFig, rooms.clinic.length > 0, !rooms.clinic.length, rooms.clinic.length ? "focus" : "sleep");
-    docLab.textContent = "Debug 醫生" + (rooms.clinic.length ? " " + Object.keys(by).join("、") : "");
+    DOCS.forEach(function (doc, i) {
+      var sick = rooms.clinic[i];
+      setMood(doc.fig, !!sick, !sick, sick ? "focus" : "sleep");
+      doc.lab.textContent = sick ? String(sick.debug_now) : "Debug 醫生";
+    });
     var asks = m.asksKnown ? d.asks.length : 0;
     R.owner.cnt.textContent = (m.asksKnown ? "等你 " + (asks + rooms.owner.length) : "等你 " + BoardCheck.shown(d.asks)) +
       (m.notices.length ? "・通知 " + m.notices.length : "");
