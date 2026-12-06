@@ -94,6 +94,15 @@
     if (!isObject(payload)) return ["payload: expected object"];
     return sectionErrors(payload, "top_level", "top_level", payload.loading === true);
   }
+  // What one poll attempt means for the view: "unreachable" when the server
+  // could not be reached or answered badly, "rejected" when check(payload)
+  // rejects the shape, "loading" when loading is true, else "current".
+  function outcome(payload, unreachable) {
+    if (unreachable) return "unreachable";
+    if (check(payload).length) return "rejected";
+    if (payload.loading === true) return "loading";
+    return "current";
+  }
   function load() {
     if (table) return Promise.resolve(table);
     if (!loading) {
@@ -118,6 +127,7 @@
   global.BoardCheck = {
     load: load,
     check: check,
+    outcome: outcome,
     loaded: function () { return !!table; },
     unavailable: unavailable,
     shown: shown
