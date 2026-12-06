@@ -77,14 +77,67 @@ def _darwin_candidates(profile, task, required, extras):
     return required - elsewhere
 
 
+class _GitHubRepoReader:
+    """#3662: two-revision repository reader backed by GitHub PR/API responses."""
+
+    def __init__(self, read, base, head, listed_files):
+        self._read = read
+        self._base = base
+        self._head = head
+        self._listed_files = listed_files
+
+    def changed_paths(self, base, head):
+        if base == self._base and head == self._head:
+            return tuple(
+                item['filename'] for item in self._listed_files
+                if type(item) is dict and type(item.get('filename')) is str
+            )
+        data = self._read(f'compare/{base}...{head}')
+        files = data.get('files') if type(data) is dict else None
+        if type(files) is not list:
+            raise OSError('compare unavailable')
+        return tuple(
+            item['filename'] for item in files
+            if type(item) is dict and type(item.get('filename')) is str
+        )
+
+    def list_paths(self, rev):
+        data = self._read(f'git/trees/{rev}?recursive=1')
+        if type(data) is not dict or data.get('truncated') is True:
+            raise OSError('tree unavailable')
+        tree = data.get('tree')
+        if type(tree) is not list:
+            raise OSError('tree unavailable')
+        return tuple(
+            entry['path'] for entry in tree
+            if type(entry) is dict and entry.get('type') == 'blob' and
+            type(entry.get('path')) is str
+        )
+
+    def read_text(self, rev, path):
+        try:
+            data = self._read(f'contents/{path}?ref={rev}')
+        except Exception:
+            return None
+        if type(data) is not dict or data.get('encoding') != 'base64':
+            return None
+        raw_content = data.get('content')
+        if type(raw_content) is not str:
+            return None
+        import base64
+        return base64.b64decode(raw_content).decode('utf-8', 'replace')
+
+
 def _pr_changed_test_modules_for_admission(number, head):
-    """PR added or changed test modules when exact-head data is readable, else ().
+    """PR added, changed, or pinned test modules when exact-head data is readable, else ().
 
     #2491: remote-test admission only widens with this set. A missing or
     unreadable PR file list is never an admission refusal; the declared modules
     are used instead, while the pre-review EC2 gate fails closed.
     #2793: only a module with a present path that the ordered TestProfile
     classifies as unittest widens admission.
+    #3662: also widens with test modules present at head that reference
+    definitions changed between the PR base and head.
     """
     profile = _remote_test_profile()
     if profile is None:
@@ -98,7 +151,7 @@ def _pr_changed_test_modules_for_admission(number, head):
         return value
 
     try:
-        from . import task_advance
+        from . import pinned_tests, task_advance
         snapshot = read(f'pulls/{number}')
         modules, code = task_advance._pr_changed_test_modules(
             number, head, read, snapshot if type(snapshot) is dict else None,
@@ -107,6 +160,20 @@ def _pr_changed_test_modules_for_admission(number, head):
             return ()
         runnable = {_remote_module_stem(profile, item['filename'])
                     for item in listed if item.get('status') != 'removed'}
+        admitted = [module for module in modules if module in runnable]
+        base_info = snapshot.get('base') if type(snapshot) is dict else None
+        base_sha = base_info.get('sha') if type(base_info) is dict else None
+        if (type(base_sha) is str and _SHA.fullmatch(base_sha) is not None and
+                type(head) is str and _SHA.fullmatch(head) is not None and
+                base_sha != head):
+            res = pinned_tests.pinned_test_modules(
+                base_sha, head,
+                reader=_GitHubRepoReader(read, base_sha, head, listed),
+                profile=profile)
+            if res.complete:
+                for mod in res.modules:
+                    if mod not in admitted:
+                        admitted.append(mod)
     except Exception:
         return ()
-    return tuple(module for module in modules if module in runnable)
+    return tuple(sorted(admitted))
