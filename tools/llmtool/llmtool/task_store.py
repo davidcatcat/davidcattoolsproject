@@ -178,7 +178,9 @@ _REVIEW_REPAIR_CLAIM_FIELDS = frozenset((
     'executor_task', 'pr', 'head_sha', 'version', 'attempt', 'state',
     'comment_id', 'packet_sha256', 'claimed_at'))
 _REVIEW_REPAIR_OPTIONAL_FIELDS = frozenset(('repair_task_id', 'family',
-                                             'high_debug_report_sha256', 'high_debug_source_task'))
+                                             'high_debug_report_sha256', 'high_debug_source_task',
+                                             'pm_guidance'))
+_REVIEW_REPAIR_GUIDANCE_FIELDS = frozenset(('pm_session_id', 'recorded_at', 'sha256'))
 # #2367: the claims one repair family may store, numbered 1..N by 'attempt':
 # the policy repair bound (run_budget.MAX_REPAIR_ATTEMPTS, from policy.json)
 # plus one replaced (FAILED) retry claim. The floor keeps every record written
@@ -3307,6 +3309,12 @@ def _validate(record, *, strict=True, repository_pattern=None):
                       type(item['high_debug_source_task']) is not str or
                       re.fullmatch(r'[0-9a-f]{32}', item['high_debug_source_task']) is None or
                       item['high_debug_source_task'] == record['task_id'])) or
+                    ('pm_guidance' in item and
+                     (type(item['pm_guidance']) is not dict or
+                      set(item['pm_guidance']) != _REVIEW_REPAIR_GUIDANCE_FIELDS or
+                      not _safe_identifier(item['pm_guidance'].get('pm_session_id'), SESSION_ID) or
+                      not _valid_utc_seconds(item['pm_guidance'].get('recorded_at')) or
+                      not _hex64(item['pm_guidance'].get('sha256')))) or
                     item.get('state') not in ('CLAIMED', 'DISPATCHED', 'UNKNOWN', 'FAILED') or
                     (item.get('comment_id') is not None and
                      (type(item['comment_id']) is not int or item['comment_id'] < 0)) or
