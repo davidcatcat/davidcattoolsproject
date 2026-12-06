@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import errno
 import json
 import os
@@ -92,30 +91,73 @@ class OwnerAnchorsError(Exception):
         super().__init__(code)
 
 
-@dataclass(frozen=True)
-class GitHubLogins:
+class _FrozenRecord:
+    """Base for immutable anchor value objects without dataclass module-lookup."""
+
+    __slots__ = ()
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self):
+            return NotImplemented
+        return tuple(getattr(self, slot) for slot in self.__slots__) == tuple(
+            getattr(other, slot) for slot in other.__slots__
+        )
+
+    def __hash__(self) -> int:
+        return hash((type(self), *(getattr(self, slot) for slot in self.__slots__)))
+
+    def __repr__(self) -> str:
+        fields = ", ".join(f"{slot}={getattr(self, slot)!r}" for slot in self.__slots__)
+        return f"{type(self).__name__}({fields})"
+
+
+class GitHubLogins(_FrozenRecord):
     """Validated GitHub account logins from ``owner-anchors.json``."""
 
-    owner: str
-    ai: str
+    __slots__ = ("owner", "ai")
+
+    def __init__(self, owner: str, ai: str) -> None:
+        object.__setattr__(self, "owner", owner)
+        object.__setattr__(self, "ai", ai)
 
 
-@dataclass(frozen=True)
-class GwAgentPolicy:
+class GwAgentPolicy(_FrozenRecord):
     """Validated ``gw_agent_policy`` anchors from ``owner-anchors.json``."""
 
-    issue_number: int
-    comment_id: int | None = None
+    __slots__ = ("issue_number", "comment_id")
+
+    def __init__(self, issue_number: int, comment_id: int | None = None) -> None:
+        object.__setattr__(self, "issue_number", issue_number)
+        object.__setattr__(self, "comment_id", comment_id)
 
 
-@dataclass(frozen=True)
-class OwnerAnchors:
+class OwnerAnchors(_FrozenRecord):
     """Immutable validated contents of ``owner-anchors.json``."""
 
-    schema_version: int
-    github_logins: GitHubLogins
-    gw_agent_policy: GwAgentPolicy
-    retain_release_issues: tuple[int, ...] | None = None
+    __slots__ = (
+        "schema_version",
+        "github_logins",
+        "gw_agent_policy",
+        "retain_release_issues",
+    )
+
+    def __init__(
+        self,
+        schema_version: int,
+        github_logins: GitHubLogins,
+        gw_agent_policy: GwAgentPolicy,
+        retain_release_issues: tuple[int, ...] | None = None,
+    ) -> None:
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "github_logins", github_logins)
+        object.__setattr__(self, "gw_agent_policy", gw_agent_policy)
+        object.__setattr__(self, "retain_release_issues", retain_release_issues)
 
 
 def _fail(code: str) -> None:

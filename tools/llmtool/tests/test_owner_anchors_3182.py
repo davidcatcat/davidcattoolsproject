@@ -1,7 +1,6 @@
 """Tests for tools/llmtool/llmtool/owner_anchors.py (invented values only)."""
 
 import ast
-from dataclasses import FrozenInstanceError
 import importlib.util
 import json
 import os
@@ -102,12 +101,14 @@ class OwnerAnchorsModuleTest(unittest.TestCase):
         self.assertEqual(anchors.retain_release_issues, (11, 22))
         self.assertIsInstance(anchors.retain_release_issues, tuple)
 
-        with self.assertRaises(FrozenInstanceError):
+        with self.assertRaises(AttributeError):
             anchors.schema_version = 2
-        with self.assertRaises(FrozenInstanceError):
+        with self.assertRaises(AttributeError):
             anchors.github_logins.owner = "other-owner"
-        with self.assertRaises(FrozenInstanceError):
+        with self.assertRaises(AttributeError):
             anchors.gw_agent_policy.issue_number = 99
+        with self.assertRaises(AttributeError):
+            del anchors.schema_version
 
     def test_optional_fields_may_be_omitted(self):
         payload = {
