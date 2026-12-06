@@ -333,7 +333,9 @@ class ReviewReadersSkipRulingClaimsTests(unittest.TestCase):
         self.assertEqual(store.get(TASK).get('completion_events') or [], [])
         self.assertEqual(store.get(TASK)['review_dispatch_claim'], before['review_dispatch_claim'])
 
-        # Any purpose key value (not only 'dispute_ruling') is refused right after _claim_for.
+        # #2680: a purpose value review_classify answers unknown for is not a
+        # ruling claim, so with no formal match the recorder reports the claim
+        # missing rather than reading the raw purpose key itself.
         other_purpose = dict(before['review_dispatch_claim'][1], purpose='other')
         patched_task = dict(before, review_dispatch_claim=[formal, other_purpose])
 
@@ -349,7 +351,7 @@ class ReviewReadersSkipRulingClaimsTests(unittest.TestCase):
                 store=_OverrideStore(), task_id=TASK, executor_task=EXECUTOR,
                 pr_number=PR, version=2, github_get=fake_get)
         self.assertEqual(caught_other.exception.review_dispatch_code,
-                         'REVIEW_RESULT_CLAIM_INVALID')
+                         'REVIEW_RESULT_CLAIM_MISSING')
         self.assertEqual(github_calls, [])
 
     def test_a2_settle_candidate_returns_false_for_purpose_claim(self):
