@@ -297,7 +297,8 @@ def _ssh_transport(argv, script, timeout):
 
 def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
                     store=None, config_path=None, transport=None,
-                    hosted=False, get=None, post=None, get_bytes=None, now=None):
+                    hosted=False, get=None, post=None, get_bytes=None, now=None,
+                    local=False, local_check=None):
     """Run one SSH session after local Task, D6, module and config admission."""
     store = TaskStore() if store is None else store
     try:
@@ -318,7 +319,7 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
             type(sha) is not str or not _SHA.fullmatch(sha) or
             type(ref) is not str or not _REF.fullmatch(ref)):
         return denied('ARGUMENT_INVALID')
-    evidence = task.get('completion', {}).get('evidence', {}) if type(task.get('completion')) is dict else {}
+    evidence =task.get('completion', {}).get('evidence', {}) if type(task.get('completion')) is dict else {}
     callback = task.get('developer', {}).get('direct_result_callback') if type(task.get('developer')) is dict else None
     callback_evidence = callback.get('evidence') if type(callback) is dict else None
     if not (type(evidence) is dict and evidence.get('common_dir')):
@@ -388,6 +389,9 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     selected = tuple(sorted(set(modules or admitted)))
     if not selected or not set(selected).issubset(admitted):
         return denied('MODULE_NOT_ADMITTED')
+    if local:  # #3560 S2: remote_test_local.py
+        return _run_local(store, task_id, task, executor_task, sha, selected,
+                          registration, local_check, hosted)
     if hosted:
         return _run_hosted(store, task_id, task, executor_task=executor_task,
                            sha=sha, ref=ref, modules=selected,

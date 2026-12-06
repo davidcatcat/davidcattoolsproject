@@ -259,7 +259,10 @@ class SelfdevTestBackendValidationTests(unittest.TestCase):
             ('wrong_type_int', '{"backend": 123}'),
             ('wrong_type_list', '{"backend": ["ec2"]}'),
             ('wrong_type_top_array', '["ec2"]'),
-            ('unknown_value', '{"backend": "local"}'),
+            # Issue #3560 slice S2 (R5): "local" is now a known backend, but
+            # without the local-risk acknowledgement it still refuses.
+            ('local_without_acknowledgement', '{"backend": "local"}'),
+            ('unknown_value', '{"backend": "remote"}'),
             ('unknown_case', '{"backend": "EC2"}'),
             ('boolean_true', '{"backend": true}'),
             ('boolean_false', '{"backend": false}'),
