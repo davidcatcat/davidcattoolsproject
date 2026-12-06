@@ -528,9 +528,9 @@ class TerminalEnvironmentTests(unittest.TestCase):
 
 
 class LockFileTests(unittest.TestCase):
-    def take(self, state):
-        """_take_lock under a permissive file-creation mask (none at all)."""
-        old = os.umask(0)
+    def take(self, state, mask=0):
+        """_take_lock under the given file-creation mask (default: none at all)."""
+        old = os.umask(mask)
         try:
             fd = term._take_lock(state)
         finally:
@@ -538,6 +538,33 @@ class LockFileTests(unittest.TestCase):
         if fd is not None:
             self.addCleanup(os.close, fd)
         return fd
+
+    def test_the_lock_file_is_owner_only_under_a_restrictive_mask_and_reopens(self):
+        state = short_tmp(self)
+        path = os.path.join(state, term.LOCK_NAME)
+        old = os.umask(0o777)                               # the mask alone would leave mode 000
+        try:
+            fd = term._take_lock(state)
+        finally:
+            os.umask(old)
+        self.assertIsNotNone(fd)
+        try:
+            st = os.stat(path)
+            self.assertEqual((st.st_uid, st.st_mode & 0o777), (os.getuid(), 0o600))
+        finally:
+            os.close(fd)                                    # the first host ends
+        again = self.take(state, mask=0o777)                # the next start reopens the file
+        self.assertIsNotNone(again)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_an_existing_lock_file_the_owner_cannot_open_is_made_owner_only(self):
+        state = short_tmp(self)
+        path = os.path.join(state, term.LOCK_NAME)
+        with open(path, "w"):
+            pass
+        os.chmod(path, 0o000)
+        self.assertIsNotNone(self.take(state))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
     def test_the_lock_file_is_owner_only_whatever_the_mask(self):
         state = short_tmp(self)

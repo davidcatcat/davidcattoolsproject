@@ -50,6 +50,7 @@ import select
 import signal
 import socket
 import socketserver
+import stat
 import struct
 import sys
 import termios
@@ -578,17 +579,35 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         super().__init__(path, _Handler)
 
 
+def _open_lock(path: str) -> int:
+    """Open (or create) the lock file read-write without following a link.
+
+    When this user owns the regular file at path but its mode refuses the open,
+    the mode is set to 0600 and the open is tried once more; anything else is
+    raised as it is."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        return os.open(path, flags, 0o600)
+    except PermissionError:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise
+        os.chmod(path, 0o600)
+        return os.open(path, flags, 0o600)
+
+
 def _take_lock(state_dir: str) -> int | None:
     """The open, exclusively locked host.lock, or None when another host holds it.
 
-    The file is made owner-only by this code, whatever file-creation mask the
-    host inherited: it is created with mode 0600 (a mask can only take bits
-    away), and an existing file with any group or other bit is set to 0600.
-    A link in its place is not followed."""
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(os.path.join(state_dir, LOCK_NAME), flags, 0o600)
+    The file's mode is set to exactly 0600 by this code, whatever file-creation
+    mask the host inherited: a mask can only take bits away from the 0600 given
+    to os.open (a mask such as 0777 leaves mode 000), so the opened file is set
+    to 0600 with os.fchmod whenever its mode is anything else. A file this user
+    owns but cannot open (for example mode 000 left by an earlier start) is set
+    to 0600 and opened once more. A link in its place is not followed."""
+    fd = _open_lock(os.path.join(state_dir, LOCK_NAME))
     try:
-        if os.fstat(fd).st_mode & 0o077:
+        if os.fstat(fd).st_mode & 0o7777 != 0o600:
             os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
