@@ -57,15 +57,10 @@ _PROPOSAL_TREE_LIMIT = 8 * 1024 * 1024
 # #2281 (Owner 2026-11-19): read and write path counts of a Developer Task scope.
 _TASK_PATH_LIMIT = 1024
 _TIMEOUT = 10
-# seconds per registered test module. #1703: test_task_completion alone needs about
-# 310 s on the Mac (300 s caused TEST_RUNNER_TIMEOUT); the gw-agent wiring module ~240 s.
-# #2281 row 10: the optional policy.json key local_test_timeout_seconds overrides
-# this per-module default; the whole-run bound stays three times the chosen value.
+# Seconds per test module (#1703: the slowest needs ~310 s on the Mac); #2281 row
+# 10: policy.json local_test_timeout_seconds overrides it.
 _TEST_TIMEOUT = 600
-# #2543: wall-clock bound for one whole local run (all modules in sequence).
-# Without it a Task with many eligible modules ran for hours on the Owner Mac
-# while task advance held its locks. Three modules at the per-module cap; the
-# slowest measured module is ~310 s (#1703 above), so about five slow modules fit.
+# #2543: wall-clock bound for one whole local run, three per-module caps.
 _TEST_TOTAL_TIMEOUT = 3 * _TEST_TIMEOUT
 _TEST_OUTPUT_LIMIT = 256 * 1024
 # The completion gate reads ``ci_trust`` from trust.json at use time (see
@@ -1161,14 +1156,10 @@ _REVIEW_AUTHOR_ROUTES = ('claude', 'codex', 'agy', 'opencode', 'company-gw', 'gw
 def _recorded_run_family(profile, model):
     """Return the formal Reviewer family of a recorded run model, else None.
 
-    #2302 part 1 (v91 finding 2, A1c): the family comes from the model the run
-    recorded (developer_routes.model_family), never from its route. 'claude'
-    and 'codex' are the Reviewer families; any other known family is 'other'.
-    A model whose family cannot be determined fails closed (None) on the
-    claude, codex and agy routes. The multi-vendor opencode, company-gw and
-    gw-agent routes keep their former reading of such a name (Claude or Codex
-    marker, else 'other'); a gw-agent model of unknown family is refused at
-    dispatch, so only a legacy record or a gateway-served name reaches it.
+    #2302 part 1 (A1c): the family comes from the recorded model, never the
+    route; non-Claude/Codex families are 'other'. An unknown family fails
+    closed (None) on claude, codex and agy; the multi-vendor routes keep their
+    former name reading (Claude or Codex marker, else 'other').
     """
     from .developer_routes import MODEL_FAMILY_UNKNOWN, model_family
     if profile not in _REVIEW_AUTHOR_ROUTES:
@@ -1184,12 +1175,8 @@ def _recorded_run_family(profile, model):
 def _reviewer_author_family(developer):
     """Return the known family relevant to formal Reviewer separation.
 
-    #2302 part 1 (v91 finding 2): a record that names its run model takes the
-    family of that model on every route, so a Claude, AGY or gw-agent run of
-    any vendor's model is separated from that vendor's Reviewer. A model of no
-    determinable family fails closed. A legacy record with no model keeps the
-    result its route profile gave before: claude, codex, the multi-vendor
-    routes as 'other', and AGY unknown.
+    #2302 part 1: a record naming its run model takes that model's family on
+    every route; a legacy record with no model keeps its route reading.
     """
     if type(developer) is not dict:
         return None
@@ -1220,24 +1207,13 @@ def _review_family_compatible(developer, reviewer_identity):
 
 
 def _task_has_recorded_handoff(task):
-    """#3678 HF-1b: True when the Task records a review repair claim.
-
-    Only such a Task can carry a direct handoff to a successor writer; any
-    other Task keeps its root-author family reading exactly as before.
-    """
-    if type(task) is not dict:
-        return False
-    claims = task.get('review_repair_claims')
+    # #3678 HF-1b: only a Task with review repair claims can carry a handoff.
+    claims = task.get('review_repair_claims') if type(task) is dict else None
     return type(claims) is list and bool(claims)
 
 
 def _head_writer_families(task, store=None):
-    """#3678 HF-1b: the HF-1a writer family set of a reviewed head, or None.
-
-    The set comes from ``reviewer_families.head_writer_families`` and is never
-    restated here. A Task store is opened only when the Task records a handoff
-    and the caller passed none.
-    """
+    """#3678 HF-1b: the HF-1a writer family set of a reviewed head, or None."""
     from . import reviewer_families
     if store is None and _task_has_recorded_handoff(task):
         from .task_store import TaskStore
@@ -1246,16 +1222,13 @@ def _head_writer_families(task, store=None):
 
 
 def _review_task_family_compatible(task, reviewer_identity, store=None):
-    """#3678 HF-1b: is this Reviewer allowed for every family that wrote the head.
+    """#3678 HF-1b: refuse a Reviewer of any family that wrote the head.
 
-    A Task with no recorded handoff is decided exactly as before, by the root
-    author record. Otherwise the HF-1a family set decides: the Reviewer is
-    refused when its family matches any writer family, or when the set is the
-    cannot-establish value (None).
+    With no recorded handoff the root author record decides, as on main;
+    otherwise the HF-1a set does (None, cannot establish, refuses).
     """
-    if type(task) is not dict:
-        return False
-    if not _review_family_compatible(task.get('developer'), reviewer_identity):
+    if type(task) is not dict or not _review_family_compatible(
+            task.get('developer'), reviewer_identity):
         return False
     if not _task_has_recorded_handoff(task):
         return True
@@ -1285,9 +1258,6 @@ def _company_gw_text_proposal_pm_session(task_record, executor_identity):
             _native_session_identity(pm_session) is None):
         return None
     return pm_session
-
-
-
 
 
 def _labels_equal(labels, expected):
@@ -1390,14 +1360,10 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
     reviewer_login = reviewer.github_login
     binding_line = _review_binding_line(task_id, run_id, contract_digest, result_sha)
     review = None if reviewer_login is None else latest.get(reviewer_login.casefold(), (None, None))[1]
-    # GitHub refuses APPROVE from a PR's own author and all agents post as one
-    # account, so the Reviewer posts its exact-HEAD verdict as a PR comment;
-    # its latest bound one is its disposition unless a newer PR review
-    # supersedes it. A later verdict naming this HEAD without the binding line
-    # still supersedes an earlier acceptance, then fails the binding gate.
-    # Limitation: one OS user and one GitHub account bind no comment or review
-    # to the Reviewer Session (any agent could post a bound ACCEPT); this is
-    # process discipline. The D6 Reviewer record checked below remains.
+    # All agents post as one account (no self-APPROVE), so the Reviewer's latest
+    # exact-HEAD verdict comment is its disposition unless a newer PR review
+    # supersedes it; an unbound later verdict still supersedes, then fails the
+    # binding gate. Binding it to the Reviewer Session is process discipline.
     comments = _github_get(f'issues/{pr_number}/comments?per_page=100')
     if type(comments) is not list or len(comments) >= 100 or any(
             type(comment) is not dict for comment in comments):
@@ -1437,12 +1403,9 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                     _rc.classify_verdict_word(marker.group(2), _rc.PLACE_MARKER_STATUS) and
                     status.group(2) == result_sha)
         marker_pass = standard and _rc.eligible_to_pass(word)
-        if marker_pass:
-            pass_task = load_completion_task_record()
-            if (type(pass_task) is not dict or
-                    not _review_task_family_compatible(
-                        pass_task, reviewer.trusted_agent_id)):
-                unsupported_family_comment = True
+        if marker_pass and not _review_task_family_compatible(
+                load_completion_task_record(), reviewer.trusted_agent_id):
+            unsupported_family_comment = True
         # #1019: Codex and the AGY Reviewer both return a structured, fully
         # binding PASS. Each is accepted only from its own Reviewer D6 and its
         # one matching COMPLETED claim; any other PASS stays advisory.
@@ -1521,9 +1484,7 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             claude_task_record = load_completion_task_record()
             claude_family_compatible = (
                 reviewer.trusted_agent_id == 'claude-reviewer' and
-                type(claude_task_record) is dict and
-                _review_task_family_compatible(claude_task_record,
-                                               reviewer.trusted_agent_id))
+                _review_task_family_compatible(claude_task_record, 'claude-reviewer'))
         else:
             claude_family_compatible = False
         accepted = (marker_pass and (
@@ -1595,13 +1556,9 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
     if reviewer.native_session_id in (None, 'UNKNOWN'):
         missing.append('REVIEWER_NATIVE_SESSION_UNVERIFIED')
     elif executor_native_session_id in (None, 'UNKNOWN'):
-        # #1241: company-gw only proposes a text diff and exposes no native
-        # session; the PM applies it in the registered company-gw D6. There,
-        # independence rests on the bound cross-family Reviewer on its own D6,
-        # whose native session must differ from the PM session. Both sides are
-        # compared as normalized identities (the Task stores `pm-<native>`).
-        # Every other route, and any company-gw record that does not match
-        # exactly, keeps the fail-closed rule.
+        # #1241: a PM-applied company-gw text proposal exposes no native session;
+        # its Reviewer session must differ from the PM session (normalized, the
+        # Task stores `pm-<native>`). Anything else keeps the fail-closed rule.
         pm_session = None
         if executor_identity == 'company-gw':
             try:
