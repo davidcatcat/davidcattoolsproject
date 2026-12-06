@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from llmtool import ec2_test_line
 from llmtool import main_incident as mi
 from llmtool import main_incident_store as incident_store
 from llmtool import remote_test
@@ -79,6 +80,17 @@ class IncidentRemoteTestTests(unittest.TestCase):
         }))
         self.config.chmod(0o600)
         self.calls = []
+        # #3657: EC2 calls pass through the waiting line. Keep the line in this
+        # test's own directory, with a clock that lets a busy answer reach its
+        # bound without real waiting.
+        clock = [0.0]
+        line = ec2_test_line.Line(
+            base / 'ec2-test-line', poll_seconds=0.01,
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            clock=lambda: clock[0])
+        patcher = patch.object(ec2_test_line, 'default_line', return_value=line)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.record = self.make_incident(TESTS)
         self.incident = self.record['incident_id']
 
