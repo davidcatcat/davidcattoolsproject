@@ -873,6 +873,46 @@ class VersionSpaceTableTest(unittest.TestCase):
                     review_classify.classify_version_space(_FrozenDict(item)), expected)
 
 
+TEST_FAILURE_PACKET_ROWS = (
+    ('version 0 and comment_id 0', {'version': 0, 'verdict_comment_id': 0}, True),
+    ('version 0, comment_id 0, extra keys',
+     {'version': 0, 'verdict_comment_id': 0, 'failed_head': HEAD}, True),
+    ('review version 1 and comment_id 0', {'version': 1, 'verdict_comment_id': 0}, False),
+    ('version 0 and comment_id 9', {'version': 0, 'verdict_comment_id': 9}, False),
+    ('review version 1 and comment_id 9', {'version': 1, 'verdict_comment_id': 9}, False),
+    ('bool version False and comment_id 0',
+     {'version': False, 'verdict_comment_id': 0}, False),
+    ('version 0 and bool comment_id False',
+     {'version': 0, 'verdict_comment_id': False}, False),
+    ('string version 0 and comment_id 0', {'version': '0', 'verdict_comment_id': 0}, False),
+    ('version 0 and string comment_id 0', {'version': 0, 'verdict_comment_id': '0'}, False),
+    ('missing comment_id', {'version': 0}, False),
+    ('missing version', {'verdict_comment_id': 0}, False),
+    ('empty dict', {}, False),
+    ('non-dict None', None, False),
+    ('non-dict list', [], False),
+    ('non-dict int 0', 0, False),
+)
+
+
+class TestFailurePacketTableTest(unittest.TestCase):
+    def test_every_row(self):
+        for case, packet, expected in TEST_FAILURE_PACKET_ROWS:
+            with self.subTest(case=case):
+                before = copy.deepcopy(packet)
+                self.assertIs(review_classify.is_test_failure_repair_packet(packet), expected)
+                self.assertEqual(packet, before)
+
+    def test_a_dict_subclass_packet_is_read_without_change(self):
+        for case, packet, expected in TEST_FAILURE_PACKET_ROWS:
+            if type(packet) is not dict:
+                continue
+            with self.subTest(case=case):
+                self.assertIs(
+                    review_classify.is_test_failure_repair_packet(_FrozenDict(packet)),
+                    expected)
+
+
 class VerdictWordTableTest(unittest.TestCase):
     def test_every_place_accepts_exactly_its_words(self):
         self.assertEqual(set(review_classify.PLACES), set(EXPECTED_WORDS))
