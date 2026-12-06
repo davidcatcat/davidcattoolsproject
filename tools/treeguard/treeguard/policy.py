@@ -8,7 +8,7 @@ file is read in this module.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Union
 
 __all__ = [
     'EvidenceContext',
@@ -105,21 +105,35 @@ class DefaultDenyPolicy(Policy):
         return Decision(allowed=False, reason=REASON_DEFAULT_DENY)
 
 
-# A policy is anything callable with one EvidenceContext argument.
-PolicyCallback = Callable[[EvidenceContext], object]
+# A policy is an object of the defined Policy interface or anything
+# callable with one EvidenceContext argument.
+PolicyCallback = Union[Policy, Callable[[EvidenceContext], object]]
+
+
+def _invoke(policy: PolicyCallback,
+            context: EvidenceContext) -> object:
+    """Invoke the policy for one evidence context and return its answer.
+
+    An object of the defined Policy interface is invoked through its
+    evaluate(context) method; anything else callable is called directly.
+    """
+    if isinstance(policy, Policy):
+        return policy.evaluate(context)
+    return policy(context)
 
 
 def evaluate_policy(policy: PolicyCallback,
                     context: EvidenceContext) -> Decision:
     """Turn the answer of any policy into a final decision.
 
-    An answer that is not a Decision (a boolean, a dictionary, a string,
-    nothing at all) and a policy that raises are each treated as denied with
-    their own stable reason. Only an allowed Decision value from the policy
-    gives an allowed result.
+    The policy may be an object of the defined Policy interface or any
+    callable taking one EvidenceContext. An answer that is not a Decision
+    (a boolean, a dictionary, a string, nothing at all) and a policy that
+    raises are each treated as denied with their own stable reason. Only
+    an allowed Decision value from the policy gives an allowed result.
     """
     try:
-        answer = policy(context)
+        answer = _invoke(policy, context)
     except Exception:
         return Decision(allowed=False, reason=REASON_POLICY_RAISED)
     if type(answer) is not Decision:

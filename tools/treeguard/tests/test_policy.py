@@ -227,12 +227,40 @@ class EvaluatePolicyTests(unittest.TestCase):
         self.assertIs(result.allowed, False)
         self.assertEqual(result.reason, 'DENIED_BY_POLICY')
 
-    def test_default_policy_runs_through_evaluate_policy(self):
-        self.assert_denied_with(
-            evaluate_policy(DefaultDenyPolicy().evaluate, CONTEXT),
-            REASON_DEFAULT_DENY)
+    def test_default_policy_instance_runs_through_evaluate_policy(self):
+        self.assert_denied_with(evaluate_policy(DefaultDenyPolicy(), CONTEXT),
+                                REASON_DEFAULT_DENY)
 
-    def test_evaluate_policy_works_for_any_policy(self):
+    def test_a_policy_implementation_instance_allows(self):
+        class _AllowingPolicy(Policy):
+            def evaluate(self, context):
+                return Decision(True, 'ALLOWED_BY_POLICY_INSTANCE')
+
+        policy = _AllowingPolicy()
+        self.assertIsInstance(policy, Policy)
+        result = evaluate_policy(policy, CONTEXT)
+        self.assertIs(type(result), Decision)
+        self.assertIs(result.allowed, True)
+        self.assertEqual(result.reason, 'ALLOWED_BY_POLICY_INSTANCE')
+
+    def test_a_policy_implementation_instance_denies(self):
+        class _DenyingPolicy(Policy):
+            def evaluate(self, context):
+                return Decision(False, 'DENIED_BY_POLICY_INSTANCE')
+
+        result = evaluate_policy(_DenyingPolicy(), CONTEXT)
+        self.assertIs(result.allowed, False)
+        self.assertEqual(result.reason, 'DENIED_BY_POLICY_INSTANCE')
+
+    def test_a_policy_implementation_instance_that_raises_is_denied(self):
+        class _RaisingPolicy(Policy):
+            def evaluate(self, context):
+                raise RuntimeError('synthetic')
+
+        self.assert_denied_with(evaluate_policy(_RaisingPolicy(), CONTEXT),
+                                REASON_POLICY_RAISED)
+
+    def test_evaluate_policy_works_for_any_callable_policy(self):
         def _plain_function_policy(context):
             self.assertIs(context, CONTEXT)
             return Decision(True, 'ALLOWED_BY_PLAIN_FUNCTION')
@@ -240,6 +268,9 @@ class EvaluatePolicyTests(unittest.TestCase):
         result = evaluate_policy(_plain_function_policy, CONTEXT)
         self.assertIs(result.allowed, True)
         self.assertEqual(result.reason, 'ALLOWED_BY_PLAIN_FUNCTION')
+        self.assert_denied_with(
+            evaluate_policy(DefaultDenyPolicy().evaluate, CONTEXT),
+            REASON_DEFAULT_DENY)
 
 
 if __name__ == '__main__':
