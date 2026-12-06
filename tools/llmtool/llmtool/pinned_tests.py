@@ -210,12 +210,24 @@ def _git_reader(root, deadline_at, monotonic_fn):
     """Build (list_files, read_file) backed by git in root under deadline_at."""
     root_str = str(root)
     tree_cache = {}
+    verified_revs = set()
 
     def remaining_timeout():
         left = deadline_at - monotonic_fn()
         if left <= 0:
             raise TimeoutError('deadline reached')
         return min(_CALL_TIMEOUT_SECONDS, left)
+
+    def ensure_rev(rev):
+        if rev in verified_revs or rev in tree_cache:
+            return
+        proc = subprocess.run(
+            ['git', '-C', root_str, 'rev-parse', '--verify', f'{rev}^{{tree}}'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=remaining_timeout(), check=False)
+        if proc.returncode != 0:
+            raise OSError(f'git rev-parse failed for {rev}')
+        verified_revs.add(rev)
 
     def list_files(rev):
         if rev in tree_cache:
@@ -235,6 +247,7 @@ def _git_reader(root, deadline_at, monotonic_fn):
         if rev in tree_cache and path not in tree_cache[rev]:
             return None
         if rev not in tree_cache:
+            ensure_rev(rev)
             exists = subprocess.run(
                 ['git', '-C', root_str, 'cat-file', '-e', f'{rev}:{path}'],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

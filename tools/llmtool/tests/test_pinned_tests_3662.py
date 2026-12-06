@@ -307,7 +307,7 @@ class PinnedTestsAdvanceAndAdmissionTests(unittest.TestCase):
         sent = []
 
         def transport(argv, _script, _timeout):
-            sent.extend(argv[12:])
+            sent.extend(argv[14:])
             return SimpleNamespace(
                 stdout=self._pass_receipt_bytes(head_sha, (DECLARED, PINNED)),
                 stderr=b'', returncode=0)
