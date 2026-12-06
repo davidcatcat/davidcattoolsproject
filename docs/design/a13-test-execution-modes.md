@@ -196,10 +196,17 @@ one first-come-first-served line (`llmtool/ec2_test_line.py`). The `local` and
   head moved is denied (`RECEIPT_HEAD_MISMATCH` or `RECEIPT_HEAD_UNRECORDED`),
   and one whose head and module list now have a usable receipt returns that
   receipt, both without an EC2 call. An incident call whose incident is no
-  longer open or whose SHA is no longer recorded is denied the same way.
+  longer open or whose SHA is no longer recorded is denied the same way. The
+  checks fail closed: a Task or incident that can no longer be read gets the
+  same refusal as at admission (`TASK_UNREADABLE`, `INCIDENT_UNKNOWN` or
+  `INCIDENT_UNREADABLE`), without an EC2 call.
 - **Bounds.** When the first call gets a busy answer from EC2 (exit 75, no
   output) it keeps its place and retries every 30 seconds for no longer than
-  the SSH timeout of one remote test (the existing timeout value). After that
+  the SSH timeout of one remote test (the existing timeout value), measured
+  from its first send and counting the time the busy answers took. Every
+  retry starts strictly before that time ends: a retry whose 30-second wait
+  would reach it is not made, and a wait that wakes at or after it sends
+  nothing more. Each send keeps its own unchanged SSH timeout. After that
   the busy outcome is recorded exactly as before. Timeout, unreachable and
   unsafe-lock outcomes are never retried by the line. Receipt and outcome
   shapes, the command digest and the remote script are unchanged.

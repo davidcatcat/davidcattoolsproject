@@ -32,7 +32,9 @@ Invariants:
 Bounds: when the first call in line gets a busy answer from EC2 (exit 75 with
 no output) it keeps its place and retries every ``BUSY_RETRY_SECONDS`` for no
 longer than ``budget`` seconds, which the callers take from the existing SSH
-timeout of one remote test. After that the busy result is returned unchanged.
+timeout of one remote test: every retry starts strictly before that budget
+ends, and no retry starts at or after it. After that the busy result is
+returned unchanged. Each send keeps its own unchanged SSH timeout.
 Timeout, unreachable and unsafe-lock results are never retried by the line.
 A symlinked, foreign-owned or group/other-accessible line directory is
 refused with ``LINE_UNSAFE`` before any EC2 call.
@@ -312,20 +314,26 @@ def send_until_free(send, budget):
     """Call ``send()``; while EC2 answers busy, retry for at most ``budget`` seconds.
 
     Only the busy answer is retried. Any other result is returned at once and
-    any exception (timeout, unreachable) propagates unchanged. After the
-    budget the last busy result is returned unchanged.
+    any exception (timeout, unreachable) propagates unchanged. Every retry
+    starts strictly before ``start + budget``, measured on the monotonic clock
+    and counting the time the busy answers themselves took: a retry whose
+    wait would reach the deadline is not made, and a wait that wakes at or
+    after the deadline sends nothing more. Then the last busy result is
+    returned unchanged.
     """
-    if type(budget) not in (int, float) or budget != budget or budget < 0:
+    if (type(budget) not in (int, float) or budget != budget or budget < 0 or
+            budget == float('inf')):
         budget = 0
-    start = _monotonic()
+    deadline = _monotonic() + budget
     while True:
         result = send()
         if not _busy(result):
             return result
-        left = start + budget - _monotonic()
-        if left <= 0:
+        if _monotonic() + BUSY_RETRY_SECONDS >= deadline:
             return result
-        _sleep(min(BUSY_RETRY_SECONDS, left))
+        _sleep(BUSY_RETRY_SECONDS)
+        if _monotonic() >= deadline:  # a late wake-up starts no send
+            return result
 
 
 def run_in_line(session, *, send, budget, place, recheck=None, line_dir=None):

@@ -545,6 +545,42 @@ class BusyRetryTests(LineCase):
                 self.assertEqual(len(sent), 1)
                 self.assertEqual(clock.sleeps, [])
 
+    def busy_sends(self, budget, *, send_takes=0.0, sleep_takes=None):
+        """Run send_until_free on an always-busy EC2; return the send start times."""
+        clock = FakeClock()
+        starts = []
+
+        def send():
+            starts.append(clock.now)
+            clock.now += send_takes  # the busy answer itself takes this long
+            return reply(returncode=75)
+
+        def sleep(seconds):
+            clock.sleep(seconds if sleep_takes is None else sleep_takes)
+        with patch.object(line, '_monotonic', clock.monotonic), \
+                patch.object(line, '_sleep', sleep):
+            result = line.send_until_free(send, budget)
+        self.assertEqual((result.returncode, result.stdout), (75, b''))
+        return starts, clock
+
+    def test_no_retry_starts_at_or_after_the_budget_deadline(self):
+        # #3657 review F1: a retry whose wait reaches the deadline is not made.
+        starts, clock = self.busy_sends(2 * line.BUSY_RETRY_SECONDS)
+        self.assertEqual(starts, [0.0, line.BUSY_RETRY_SECONDS])
+        self.assertEqual(clock.sleeps, [line.BUSY_RETRY_SECONDS])
+        # The time the busy answers take counts against the same budget.
+        starts, _ = self.busy_sends(100, send_takes=25)
+        self.assertEqual(starts, [0.0, 55.0])
+        # A wait that wakes at or after the deadline sends nothing more.
+        starts, clock = self.busy_sends(100, sleep_takes=50)
+        self.assertEqual(starts, [0.0, 50.0])
+        self.assertEqual(clock.now, 100)
+        # No budget: one send, no retry, as on main.
+        for budget in (0, -1, float('nan'), float('inf'), None):
+            with self.subTest(budget=budget):
+                starts, clock = self.busy_sends(budget)
+                self.assertEqual((starts, clock.sleeps), ([0.0], []))
+
 
 class RemoteTestThroughLineTests(LineCase):
     def setUp(self):
@@ -726,12 +762,64 @@ class RemoteTestThroughLineTests(LineCase):
         self.assertEqual((results['incident']['result'], results['incident']['code']),
                          ('ADMISSION_DENIED', remote_test.INCIDENT_NOT_OPEN))
 
+    def test_incident_waiter_whose_incident_became_unreadable_leaves_without_ec2(self):
+        # #3657 review: the recheck fails closed, as admission does.
+        from llmtool import main_incident_store as incident_store
+        from llmtool.errors import LLMToolError
+        record = {'outcome': incident_store.OPEN, 'record_sha256': 'f' * 64}
+        state = {'readable': True}
+
+        def get(*args):
+            if not state['readable']:
+                raise LLMToolError('incident record unreadable')
+            return dict(record)
+        sent = []
+        holder = self.hold()
+        results = {}
+        with patch.object(incident_store, 'get', side_effect=get), \
+                patch.object(incident_store, 'admitted_shas', return_value={SHA}), \
+                patch.object(incident_store, 'failing_modules', return_value={'test_example'}):
+            worker = self.thread(lambda: results.setdefault(
+                'incident', remote_test.run_incident_remote_test(
+                    INCIDENT, sha=SHA, modules=('test_example',), config_path=self.config,
+                    transport=lambda *args: sent.append(args))))
+            self.wait_for_places(2)
+            state['readable'] = False
+            holder.leave()
+            self.join_all([worker])
+        self.assertEqual(sent, [])
+        self.assertEqual((results['incident']['result'], results['incident']['code']),
+                         ('ADMISSION_DENIED', remote_test.INCIDENT_UNREADABLE))
+        self.assertEqual(line.places(self.dir), [])
+
+    def test_task_waiter_whose_task_became_unreadable_leaves_without_ec2(self):
+        holder = self.hold()
+        store = Store()
+        transport = self.counting()
+        results = {}
+        worker = self.thread(self.run_task, store, transport, results, 'gone')
+        self.wait_for_places(2)
+        store.task['task_id'] = '9' * 32  # the Task can no longer be read by its ID
+        holder.leave()
+        self.join_all([worker])
+        self.assertEqual(transport.sent, [])
+        self.assertEqual(results['gone'], {
+            'result': 'UNKNOWN', 'code': 'TASK_UNREADABLE', 'persisted': False,
+            'delivery': 'NOT_DELIVERED_TASK_UNREADABLE', 'event_id': None})
+        self.assertEqual(store.task['remote_test_receipts'], [])
+        self.assertEqual(store.task['remote_test_outcomes'], [])
+
     # busy bound ---------------------------------------------------------------
 
     def test_busy_bound_is_one_ssh_timeout_and_the_outcome_is_unchanged(self):
         budget = 2000  # the SSH timeout of one remote test, as configured
         clock = FakeClock()
-        transport = self.counting(stdout=b'', returncode=75)
+        starts = []
+        busy = self.counting(stdout=b'', returncode=75)
+
+        def transport(argv, script, timeout):
+            starts.append(clock.now)
+            return busy(argv, script, timeout)
         store = Store()
         with patch.object(remote_test, '_ssh_timeout', return_value=budget), \
                 patch.object(line, '_monotonic', clock.monotonic), \
@@ -742,13 +830,14 @@ class RemoteTestThroughLineTests(LineCase):
         self.assertTrue(result['persisted'])
         self.assertEqual(store.task['remote_test_outcomes'], [result['outcome']])
         self.assertEqual(store.task['remote_test_receipts'], [])
-        # The wait ends exactly at the SSH timeout the transport itself was given.
-        self.assertEqual({timeout for _, _, timeout in transport.sent}, {budget})
-        self.assertEqual(sum(clock.sleeps), budget)
-        self.assertLessEqual(max(clock.sleeps), line.BUSY_RETRY_SECONDS)
-        expected_sleeps = -(-budget // line.BUSY_RETRY_SECONDS)
-        self.assertEqual(len(clock.sleeps), expected_sleeps)
-        self.assertEqual(len(transport.sent), expected_sleeps + 1)
+        # The bound is the SSH timeout the transport itself was given, unchanged.
+        self.assertEqual({timeout for _, _, timeout in busy.sent}, {budget})
+        # #3657 review F1: every send starts strictly before that bound ends.
+        self.assertLess(max(starts), budget)
+        self.assertLess(sum(clock.sleeps), budget)
+        self.assertEqual(set(clock.sleeps), {line.BUSY_RETRY_SECONDS})
+        retries = (budget - 1) // line.BUSY_RETRY_SECONDS  # retries at 30, 60 ... < budget
+        self.assertEqual(starts, [float(line.BUSY_RETRY_SECONDS * n) for n in range(retries + 1)])
 
     def test_busy_then_free_runs_and_records_the_receipt(self):
         clock = FakeClock()

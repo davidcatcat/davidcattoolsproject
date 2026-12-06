@@ -172,12 +172,18 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
 
 
 def _incident_recheck(incident_id, sha, root):
-    """#3657: at its turn, an incident no longer open or SHA no longer recorded skips EC2."""
+    """#3657: at its turn, an incident no longer open or SHA no longer recorded skips EC2.
+
+    Fails closed like admission: an incident that can no longer be read is
+    denied (INCIDENT_UNKNOWN or INCIDENT_UNREADABLE) without an EC2 call.
+    """
     from . import main_incident_store as incident_store
     try:
         record = incident_store.get(incident_id, root)
-    except LLMToolError:
-        return None
+    except LLMToolError as exc:
+        missing = getattr(exc, 'incident_code', None) == incident_store.INCIDENT_RECORD_UNAVAILABLE
+        return _incident_denied(INCIDENT_UNKNOWN if missing else INCIDENT_UNREADABLE,
+                                incident_id)
     if record['outcome'] != incident_store.OPEN:
         return _incident_denied(INCIDENT_NOT_OPEN, incident_id)
     if sha not in incident_store.admitted_shas(record):
@@ -201,11 +207,17 @@ def _known_receipt(store, task_id, task, executor_task, sha, selected, command_d
 
 def _ec2_recheck(store, task_id, executor_task, sha, selected, command_digest, common_dir,
                  denied):
-    """#3657: at its turn, the admission checks decide the head moved or a receipt exists."""
+    """#3657: at its turn, the admission checks decide the head moved or a receipt exists.
+
+    Fails closed like admission: a Task that can no longer be read returns the
+    same TASK_UNREADABLE result as admission, without an EC2 call.
+    """
     try:
         task = store.get(task_id)
     except (KeyError, LLMToolError):
-        return None
+        return {'result': 'UNKNOWN', 'code': 'TASK_UNREADABLE',
+                'persisted': False, 'delivery': 'NOT_DELIVERED_TASK_UNREADABLE',
+                'event_id': None}
     try:
         head = getattr(read_d6_registration(executor_task, common_dir), 'result_sha', None)
     except Exception:
