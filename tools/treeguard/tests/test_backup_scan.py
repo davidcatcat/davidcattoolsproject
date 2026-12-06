@@ -225,6 +225,47 @@ class BackupScanTests(unittest.TestCase):
                 val = getattr(backup_scan, attr)
                 self.assertEqual(val, val.upper())
 
+    @unittest.skipUnless(os.name == "posix", "POSIX backslash filename semantics")
+    def test_posix_backslash_filename_preserves_native_semantics(self) -> None:
+        regular = self._touch(self.root, "a/b")
+        (self.root / "a\\b").symlink_to(regular)
+
+        screened = backup_scan.screen_archive_paths(self.root, ["a\\b"])
+        self.assertEqual(len(screened), 1)
+        self.assertFalse(screened[0].archivable)
+        self.assertEqual(screened[0].reason, backup_scan.REASON_SYMLINK)
+
+        scan = backup_scan.scan_backup_paths(self.root, ["a\\b"])
+        self.assertFalse(scan.ok)
+        self.assertEqual(scan.reason, backup_scan.REASON_SYMLINK)
+        self.assertEqual(scan.archivable, ())
+        self.assertEqual(
+            scan.refused,
+            (backup_scan.PathRefusal(path="a\\b", reason=backup_scan.REASON_SYMLINK),),
+        )
+
+    def test_nul_byte_and_empty_path_return_invalid_path(self) -> None:
+        bad_paths = ["", "\x00", "bad\x00path", "sub/bad\x00path"]
+        screened = backup_scan.screen_archive_paths(self.root, bad_paths)
+        self.assertEqual(len(screened), len(bad_paths))
+        for res in screened:
+            with self.subTest(path=res.path):
+                self.assertFalse(res.archivable)
+                self.assertEqual(res.reason, backup_scan.REASON_INVALID_PATH)
+
+        scan = backup_scan.scan_backup_paths(self.root, ["bad\x00path"])
+        self.assertFalse(scan.ok)
+        self.assertEqual(scan.reason, backup_scan.REASON_INVALID_PATH)
+        self.assertEqual(scan.archivable, ())
+        self.assertEqual(
+            scan.refused,
+            (
+                backup_scan.PathRefusal(
+                    path="bad\x00path", reason=backup_scan.REASON_INVALID_PATH
+                ),
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

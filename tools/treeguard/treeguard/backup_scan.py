@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import fnmatch
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import stat
 from typing import Iterable, Optional, Sequence, Tuple, Union
 
@@ -123,11 +123,19 @@ class BackupScanResult:
 
 
 def _normalize_rel_str(rel_path: PathLikeStr) -> str:
-    """Convert a path-like object to a normalized POSIX-style string."""
-    raw = os.fspath(rel_path).replace("\\", "/")
-    while raw.startswith("./"):
-        raw = raw[2:]
-    return raw.rstrip("/") if raw not in ("", "/") else raw
+    """Convert a path-like object to a normalized native-separator string."""
+    raw = os.fspath(rel_path)
+    seps = (os.sep, os.altsep) if os.altsep else (os.sep,)
+    prefixes = tuple(f".{sep}" for sep in seps)
+    while raw.startswith(prefixes):
+        for prefix in prefixes:
+            if raw.startswith(prefix):
+                raw = raw[len(prefix) :]
+                break
+    sep_chars = "".join(seps)
+    if raw not in ("", *seps):
+        raw = raw.rstrip(sep_chars)
+    return raw
 
 
 def _is_within_root(root_real: str, candidate_real: str) -> bool:
@@ -141,16 +149,18 @@ def _is_within_root(root_real: str, candidate_real: str) -> bool:
 def _screen_single_path(root_real: str, rel_path: PathLikeStr) -> PathScreenResult:
     """Screen one relative path under an already-resolved root directory."""
     raw_str = os.fspath(rel_path)
-    if not raw_str:
-        return PathScreenResult(path=raw_str, archivable=False, reason=REASON_INVALID_PATH)
+    if not raw_str or "\x00" in raw_str:
+        return PathScreenResult(
+            path=raw_str, archivable=False, reason=REASON_INVALID_PATH
+        )
 
-    if os.path.isabs(raw_str) or raw_str.startswith(("/", "\\")):
+    native_path = Path(raw_str)
+    if native_path.is_absolute() or bool(native_path.drive) or bool(native_path.root):
         return PathScreenResult(
             path=raw_str, archivable=False, reason=REASON_PATH_OUTSIDE_ROOT
         )
 
-    posix_str = raw_str.replace("\\", "/")
-    parts = PurePosixPath(posix_str).parts
+    parts = native_path.parts
     if ".." in parts:
         return PathScreenResult(
             path=raw_str, archivable=False, reason=REASON_PATH_OUTSIDE_ROOT
@@ -165,7 +175,16 @@ def _screen_single_path(root_real: str, rel_path: PathLikeStr) -> PathScreenResu
     leaf = parts[-1]
     if parent_parts:
         parent_joined = os.path.join(root_real, *parent_parts)
-        parent_real = os.path.realpath(parent_joined)
+        try:
+            parent_real = os.path.realpath(parent_joined)
+        except ValueError:
+            return PathScreenResult(
+                path=raw_str, archivable=False, reason=REASON_INVALID_PATH
+            )
+        except OSError:
+            return PathScreenResult(
+                path=raw_str, archivable=False, reason=REASON_STAT_ERROR
+            )
         if not _is_within_root(root_real, parent_real):
             return PathScreenResult(
                 path=raw_str, archivable=False, reason=REASON_PATH_OUTSIDE_ROOT
@@ -178,6 +197,10 @@ def _screen_single_path(root_real: str, rel_path: PathLikeStr) -> PathScreenResu
         st = os.lstat(target)
     except (FileNotFoundError, NotADirectoryError):
         return PathScreenResult(path=raw_str, archivable=False, reason=REASON_MISSING)
+    except ValueError:
+        return PathScreenResult(
+            path=raw_str, archivable=False, reason=REASON_INVALID_PATH
+        )
     except OSError:
         return PathScreenResult(path=raw_str, archivable=False, reason=REASON_STAT_ERROR)
 
@@ -214,9 +237,9 @@ def screen_archive_paths(
 def match_credential_rule(rel_path: PathLikeStr) -> Optional[CredentialRule]:
     """Return the matching CredentialRule for rel_path, or None."""
     normalized = _normalize_rel_str(rel_path)
-    if not normalized or normalized in (".", "/"):
+    if not normalized or "\x00" in normalized or normalized in (".", os.sep, os.altsep):
         return None
-    basename = PurePosixPath(normalized).name
+    basename = Path(normalized).name
     if not basename or basename in (".", ".."):
         return None
     basename_lower = basename.lower()
