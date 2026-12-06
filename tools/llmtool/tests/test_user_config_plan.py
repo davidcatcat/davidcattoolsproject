@@ -42,8 +42,7 @@ BASE_URL_NEW = 'https://gateway-two.example.invalid/v1'
 AUTH_REF = 'synthetic authorization é "quoted"'
 DATA_CLASS_MAP = {'SYNTHETIC': 'synthetic', 'PUBLIC_REPO': 'public_repo'}
 LIMITS = {'default_timeout': 600, 'max_timeout': 1200, 'max_diff_bytes': 4096,
-          'max_task_paths': 64, 'max_prompt_bytes': 4096,
-          'max_source_file_bytes': 4096, 'max_source_total_bytes': 8192}
+          'max_task_paths': 64, 'max_prompt_bytes': 4096}
 ALL_WORKERS = worker_dispatch.WORKERS | worker_dispatch.DEBUG_WORKERS
 PATTERNS = worker_dispatch._build_reference_patterns(dict(REPOSITORY))
 _DELETE = object()

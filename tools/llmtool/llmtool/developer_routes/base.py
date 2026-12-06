@@ -67,17 +67,8 @@ DEFAULT_ROUTE_MAX_PROMPT_BYTES = {
     'agy': DEFAULT_AGY_MAX_PROMPT_BYTES,
     'opencode': DEFAULT_OPENCODE_MAX_PROMPT_BYTES,
 }
-DEFAULT_OPENCODE_MAX_SOURCE_FILE_BYTES = HARD_MAX_BYTE_BOUND
-DEFAULT_ROUTE_MAX_SOURCE_FILE_BYTES = {
-    'opencode': DEFAULT_OPENCODE_MAX_SOURCE_FILE_BYTES,
-}
-DEFAULT_OPENCODE_MAX_SOURCE_TOTAL_BYTES = HARD_MAX_BYTE_BOUND
-DEFAULT_ROUTE_MAX_SOURCE_TOTAL_BYTES = {
-    'opencode': DEFAULT_OPENCODE_MAX_SOURCE_TOTAL_BYTES,
-}
 ROUTE_LIMIT_KEYS = TIMEOUT_KEYS | {
     'max_diff_bytes', 'max_task_paths', 'max_prompt_bytes',
-    'max_source_file_bytes', 'max_source_total_bytes',
 }
 
 
@@ -87,16 +78,6 @@ def max_diff_bytes_ok(value: Any) -> bool:
 
 
 def max_prompt_bytes_ok(value: Any) -> bool:
-    """Return True only for an int (not bool) with 1 <= value <= HARD_MAX_BYTE_BOUND."""
-    return type(value) is int and 1 <= value <= HARD_MAX_BYTE_BOUND
-
-
-def max_source_file_bytes_ok(value: Any) -> bool:
-    """Return True only for an int (not bool) with 1 <= value <= HARD_MAX_BYTE_BOUND."""
-    return type(value) is int and 1 <= value <= HARD_MAX_BYTE_BOUND
-
-
-def max_source_total_bytes_ok(value: Any) -> bool:
     """Return True only for an int (not bool) with 1 <= value <= HARD_MAX_BYTE_BOUND."""
     return type(value) is int and 1 <= value <= HARD_MAX_BYTE_BOUND
 
@@ -591,100 +572,6 @@ def resolve_route_max_prompt_bytes(route: Any, *,
         return DEFAULT_ROUTE_MAX_PROMPT_BYTES.get(key, DEFAULT_CLAUDE_MAX_PROMPT_BYTES)
     val = entry['max_prompt_bytes']
     if not max_prompt_bytes_ok(val):
-        raise RouteError('ROUTE_CONFIG_INVALID')
-    return val
-
-
-def resolve_route_max_source_file_bytes(route: Any, *,
-                                        config: Mapping[str, Any] | None = None) -> int:
-    """Return the effective max source file bytes for route (#2281).
-
-    route is a registered route name or a DeveloperRoute; config is a
-    load_route_config() result (None loads the repository file). A route
-    without max_source_file_bytes returns today's default for that route
-    (5242880 for opencode). An invalid value, unknown str route or bad config
-    raises RouteError('ROUTE_CONFIG_INVALID').
-    """
-    if isinstance(route, DeveloperRoute):
-        name = getattr(route, 'name', None)
-        if type(name) is not str:
-            raise RouteError('ROUTE_CONFIG_INVALID')
-        key, registered_only = name.lower().replace('_', '-'), False
-        adapter_config = getattr(route, 'config', None)
-    elif type(route) is str:
-        key, registered_only = route, True
-        adapter_config = None
-    else:
-        raise RouteError('ROUTE_CONFIG_INVALID')
-    if config is None and isinstance(adapter_config, Mapping) and 'max_source_file_bytes' in adapter_config:
-        val = adapter_config['max_source_file_bytes']
-        if not max_source_file_bytes_ok(val):
-            raise RouteError('ROUTE_CONFIG_INVALID')
-        return val
-    if config is None:
-        from . import load_route_config
-        config = load_route_config()
-    routes = config.get('routes') if isinstance(config, Mapping) else None
-    if not isinstance(routes, Mapping):
-        raise RouteError('ROUTE_CONFIG_INVALID')
-    entry = routes.get(key)
-    if entry is None:
-        if registered_only:
-            raise RouteError('ROUTE_CONFIG_INVALID')
-        return DEFAULT_ROUTE_MAX_SOURCE_FILE_BYTES.get(key, DEFAULT_OPENCODE_MAX_SOURCE_FILE_BYTES)
-    if not isinstance(entry, Mapping):
-        raise RouteError('ROUTE_CONFIG_INVALID')
-    if 'max_source_file_bytes' not in entry:
-        return DEFAULT_ROUTE_MAX_SOURCE_FILE_BYTES.get(key, DEFAULT_OPENCODE_MAX_SOURCE_FILE_BYTES)
-    val = entry['max_source_file_bytes']
-    if not max_source_file_bytes_ok(val):
-        raise RouteError('ROUTE_CONFIG_INVALID')
-    return val
-
-
-def resolve_route_max_source_total_bytes(route: Any, *,
-                                         config: Mapping[str, Any] | None = None) -> int:
-    """Return the effective max source total bytes for route (#2281).
-
-    route is a registered route name or a DeveloperRoute; config is a
-    load_route_config() result (None loads the repository file). A route
-    without max_source_total_bytes returns today's default for that route
-    (5242880 for opencode). An invalid value, unknown str route or bad config
-    raises RouteError('ROUTE_CONFIG_INVALID').
-    """
-    if isinstance(route, DeveloperRoute):
-        name = getattr(route, 'name', None)
-        if type(name) is not str:
-            raise RouteError('ROUTE_CONFIG_INVALID')
-        key, registered_only = name.lower().replace('_', '-'), False
-        adapter_config = getattr(route, 'config', None)
-    elif type(route) is str:
-        key, registered_only = route, True
-        adapter_config = None
-    else:
-        raise RouteError('ROUTE_CONFIG_INVALID')
-    if config is None and isinstance(adapter_config, Mapping) and 'max_source_total_bytes' in adapter_config:
-        val = adapter_config['max_source_total_bytes']
-        if not max_source_total_bytes_ok(val):
-            raise RouteError('ROUTE_CONFIG_INVALID')
-        return val
-    if config is None:
-        from . import load_route_config
-        config = load_route_config()
-    routes = config.get('routes') if isinstance(config, Mapping) else None
-    if not isinstance(routes, Mapping):
-        raise RouteError('ROUTE_CONFIG_INVALID')
-    entry = routes.get(key)
-    if entry is None:
-        if registered_only:
-            raise RouteError('ROUTE_CONFIG_INVALID')
-        return DEFAULT_ROUTE_MAX_SOURCE_TOTAL_BYTES.get(key, DEFAULT_OPENCODE_MAX_SOURCE_TOTAL_BYTES)
-    if not isinstance(entry, Mapping):
-        raise RouteError('ROUTE_CONFIG_INVALID')
-    if 'max_source_total_bytes' not in entry:
-        return DEFAULT_ROUTE_MAX_SOURCE_TOTAL_BYTES.get(key, DEFAULT_OPENCODE_MAX_SOURCE_TOTAL_BYTES)
-    val = entry['max_source_total_bytes']
-    if not max_source_total_bytes_ok(val):
         raise RouteError('ROUTE_CONFIG_INVALID')
     return val
 

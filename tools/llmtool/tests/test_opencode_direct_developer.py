@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from llmtool.opencode_direct_developer import (
-    AGENT, MAX_OUTPUT_BYTES, MAX_OUTPUT_TOKENS, MAX_SOURCE_FILE_BYTES, MAX_TASK_PATHS,
+    AGENT, MAX_OUTPUT_BYTES, MAX_OUTPUT_TOKENS, MAX_TASK_PATHS,
     MODEL,
     DirectOpenCodeError, _classify_provider_error, _classify_provider_events,
     _recovered_transport_indices, configuration, parse_json_events, run,
@@ -891,16 +891,15 @@ class DirectOpenCodeDeveloperTests(unittest.TestCase):
         self.assertEqual(caught.exception.direct_opencode_code, 'OPENCODE_SOURCE_CHANGED')
         self.assertFalse(run_marker.exists())
 
-    def test_source_byte_limit_blocks_cli_launch(self):
-        self.assertEqual(MAX_SOURCE_FILE_BYTES, 5 * 1024 * 1024)
-        (self.root / 'source.py').write_text('x' * (MAX_SOURCE_FILE_BYTES + 1))
-        marker = self.root / 'invoked'
-        cli = self.fake_cli(self.event('step_start') + '\n', invocation_marker=marker)
-        with self.assertRaises(DirectOpenCodeError) as caught:
-            self.run_with_valid_binding(root=self.root, read_paths=['source.py'], write_paths=['source.py'],
-                prompt='bounded task prompt', timeout_seconds=5, executable=cli)
-        self.assertEqual(caught.exception.direct_opencode_code, 'OPENCODE_SOURCE_TOO_LARGE')
-        self.assertFalse(marker.exists())
+    def test_source_over_5_mib_is_allowed(self):
+        over_5_mib = 5 * 1024 * 1024 + 1
+        (self.root / 'source.py').write_text('x' * over_5_mib)
+        cli = self.fake_cli(self.event('step_start') + '\n')
+        result = self.run_with_valid_binding(
+            root=self.root, read_paths=['source.py'], write_paths=['source.py'],
+            prompt='bounded task prompt', timeout_seconds=5, executable=cli)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.source_bytes, over_5_mib)
 
     def test_any_well_formed_version_runs_and_is_recorded(self):
         body = self.event('step_start') + '\n'

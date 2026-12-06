@@ -857,11 +857,6 @@ def shell_items(provider, texts):
 
 def route_size_limits(provider):
     """The route's existing configured limits; {} when it has none (no new numbers)."""
-    if provider == 'opencode':
-        from .opencode_direct_developer import (resolved_max_source_file_bytes,
-                                                resolved_max_source_total_bytes)
-        return {'read_file_bytes': resolved_max_source_file_bytes(),
-                'read_total_bytes': resolved_max_source_total_bytes()}
     if provider == 'gw-agent':
         import importlib.util
         from pathlib import Path

@@ -13,12 +13,8 @@ from llmtool.developer_routes import (
     load_route_config,
     max_diff_bytes_ok,
     max_prompt_bytes_ok,
-    max_source_file_bytes_ok,
-    max_source_total_bytes_ok,
     resolve_route_max_diff_bytes,
     resolve_route_max_prompt_bytes,
-    resolve_route_max_source_file_bytes,
-    resolve_route_max_source_total_bytes,
 )
 from llmtool.developer_routes import agy as agy_route
 from llmtool.developer_routes import claude as claude_route
@@ -30,8 +26,6 @@ from llmtool.developer_routes.base import (
 from llmtool.errors import LLMToolError
 from llmtool.opencode_direct_developer import (
     DEFAULT_MAX_PROMPT_BYTES as OPENCODE_DEFAULT_PROMPT_BYTES,
-    DEFAULT_MAX_SOURCE_FILE_BYTES as OPENCODE_DEFAULT_SOURCE_FILE_BYTES,
-    DEFAULT_MAX_SOURCE_TOTAL_BYTES as OPENCODE_DEFAULT_SOURCE_TOTAL_BYTES,
     _read_scoped_file,
     _screen_prompt,
 )
@@ -48,25 +42,16 @@ BYTE_LIMIT = 5242880
 OVER_LIMIT = BYTE_LIMIT + 1
 ROUTE_BOUNDS = {
     "agy": ("max_diff_bytes", "max_prompt_bytes"),
-    "opencode": (
-        "max_diff_bytes",
-        "max_prompt_bytes",
-        "max_source_file_bytes",
-        "max_source_total_bytes",
-    ),
+    "opencode": ("max_diff_bytes", "max_prompt_bytes"),
     "claude": ("max_diff_bytes", "max_prompt_bytes"),
 }
 RESOLVERS = {
     "max_diff_bytes": resolve_route_max_diff_bytes,
     "max_prompt_bytes": resolve_route_max_prompt_bytes,
-    "max_source_file_bytes": resolve_route_max_source_file_bytes,
-    "max_source_total_bytes": resolve_route_max_source_total_bytes,
 }
 VALIDATORS = {
     "max_diff_bytes": max_diff_bytes_ok,
     "max_prompt_bytes": max_prompt_bytes_ok,
-    "max_source_file_bytes": max_source_file_bytes_ok,
-    "max_source_total_bytes": max_source_total_bytes_ok,
 }
 
 
@@ -118,8 +103,6 @@ class ByteBounds5MiBRoutes2281Tests(unittest.TestCase):
         self.assertEqual(claude_route.MAX_PROMPT_BYTES, BYTE_LIMIT)
         self.assertEqual(agy_route.MAX_PROMPT_BYTES, BYTE_LIMIT)
         self.assertEqual(OPENCODE_DEFAULT_PROMPT_BYTES, BYTE_LIMIT)
-        self.assertEqual(OPENCODE_DEFAULT_SOURCE_FILE_BYTES, BYTE_LIMIT)
-        self.assertEqual(OPENCODE_DEFAULT_SOURCE_TOTAL_BYTES, BYTE_LIMIT)
         self.assertEqual(task_submission_cli.REQUEST_LIMIT, BYTE_LIMIT)
         self.assertEqual(task_submission_cli.RESPONSE_LIMIT, BYTE_LIMIT)
         self.assertEqual(task_store.REPAIR_PACKET_MAX_BYTES, BYTE_LIMIT)
