@@ -238,6 +238,82 @@ class ArbiterUnknownReasonDispatchTests(tdal._ArbitrateLaunchCase):
         self.assertEqual(ac['session_status'], 'UNOBSERVED')
         self.assertEqual(ac['unknown_reason'], 'CAUSE_NOT_ESTABLISHED')
 
+    def test_nonzero_codex_exit_with_thread_started_after_nonzero_scan_bytes(self):
+        self._seed()
+        filler = json.dumps({
+            'type': 'item.completed',
+            'item': {'type': 'reasoning', 'text': 'x' * (review_dispatch._NONZERO_SCAN_BYTES + 1024)},
+        })
+        thread_line = json.dumps({'type': 'thread.started', 'thread_id': THREAD_ID})
+        raw_jsonl = (filler + '\n' + thread_line + '\n').encode('utf-8')
+        with patch.object(review_dispatch.shutil, 'which', return_value='/usr/bin/codex'), \
+             patch.object(review_dispatch.subprocess, 'run',
+                          return_value=SimpleNamespace(returncode=1, stdout=raw_jsonl, stderr=b'')), \
+             patch('llmtool.codex_direct_developer.validate_profile'):
+            with self.assertRaises(LLMToolError) as caught:
+                task_submission_cli.dispute_arbitrate(
+                    self.store, TASK, pr=PR, finding_id=FINDING,
+                    current_head=lambda _r, _p: HEAD,
+                    github_get=lambda _p: tdal._dispute_comment(),
+                    create_d6=self.fake_create_d6,
+                    bind_session=self.fake_bind,
+                )
+        self.assertEqual(caught.exception.review_dispatch_code, 'REVIEW_NOT_POSTED')
+        ac = self._arbiter_claim_from_store()
+        self.assertEqual(ac['state'], 'UNKNOWN')
+        self.assertEqual(ac['native_session_id'], THREAD_ID)
+        self.assertNotIn('session_status', ac)
+        self.assertEqual(ac['unknown_reason'], 'CAUSE_NOT_ESTABLISHED')
+
+    def test_formal_review_codex_timeout_does_not_propagate_session_id(self):
+        self._seed(claims=[], disputes=[])
+        raw_jsonl = (json.dumps({'type': 'thread.started', 'thread_id': THREAD_ID}) + '\n').encode('utf-8')
+        timeout_exc = subprocess.TimeoutExpired(cmd=['codex'], timeout=10, output=raw_jsonl)
+        with patch.object(review_dispatch.shutil, 'which', return_value='/usr/bin/codex'), \
+             patch.object(review_dispatch.subprocess, 'run', side_effect=timeout_exc), \
+             patch('llmtool.codex_direct_developer.validate_profile'):
+            with self.assertRaises(LLMToolError) as caught:
+                review_dispatch.dispatch_review(
+                    store=self.store, task_id=TASK, executor_task=tdal.EXECUTOR,
+                    pr_number=PR, version=1, create_d6=self.fake_create_d6,
+                    bind_session=self.fake_bind, prompt_renderer=lambda *_args: 'PROMPT',
+                    reviewer='codex-reviewer',
+                )
+        self.assertEqual(caught.exception.review_dispatch_code, 'REVIEWER_TIMEOUT')
+        claims = self.store.get(TASK)['review_dispatch_claim']
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(claims[0]['state'], 'UNKNOWN')
+        self.assertIsNone(claims[0]['native_session_id'])
+        self.assertNotIn('session_status', claims[0])
+
+    def test_formal_review_failed_claude_receipt_does_not_propagate_session_id(self):
+        self._seed(claims=[], disputes=[])
+        receipt = {
+            'result': 'FAILED',
+            'actual_session_id': tdal.CLAUDE_SESSION,
+            'reason': 'DISPATCH_FAILED',
+        }
+        with patch.object(review_dispatch, '_helper_script',
+                          return_value=Path('/tmp/claude_bg_dispatch.py')), \
+             patch.object(review_dispatch.subprocess, 'run',
+                          return_value=SimpleNamespace(
+                              returncode=1,
+                              stdout=json.dumps(receipt).encode('utf-8'),
+                              stderr=b'')):
+            with self.assertRaises(LLMToolError) as caught:
+                review_dispatch.dispatch_review(
+                    store=self.store, task_id=TASK, executor_task=tdal.EXECUTOR,
+                    pr_number=PR, version=1, create_d6=self.fake_create_d6,
+                    bind_session=self.fake_bind, prompt_renderer=lambda *_args: 'PROMPT',
+                    reviewer='claude-reviewer',
+                )
+        self.assertEqual(caught.exception.review_dispatch_code, 'REVIEW_DISPATCH_OUTCOME_UNKNOWN')
+        claims = self.store.get(TASK)['review_dispatch_claim']
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(claims[0]['state'], 'UNKNOWN')
+        self.assertIsNone(claims[0]['native_session_id'])
+        self.assertNotIn('session_status', claims[0])
+
 
 class ArbiterUnknownStoreSchemaTests(tdss.DisputeStoreSchemaTests):
     def test_store_accepts_unknown_reason_and_session_status_on_unknown_ruling_claim(self):

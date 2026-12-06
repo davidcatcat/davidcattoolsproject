@@ -1435,7 +1435,7 @@ def _codex_thread_id(raw):
     """Return the valid thread_id from a Codex JSONL thread.started event, or None."""
     if type(raw) is not bytes:
         return None
-    for line in raw[:_NONZERO_SCAN_BYTES].split(b'\n'):
+    for line in raw[:_CODEX_REVIEW_STREAM_CEILING].split(b'\n'):
         if b'thread.started' not in line:
             continue
         try:
@@ -1580,7 +1580,7 @@ def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
         tid = _codex_thread_id(exc.stdout)
         if tid is not None and session_out is not None:
             session_out['thread_id'] = tid
-        _refuse('REVIEWER_TIMEOUT', native_session_id=tid)
+        _refuse('REVIEWER_TIMEOUT')
     except OSError:
         _refuse('REVIEWER_RUNTIME_UNAVAILABLE')
     if usage_out is not None:
@@ -1883,7 +1883,8 @@ def _claude_launch_quota_refusal(stdout, stderr):
 
 
 def _dispatch(*, task_id, prompt, repo_root, env, model,
-              authorization_task_id=None, owner_assignment_ref=None):
+              authorization_task_id=None, owner_assignment_ref=None,
+              session_out=None):
     # #1502 WP-E R1: the admitted model is passed explicitly; the bridge checks it again.
     model = _admit_review_model('claude-reviewer', model)
     try:
@@ -1942,8 +1943,8 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
         error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
         session_id = receipt.get('actual_session_id') if type(receipt) is dict else None
         has_session = type(session_id) is str and bool(session_id)
-        if has_session:
-            error.native_session_id = session_id
+        if has_session and session_out is not None:
+            session_out['session_id'] = session_id
         receipt_reason = receipt.get('reason') if type(receipt) is dict else None
         if receipt_reason in ('QUOTA_OR_USAGE_LIMIT', 'LOGIN_REFUSED'):
             error.review_claim_reason = receipt_reason
@@ -3498,14 +3499,15 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
     except Exception:
         _refuse('REVIEW_DISPATCH_CLAIM_UNAVAILABLE')
 
+    arbiter_session = {}
     create = create_d6 or _create_d6
     send = dispatch_session or functools.partial(
         _dispatch, model=claude_model, authorization_task_id=task_id,
-        owner_assignment_ref=(task.get("developer") or {}).get("owner_assignment_ref"))
+        owner_assignment_ref=(task.get("developer") or {}).get("owner_assignment_ref"),
+        session_out=arbiter_session)
     bind = bind_session or _bind_d6
     session_id = None
     reviewer_started = False
-    codex_session = {}
     try:
         gate = _policy(task, selected)
         if not gate.allowed:
@@ -3588,7 +3590,7 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
                     reviewer_root=reg.root, prompt=prompt, task=task,
                     head=head, version=version, model=codex_model, effort=codex_effort,
                     config_dir=config_dir, parser=ruling_parser, usage_out=codex_usage,
-                    session_out=codex_session)
+                    session_out=arbiter_session)
             else:
                 codex_result = codex_runner(
                     reviewer_root=reg.root, prompt=prompt, task=task,
@@ -3761,10 +3763,10 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
                 exc_session_id = getattr(exc, 'native_session_id', None)
                 if session_id is None and type(exc_session_id) is str and exc_session_id:
                     session_id = exc_session_id
-                if (session_id is None and
-                        type(codex_session.get('thread_id')) is str and
-                        codex_session['thread_id']):
-                    session_id = codex_session['thread_id']
+                if session_id is None:
+                    out_session_id = arbiter_session.get('thread_id') or arbiter_session.get('session_id')
+                    if type(out_session_id) is str and out_session_id:
+                        session_id = out_session_id
                 if session_id is not None:
                     unknown['native_session_id'] = session_id
                 else:
