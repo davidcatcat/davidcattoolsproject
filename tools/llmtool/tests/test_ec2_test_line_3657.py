@@ -722,6 +722,87 @@ class RemoteTestThroughLineTests(LineCase):
         self.assertEqual((results['moved']['result'], results['moved']['code']),
                          ('ADMISSION_DENIED', 'RECEIPT_HEAD_MISMATCH'))
 
+    def run_waiting_pr_call(self, store, pr_head_at_turn):
+        """Admit a PR call at SHA, hold it in the line, then set the PR head.
+
+        The D6 registration stays at SHA throughout (``self.head`` is not
+        changed); only the PR head that GitHub reports moves.
+        """
+        state = {'pr_head': SHA}
+        github_calls = []
+
+        def github_get(path):
+            github_calls.append(path)
+            if state['pr_head'] is None:
+                raise OSError('unavailable')
+            return {'number': 425, 'head': {'sha': state['pr_head']}}
+        holder = self.hold()
+        transport = self.counting()
+        results = {}
+        with patch.object(remote_test, '_github_get', side_effect=github_get):
+            worker = self.thread(lambda: self.run_task(store, transport, results, 'pr', pr=425))
+            self.wait_for_places(2)  # admitted and waiting behind the holder
+            admission_calls = list(github_calls)
+            state['pr_head'] = pr_head_at_turn
+            holder.leave()
+            self.join_all([worker])
+        self.assertEqual(line.places(self.dir), [])
+        return results['pr'], transport, admission_calls, github_calls
+
+    def test_pr_waiter_whose_pr_head_moved_leaves_without_ec2(self):
+        # #3657 review v4 F1: the PR head moves while the D6 registration does not.
+        store = Store()
+        result, transport, admission, calls = self.run_waiting_pr_call(store, OTHER)
+        self.assertEqual(transport.sent, [])
+        self.assertEqual((result['result'], result['code']),
+                         ('ADMISSION_DENIED', 'RECEIPT_HEAD_MISMATCH'))
+        self.assertEqual(admission, ['pulls/425'])
+        self.assertEqual(calls, ['pulls/425', 'pulls/425'])  # read again at the turn
+        self.assertEqual(store.task['remote_test_receipts'], [])
+
+    def test_review_bound_pr_waiter_whose_pr_head_moved_leaves_without_ec2(self):
+        # Admission trusts the recorded review head and reads no PR head; after
+        # waiting, the turn reads the PR head on GitHub.
+        store = Store()
+        store.task['completion']['evidence']['review_pr_ci'] = {
+            'pr_number': 425, 'head_sha': SHA}
+        result, transport, admission, calls = self.run_waiting_pr_call(store, OTHER)
+        self.assertEqual(transport.sent, [])
+        self.assertEqual((result['result'], result['code']),
+                         ('ADMISSION_DENIED', 'RECEIPT_HEAD_MISMATCH'))
+        self.assertEqual(admission, [])
+        self.assertEqual(calls, ['pulls/425'])
+
+    def test_pr_waiter_whose_pr_head_is_unreadable_at_the_turn_fails_closed(self):
+        store = Store()
+        result, transport, _, calls = self.run_waiting_pr_call(store, None)
+        self.assertEqual(transport.sent, [])
+        # The same code admission gives an unreadable PR head with no older heads.
+        self.assertEqual((result['result'], result['code']),
+                         ('ADMISSION_DENIED', 'RECEIPT_HEAD_UNRECORDED'))
+        self.assertEqual(len(calls), 2)
+
+    def test_pr_waiter_whose_pr_head_did_not_move_runs_once(self):
+        store = Store()
+        result, transport, _, calls = self.run_waiting_pr_call(store, SHA)
+        self.assertEqual(len(transport.sent), 1)
+        self.assertEqual(result['result'], 'PASS')
+        self.assertIn('receipt_digest', result)
+        self.assertEqual(store.task['remote_test_receipts'], [result])
+        self.assertEqual(calls, ['pulls/425', 'pulls/425'])
+
+    def test_pr_call_that_did_not_wait_reads_the_pr_head_only_at_admission(self):
+        # An empty line: the turn comes at once, so the head admission just
+        # read is not read again (main's single GitHub read is unchanged).
+        store = Store()
+        transport = self.counting()
+        with patch.object(remote_test, '_github_get',
+                          return_value={'number': 425, 'head': {'sha': SHA}}) as github_get:
+            result = self.run_task(store, transport, pr=425)
+        self.assertEqual(result['result'], 'PASS')
+        github_get.assert_called_once_with('pulls/425')
+        self.assertEqual(len(transport.sent), 1)
+
     def test_waiters_still_needed_each_run_and_report_their_own_result(self):
         holder = self.hold()
         stores = [Store('1' * 32), Store('4' * 32), Store('5' * 32)]

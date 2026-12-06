@@ -200,12 +200,18 @@ class _Place:
             path, dir_fd, ticket, name, fd)
 
     def wait_turn(self):
-        """Block until no earlier place is held (invariants 1 to 3)."""
+        """Block until no earlier place is held (invariants 1 to 3).
+
+        Returns True when the call had to wait behind an earlier held place,
+        False when it was first at once.
+        """
+        waited = False
         while True:
             earlier = [name for ticket, name in _names(self.dir_fd, self.path)
                        if ticket < self.ticket]
             if not any(_held(self.dir_fd, name, remove=True) for name in earlier):
-                return
+                return waited
+            waited = True
             _wait(POLL_SECONDS)
 
     def leave(self):
@@ -340,8 +346,11 @@ def run_in_line(session, *, send, budget, place, recheck=None, line_dir=None):
     """Run ``session`` as the only call past the line; return ``(kind, value)``.
 
     ``place`` is ``(task, head)``, recorded in the place file. When the call is
-    first, ``recheck()`` runs; a value other than None means the test is no
-    longer needed and is returned as ``(SKIPPED, value)`` without an EC2 call.
+    first, ``recheck(waited)`` runs, with ``waited`` True when the call had to
+    wait behind an earlier held place (so state read only at admission, such
+    as a PR head on GitHub, may have moved); a value other than None means
+    the test is no longer needed and is returned as ``(SKIPPED, value)``
+    without an EC2 call.
     Otherwise ``(RAN, session(send_line))``, where ``send_line()`` calls
     ``send`` with the busy retry of ``send_until_free``. An unsafe line
     returns ``(REFUSED, LINE_UNSAFE)`` before anything runs. The place is
@@ -354,11 +363,11 @@ def run_in_line(session, *, send, budget, place, recheck=None, line_dir=None):
         return REFUSED, LINE_UNSAFE
     try:
         try:
-            held.wait_turn()
+            waited = held.wait_turn()
         except OSError:  # the line directory failed under the wait; nothing ran
             return REFUSED, LINE_UNSAFE
         if recheck is not None:
-            early = recheck()
+            early = recheck(waited)
             if early is not None:
                 return SKIPPED, early
         return RAN, session(lambda: send_until_free(send, budget))

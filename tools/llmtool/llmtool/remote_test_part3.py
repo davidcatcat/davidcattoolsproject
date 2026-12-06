@@ -103,16 +103,9 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
             type(modules) not in (tuple, list, set, frozenset) or
             any(type(item) is not str or not _MODULE.fullmatch(item) for item in modules)):
         return _incident_denied(INCIDENT_ARGUMENT_INVALID, incident_id)
-    try:
-        record = incident_store.get(incident_id, root)
-    except LLMToolError as exc:
-        missing = getattr(exc, 'incident_code', None) == incident_store.INCIDENT_RECORD_UNAVAILABLE
-        return _incident_denied(INCIDENT_UNKNOWN if missing else INCIDENT_UNREADABLE,
-                                incident_id)
-    if record['outcome'] != incident_store.OPEN:
-        return _incident_denied(INCIDENT_NOT_OPEN, incident_id)
-    if sha not in incident_store.admitted_shas(record):
-        return _incident_denied(INCIDENT_SHA_NOT_RECORDED, incident_id)
+    denial, record = _incident_check(incident_id, sha, root)
+    if denial is not None:
+        return denial
     failing = incident_store.failing_modules(record)
     selected = tuple(sorted(set(modules or failing)))
     if len(selected) > incident_store.MAX_REMOTE_MODULES:
@@ -167,15 +160,15 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
     # #3657: the same per-user EC2 line as the Task path (ec2_test_line).
     kind, value = _ec2_line.run_in_line(
         session, send=lambda: transport(argv, _REMOTE_SCRIPT, timeout), budget=timeout,
-        place=(incident_id, sha), recheck=lambda: _incident_recheck(incident_id, sha, root))
+        place=(incident_id, sha), recheck=lambda _: _incident_check(incident_id, sha, root)[0])
     return _incident_denied(value, incident_id) if kind == _ec2_line.REFUSED else value
 
 
-def _incident_recheck(incident_id, sha, root):
-    """#3657: at its turn, an incident no longer open or SHA no longer recorded skips EC2.
+def _incident_check(incident_id, sha, root):
+    """Admission, and #3657 again at the turn: return ``(denial or None, record)``.
 
-    Fails closed like admission: an incident that can no longer be read is
-    denied (INCIDENT_UNKNOWN or INCIDENT_UNREADABLE) without an EC2 call.
+    An unreadable incident (INCIDENT_UNKNOWN or INCIDENT_UNREADABLE), one no
+    longer open, or a SHA not recorded in it is denied without an EC2 call.
     """
     from . import main_incident_store as incident_store
     try:
@@ -183,12 +176,12 @@ def _incident_recheck(incident_id, sha, root):
     except LLMToolError as exc:
         missing = getattr(exc, 'incident_code', None) == incident_store.INCIDENT_RECORD_UNAVAILABLE
         return _incident_denied(INCIDENT_UNKNOWN if missing else INCIDENT_UNREADABLE,
-                                incident_id)
+                                incident_id), None
     if record['outcome'] != incident_store.OPEN:
-        return _incident_denied(INCIDENT_NOT_OPEN, incident_id)
+        return _incident_denied(INCIDENT_NOT_OPEN, incident_id), record
     if sha not in incident_store.admitted_shas(record):
-        return _incident_denied(INCIDENT_SHA_NOT_RECORDED, incident_id)
-    return None
+        return _incident_denied(INCIDENT_SHA_NOT_RECORDED, incident_id), record
+    return None, record
 
 
 def _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest):
@@ -206,11 +199,13 @@ def _known_receipt(store, task_id, task, executor_task, sha, selected, command_d
 
 
 def _ec2_recheck(store, task_id, executor_task, sha, selected, command_digest, common_dir,
-                 denied):
+                 denied, pr=None, older=False):
     """#3657: at its turn, the admission checks decide the head moved or a receipt exists.
 
     Fails closed like admission: a Task that can no longer be read returns the
-    same TASK_UNREADABLE result as admission, without an EC2 call.
+    same TASK_UNREADABLE result as admission, without an EC2 call. ``pr`` is
+    given only for a PR call that waited: its fresh PR head must still be
+    ``sha``, with admission's codes (``older``: admission had older heads).
     """
     try:
         task = store.get(task_id)
@@ -224,6 +219,11 @@ def _ec2_recheck(store, task_id, executor_task, sha, selected, command_digest, c
         return denied('RECEIPT_HEAD_UNRECORDED')
     if head != sha:
         return denied('RECEIPT_HEAD_MISMATCH')
+    if pr is not None:
+        fresh = _fresh_pr_head(pr)
+        if fresh != sha:
+            return denied('RECEIPT_HEAD_UNRECORDED' if fresh is None and not older
+                          else 'RECEIPT_HEAD_MISMATCH')
     return _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest)
 
 

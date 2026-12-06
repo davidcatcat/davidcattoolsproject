@@ -193,9 +193,14 @@ one first-come-first-served line (`llmtool/ec2_test_line.py`). The `local` and
   that arrived after it: a call waits only on lower tickets. (4) Leaving the
   line, normally or by any error or interrupt, releases the place.
 - **At the turn.** The existing checks run again. A Task call whose D6 result
-  head moved is denied (`RECEIPT_HEAD_MISMATCH` or `RECEIPT_HEAD_UNRECORDED`),
-  and one whose head and module list now have a usable receipt returns that
-  receipt, both without an EC2 call. An incident call whose incident is no
+  head moved is denied (`RECEIPT_HEAD_MISMATCH` or `RECEIPT_HEAD_UNRECORDED`).
+  A Task call for a PR that had to wait behind an earlier place also reads the
+  PR head on GitHub again, even when the D6 result head has not moved: a PR
+  head that is no longer the tested SHA is denied `RECEIPT_HEAD_MISMATCH`, and
+  an unreadable one gets admission's code for it. A call that did not wait
+  reads the PR head only at admission, as on main. A Task call whose head
+  and module list now have a usable receipt returns that
+  receipt, all without an EC2 call. An incident call whose incident is no
   longer open or whose SHA is no longer recorded is denied the same way. The
   checks fail closed: a Task or incident that can no longer be read gets the
   same refusal as at admission (`TASK_UNREADABLE`, `INCIDENT_UNKNOWN` or

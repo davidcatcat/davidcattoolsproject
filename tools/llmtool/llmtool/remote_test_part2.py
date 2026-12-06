@@ -415,8 +415,9 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
         lambda send: _ec2_session(store, task_id, task, executor_task, sha, selected,
                                   command_digest, send),
         send=lambda: transport(argv, _REMOTE_SCRIPT, timeout), budget=timeout,
-        place=(task_id, sha), recheck=lambda: _ec2_recheck(
-            store, task_id, executor_task, sha, selected, command_digest, common_dir, denied))
+        place=(task_id, sha), recheck=lambda waited: _ec2_recheck(
+            store, task_id, executor_task, sha, selected, command_digest, common_dir, denied,
+            pr if waited else None, bool(older_heads)))
     return denied(value) if kind == _ec2_line.REFUSED else value
 
 
