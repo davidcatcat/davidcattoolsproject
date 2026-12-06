@@ -1,5 +1,6 @@
 """#3615: bounded, auditable PM guidance on review repair."""
 
+import argparse
 import hashlib
 import json
 import tempfile
@@ -35,12 +36,25 @@ FAIL_BODY = (
 )
 
 
-def _github_comments(body=FAIL_BODY):
+def _fail_body(record):
+    return (
+        '<!-- activity: type=review_verdict actor=Codex target=PM status=FIX -->\n'
+        f'Verdict: FAIL | Version: v1 | HEAD: {HEAD}\n'
+        f"LLMTOOL-REVIEW-BINDING v1 task={record['task_id']} run={record['run_id']} "
+        f"contract={record['task_binding']['contract_digest']} head={HEAD}\n"
+        'Finding: F1 [High] tools/llmtool/llmtool/foo.py:10 Missing empty-input check.\n'
+    )
+
+
+def _github_comments(record):
+    body = _fail_body(record)
+
     def get(path):
         if path.startswith(f'issues/{PR}/comments'):
             return [{
                 'id': 501,
                 'body': body,
+                'created_at': '2026-12-06T00:00:00Z',
                 'updated_at': '2026-12-06T00:00:00Z',
             }]
         return []
@@ -86,7 +100,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             task_id=record['task_id'],
             executor_task=EXECUTOR,
             pr_number=PR,
-            github_get=_github_comments(),
+            github_get=_github_comments(record),
             dispatch_adapter=adapter,
             current_head=lambda _task, _executor: HEAD,
             repair_task_recorder=recorder,
@@ -97,7 +111,9 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
     # Acceptance 1: CLI option, bounded size, distinct refusal codes before any write.
 
     def test_cli_parser_and_refusals_before_write(self):
-        parser = task_submission_cli.build_parser()
+        parser = argparse.ArgumentParser()
+        actions = parser.add_subparsers(dest='action')
+        task_submission_cli.add_task_submission_parsers(actions)
         parsed = parser.parse_args([
             'repair', TASK, '--executor-task', EXECUTOR, '--pr', str(PR),
             '--guidance', GUIDANCE,
@@ -129,11 +145,12 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         )
         for name, bad_value, expected_code in bad_cases:
             with self.subTest(case=name):
-                store = TempTaskStore(str(self.store_dir), self._base_record())
+                rec = self._base_record()
+                store = TempTaskStore(str(self.store_dir), rec)
                 with self.assertRaises(LLMToolError) as caught:
                     review_repair.repair_review(
                         store=store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
-                        github_get=_github_comments(),
+                        github_get=_github_comments(rec),
                         current_head=lambda _t, _e: HEAD,
                         pm_guidance=bad_value,
                     )
@@ -141,12 +158,13 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
                 self.assertEqual(store.get(TASK).get('review_repair_claims', []), [])
 
         # Sensitive-screen refusal (Owner #763 A: mock the screen function).
-        store = TempTaskStore(str(self.store_dir), self._base_record())
+        rec = self._base_record()
+        store = TempTaskStore(str(self.store_dir), rec)
         with patch.object(test_output_excerpts, '_emitted_sensitive', return_value=True), \
              self.assertRaises(LLMToolError) as caught:
             review_repair.repair_review(
                 store=store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
-                github_get=_github_comments(),
+                github_get=_github_comments(rec),
                 current_head=lambda _t, _e: HEAD,
                 pm_guidance='Plain prose flagged by mocked screen.',
             )
@@ -205,7 +223,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
                 with self.assertRaises(LLMToolError) as caught:
                     review_repair.repair_review(
                         store=store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
-                        github_get=_github_comments(),
+                        github_get=_github_comments(record),
                         current_head=lambda _t, _e: HEAD,
                         pm_guidance=bad_guidance,
                     )
@@ -215,7 +233,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         replayed = []
         review_repair.repair_review(
             store=store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
-            github_get=_github_comments(),
+            github_get=_github_comments(record),
             dispatch_adapter=lambda **req: replayed.append(req) or {'status': 'DISPATCHED'},
             current_head=lambda _t, _e: HEAD,
             pm_guidance=GUIDANCE,
@@ -344,7 +362,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
                     task_id=target_rec['task_id'],
                     executor_task=EXECUTOR,
                     pr_number=PR,
-                    github_get=_github_comments(),
+                    github_get=_github_comments(target_rec),
                     dispatch_adapter=lambda **req: dispatched.append(req) or {'status': 'DISPATCHED'},
                     current_head=lambda _t, _e: HEAD,
                     repair_task_recorder=lambda **req: {
