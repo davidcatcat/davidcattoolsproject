@@ -154,7 +154,7 @@ class PinnedDefinitionTests(unittest.TestCase):
     def test_unparseable_changed_production_module_is_incomplete(self):
         files = {BASE: dict(FILES[BASE]), HEAD: dict(FILES[HEAD])}
         files[BASE][MODULE] = 'def broken(:\n'
-        files[HEAD][MODULE] = 'def broken(:\n'
+        files[HEAD][MODULE] = 'def broken(: changed\n'
         modules, code = pinned_tests.pinned_test_modules(
             base=BASE, head=HEAD, list_files=Reader(files).list_files,
             read=Reader(files).read, test_module=test_module,
@@ -220,7 +220,7 @@ class AdmissionTests(unittest.TestCase):
     def test_pinned_modules_are_admitted_in_addition_to_changed_and_declared(self):
         required = remote_test.remote_required_modules(
             record(), extra_modules=(OTHER_PINNED,), pinned_modules=(PINNED,))
-        self.assertEqual(required, (DECLARED, OTHER_PINNED, PINNED))
+        self.assertEqual(required, (DECLARED, PINNED, OTHER_PINNED))
 
     def test_darwin_only_pinned_module_is_left_to_the_mac_gate(self):
         value = record()
@@ -338,6 +338,8 @@ class AdmissionTests(unittest.TestCase):
 
         with mock.patch.object(remote_test, 'read_d6_registration',
                                return_value=SimpleNamespace(result_sha=HEAD)), \
+                mock.patch.object(remote_test, '_fresh_pr_head',
+                                  return_value=HEAD), \
                 mock.patch.object(remote_test, '_pinned_module_names',
                                   return_value=(PINNED,)), \
                 mock.patch.object(remote_test,

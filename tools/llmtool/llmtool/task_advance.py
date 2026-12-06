@@ -6051,9 +6051,6 @@ def _pinned_test_modules_for_repo(root, base, head, *, profile=_PROFILE_UNSET):
     incomplete, never a shortened list.  No comparison is possible when the
     base is absent or equals the head: that set is complete and empty.
     """
-    resolved = _admission_test_profile(profile)
-    if resolved is None:
-        return None, PINNED_TESTS_INCOMPLETE
     if (type(base) is not str or _HEX40.fullmatch(base) is None or
             type(head) is not str or _HEX40.fullmatch(head) is None or base == head):
         return (), None
@@ -6062,6 +6059,9 @@ def _pinned_test_modules_for_repo(root, base, head, *, profile=_PROFILE_UNSET):
         # compare.  A real D6 always has its root; a stub without one is the
         # historical "nothing to compare" case.
         return (), None
+    resolved = _admission_test_profile(profile)
+    if resolved is None:
+        return None, PINNED_TESTS_INCOMPLETE
     deadline = time.monotonic() + read_scope_advice.PRECISE_SEARCH_MAX_SECONDS
 
     def commit_present(revision):
