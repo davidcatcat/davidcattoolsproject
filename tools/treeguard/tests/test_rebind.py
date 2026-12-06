@@ -219,8 +219,15 @@ class RebindReasonCatalogTests(unittest.TestCase):
     def test_every_fact_has_a_refusal_reason_for_each_side(self):
         for fact in REBIND_FACTS:
             key = fact.upper()
-            self.assertIn('REBIND_' + key + '_MISMATCH', REBIND_REASON_ORDER)
-            self.assertIn('REBIND_RECORDED_MISSING_' + key, REBIND_REASON_ORDER)
+            if fact == 'device':
+                # A differing device value is the rebind itself; the
+                # device's own refusal reason is the equal-value reason.
+                self.assertIn('REBIND_DEVICE_UNCHANGED', REBIND_REASON_ORDER)
+            else:
+                self.assertIn('REBIND_' + key + '_MISMATCH',
+                              REBIND_REASON_ORDER)
+            self.assertIn('REBIND_RECORDED_MISSING_' + key,
+                          REBIND_REASON_ORDER)
             self.assertIn('REBIND_RECORDED_WRONG_TYPE_' + key,
                           REBIND_REASON_ORDER)
             self.assertIn('REBIND_OBSERVED_MISSING_' + key,
