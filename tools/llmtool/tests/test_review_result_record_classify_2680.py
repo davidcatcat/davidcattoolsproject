@@ -150,7 +150,7 @@ class MissingFormalClaimFallbackTests(unittest.TestCase):
                                dispute={'pr': other_pr, 'finding_id': 'F1',
                                         'head_sha': HEAD, 'review_version': 1,
                                         'dispute_text_sha256': DISPUTE_TEXT_HASH}), 91),
-                ('version', _ruling(91, version=90), 91)):
+                ('version', _ruling(version=90), 91)):
             with self.subTest(name=name):
                 store = _Store(_task(claim))
                 with self.assertRaises(LLMToolError) as caught:
