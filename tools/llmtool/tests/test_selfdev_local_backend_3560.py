@@ -656,6 +656,39 @@ class TemporaryRepositoryTests(unittest.TestCase):
         self.assertEqual(receipt['failures'], ['test_local_sample'])
         self.assertEqual(os.listdir(self.temp_parent), [])
 
+    def test_large_output_is_streamed_and_still_records_a_fail_receipt(self):
+        # Review F1 (#3560 repair 1): about 4.5 MB of module output, with long
+        # lines (one ending in OK, one unterminated), is streamed through the
+        # driver; long lines never become a final line and the FAIL is recorded.
+        commit = self._commit_module(
+            'out = __import__("sys").stdout; '
+            'out.write(("x" * 70000 + "OK\\n") * 60 + "y" * 300000); out.flush(); '
+            'self.assertTrue(False)')
+        store, reply = self._run_local(commit)
+        self.assertEqual(reply.get('result'), 'FAIL', reply)
+        receipt = store.record['remote_test_receipts'][-1]
+        self.assertEqual(receipt['failures'], ['test_local_sample'])
+        self.assertGreater(receipt['log_bytes'], 4_000_000)
+        self.assertEqual(receipt['module_results'][0]['ran'], 1)
+        self.assertTrue(receipt['final'][0].startswith('FAILED ('), receipt['final'])
+        self.assertEqual(os.listdir(self.temp_parent), [])
+
+    def test_output_past_the_bound_stops_the_module_and_records_a_fail_receipt(self):
+        # Review F1 (#3560 repair 1): output past the driver's bound stops the
+        # module, which is a failure even though its test would pass.
+        driver = remote_test._LOCAL_DRIVER.replace('OUT=16000000', 'OUT=100000')
+        self.assertNotEqual(driver, remote_test._LOCAL_DRIVER)
+        commit = self._commit_module(
+            '__import__("sys").stdout.write("z\\n" * 500000); self.assertTrue(True)')
+        with patch.object(remote_test, '_LOCAL_DRIVER', driver):
+            store, reply = self._run_local(commit)
+        self.assertEqual(reply.get('result'), 'FAIL', reply)
+        receipt = store.record['remote_test_receipts'][-1]
+        self.assertEqual(receipt['failures'], ['test_local_sample'])
+        self.assertGreater(receipt['log_bytes'], 100000)
+        self.assertLessEqual(receipt['log_bytes'], 100000 + 65536)
+        self.assertEqual(os.listdir(self.temp_parent), [])
+
     def test_dirty_tree_is_refused_before_anything_runs(self):
         commit = self._commit_module('self.assertTrue(True)')
         (self.repo / 'untracked.txt').write_text('x\n', encoding='utf-8')

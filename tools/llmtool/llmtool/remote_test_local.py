@@ -60,8 +60,21 @@ _LOCAL_DIGEST_DOMAIN = b'llmtool selfdev local exact-head test v1\0'
 
 # A fixed program. Its only inputs are the module timeout and the admitted
 # module names, each checked again here; no Task value becomes code.
-_LOCAL_DRIVER = r'''import hashlib,json,os,re,subprocess,sys
+#
+# Review F1 (#3560 repair 1): each module's combined output is streamed, never
+# held whole. The driver reads it in CHUNK-byte pieces, feeds every piece to
+# the log digest and byte count, and keeps only the current partial line (at
+# most LINE bytes), the last "Ran N tests" count and the last final-line
+# candidate. A line longer than LINE bytes is dropped whole and is never a
+# final line or a Ran line; LINE is the receipt's 512-character limit for a
+# final line, so a kept final line always fits the receipt. The module timeout
+# still bounds the run: at the deadline the module process is killed and the
+# module is a TIMEOUT. The whole run's output is also bounded by OUT bytes,
+# below the receipt's 20 MB log_bytes limit: a module whose output passes it
+# is killed and is a failure, so the run still ends in a valid FAIL receipt.
+_LOCAL_DRIVER = r'''import hashlib,json,os,re,selectors,subprocess,sys,time
 M=re.compile(r"test_[a-z0-9_]{1,80}\Z")
+CHUNK=65536; LINE=512; OUT=16000000
 if len(sys.argv)<3 or not re.fullmatch(r"[1-9][0-9]{0,8}",sys.argv[1]) or any(not M.fullmatch(x) for x in sys.argv[2:]): sys.exit(40)
 ml=int(sys.argv[1]); mods=sys.argv[2:]
 root=os.path.join(os.getcwd(),"tools","llmtool")
@@ -73,32 +86,60 @@ INNER=("import os,sys,unittest\n"
        "import llmtool\n"
        "if os.path.dirname(os.path.realpath(llmtool.__file__))!=os.path.realpath(os.path.join(root,'llmtool')): sys.exit(77)\n"
        "unittest.main(module=None,argv=['unittest','discover','-s','tests','-p',sys.argv[2]+'.py'])\n")
-def final_line(lines):
-    return next((line for line in reversed(lines)
-                 if line.endswith("OK") or line.startswith("FAILED (") or
-                 re.fullmatch(r"OK(?: \((?:skipped=\d+|expected failures=\d+)(?:, (?:skipped=\d+|expected failures=\d+))*\))?", line) or
-                 line.endswith("FAILED") or line.startswith("ERROR")), "NO_FINAL")
+def is_final(line):
+    return bool(line.endswith("OK") or line.startswith("FAILED (") or
+                re.fullmatch(r"OK(?: \((?:skipped=\d+|expected failures=\d+)(?:, (?:skipped=\d+|expected failures=\d+))*\))?", line) or
+                line.endswith("FAILED") or line.startswith("ERROR"))
 def passing_final(line):
     return line.endswith("OK") or re.fullmatch(r"OK \(skipped=[1-9][0-9]{0,5}\)", line) is not None
-def module_result(mod,output,final):
-    ran=0
-    for line in output.decode("utf8","replace").splitlines():
-        found=re.match(r"Ran (\d+) tests? in ",line.strip())
-        if found: ran=int(found.group(1))
+def scan(facts,piece):
+    if len(piece)>LINE or not (b"Ran " in piece or b"OK" in piece or b"FAILED" in piece or b"ERROR" in piece): return
+    line=piece.decode("utf8","replace").strip()
+    found=re.match(r"Ran (\d+) tests? in ",line)
+    if found: facts["ran"]=int(found.group(1))
+    if is_final(line): facts["final"]=line
+def feed(facts,data):
+    parts=re.split(rb"[\r\n]",facts["buf"]+data)
+    facts["buf"]=parts.pop()
+    for part in parts:
+        if facts["long"]: facts["long"]=False
+        else: scan(facts,part)
+    if len(facts["buf"])>LINE: facts["buf"]=b""; facts["long"]=True
+def run_module(mod,budget):
+    facts={"buf":b"","long":False,"ran":0,"final":"NO_FINAL","bytes":0,"over":False}
+    deadline=time.monotonic()+ml; timed_out=False
+    proc=subprocess.Popen([sys.executable,"-I","-c",INNER,root,mod],cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    fd=proc.stdout.fileno(); sel=selectors.DefaultSelector(); sel.register(fd,selectors.EVENT_READ)
+    try:
+        while True:
+            left=deadline-time.monotonic()
+            if left<=0: timed_out=True; break
+            if not sel.select(left): continue
+            data=os.read(fd,CHUNK)
+            if not data: break
+            log.update(data); facts["bytes"]+=len(data); feed(facts,data)
+            if facts["bytes"]>budget: facts["over"]=True; break
+        if not timed_out and not facts["over"]:
+            try: proc.wait(timeout=max(deadline-time.monotonic(),0.001))
+            except subprocess.TimeoutExpired: timed_out=True
+    finally:
+        sel.close()
+        if proc.poll() is None:
+            proc.kill(); proc.wait()
+        proc.stdout.close()
+    if not facts["long"] and facts["buf"]: scan(facts,facts["buf"])
+    return facts,(124 if timed_out else proc.returncode),timed_out
+def module_result(mod,ran,final):
     skip=re.search(r"skipped=(\d+)",final)
     return {"module":mod,"ran":ran,"skipped":int(skip.group(1)) if skip else 0,"final":final}
 log=hashlib.sha256(); size=0; finals=[]; failures=[]; results=[]; ran=0; result="FAIL"
 for mod in mods:
-    timed_out=False
-    try:
-        done=subprocess.run([sys.executable,"-I","-c",INNER,root,mod],cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=ml,check=False)
-        output=done.stdout or b""; status=done.returncode
-    except subprocess.TimeoutExpired as exc:
-        output=exc.output or b""; status=124; timed_out=True
-    log.update(output); size+=len(output)
-    lines=[x.decode("utf8","replace").strip() for x in output.splitlines() if b"Ran " in x or b"OK" in x or b"FAILED" in x or b"ERROR" in x]
-    final=final_line(lines); finals.append(final)
-    entry=module_result(mod,output,final); results.append(entry); ran+=entry["ran"]
+    facts,status,timed_out=run_module(mod,OUT-size)
+    size+=facts["bytes"]
+    final=facts["final"]; finals.append(final)
+    entry=module_result(mod,facts["ran"],final); results.append(entry); ran+=entry["ran"]
+    if facts["over"]:
+        failures.append(mod); break
     if timed_out:
         result="TIMEOUT"; failures.append(mod); break
     if status or not passing_final(final) or entry["ran"]<=entry["skipped"]:
