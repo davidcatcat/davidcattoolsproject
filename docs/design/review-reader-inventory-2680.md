@@ -166,7 +166,7 @@ Mark: fail-closed, NOT fail-closed (also listed in section 7), intentional
 | Function | Kinds accepted | Verdict words accepted | Unrecognised kind or word | Mark |
 | --- | --- | --- | --- | --- |
 | `_claims` | Any claim | none | A missing or malformed field gives an empty list | NOT fail-closed (store-validated) |
-| `_is_ruling_claim`, `_non_ruling_claims` | R is any dict with a `purpose` key, whatever its value; the rest pass through | none | A future `purpose` value counts as ruling | fail-closed |
+| `_is_ruling_claim`, `_non_ruling_claims` | Classified by `review_classify`: `_is_ruling_claim` reads `classify_item_kind` for the one claim it is given and adds no shape check of its own. Only claims `classify_item_kind` answers `formal` or `security` for pass `_non_ruling_claims`; `ruling` and `unknown` claims are excluded (`_is_ruling_claim` returns `True`), so an `unknown` claim never becomes a claim a step may choose from | none | Excludes `ruling` and `unknown` claims (an unrecognised `purpose` value, a broken `dispute_ruling` shape, `purpose` together with `review_kind`, an unkinded claim at version 91 or above or with a missing, bool or non-int version, an unrecognised `review_kind` or a `review_kind` `str` subclass, and any non-dict item) | migrated (fail-closed). Visible change: a claim without a `purpose` key that `review_classify` answers `unknown` for (an unkinded claim at version 91 or above or with a missing, bool or non-int version, an unrecognised `review_kind`, or a `review_kind` `str` subclass) returned `False` from `_is_ruling_claim` and passed through `_non_ruling_claims` on `main`, and now returns `True` and is excluded; a non-dict item returned `False` from `_is_ruling_claim` on `main` and now returns `True`. A claim that is a dictionary subclass gives the result `classify_item_kind` gives for the same content as a plain dictionary: a valid `ruling` or `unknown` claim in a dictionary subclass returned `False` from `_is_ruling_claim` on `main` (under the old `type(claim) is dict` check) and now returns `True` and is excluded; stored records always decode to plain dictionaries, so the subclass case is reachable only from in-process callers and tests |
 | `_head_review_claim` | Non-ruling claims; no kind test | none | Treats F, S and X as formal | NOT fail-closed |
 | `decide` | Non-ruling claims; no kind test; takes the highest version at the PR and head | Event outcomes `REVIEW_BLOCKED`, `REVIEW_FAIL`, `REVIEW_PASS`. Claim states CLAIMED and UNKNOWN stop | Another outcome gives `REVIEW_OUTCOME_UNKNOWN`. Kind X and S are treated as formal | NOT fail-closed for kind, fail-closed for words |
 | `_events_for_claim` | REVIEWER events at the head; versioned events only for the same version; a versionless event only for the sole version 1 claim | none | Skips | fail-closed |
@@ -521,7 +521,6 @@ in section 12.
 | `task_advance` | `_events_for_claim` | 4.3 `_events_for_claim` |
 | `task_advance` | `_formal_claim_on` | 4.3 `_formal_claim_on` |
 | `task_advance` | `_head_review_claim` | 4.3 `_head_review_claim` (the test finds the read of the claim `version` that picks the highest version) |
-| `task_advance` | `_is_ruling_claim` | 4.3 `_is_ruling_claim`, `_non_ruling_claims` |
 | `task_advance` | `_is_ruling_comment` | 4.3 `_is_ruling_comment` |
 | `task_advance` | `_merge_pass_claim` | 4.3 `_merge_pass_claim` |
 | `task_advance` | `_merge_security_claim` | 4.3 `_merge_security_claim` |
@@ -571,8 +570,8 @@ in section 12.
 | `task_submission_cli` | `dispute_arbitrate` | 4.5 `dispute_arbitrate` |
 
 Readers named in section 4 that this table does not list are not found by the
-test (for example `task_advance._non_ruling_claims`, which reads no key or word
-of its own and calls `_is_ruling_claim`). They are not migrated either;
+test (for example `task_advance._blocked_fallback_reviewer`, which reads no key or word
+of its own and calls `_non_ruling_claims`). They are not migrated either;
 section 4 and section 7 stay the record for them.
 
 ## 12. Guard exceptions

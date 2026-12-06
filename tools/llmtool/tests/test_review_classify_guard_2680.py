@@ -298,6 +298,7 @@ MIGRATED = frozenset((
     ('review_transcript', 'unposted_verdict'),
     # start_failure
     # task_advance
+    ('task_advance', '_is_ruling_claim'),
     # task_completion
     ('task_completion', 'collect_github_evidence'),
     # task_completion_part1
