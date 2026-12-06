@@ -1541,6 +1541,13 @@ def read_notice_seen(path: str | None, now: float | None = None) -> float:
     return min(value, time.time() if now is None else now)
 
 
+def notice_cut(text) -> float | None:
+    """The time a ``notices-clear`` request names, or None when it names none."""
+    if type(text) is not str or not re.fullmatch(r"[0-9]{1,12}(\.[0-9]{1,6})?", text):
+        return None
+    return float(text)
+
+
 def write_private(path: str, text: str) -> None:
     """Replace ``path`` with ``text`` in one step, mode 0600."""
     directory = os.path.dirname(path)
@@ -1703,12 +1710,15 @@ class Board:
         with self.lock:
             return self.payload
 
-    def clear_notices(self, now: float | None = None) -> None:
-        """Hide the notices raised up to now. Later ones show as before."""
+    def clear_notices(self, now: float | None = None, upto: float | None = None) -> None:
+        """Hide the notices raised up to ``upto``, the newest one the page was
+        showing; later ones show as before. Without ``upto`` the cut is now.
+        The cut is never later than now and never moves back."""
         now = time.time() if now is None else now
+        cut = max(self.notice_seen, now if upto is None else min(upto, now))
         if self.notice_seen_path:
-            write_private(self.notice_seen_path, f"{now:.3f}\n")
-        self.notice_seen = now
+            write_private(self.notice_seen_path, f"{cut:.3f}\n")
+        self.notice_seen = cut
 
     def run_forever(self, stop: threading.Event) -> None:
         while not stop.is_set():
@@ -1950,8 +1960,14 @@ class BoardRequestHandler(monitor.StateRequestHandler):
             if not board_term.same_origin(self):
                 self._send_reply(403, b"Forbidden\n")
                 return
+            # The page names the newest notice it was showing, so a notice
+            # raised after its last poll is never cleared unseen.
+            upto = notice_cut(route[1].get("upto"))
+            if upto is None:
+                self._send_reply(400, b'{"ok":false}\n', "application/json")
+                return
             try:
-                self.server.clear_notices()
+                self.server.clear_notices(upto=upto)
             except OSError:
                 self._send_reply(500, b'{"ok":false}\n', "application/json")
                 return
