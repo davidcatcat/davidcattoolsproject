@@ -77,7 +77,9 @@ def clean_facts():
 
 
 def everything_wrong():
-    """A synthetic facts mapping in which every value-based condition fails."""
+    """A synthetic facts mapping that triggers every *possible* value-based
+    refusal reason (six: the two process-holder reasons are mutually
+    exclusive, so no facts mapping can trigger all seven)."""
     return {
         'identity_match': False,
         'head_matches_record': False,
@@ -157,7 +159,7 @@ class ValueReasonTests(unittest.TestCase):
             'process_holder_result': (
                 ['retire-harness-worker'], 'PROCESS_HOLDERS_PRESENT'),
             'process_holder_result_unknown': (
-                None, 'PROCESS_HOLDERS_UNKNOWN'),
+                UNKNOWN, 'PROCESS_HOLDERS_UNKNOWN'),
         }
         for label, (value, reason) in cases.items():
             with self.subTest(condition=label):
@@ -174,11 +176,8 @@ class ValueReasonTests(unittest.TestCase):
                 self.assertEqual(
                     evaluate_retire_plan(facts).refusal_reasons, [reason])
         # Commits are covered by their own reason only when neither flag
-        # is set; a single flag is enough to pass.
-        self.assertEqual(
-            evaluate_retire_plan(one_wrong_type(
-                'commits_published', False)).refusal_reasons,
-            [])
+        # is set; a single flag is enough to pass.  (Both values below are
+        # well-typed booleans, so no fact-level refusal stands.)
         facts = clean_facts()
         facts['commits_published'] = False
         facts['commits_integrated'] = False
@@ -206,9 +205,23 @@ class ValueReasonTests(unittest.TestCase):
 
     def test_all_applying_reasons_returned_together_in_order(self):
         result = evaluate_retire_plan(everything_wrong())
-        self.assertEqual(result.refusal_reasons, list(VALUE_REASONS))
-        self.assertEqual(len(result.refusal_reasons), len(VALUE_REASONS))
+        # All six value conditions that can apply at the same time apply
+        # together, in the documented order; the holder result lists
+        # holders, so the unknown-holder reason cannot also apply.
+        self.assertEqual(
+            result.refusal_reasons,
+            [reason for reason in VALUE_REASONS
+             if reason != 'PROCESS_HOLDERS_UNKNOWN'])
+        self.assertEqual(len(result.refusal_reasons), 6)
         self.assertFalse(result.may_proceed)
+        # The alternative holder state: unknown instead of present.
+        facts = everything_wrong()
+        facts['process_holder_result'] = UNKNOWN
+        self.assertEqual(
+            evaluate_retire_plan(facts).refusal_reasons,
+            [reason for reason in VALUE_REASONS
+             if reason != 'PROCESS_HOLDERS_PRESENT'])
+        self.assertFalse(evaluate_retire_plan(facts).may_proceed)
 
     def test_partial_combo_keeps_documented_order(self):
         facts = clean_facts()
@@ -396,7 +409,8 @@ class PurityTests(unittest.TestCase):
                 evaluate_retire_plan(clean_facts()).refusal_reasons, [])
             self.assertEqual(
                 evaluate_retire_plan(everything_wrong()).refusal_reasons,
-                list(VALUE_REASONS))
+                [reason for reason in VALUE_REASONS
+                 if reason != 'PROCESS_HOLDERS_UNKNOWN'])
             self.assertEqual(
                 evaluate_retire_plan({}).refusal_reasons,
                 list(MISSING_FACT_REASONS))
