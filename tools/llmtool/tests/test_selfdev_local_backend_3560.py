@@ -426,6 +426,61 @@ class LocalAdvanceTests(unittest.TestCase):
         failed = task_advance._with_hosted_failure_backend({'x': 1}, receipt)
         self.assertEqual(failed, {'x': 1, 'backend': 'local'})
 
+    def test_local_fail_repair_details_name_the_local_backend(self):
+        # Review F2 (#3560 repair 3): the repair path for a local FAIL receipt
+        # names the local backend, never EC2; EC2 and hosted names are unchanged.
+        first, _ = self._advance(_standin(
+            [], summary=_summary('FAIL', ran=3, final='FAILED (failures=1)'), exit_code=1))
+        receipt = first.record['remote_test_receipts'][-1]
+        self.assertEqual(selfdev_test_backend.attempt_backend(receipt), 'local')
+
+        repairs = []
+        store = _FakeStore(_base_record(remote_test_receipts=[copy.deepcopy(receipt)]))
+        runner = lambda _root, _args: SimpleNamespace(returncode=0, stdout=b'')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_setting(tmp, LOCAL_SETTING)
+            with patch.object(selfdev_test_backend, 'default_config_path',
+                              return_value=path), \
+                 patch.object(task_advance, '_d6_snapshot', return_value=_d6()), \
+                 patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                 patch.object(task_advance, '_same_out_of_write_remote_failure',
+                              return_value=None), \
+                 patch.object(task_advance, '_test_family_used_up', return_value=False), \
+                 patch.object(merge_train_store, 'find_by_pr', return_value=None), \
+                 patch.object(active_pm_inbox, 'ack', return_value={'acknowledged_now': True}), \
+                 patch.object(slc, 'run_selfdev_local_check',
+                              side_effect=AssertionError('no exact-head test may start here')), \
+                 patch.object(task_submission_cli, 'run_task_remote_test',
+                              side_effect=AssertionError('no exact-head test may start here')), \
+                 redirect_stdout(io.StringIO()):
+                task_advance.advance(
+                    task_id=TASK, store=store, pr_number=PR_NUMBER, cwd=D6_ROOT,
+                    github_get=_github(),
+                    repair_review_call=lambda **kw: repairs.append(kw) or {'repair': 'sent'},
+                    publish_git_runner=runner, publish_gh_runner=runner,
+                    merge_gh_runner=runner)
+        self.assertEqual(len(repairs), 1)
+        details = repairs[0]['remote_test_details']
+        self.assertEqual(details['check_name'], 'local exact-head test')
+        self.assertIn('backend=local', details['run_identity'])
+        self.assertIn(f'executor={EXECUTOR_TASK}', details['run_identity'])
+        self.assertNotIn('EC2', details['check_name'] + details['run_identity'])
+        self.assertEqual(repairs[0]['remote_test_receipt']['receipt_digest'],
+                         receipt['receipt_digest'])
+
+        # The same details builder keeps the EC2 and hosted names as before.
+        ec2 = dict(receipt, command_digest='9' * 64)
+        self.assertEqual(task_advance._remote_test_failure_details(
+            ec2, EXECUTOR_TASK, D6_ROOT)[0]['check_name'], 'EC2 remote-test')
+        self.assertNotIn('backend=', task_advance._remote_test_failure_details(
+            ec2, EXECUTOR_TASK, D6_ROOT)[0]['run_identity'])
+        hosted = dict(ec2, actions={'run_id': 41})
+        self.assertEqual(task_advance._remote_test_failure_details(
+            hosted, EXECUTOR_TASK, D6_ROOT)[0]['check_name'],
+            'remote-test (GitHub-hosted run 41)')
+        self.assertEqual(task_advance._remote_test_failure_details(
+            None, EXECUTOR_TASK, D6_ROOT)[0]['check_name'], 'EC2 remote-test')
+
     def test_local_module_timeout_records_a_timeout_receipt(self):
         summary = _summary('TIMEOUT', ran=0, final='NO_FINAL')
         store, result = self._advance(_standin([], summary=summary, exit_code=124))
@@ -452,7 +507,12 @@ class LocalAdvanceTests(unittest.TestCase):
         self.assertNotIn('remote_test', result['result'])
 
     def test_part_a_refusals_are_recorded_as_attempts_that_are_not_pass(self):
+        # Review F1 (#3560 repair 3): every part A refusal code is covered.
         expected = {
+            slc.SELFDEV_LOCAL_INPUT_INVALID: 'ADMISSION_DENIED',
+            slc.SELFDEV_LOCAL_REPOSITORY_INVALID: 'ADMISSION_DENIED',
+            slc.SELFDEV_LOCAL_RUNNER_FAILED: 'UNKNOWN',
+            slc.SELFDEV_LOCAL_INTERNAL: 'UNKNOWN',
             slc.SELFDEV_LOCAL_COMMIT_MISMATCH: 'ADMISSION_DENIED',
             slc.SELFDEV_LOCAL_COMMIT_UNRESOLVED: 'ADMISSION_DENIED',
             slc.SELFDEV_LOCAL_TREE_DIRTY: 'ADMISSION_DENIED',
@@ -463,6 +523,8 @@ class LocalAdvanceTests(unittest.TestCase):
             slc.SELFDEV_LOCAL_RUNNER_REFUSED: 'UNKNOWN',
             slc.SELFDEV_LOCAL_CLEANUP_FAILED: 'UNKNOWN',
         }
+        self.assertEqual(set(expected),
+                         {name for name in slc.__all__ if name.startswith('SELFDEV_LOCAL_')})
         for code, result_name in expected.items():
             with self.subTest(code=code):
                 calls = []

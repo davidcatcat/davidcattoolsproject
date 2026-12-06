@@ -1916,7 +1916,7 @@ def _remote_receipt_module_candidates(receipt, excerpt_str):
 
 
 def _remote_test_failure_details(receipt, executor_task, d6_root):
-    """Build remote_test_details and extra_read_paths for an EC2/hosted FAIL receipt."""
+    """Build remote_test_details and extra_read_paths for an EC2/hosted/local FAIL receipt."""
     if type(receipt) is not dict:
         return {'check_name': 'EC2 remote-test', 'run_identity': f'executor={executor_task}',
                 'failing_tests': [], 'failing_modules': [], 'details_unavailable': True}, []
@@ -1925,13 +1925,24 @@ def _remote_test_failure_details(receipt, executor_task, d6_root):
                      if type(actions) is dict and type(actions.get('run_id')) is int and
                      not isinstance(actions.get('run_id'), bool) and actions['run_id'] > 0
                      else None)
-    check_name = (f'remote-test (GitHub-hosted run {hosted_run_id})'
-                  if hosted_run_id is not None else 'EC2 remote-test')
+    # #3560 slice S2 (R5), review F2: a local FAIL receipt names the local
+    # backend in the repair details; EC2 and hosted names are unchanged.
+    local = (hosted_run_id is None and
+             selfdev_test_backend.is_local_backend(
+                 selfdev_test_backend.attempt_backend(receipt)))
+    if hosted_run_id is not None:
+        check_name = f'remote-test (GitHub-hosted run {hosted_run_id})'
+    elif local:
+        check_name = 'local exact-head test'
+    else:
+        check_name = 'EC2 remote-test'
     digest = receipt.get('receipt_digest')
     short_digest = digest[:8] if type(digest) is str and len(digest) >= 8 else 'unknown'
     run_parts = [f'receipt={short_digest}']
     if hosted_run_id is not None:
         run_parts.append(f'run={hosted_run_id}')
+    elif local:
+        run_parts.append('backend=local')
     run_parts.append(f'executor={executor_task}')
     excerpt = receipt.get('failure_excerpt')
     excerpt_str = excerpt if type(excerpt) is str else ''
