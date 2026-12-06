@@ -595,14 +595,25 @@ def _inline_copies(pr_number, head, body, *, inline_io, github_get):
 
 def _record_claude_claim_usage(store, task_id, *, executor_task, pr_number, version, kind,
                                config_dir=None, reviewer_session_done=False):
-    """Attach transcript token usage or usage_unknown once to a DISPATCHED Claude claim."""
+    """Attach transcript token usage or usage_unknown once to a DISPATCHED Claude claim.
+
+    #2680: the one claim's kind and version come from review_classify. A ruling
+    claim is skipped as before; a claim it answers unknown for (kind or version)
+    is skipped and gets no usage written; formal and security claims are handled
+    as before. The reader adds no shape check of its own.
+    """
     from . import review_transcript
     from .task_store import TaskStoreConflict
     for _ in range(3):
         task = store.get(task_id)
         claim, _ = _claim_for(task, executor_task=executor_task,
                               pr_number=pr_number, version=version, kind=kind)
-        if ('purpose' in claim or claim.get('state') != 'DISPATCHED' or
+        claim_kind = review_classify.classify_item_kind(claim)
+        claim_version = review_classify.classify_item_version(claim)
+        if (claim_kind not in (review_classify.KIND_FORMAL,
+                               review_classify.KIND_SECURITY) or
+                claim_version == review_classify.UNKNOWN or
+                claim.get('state') != 'DISPATCHED' or
                 'usage' in claim or 'usage_unknown' in claim or
                 claim.get('account_mode') == 'CODEX_CLI' or
                 claim.get('reviewer') == 'codex-reviewer'):
