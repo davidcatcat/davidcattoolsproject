@@ -1148,7 +1148,7 @@ def add_task_submission_parsers(actions):
     # #2188 design section 3: no scope arguments; the request is rebuilt from
     # the failed developer record and the Task.
     retry_start = actions.add_parser(
-        'retry-start', help=('Re-dispatch one Claude or AGY Developer start failure of a '
+        'retry-start', help=('Re-dispatch one Claude, AGY or gw-agent Developer start failure of a '
                              'Task as a new assignment on the same route (at most 2 per Task)'))
     retry_start.add_argument('task_id', help='existing durable Task ID')
     retry_start.add_argument('--executor-task', required=True,
@@ -9487,8 +9487,22 @@ def _gw_agent_budget_execution(usage):
     }
 
 
-def run_task_gw_agent_delegate(args, *, store, route_runner=None):
-    """Run the company Gw Agent Gateway route against its registered D6 task."""
+def run_task_gw_agent_delegate(args, *, store, route_runner=None,
+                               expected_failed_developer=None, d6_unchanged=None):
+    """Run the company Gw Agent Gateway route against its registered D6 task.
+
+    #3495 B2 (home LLM child): with ``expected_failed_developer`` D (only from
+    run_task_retry_start) the stored developer must be D, every refusal of a
+    first dispatch still runs, the persisted ``repair_packet`` must be re-sent
+    exactly, and under the chain locks _start_retry_claim re-checks the
+    gw-agent start failure and the live D6 (``d6_unchanged``) and replaces D
+    by a new PENDING assignment, appending one ``start_failures`` entry. The
+    new developer has exactly the fields of a first dispatch. Without D the
+    delegate is unchanged, except that its first claim also persists a valid
+    repair packet as ``repair_packet`` (#2188 section 4), as the Claude and
+    AGY delegates do.
+    """
+    retry = expected_failed_developer is not None
     from . import gw_agent_sessions
     gw_agent_sessions.sweep_quietly(store)
     # #2367 S1: a model-capability pause, a security hold, an unrecorded hold
@@ -9507,13 +9521,18 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
         raise LLMToolError('--provider gw-agent requires --data-class')
     task = store.get(args.task_id)
     previous = task.get('developer')
+    if retry and (type(expected_failed_developer) is not dict or
+                  previous != expected_failed_developer):
+        # #3495 B2: a retry replaces exactly the failed developer it was given.
+        raise _prelaunch_error('START_RETRY_CONFLICT: the Task developer changed; '
+                               'no Task or D6 write was made', 'START_RETRY_CONFLICT')
     if (type(previous) is dict and previous.get('provider_profile') == 'gw-agent' and
             previous.get('state') == 'DEVELOPER_DISPATCHING'):
         raise LLMToolError('gw-agent outcome is ambiguous; replay refused')
     if (task.get('state') != 'PM_RESPONDED' or not task.get('response') or
             task.get('schema_version') != 2):
         raise LLMToolError('task has no successful PM response')
-    if task.get('developer') is not None:
+    if not retry and task.get('developer') is not None:
         raise LLMToolError('developer assignment already exists; duplicate dispatch refused')
     binding = task.get('task_binding')
     task_completion.validate_task_binding(
@@ -9714,13 +9733,37 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
         'missing_gates': [], 'pm_dispatch': 'NOT_STARTED', 'pm_response': None,
         'pm_recommendation': None, 'pm_usage': None, 'pm_error_code': None,
     }
+    repair_packet = getattr(args, 'repair_packet', None)
+    if repair_packet is not None:
+        repair_packet = _validate_repair_packet(repair_packet)
+    # #2188 section 4 / #3495 B2: the packet sent is persisted at the first
+    # claim when TaskStore accepts it, so a start retry can re-send it.
+    packet_text = None if repair_packet is None else _storable_repair_packet(repair_packet)
+    if retry and (packet_text != task.get('repair_packet') or
+                  (repair_packet is not None and packet_text is None)):
+        # #3495 B2: a retry re-sends exactly the persisted packet, and none without one.
+        raise _prelaunch_error('START_RETRY_REPAIR_PACKET_MISMATCH',
+                               'START_RETRY_REPAIR_PACKET_MISMATCH')
     try:
-        claimed = _delegate_chain_gate(args, store, (registration, snapshot), lambda: (
-            store.d6_bind_compare_and_update(task['task_id'],
-                executor_task_id=registration.task_id,
-                expected={'schema_version': 2, 'state': 'PM_RESPONDED', 'developer': None,
-                          'completion': None}, developer=developer, completion=completion)))
+        if retry:
+            # #3495 B2: under the chain locks, re-read the Task, re-check the
+            # gw-agent start failure and the live D6, then the one retry CAS.
+            claimed = _delegate_chain_gate(
+                args, store, (registration, snapshot), _start_retry_claim(
+                    args, store, task, expected_failed_developer, developer, completion,
+                    registration, snapshot, repair_packet, d6_unchanged))
+        else:
+            packet_write = {} if packet_text is None else {'repair_packet': packet_text}
+            claimed = _delegate_chain_gate(args, store, (registration, snapshot), lambda: (
+                store.d6_bind_compare_and_update(task['task_id'],
+                    executor_task_id=registration.task_id,
+                    expected={'schema_version': 2, 'state': 'PM_RESPONDED', 'developer': None,
+                              'completion': None}, developer=developer, completion=completion,
+                    **packet_write)))
     except TaskStoreConflict:
+        if retry:
+            raise _prelaunch_error('START_RETRY_CONFLICT: the Task changed before the retry '
+                                   'write; nothing was written', 'START_RETRY_CONFLICT') from None
         raise _prelaunch_error('developer assignment already exists; duplicate dispatch refused',
                                'DEVELOPER_ALREADY_ASSIGNED') from None
     expected_developer = copy.deepcopy(claimed['developer'])
@@ -9882,9 +9925,6 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None):
             return decision
         owner_gate_denied = True
         return False
-    repair_packet = getattr(args, 'repair_packet', None)
-    if repair_packet is not None:
-        repair_packet = _validate_repair_packet(repair_packet)
     site = None
     try:
         execute = run_route if route_runner is None else route_runner
@@ -11296,11 +11336,20 @@ def _recorded_start_failure(record):
     no work and is not a repair. The proof is the existing record-only start
     failure check (start_failure.record_checks, as task advance's
     START_FAILED uses it); nothing new is recorded. #3495 B2: an AGY start
-    failure (start_failure.agy_record_checks) is not a repair either. Anything
-    else, an error included, counts the run.
+    failure (start_failure.agy_record_checks) is not a repair either, nor is
+    a gw-agent one (_gw_agent_retry_checks, state DEVELOPER_UNAVAILABLE).
+    Anything else, an error included, counts the run.
     """
     developer = record.get('developer') if type(record) is dict else None
-    if type(developer) is not dict or developer.get('state') != 'BLOCKED':
+    if type(developer) is not dict:
+        return False
+    if (developer.get('provider_profile') == 'gw-agent' and
+            developer.get('state') == 'DEVELOPER_UNAVAILABLE'):
+        try:
+            return _gw_agent_retry_checks(record).start_failure is True
+        except Exception:
+            return False
+    if developer.get('state') != 'BLOCKED':
         return False
     try:
         if developer.get('provider_profile') == 'agy':
@@ -12395,19 +12444,68 @@ _START_RETRY_SCOPE_FIELDS = (
 )
 
 
+# #3495 B2: routes whose delegate writes no executor_task_id in its developer;
+# their failed start's D6 is the stored completion's executor Task.
+_START_RETRY_COMPLETION_ROUTES = ('agy', 'gw-agent')
+# #3495 B2 (home LLM child): a developer field the gw-agent delegate never
+# writes and TaskStore refuses on a gw-agent developer
+# (DIRECT_DISPATCH_BOUNDARY_INVALID: AGY and OpenCode only). A record that
+# carries it is not the gw-agent route's own record, so it fails check 1.
+_GW_AGENT_FOREIGN_DEVELOPER_FIELDS = ('dispatch_boundary',)
+
+
+def _gw_agent_retry_checks(task):
+    """#3495 B2: section 2 checks 1-5 of task retry-start for a gw-agent record.
+
+    start_failure.gw_agent_record_checks, and check 1 also requires the record
+    to be one the gw-agent delegate writes (no field it never writes).
+    """
+    verdict = start_failure.gw_agent_record_checks(task)
+    failed = task.get('developer') if type(task) is dict else None
+    if (verdict.start_failure and type(failed) is dict and
+            any(field in failed for field in _GW_AGENT_FOREIGN_DEVELOPER_FIELDS)):
+        return start_failure.Verdict(False, 1)
+    return verdict
+
+
+def _gw_agent_retry_classify(record, d6_unchanged):
+    """#3495 B2: checks 1-6 for a gw-agent retry (start_failure.gw_agent_classify)."""
+    verdict = _gw_agent_retry_checks(record)
+    if not verdict.start_failure:
+        return verdict
+    return start_failure.gw_agent_classify(record, d6_unchanged)
+
+
+def _storable_repair_packet(packet):
+    """#3495 B2: canonical(packet) when TaskStore would accept it as repair_packet, else None.
+
+    The rule of task_store._validate_repair_packet_text. A packet that passed
+    the real _validate_repair_packet always meets it.
+    """
+    from .task_store import REPAIR_PACKET_MAX_BYTES
+    try:
+        text = start_failure.canonical(packet)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if (text.isascii() and 1 <= len(text) <= REPAIR_PACKET_MAX_BYTES and
+            start_failure.decode_repair_packet(text) is not None):
+        return text
+    return None
+
+
 def _start_retry_executor(task):
     """#3495 B2: the executor Task (D6) of the failed start, from what the Task records.
 
     The Claude developer names it as ``executor_task_id`` (unchanged). The AGY
-    delegate does not write that field, so its D6 is the stored completion's
-    ``executor_task_id``; a record that does name one must name that same D6.
-    Nothing new is recorded, so a failed start recorded before #3495 B2 is
-    retried like one recorded after it. None when it cannot be read.
+    and gw-agent delegates do not write that field, so their D6 is the stored
+    completion's ``executor_task_id``; a record that does name one must name
+    that same D6. Nothing new is recorded, so a failed start recorded before
+    #3495 B2 is retried like one recorded after it. None when it cannot be read.
     """
     failed = task.get('developer') if type(task) is dict else None
     if type(failed) is not dict:
         return None
-    if failed.get('provider_profile') != 'agy':
+    if failed.get('provider_profile') not in _START_RETRY_COMPLETION_ROUTES:
         return failed.get('executor_task_id')
     completion = task.get('completion')
     executor = completion.get('executor_task_id') if type(completion) is dict else None
@@ -12421,12 +12519,13 @@ def _start_retry_executor(task):
 def _start_retry_scope_kept(failed, developer):
     """#2188 design section 3 / #3495 B2: the rebuilt developer keeps D's scope.
 
-    Claude: every scope field is present in D and equal (unchanged). AGY does
-    not write every field (no ``executor_task_id``), so a field may be absent
-    from both records; present in only one, or with another value, refuses.
+    Claude: every scope field is present in D and equal (unchanged). AGY and
+    gw-agent do not write every field (no ``executor_task_id``; gw-agent no
+    ``owner_assignment_ref`` either), so a field may be absent from both
+    records; present in only one, or with another value, refuses.
     The route never changes.
     """
-    if failed.get('provider_profile') != 'agy':
+    if failed.get('provider_profile') not in _START_RETRY_COMPLETION_ROUTES:
         return not any(field not in failed or developer.get(field) != failed[field]
                        for field in _START_RETRY_SCOPE_FIELDS)
     if developer.get('provider_profile') != failed.get('provider_profile'):
@@ -12538,10 +12637,18 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
     if not _start_retry_scope_kept(failed, developer):
         raise LLMToolError('START_RETRY_CONFLICT: the rebuilt request differs from the '
                            'failed start; no Task or D6 write was made')
+    gw_agent = failed.get('provider_profile') == 'gw-agent'
+    if gw_agent and developer.get('direct_result_callback') != failed.get(
+            'direct_result_callback'):
+        # #3495 B2 (home LLM): the retry keeps the failed start's result
+        # callback, its executor Task and every binding field of its evidence.
+        raise LLMToolError('START_RETRY_D6_CHANGED: the rebuilt result callback differs '
+                           'from the failed start\'s callback; no Task or D6 write was made')
     probe = (d6_unchanged if d6_unchanged is not None
              else _d6_unchanged_probe(args, (registration, snapshot)))
     # #3495 B2: section 2 checks 1-6 for the failed developer's own route.
     classify = (start_failure.agy_classify if failed.get('provider_profile') == 'agy'
+                else _gw_agent_retry_classify if gw_agent
                 else start_failure.classify)
 
     def claim():
@@ -12593,8 +12700,14 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
 
     #3495 B2: a failed AGY start (start_failure.agy_record_checks) is retried
     the same way through run_task_agy_delegate, with the AGY dispatch key and
-    quota gate; its D6 is the stored completion's executor Task. A home LLM
-    (gw-agent) or OpenCode record is refused at check 1, as before.
+    quota gate; its D6 is the stored completion's executor Task.
+
+    #3495 B2 (home LLM child): a failed gw-agent start (_gw_agent_retry_checks)
+    is retried through run_task_gw_agent_delegate the same way, after the
+    gw-agent hold check and with the gw-agent dispatch key and quota gate; its
+    D6 is the stored completion's executor Task and the rebuilt result
+    callback must equal the failed start's. An OpenCode record is refused at
+    check 1, as before.
     """
     from . import pm_caller
     store = TaskStore() if store is None else store
@@ -12606,16 +12719,19 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         return 1
     task = store.get(task_id)
     failed = task.get('developer')
-    # #3495 B2: an AGY start failure is judged by the AGY definition; every
-    # other record (Claude, gw-agent, OpenCode, none) keeps retry_checks, so
-    # only Claude passes check 1 there, as before.
-    agy = type(failed) is dict and failed.get('provider_profile') == 'agy'
+    # #3495 B2: an AGY or gw-agent start failure is judged by its own route's
+    # definition; every other record (Claude, OpenCode, none) keeps
+    # retry_checks, so only Claude passes check 1 there, as before.
+    profile = failed.get('provider_profile') if type(failed) is dict else None
+    agy = profile == 'agy'
+    gw_agent = profile == 'gw-agent'
     verdict = (start_failure.agy_record_checks(task) if agy
+               else _gw_agent_retry_checks(task) if gw_agent
                else start_failure.retry_checks(task))
     if not verdict.start_failure:
         raise _not_start_failure(verdict)
     executor_task = _start_retry_executor(task)
-    if ((agy and executor_task is None) or
+    if (((agy or gw_agent) and executor_task is None) or
             getattr(args, 'executor_task', None) != executor_task):
         raise LLMToolError('START_RETRY_D6_CHANGED: --executor-task is not the D6 of the '
                            'failed start; no Task or D6 write was made')
@@ -12623,13 +12739,20 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
                 worker_dispatch.MAX_START_RETRIES_PER_TASK)
     if _start_retry_count(task) >= limit:
         raise LLMToolError('START_RETRY_LIMIT_REACHED: a third start failure goes to the PM')
+    if gw_agent:
+        # #2367: as run_task_delegate_checked, a gw-agent hold refuses
+        # admission before the policy and quota checks.
+        refusal = worker_availability.gw_agent_refusal(store)
+        if refusal is not None:
+            raise LLMToolError(
+                f'{refusal}: gw-agent dispatch is held; no Task or D6 write was made')
     owner_ref = failed.get('owner_assignment_ref')
     # The route's own dispatch key, as on a first dispatch: Claude is keyed
-    # by its D6, AGY by the llmtool Task (run_task_agy_delegate and
-    # run_task_delegate_checked).
-    provider = 'agy' if agy else 'claude'
+    # by its D6, AGY and gw-agent by the llmtool Task (run_task_agy_delegate,
+    # run_task_gw_agent_delegate and run_task_delegate_checked).
+    provider = 'agy' if agy else 'gw-agent' if gw_agent else 'claude'
     worker = worker_dispatch.worker_key_for(provider)
-    policy_task = task_id if agy else executor_task
+    policy_task = task_id if (agy or gw_agent) else executor_task
     decision = worker_dispatch.evaluate(worker, owner_ref, policy_task)
     if not decision.allowed:
         raise worker_dispatch.WorkerDispatchDenied(decision.reason_code)
@@ -12664,6 +12787,15 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         high_debug_family=getattr(args, 'high_debug_family', None))
     _validate_acceptance_scope(acceptance)
     _check_delegate_repair_cap(delegate_args, store)
+    if gw_agent:
+        # #3495 B2: the gw-agent delegate with every refusal of a first
+        # dispatch; the route is never changed. The validated --data-class
+        # the failed start stored is re-sent.
+        delegate_args.data_class = failed.get('data_class')
+        return _with_quota_observation(
+            store, task_id, lambda: run_task_gw_agent_delegate(
+                delegate_args, store=store, route_runner=route_runner,
+                expected_failed_developer=failed, d6_unchanged=d6_unchanged))
     if agy:
         # #3495 B2: the AGY delegate with every refusal of a first dispatch;
         # the route is never changed and no reassignment is made.
