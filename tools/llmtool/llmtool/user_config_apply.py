@@ -12,8 +12,8 @@ Writes go through ``project_atomic_write.write_project_file`` (an exclusive
 each target holds either its old bytes or its planned bytes.  A file the plan
 reports as ``keep`` is never touched and no progress file is kept.  The lock
 is ``project_registry_lock.acquire_registry_lock`` on the per-user
-configuration directory; when that directory is absent it is created
-exclusively as an owner-only (0700) directory first.
+configuration directory; when that directory or one of its parents is
+absent, each is created exclusively as an owner-only (0700) directory first.
 
 Every refusal the plan can raise leaves unchanged.  Any other failure,
 including a changed digest, a lock refusal, a symlinked target or a write
@@ -89,8 +89,53 @@ def _digest_matches(planned, confirmed):
     return type(confirmed) is str and confirmed == planned
 
 
+def _missing_directories(path):
+    """Return the absent ancestors of ``path``, nearest first.
+
+    Walking upwards stops at the first entry that exists.  A chain that
+    reaches the root without finding one, an existing entry that is not a
+    directory and a symlink whose target is not a directory refuse with the
+    fixed apply code.  Nothing is created here.
+    """
+    missing = []
+    current = Path(path)
+    while True:
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            missing.append(current)
+            parent = current.parent
+            if parent == current:
+                raise _refuse() from None
+            current = parent
+            continue
+        except OSError:
+            raise _refuse() from None
+        if stat.S_ISLNK(info.st_mode):
+            try:
+                target = os.stat(current)
+            except OSError:
+                raise _refuse() from None
+            if not stat.S_ISDIR(target.st_mode):
+                raise _refuse()
+        elif not stat.S_ISDIR(info.st_mode):
+            raise _refuse()
+        return missing
+
+
+def _create_missing_directories(path):
+    """Create every absent ancestor of ``path``, outermost first.
+
+    Each directory is created exclusively and owner-only by
+    ``create_project_directory``; an entry that appears in the meantime makes
+    that call refuse rather than adopt it.
+    """
+    for directory in reversed(_missing_directories(path)):
+        project_atomic_write.create_project_directory(directory)
+
+
 def _prepare_directory(directory):
-    """Return ``directory``, creating it exclusively when it is absent.
+    """Return ``directory``, creating it and any absent parents when missing.
 
     An existing entry is never adopted by ``create_project_directory``.  A
     symlink, a non-directory or a creation failure refuses with the fixed
@@ -106,7 +151,7 @@ def _prepare_directory(directory):
         raise _refuse()
     if not exists:
         try:
-            return project_atomic_write.create_project_directory(path)
+            _create_missing_directories(path)
         except project_atomic_write.ProjectWriteError:
             raise _refuse() from None
     try:

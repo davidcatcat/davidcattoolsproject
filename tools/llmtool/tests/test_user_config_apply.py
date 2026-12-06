@@ -151,6 +151,21 @@ class CreateAndKeepTest(ApplyTestBase):
         self.assertTrue(self.config_dir.is_dir())
         self.assertEqual(stat.S_IMODE(self.config_dir.stat().st_mode), 0o700)
 
+    def test_fresh_home_without_config_parent_is_created(self):
+        shutil.rmtree(self.home / '.config')
+        self.assertFalse((self.home / '.config').exists())
+        plan = self.build()
+
+        result = self.apply(plan.plan_digest)
+
+        self.assertEqual([item.action for item in result.files],
+                         ['created', 'created'])
+        self.assertTrue(self.config_dir.is_dir())
+        self.assertEqual(stat.S_IMODE(self.config_dir.stat().st_mode), 0o700)
+        for item in plan.files:
+            self.assertEqual((self.config_dir / item.name).read_bytes(),
+                             item.planned_bytes)
+
     def test_second_apply_keeps_unchanged_files_untouched(self):
         self.make_config_dir()
         first = self.build()
