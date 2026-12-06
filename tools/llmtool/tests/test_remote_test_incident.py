@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from llmtool import main_incident as mi
 from llmtool import main_incident_store as incident_store
-from llmtool import remote_test
+from llmtool import ec2_test_line, remote_test
 from llmtool.errors import LLMToolError
 
 GOOD = '1' * 40
@@ -201,8 +201,14 @@ class IncidentRemoteTestTests(unittest.TestCase):
             ({'stdout': self.receipt(sha=OUTSIDE)}, 'UNKNOWN', 'RECEIPT_INVALID'),
             ({'stdout': self.receipt(modules=('test_beta',))}, 'UNKNOWN', 'RECEIPT_INVALID'),
         )
+        # #3657: the first in the EC2 line retries a busy answer for one SSH
+        # timeout; a fake clock ends that wait at once. Outcomes are unchanged.
+        clock = [0.0]
         for options, result_name, code in cases:
-            with self.subTest(code=code, options=sorted(options)):
+            with self.subTest(code=code, options=sorted(options)), \
+                    patch.object(ec2_test_line, '_monotonic', lambda: clock[0]), \
+                    patch.object(ec2_test_line, '_sleep',
+                                 lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
                 result = self.run_it(transport=self.transport(**options))
                 self.assertEqual((result['result'], result['code']), (result_name, code))
                 self.assertIsNone(result['receipt'])

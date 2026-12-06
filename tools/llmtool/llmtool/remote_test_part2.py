@@ -1,4 +1,5 @@
 from .remote_log_path import is_valid_remote_log_path
+from . import ec2_test_line as _ec2_line
 
 # #2281 row 9: fixed total-deadline reserve and SSH-timeout safety margin.
 _REMOTE_WORK_RESERVE_SECONDS = 60
@@ -404,19 +405,24 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     module_timeout, total_timeout = _remote_test_timeouts(timeout)
     argv = _ssh_argv(config, sha, ref, selected, module_timeout, total_timeout)
     command_digest = _command_digest(argv)
-    for known in reversed(task.get('remote_test_receipts', [])):
-        if (known.get('executor_task') != executor_task or known.get('source_sha') != sha):
-            continue
-        if (known.get('modules') == list(selected) and known.get('command_digest') == command_digest and
-                (known.get('result') == 'SHA_MISMATCH' or pass_receipt_covers(known, selected))):
-            record_remote_test_event(store, task_id, known)
-            return known
-        # A newer same-head receipt supersedes older cached test evidence.
-        break
+    known = _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest)
+    if known is not None:
+        return known
     if transport is None:
         transport = _ssh_transport
+    # #3657: wait in this user's EC2 line (ec2_test_line); recheck at the turn.
+    kind, value = _ec2_line.run_in_line(
+        lambda send: _ec2_session(store, task_id, task, executor_task, sha, selected,
+                                  command_digest, send),
+        send=lambda: transport(argv, _REMOTE_SCRIPT, timeout), budget=timeout,
+        place=(task_id, sha), recheck=lambda: _ec2_recheck(
+            store, task_id, executor_task, sha, selected, command_digest, common_dir, denied))
+    return denied(value) if kind == _ec2_line.REFUSED else value
+
+
+def _ec2_session(store, task_id, task, executor_task, sha, selected, command_digest, send):
     try:
-        result = transport(argv, _REMOTE_SCRIPT, timeout)
+        result = send()
     except subprocess.TimeoutExpired as exc:
         return _record_outcome(store, task_id, task, result='TIMEOUT', code='SSH_TIMEOUT',
                                executor_task=executor_task, sha=sha, modules=selected,
