@@ -5809,6 +5809,14 @@ def _start_failed_repair(related, head):
     return {'repair_task_id': repair_task}
 
 
+def _start_failed_next(result):
+    """#3495 B3: name the next PM command for a DEVELOPER_START_FAILED stop."""
+    repair_task = result.get('repair_task_id') if type(result) is dict else None
+    if type(repair_task) is str and re.fullmatch(r'[0-9a-f]{32}', repair_task):
+        return f'llmtool task retry-start {repair_task}'
+    return 'llmtool task retry-start'
+
+
 def _agy_blocked_run_ended(developer):
     """#3190: True only for an AGY BLOCKED answer whose run ended and cleaned up.
 
@@ -8803,6 +8811,11 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             # #3560 slice S1: the stop/wait names the explicit switch instruction.
             planned['next'] = result['next']
             planned['result'] = result.get('result')
+        if ('DEVELOPER_START_FAILED' in planned['codes'] and
+                type(result.get('next')) is str):
+            # #3495 B3: the stop names its repair Task and task retry-start command.
+            planned['next'] = result['next']
+            planned['result'] = result.get('result')
         return planned
 
     if owner_acceptance is not None and not merge:
@@ -9993,6 +10006,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                        else 'resume the reviewer to post its verdict')
     elif step == VERDICT_POST_WAIT_STEP:
         next_action = _verdict_post_wait_next(result)
+    elif step == 'DEVELOPER_START_FAILED':
+        next_action = _start_failed_next(result)
     elif (step == 'STOPPED' and
             codes in ([SAME_OUT_OF_WRITE_FAILURE], [SAME_OUT_OF_READ_FAILURE]) and
             type(result) is dict and type(result.get('next_step')) is str):

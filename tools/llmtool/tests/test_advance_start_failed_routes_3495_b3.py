@@ -225,7 +225,9 @@ class AgyAndGwAgentAdvanceStartFailureTests(_AdvanceMixin, unittest.TestCase):
         self.assertEqual(task_advance.derive_repair_state(repair), 'START_FAILED')
         self.assertEqual(task_advance.derive_advance_repair_state(repair), 'START_FAILED')
 
+        expected_next = f'llmtool task retry-start {REPAIR_TASK}'
         claude_result = self._advance_review(advance_fixture.start_failed_repair_record())
+        self.assertEqual(claude_result['next'], expected_next)
         for result in (
             self._advance_review(repair),
             self._advance_ec2(repair),
@@ -234,16 +236,20 @@ class AgyAndGwAgentAdvanceStartFailureTests(_AdvanceMixin, unittest.TestCase):
             self.assertEqual(result['step'], 'DEVELOPER_START_FAILED')
             self.assertEqual(result['codes'], ['DEVELOPER_START_FAILED'])
             self.assertEqual(result['result'], {'repair_task_id': REPAIR_TASK})
+            self.assertEqual(result['next'], expected_next)
             self.assertEqual(result['next'], claude_result['next'])
 
         planned = self._plan_review(repair)
         self.assertEqual(planned['step'], 'DEVELOPER_START_FAILED')
         self.assertEqual(planned['codes'], ['DEVELOPER_START_FAILED'])
+        self.assertEqual(planned['result'], {'repair_task_id': REPAIR_TASK})
+        self.assertEqual(planned['next'], expected_next)
 
         driven = self._drive_review(repair)
         self.assertEqual(driven['step'], 'DEVELOPER_START_FAILED')
         self.assertEqual(driven['codes'], ['DEVELOPER_START_FAILED'])
         self.assertEqual(driven['result'], {'repair_task_id': REPAIR_TASK})
+        self.assertEqual(driven['next'], expected_next)
         self.assertEqual(driven['steps'], 1)
 
         store, _ = self._make_store(self._review_parent(), repair)
@@ -357,6 +363,7 @@ class RouteIsolationAndFallbackTests(_AdvanceMixin, unittest.TestCase):
             self.assertEqual(result['step'], 'DEVELOPER_START_FAILED')
             self.assertEqual(result['codes'], ['DEVELOPER_START_FAILED'])
             self.assertEqual(result['result'], {'repair_task_id': REPAIR_TASK})
+            self.assertEqual(result['next'], f'llmtool task retry-start {REPAIR_TASK}')
 
         self.assertEqual(
             task_advance.derive_advance_repair_state(claude_status_failure(turns=2)), 'UNKNOWN')
