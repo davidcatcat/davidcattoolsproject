@@ -495,7 +495,13 @@ def _read_scoped_file(root, name):
     current_fd = root_fd
     try:
         for part in parts[:-1]:
-            next_fd = os.open(part, directory_flags, dir_fd=current_fd)
+            # #3680: a missing parent directory (ENOENT only) means the file
+            # is absent, the same as a missing final file. A link or a
+            # non-directory here fails with another OSError and still refuses.
+            try:
+                next_fd = os.open(part, directory_flags, dir_fd=current_fd)
+            except FileNotFoundError:
+                return None
             if current_fd != root_fd:
                 os.close(current_fd)
             current_fd = next_fd
