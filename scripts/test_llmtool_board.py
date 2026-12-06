@@ -1087,36 +1087,25 @@ class ServerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             board.monitor.StateServer(("0.0.0.0", 0), board.BoardRequestHandler)
 
-    def test_term_list_refuses_cross_site_and_accepts_same_origin(self):
-        path = f"/{self.token}/term-list"
-        refused_headers = (
-            {},
-            {"Origin": "https://evil.test"},
-            {"Origin": "https://evil.test", "Sec-Fetch-Site": "cross-site"},
-            {"Sec-Fetch-Site": "cross-site"},
-            {"Sec-Fetch-Site": "same-site"},
-            {"Origin": f"http://127.0.0.1:{self.port}", "Sec-Fetch-Site": "cross-site"},
-        )
+    def test_term_list_and_term_close_are_unknown_routes(self):
+        # #3664: the page calls neither, so neither route exists. A request to
+        # either gets the answer of a name the server does not know, from the
+        # page's own origin too, and never reaches the terminal host.
+        same = {"Origin": f"http://127.0.0.1:{self.port}", "Sec-Fetch-Site": "same-origin"}
         with mock.patch.object(board.board_term.term, "ensure_host") as ensure_host, \
-                mock.patch.object(board.board_term.term, "request",
-                                   return_value={"ok": True, "sessions": []}) as request:
-            for headers in refused_headers:
-                status, _, body = self.get(path, headers=headers)
-                self.assertEqual((status, body), (403, b"Forbidden\n"), headers)
+                mock.patch.object(board.board_term.term, "request") as request:
+            for method in ("GET", "HEAD", "POST"):
+                unknown = self.get(f"/{self.token}/term-nope", method=method, headers=same)
+                for name in ("term-list", "term-close"):
+                    self.assertEqual(self.get(f"/{self.token}/{name}", method=method,
+                                              headers=same), unknown, (method, name))
+            self.assertEqual(self.get(f"/{self.token}/term-list", headers=same)[0], 404)
+            self.assertEqual(self.get(f"/{self.token}/term-close", method="POST",
+                                      headers=same)[0], 405)
             ensure_host.assert_not_called()
             request.assert_not_called()
-
-            accepted_headers = (
-                {"Sec-Fetch-Site": "same-origin"},
-                {"Origin": f"http://127.0.0.1:{self.port}"},
-                {"Origin": f"http://localhost:{self.port}", "Sec-Fetch-Site": "same-origin"},
-            )
-            for headers in accepted_headers:
-                status, kind, body = self.get(path, headers=headers)
-                self.assertEqual((status, kind), (200, "application/json"), headers)
-                self.assertEqual(json.loads(body), {"ok": True, "sessions": []}, headers)
-            self.assertEqual(ensure_host.call_count, len(accepted_headers))
-            self.assertEqual(request.call_count, len(accepted_headers))
+        self.assertFalse(hasattr(board.board_term, "list_sessions"))
+        self.assertEqual(set(board.board_term.POST_OPS), {"term-new", "term-rename"})
 
 
 class PhoneServerTests(unittest.TestCase):

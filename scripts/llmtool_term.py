@@ -20,7 +20,8 @@ A shell that does not leave within HANGUP_WAIT seconds is killed: it is this
 host's own child, not yet collected, so its process id is still its own. The
 host sends no other signal. It never looks a process up by number, so it
 cannot hit a program that has nothing to do with the terminal. A shell starts
-with the default signal settings, whatever this host ignores. Known limits,
+with every signal at its default action and none blocked, whatever this host
+ignores or blocks (_default_signals). Known limits,
 the same as in the system Terminal: a job that was told to ignore hang-ups
 (nohup, disown) and a program that detached itself into its own session may
 keep running after the terminal is closed.
@@ -169,6 +170,31 @@ def _title(value, default: str) -> str:
 _SPAWN = threading.Lock()            # one shell is started at a time: no terminal end leaks into another shell
 
 
+def _default_signals() -> None:
+    """In the child, before the shell starts: every signal the system lets a
+    process reset goes back to its default action, and no signal is blocked.
+
+    A signal ignored or blocked here (this host ignores the hang-up, see
+    serve; whatever started the host may have ignored or blocked others)
+    would stay so in the shell and in every program it starts, since a new
+    program keeps ignored signals and the signal mask; the hang-up that ends
+    the terminal could then end nothing (#3447, #3664). The system refuses
+    SIGKILL and SIGSTOP, whose action is fixed; they are skipped. A fork child
+    has no pending signal, so nothing is delivered by the unblocking."""
+    fixed = {getattr(signal, name, None) for name in ("SIGKILL", "SIGSTOP")}
+    for number in signal.valid_signals():
+        if number in fixed:
+            continue
+        try:
+            signal.signal(number, signal.SIG_DFL)
+        except (OSError, ValueError):
+            pass                         # a number the system does not let a process set
+    try:
+        signal.pthread_sigmask(signal.SIG_SETMASK, ())
+    except (AttributeError, OSError):
+        pass
+
+
 class Session:
     def __init__(self, title: str, cols: int = 80, rows: int = 24, argv=None, env=None,
                  cwd: str | None = None):
@@ -193,15 +219,7 @@ class Session:
         with _SPAWN:
             pid, fd = os.forkpty()
             if pid == 0:     # child: the shell
-                # A signal this host ignores (the hang-up, see serve) would stay
-                # ignored in the shell and in every program it starts, and the
-                # hang-up that ends the terminal would then end nothing.
-                for name in ("SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM", "SIGPIPE", "SIGXFSZ",
-                             "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGCHLD"):
-                    try:
-                        signal.signal(getattr(signal, name), signal.SIG_DFL)
-                    except (AttributeError, OSError, ValueError):
-                        pass
+                _default_signals()
                 try:
                     os.chdir(cwd)
                 except OSError:
@@ -560,13 +578,37 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         super().__init__(path, _Handler)
 
 
+def _take_lock(state_dir: str) -> int | None:
+    """The open, exclusively locked host.lock, or None when another host holds it.
+
+    The file is made owner-only by this code, whatever file-creation mask the
+    host inherited: it is created with mode 0600 (a mask can only take bits
+    away), and an existing file with any group or other bit is set to 0600.
+    A link in its place is not followed."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(os.path.join(state_dir, LOCK_NAME), flags, 0o600)
+    try:
+        if os.fstat(fd).st_mode & 0o077:
+            os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
 def serve(state_dir: str = STATE_DIR) -> int:
     _private_dir(state_dir)
-    lock = open(os.path.join(state_dir, LOCK_NAME), "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    lock = _take_lock(state_dir)
+    if lock is None:
         return 0         # another host already runs
+    try:
+        return _serve_locked(state_dir)
+    finally:
+        os.close(lock)
+
+
+def _serve_locked(state_dir: str) -> int:
     path = socket_path(state_dir)
     try:
         os.unlink(path)

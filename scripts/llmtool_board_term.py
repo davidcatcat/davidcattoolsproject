@@ -8,11 +8,14 @@ secret page token:
 
 * every terminal route sits under the token path;
 * a WebSocket upgrade or a POST must carry an Origin of this same loopback
-  page, and ``term-list`` (GET) requires either that same Origin or
-  ``Sec-Fetch-Site: same-origin`` (with no foreign Origin), so another web
-  site open in the browser cannot reach the terminal (cross-site WebSocket
-  hijacking, CSRF);
+  page, so another web site open in the browser cannot reach the terminal
+  (cross-site WebSocket hijacking, CSRF);
 * the page keeps a strict Content-Security-Policy: scripts only from this server.
+
+The routes are only those the page calls: ``term-new``, ``term-rename`` and
+``term-ws`` (#3664). The page ends a terminal by closing its WebSocket, so
+there is no close route, and it keeps its own tab list, so there is no list
+route.
 
 WebSocket (RFC 6455) is the small server side the page needs: masked client
 frames, fragmentation, ping/pong and close; no extensions.
@@ -151,22 +154,6 @@ def same_origin(handler) -> bool:
     return origin in (f"http://127.0.0.1:{port}", f"http://localhost:{port}")
 
 
-def _same_origin_get(handler) -> bool:
-    """True for a GET started by this server's own pages.
-
-    Browsers omit ``Origin`` on same-origin GETs, sending ``Sec-Fetch-Site:
-    same-origin`` instead (and ``Referrer-Policy: no-referrer`` hides
-    ``Referer``). Accept either a matching ``Origin`` or ``Sec-Fetch-Site:
-    same-origin`` when ``Origin`` is absent, and reject any conflicting header.
-    """
-    fetch_site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
-    if fetch_site and fetch_site != "same-origin":
-        return False
-    if handler.headers.get("Origin") is not None:
-        return same_origin(handler)
-    return fetch_site == "same-origin"
-
-
 def page_csp(port: int) -> str:
     # xterm.js adds its own <style> elements, so styles may be inline; scripts
     # still come only from this server.
@@ -190,20 +177,11 @@ def _ask(payload: dict, state_dir: str) -> dict:
         return term.request(payload, state_dir)
 
 
-def list_sessions(handler, state_dir: str = term.STATE_DIR) -> None:
-    if not _same_origin_get(handler):
-        handler._send_reply(403, b"Forbidden\n")
-        return
-    try:
-        answer = _ask({"op": "list"}, state_dir)
-    except (OSError, ValueError):
-        _json(handler, 503, {"ok": False, "error": "TERMINAL_HOST_UNAVAILABLE"})
-        return
-    _json(handler, 200, answer)
+POST_OPS = {"term-new": "new", "term-rename": "rename"}   # the POST routes and their host request
 
 
 def post(handler, name: str, state_dir: str = term.STATE_DIR) -> None:
-    """term-new, term-rename, term-close: a small JSON body, same-origin only."""
+    """term-new, term-rename: a small JSON body, same-origin only."""
     if not same_origin(handler):
         handler._send_reply(403, b"Forbidden\n")
         return
@@ -221,8 +199,7 @@ def post(handler, name: str, state_dir: str = term.STATE_DIR) -> None:
     if not isinstance(body, dict):
         handler._send_reply(400, b"Bad Request\n")
         return
-    op = {"term-new": "new", "term-rename": "rename", "term-close": "close"}[name]
-    payload = {"op": op}
+    payload = {"op": POST_OPS[name]}
     for key in ("id", "title", "cols", "rows"):
         if key in body:
             payload[key] = body[key]

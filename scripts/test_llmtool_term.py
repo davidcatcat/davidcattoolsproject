@@ -314,12 +314,13 @@ class ServerTests(unittest.TestCase):
                 break
         self.assertIn(b"ws-42", out)
         self.assertIn(b"30 100", out)
-        status, _, body = self.http("GET", f"/{self.token}/term-list")
-        self.assertEqual([s["title"] for s in json.loads(body)["sessions"]], ["w"])
+        # The board has no list route (#3664); the host is asked directly.
+        sessions = term.request({"op": "list"}, self.state)["sessions"]
+        self.assertEqual([s["title"] for s in sessions], ["w"])
         sock.close()                                        # the page goes: the terminal ends
         deadline, sessions = time.monotonic() + 10, None
         while time.monotonic() < deadline:
-            sessions = json.loads(self.http("GET", f"/{self.token}/term-list")[2])["sessions"]
+            sessions = term.request({"op": "list"}, self.state)["sessions"]
             if not sessions:
                 break
             time.sleep(0.2)
@@ -453,6 +454,42 @@ class SessionEndTests(unittest.TestCase):
         self.assertEqual(session.exit_code, -signal.SIGKILL)
         self.assertTrue(gone(session.pid))
 
+    @unittest.skipUnless(hasattr(signal, "pthread_sigmask"), "needs a signal mask")
+    def test_the_shell_starts_with_default_signals_and_an_empty_mask(self):
+        # #3664: the host ignores and blocks signals outside the ten the code
+        # once reset by name. The shell is started from a thread of its own,
+        # as the host's request threads do, with those signals blocked there.
+        ignored = (signal.SIGUSR1, signal.SIGALRM)
+        blocked = (signal.SIGUSR2, signal.SIGWINCH, signal.SIGHUP)
+        for number in ignored:
+            self.addCleanup(signal.signal, number, signal.signal(number, signal.SIG_IGN))
+        program = (
+            "import signal, time\n"
+            f"ign = sum(signal.getsignal(n) == signal.SIG_IGN for n in {[int(n) for n in ignored]})\n"
+            "mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())\n"
+            "print('ign=%d' % ign)\n"
+            "print('blk=%d' % len(mask), flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        started = {}
+
+        def start():
+            signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
+            seen = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+            started["blocked_here"] = set(blocked) <= set(seen)
+            started["session"] = self.new([sys.executable, "-I", "-c", program])
+
+        thread = threading.Thread(target=start)
+        thread.start()
+        thread.join(10)
+        self.assertTrue(started.get("blocked_here"))          # the host side really blocked them
+        self.assertEqual(signal.getsignal(signal.SIGUSR1), signal.SIG_IGN)
+        session = started["session"]
+        self.assertEqual(self.number(session, "ign"), 0)
+        self.assertEqual(self.number(session, "blk"), 0)
+        self.close_at_once(session)
+        self.assertTrue(self.ended(session, term.HANGUP_WAIT + term.KILL_WAIT + self.BOUND))
+
     def test_close_twice_and_use_after_the_end_are_harmless(self):
         session = self.new()
         session.write(b"exit 3\n")
@@ -488,6 +525,69 @@ class TerminalEnvironmentTests(unittest.TestCase):
         elif "TMPDIR" in env:
             st = os.stat(env["TMPDIR"])
             self.assertEqual((st.st_uid, st.st_mode & 0o077), (os.getuid(), 0))
+
+
+class LockFileTests(unittest.TestCase):
+    def take(self, state):
+        """_take_lock under a permissive file-creation mask (none at all)."""
+        old = os.umask(0)
+        try:
+            fd = term._take_lock(state)
+        finally:
+            os.umask(old)
+        if fd is not None:
+            self.addCleanup(os.close, fd)
+        return fd
+
+    def test_the_lock_file_is_owner_only_whatever_the_mask(self):
+        state = short_tmp(self)
+        path = os.path.join(state, term.LOCK_NAME)
+        self.assertIsNotNone(self.take(state))
+        st = os.stat(path)
+        self.assertEqual((st.st_uid, st.st_mode & 0o777), (os.getuid(), 0o600))
+        self.assertIsNone(self.take(state))                 # a second host is refused
+
+    def test_an_existing_lock_file_open_to_others_is_made_owner_only(self):
+        state = short_tmp(self)
+        path = os.path.join(state, term.LOCK_NAME)
+        with open(path, "w"):
+            pass
+        os.chmod(path, 0o666)
+        self.assertIsNotNone(self.take(state))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+
+class VendorHashTests(unittest.TestCase):
+    """#3664: every vendored file matches the SHA-256 recorded beside it in
+    vendor/README.txt. Checked here only; nothing is checked at run time."""
+
+    VENDOR_DIR = os.path.join(HERE, "llmtool_board_web", "vendor")
+    # This project's own notes in the directory, not vendored files.
+    NOTES = {"README.txt", "LICENSES.txt"}
+
+    def recorded(self) -> dict:
+        with open(os.path.join(self.VENDOR_DIR, "README.txt"), encoding="utf-8") as handle:
+            text = handle.read()
+        found = re.findall(r"^([0-9a-f]{64})  (\S+)$", text, re.M)
+        names = [name for _, name in found]
+        self.assertEqual(len(names), len(set(names)), "a file is recorded twice")
+        return {name: digest for digest, name in found}
+
+    def test_every_vendored_file_matches_its_recorded_hash(self):
+        import hashlib
+        recorded = self.recorded()
+        present = set()
+        for entry in os.scandir(self.VENDOR_DIR):
+            if entry.name in self.NOTES:
+                continue
+            present.add(entry.name)
+            self.assertTrue(entry.is_file(follow_symlinks=False), entry.name)
+            self.assertIn(entry.name, recorded, f"{entry.name} has no recorded hash")
+            with open(entry.path, "rb") as handle:
+                digest = hashlib.sha256(handle.read()).hexdigest()
+            self.assertEqual(digest, recorded[entry.name], entry.name)
+        self.assertEqual(set(recorded), present, "a recorded file is missing")
+        self.assertEqual(present, set(board.VENDOR))        # the served names are the checked ones
 
 
 if __name__ == "__main__":
