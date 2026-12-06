@@ -5,7 +5,6 @@ from __future__ import annotations
 import errno
 import json
 import os
-from pathlib import PurePosixPath
 import pwd
 import re
 import stat
@@ -17,6 +16,7 @@ __all__ = (
     "CODE_CHANGED_DURING_READ",
     "CODE_DIRECTORY_NOT_PRIVATE",
     "CODE_FIELD_INVALID",
+    "CODE_FILE_NOT_PRIVATE",
     "CODE_HOME_INVALID",
     "CODE_IDENTITY_INVALID",
     "CODE_INSIDE_WORKTREE",
@@ -30,7 +30,6 @@ __all__ = (
     "CODE_UNREADABLE",
     "CODE_UNSUPPORTED_PLATFORM",
     "CODE_VERSION_UNSUPPORTED",
-    "CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE",
     "GitHubLogins",
     "GwAgentPolicy",
     "MAX_ANCHORS_BYTES",
@@ -45,8 +44,6 @@ MAX_ANCHORS_BYTES = 16 * 1024
 MAX_JSON_NESTING = 32
 SCHEMA_VERSION = 1
 
-_DEFAULT_RELATIVE_CONFIG_DIR = ".config/llmtool"
-_XDG_CONFIG_HOME_ENV = "XDG_CONFIG_HOME"
 _GITHUB_LOGIN_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 _HAS_DIR_FD_SUPPORT = (
     os.name == "posix"
@@ -59,6 +56,7 @@ CODE_NOT_REGULAR_FILE = "OWNER_ANCHORS_NOT_REGULAR_FILE"
 CODE_LINK = "OWNER_ANCHORS_LINK"
 CODE_NOT_OWNED = "OWNER_ANCHORS_NOT_OWNED"
 CODE_READABLE_BY_OTHERS = "OWNER_ANCHORS_READABLE_BY_OTHERS"
+CODE_FILE_NOT_PRIVATE = "OWNER_ANCHORS_FILE_NOT_PRIVATE"
 CODE_TOO_LARGE = "OWNER_ANCHORS_TOO_LARGE"
 CODE_INVALID = "OWNER_ANCHORS_INVALID"
 CODE_VERSION_UNSUPPORTED = "OWNER_ANCHORS_VERSION_UNSUPPORTED"
@@ -72,7 +70,6 @@ CODE_UNREADABLE = "OWNER_ANCHORS_UNREADABLE"
 CODE_UNSUPPORTED_PLATFORM = "OWNER_ANCHORS_UNSUPPORTED_PLATFORM"
 CODE_IDENTITY_INVALID = "OWNER_ANCHORS_IDENTITY_INVALID"
 CODE_HOME_INVALID = "OWNER_ANCHORS_HOME_INVALID"
-CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE = "OWNER_ANCHORS_XDG_CONFIG_HOME_NOT_ABSOLUTE"
 
 _TOP_REQUIRED_KEYS = frozenset({"schema_version", "github_logins", "gw_agent_policy"})
 _TOP_ALLOWED_KEYS = frozenset(
@@ -208,23 +205,12 @@ def _is_valid_login(value: object) -> bool:
     return type(value) is str and _GITHUB_LOGIN_PATTERN.fullmatch(value) is not None
 
 
-def _resolve_config_dir(env, home: str) -> str:
-    raw = env.get(_XDG_CONFIG_HOME_ENV)
-    if raw is None:
-        return os.path.join(home, _DEFAULT_RELATIVE_CONFIG_DIR)
-    if type(raw) is not str or not raw or not PurePosixPath(raw).is_absolute():
-        _fail(CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE)
-    if os.path.normpath(raw) != raw or os.path.realpath(raw) != raw:
-        _fail(CODE_ANCESTOR_INVALID)
-    return raw
-
-
 def _check_directory(fd: int, uid: int, private: bool = False) -> None:
     info = os.fstat(fd)
     if not stat.S_ISDIR(info.st_mode):
         _fail(CODE_ANCESTOR_INVALID)
     if private:
-        if info.st_uid != uid or (stat.S_IMODE(info.st_mode) & 0o077) != 0:
+        if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
             _fail(CODE_DIRECTORY_NOT_PRIVATE)
     elif (
         info.st_uid not in (0, uid)
@@ -249,12 +235,10 @@ def _file_identity(info: os.stat_result):
     )
 
 
-def _read_anchors_bytes(config_dir: str, uid: int) -> bytes:
+def _read_anchors_bytes(home: str, uid: int) -> bytes:
     if not _HAS_DIR_FD_SUPPORT:
         _fail(CODE_UNSUPPORTED_PLATFORM)
-    components = [part for part in config_dir.strip("/").split("/") if part]
-    if not components:
-        _fail(CODE_ANCESTOR_INVALID)
+    components = [part for part in home.strip("/").split("/") if part] + [".config", "llmtool"]
 
     flags_dir = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     flags_file = (
@@ -313,6 +297,8 @@ def _read_anchors_bytes(config_dir: str, uid: int) -> bytes:
             _fail(CODE_NOT_OWNED)
         if stat.S_IMODE(before.st_mode) & 0o077:
             _fail(CODE_READABLE_BY_OTHERS)
+        if stat.S_IMODE(before.st_mode) != 0o600:
+            _fail(CODE_FILE_NOT_PRIVATE)
         if before.st_size > MAX_ANCHORS_BYTES:
             _fail(CODE_TOO_LARGE)
         if before.st_size < 1:
@@ -412,10 +398,9 @@ def _validate_and_build(value: object) -> OwnerAnchors:
 def load_owner_anchors(
     home: str | None = None,
     *,
-    env=None,
     _allow_root: bool = False,
 ) -> OwnerAnchors:
-    """Load and validate ``owner-anchors.json``, failing closed."""
+    """Load and validate ``owner-anchors.json`` beside ``trust.json``, failing closed."""
     if os.name != "posix" or sys.platform.startswith("win"):
         _fail(CODE_UNSUPPORTED_PLATFORM)
     if (
@@ -426,11 +411,6 @@ def load_owner_anchors(
     ):
         _fail(CODE_IDENTITY_INVALID)
     uid = os.geteuid()
-
-    if env is None:
-        effective_env = os.environ if home is None else {}
-    else:
-        effective_env = env
 
     if home is None:
         try:
@@ -446,8 +426,7 @@ def load_owner_anchors(
     ):
         _fail(CODE_HOME_INVALID)
 
-    config_dir = _resolve_config_dir(effective_env, home)
-    raw = _read_anchors_bytes(config_dir, uid)
+    raw = _read_anchors_bytes(home, uid)
     if len(raw) > MAX_ANCHORS_BYTES:
         _fail(CODE_TOO_LARGE)
     if raw.startswith(b"\xef\xbb\xbf"):

@@ -129,26 +129,24 @@ class OwnerAnchorsModuleTest(unittest.TestCase):
         self.assertIsNone(anchors.gw_agent_policy.comment_id)
         self.assertIsNone(anchors.retain_release_issues)
 
-    def test_xdg_config_home_override(self):
+    def test_ignores_xdg_config_home_and_reads_beside_trust(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
             home = base / "home"
-            home.mkdir()
             xdg = base / "xdg-cfg"
-            _write_anchors(xdg, _valid_payload())
-            anchors = oa.load_owner_anchors(
-                home=str(home),
-                env={"XDG_CONFIG_HOME": str(xdg)},
-            )
-            self.assertEqual(anchors.github_logins.owner, "example-owner")
+            _write_anchors(home / ".config" / "llmtool", _valid_payload())
+            decoy = _valid_payload()
+            decoy["github_logins"]["owner"] = "decoy-owner"
+            _write_anchors(xdg, decoy)
 
-            for bad_xdg in ("relative/path", ""):
-                with self.assertRaises(oa.OwnerAnchorsError) as ctx:
-                    oa.load_owner_anchors(
-                        home=str(home),
-                        env={"XDG_CONFIG_HOME": bad_xdg},
-                    )
-                self.assertEqual(ctx.exception.code, oa.CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE)
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}):
+                anchors = oa.load_owner_anchors(home=str(home))
+                self.assertEqual(anchors.github_logins.owner, "example-owner")
+
+                fake_pw = mock.Mock(pw_dir=str(home))
+                with mock.patch.object(oa.pwd, "getpwuid", return_value=fake_pw):
+                    default_anchors = oa.load_owner_anchors()
+                self.assertEqual(default_anchors.github_logins.owner, "example-owner")
 
 
 class OwnerAnchorsFailClosedTest(unittest.TestCase):
@@ -237,6 +235,25 @@ class OwnerAnchorsFailClosedTest(unittest.TestCase):
                 home = Path(tmp).resolve()
                 _write_anchors(home / ".config" / "llmtool", _valid_payload(), mode=bad_mode)
                 self._assert_error(home, oa.CODE_READABLE_BY_OTHERS)
+
+    def test_file_mode_must_be_0600(self):
+        for bad_mode in (0o700, 0o400):
+            with tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp).resolve()
+                _write_anchors(home / ".config" / "llmtool", _valid_payload(), mode=bad_mode)
+                self._assert_error(home, oa.CODE_FILE_NOT_PRIVATE)
+
+    def test_directory_mode_must_be_0700(self):
+        for bad_mode in (0o750, 0o755, 0o500):
+            with tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp).resolve()
+                cfg = home / ".config" / "llmtool"
+                _write_anchors(cfg, _valid_payload())
+                os.chmod(cfg, bad_mode)
+                try:
+                    self._assert_error(home, oa.CODE_DIRECTORY_NOT_PRIVATE)
+                finally:
+                    os.chmod(cfg, 0o700)
 
     def test_too_large(self):
         with tempfile.TemporaryDirectory() as tmp:
