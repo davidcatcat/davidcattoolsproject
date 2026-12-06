@@ -272,16 +272,22 @@ class CombinedDigestTests(unittest.TestCase):
 
 class NoWritesTests(unittest.TestCase):
     def test_user_config_plan_creates_no_directory(self):
+        # Inject the operation's plan so this test isolates the composer's
+        # no-write property from the operation's own input rules.
         root = Path(tempfile.mkdtemp(prefix='setup-plan-3094-'))
         self.addCleanup(shutil.rmtree, str(root), ignore_errors=True)
         env = {'XDG_CONFIG_HOME': str(root / 'xdg')}
         before = list(root.iterdir())
-        plan = setup_plan.build_setup_plan(
-            home=str(root), env=env, user_config=user_config_input())
+        with patch.object(
+                setup_plan.user_config_plan, 'build_user_config_plan',
+                side_effect=fake_user_config()):
+            plan = setup_plan.build_setup_plan(
+                home=str(root), env=env, user_config=user_config_input())
         self.assertEqual(list(root.iterdir()), before)
         self.assertFalse((root / 'xdg').exists())
         step = plan.steps[1]
         self.assertEqual(step.status, setup_plan.STATUS_PLANNED)
+        self.assertEqual(step.plan_digest, step.plan.plan_digest)
 
 
 class NoApplyOrCommandTests(unittest.TestCase):
