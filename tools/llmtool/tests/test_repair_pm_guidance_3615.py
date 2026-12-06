@@ -1,16 +1,24 @@
 """#3615: bounded, auditable PM guidance on review repair."""
 
 import argparse
+import copy
 import hashlib
 import json
 import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
-from llmtool import lineage_counts, review_repair, start_failure, task_store, task_submission_cli, test_output_excerpts
+from llmtool import (
+    lineage_counts,
+    pm_caller,
+    review_repair,
+    start_failure,
+    task_store,
+    task_submission_cli,
+    test_output_excerpts,
+)
 from llmtool.errors import LLMToolError
 from llmtool.task_verification import AcceptanceCriterion, CriterionKind, TaskContract
 
@@ -59,6 +67,36 @@ def _github_comments(record):
             }]
         return []
     return get
+
+
+class _InMemoryTaskStore:
+    """Minimal multi-record TaskStore test double supporting create and update."""
+
+    def __init__(self, *records):
+        self._records = {rec['task_id']: copy.deepcopy(rec) for rec in records}
+
+    def task_ids(self):
+        return list(self._records)
+
+    def get(self, task_id):
+        if task_id not in self._records:
+            raise LLMToolError(f'Task not found: {task_id}')
+        return copy.deepcopy(self._records[task_id])
+
+    def create(self, record):
+        self._records[record['task_id']] = copy.deepcopy(record)
+
+    def update(self, task_id, **changes):
+        rec = self._records[task_id]
+        rec.update(copy.deepcopy(changes))
+        return copy.deepcopy(rec)
+
+    def compare_and_update(self, task_id, *, expected=None, **changes):
+        rec = self._records[task_id]
+        if expected is not None and any(rec.get(k) != v for k, v in expected.items()):
+            raise task_store.TaskStoreConflict()
+        rec.update(copy.deepcopy(changes))
+        return copy.deepcopy(rec)
 
 
 class RepairPmGuidance3615Tests(unittest.TestCase):
@@ -128,7 +166,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         return record
 
     def _dispatch(self, record, *, pm_guidance=None):
-        store = TempTaskStore(str(self.store_dir), record)
+        store = _InMemoryTaskStore(record)
         dispatched = []
 
         def adapter(**request):
@@ -177,7 +215,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
                     pm_session=self._base_record()['pm_session_id'],
                     guidance=GUIDANCE, **extra,
                 )
-                with patch.object(task_submission_cli.pm_caller, 'check_caller'), \
+                with patch.object(pm_caller, 'check_caller'), \
                      self.assertRaises(LLMToolError):
                     task_submission_cli.run_task_repair(args, store=store)
                 self.assertEqual(store.get(TASK).get('review_repair_claims', []), [])
@@ -400,11 +438,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
 
         for name, target_rec, extra_records in cases:
             with self.subTest(kind=name):
-                case_dir = Path(self.temp.name) / f'store-{name}'
-                case_dir.mkdir()
-                store = TempTaskStore(str(case_dir), target_rec)
-                for extra in extra_records:
-                    store.create(extra)
+                store = _InMemoryTaskStore(target_rec, *extra_records)
                 dispatched = []
                 review_repair.repair_review(
                     store=store,
