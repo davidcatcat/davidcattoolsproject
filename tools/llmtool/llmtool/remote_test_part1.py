@@ -381,22 +381,76 @@ def _darwin_only_modules(stems, *, manifest=None, tests_dir=None):
     return frozenset(found)
 
 
-def remote_required_modules(task, extra_modules=()):
-    """Task test modules a Linux remote receipt must cover (#2573, #2491).
+def _task_result_evidence(task):
+    """The completion evidence of a Task, else its direct-result evidence."""
+    completion = task.get('completion')
+    evidence = completion.get('evidence') if type(completion) is dict else None
+    if type(evidence) is dict and evidence.get('common_dir'):
+        return evidence
+    developer = task.get('developer')
+    callback = developer.get('direct_result_callback') if type(developer) is dict else None
+    callback_evidence = callback.get('evidence') if type(callback) is dict else None
+    return callback_evidence if type(callback_evidence) is dict else evidence
+
+
+def _pinned_module_names(task, profile):
+    """#3662: test modules pinning the definitions this Task changed.
+
+    The D6 registration names the base and the result head; the shared pinned
+    search reads both revisions.  A registration that cannot be read gives the
+    empty set (the historical behaviour); an incomplete search gives None, so
+    the caller fails closed instead of running a shortened list.
+    """
+    try:
+        completion = task.get('completion')
+        evidence = _task_result_evidence(task)
+        executor = completion.get('executor_task_id') if type(completion) is dict else None
+        common_dir = evidence.get('common_dir') if type(evidence) is dict else None
+        result = evidence.get('result') if type(evidence) is dict else None
+        head = result.get('result_head') if type(result) is dict else None
+        if not all(type(value) is str and value
+                   for value in (executor, common_dir, head)):
+            return ()
+        registration = read_d6_registration(executor, common_dir)
+        root = getattr(registration, 'root', None)
+        base = getattr(registration, 'source_sha', None)
+        if not all(type(value) is str and value for value in (root, base, head)):
+            return ()
+        from . import task_advance
+        modules, code = task_advance._pinned_test_modules_for_repo(
+            root, base, head, profile=profile)
+    except Exception:
+        return ()
+    if code is not None:
+        return None
+    return tuple(modules or ())
+
+
+def remote_required_modules(task, extra_modules=(), pinned_modules=None):
+    """Task test modules a Linux remote receipt must cover (#2573, #2491, #3662).
 
     extra_modules are the exact-head test modules the PR adds or changes.
-    Darwin-only modules the profile selects in the default tests directory
-    are left to the exact-head Mac CI merge gate.
-    None means the TestProfile is unusable: the set is unknown, never empty.
+    pinned_modules are the test modules pinning a production definition this
+    Task changed; when omitted they are derived from the Task's D6.  Darwin-only
+    modules the profile selects in the default tests directory are left to the
+    exact-head Mac CI merge gate.  None means the set is unknown, never empty.
     """
     profile = _remote_test_profile()
     if profile is None:
         return None
     extras = {module for module in extra_modules
               if type(module) is str and _MODULE.fullmatch(module)}
-    required = extras.union(_task_path_modules(task, profile))
+    pinned = (_pinned_module_names(task, profile) if pinned_modules is None
+              else pinned_modules)
+    if pinned is None:
+        return None
+    pinned = {module for module in pinned
+              if type(module) is str and _MODULE.fullmatch(module)}
+    required = extras.union(pinned).union(_task_path_modules(task, profile))
+    # #3662: a pinned Darwin-only module is left to the Mac gate exactly as a
+    # PR-changed Darwin-only module is.
     darwin = _darwin_only_modules(
-        _darwin_candidates(profile, task, required, extras))
+        _darwin_candidates(profile, task, required, extras | pinned))
     return tuple(module for module in sorted(required) if module not in darwin)
 
 

@@ -1,0 +1,361 @@
+"""#3662: test modules that pin a changed production definition are run with it.
+
+The pinned search is pure and takes a fixture reader built in this test.  The
+admission and receipt tests use the real TestProfile and a fake Task record;
+no Git, network, EC2 or Reviewer process runs.
+"""
+
+import hashlib
+import json
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from llmtool import pinned_tests, remote_test, task_advance
+from llmtool.task_store import _json_bytes
+
+BASE = 'a' * 40
+HEAD = 'b' * 40
+MODULE = 'tools/llmtool/llmtool/alpha_3662.py'
+DECLARED = 'test_declared_3662'
+PINNED = 'test_pinned_3662'
+OTHER_PINNED = 'test_pinned_other_3662'
+
+
+def source(*, changed_function=False, changed_method=False, changed_type=False,
+           changed_value=False, removed=False, added=False):
+    return ''.join([
+        'def changed_function(value):\n',
+        '    return value + (2 if %r else 1)\n\n' % changed_function,
+        'def stable_function(value):\n',
+        '    return value\n\n',
+        'class MethodHolder:\n',
+        '    def changed_method(self):\n',
+        '        return %d\n\n' % (3 if changed_method else 1),
+        '    def stable_method(self):\n',
+        '        return 2\n\n',
+        'class TypeHolder:\n',
+        ('    extra = 1\n' if changed_type else '    pass\n'),
+        '\n',
+        'class StableHolder:\n',
+        '    pass\n\n',
+        'CHANGED_VALUE = %d\n' % (4 if changed_value else 1),
+        'STABLE_VALUE = 2\n',
+        ('ADDED_NAME = 5\n' if added else ''),
+        ('REMOVED_NAME = 3\n' if not removed else ''),
+    ])
+
+
+def fixture_files():
+    base = {
+        MODULE: source(),
+        'tools/llmtool/tests/test_3662_at_base_only.py':
+            'from llmtool.alpha_3662 import changed_function\n'
+            'changed_function(1)\n',
+    }
+    head = {
+        MODULE: source(changed_function=True, changed_method=True,
+                       changed_type=True, changed_value=True, removed=True,
+                       added=True),
+        'tools/llmtool/tests/test_3662_pins_function.py':
+            'from llmtool.alpha_3662 import changed_function\n'
+            'changed_function(1)\n',
+        'tools/llmtool/tests/test_3662_pins_method.py':
+            'from llmtool.alpha_3662 import MethodHolder\n'
+            'MethodHolder().changed_method()\n',
+        'tools/llmtool/tests/test_3662_pins_type.py':
+            'from llmtool.alpha_3662 import TypeHolder\n'
+            'TypeHolder()\n',
+        'tools/llmtool/tests/test_3662_pins_value.py':
+            'from llmtool.alpha_3662 import CHANGED_VALUE\n'
+            'assert CHANGED_VALUE\n',
+        'tools/llmtool/tests/test_3662_pins_removed.py':
+            'from llmtool.alpha_3662 import REMOVED_NAME\n'
+            'assert REMOVED_NAME\n',
+        'tools/llmtool/tests/test_3662_pins_added.py':
+            'from llmtool.alpha_3662 import ADDED_NAME\n'
+            'assert ADDED_NAME\n',
+        'tools/llmtool/tests/test_3662_stable.py':
+            'from llmtool.alpha_3662 import (stable_function, STABLE_VALUE,\n'
+            '    StableHolder, MethodHolder)\n'
+            'stable_function(1)\nSTABLE_VALUE\nStableHolder()\n'
+            'MethodHolder().stable_method()\n',
+        'scripts/test_3662_script.py':
+            'from llmtool.alpha_3662 import changed_function\n'
+            'changed_function(1)\n',
+    }
+    return {BASE: base, HEAD: head}
+
+
+class Reader:
+    def __init__(self, files):
+        self.files = files
+
+    def read(self, revision, path):
+        return self.files.get(revision, {}).get(path)
+
+    def list_files(self, revision):
+        return list(self.files.get(revision, {}))
+
+
+def test_module(path):
+    if not path.startswith('tools/llmtool/tests/') or not path.endswith('.py'):
+        return None
+    stem = path.rsplit('/', 1)[-1][:-3]
+    return stem if stem.startswith('test_') else None
+
+
+def is_test_path(path):
+    return path.startswith('tools/llmtool/tests/')
+
+
+FILES = fixture_files()
+READER = Reader(FILES)
+
+
+def pinned(**changes):
+    options = {
+        'base': BASE, 'head': HEAD, 'list_files': READER.list_files,
+        'read': READER.read, 'test_module': test_module,
+        'is_test_path': is_test_path, 'changed_paths': [MODULE],
+    }
+    options.update(changes)
+    return pinned_tests.pinned_test_modules(**options)
+
+
+class PinnedDefinitionTests(unittest.TestCase):
+    def test_changed_function_method_type_and_value_pin_their_referencing_tests(self):
+        modules, code = pinned()
+        self.assertIsNone(code)
+        self.assertEqual(modules, (
+            'test_3662_pins_added',
+            'test_3662_pins_function',
+            'test_3662_pins_method',
+            'test_3662_pins_removed',
+            'test_3662_pins_type',
+            'test_3662_pins_value',
+        ))
+
+    def test_identical_definitions_pin_nothing(self):
+        same = {revision: dict(files) for revision, files in FILES.items()}
+        same[HEAD][MODULE] = same[BASE][MODULE]
+        modules, code = pinned_tests.pinned_test_modules(
+            base=BASE, head=HEAD, list_files=Reader(same).list_files,
+            read=Reader(same).read, test_module=test_module,
+            is_test_path=is_test_path, changed_paths=[MODULE])
+        self.assertEqual((modules, code), ((), None))
+
+    def test_only_result_head_test_modules_are_returned(self):
+        modules, code = pinned()
+        self.assertNotIn('test_3662_at_base_only', modules)
+        # A script is not a unittest test module the remote run admits.
+        self.assertNotIn('test_3662_script', modules)
+
+    def test_unparseable_changed_production_module_is_incomplete(self):
+        files = {BASE: dict(FILES[BASE]), HEAD: dict(FILES[HEAD])}
+        files[BASE][MODULE] = 'def broken(:\n'
+        files[HEAD][MODULE] = 'def broken(:\n'
+        modules, code = pinned_tests.pinned_test_modules(
+            base=BASE, head=HEAD, list_files=Reader(files).list_files,
+            read=Reader(files).read, test_module=test_module,
+            is_test_path=is_test_path, changed_paths=[MODULE])
+        self.assertEqual((modules, code), (None, pinned_tests.INCOMPLETE))
+
+    def test_unparseable_test_module_is_incomplete(self):
+        files = {BASE: dict(FILES[BASE]), HEAD: dict(FILES[HEAD])}
+        files[HEAD]['tools/llmtool/tests/test_3662_pins_function.py'] = 'def bad(:\n'
+        modules, code = pinned_tests.pinned_test_modules(
+            base=BASE, head=HEAD, list_files=Reader(files).list_files,
+            read=Reader(files).read, test_module=test_module,
+            is_test_path=is_test_path, changed_paths=[MODULE])
+        self.assertEqual((modules, code), (None, pinned_tests.INCOMPLETE))
+
+    def test_reaching_the_deadline_is_incomplete(self):
+        modules, code = pinned(clock=lambda: 1000, deadline=10)
+        self.assertEqual((modules, code), (None, pinned_tests.INCOMPLETE))
+
+    def test_no_base_to_compare_is_complete_and_empty(self):
+        modules, code = pinned_tests.pinned_test_modules(
+            base=None, head=HEAD, list_files=READER.list_files,
+            read=READER.read, test_module=test_module)
+        self.assertEqual((modules, code), ((), None))
+
+
+def record(declared=(DECLARED,)):
+    return {
+        'task_id': '1' * 32, 'run_id': '2' * 32,
+        'developer': {
+            'state': 'DEVELOPER_RESPONDED',
+            'read_paths': [f'tools/llmtool/tests/{name}.py' for name in declared],
+            'write_paths': [],
+        },
+        'completion': {'executor_task_id': 'executor-1',
+                       'evidence': {'result': {'result_head': HEAD}}},
+        'remote_test_receipts': [], 'remote_test_outcomes': [],
+        'review_dispatch_claim': [], 'review_repair_claims': [],
+        'completion_events': [],
+    }
+
+
+def d6():
+    return {'root': '/repo/task', 'task_id': 'executor-1', 'base_sha': BASE,
+            'result_head': HEAD, 'recorded_result_head': HEAD, 'dirty': False,
+            'state': 'CLEAN'}
+
+
+def receipt(modules):
+    value = {
+        'task_id': '1' * 32, 'run_id': '2' * 32, 'executor_task': 'executor-1',
+        'source_sha': HEAD, 'result': 'PASS', 'modules': list(modules),
+        'ran_total': len(modules), 'elapsed_s': 0.01,
+        'final': ['OK'] * len(modules), 'failures': [],
+        'module_results': [{'module': name, 'ran': 1, 'skipped': 0,
+                            'final': 'OK'} for name in modules],
+    }
+    value['receipt_digest'] = hashlib.sha256(_json_bytes(value)).hexdigest()
+    return value
+
+
+class AdmissionTests(unittest.TestCase):
+    def test_pinned_modules_are_admitted_in_addition_to_changed_and_declared(self):
+        required = remote_test.remote_required_modules(
+            record(), extra_modules=(OTHER_PINNED,), pinned_modules=(PINNED,))
+        self.assertEqual(required, (DECLARED, OTHER_PINNED, PINNED))
+
+    def test_darwin_only_pinned_module_is_left_to_the_mac_gate(self):
+        value = record()
+        with mock.patch.object(remote_test, '_darwin_candidates',
+                               wraps=remote_test._darwin_candidates) as candidates, \
+                mock.patch.object(remote_test, '_darwin_only_modules',
+                                  return_value=frozenset({PINNED})):
+            required = remote_test.remote_required_modules(
+                value, pinned_modules=(PINNED,))
+        self.assertNotIn(PINNED, required)
+        self.assertIn(PINNED, candidates.call_args.args[3])
+
+    def test_pass_without_the_pinned_module_is_not_ready_for_review(self):
+        value = record()
+        value['remote_test_receipts'] = [receipt((DECLARED,))]
+        action = task_advance._pre_review_action(
+            value, d6(), {'number': 17, 'head': {'sha': HEAD}, 'state': 'open',
+                          'merged': False}, {}, HEAD,
+            extra_modules=(PINNED,))
+        self.assertEqual(action, 'RUN_REMOTE_TEST')
+
+        value['remote_test_receipts'] = [receipt((DECLARED, PINNED))]
+        action = task_advance._pre_review_action(
+            value, d6(), {'number': 17, 'head': {'sha': HEAD}, 'state': 'open',
+                          'merged': False}, {}, HEAD,
+            extra_modules=(PINNED,))
+        self.assertEqual(action, 'DISPATCH_REVIEW')
+
+    def test_advance_stops_on_an_incomplete_pinned_set(self):
+        value = record()
+
+        class Store:
+            def get(self, task_id):
+                return value
+
+            def task_ids(self):
+                return [value['task_id']]
+
+        store = Store()
+        remote = mock.Mock(return_value={'code': None})
+        dispatch = mock.Mock(return_value={'state': 'DISPATCHED'})
+        with mock.patch.object(task_advance, '_d6_snapshot', return_value=d6()), \
+                mock.patch.object(task_advance, '_pr_snapshot',
+                                  return_value={'number': 17,
+                                                'head': {'sha': HEAD},
+                                                'state': 'open', 'merged': False,
+                                                'changed_files': 0}), \
+                mock.patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                mock.patch.object(task_advance, '_repair_chain_refusal',
+                                  return_value=None), \
+                mock.patch.object(task_advance, '_pinned_test_modules',
+                                  return_value=(None,
+                                                task_advance.PINNED_TESTS_INCOMPLETE)), \
+                mock.patch.object(task_advance, '_run_remote_test', remote):
+            result = task_advance.advance(
+                task_id=value['task_id'], store=store, pr_number=17,
+                github_get=lambda path: [], dispatch_review_call=dispatch)
+        self.assertEqual((result['step'], result['codes']),
+                         ('STOPPED', [task_advance.PINNED_TESTS_INCOMPLETE]))
+        remote.assert_not_called()
+        dispatch.assert_not_called()
+
+    def test_d6_without_a_base_is_complete_and_empty(self):
+        value = d6()
+        value.pop('base_sha')
+        self.assertEqual(task_advance._pinned_test_modules(value), ((), None))
+
+    def test_run_request_names_the_pinned_module_outside_the_task(self):
+        value = record()
+        value['pm_session_id'] = 'pm-' + '3' * 32
+        value['successive_failures'] = 0
+
+        class Store:
+            def __init__(self):
+                self.receipts = []
+                self.events = []
+                self.published = None
+
+            def get(self, task_id):
+                return value
+
+            def append_remote_test_receipt(self, task_id, saved):
+                self.receipts.append(saved)
+                return saved
+
+            def record_completion_event(self, task_id, **event):
+                self.events.append(dict(event, task_id=task_id))
+                return {'event': self.events[-1], 'created': True}
+
+            def record_published_pr(self, task_id, pr, head_sha):
+                self.published = {'pr': pr, 'head_sha': head_sha}
+                return self.published
+
+        store = Store()
+        sent = []
+
+        def transport(argv, _script, _timeout):
+            sent.extend(argv[-2:])
+            payload = {
+                'result': 'PASS', 'exit_code': 0, 'source_sha': HEAD,
+                'tree': 'c' * 40, 'fetch_head': HEAD,
+                'modules': [DECLARED, PINNED], 'identity': {'uid': 65534},
+                'started_at': '2026-12-06T00:00:00Z',
+                'ended_at': '2026-12-06T00:00:01Z', 'elapsed_s': 1.0,
+                'ran_total': 2, 'final': ['OK', 'OK'], 'failures': [],
+                'log_bytes': 0, 'log_sha256': 'd' * 64, 'remote_log_path': None,
+                'module_results': [
+                    {'module': DECLARED, 'ran': 1, 'skipped': 0, 'final': 'OK'},
+                    {'module': PINNED, 'ran': 1, 'skipped': 0, 'final': 'OK'},
+                ],
+            }
+            return SimpleNamespace(
+                stdout=json.dumps(payload, separators=(',', ':')).encode(),
+                stderr=b'', returncode=0)
+
+        with mock.patch.object(remote_test, 'read_d6_registration',
+                               return_value=SimpleNamespace(result_sha=HEAD)), \
+                mock.patch.object(remote_test, '_pinned_module_names',
+                                  return_value=(PINNED,)), \
+                mock.patch.object(remote_test,
+                                  '_pr_changed_test_modules_for_admission',
+                                  return_value=()), \
+                mock.patch.object(remote_test, '_config', return_value={
+                    'host': 'ec2.example.org', 'user': 'runner',
+                    'repo_path': '/home/runner/project',
+                    'python': '/usr/bin/python3'}), \
+                mock.patch.object(remote_test, '_ssh_timeout',
+                                  return_value=1800):
+            result = remote_test.run_remote_test(
+                value['task_id'], executor_task='d6-task', sha=HEAD,
+                ref='refs/pull/17/head', modules=(), pr=17, store=store,
+                transport=transport)
+        self.assertEqual(result['result'], 'PASS')
+        self.assertEqual(sent, [DECLARED, PINNED])
+
+
+if __name__ == '__main__':
+    unittest.main()
