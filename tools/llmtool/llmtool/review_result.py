@@ -388,7 +388,7 @@ def _claim_for(task, *, executor_task, pr_number, version, kind='formal'):
     the shared classifier reads the same content.
     """
     claims = task.get('review_dispatch_claim')
-    if type(claims) is dict:
+    if isinstance(claims, dict):
         claims = [claims]
     if type(claims) is not list:
         _refuse('REVIEW_RESULT_CLAIM_MISSING')
@@ -504,7 +504,7 @@ def _settle_unknown_claim(store, task, claim, comments, *, head, version):
         return False
     from .review_dispatch import _now
     stored = task.get('review_dispatch_claim')
-    claims = [stored] if type(stored) is dict else stored
+    claims = [stored] if isinstance(stored, dict) else stored
     settled = dict(claim, state='DISPATCHED', updated_at=_now())
     settled.pop('unknown_reason', None)
     updated = [settled if item is claim else item for item in claims]
@@ -643,7 +643,7 @@ def _record_claude_claim_usage(store, task_id, *, executor_task, pr_number, vers
             if patch is None:
                 patch = {'usage_unknown': {'reason': reason}}
         stored = task.get('review_dispatch_claim')
-        claims = [stored] if type(stored) is dict else stored
+        claims = [stored] if isinstance(stored, dict) else stored
         updated = [dict(claim, **patch) if item is claim else item for item in claims]
         try:
             store.compare_and_update(task_id, expected={'review_dispatch_claim': stored},
@@ -807,7 +807,7 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
         if getattr(error, 'review_dispatch_code', None) != 'REVIEW_RESULT_CLAIM_MISSING':
             raise
         stored = task.get('review_dispatch_claim')
-        claims = [stored] if type(stored) is dict else stored
+        claims = [stored] if isinstance(stored, dict) else stored
         ruling_claims = [
             item for item in claims
             if review_classify.classify_item_kind(item) == review_classify.KIND_RULING and

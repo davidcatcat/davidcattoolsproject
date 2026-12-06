@@ -101,11 +101,21 @@ def _task(*claims):
     }
 
 
+def _single_task(claim):
+    """A Task whose review_dispatch_claim field is one claim, not a list."""
+    task = _task()
+    task['review_dispatch_claim'] = claim
+    return task
+
+
 class RecognisedClaimTests(unittest.TestCase):
     """A claim review_classify recognises is handled as on main."""
 
     def _record(self, claim, version=1):
-        store = _Store(_task(claim))
+        return self._record_task(_task(claim), version=version)
+
+    def _record_task(self, task, version=1):
+        store = _Store(task)
         result = review_result.record_review_result(
             store=store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
             version=version,
@@ -126,6 +136,18 @@ class RecognisedClaimTests(unittest.TestCase):
         plain_result, plain_store = self._record(_formal())
         subclass = _ClaimMapping(_formal())
         sub_result, sub_store = self._record(subclass)
+        self.assertEqual(
+            (sub_result['state'], sub_result['event_id'], sub_result['created']),
+            (plain_result['state'], plain_result['event_id'],
+             plain_result['created']))
+        self.assertEqual(len(plain_store.events), 1)
+        self.assertEqual(len(sub_store.events), 1)
+
+    def test_a_single_dict_subclass_claim_records_as_the_plain_dict(self):
+        # F1: the whole review_dispatch_claim field is a mapping, not a list.
+        plain_result, plain_store = self._record_task(_single_task(_formal()))
+        sub_result, sub_store = self._record_task(
+            _single_task(_ClaimMapping(_formal())))
         self.assertEqual(
             (sub_result['state'], sub_result['event_id'], sub_result['created']),
             (plain_result['state'], plain_result['event_id'],
@@ -158,7 +180,10 @@ class MissingFormalClaimTests(unittest.TestCase):
     """The search over stored claims when no formal claim matches."""
 
     def _code(self, claims, version):
-        store = _Store(_task(*claims))
+        return self._code_task(_task(*claims), version)
+
+    def _code_task(self, task, version):
+        store = _Store(task)
         calls = []
 
         def github_get(path):
@@ -185,6 +210,19 @@ class MissingFormalClaimTests(unittest.TestCase):
         self.assertEqual(code, 'REVIEW_RESULT_CLAIM_INVALID')
         self.assertEqual(calls, [])
         self.assertEqual(store.events, [])
+
+    def test_a_single_ruling_dict_subclass_in_the_missing_claim_search_is_invalid(self):
+        # F1: the whole review_dispatch_claim field is a mapping, not a list.
+        plain_code, plain_calls, plain_store = self._code_task(
+            _single_task(_ruling(91)), 91)
+        sub_code, sub_calls, sub_store = self._code_task(
+            _single_task(_ClaimMapping(_ruling(91))), 91)
+        self.assertEqual(plain_code, 'REVIEW_RESULT_CLAIM_INVALID')
+        self.assertEqual(sub_code, plain_code)
+        self.assertEqual(plain_calls, [])
+        self.assertEqual(sub_calls, [])
+        self.assertEqual(plain_store.events, [])
+        self.assertEqual(sub_store.events, [])
 
     def test_an_unknown_claim_is_refused_and_not_recorded(self):
         # main: an unrecognised purpose, or a broken ruling shape, at the same
