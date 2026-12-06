@@ -713,7 +713,7 @@ def parse_json_events(raw, *, step_limit=DEFAULT_AGENT_STEPS):
             _reject('TOOL_DENIED')
         event_type = event.get('type')
         event_sid = event.get('sessionID')
-        allowed_type = (event_type in ('step_start', 'step_finish', 'text', 'tool_use') or
+        allowed_type = (event_type in ('step_start', 'step_finish', 'text', 'tool_use', 'retry') or
                         (event_type == 'error' and index in recovered))
         if (not allowed_type or
                 type(event_sid) is not str or _SESSION.fullmatch(event_sid) is None or
@@ -797,6 +797,8 @@ def summarize_events(raw, *, step_limit=DEFAULT_AGENT_STEPS):
                     edited_files.add(file_path)
         elif event_type == 'error':
             event_counts['error'] = event_counts.get('error', 0) + 1
+        elif event_type == 'retry':
+            event_counts['retry'] = event_counts.get('retry', 0) + 1
         else:
             event_counts['other'] = event_counts.get('other', 0) + 1
     return {
