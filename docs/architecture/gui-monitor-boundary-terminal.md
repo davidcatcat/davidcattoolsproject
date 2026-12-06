@@ -29,7 +29,7 @@ Issue #3447. This record describes the GUI Terminal page, its routes in the boar
 - The host is started by `llmtool_term.py` `ensure_host`. `ensure_host` first tries `connect(state_dir, 1.0)`. If that succeeds it starts nothing.
 - Otherwise `ensure_host` calls `_private_dir(state_dir)` and then `subprocess.Popen([sys.executable, <absolute path of llmtool_term.py>, "serve", "--state-dir", state_dir], ...)` with `stdin`, `stdout` and `stderr` on `subprocess.DEVNULL`, `close_fds=True`, `start_new_session=True`, `env=clean_env()` and `cwd="/"`.
 - So the host runs as the same user as the board server, in its own session, with the environment of section 2.
-- `ensure_host` is reached from `llmtool_board_term.py` `_ask` (used by `list_sessions` and `post`) and from `websocket`. In each of these the route's caller checks of section 4 come first.
+- `ensure_host` is reached from `llmtool_board_term.py` `_ask` (used by `post`) and from `websocket`. In each of these the route's caller checks of section 4 come first.
 - `serve` takes an exclusive, non-blocking `fcntl.flock` on `host.lock`. If another host holds it, `serve` returns 0. So one state directory has at most one serving host.
 - `serve` sets `signal.signal(signal.SIGHUP, signal.SIG_IGN)` in the host process.
 - `llmtool_term.py` has `Popen` only in `ensure_host`, and `os.forkpty` and `os.execve` only in `Session.__init__` (searched).
@@ -46,7 +46,7 @@ Issue #3447. This record describes the GUI Terminal page, its routes in the boar
 - The shell runs as the same user as the host.
 - `Session.__init__` accepts `argv`, `env` and `cwd`, but no browser route can set them. `handle` calls `host.new(request.get("title"), _int(request.get("cols"), 80), _int(request.get("rows"), 24))` and nothing else. Only tests pass `argv`, `env` and `cwd` (`HostTests.new`, `SessionEndTests.new` in `scripts/test_llmtool_term.py`).
 - `Host.new` refuses more than `MAX_SESSIONS` (16) sessions with `TOO_MANY_SESSIONS`. Test: `HostTests.test_session_limit`.
-- Between `os.forkpty` and `os.execve` the child sets `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM`, `SIGPIPE`, `SIGXFSZ`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU` and `SIGCHLD` back to their defaults (`Session.__init__`; PR #3514). So the shell does not start with the hang-up signal ignored, although the host ignores it (`serve`). Other signal settings and the signal mask are handed on as they are. `SessionEndTests.test_the_hang_up_also_ends_programs_when_the_host_itself_ignores_hang_ups` closes a terminal while the test process ignores `SIGHUP`.
+- Between `os.forkpty` and `os.execve` the child calls `llmtool_term.py` `_default_signals` (#3664; before, PR #3514 reset a fixed list of ten signals). It sets every signal the system lets a process reset back to its default and empties the signal mask (shortfall 9.1). So the shell does not start with the hang-up signal ignored, although the host ignores it (`serve`), and no signal ignored or blocked by the host or its launcher is handed on. `SessionEndTests.test_the_hang_up_also_ends_programs_when_the_host_itself_ignores_hang_ups` closes a terminal while the test process ignores `SIGHUP`.
 
 ## 2. Environment of the host and of each shell
 
@@ -81,7 +81,7 @@ Three things a new shell gets from its parent that are not environment variables
 
 - the working directory (`cwd`, set by the code: `/` for the host, the home directory for the shell);
 - the file-creation mask (the code sets none for the shell; `serve` changes it only around the socket creation and restores it);
-- the signal settings (section 1.3).
+- the signal settings (set by the code: every resettable signal at its default and an empty mask, section 1.3).
 
 What the login shell's own start-up files add to the environment is outside this record, not examined.
 
@@ -96,13 +96,12 @@ All routes are under the page access value: `/<access value>/<name>` or `/<acces
 | GET, HEAD | `terminal` | sends `terminal.html` with the policy from `page_csp` | `BoardRequestHandler._send_terminal_page`, `_send_page` |
 | GET, HEAD | `terminal.js`, `terminal.css` | sends the file | `STATIC`, `_static` |
 | GET, HEAD | `vendor/xterm.js`, `vendor/xterm.css`, `vendor/addon-fit.js`, `vendor/addon-unicode11.js` | sends the file | `VENDOR`, `_static` |
-| GET | `term-list` | asks the host for the session list | `llmtool_board_term.list_sessions` |
 | GET | `term-ws?id=&cols=&rows=` | WebSocket upgrade, then a byte bridge to one session | `llmtool_board_term.websocket` |
-| POST | `term-new`, `term-rename`, `term-close` | one host request `new`, `rename` or `close` | `BoardRequestHandler.do_POST`, `llmtool_board_term.post` |
+| POST | `term-new`, `term-rename` | one host request `new` or `rename` | `BoardRequestHandler.do_POST`, `llmtool_board_term.post` |
 
-- A HEAD request for `term-list` or `term-ws` gets 404. `BoardRequestHandler._handle_get_or_head` reaches those branches only when `send_body` is true.
+- A HEAD request for `term-ws` gets 404. `BoardRequestHandler._handle_get_or_head` reaches that branch only when `send_body` is true.
 - A POST to any other name gets 405 (`BoardRequestHandler.do_POST`). PUT, PATCH, DELETE and OPTIONS get 405 after the Host check (`StateRequestHandler.do_PUT`, `do_PATCH`, `do_DELETE`, `do_OPTIONS`).
-- `terminal.js` does not call `term-list` or `term-close`. It calls `term-new` (`newTab`), `term-rename` (`rename`) and opens `term-ws` (`connect`). `term-list` and `term-close` exist on the server and are used by tests.
+- `terminal.js` calls `term-new` (`newTab`), `term-rename` (`rename`) and opens `term-ws` (`connect`). The former `term-list` and `term-close` routes are removed (#3664, section 4.3); a request to either gets the answer of an unknown name.
 
 ### 3.2 From the page to the shell
 
@@ -229,7 +228,7 @@ A page that is slow does not end its terminal. `_attached` sets `sock.settimeout
 
 Facts about this path:
 
-- `os.kill` appears once in `llmtool_term.py`, in `Session._hang_up`. `killpg`, `getpgid`, `setsid`, `SIGTERM` do not appear in the file. `SIGHUP` appears only in `serve`, where the host ignores it for itself (searched).
+- `os.kill` appears once in `llmtool_term.py`, in `Session._hang_up`. `killpg`, `getpgid`, `setsid`, `SIGTERM` do not appear in the file. `SIGHUP` appears in code only in `serve`, where the host ignores it for itself; the shell gets it back at its default through `_default_signals` (searched).
 - The host looks no process up by number. The only process ID it uses is `Session.pid`.
 - `Session._pump` is the only caller of `Session._hang_up`, and `Session._collect` is the only place that calls `os.waitpid`. The docstring of `_pump` states the intent: the shell's process ID is used only while it is the host's uncollected child.
 - The same path runs when the shell ends by itself. The pump reads no data, calls `_hang_up`, and `_collect` finds the shell ended.
@@ -297,9 +296,9 @@ Each result is taken from the code read for this record. No test was run.
 - **Access value: met for every route.** `BoardRequestHandler._route` runs before every route in section 3.1 and answers 404 without the value.
 - **Another machine: met.** `StateServer.__init__` accepts only `127.0.0.1`, and `StateRequestHandler._check_host` refuses any other `Host` header. The host listens on a Unix socket only (`_Server`).
 - **Another site, per route:**
-  - `term-new`, `term-rename`, `term-close`: met. `post` requires `same_origin`. Test: `ServerTests.test_posts_need_the_page_origin`.
+  - `term-new`, `term-rename`: met. `post` requires `same_origin`. Test: `ServerTests.test_posts_need_the_page_origin`.
   - `term-ws`: met. `websocket` requires `same_origin`. Test: `ServerTests.test_websocket_round_trip_and_origin`.
-  - `term-list`: met. `list_sessions` requires `_same_origin_get` (section 4.3).
+  - `term-list`, `term-close`: removed (#3664, section 4.3); a request to either reaches no host.
   - `terminal`, `terminal.js`, `terminal.css`, `vendor/<file>`: no Origin check. These GET routes return fixed repository files, start no process and reach no terminal. `page_csp` sets `frame-ancestors 'none'` on the page.
 - **Stated limits:**
   - The origin checks rest on headers that a browser sets. A local program that has the access value can send them (section 4.4).
@@ -312,9 +311,8 @@ Each result is taken from the code read for this record. No test was run.
 - **Environment: met.** `clean_env` builds every value from `pwd`, fixed text and `user_tmp`. It reads no environment variable. `user_tmp` asks `os.confstr` and checks owner and mode. `ensure_host` and `Session.__init__` both use `clean_env`. No route can pass `env` (section 1.3).
 - **Files and sockets: met for the state directory and the socket.** `_private_dir` sets and checks the directory; `serve` creates the socket under `os.umask(0o077)`. The access value file is `0600` (`board_token`).
 - **Stated limits:**
-  - `host.lock` gets its mode from the inherited mask, not from the code. It is inside the `0700` directory.
-  - Parent directories created by `os.makedirs` get no mode from this code.
-  - The file-creation mask of the host is not an environment variable and is handed on to the shell as it is; the signals named in section 1.3 are set back to their defaults, other signal settings are handed on (sections 1.3 and 2).
+  - Parent directories created by `os.makedirs` get no mode from this code. (`host.lock` is now owner-only by the code itself, `llmtool_term.py` `_take_lock`; shortfall 9.10.)
+  - The file-creation mask of the host is not an environment variable and is handed on to the shell as it is. Signal settings are not handed on: every signal the system lets a process reset is set back to its default and the signal mask is emptied (`llmtool_term.py` `_default_signals`; shortfall 9.1).
   - "Only this user" means any process of this user (`handle` checks no caller).
 
 ### P3. Browser input reaches only the terminal it addresses, and titles, sizes and ids cannot start a program or reach a path
@@ -326,7 +324,7 @@ Each result is taken from the code read for this record. No test was run.
 - **Titles.** `_title` accepts only a string, joins its whitespace, removes non-printable characters and cuts it to `TITLE_MAX` (40). The title is stored in `Session.title` and returned by `Session.info`. The page puts it in the document with `textContent` (`el`, `rename` in `terminal.js`). Test: `HostTests.test_list_rename_close_and_exit`.
 - **Sizes.** `_int` accepts only an exact `int`, else a default. `Session.resize` limits the values to 2..1000 columns and 2..500 rows and passes them to one `fcntl.ioctl` call. In `websocket`, a resize is passed on only for exact `int` values.
 - **Ids.** A session id is `secrets.token_hex(4)`. `Host.get` requires a string and uses it only as a dictionary key. No id, title or size is joined into a path. The only paths taken from a request are the route name, checked against `STATIC`, and the vendored file name, checked against `VENDOR`.
-- **Note, not a breach of P3.** A session is not tied to the page that made it. Any caller that passes section 4 can list, attach to, rename or close any session (`Host.list`, `handle`). See shortfall 9.3.
+- **Note, not a breach of P3.** A session is not tied to the page that made it. Any caller that passes section 4 and knows a session id can attach to or rename that session (`handle`). See shortfall 9.3.
 
 ### P4. A terminal ends with its page as #3416 option C requires, and what may remain after the end is exactly the stated limits
 
@@ -346,7 +344,7 @@ These are things the code does not do, or does in a way a Reviewer should weigh.
 
 1. **Fixed (#3664): every signal is reset and the mask is emptied.** Before, `Session.__init__` set ten named signals back to their defaults in the child and handed on any other ignored signal and the host's signal mask. Now the child calls `llmtool_term.py` `_default_signals` between `os.forkpty` and `os.execve`. It sets every number of `signal.valid_signals()` except `SIGKILL` and `SIGSTOP` to `signal.SIG_DFL`, skipping a number the system refuses (`OSError`, `ValueError`), and then calls `signal.pthread_sigmask(signal.SIG_SETMASK, ())`. So the shell starts with every signal the system lets a process reset at its default and with an empty mask, whatever the host or its launcher ignored or blocked. A fork child has no pending signal, so the unblocking delivers nothing. Test: `SessionEndTests.test_the_shell_starts_with_default_signals_and_an_empty_mask` in `scripts/test_llmtool_term.py` ignores `SIGUSR1` and `SIGALRM` in the test process, blocks `SIGUSR2`, `SIGWINCH` and `SIGHUP` in the thread that starts the session (as the host's request threads do), and has the started program report how many of the ignored ones it still ignores and how many signals it has blocked; both must be 0.
 2. **The host checks no caller.** `handle` serves any connection to `host.sock`. The access value, Host and Origin checks exist only in the board server. Protection of the host is the directory and socket modes of section 6.
-3. **No tie between a session and its page.** Any caller that passes section 4 can attach to, rename or close any session, and a second attach to a live session is accepted (`handle`, `Session.attach`). Session ids are returned by `term-list`.
+3. **No tie between a session and its page.** Any caller that passes section 4 and knows a session id can attach to or rename that session, and a second attach to a live session is accepted (`handle`, `Session.attach`). Since #3664 the board server has no route that lists sessions or closes one by id: a page learns an id only from the answer to its own `term-new` (`llmtool_board_term.py` `post`). The host itself still answers the `list` and `close` requests on `host.sock` (`llmtool_term.py` `handle`, and the `list` command of `main`); only a process of the same user reaches that socket (item 2, section 6).
 4. **Fixed (#3664): `term-list` and `term-close` are removed.** `terminal.js` called neither and no planned caller is recorded. A request to either now gets the answer of an unknown name and does not reach the host (section 4.3).
 5. **The static GET routes have no Origin check.** `terminal`, `terminal.js`, `terminal.css` and `vendor/<file>` need the access value and the Host header only (section 4.2).
 6. **Origin checks are browser checks.** They rest on request headers (section 4.4).
