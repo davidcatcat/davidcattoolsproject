@@ -56,9 +56,10 @@ class EvidenceContextTests(unittest.TestCase):
                 del args[name]
                 with self.assertRaises(EvidenceContextError):
                     EvidenceContext(**args)
+                kwargs = dict(parts)
+                kwargs[name] = None
                 with self.assertRaises(EvidenceContextError):
-                    EvidenceContext(name=None, **{
-                        k: v for k, v in args.items() if k != name})
+                    EvidenceContext(**kwargs)
         with self.assertRaises(EvidenceContextError):
             EvidenceContext()
 
