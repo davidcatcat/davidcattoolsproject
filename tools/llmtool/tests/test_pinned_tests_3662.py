@@ -184,6 +184,9 @@ class PinnedDefinitionTests(unittest.TestCase):
 def record(declared=(DECLARED,)):
     return {
         'task_id': '1' * 32, 'run_id': '2' * 32,
+        'backend_session_semantics': 'ACTIVE_PM_RUNTIME_NO_PROVIDER_CALL',
+        'pm_provenance': {'source': 'ACTIVE_PM_RUNTIME',
+                          'provider_invoked': False},
         'developer': {
             'state': 'DEVELOPER_RESPONDED',
             'read_paths': [f'tools/llmtool/tests/{name}.py' for name in declared],
