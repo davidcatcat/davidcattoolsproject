@@ -5838,12 +5838,21 @@ def _empty_direct_diff(developer):
             developer.get('artifact') == '')
 
 
+_START_FAILURE_ROUTE_CHECKS = {
+    'claude': ('BLOCKED', start_failure.record_checks),
+    'agy': ('BLOCKED', start_failure.agy_record_checks),
+    'gw-agent': ('DEVELOPER_UNAVAILABLE', start_failure.gw_agent_record_checks),
+}
+
+
 def derive_repair_state(repair_record):
     """Normalize a repair Task record into the state used by the advance loop.
 
-    START_FAILED (#2188 section 2 checks 1-5, record only): the Claude delegate
-    stopped before its provider process started. The PM decides whether to run
-    `task retry-start`; advance never retries it and never spends a repair on it.
+    START_FAILED (#2188 section 2 checks 1-5, record only; #3495 B3): the
+    Claude, AGY or gw-agent delegate stopped before its provider process
+    started under that route's own classification. The PM decides whether to
+    run `task retry-start`; advance never retries it and never spends a repair
+    on it.
     """
     if type(repair_record) is not dict:
         return 'UNKNOWN'
@@ -5855,8 +5864,12 @@ def derive_repair_state(repair_record):
         return 'BLOCKED'
     if _agy_blocked_run_ended(developer):
         return 'BLOCKED'
-    if state == 'BLOCKED' and start_failure.record_checks(repair_record).start_failure:
-        return 'START_FAILED'
+    profile = developer.get('provider_profile') if type(developer) is dict else None
+    route_check = _START_FAILURE_ROUTE_CHECKS.get(profile)
+    if route_check is not None:
+        expected_state, checks_fn = route_check
+        if state == expected_state and checks_fn(repair_record).start_failure:
+            return 'START_FAILED'
     from . import direct_reassignment
     if direct_reassignment.replacement_candidate(developer):
         return 'RECOVERABLE_DIRECT'
