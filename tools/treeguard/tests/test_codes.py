@@ -1,12 +1,25 @@
 """Unit tests for TreeGuard outcome codes, kinds, and exit statuses."""
 
+import io
+import os
 import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _tree_snapshot(root: Path) -> set:
+    if not root.is_dir():
+        return set()
+    return {p.relative_to(root) for p in root.rglob("*")}
+
+
+_BEFORE_IMPORT_SNAPSHOT = _tree_snapshot(PACKAGE_ROOT)
+
 if str(PACKAGE_ROOT) in sys.path:
     sys.path.remove(str(PACKAGE_ROOT))
 sys.path.insert(0, str(PACKAGE_ROOT))
@@ -24,12 +37,6 @@ from treeguard.codes import (  # noqa: E402
 )
 
 _UPPER_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
-
-
-def _tree_snapshot(root: Path) -> set:
-    if not root.is_dir():
-        return set()
-    return {p.relative_to(root) for p in root.rglob("*")}
 
 
 class OutcomeCodesTests(unittest.TestCase):
@@ -86,29 +93,38 @@ class OutcomeCodesTests(unittest.TestCase):
                 with self.assertRaises(UnknownOutcomeCodeError):
                     lookup_outcome(bad_code)  # type: ignore[arg-type]
 
-    def test_no_files_created_in_source_tree_or_home(self):
-        before_pkg = _tree_snapshot(PACKAGE_ROOT)
-        try:
-            home = Path.home()
-        except RuntimeError:
-            home = None
-        before_home = set(home.iterdir()) if home is not None and home.is_dir() else None
 
+class TestSliceIsolation(unittest.TestCase):
+    def test_slice_tests_create_no_files_in_source_tree_or_home_and_clean_temp(self):
         tmp = tempfile.TemporaryDirectory()
         tmp_path = Path(tmp.name)
         try:
-            self.assertTrue(tmp_path.is_dir())
-            _ = lookup_outcome(OK)
-            _ = lookup_outcome(UNSUPPORTED_PLATFORM_OR_FILESYSTEM)
-            with self.assertRaises(UnknownOutcomeCodeError):
-                lookup_outcome("NONEXISTENT_CODE")
+            fake_home = tmp_path / "home"
+            temp_root = tmp_path / "tmp"
+            fake_home.mkdir()
+            temp_root.mkdir()
+
+            env_overrides = {
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "TMPDIR": str(temp_root),
+                "TEMP": str(temp_root),
+                "TMP": str(temp_root),
+            }
+            suite = unittest.defaultTestLoader.loadTestsFromTestCase(OutcomeCodesTests)
+            stream = io.StringIO()
+            with mock.patch.dict(os.environ, env_overrides):
+                with mock.patch.object(tempfile, "tempdir", str(temp_root)):
+                    result = unittest.TextTestRunner(stream=stream, verbosity=0).run(suite)
+
+            self.assertTrue(result.wasSuccessful(), stream.getvalue())
+            self.assertEqual(list(temp_root.iterdir()), [])
+            self.assertEqual(list(fake_home.iterdir()), [])
+            self.assertEqual(_tree_snapshot(PACKAGE_ROOT), _BEFORE_IMPORT_SNAPSHOT)
         finally:
             tmp.cleanup()
 
         self.assertFalse(tmp_path.exists())
-        self.assertEqual(_tree_snapshot(PACKAGE_ROOT), before_pkg)
-        if before_home is not None and home is not None:
-            self.assertEqual(set(home.iterdir()), before_home)
 
 
 if __name__ == "__main__":
