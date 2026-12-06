@@ -139,8 +139,10 @@ _PACKET_FIELDS = frozenset((
 _PACKET_HIGH_DEBUG_FIELDS = frozenset((
     'high_debug_report_untrusted_data', 'high_debug_report_sha256',
 ))
+_PACKET_PM_GUIDANCE_FIELDS = frozenset(('pm_guidance',))
 REVIEWER_EXCERPT_MAX_CHARS = 2000
 HIGH_DEBUG_EXCERPT_MAX_CHARS = 6000
+PM_GUIDANCE_MAX_CHARS = 2000
 # review_repair._ci_failure writes '<CI_PACKET_HEADER> check=...' (section 4).
 _CI_EXCERPT_PREFIX = 'CI_CHECK_FAILURE '
 # #3494: review_repair._completion_test_failure writes
@@ -448,8 +450,9 @@ def canonical(value):
 
 def repair_packet_shape_ok(value):
     """The rules of task_submission_cli._validate_repair_packet, as a predicate."""
+    allowed = _PACKET_FIELDS | _PACKET_HIGH_DEBUG_FIELDS | _PACKET_PM_GUIDANCE_FIELDS
     if (type(value) is not dict or not _PACKET_FIELDS.issubset(value) or
-            set(value) - _PACKET_FIELDS - _PACKET_HIGH_DEBUG_FIELDS or
+            set(value) - allowed or
             type(value.get('task')) is not str or
             type(value.get('executor_task')) is not str or
             type(value.get('pr')) is not int or
@@ -461,12 +464,17 @@ def repair_packet_shape_ok(value):
             type(value.get('reviewer_text_excerpt_untrusted_data')) is not str or
             len(value['reviewer_text_excerpt_untrusted_data']) > REVIEWER_EXCERPT_MAX_CHARS):
         return False
-    if set(value) != _PACKET_FIELDS:
+    if _PACKET_HIGH_DEBUG_FIELDS & set(value):
         if (not _PACKET_HIGH_DEBUG_FIELDS.issubset(value) or
                 type(value.get('high_debug_report_untrusted_data')) is not str or
                 len(value['high_debug_report_untrusted_data']) > HIGH_DEBUG_EXCERPT_MAX_CHARS or
                 type(value.get('high_debug_report_sha256')) is not str or
                 re.fullmatch(r'[0-9a-f]{64}', value['high_debug_report_sha256']) is None):
+            return False
+    if 'pm_guidance' in value:
+        guidance = value['pm_guidance']
+        if (type(guidance) is not str or not guidance.strip() or
+                len(guidance) > PM_GUIDANCE_MAX_CHARS):
             return False
     return True
 
@@ -646,9 +654,10 @@ def _matches(packet, claim, root, store, profile=_PROFILE_UNSET):
     elif packet['version'] != 0 or packet['verdict_comment_id'] != 0:
         # A test claim (EC2 remote test or CI) has version and comment 0.
         return False
-    # Base digest: B is P without its High Debug fields.
+    # Base digest: B is P without its High Debug and PM guidance fields.
     base = {key: value for key, value in packet.items()
-            if key not in _PACKET_HIGH_DEBUG_FIELDS}
+            if key not in _PACKET_HIGH_DEBUG_FIELDS and
+            key not in _PACKET_PM_GUIDANCE_FIELDS}
     excerpt = base['reviewer_text_excerpt_untrusted_data']
     if comment_id is None and excerpt.startswith(_CI_EXCERPT_PREFIX):
         digest = _ci_identity_sha256(base, profile)
@@ -658,6 +667,15 @@ def _matches(packet, claim, root, store, profile=_PROFILE_UNSET):
         digest = _sha256_text(canonical(base))
     stored_digest = claim.get('packet_sha256')
     if digest is None or type(stored_digest) is not str or digest != stored_digest:
+        return False
+    # Existing claims retain the PM guidance binding recorded when they were created.
+    stored_guidance = claim.get('pm_guidance')
+    if stored_guidance is None:
+        if 'pm_guidance' in packet:
+            return False
+    elif (type(stored_guidance) is not dict or
+          'pm_guidance' not in packet or
+          _sha256_text(packet['pm_guidance']) != stored_guidance.get('sha256')):
         return False
     # Existing claims retain the RCA binding recorded when they were created.
     if 'high_debug_report_sha256' not in claim:
