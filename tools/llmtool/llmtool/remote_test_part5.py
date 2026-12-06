@@ -1,3 +1,5 @@
+import os
+
 from . import test_profile
 
 # #2793: fixed code for an unusable TestProfile.
@@ -152,9 +154,11 @@ def _pinned_module_names(task, profile):
     """#3662: test modules pinning the definitions this Task changed.
 
     The D6 registration names the base and the result head; the shared pinned
-    search reads both revisions.  A registration that cannot be read gives the
-    empty set (the historical behaviour); an incomplete search gives None, so
-    the caller fails closed instead of running a shortened list.
+    search reads both revisions.  A Task that names no D6 common directory, or a
+    D6 location with no repository content, has no revision pair to compare, so
+    the set is the complete empty set.  A bound D6 missing its executor or result
+    head, a D6 whose registration cannot be read, or an incomplete search gives
+    None, so the caller fails closed instead of running a shortened list.
     """
     try:
         completion = task.get('completion')
@@ -163,19 +167,30 @@ def _pinned_module_names(task, profile):
         common_dir = evidence.get('common_dir') if type(evidence) is dict else None
         result = evidence.get('result') if type(evidence) is dict else None
         head = result.get('result_head') if type(result) is dict else None
-        if not all(type(value) is str and value
-                   for value in (executor, common_dir, head)):
+        if type(common_dir) is not str or not common_dir:
+            # The Task names no D6 location, so there is no revision pair to
+            # compare: the pinned set is complete and empty.
             return ()
+        if not os.path.isdir(common_dir):
+            # No repository content is available at the recorded D6 location, so
+            # there is no revision pair to compare (the same rule the D6 root
+            # follows in task_advance._pinned_test_modules_for_repo).
+            return ()
+        if not all(type(value) is str and value for value in (executor, head)):
+            # A bound D6 without its executor or result head cannot be read.
+            return None
         registration = read_d6_registration(executor, common_dir)
         root = getattr(registration, 'root', None)
         base = getattr(registration, 'source_sha', None)
         if not all(type(value) is str and value for value in (root, base, head)):
+            # The registration names no revision pair: nothing to compare.
             return ()
         from . import task_advance
         modules, code = task_advance._pinned_test_modules_for_repo(
             root, base, head, profile=profile)
     except Exception:
-        return ()
+        # A D6 that exists but cannot be read leaves the pinned set unknown.
+        return None
     if code is not None:
         return None
     return tuple(modules or ())

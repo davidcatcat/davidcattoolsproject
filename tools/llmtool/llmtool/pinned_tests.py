@@ -216,6 +216,8 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
                 if old.get(key) != new.get(key):
                     changed_names.add(key[-1])
         if not changed_names:
+            # The comparison itself may have reached the deadline.
+            check_deadline()
             return (), None
 
         check_deadline()
@@ -241,6 +243,8 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
                 raise _Incomplete()
             if _references(source) & changed_names:
                 found.add(module)
+        # Parsing the last test module may have reached the deadline.
+        check_deadline()
         return tuple(sorted(found)), None
     except _Incomplete:
         return None, INCOMPLETE

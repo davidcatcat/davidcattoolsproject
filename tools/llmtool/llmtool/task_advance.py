@@ -6046,18 +6046,20 @@ def _pinned_test_modules_for_repo(root, base, head, *, profile=_PROFILE_UNSET):
 
     The reader is the local repository at root.  It reads the changed paths and
     both revisions with read-only git commands under the same deadline as the
-    read-scope reference search.  A missing root, an unreadable revision, a
-    production module that cannot be parsed or an unfinished search is
+    read-scope reference search.  A named revision whose commit is unavailable,
+    a production module that cannot be parsed or an unfinished search is
     incomplete, never a shortened list.  No comparison is possible when the
-    base is absent or equals the head: that set is complete and empty.
+    base is absent or equals the head, or when root names no repository content:
+    that set is complete and empty.
     """
     if (type(base) is not str or _HEX40.fullmatch(base) is None or
             type(head) is not str or _HEX40.fullmatch(head) is None or base == head):
         return (), None
-    if type(root) is not str or not root or not os.path.isdir(root):
+    if (type(root) is not str or not root or not os.path.isdir(root) or
+            not os.path.exists(os.path.join(root, '.git'))):
         # No repository content is available, so there is no revision pair to
-        # compare.  A real D6 always has its root; a stub without one is the
-        # historical "nothing to compare" case.
+        # compare.  A real D6 always has its repository root; a stub without one
+        # is the historical "nothing to compare" case.
         return (), None
     resolved = _admission_test_profile(profile)
     if resolved is None:
@@ -6078,8 +6080,9 @@ def _pinned_test_modules_for_repo(root, base, head, *, profile=_PROFILE_UNSET):
     try:
         for revision in (base, head):
             if not commit_present(revision):
-                # There is no revision pair to compare: complete and empty.
-                return (), None
+                # A named revision that is not readable here cannot be compared;
+                # the pinned set is unknown, never a complete empty list.
+                return None, PINNED_TESTS_INCOMPLETE
     except Exception:
         return None, PINNED_TESTS_INCOMPLETE
 

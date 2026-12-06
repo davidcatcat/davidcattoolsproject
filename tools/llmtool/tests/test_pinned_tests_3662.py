@@ -7,6 +7,8 @@ no Git, network, EC2 or Reviewer process runs.
 
 import hashlib
 import json
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -174,6 +176,40 @@ class PinnedDefinitionTests(unittest.TestCase):
         modules, code = pinned(clock=lambda: 1000, deadline=10)
         self.assertEqual((modules, code), (None, pinned_tests.INCOMPLETE))
 
+    def test_deadline_after_comparison_is_incomplete(self):
+        same = {revision: dict(files) for revision, files in FILES.items()}
+        # A comment changes the text but no definition, so the comparison runs
+        # and then the empty result must still check the deadline.
+        same[HEAD][MODULE] = same[BASE][MODULE] + '# comment\n'
+        reader = Reader(same)
+        calls = iter((0, 0, 11))
+        modules, code = pinned_tests.pinned_test_modules(
+            base=BASE, head=HEAD, list_files=reader.list_files, read=reader.read,
+            test_module=test_module, is_test_path=is_test_path,
+            changed_paths=[MODULE], deadline=10, clock=lambda: next(calls))
+        self.assertEqual((modules, code), (None, pinned_tests.INCOMPLETE))
+
+    def test_deadline_after_last_test_module_is_incomplete(self):
+        def list_files(revision):
+            return [] if revision == HEAD else READER.list_files(revision)
+
+        calls = iter((0, 0, 0, 11))
+        modules, code = pinned_tests.pinned_test_modules(
+            base=BASE, head=HEAD, list_files=list_files, read=READER.read,
+            test_module=test_module, is_test_path=is_test_path,
+            changed_paths=[MODULE], deadline=10, clock=lambda: next(calls))
+        self.assertEqual((modules, code), (None, pinned_tests.INCOMPLETE))
+
+    def test_unreadable_named_revision_is_incomplete(self):
+        completed = SimpleNamespace(returncode=1, stdout=b'', stderr=b'')
+        with tempfile.TemporaryDirectory() as root:
+            os.mkdir(os.path.join(root, '.git'))
+            with mock.patch.object(task_advance.subprocess, 'run',
+                                   return_value=completed):
+                self.assertEqual(
+                    task_advance._pinned_test_modules_for_repo(root, BASE, HEAD),
+                    (None, task_advance.PINNED_TESTS_INCOMPLETE))
+
     def test_no_base_to_compare_is_complete_and_empty(self):
         modules, code = pinned_tests.pinned_test_modules(
             base=None, head=HEAD, list_files=READER.list_files,
@@ -290,6 +326,24 @@ class AdmissionTests(unittest.TestCase):
         value = d6()
         value.pop('base_sha')
         self.assertEqual(task_advance._pinned_test_modules(value), ((), None))
+
+    def test_unreadable_d6_registration_is_incomplete(self):
+        value = record()
+        with tempfile.TemporaryDirectory() as root:
+            value['completion']['evidence']['common_dir'] = root
+            with mock.patch.object(remote_test, 'read_d6_registration',
+                                   side_effect=OSError('unreadable')):
+                self.assertIsNone(remote_test._pinned_module_names(
+                    value, remote_test._remote_test_profile()))
+                self.assertIsNone(remote_test.remote_required_modules(value))
+
+    def test_bound_d6_without_a_result_head_is_incomplete(self):
+        value = record()
+        with tempfile.TemporaryDirectory() as root:
+            value['completion']['evidence']['common_dir'] = root
+            value['completion']['evidence']['result'] = {}
+            self.assertIsNone(remote_test._pinned_module_names(
+                value, remote_test._remote_test_profile()))
 
     def test_run_request_names_the_pinned_module_outside_the_task(self):
         value = record()
