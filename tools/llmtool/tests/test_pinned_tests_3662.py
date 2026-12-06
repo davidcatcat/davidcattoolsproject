@@ -8,6 +8,7 @@ no Git, network, EC2 or Reviewer process runs.
 import hashlib
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -414,6 +415,159 @@ class AdmissionTests(unittest.TestCase):
                 transport=transport)
         self.assertEqual(result['result'], 'PASS')
         self.assertEqual(sent, [DECLARED, PINNED])
+
+
+class PendingCompletionPinnedTests(unittest.TestCase):
+    """#3662: the registered D6 head derives the pinned set before completion."""
+
+    PINNED = 'test_3662_pending_pin'
+    TEST = f'tools/llmtool/tests/{PINNED}.py'
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = os.path.join(os.path.realpath(self.temp.name), 'repo')
+        os.mkdir(self.root, 0o700)
+        self.common = os.path.join(self.root, '.git')
+        self._git('init', '-b', 'main')
+        self._git('config', 'user.name', 'Pinned Fixture')
+        self._git('config', 'user.email', 'pinned@example.invalid')
+        self._write({'tools/llmtool/llmtool/alpha_3662_pending.py':
+                     'def changed_function():\n    return 1\n',
+                     self.TEST:
+                     'from llmtool.alpha_3662_pending import changed_function\n'
+                     'changed_function(1)\n'})
+        self._git('add', '.')
+        self._git('commit', '-m', 'base')
+        self.base = self._git('rev-parse', 'HEAD')
+        self._write({'tools/llmtool/llmtool/alpha_3662_pending.py':
+                     'def changed_function():\n    return 2\n'})
+        self._git('add', '.')
+        self._git('commit', '-m', 'result')
+        self.head = self._git('rev-parse', 'HEAD')
+        self._write_registration()
+
+    def _git(self, *args):
+        return subprocess.check_output(
+            ['/usr/bin/git', '-c', 'commit.gpgSign=false',
+             '-c', 'core.hooksPath=/dev/null', *args],
+            cwd=self.root, text=True, stderr=subprocess.DEVNULL).strip()
+
+    def _write(self, files):
+        for path, text in files.items():
+            target = os.path.join(self.root, path)
+            os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+            with open(target, 'w', encoding='utf-8') as stream:
+                stream.write(text)
+
+    def _write_registration(self, *, include_head=True, head=None):
+        registry = os.path.join(self.common, 'llmtool-worktrees')
+        os.makedirs(registry, mode=0o700, exist_ok=True)
+        info = os.stat(self.root)
+        value = {
+            'schema_version': 1, 'task_id': 'executor-1',
+            'trusted_agent_id': 'executor-agent-1', 'session_ref': 'Executor Session 1',
+            'root_realpath': self.root,
+            'physical_identity': {'device': info.st_dev, 'inode': info.st_ino,
+                                  'uid': info.st_uid, 'mode': '0o700'},
+            'git_common_dir': self.common, 'branch': 'main',
+            'base_sha': self.base,
+            'state': 'ACTIVE', 'lock_state': 'LOCKED',
+        }
+        if include_head:
+            value['head_sha'] = self.head if head is None else head
+        path = os.path.join(registry, 'executor-1.json')
+        with open(path, 'w', encoding='utf-8') as stream:
+            json.dump(value, stream)
+        os.chmod(path, 0o600)
+
+    def _task(self, *, claude_result=None):
+        developer = {'state': 'DEVELOPER_RESPONDED',
+                     'provider_profile': 'claude',
+                     'read_paths': [], 'write_paths': []}
+        if claude_result is not None:
+            developer['claude_result'] = claude_result
+        return {
+            'task_id': '1' * 32, 'run_id': '2' * 32,
+            'pm_session_id': 'pm-' + '3' * 32,
+            'backend_session_semantics': 'ACTIVE_PM_RUNTIME_NO_PROVIDER_CALL',
+            'pm_provenance': {'source': 'ACTIVE_PM_RUNTIME',
+                              'provider_invoked': False},
+            'developer': developer,
+            'completion': {'executor_task_id': 'executor-1',
+                           'evidence': {'common_dir': self.common}},
+            'remote_test_receipts': [], 'remote_test_outcomes': [],
+            'completion_events': [],
+        }
+
+    def test_pending_completion_derives_pinned_modules(self):
+        profile = remote_test._remote_test_profile()
+        self.assertIsNotNone(profile)
+        before = self._task()
+        after = self._task(claude_result={'executor_task_id': 'executor-1',
+                                          'head_sha': self.head})
+        for task in (before, after):
+            with self.subTest(claude_result=task['developer'].get('claude_result')):
+                self.assertEqual(
+                    remote_test._pinned_module_names(task, profile), (self.PINNED,))
+                self.assertEqual(
+                    remote_test.remote_required_modules(task), (self.PINNED,))
+
+    def test_registration_without_a_result_sha_is_refused(self):
+        self._write_registration(include_head=False)
+        profile = remote_test._remote_test_profile()
+        self.assertIsNotNone(profile)
+        self.assertIsNone(
+            remote_test._pinned_module_names(self._task(), profile))
+        self.assertIsNone(remote_test.remote_required_modules(self._task()))
+
+    def test_a_missing_registered_result_commit_is_incomplete(self):
+        self._write_registration(head='f' * 40)
+        profile = remote_test._remote_test_profile()
+        self.assertIsNotNone(profile)
+        self.assertIsNone(
+            remote_test._pinned_module_names(self._task(), profile))
+        # An incomplete search never becomes a complete empty set.
+        self.assertIsNone(remote_test.remote_required_modules(self._task()))
+
+    def test_unadmitted_module_is_denied_before_transport(self):
+        task = self._task()
+        sent = []
+
+        def transport(argv, _script, _timeout):
+            sent.append(argv)
+            raise AssertionError('transport must not run')
+
+        class Store:
+            def __init__(self):
+                self.published = None
+                self.outcomes = []
+
+            def get(self, _task_id):
+                return task
+
+            def record_published_pr(self, _task_id, pr, head):
+                self.published = (pr, head)
+
+            def append_remote_test_outcome(self, _task_id, outcome):
+                self.outcomes.append(dict(outcome))
+                return {'outcome': dict(outcome), 'counter': len(self.outcomes) - 1}
+
+            def record_completion_event(self, task_id, **event):
+                return {'event': dict(event, task_id=task_id), 'created': True}
+
+        store = Store()
+        with mock.patch.object(remote_test, '_fresh_pr_head', return_value=self.head), \
+                mock.patch.object(remote_test,
+                                  '_pr_changed_test_modules_for_admission',
+                                  return_value=()):
+            result = remote_test.run_remote_test(
+                task['task_id'], executor_task='executor-1', sha=self.head,
+                ref='refs/pull/17/head', modules=('test_3662_not_admitted',),
+                pr=17, store=store, transport=transport)
+        self.assertEqual(result['result'], 'ADMISSION_DENIED')
+        self.assertEqual(result['code'], 'MODULE_NOT_ADMITTED')
+        self.assertEqual(sent, [])
 
 
 if __name__ == '__main__':
