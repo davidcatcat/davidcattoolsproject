@@ -453,3 +453,5 @@ def _run_hosted(store, task_id, task, *, executor_task, sha, ref, modules,
 
 
 _load_part('remote_test_part5.py')
+# #3560 slice S2 (R5): the local exact-head test backend.
+_load_part('remote_test_local.py')
