@@ -1953,7 +1953,7 @@ class BoardRequestHandler(monitor.StateRequestHandler):
         if route is None:
             return
         name = route[0]
-        if name in ("term-new", "term-rename", "term-close") and self.server.mode != "board":
+        if name in board_term.POST_OPS and self.server.mode != "board":
             board_term.post(self, name, self.server.term_state_dir)
         elif name == "notices-clear" and self.server.mode != "terminal" and self.server.clear_notices:
             # Same-origin only, like the terminal POST routes; the body is not read.
@@ -2005,8 +2005,6 @@ class BoardRequestHandler(monitor.StateRequestHandler):
                              send_body=send_body)
         elif name == "terminal":
             self._send_terminal_page(send_body)
-        elif name == "term-list" and send_body:
-            board_term.list_sessions(self, self.server.term_state_dir)
         elif name == "term-ws" and send_body:
             board_term.websocket(self, query, self.server.term_state_dir)
         elif name == "board":
