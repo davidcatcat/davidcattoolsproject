@@ -263,6 +263,21 @@ def classify_repair_packet_version(packet):
     return UNKNOWN
 
 
+def is_test_failure_repair_packet(packet):
+    """True when a repair packet is a test-failure packet (version 0 and comment id 0).
+
+    #2680: CI, completion-test and remote-test repair packets carry version 0
+    and verdict_comment_id 0. A non-dict packet, a bool value (False == 0),
+    or any other combination returns False.
+    """
+    if not isinstance(packet, dict):
+        return False
+    version = packet.get('version')
+    comment_id = packet.get('verdict_comment_id')
+    return (_is_int(version) and version == 0 and
+            _is_int(comment_id) and comment_id == 0)
+
+
 def classify_fail_count_outcome(value):
     """Return ``WORD_FAIL`` (counted), ``FAIL_COUNT_NOT_COUNTED`` or 'unknown'.
 
