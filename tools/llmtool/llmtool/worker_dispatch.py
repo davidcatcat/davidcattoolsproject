@@ -180,8 +180,8 @@ _GW_AGENT_OWNER_REF = (
 class WorkerDispatchDenied(LLMToolError):
     """A worker dispatch was denied or could not be durably audited."""
 
-    def __init__(self, code):
-        super().__init__('worker dispatch denied; details omitted')
+    def __init__(self, code, message='worker dispatch denied; details omitted'):
+        super().__init__(message)
         self.dispatch_code = code
 
 
@@ -833,6 +833,11 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
                        classifier(current, probe).start_failure)
     except Exception:
         valid_start = False
+    stored = current.get('start_failures', []) if type(current) is dict else None
+    if type(stored) is not list:
+        return False
+    archive_full = len(stored) >= MAX_START_RETRIES_PER_TASK
+    expected_changes = {'developer'} if archive_full else {'developer', 'start_failures'}
     if not (type(current) is dict and type(changes) is dict and
             type(old) is dict and type(new) is dict and
             type(expected) is dict and
@@ -840,7 +845,7 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
             'completion' in expected and
             expected['completion'] == current.get('completion') and
             valid_start and
-            set(changes) == {'developer', 'start_failures'} and
+            set(changes) == expected_changes and
             new.get('state') == 'DEVELOPER_PENDING' and
             all(field in new and new[field] is None for field in _START_RETRY_EMPTY_FIELDS) and
             _start_retry_same_identity(old, new, profile) and
@@ -852,9 +857,6 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
             assignment_id != old.get('assignment_id') and
             type(session_id) is str and session_id != old.get('session_id')):
         return False
-    stored = current.get('start_failures', [])
-    if type(stored) is not list:
-        return False
     for entry in stored:
         archived = entry.get('failed_developer') if type(entry) is dict else None
         if (type(archived) is not dict or
@@ -862,6 +864,8 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
                                   entry.get('retry_assignment_id')) or
                 session_id == archived.get('session_id')):
             return False
+    if archive_full:
+        return True
     proposed = changes['start_failures']
     if not (type(proposed) is list and len(proposed) == len(stored) + 1 and
             proposed[:-1] == stored):
@@ -965,9 +969,12 @@ def task_store_attempts(current, changes):
     # below).
     old_profile = old_developer.get('provider_profile')
     old_state = old_developer.get('state')
+    stored_failures = current.get('start_failures')
+    archive_full = (type(stored_failures) is list and
+                    len(stored_failures) >= MAX_START_RETRIES_PER_TASK)
     if (new_developer.get('state') == 'DEVELOPER_PENDING' and (
             (old_profile == 'claude' and old_state == 'BLOCKED') or
-            ('start_failures' in changes and (
+            (('start_failures' in changes or archive_full) and (
                 (old_profile == 'agy' and old_state == 'BLOCKED') or
                 (old_profile == 'gw-agent' and old_state == 'DEVELOPER_UNAVAILABLE'))))):
         worker = worker_key_for(old_profile)
@@ -1106,9 +1113,8 @@ def authorize_task_store_change(current, changes, expected=None, d6_unchanged=No
                 decision = PolicyDecision(worker_key, False,
                                           'WORKER_START_RETRY_PRECONDITION',
                                           decision.policy_sha256)
-            prior = sum(1 for item in audit if type(item) is dict and
-                        item.get('action') == 'START_RETRY' and
-                        item.get('decision') == 'ALLOWED')
+            prior = start_failure.count_true_start_retries(
+                current, limit=MAX_START_RETRIES_PER_TASK)
             if prior >= MAX_START_RETRIES_PER_TASK:
                 decision = PolicyDecision(worker_key, False, 'WORKER_START_RETRY_LIMIT',
                                           decision.policy_sha256)
