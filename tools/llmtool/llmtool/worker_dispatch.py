@@ -180,8 +180,10 @@ _GW_AGENT_OWNER_REF = (
 class WorkerDispatchDenied(LLMToolError):
     """A worker dispatch was denied or could not be durably audited."""
 
-    def __init__(self, code):
-        super().__init__('worker dispatch denied; details omitted')
+    def __init__(self, code, detail=None):
+        message = ('worker dispatch denied' + detail if detail
+                   else 'worker dispatch denied; details omitted')
+        super().__init__(message)
         self.dispatch_code = code
 
 

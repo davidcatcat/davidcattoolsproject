@@ -321,6 +321,23 @@ class AccountSideRetryStartTests(wired.TaskRetryStartTests):
         self.assertIn('the account did not answer', str(raised.exception))
         self.assertEqual(self.store.get(record['task_id']), before)
 
+    def test_a_paused_policy_refusal_says_the_account_did_not_answer(self):
+        # #3662 F1: an account-side retry refused by dispatch policy (here the
+        # stored empty status failure under PAUSED) still says the account did
+        # not answer, and writes nothing.
+        record = self.started_task()
+        status_failed = self.status_failure(record['developer'])
+        self.store.force(record['task_id'], developer=status_failed)
+        before = self.store.get(record['task_id'])
+        paused = worker_dispatch.PolicyDecision(
+            'claude-developer', False, 'OWNER_PAUSED', wired._sha256('paused policy'))
+        with patch.object(worker_dispatch, 'evaluate', return_value=paused), \
+                self.assertRaises(worker_dispatch.WorkerDispatchDenied) as raised:
+            self.retry(record['task_id'])
+        self.assertEqual(raised.exception.dispatch_code, 'OWNER_PAUSED')
+        self.assertIn('the account did not answer', str(raised.exception))
+        self.assertEqual(self.store.get(record['task_id']), before)
+
 
 def load_tests(loader, tests, pattern):
     # Run only this module's own tests, not the inherited TaskRetryStartTests.

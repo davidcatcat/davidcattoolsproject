@@ -12810,7 +12810,11 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
                 f'{refusal}: gw-agent dispatch is held; no Task or D6 write was made')
     decision = worker_dispatch.evaluate(worker, owner_ref, policy_task)
     if not decision.allowed:
-        raise worker_dispatch.WorkerDispatchDenied(decision.reason_code)
+        # #3662: an account-side retry still says the account did not answer,
+        # as the quota gate and the start-limit refusal already do.
+        detail = ('; the account did not answer'
+                  if start_failure.account_side_failure(failed) else None)
+        raise worker_dispatch.WorkerDispatchDenied(decision.reason_code, detail)
     code, quota_basis = _quota_gate(
         store, provider, owner_assignment_ref=owner_ref,
         policy_task_id=policy_task)
