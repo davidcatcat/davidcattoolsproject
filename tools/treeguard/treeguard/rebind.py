@@ -35,9 +35,13 @@ Decision rules
   own reason (``REBIND_DEVICE_UNCHANGED``) and no new identity is
   returned.
 * A missing fact, or a fact of the wrong type, on either side is a
-  refusal with its own reason, never a pass.
+  refusal with its own reason, never a pass.  A malformed fact never
+  hides the reasons of the other facts: a mismatch (or an unchanged
+  device) between two well-formed facts is still reported, and the result
+  stays a refusal, while another fact is missing or wrongly typed.
 * Non-mapping arguments are refused (``RECORDED_NOT_MAPPING`` /
-  ``OBSERVED_NOT_MAPPING``).
+  ``OBSERVED_NOT_MAPPING``); no per-fact reason is collectable for them.
+  Any ``collections.abc.Mapping`` is accepted, not only ``dict``.
 
 Documented reason order (``REBIND_REASON_ORDER``)
 -------------------------------------------------
@@ -63,6 +67,7 @@ environment; it depends only on the Python standard library and on no
 other TreeGuard module.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
@@ -146,40 +151,59 @@ def decide_rebind(recorded: Any, observed: Any) -> RebindDecision:
     See the module docstring for the argument shapes and the decision
     rules.  Returns a :class:`RebindDecision`; never raises for valid
     call shapes and never has side effects.
+
+    Every applicable refusal reason is returned together, always in the
+    documented ``REBIND_REASON_ORDER``: mismatch reasons first (facts in
+    ``REBIND_FACTS`` order, ``REBIND_DEVICE_UNCHANGED`` at the device
+    position), then the missing recorded facts, the wrong-type recorded
+    facts, the missing observed facts and the wrong-type observed facts
+    (each in ``REBIND_FACTS`` order).  A malformed fact never hides the
+    reasons of other facts, and the decision remains a refusal while
+    any reason is present.  For non-mapping arguments only the mapping
+    reasons are collectable.
     """
+    recorded_map = isinstance(recorded, Mapping)
+    observed_map = isinstance(observed, Mapping)
     reasons = []
-    if not isinstance(recorded, dict):
+    if not recorded_map:
         reasons.append('RECORDED_NOT_MAPPING')
-    if not isinstance(observed, dict):
+    if not observed_map:
         reasons.append('OBSERVED_NOT_MAPPING')
-    if not reasons:
-        for fact in REBIND_FACTS:
-            expected = REBIND_FACT_TYPES[fact]
-            key = fact.upper()
-            if fact not in recorded:
-                reasons.append('REBIND_RECORDED_MISSING_' + key)
-            elif not _fact_ok(recorded[fact], expected):
-                reasons.append('REBIND_RECORDED_WRONG_TYPE_' + key)
-            if fact not in observed:
-                reasons.append('REBIND_OBSERVED_MISSING_' + key)
-            elif not _fact_ok(observed[fact], expected):
-                reasons.append('REBIND_OBSERVED_WRONG_TYPE_' + key)
     if reasons:
-        # A missing or wrong-type fact is a refusal, never a pass: the
-        # comparison below never runs in this case.
+        # The facts of a non-mapping argument cannot be enumerated.
         return RebindDecision(False, tuple(reasons), None, None)
 
-    # Only well-formed identities reach this point.
-    reasons = []
-    if recorded['device'] == observed['device']:
-        # An equal device value is not a rebind.
-        reasons.append('REBIND_DEVICE_UNCHANGED')
+    # Mismatch reasons (documented positions 2-8), facts in
+    # REBIND_FACTS order: they apply to every fact that is present and
+    # well typed on both sides, even when another fact is malformed.
     for fact in REBIND_FACTS:
-        if fact == 'device':
+        if not _fact_ok(recorded.get(fact), REBIND_FACT_TYPES[fact]) or \
+                not _fact_ok(observed.get(fact), REBIND_FACT_TYPES[fact]):
             continue
-        if recorded[fact] != observed[fact]:
+        if fact == 'device':
+            if recorded[fact] == observed[fact]:
+                reasons.append('REBIND_DEVICE_UNCHANGED')
+        elif recorded[fact] != observed[fact]:
             reasons.append('REBIND_' + fact.upper() + '_MISMATCH')
+
+    # Malformed-fact reasons (documented positions 9-36) in the
+    # documented group order, each group in REBIND_FACTS order.
+    for fact in REBIND_FACTS:
+        if fact not in recorded:
+            reasons.append('REBIND_RECORDED_MISSING_' + fact.upper())
+    for fact in REBIND_FACTS:
+        if fact in recorded and \
+                not _fact_ok(recorded[fact], REBIND_FACT_TYPES[fact]):
+            reasons.append('REBIND_RECORDED_WRONG_TYPE_' + fact.upper())
+    for fact in REBIND_FACTS:
+        if fact not in observed:
+            reasons.append('REBIND_OBSERVED_MISSING_' + fact.upper())
+    for fact in REBIND_FACTS:
+        if fact in observed and \
+                not _fact_ok(observed[fact], REBIND_FACT_TYPES[fact]):
+            reasons.append('REBIND_OBSERVED_WRONG_TYPE_' + fact.upper())
     if reasons:
+        # A malformed or mismatched fact is a refusal, never a pass.
         return RebindDecision(False, tuple(reasons), None, None)
 
     new_identity = {fact: observed[fact] for fact in REBIND_FACTS}
