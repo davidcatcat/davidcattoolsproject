@@ -1695,6 +1695,12 @@ def _known_review_unknown_reason(value):
     return type(value) is str and value in UNKNOWN_CLAIM_REASONS
 
 
+def _known_arbiter_session_status(value):
+    """Return whether ``value`` is one fixed arbiter UNKNOWN session status."""
+    from .review_dispatch import ARBITER_UNKNOWN_SESSION_STATUSES
+    return type(value) is str and value in ARBITER_UNKNOWN_SESSION_STATUSES
+
+
 _REVIEW_EXIT_FACT_KEYS = frozenset(('exit_code', 'session_seen', 'elapsed_seconds'))
 
 
@@ -3105,6 +3111,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                     set(item) - frozenset(('failure_reason', 'binding_mismatch_keys',
                                            'rules_sha256', 'bind_failure_reason',
                                            'unknown_reason', 'exit_facts',
+                                           'session_status',
                                            'review_kind', 'purpose', 'dispute',
                                            'reviewer', 'launch_refusal',
                                            'usage', 'usage_unknown',
@@ -3137,6 +3144,12 @@ def _validate(record, *, strict=True, repository_pattern=None):
                       item.get('state') != 'UNKNOWN' or
                       'failure_reason' in item or
                       'bind_failure_reason' in item)) or
+                    # #3614: only an UNKNOWN dispute_ruling claim with no native_session_id.
+                    ('session_status' in item and
+                     (not _known_arbiter_session_status(item['session_status']) or
+                      item.get('purpose') != 'dispute_ruling' or
+                      item.get('state') != 'UNKNOWN' or
+                      item.get('native_session_id') is not None)) or
                     ('binding_mismatch_keys' in item and
                      not _valid_binding_mismatch_keys(item)) or
                     # #3253: only an UNKNOWN claim that carries an unknown_reason.

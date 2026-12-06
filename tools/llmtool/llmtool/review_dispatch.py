@@ -79,6 +79,9 @@ REVIEW_FAILURE_REASONS = _D6_CREATE_FAILURE_REASONS | frozenset((
 UNKNOWN_CLAIM_REASONS = frozenset((
     'LOGIN_REFUSED', 'QUOTA_OR_USAGE_LIMIT', 'REVIEWER_NOT_STARTED',
     'CAUSE_NOT_ESTABLISHED'))
+# #3614: closed-list session status on an UNKNOWN dispute_ruling claim when no
+# arbiter session id was observed before the failure.
+ARBITER_UNKNOWN_SESSION_STATUSES = frozenset(('NOT_STARTED', 'UNOBSERVED'))
 # #3253: the bound on the stored elapsed seconds of an abnormal Reviewer exit.
 EXIT_FACTS_MAX_SECONDS = 604800
 _PRE_START_DISPATCH_CODES = frozenset((
@@ -146,7 +149,7 @@ def _refuse(code, message='Reviewer dispatch refused; details omitted', *, reaso
             claim_reason=None, mismatch_keys=None, excerpt=None,
             reply_diagnostic=None, reply_diagnostic_label=None,
             stream_diagnostic=None, bind_reason=None, binding_diagnostic=None,
-            exit_facts=None):
+            exit_facts=None, native_session_id=None):
     error = LLMToolError(message)
     error.review_dispatch_code = code
     if exit_facts is not None:
@@ -158,6 +161,8 @@ def _refuse(code, message='Reviewer dispatch refused; details omitted', *, reaso
         error.review_bind_failure_reason = bind_reason
     if claim_reason is not None:
         error.review_claim_reason = claim_reason
+    if native_session_id is not None:
+        error.native_session_id = native_session_id
     if mismatch_keys is not None:
         # Fixed JSON key names only; never a returned or expected value.
         error.review_binding_mismatch_keys = tuple(mismatch_keys)
@@ -1426,6 +1431,24 @@ def _nonzero_exit_claim_reason(stdout, stderr, *, returncode=None, session_seen=
     return 'CAUSE_NOT_ESTABLISHED'
 
 
+def _codex_thread_id(raw):
+    """Return the valid thread_id from a Codex JSONL thread.started event, or None."""
+    if type(raw) is not bytes:
+        return None
+    for line in raw[:_CODEX_REVIEW_STREAM_CEILING].split(b'\n'):
+        if b'thread.started' not in line:
+            continue
+        try:
+            event = json.loads(line.decode('utf-8'))
+        except (UnicodeError, ValueError, RecursionError):
+            continue
+        if type(event) is dict and event.get('type') == 'thread.started':
+            tid = event.get('thread_id')
+            if type(tid) is str and re.fullmatch(r'[0-9a-fA-F-]{16,64}', tid) is not None:
+                return tid
+    return None
+
+
 def _codex_session_seen(raw):
     """True when a bounded read of Codex JSONL shows a thread.started event with a thread id.
 
@@ -1488,6 +1511,18 @@ def _unknown_claim_reason(exc, *, reviewer_started):
     return 'CAUSE_NOT_ESTABLISHED'
 
 
+def _arbiter_unknown_session_status(exc, *, reviewer_started):
+    """Return the closed-list session_status when an UNKNOWN arbiter claim has no session id."""
+    if (not reviewer_started or
+            getattr(exc, 'launch_refusal', None) is not None or
+            isinstance(exc, OSError) or
+            getattr(exc, 'review_dispatch_code', None) in _PRE_START_DISPATCH_CODES or
+            getattr(exc, 'review_failure_reason', None) == 'SESSION_NOT_STARTED' or
+            getattr(exc, 'review_claim_reason', None) == 'REVIEWER_NOT_STARTED'):
+        return 'NOT_STARTED'
+    return 'UNOBSERVED'
+
+
 def _codex_stream_usage(raw):
     """Return (usage, usage_unknown_reason) parsed from a Codex exec JSONL stream."""
     from . import high_debug, task_store
@@ -1517,7 +1552,7 @@ def _codex_stream_usage(raw):
 def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
                     model=None, effort=_CODEX_REVIEW_EFFORT,
                     config_dir=None, parser=_parse_codex_review,
-                    usage_out=None):
+                    usage_out=None, session_out=None):
     model = _review_model('codex-reviewer', model)
     try:
         timeout = developer_routes.role_timeout('codex-reviewer')
@@ -1541,7 +1576,10 @@ def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
             env=env,
             check=False,
             timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        tid = _codex_thread_id(exc.stdout)
+        if tid is not None and session_out is not None:
+            session_out['thread_id'] = tid
         _refuse('REVIEWER_TIMEOUT')
     except OSError:
         _refuse('REVIEWER_RUNTIME_UNAVAILABLE')
@@ -1551,6 +1589,10 @@ def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
             usage_out['usage'] = usage
         else:
             usage_out['usage_unknown'] = {'reason': reason}
+    if session_out is not None:
+        tid = _codex_thread_id(result.stdout)
+        if tid is not None:
+            session_out['thread_id'] = tid
     if result.returncode:
         # #1946 (as #1938): fixed words only; stderr text never reaches the message.
         session_seen = _codex_session_seen(result.stdout)
@@ -1841,7 +1883,8 @@ def _claude_launch_quota_refusal(stdout, stderr):
 
 
 def _dispatch(*, task_id, prompt, repo_root, env, model,
-              authorization_task_id=None, owner_assignment_ref=None):
+              authorization_task_id=None, owner_assignment_ref=None,
+              session_out=None):
     # #1502 WP-E R1: the admitted model is passed explicitly; the bridge checks it again.
     model = _admit_review_model('claude-reviewer', model)
     try:
@@ -1900,6 +1943,8 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
         error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
         session_id = receipt.get('actual_session_id') if type(receipt) is dict else None
         has_session = type(session_id) is str and bool(session_id)
+        if has_session and session_out is not None:
+            session_out['session_id'] = session_id
         receipt_reason = receipt.get('reason') if type(receipt) is dict else None
         if receipt_reason in ('QUOTA_OR_USAGE_LIMIT', 'LOGIN_REFUSED'):
             error.review_claim_reason = receipt_reason
@@ -3454,10 +3499,12 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
     except Exception:
         _refuse('REVIEW_DISPATCH_CLAIM_UNAVAILABLE')
 
+    arbiter_session = {}
     create = create_d6 or _create_d6
     send = dispatch_session or functools.partial(
         _dispatch, model=claude_model, authorization_task_id=task_id,
-        owner_assignment_ref=(task.get("developer") or {}).get("owner_assignment_ref"))
+        owner_assignment_ref=(task.get("developer") or {}).get("owner_assignment_ref"),
+        session_out=arbiter_session)
     bind = bind_session or _bind_d6
     session_id = None
     reviewer_started = False
@@ -3526,16 +3573,24 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
         codex_usage = {}
         if selected == 'codex-reviewer':
             def ruling_parser(raw, *, task_id, run_id, contract_digest, head, version=1):
-                return dispute_arbiter.parse_codex_ruling(
-                    raw, task_id=task_id, run_id=run_id,
-                    contract_digest=contract_digest, head=head,
-                    finding_id=finding_id, pr=pr_number, review_version=review_version)
+                try:
+                    return dispute_arbiter.parse_codex_ruling(
+                        raw, task_id=task_id, run_id=run_id,
+                        contract_digest=contract_digest, head=head,
+                        finding_id=finding_id, pr=pr_number, review_version=review_version)
+                except LLMToolError as exc:
+                    tid = _codex_thread_id(raw)
+                    if tid is not None and getattr(exc, 'native_session_id', None) is None:
+                        exc.native_session_id = tid
+                    raise
 
+            reviewer_started = True
             if codex_runner is None:
                 codex_result = _dispatch_codex(
                     reviewer_root=reg.root, prompt=prompt, task=task,
                     head=head, version=version, model=codex_model, effort=codex_effort,
-                    config_dir=config_dir, parser=ruling_parser, usage_out=codex_usage)
+                    config_dir=config_dir, parser=ruling_parser, usage_out=codex_usage,
+                    session_out=arbiter_session)
             else:
                 codex_result = codex_runner(
                     reviewer_root=reg.root, prompt=prompt, task=task,
@@ -3703,16 +3758,31 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
             ), None)
             if claim_idx is not None and fresh_entry_idx is not None:
                 unknown = dict(fresh_claims[claim_idx], state='UNKNOWN', updated_at=_now())
+                if not (type(session_id) is str and session_id):
+                    session_id = None
+                exc_session_id = getattr(exc, 'native_session_id', None)
+                if session_id is None and type(exc_session_id) is str and exc_session_id:
+                    session_id = exc_session_id
+                if session_id is None:
+                    out_session_id = arbiter_session.get('thread_id') or arbiter_session.get('session_id')
+                    if type(out_session_id) is str and out_session_id:
+                        session_id = out_session_id
                 if session_id is not None:
                     unknown['native_session_id'] = session_id
+                else:
+                    unknown['session_status'] = _arbiter_unknown_session_status(
+                        exc, reviewer_started=reviewer_started)
                 if getattr(exc, 'launch_refusal', None) is not None:
                     unknown['launch_refusal'] = exc.launch_refusal
                 reason = getattr(exc, 'review_failure_reason', None)
+                bind_reason = _bind_failure_reason(exc)
                 if reason in REVIEW_FAILURE_REASONS:
                     unknown['failure_reason'] = reason
-                bind_reason = _bind_failure_reason(exc)
-                if bind_reason is not None:
+                elif bind_reason is not None:
                     unknown['bind_failure_reason'] = bind_reason
+                else:
+                    unknown['unknown_reason'] = _unknown_claim_reason(
+                        exc, reviewer_started=reviewer_started)
                 mismatch = getattr(exc, 'review_binding_mismatch_keys', None)
                 if reason == 'VERDICT_BINDING_MISMATCH' and type(mismatch) is tuple:
                     keys = [key for key in ('task_id', 'run_id', 'head') if key in mismatch]
