@@ -12440,6 +12440,12 @@ def run_task_delegate_checked(args, *, store=None):
     except pm_caller.PMCallerRefused as exc:
         _print(pm_caller.refusal(args.task_id, exc.code), None)
         return 1
+    # Owner rule 2026-12-07: a high machine load holds new dispatches. Only this
+    # CLI entry asks, so repairs (which call run_task_delegate) are not held.
+    from . import load_hold
+    held = load_hold.refusal(store)
+    if held is not None:
+        raise LLMToolError(held)
     args = _auto_direct_replacement(args, store)
     # #2367: a gw-agent hold refuses admission before the quota/Task checks.
     if getattr(args, 'provider', None) == 'gw-agent':
