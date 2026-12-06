@@ -108,6 +108,14 @@ NEVER_START_FAILURE_CODES = frozenset((
 STATUS_FAILURE_CODE = 'CLAUDE_STATUS_FAILED'
 STATUS_FAILURE_MAX_TURNS = 1
 
+# #3662: the store's existing start_failures ceiling (task_store.MAX_START_FAILURES).
+# The store module is read only here, so the retry paths share this value.
+START_FAILURE_ARCHIVE_MAX = 2
+# #3662: the audit reason of an ALLOWED retry of an account-side failure. It
+# keeps that retry out of the allowance even when the full archive could not
+# take its entry.
+ACCOUNT_SIDE_RETRY_REASON = 'ACCOUNT_SIDE_RETRY_ALLOWED'
+
 # #2367 P0-B: the quota stop each progress-recording route writes (AGY and
 # Claude; task_store gates 'progress' to these two profiles), and the exact
 # progress shape developer_routes.base records for it.
@@ -315,6 +323,137 @@ def quota_stop_no_change(developer):
         return native is None or native == session_id
     except Exception:
         return False
+
+
+def _quota_no_work(developer):
+    """The check 2-4 evidence of a no-change quota stop for its own route."""
+    profile = developer.get('provider_profile')
+    if (type(profile) is not str or
+            developer.get('backend_session_semantics') != 'CLI_REPORTED_SESSION_ID' or
+            QUOTA_STOP_CODES.get(profile) != developer.get('error_code') or
+            not quota_stop_no_change(developer)):
+        return False
+    if not (all(field in developer and developer[field] is None
+                for field in _EMPTY_RESULT_FIELDS) and
+            all(developer.get(field) is None
+                for field in ('no_changes_diagnosis', 'blocked_reason')) and
+            developer.get('changed_files') in (None, [])):
+        return False
+    execution = developer.get('execution')
+    return (type(execution) is dict and
+            execution.get('cleanup_status') == 'CONFIRMED')
+
+
+def _status_failure_no_work(developer):
+    """The check 2-4 evidence of a Claude status failure that did no work."""
+    evidence = developer.get('claude_failure_evidence')
+    turns = evidence.get('num_turns') if type(evidence) is dict else None
+    if (developer.get('provider_profile') != 'claude' or
+            developer.get('state') != 'BLOCKED' or
+            developer.get('backend_session_semantics') != 'CLI_REPORTED_SESSION_ID' or
+            developer.get('error_code') != STATUS_FAILURE_CODE or
+            type(evidence) is not dict or evidence.get('is_error') is not True or
+            type(turns) is not int or not 0 <= turns <= STATUS_FAILURE_MAX_TURNS):
+        return False
+    if not (all(field in developer and developer[field] is None
+                for field in _EMPTY_RESULT_FIELDS) and
+            not any(developer.get(field) is not None for field in _ABSENT_RESULT_FIELDS) and
+            developer.get('changed_files') in (None, [])):
+        return False
+    execution = developer.get('execution')
+    return (type(execution) is dict and execution.get('status') == 'BLOCKED' and
+            'native_session_id' in execution and
+            execution['native_session_id'] is None and
+            execution.get('cleanup_status') == 'CONFIRMED')
+
+
+def account_side_failure(developer):
+    """#3662: True only for the two account-side failures a retry does not count.
+
+    A stored Developer record alone proves it: either a no-change quota stop
+    (any route with a quota stop code, with the same complete progress evidence
+    task retry-start admits) or a Claude status failure that did no work (at
+    most one turn, no result, usage, progress or diagnosis, and a cleaned-up
+    process that opened no session). A true start failure, a malformed record
+    and every other failure are not account-side.
+    """
+    if type(developer) is not dict:
+        return False
+    try:
+        if (developer.get('provider_profile') == 'claude' and
+                developer.get('error_code') == STATUS_FAILURE_CODE):
+            return _status_failure_no_work(developer)
+        return _quota_no_work(developer)
+    except Exception:
+        return False
+
+
+def retry_allowance_count(record, limit):
+    """#3662: earlier start failures that count toward the per-Task allowance.
+
+    Only true start failures count. Archived account-side failures do not,
+    and an ALLOWED START_RETRY audit beyond the archive entries (a retry that
+    could not be appended at the store's ceiling) counts as a true start
+    failure, so the allowance never grows. An unreadable archive or audit
+    record, or any other doubt, returns ``limit`` (fail closed).
+    """
+    if type(limit) is not int or limit < 0:
+        return 0
+    try:
+        record = record if type(record) is dict else None
+        stored = record.get('start_failures', []) if record is not None else None
+        audit = record.get('dispatch_audit', []) if record is not None else None
+        if type(stored) is not list or type(audit) is not list:
+            return limit
+        true_failures = 0
+        archived = []
+        for entry in stored:
+            if type(entry) is not dict:
+                return limit
+            failed = entry.get('failed_developer')
+            retry_id = entry.get('retry_assignment_id')
+            if type(failed) is not dict or type(retry_id) is not str:
+                return limit
+            archived.append(retry_id)
+            if not account_side_failure(failed):
+                true_failures += 1
+        archived_ids = set(archived)
+        matched = set()
+        for item in audit:
+            if type(item) is not dict:
+                return limit
+            action, decision = item.get('action'), item.get('decision')
+            if type(action) is not str or decision not in ('ALLOWED', 'BLOCKED'):
+                return limit
+            if action != 'START_RETRY' or decision != 'ALLOWED':
+                continue
+            if item.get('reason_code') == ACCOUNT_SIDE_RETRY_REASON:
+                # #3662: the retry itself was of an account-side failure.
+                continue
+            assignment_id = item.get('assignment_id')
+            if type(assignment_id) is str and assignment_id in archived_ids:
+                matched.add(assignment_id)
+                continue
+            if 'assignment_id' in item and not (
+                    assignment_id is None or type(assignment_id) is str):
+                return limit
+            if type(assignment_id) is str and assignment_id:
+                # A retry admitted when the archive was already full could not
+                # append its entry. Such an audit-only retry counts as a true
+                # start failure, so the allowance never grows.
+                true_failures += 1
+                continue
+            # A legacy audit entry without its own binding is paired with the
+            # earliest archive entry no bound audit has matched.
+            fallback = next((retry_id for retry_id in archived
+                             if retry_id not in matched), None)
+            if fallback is None:
+                true_failures += 1
+            else:
+                matched.add(fallback)
+        return limit if true_failures >= limit else true_failures
+    except Exception:
+        return limit
 
 
 def _quota_retry_checks(record):
