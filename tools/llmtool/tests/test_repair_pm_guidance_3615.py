@@ -399,6 +399,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             claim,
             task_id=task_id,
             pm_assignment={
+                'schema_version': 1,
                 'route': route_name,
                 'risk': 'LOW',
                 'goal': 'Repair finding F1.',
