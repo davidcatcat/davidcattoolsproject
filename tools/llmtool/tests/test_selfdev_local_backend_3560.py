@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from types import SimpleNamespace
@@ -580,6 +581,7 @@ class TemporaryRepositoryTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix='llmtool-local-backend-test-')
         self.addCleanup(self._tmp.cleanup)
         base = Path(os.path.realpath(self._tmp.name))
+        self.base = base
         self.repo = base / 'repo'
         self.temp_parent = base / 'temp-parent'
         self.git_home = base / 'git-home'
@@ -619,12 +621,12 @@ class TemporaryRepositoryTests(unittest.TestCase):
         self._git('commit', '--quiet', '-m', 'sample')
         return self._git('rev-parse', 'HEAD').strip()
 
-    def _run_local(self, commit):
+    def _run_local(self, commit, timeouts=(120, 300)):
         record = _base_record()
         store = _FakeStore(record)
         check = functools.partial(slc.run_selfdev_local_check,
                                   temp_parent=str(self.temp_parent))
-        with patch.object(remote_test, '_local_test_timeouts', return_value=(120, 300)), \
+        with patch.object(remote_test, '_local_test_timeouts', return_value=timeouts), \
              patch.object(remote_test, 'record_remote_test_event', return_value={}), \
              patch.object(remote_test, 'record_remote_test_outcome_event',
                           return_value={'event_id': 'e' * 32}):
@@ -687,6 +689,64 @@ class TemporaryRepositoryTests(unittest.TestCase):
         self.assertEqual(receipt['failures'], ['test_local_sample'])
         self.assertGreater(receipt['log_bytes'], 100000)
         self.assertLessEqual(receipt['log_bytes'], 100000 + 65536)
+        self.assertEqual(os.listdir(self.temp_parent), [])
+
+    # Review F1 (#3560 repair 2): every process the module started is stopped
+    # with the module. Each sample module starts a long-running child (stdio
+    # detached, so it does not hold the driver's pipe open), writes the child's
+    # process id to a file outside the check's temporary tree, and then times
+    # out, overflows the output bound or passes.
+
+    def _child_module(self, after):
+        pid_file = self.base / 'child.pid'
+        body = (
+            'sp = __import__("subprocess"); '
+            'child = sp.Popen([__import__("sys").executable, "-I", "-c", '
+            '"import time; time.sleep(120)"], stdin=sp.DEVNULL, '
+            'stdout=sp.DEVNULL, stderr=sp.DEVNULL); '
+            f'open({str(pid_file)!r}, "w").write(str(child.pid)); ' + after)
+        return self._commit_module(body), pid_file
+
+    def _assert_child_stopped(self, pid_file):
+        pid = int(pid_file.read_text(encoding='utf-8'))
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            if time.monotonic() > deadline:
+                self.fail('the child process %d started by the module is still running' % pid)
+            time.sleep(0.05)
+
+    def test_module_timeout_stops_the_child_the_module_started(self):
+        commit, pid_file = self._child_module('__import__("time").sleep(60)')
+        store, reply = self._run_local(commit, timeouts=(5, 60))
+        self.assertEqual(reply.get('result'), 'TIMEOUT', reply)
+        receipt = store.record['remote_test_receipts'][-1]
+        self.assertEqual((receipt['result'], receipt['exit_code']), ('TIMEOUT', 124))
+        self._assert_child_stopped(pid_file)
+        self.assertEqual(os.listdir(self.temp_parent), [])
+
+    def test_output_overflow_stops_the_child_the_module_started(self):
+        driver = remote_test._LOCAL_DRIVER.replace('OUT=16000000', 'OUT=100000')
+        self.assertNotEqual(driver, remote_test._LOCAL_DRIVER)
+        commit, pid_file = self._child_module(
+            '__import__("sys").stdout.write("z\\n" * 500000); '
+            '__import__("sys").stdout.flush(); __import__("time").sleep(60)')
+        with patch.object(remote_test, '_LOCAL_DRIVER', driver):
+            store, reply = self._run_local(commit, timeouts=(30, 60))
+        self.assertEqual(reply.get('result'), 'FAIL', reply)
+        receipt = store.record['remote_test_receipts'][-1]
+        self.assertEqual(receipt['failures'], ['test_local_sample'])
+        self._assert_child_stopped(pid_file)
+        self.assertEqual(os.listdir(self.temp_parent), [])
+
+    def test_passing_module_still_passes_and_its_leftover_child_is_stopped(self):
+        commit, pid_file = self._child_module('self.assertTrue(True)')
+        store, reply = self._run_local(commit)
+        self.assertEqual(reply.get('result'), 'PASS', reply)
+        self._assert_child_stopped(pid_file)
         self.assertEqual(os.listdir(self.temp_parent), [])
 
     def test_dirty_tree_is_refused_before_anything_runs(self):

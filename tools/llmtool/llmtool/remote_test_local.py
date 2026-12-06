@@ -68,11 +68,23 @@ _LOCAL_DIGEST_DOMAIN = b'llmtool selfdev local exact-head test v1\0'
 # candidate. A line longer than LINE bytes is dropped whole and is never a
 # final line or a Ran line; LINE is the receipt's 512-character limit for a
 # final line, so a kept final line always fits the receipt. The module timeout
-# still bounds the run: at the deadline the module process is killed and the
-# module is a TIMEOUT. The whole run's output is also bounded by OUT bytes,
+# still bounds the run: at the deadline the module's process group is killed
+# and the module is a TIMEOUT. The whole run's output is also bounded by OUT bytes,
 # below the receipt's 20 MB log_bytes limit: a module whose output passes it
 # is killed and is a failure, so the run still ends in a valid FAIL receipt.
-_LOCAL_DRIVER = r'''import hashlib,json,os,re,selectors,subprocess,sys,time
+#
+# Review F1 (#3560 repair 2): a module's whole process group is stopped, not
+# only its unittest process. For each module the driver first starts an anchor
+# process (ANCHOR) as the leader of a new process group and starts the module
+# in that group, so every child the module starts is in it too. When the module
+# ends, times out or passes the output bound, the driver kills the whole group
+# (the anchor, the module and every child left in it) while the anchor is still
+# unreaped, so the group id can never name another process. If the driver is
+# itself killed (part A's whole-check timeout kills only the driver's own
+# group), the anchor reads end of file on its stdin and kills the group itself.
+# A child that leaves the group on purpose (its own session or group) is out of
+# reach of this cleanup.
+_LOCAL_DRIVER = r'''import hashlib,json,os,re,selectors,signal,subprocess,sys,time
 M=re.compile(r"test_[a-z0-9_]{1,80}\Z")
 CHUNK=65536; LINE=512; OUT=16000000
 if len(sys.argv)<3 or not re.fullmatch(r"[1-9][0-9]{0,8}",sys.argv[1]) or any(not M.fullmatch(x) for x in sys.argv[2:]): sys.exit(40)
@@ -86,6 +98,10 @@ INNER=("import os,sys,unittest\n"
        "import llmtool\n"
        "if os.path.dirname(os.path.realpath(llmtool.__file__))!=os.path.realpath(os.path.join(root,'llmtool')): sys.exit(77)\n"
        "unittest.main(module=None,argv=['unittest','discover','-s','tests','-p',sys.argv[2]+'.py'])\n")
+ANCHOR=("import os\n"
+        "try: os.read(0,1)\n"
+        "except OSError: pass\n"
+        "os.killpg(os.getpgrp(),9)\n")
 def is_final(line):
     return bool(line.endswith("OK") or line.startswith("FAILED (") or
                 re.fullmatch(r"OK(?: \((?:skipped=\d+|expected failures=\d+)(?:, (?:skipped=\d+|expected failures=\d+))*\))?", line) or
@@ -105,28 +121,41 @@ def feed(facts,data):
         if facts["long"]: facts["long"]=False
         else: scan(facts,part)
     if len(facts["buf"])>LINE: facts["buf"]=b""; facts["long"]=True
+def group(pgid):
+    if sys.version_info>=(3,11): return {"process_group":pgid}
+    return {"preexec_fn":lambda:os.setpgid(0,pgid)}
+def kill_group(pgid):
+    try: os.killpg(pgid,signal.SIGKILL)
+    except OSError: pass
 def run_module(mod,budget):
     facts={"buf":b"","long":False,"ran":0,"final":"NO_FINAL","bytes":0,"over":False}
-    deadline=time.monotonic()+ml; timed_out=False
-    proc=subprocess.Popen([sys.executable,"-I","-c",INNER,root,mod],cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
-    fd=proc.stdout.fileno(); sel=selectors.DefaultSelector(); sel.register(fd,selectors.EVENT_READ)
+    deadline=time.monotonic()+ml; timed_out=False; proc=None
+    anchor=subprocess.Popen([sys.executable,"-I","-c",ANCHOR],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,**group(0))
     try:
-        while True:
-            left=deadline-time.monotonic()
-            if left<=0: timed_out=True; break
-            if not sel.select(left): continue
-            data=os.read(fd,CHUNK)
-            if not data: break
-            log.update(data); facts["bytes"]+=len(data); feed(facts,data)
-            if facts["bytes"]>budget: facts["over"]=True; break
-        if not timed_out and not facts["over"]:
-            try: proc.wait(timeout=max(deadline-time.monotonic(),0.001))
-            except subprocess.TimeoutExpired: timed_out=True
+        try: proc=subprocess.Popen([sys.executable,"-I","-c",INNER,root,mod],cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,**group(anchor.pid))
+        except (OSError,subprocess.SubprocessError): proc=None
+        if proc is not None:
+            fd=proc.stdout.fileno(); sel=selectors.DefaultSelector(); sel.register(fd,selectors.EVENT_READ)
+            try:
+                while True:
+                    left=deadline-time.monotonic()
+                    if left<=0: timed_out=True; break
+                    if not sel.select(left): continue
+                    data=os.read(fd,CHUNK)
+                    if not data: break
+                    log.update(data); facts["bytes"]+=len(data); feed(facts,data)
+                    if facts["bytes"]>budget: facts["over"]=True; break
+                if not timed_out and not facts["over"]:
+                    try: proc.wait(timeout=max(deadline-time.monotonic(),0.001))
+                    except subprocess.TimeoutExpired: timed_out=True
+            finally:
+                sel.close()
     finally:
-        sel.close()
-        if proc.poll() is None:
-            proc.kill(); proc.wait()
-        proc.stdout.close()
+        kill_group(anchor.pid)
+        anchor.stdin.close(); anchor.wait()
+        if proc is not None:
+            proc.wait(); proc.stdout.close()
+    if proc is None: return facts,1,False
     if not facts["long"] and facts["buf"]: scan(facts,facts["buf"])
     return facts,(124 if timed_out else proc.returncode),timed_out
 def module_result(mod,ran,final):
