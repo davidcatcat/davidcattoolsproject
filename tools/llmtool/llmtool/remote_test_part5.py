@@ -1,7 +1,8 @@
-from . import test_profile
+from . import pinned_tests, read_scope_advice, test_profile
 
 # #2793: fixed code for an unusable TestProfile.
 TEST_PROFILE_INVALID = 'TEST_PROFILE_INVALID'
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _remote_test_profile():
@@ -77,14 +78,30 @@ def _darwin_candidates(profile, task, required, extras):
     return required - elsewhere
 
 
+def _pinned_test_modules_for_admission(base, head, *, profile, changed_paths=None, root=None):
+    """#3662: test modules at head pinning definitions changed since base."""
+    if (type(base) is not str or _SHA.fullmatch(base) is None or
+            type(head) is not str or _SHA.fullmatch(head) is None):
+        return pinned_tests.PinnedTestsResult(
+            modules=(), complete=False, code=pinned_tests.PINNED_TESTS_INCOMPLETE)
+    deadline = time.monotonic() + read_scope_advice.PRECISE_SEARCH_MAX_SECONDS
+    reader = pinned_tests.GitRepoReader(
+        _REPO_ROOT if root is None else root, deadline=deadline)
+    return pinned_tests.find_pinned_tests(
+        reader, base, head, profile=profile,
+        changed_paths=changed_paths, deadline=deadline)
+
+
 def _pr_changed_test_modules_for_admission(number, head):
-    """PR added or changed test modules when exact-head data is readable, else ().
+    """PR added or changed test modules (and #3662 pinned tests) when readable, else ().
 
     #2491: remote-test admission only widens with this set. A missing or
     unreadable PR file list is never an admission refusal; the declared modules
     are used instead, while the pre-review EC2 gate fails closed.
     #2793: only a module with a present path that the ordered TestProfile
     classifies as unittest widens admission.
+    #3662: also admits unittest modules present at head that reference changed
+    definitions between base and head.
     """
     profile = _remote_test_profile()
     if profile is None:
@@ -109,4 +126,22 @@ def _pr_changed_test_modules_for_admission(number, head):
                     for item in listed if item.get('status') != 'removed'}
     except Exception:
         return ()
-    return tuple(module for module in modules if module in runnable)
+    admitted = {module for module in modules if module in runnable}
+    if type(snapshot) is dict:
+        base_info = snapshot.get('base')
+        base_sha = base_info.get('sha') if type(base_info) is dict else None
+        if type(base_sha) is str and _SHA.fullmatch(base_sha) is not None:
+            changed_paths = [
+                item['filename'] for item in listed
+                if type(item) is dict and type(item.get('filename')) is str
+            ]
+            try:
+                pinned = _pinned_test_modules_for_admission(
+                    base_sha, head, profile=profile, changed_paths=changed_paths)
+                admitted.update(
+                    module for module in pinned.modules
+                    if type(module) is str and _MODULE.fullmatch(module) is not None
+                )
+            except Exception:
+                pass
+    return tuple(sorted(admitted))
