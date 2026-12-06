@@ -14,6 +14,8 @@ the files, and the choice depends on the stored Task alone.
 """
 
 import copy
+import os
+import tempfile
 import unittest
 
 from llmtool import repair_policy, task_advance
@@ -243,6 +245,164 @@ class OutsideReadHelperTests(unittest.TestCase):
         code = task_advance._same_failure_code
         self.assertEqual(code({'outside_read_files': [w.SAME_PATH]}), READ_STOP)
         self.assertEqual(code({'failing_modules': [w.SAME_MODULE]}), WRITE_STOP)
+
+
+class BareNameInOtherTestDirectoryTests(unittest.TestCase):
+    """A bare failing module name is matched to the Task's own listed files.
+
+    The failure log names the module by bare name only. A Task whose test file
+    lives outside the two fixed test directories (here tools/treeguard/tests)
+    has that file judged as the module's file, so neither stop fires on its own
+    write file, and no stop names a fixed-directory path the D6 does not hold.
+    """
+
+    MODULE = 'test_scope_gate_sample'
+    TREEGUARD_PATH = f'tools/treeguard/tests/{MODULE}.py'
+    OTHER_DIR_PATH = f'tools/other/tests/{MODULE}.py'
+    LLMTOOL_PATH = f'tools/llmtool/tests/{MODULE}.py'
+    SCRIPTS_PATH = f'scripts/{MODULE}.py'
+    SOURCE_PATH = 'tools/llmtool/llmtool/repair_policy.py'
+    HEAD = 'a' * 40
+    PREV_HEAD = 'b' * 40
+    ANSWERED = 'c' * 64
+    PR = 7
+
+    def _record(self, write_paths, read_paths):
+        return {'developer': {'write_paths': list(write_paths),
+                              'read_paths': list(read_paths)}}
+
+    def _related(self):
+        return {'repair_claims': [{
+            'pr': self.PR, 'state': 'DISPATCHED', 'comment_id': None,
+            'family': 'repair-ec2', 'head_sha': self.PREV_HEAD,
+            'packet_sha256': self.ANSWERED}]}
+
+    def _gate(self, record, current=None, previous=None, d6_root=None):
+        current = [self.MODULE] if current is None else current
+        previous = list(current) if previous is None else previous
+        seen = []
+
+        def previous_failures(previous_head):
+            seen.append(previous_head)
+            yield (self.ANSWERED, previous)
+
+        result = task_advance._same_out_of_write_failure(
+            record, self._related(), self.PR, self.HEAD, current,
+            previous_failures, d6_root)
+        self.assertIn(seen, ([], [self.PREV_HEAD]))
+        return result
+
+    def _d6_with(self, *paths):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        for path in paths:
+            full = os.path.join(root.name, *path.split('/'))
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, 'w', encoding='utf-8') as handle:
+                handle.write('# synthetic test module\n')
+        return root.name
+
+    def test_write_file_in_other_test_directory_gets_no_stop(self):
+        # The same failure set repeats after a counted repair; the test file is
+        # the Task's own write file, so the next counted repair is opened (no
+        # stop), exactly as for a write file in tools/llmtool/tests.
+        d6_root = self._d6_with(self.TREEGUARD_PATH)
+        for write_paths in ([self.TREEGUARD_PATH], [self.LLMTOOL_PATH]):
+            with self.subTest(write_paths=write_paths):
+                record = self._record(write_paths, READ_OUTSIDE)
+                self.assertIsNone(self._gate(record))
+                self.assertIsNone(self._gate(record, d6_root=d6_root))
+                self.assertIsNone(task_advance._outside_write_stems(record, [self.MODULE]))
+                self.assertIsNone(task_advance._outside_read_stems(record, [self.MODULE]))
+
+    def test_read_only_file_gives_the_write_stop_not_the_read_stop(self):
+        d6_root = self._d6_with(self.TREEGUARD_PATH)
+        record = self._record([self.SOURCE_PATH], READ_OUTSIDE + [self.TREEGUARD_PATH])
+        self.assertIsNone(task_advance._outside_read_stems(record, [self.MODULE]))
+        self.assertEqual(task_advance._outside_write_stems(record, [self.MODULE]),
+                         [self.MODULE])
+        for root in (None, d6_root):
+            with self.subTest(d6_root=root):
+                result = self._gate(record, d6_root=root)
+                self.assertIsNotNone(result)
+                self.assertEqual(task_advance._same_failure_code(result), WRITE_STOP)
+                self.assertNotIn('outside_read_files', result)
+                self.assertEqual(result['failing_modules'], [self.MODULE])
+                self.assertEqual(result['previous_head'], self.PREV_HEAD)
+                # The stop names the module, never a fixed-directory path that
+                # the D6 does not hold.
+                self.assertNotIn(self.LLMTOOL_PATH, result['message'])
+                self.assertNotIn(self.SCRIPTS_PATH, result['message'])
+                self.assertIn('write', result['next_step'])
+
+    def test_read_only_file_in_fixed_directory_keeps_the_write_stop(self):
+        # The same judgement as before this change for a file in tools/llmtool/tests.
+        record = self._record([self.SOURCE_PATH], READ_OUTSIDE + [self.LLMTOOL_PATH])
+        result = self._gate(record)
+        self.assertEqual(task_advance._same_failure_code(result), WRITE_STOP)
+        self.assertNotIn('outside_read_files', result)
+        self.assertEqual(result['failing_modules'], [self.MODULE])
+
+    def test_unlisted_bare_name_keeps_the_read_stop_and_files(self):
+        # A bare name that matches no listed file and no existing file keeps
+        # the earlier behaviour: the read stop names every fixed directory.
+        record = self._record([self.SOURCE_PATH], READ_OUTSIDE)
+        for root in (None, self._d6_with(self.SOURCE_PATH)):
+            with self.subTest(d6_root=root):
+                result = self._gate(record, d6_root=root)
+                self.assertEqual(task_advance._same_failure_code(result), READ_STOP)
+                self.assertEqual(result['outside_read_files'],
+                                 sorted([self.LLMTOOL_PATH, self.SCRIPTS_PATH]))
+                self.assertEqual(result['failing_modules'], [self.MODULE])
+
+    def test_unlisted_bare_name_with_one_existing_file_names_that_file(self):
+        record = self._record([self.SOURCE_PATH], READ_OUTSIDE)
+        d6_root = self._d6_with(self.LLMTOOL_PATH)
+        result = self._gate(record, d6_root=d6_root)
+        self.assertEqual(task_advance._same_failure_code(result), READ_STOP)
+        self.assertEqual(result['outside_read_files'], [self.LLMTOOL_PATH])
+
+    def test_two_listed_files_of_that_name_are_doubt_so_no_stop(self):
+        d6_root = self._d6_with(self.TREEGUARD_PATH, self.OTHER_DIR_PATH)
+        cases = (
+            # One in write, one in read.
+            ([self.TREEGUARD_PATH], READ_OUTSIDE + [self.OTHER_DIR_PATH]),
+            # Both in read, neither in write.
+            ([self.SOURCE_PATH], READ_OUTSIDE + [self.TREEGUARD_PATH, self.OTHER_DIR_PATH]),
+            # One outside the fixed directories in write, one inside in read.
+            ([self.TREEGUARD_PATH], READ_OUTSIDE + [self.LLMTOOL_PATH]),
+        )
+        for write_paths, read_paths in cases:
+            with self.subTest(write_paths=write_paths, read_paths=read_paths):
+                record = self._record(write_paths, read_paths)
+                self.assertIsNone(task_advance._outside_write_stems(record, [self.MODULE]))
+                self.assertIsNone(task_advance._outside_read_stems(record, [self.MODULE]))
+                self.assertIsNone(self._gate(record))
+                self.assertIsNone(self._gate(record, d6_root=d6_root))
+
+    def test_known_path_is_still_judged_by_its_full_path(self):
+        # A failure that names its full path in another directory is a
+        # different file from the Task's same-named write file, as before.
+        record = self._record([self.TREEGUARD_PATH], READ_OUTSIDE)
+        result = self._gate(record, current=[self.LLMTOOL_PATH])
+        self.assertEqual(task_advance._same_failure_code(result), READ_STOP)
+        self.assertEqual(result['outside_read_files'], [self.LLMTOOL_PATH])
+
+    def test_changed_set_still_gives_no_stop(self):
+        record = self._record([self.SOURCE_PATH], READ_OUTSIDE + [self.TREEGUARD_PATH])
+        self.assertIsNone(self._gate(record, previous=['test_scope_gate_other']))
+
+    def test_module_in_write_without_listed_paths_is_unchanged(self):
+        in_write = task_advance._module_in_write
+        self.assertFalse(in_write(self.MODULE, [self.TREEGUARD_PATH]))
+        self.assertTrue(in_write(self.MODULE, [self.TREEGUARD_PATH], [self.TREEGUARD_PATH]))
+        self.assertFalse(in_write(self.MODULE, [self.SOURCE_PATH],
+                                  [self.SOURCE_PATH, self.TREEGUARD_PATH]))
+        self.assertTrue(in_write(self.MODULE, [self.SOURCE_PATH],
+                                 [self.TREEGUARD_PATH, self.OTHER_DIR_PATH]))
+        # Globs and directories in the listed files never stand for the module.
+        self.assertEqual(task_advance._listed_module_files(
+            self.MODULE, ['tools/treeguard/tests/', 'tools/*/tests/x.py']), [])
 
 
 if __name__ == '__main__':

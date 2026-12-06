@@ -2102,20 +2102,55 @@ def _module_sets_match(first, second, d6_root=None):
     return pair_up(0, frozenset())
 
 
-def _module_in_write(module, write_paths):
+def _listed_path(raw):
+    """One Task write or read path without surrounding blanks and leading './'."""
+    path = raw.strip() if type(raw) is str else ''
+    while path.startswith('./'):
+        path = path[2:]
+    return path
+
+
+def _listed_module_files(module, listed_paths):
+    """The Task's listed files whose file name is a bare failing module's file.
+
+    A failure log names a module by bare name, which says nothing about its
+    directory. A file the Task itself lists (write or read) whose file name is
+    ``<module>.py`` is that module's file, wherever it lives (for example under
+    tools/treeguard/tests). A known path, a directory, a glob or an unclear name
+    gives no file.
+    """
+    if type(module) is not str or '/' in module or type(listed_paths) not in (list, tuple):
+        return []
+    stem = ci_failure_overlap._module_name(module)
+    if stem is None:
+        return []
+    found = set()
+    for raw in listed_paths:
+        path = _listed_path(raw)
+        if (not path or path.endswith('/') or
+                any(mark in path for mark in '*?[')):
+            continue
+        if path.rsplit('/', 1)[-1] == f'{stem}.py':
+            found.add(path)
+    return sorted(found)
+
+
+def _module_in_write(module, write_paths, listed_paths=None):
     """True when a write path names the module or holds it. Any doubt says True.
 
     A write file counts only when its full repository path is the module's path
     (or one of its candidate paths); the same base name in another directory is
-    a different file.
+    a different file. When listed_paths (the Task's own write and read files)
+    is given, a bare module name is also that write file when listed_paths
+    hold exactly one file of that file name and it is in write_paths; two such
+    listed files in different directories are doubt, so True. Without
+    listed_paths the judgement is the fixed test directories only.
     """
     candidates = _module_candidate_paths(module)
     if not candidates:
         return True
     for raw in write_paths:
-        path = raw.strip()
-        while path.startswith('./'):
-            path = path[2:]
+        path = _listed_path(raw)
         if path in ('', '.', '/') or any(mark in path for mark in '*?['):
             return True
         base = path.rstrip('/').rsplit('/', 1)[-1]
@@ -2125,6 +2160,13 @@ def _module_in_write(module, write_paths):
                 return True
         elif path in candidates:
             return True
+    if listed_paths is None:
+        return False
+    listed = _listed_module_files(module, listed_paths)
+    if len(listed) > 1:
+        return True
+    if len(listed) == 1:
+        return listed[0] in {_listed_path(raw) for raw in write_paths}
     return False
 
 
@@ -2137,7 +2179,13 @@ def _outside_write_stems(record, modules):
     # One file named twice (bare name and full path) is judged by the full path:
     # the bare name must not stand for another directory's file that a write path
     # happens to share the base name with.
-    if any(_module_in_write(module, write_paths) for module in _distinct_modules(modules)):
+    # A bare name is matched to the Task's own listed files (write and read) as
+    # well, so a test file outside the two fixed test directories is judged as
+    # the file it is; two listed files of that name are doubt, so no stop.
+    read_paths = _task_read_paths(record)
+    listed = list(write_paths) + (list(read_paths) if read_paths is not None else [])
+    if any(_module_in_write(module, write_paths, listed)
+           for module in _distinct_modules(modules)):
         return None
     return stems
 
@@ -2176,7 +2224,10 @@ def _outside_read_stems(record, modules):
     if stems is None or read_paths is None or write_paths is None:
         return None
     visible = list(read_paths) + list(write_paths)
-    if any(_module_in_write(module, visible) for module in _distinct_modules(modules)):
+    # A bare name is also matched to the Task's own listed files by file name,
+    # so a visible test file outside the fixed test directories counts as seen.
+    if any(_module_in_write(module, visible, visible)
+           for module in _distinct_modules(modules)):
         return None
     return stems
 
