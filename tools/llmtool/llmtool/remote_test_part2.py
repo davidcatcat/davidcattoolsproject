@@ -1,3 +1,4 @@
+from . import ec2_test_line
 from .remote_log_path import is_valid_remote_log_path
 
 # #2281 row 9: fixed total-deadline reserve and SSH-timeout safety margin.
@@ -404,19 +405,45 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     module_timeout, total_timeout = _remote_test_timeouts(timeout)
     argv = _ssh_argv(config, sha, ref, selected, module_timeout, total_timeout)
     command_digest = _command_digest(argv)
-    for known in reversed(task.get('remote_test_receipts', [])):
-        if (known.get('executor_task') != executor_task or known.get('source_sha') != sha):
-            continue
-        if (known.get('modules') == list(selected) and known.get('command_digest') == command_digest and
-                (known.get('result') == 'SHA_MISMATCH' or pass_receipt_covers(known, selected))):
-            record_remote_test_event(store, task_id, known)
-            return known
-        # A newer same-head receipt supersedes older cached test evidence.
-        break
+
+    def cached(current):
+        for known in reversed(current.get('remote_test_receipts', [])):
+            if (known.get('executor_task') != executor_task or known.get('source_sha') != sha):
+                continue
+            if (known.get('modules') == list(selected) and known.get('command_digest') == command_digest and
+                    (known.get('result') == 'SHA_MISMATCH' or pass_receipt_covers(known, selected))):
+                record_remote_test_event(store, task_id, known)
+                return known
+            # A newer same-head receipt supersedes older cached test evidence.
+            break
+
+    def turn(waited):  # #3657: the same checks again when this call is first in the line
+        try:
+            fresh = store.get(task_id)
+            moved = read_d6_registration(executor_task, common_dir).result_sha != sha
+        except Exception:
+            return denied('RECEIPT_HEAD_UNRECORDED')
+        if not moved and pr is not None and waited:
+            # The PR head may have moved during the wait: read it again.
+            now_head = _fresh_pr_head(pr)
+            if now_head is None:
+                return denied('RECEIPT_HEAD_MISMATCH' if older_heads
+                              else 'RECEIPT_HEAD_UNRECORDED')
+            moved = now_head != sha
+        return denied('RECEIPT_HEAD_MISMATCH') if moved else cached(fresh)
+    known = cached(task)
+    if known is not None:
+        return known
     if transport is None:
         transport = _ssh_transport
     try:
-        result = transport(argv, _REMOTE_SCRIPT, timeout)
+        result = ec2_test_line.call(transport, argv, _REMOTE_SCRIPT, timeout,
+                                    task=task_id, head=sha, recheck=turn)
+    except ec2_test_line.Left as left:
+        return left.reply
+    except ec2_test_line.LineUnsafe:
+        return _record_outcome(store, task_id, task, result='UNAVAILABLE', code='EC2_LINE_UNSAFE',
+                               executor_task=executor_task, sha=sha, modules=selected)
     except subprocess.TimeoutExpired as exc:
         return _record_outcome(store, task_id, task, result='TIMEOUT', code='SSH_TIMEOUT',
                                executor_task=executor_task, sha=sha, modules=selected,

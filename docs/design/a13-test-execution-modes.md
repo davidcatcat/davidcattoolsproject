@@ -164,6 +164,51 @@ which called the "GitHub pre-PR" selection decided and closed) is withdrawn for
 this design, while historical evidence stays as recorded. This note assumes no
 workflow file, no hosted CI configuration, and no external repository operation.
 
+## EC2 test line (#3657)
+
+Per the Owner decision on
+[Issue #3657](https://github.com/davidcatcat/davidcattoolsproject/issues/3657),
+a test that finds EC2 busy waits its turn instead of failing after a fixed
+number of attempts. This first package adds the waiting line
+(`tools/llmtool/llmtool/ec2_test_line.py`); the per-head busy limit in
+`task advance` is removed in a later package.
+
+- Scope: every EC2 exact-head test call (`run_remote_test`) and every EC2
+  incident test call (`run_incident_remote_test`) made from this Mac waits in
+  one first-come-first-served line. Hosted and local runs do not use it. The
+  EC2 host lock is unchanged.
+- Place: the line is the `ec2-test-line` directory in the per-user llmtool
+  state directory, shared by all of this user's processes. Each waiting call
+  creates one place file numbered after the highest present and holds an
+  exclusive `flock` on it while it is in the line. A waiting call blocks in
+  its own process and proceeds by itself when no live place is ahead of it;
+  there is no waker process, daemon or PM action.
+- Invariants: (1) at most one call from this Mac is past the line at a time;
+  (2) a place whose process died stops counting at once, because the kernel
+  drops its lock, with no cleanup command; (3) no call waits on a place that
+  arrived after it; (4) leaving the line, normally, by any error or by an
+  interrupt, releases the place.
+- At its turn: the call runs the existing checks again and leaves without an
+  EC2 call when its test is no longer needed (the D6 head moved, the PR head
+  moved, a receipt for that head and module list now exists, or the incident
+  closed). The PR head is read from GitHub again only when the call really
+  waited behind another place.
+- Busy bound: when the first call gets a busy answer from the EC2 host lock it
+  retries every 30 seconds and keeps its place. Its own SSH timeout (one full
+  remote-test time budget) bounds all attempts together: the first attempt
+  gets the whole timeout, as before, and each retry gets only the time left of
+  it, so the call is past the line for no longer than that budget. After that
+  bound it records the same busy outcome as before. Timeout, unreachable and
+  unsafe-lock outcomes are unchanged and never retried by the line.
+- Readable state and safety: each place records only the Task or incident id,
+  the head SHA, the process id and the arrival time, so who holds and who
+  waits can be read. The directory is owner-only (`0700`) and its files
+  owner-only (`0600`). A symlinked, foreign-owned or group/other-accessible
+  line directory or file is refused with `EC2_LINE_UNSAFE`, and no EC2 call
+  is made.
+- Unchanged: receipt and outcome shapes, the command digest and the remote
+  script.
+
 ## Gates for this note
 
 - Exact-head hosted docs check: this file is verified against the exact

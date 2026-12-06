@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from llmtool import remote_test
+from llmtool import ec2_test_line, remote_test
 from llmtool.errors import LLMToolError
 from llmtool.task_store import _json_bytes, _validate_remote_test_receipts
 
@@ -90,6 +90,17 @@ class RemoteTestTests(unittest.TestCase):
         self.config.chmod(0o600)
         self.store = Store()
         self.calls = []
+        # #3657: EC2 calls pass through the waiting line. Keep the line in this
+        # test's own directory, with a clock that lets a busy answer reach its
+        # bound without real waiting.
+        clock = [0.0]
+        line = ec2_test_line.Line(
+            Path(self.temp.name) / 'ec2-test-line', poll_seconds=0.01,
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            clock=lambda: clock[0])
+        patcher = patch.object(ec2_test_line, 'default_line', return_value=line)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def receipt(self, result='PASS', *, fetch=SHA, exit_code=0, final=('OK',),
                 failure_excerpt=None):

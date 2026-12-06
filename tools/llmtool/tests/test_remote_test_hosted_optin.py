@@ -3,11 +3,13 @@
 import argparse
 import io
 import json
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
-from llmtool import remote_test
+from llmtool import ec2_test_line, remote_test
 from llmtool import task_submission_cli
 
 try:
@@ -104,6 +106,15 @@ class FakeStore:
 class RemoteTestHostedOptinTests(unittest.TestCase):
     def setUp(self):
         self.store = FakeStore()
+        # #3657: EC2 calls pass through the waiting line; keep it in this
+        # test's own directory.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        line = ec2_test_line.Line(os.path.join(directory.name, 'ec2-test-line'),
+                                  poll_seconds=0.01)
+        patcher = patch.object(ec2_test_line, 'default_line', return_value=line)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _make_receipt_bytes(self):
         receipt = {

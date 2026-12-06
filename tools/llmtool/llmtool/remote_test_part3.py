@@ -137,10 +137,22 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
                  'recorded_at': incident_store.utc_stamp(now)}
         return _record_incident_result(incident_store, incident_id, entry, root)
 
+    def turn(waited):  # #3657: leave the line if the incident closed while this call waited
+        try:
+            still_open = incident_store.get(incident_id, root)['outcome'] == incident_store.OPEN
+        except LLMToolError:
+            return _incident_denied(INCIDENT_UNREADABLE, incident_id)
+        return None if still_open else _incident_denied(INCIDENT_NOT_OPEN, incident_id)
+
     if transport is None:
         transport = _ssh_transport
     try:
-        result = transport(argv, _REMOTE_SCRIPT, timeout)
+        result = ec2_test_line.call(transport, argv, _REMOTE_SCRIPT, timeout,
+                                    task=incident_id, head=sha, recheck=turn)
+    except ec2_test_line.Left as left:
+        return left.reply
+    except ec2_test_line.LineUnsafe:
+        return finish('UNAVAILABLE', ec2_test_line.EC2_LINE_UNSAFE)
     except subprocess.TimeoutExpired:
         return finish('TIMEOUT', 'SSH_TIMEOUT')
     except (OSError, ConnectionError):

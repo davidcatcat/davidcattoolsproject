@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from llmtool import remote_test, repair_policy
+from llmtool import ec2_test_line, remote_test, repair_policy
 from llmtool.errors import LLMToolError
 
 _SHA = 'a' * 40
@@ -22,6 +22,17 @@ _CONFIG = {
 
 
 class RemoteTestTimeoutTests(unittest.TestCase):
+    def setUp(self):
+        # #3657: EC2 calls pass through the waiting line; keep it in this
+        # test's own directory.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        line = ec2_test_line.Line(Path(directory.name) / 'ec2-test-line',
+                                  poll_seconds=0.01)
+        patcher = mock.patch.object(ec2_test_line, 'default_line', return_value=line)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     @staticmethod
     def _policy(**values):
         data = {key: 1 for key in repair_policy.POLICY_KEYS}

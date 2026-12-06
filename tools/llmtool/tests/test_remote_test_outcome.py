@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from llmtool import remote_test
+from llmtool import ec2_test_line, remote_test
 
 
 _SHA = '0123456789abcdef0123456789abcdef01234567'
@@ -497,6 +497,13 @@ class SshTimeoutDiagnosticTests(unittest.TestCase):
             'python': '/usr/bin/python3',
         }), encoding='utf-8')
         os.chmod(self.config_path, 0o600)
+        # #3657: EC2 calls pass through the waiting line; keep it in this
+        # test's own directory.
+        line = ec2_test_line.Line(Path(self.tmpdir.name) / 'ec2-test-line',
+                                  poll_seconds=0.01)
+        patcher = mock.patch.object(ec2_test_line, 'default_line', return_value=line)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.task = {
             'task_id': 'task-1',
             'run_id': 'run-1',
