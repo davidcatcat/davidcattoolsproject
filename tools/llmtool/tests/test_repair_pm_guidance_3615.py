@@ -10,9 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from llmtool import lineage_counts, review_repair, start_failure, task_submission_cli, test_output_excerpts
+from llmtool import lineage_counts, review_repair, start_failure, task_store, task_submission_cli, test_output_excerpts
 from llmtool.errors import LLMToolError
-from llmtool.task_store import TaskStore
+from llmtool.task_verification import AcceptanceCriterion, CriterionKind, TaskContract
 
 import review_trust_fixture
 import worker_policy_fixture
@@ -78,7 +78,53 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
 
     def _base_record(self, **overrides):
         record = _record()
+        record.setdefault('pm_session_id', 'pm-session-1')
         record.update(overrides)
+        record.setdefault('task_binding', {
+            'task_id': record['task_id'],
+            'run_id': record['run_id'],
+            'contract_digest': 'e' * 64,
+        })
+        return record
+
+    def _valid_task_store_record(self, claim):
+        run_id = '1' * 32
+        contract = TaskContract(
+            schema_version=1,
+            task_id=TASK,
+            contract_version=1,
+            previous_digest=None,
+            goal='Repair finding F1.',
+            authorized_scope=('tools/llmtool/llmtool/foo.py',),
+            forbidden_scope=(),
+            criteria=(AcceptanceCriterion('c1', CriterionKind.REVIEW, 'Review passes.'),),
+        )
+        request = 'test request'
+        record = {
+            'schema_version': 2,
+            'task_id': TASK,
+            'run_id': run_id,
+            'pm_session_id': 'pm-session-1',
+            'pm_provider_profile': 'claude',
+            'pm_provider_type': 'claude-cli',
+            'pm_model': 'claude-test-1',
+            'backend_session_semantics': 'NO_NATIVE_SESSION_ID_EXPOSED',
+            'native_session_id': None,
+            'state': 'PM_RESPONDED',
+            'created_at': '2026-12-06T00:00:00Z',
+            'updated_at': '2026-12-06T00:00:00Z',
+            'task_contract': contract.to_dict(),
+            'task_binding': contract.binding(run_id).to_dict(),
+            'request': request,
+            'request_sha256': hashlib.sha256(request.encode('utf-8')).hexdigest(),
+            'response': 'test response',
+            'usage': None,
+            'error_code': None,
+            'developer': None,
+            'pm_assignment': None,
+            'review_repair_claims': [claim],
+        }
+        record['record_sha256'] = task_store._digest(record)
         return record
 
     def _dispatch(self, record, *, pm_guidance=None):
@@ -187,8 +233,11 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             'recorded_at': claim['claimed_at'],
             'sha256': hashlib.sha256(GUIDANCE.encode('utf-8')).hexdigest(),
         })
-        # TaskStore schema accepts the claim with pm_guidance.
-        TaskStore._validate(saved)
+        # TaskStore schema accepts the claim with pm_guidance and rejects malformed pm_guidance.
+        task_store._validate(self._valid_task_store_record(claim))
+        bad_claim = dict(claim, pm_guidance={'pm_session_id': 'bad', 'recorded_at': claim['claimed_at'], 'sha256': '0' * 64})
+        with self.assertRaises(LLMToolError):
+            task_store._validate(self._valid_task_store_record(bad_claim))
 
         # Base packet_sha256 is unchanged by pm_guidance.
         base_packet = {k: v for k, v in packet.items() if k != 'pm_guidance'}
