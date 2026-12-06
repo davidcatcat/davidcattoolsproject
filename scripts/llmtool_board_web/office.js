@@ -193,6 +193,21 @@
     }
     d.appendChild(el("div", "v-glare")); d.appendChild(el("div", "v-mull")); winN++;
   }
+  // Owner 2026-12-06: the notices can be cleared from the page. The server
+  // saves only the time; until its next data arrives the page hides them itself.
+  var clearBtn = null, noticeCut = 0;
+  function clearNotices() {
+    clearBtn.disabled = true; clearBtn.textContent = "清掉中…";
+    fetch("notices-clear", { method: "POST", cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      noticeCut = Date.now() / 1000;
+      clearBtn.hidden = true;
+    }).catch(function () {
+      clearBtn.textContent = "這裡清不了";
+    }).then(function () {
+      setTimeout(function () { clearBtn.disabled = false; clearBtn.textContent = "清掉通知"; }, 4000);
+    });
+  }
   function build() {
     LEVELS.forEach(function (k) {
       var f = FLOORS[k];
@@ -213,6 +228,11 @@
       r.cnt = el("span", "v-cnt", r.empty ? "還沒有資料" : "0");
       d.appendChild(el("div", "v-head", null, el("span", "v-tag", null, sq, document.createTextNode(r.t)), r.cnt));
       if (r.cap) d.appendChild(el("div", "v-cap", r.cap));
+      if (k === "owner") {
+        clearBtn = el("button", "v-clear", "清掉通知"); clearBtn.type = "button"; clearBtn.hidden = true;
+        clearBtn.addEventListener("click", clearNotices);
+        d.appendChild(clearBtn);
+      }
       r.el = d; bldg.appendChild(d);
       box("v-hatch", r.door - 4, r.y + r.h - 6, 26, 12);
     });
@@ -410,7 +430,8 @@
   function sortInto(d) {
     var m = { rooms: {}, at: {}, spot: {}, blocked: [], external: [], ec2: 0, ciRunning: {}, linuxRunning: 0, macRunning: 0,
       devs: DESKS.map(function () { return { dev: [], fix: [] }; }), rev: {}, asksKnown: !BoardCheck.unavailable(d.asks),
-      consult: d.consult || [], notices: d.notices || [], advisorKnown: !BoardCheck.unavailable(d.advisor),
+      consult: d.consult || [],
+      notices: (d.notices || []).filter(function (x) { return !(x.since <= noticeCut); }), advisorKnown: !BoardCheck.unavailable(d.advisor),
       advisor: (d.advisor || []).filter(function (x) { return x.state === "OPEN"; }),
       shipped: (d.advisor || []).filter(function (x) { return x.state !== "OPEN"; }) };
     Object.keys(R).forEach(function (k) { m.rooms[k] = []; });
@@ -776,6 +797,7 @@
     var asks = m.asksKnown ? d.asks.length : 0;
     R.owner.cnt.textContent = (m.asksKnown ? "等你 " + (asks + rooms.owner.length) : "等你 " + BoardCheck.shown(d.asks)) +
       (m.notices.length ? "・通知 " + m.notices.length : "");
+    if (!clearBtn.disabled) clearBtn.hidden = !m.notices.length;
     R.consult.cnt.textContent = "已拆單 " + m.consult.length;
     R.advisor.cnt.textContent = m.advisorKnown ? "開著 " + m.advisor.length : BoardCheck.shown(d.advisor);
     setMood(advFig, m.advisor.length > 0, !m.advisor.length, m.advisor.length ? "focus" : "sleep");
