@@ -250,7 +250,9 @@ def _verdict(actor):
 
 
 class ReviewResultFamilyTests(_HandoffFixture):
-    def _outcome(self, task, store, actor):
+    # Not named _outcome: unittest.TestCase.run sets self._outcome to its own
+    # result object, which would shadow a helper method of that name.
+    def _verdict_outcome(self, task, store, actor):
         with self._default_store(store):
             verdict = review_result._comment_verdict(
                 _verdict(actor), head=HEAD, version=1, task=task)
@@ -258,32 +260,32 @@ class ReviewResultFamilyTests(_HandoffFixture):
 
     def test_verified_handoff_refuses_successor_family_and_accepts_a_third(self):
         store = self._store(self._repair())
-        self.assertIsNone(self._outcome(self._root(), store, 'Codex'))
-        self.assertEqual(self._outcome(self._root(), store, 'Claude'), 'REVIEW_PASS')
-        self.assertEqual(self._outcome(self._root(), store, 'AGY'), 'REVIEW_PASS')
+        self.assertIsNone(self._verdict_outcome(self._root(), store, 'Codex'))
+        self.assertEqual(self._verdict_outcome(self._root(), store, 'Claude'), 'REVIEW_PASS')
+        self.assertEqual(self._verdict_outcome(self._root(), store, 'AGY'), 'REVIEW_PASS')
 
     def test_unestablished_successor_family_refuses_structured_pass(self):
         store = self._store(self._repair(model=None))
         for actor in ('Codex', 'AGY'):
             with self.subTest(actor=actor):
-                self.assertIsNone(self._outcome(self._root(), store, actor))
+                self.assertIsNone(self._verdict_outcome(self._root(), store, actor))
         # A Claude marker is not a bound PASS when no family set is known.
-        self.assertEqual(self._outcome(self._root(), store, 'Claude'), 'REVIEW_FAIL')
+        self.assertEqual(self._verdict_outcome(self._root(), store, 'Claude'), 'REVIEW_FAIL')
 
     def test_unverified_handoff_changes_nothing(self):
         store = self._store(self._repair(status='FAILED'))
         for task in (self._root(), self._root(with_claim=False)):
             with self.subTest(claims='review_repair_claims' in task):
-                self.assertEqual(self._outcome(task, store, 'Codex'), 'REVIEW_PASS')
-                self.assertEqual(self._outcome(task, store, 'Claude'), 'REVIEW_PASS')
+                self.assertEqual(self._verdict_outcome(task, store, 'Codex'), 'REVIEW_PASS')
+                self.assertEqual(self._verdict_outcome(task, store, 'Claude'), 'REVIEW_PASS')
 
     def test_claude_successor_drops_claude_marker_and_keeps_codex_pass(self):
         # An AGY successor running a Claude model wrote the head: a Claude
         # marker is ignored as for a Claude-family root, and Codex still passes.
         store = self._store(self._repair(model='claude-sonnet-5-5-medium'))
-        self.assertIsNone(self._outcome(self._root(), store, 'Claude'))
-        self.assertIsNone(self._outcome(self._root(), store, 'AGY'))
-        self.assertEqual(self._outcome(self._root(), store, 'Codex'), 'REVIEW_PASS')
+        self.assertIsNone(self._verdict_outcome(self._root(), store, 'Claude'))
+        self.assertIsNone(self._verdict_outcome(self._root(), store, 'AGY'))
+        self.assertEqual(self._verdict_outcome(self._root(), store, 'Codex'), 'REVIEW_PASS')
 
 
 if __name__ == '__main__':
