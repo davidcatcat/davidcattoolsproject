@@ -166,7 +166,40 @@ class PinnedDefinitionTests(unittest.TestCase):
 
     def test_unparseable_test_module_is_incomplete(self):
         files = {BASE: dict(FILES[BASE]), HEAD: dict(FILES[HEAD])}
-        files[HEAD]['tools/llmtool/tests/test_3662_pins_function.py'] = 'def bad(:\n'
+        files[HEAD]['tools/llmtool/tests/test_3662_pins_function.py'] = (
+            'changed_function\ndef bad(:\n')
+        modules, code = pinned_tests.pinned_test_modules(
+            base=BASE, head=HEAD, list_files=Reader(files).list_files,
+            read=Reader(files).read, test_module=test_module,
+            is_test_path=is_test_path, changed_paths=[MODULE])
+        self.assertEqual((modules, code), (None, pinned_tests.INCOMPLETE))
+
+    def test_unparseable_test_module_without_a_changed_name_cannot_pin(self):
+        whole, code = pinned()
+        self.assertIsNone(code)
+        files = {BASE: dict(FILES[BASE]), HEAD: dict(FILES[HEAD])}
+        files[HEAD]['tools/llmtool/tests/test_3662_stable.py'] = 'def bad(:\n'
+        modules, code = pinned_tests.pinned_test_modules(
+            base=BASE, head=HEAD, list_files=Reader(files).list_files,
+            read=Reader(files).read, test_module=test_module,
+            is_test_path=is_test_path, changed_paths=[MODULE])
+        self.assertEqual((modules, code), (whole, None))
+
+    def test_a_changed_name_inside_a_longer_word_cannot_pin(self):
+        whole, code = pinned()
+        self.assertIsNone(code)
+        files = {BASE: dict(FILES[BASE]), HEAD: dict(FILES[HEAD])}
+        files[HEAD]['tools/llmtool/tests/test_3662_stable.py'] = (
+            'xchanged_function = changed_function_2 = 1\ndef bad(:\n')
+        modules, code = pinned_tests.pinned_test_modules(
+            base=BASE, head=HEAD, list_files=Reader(files).list_files,
+            read=Reader(files).read, test_module=test_module,
+            is_test_path=is_test_path, changed_paths=[MODULE])
+        self.assertEqual((modules, code), (whole, None))
+
+    def test_non_ascii_test_module_is_still_parsed(self):
+        files = {BASE: dict(FILES[BASE]), HEAD: dict(FILES[HEAD])}
+        files[HEAD]['tools/llmtool/tests/test_3662_stable.py'] = '# caf\u00e9\ndef bad(:\n'
         modules, code = pinned_tests.pinned_test_modules(
             base=BASE, head=HEAD, list_files=Reader(files).list_files,
             read=Reader(files).read, test_module=test_module,
