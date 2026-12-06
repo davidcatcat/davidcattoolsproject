@@ -237,6 +237,7 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 .v-room.ring { animation: v-ring .45s steps(2, jump-none) 4; }
 @keyframes v-ring { 50% { border-color: #d64545; } }
 .v-head { position: absolute; left: 8px; top: 6px; display: flex; gap: 6px; align-items: center; white-space: nowrap; z-index: 2; }
+.v-room.stack .v-head { flex-direction: column; align-items: flex-start; gap: 2px; }
 .v-tag { background: #fff; border: 3px solid var(--ink); padding: 0 6px; font-weight: 700; font-size: 12px; }
 .v-tag i { display: inline-block; width: 8px; height: 8px; margin-right: 5px; }
 .v-cnt { background: var(--ink); color: #fff; font-size: 11px; padding: 1px 6px; }
@@ -289,10 +290,11 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 @keyframes v-pass { 50% { box-shadow: 0 0 0 4px #2f9e58; } }
 @keyframes v-fail { 50% { background: #ffd0d6; } }
 .v-bldg .v-fold { position: absolute; left: 0; top: 0; z-index: 7; min-height: 0; padding: 0 6px; font-size: 10px; line-height: 14px; border: 2px solid var(--ink);
-  background: #fff; box-shadow: 3px -3px 0 #fff, 3px -3px 0 2px var(--ink), 6px -6px 0 #fff, 6px -6px 0 2px var(--ink); white-space: nowrap; }
+  background: #fff; box-shadow: 2px 2px 0 #fff, 2px 2px 0 2px var(--ink), 4px 4px 0 #fff, 4px 4px 0 2px var(--ink); white-space: nowrap; }
 .v-bldg .v-fold.open { background: var(--ink); color: #fff; box-shadow: none; z-index: 9; }
 .v-qpanel { position: absolute; z-index: 8; background: rgba(255,255,255,.96); border: 3px solid var(--ink); overflow-y: auto;
   display: flex; flex-wrap: wrap; align-content: flex-start; gap: 3px; padding: 3px; }
+.v-qpanel .v-qgap { flex: none; width: 52px; height: 18px; }
 .v-bldg .v-qpanel button { font-size: 10px; line-height: 14px; min-height: 0; padding: 0 4px; border: 2px solid var(--ink); border-left-width: 6px;
   background: #fff; white-space: nowrap; }
 /* figures */
@@ -366,6 +368,8 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 @keyframes v-puff { 0% { opacity: 0; transform: translateY(0); } 20% { opacity: 1; } 100% { opacity: 0; transform: translateY(-24px); } }
 .office-page #zoom { display: none; }
 @media (max-width: 900px) { .office-page #zoom { display: inline-block; } }
+/* a narrow screen: the building starts under the bar instead of floating in the middle */
+@media (max-width: 900px) { .office-page:not(.home-page) .stage { margin: 0 auto auto; } }
 @media (prefers-reduced-motion: reduce) {
   .v-bldg, .v-bldg *, .v-bldg *::before, .v-bldg *::after { animation: none !important; transition: none !important; }
 }
