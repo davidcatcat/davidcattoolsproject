@@ -571,7 +571,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             root_task_id=TASK,
             executor_task_id=EXECUTOR,
             session_id='1' * 32,
-            data_class='synthetic',
+            data_class='SYNTHETIC',
             scope_digest=_scope_digest(seed_task),
         )
         captured = []
