@@ -152,9 +152,13 @@ class SkipTests(unittest.TestCase):
         for name, changes in unknown_shapes:
             with self.subTest(name=name):
                 claim = _claim(**changes)
-                self.assertEqual(
-                    review_classify.classify_item_kind(claim),
-                    review_classify.UNKNOWN)
+                # review_classify answers unknown for the kind or for the
+                # version. A review_kind of formal keeps the kind formal, but
+                # an out-of-range version is still unknown and the reader skips.
+                self.assertIn(
+                    review_classify.UNKNOWN,
+                    (review_classify.classify_item_kind(claim),
+                     review_classify.classify_item_version(claim)))
                 store, usage = _record(claim)
                 usage.assert_not_called()
                 self.assertEqual(store.calls, [])
