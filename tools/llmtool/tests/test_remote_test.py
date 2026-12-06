@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from llmtool import remote_test
+from llmtool import ec2_test_line, remote_test
 from llmtool.errors import LLMToolError
 from llmtool.task_store import _json_bytes, _validate_remote_test_receipts
 
@@ -882,8 +882,14 @@ class RemoteTestTests(unittest.TestCase):
         def transport(argv, script, timeout):
             return SimpleNamespace(stdout=b'', stderr=b'', returncode=75)
 
+        # #3657: the first in the EC2 line retries a busy answer for one SSH
+        # timeout; a fake clock ends that wait at once. The outcome is unchanged.
+        clock = [0.0]
         with patch.object(remote_test, 'read_d6_registration',
-                          return_value=SimpleNamespace(result_sha=SHA)):
+                          return_value=SimpleNamespace(result_sha=SHA)), \
+                patch.object(ec2_test_line, '_monotonic', lambda: clock[0]), \
+                patch.object(ec2_test_line, '_sleep',
+                             lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
             result = remote_test.run_remote_test(
                 self.store.task['task_id'], executor_task='d6-task', sha=SHA,
                 ref='refs/pull/425/head', modules=('test_remote_test',), store=self.store,
