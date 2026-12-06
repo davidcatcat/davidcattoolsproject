@@ -80,8 +80,8 @@ UNKNOWN_CLAIM_REASONS = frozenset((
     'LOGIN_REFUSED', 'QUOTA_OR_USAGE_LIMIT', 'REVIEWER_NOT_STARTED',
     'CAUSE_NOT_ESTABLISHED'))
 # #3614: closed-list session status on an UNKNOWN dispute_ruling claim when no
-# arbiter session was started before the failure.
-ARBITER_UNKNOWN_SESSION_STATUSES = frozenset(('NOT_STARTED',))
+# arbiter session id was observed before the failure.
+ARBITER_UNKNOWN_SESSION_STATUSES = frozenset(('NOT_STARTED', 'UNOBSERVED'))
 # #3253: the bound on the stored elapsed seconds of an abnormal Reviewer exit.
 EXIT_FACTS_MAX_SECONDS = 604800
 _PRE_START_DISPATCH_CODES = frozenset((
@@ -1509,6 +1509,18 @@ def _unknown_claim_reason(exc, *, reviewer_started):
             getattr(exc, 'review_dispatch_code', None) in _PRE_START_DISPATCH_CODES):
         return 'REVIEWER_NOT_STARTED'
     return 'CAUSE_NOT_ESTABLISHED'
+
+
+def _arbiter_unknown_session_status(exc, *, reviewer_started):
+    """Return the closed-list session_status when an UNKNOWN arbiter claim has no session id."""
+    if (not reviewer_started or
+            getattr(exc, 'launch_refusal', None) is not None or
+            isinstance(exc, OSError) or
+            getattr(exc, 'review_dispatch_code', None) in _PRE_START_DISPATCH_CODES or
+            getattr(exc, 'review_failure_reason', None) == 'SESSION_NOT_STARTED' or
+            getattr(exc, 'review_claim_reason', None) == 'REVIEWER_NOT_STARTED'):
+        return 'NOT_STARTED'
+    return 'UNOBSERVED'
 
 
 def _codex_stream_usage(raw):
@@ -3756,7 +3768,8 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
                 if session_id is not None:
                     unknown['native_session_id'] = session_id
                 else:
-                    unknown['session_status'] = 'NOT_STARTED'
+                    unknown['session_status'] = _arbiter_unknown_session_status(
+                        exc, reviewer_started=reviewer_started)
                 if getattr(exc, 'launch_refusal', None) is not None:
                     unknown['launch_refusal'] = exc.launch_refusal
                 reason = getattr(exc, 'review_failure_reason', None)

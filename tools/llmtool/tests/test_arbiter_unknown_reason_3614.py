@@ -217,11 +217,33 @@ class ArbiterUnknownReasonDispatchTests(tdal._ArbitrateLaunchCase):
         self.assertNotIn('session_status', ac)
         self.assertEqual(ac['unknown_reason'], 'CAUSE_NOT_ESTABLISHED')
 
+    def test_codex_timeout_without_stdout_records_unobserved_session_status(self):
+        self._seed()
+        timeout_exc = subprocess.TimeoutExpired(cmd=['codex'], timeout=10, output=b'')
+        with patch.object(review_dispatch.shutil, 'which', return_value='/usr/bin/codex'), \
+             patch.object(review_dispatch.subprocess, 'run', side_effect=timeout_exc), \
+             patch('llmtool.codex_direct_developer.validate_profile'):
+            with self.assertRaises(LLMToolError) as caught:
+                task_submission_cli.dispute_arbitrate(
+                    self.store, TASK, pr=PR, finding_id=FINDING,
+                    current_head=lambda _r, _p: HEAD,
+                    github_get=lambda _p: tdal._dispute_comment(),
+                    create_d6=self.fake_create_d6,
+                    bind_session=self.fake_bind,
+                )
+        self.assertEqual(caught.exception.review_dispatch_code, 'REVIEWER_TIMEOUT')
+        ac = self._arbiter_claim_from_store()
+        self.assertEqual(ac['state'], 'UNKNOWN')
+        self.assertIsNone(ac['native_session_id'])
+        self.assertEqual(ac['session_status'], 'UNOBSERVED')
+        self.assertEqual(ac['unknown_reason'], 'CAUSE_NOT_ESTABLISHED')
+
 
 class ArbiterUnknownStoreSchemaTests(tdss.DisputeStoreSchemaTests):
     def test_store_accepts_unknown_reason_and_session_status_on_unknown_ruling_claim(self):
         for extra in (
             {'unknown_reason': 'REVIEWER_NOT_STARTED', 'session_status': 'NOT_STARTED'},
+            {'unknown_reason': 'CAUSE_NOT_ESTABLISHED', 'session_status': 'UNOBSERVED'},
             {'unknown_reason': 'CAUSE_NOT_ESTABLISHED', 'native_session_id': tdss.CODEX_THREAD},
             {'failure_reason': 'REVIEWER_D6_CREATE_FAILED', 'session_status': 'NOT_STARTED'},
         ):
