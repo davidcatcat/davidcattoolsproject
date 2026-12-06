@@ -15,6 +15,11 @@ from llmtool.cli import main
 from llmtool.errors import LLMToolError
 
 
+def _is_fetch(argv):
+    """True for the origin-main fetch; #3715 puts -c options before 'fetch'."""
+    return argv[:1] == ['git'] and 'fetch' in argv
+
+
 class SourceFreshnessTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -118,6 +123,7 @@ class SourceFreshnessTests(unittest.TestCase):
         self.assertEqual(freshness.source_freshness(), 'STALE')
 
     def test_fetch_timeout_falls_back_to_existing_tracking_ref(self):
+        # #3715: the fetch has no limit by default; this test sets one.
         self._stale()
         original_popen = subprocess.Popen
 
@@ -132,30 +138,120 @@ class SourceFreshnessTests(unittest.TestCase):
                 return '', ''
 
         def popen_with_fetch_timeout(argv, *args, **kwargs):
-            if argv[:2] == ['git', 'fetch']:
+            if _is_fetch(argv):
                 return TimedOutFetch()
             return original_popen(argv, *args, **kwargs)
 
-        with patch.object(freshness.subprocess, 'Popen', side_effect=popen_with_fetch_timeout), \
+        with patch.object(freshness, '_FETCH_TIMEOUT_SECONDS', freshness._TIMEOUT_SECONDS), \
+                patch.object(freshness.subprocess, 'Popen', side_effect=popen_with_fetch_timeout), \
                 patch.object(freshness.os, 'killpg', side_effect=ProcessLookupError):
             self.assertEqual(freshness.source_freshness(), 'STALE')
 
     def test_fetch_timeout_kills_child_holding_stdout(self):
+        # #3715: the fetch has no limit by default; this test sets one.
         self._stale()
         original_popen = subprocess.Popen
 
         def popen_with_fake_git(argv, *args, **kwargs):
-            if argv[:2] == ['git', 'fetch']:
+            if _is_fetch(argv):
                 # The child inherits the captured stdout pipe and outlives fake git.
                 code = ('import subprocess, time; '
                         'subprocess.Popen(["/bin/sleep", "30"]); time.sleep(30)')
                 return original_popen([sys.executable, '-c', code], *args, **kwargs)
             return original_popen(argv, *args, **kwargs)
 
+        limit = freshness._TIMEOUT_SECONDS
         started = time.monotonic()
-        with patch.object(freshness.subprocess, 'Popen', side_effect=popen_with_fake_git):
+        with patch.object(freshness, '_FETCH_TIMEOUT_SECONDS', limit), \
+                patch.object(freshness.subprocess, 'Popen', side_effect=popen_with_fake_git):
             self.assertEqual(freshness.source_freshness(), 'STALE')
-        self.assertLess(time.monotonic() - started, freshness._TIMEOUT_SECONDS + 2)
+        self.assertLess(time.monotonic() - started, limit + 2)
+
+    def test_fetch_has_no_wall_clock_limit_by_default(self):
+        self.assertIsNone(freshness._FETCH_TIMEOUT_SECONDS)
+
+    def _long_fetch(self, reported_seconds):
+        """A fetch that takes ``reported_seconds``: cut off by any smaller limit."""
+        seen = []
+
+        class LongFetch:
+            pid = 12345
+
+            def communicate(self, timeout=None):
+                seen.append(timeout)
+                if timeout is not None and timeout < reported_seconds:
+                    raise subprocess.TimeoutExpired(['git', 'fetch'], timeout)
+                return '', ''
+
+        return LongFetch, seen
+
+    def _call_fetch(self, fake_class, killpg):
+        def fake_popen(argv, *args, **kwargs):
+            self.assertTrue(_is_fetch(argv))
+            return fake_class()
+
+        with patch.object(freshness.github_identity, 'ai_github_env', return_value={}), \
+                patch.object(freshness.subprocess, 'Popen', side_effect=fake_popen), \
+                patch.object(freshness.os, 'killpg', killpg):
+            freshness._fetch_origin_main(self.root)
+
+    def test_long_fetch_completes_without_a_limit(self):
+        # A fetch reported to take an hour is neither cut off nor killed.
+        long_fetch, seen = self._long_fetch(3600)
+        kills = []
+        self._call_fetch(long_fetch, lambda *args: kills.append(args))
+        self.assertEqual(seen, [None])
+        self.assertEqual(kills, [])
+
+    def test_long_fetch_is_cut_off_and_group_killed_with_a_numeric_limit(self):
+        long_fetch, seen = self._long_fetch(3600)
+        kills = []
+        limit = freshness._TIMEOUT_SECONDS
+        with patch.object(freshness, '_FETCH_TIMEOUT_SECONDS', limit):
+            self._call_fetch(long_fetch, lambda *args: kills.append(args))
+        self.assertEqual(seen, [limit, None])
+        self.assertEqual(kills, [(12345, freshness.signal.SIGKILL)])
+
+    def test_slow_fetch_succeeds_on_a_clock_that_jumps_ahead(self):
+        # Real child process; every clock look is 1000 seconds after the last.
+        support = tempfile.TemporaryDirectory()
+        self.addCleanup(support.cleanup)
+        bare = Path(support.name) / 'origin.git'
+        subprocess.run(['git', 'init', '--bare', '-q', str(bare)], check=True,
+                       capture_output=True, text=True)
+        self._git('remote', 'add', 'origin', str(bare))
+        self._git('push', '-q', 'origin', 'main')
+        self._stale()
+        self._git('push', '-q', 'origin', 'main')
+        pushed = self._git('rev-parse', 'HEAD')
+        self._git('reset', '--hard', 'HEAD^')
+        self._git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        # subprocess reads its clock through subprocess._time for every limit.
+        ticks = iter(range(0, 10 ** 9, 1000))
+        with patch.object(freshness.github_identity, 'ai_github_env',
+                          side_effect=lambda environ, home: dict(environ)), \
+                patch.object(subprocess, '_time', side_effect=lambda: next(ticks)):
+            freshness._fetch_origin_main(self.root)
+        self.assertEqual(self._git('rev-parse', 'refs/remotes/origin/main'), pushed)
+
+    def test_other_reads_keep_their_numeric_limit(self):
+        # #3715 changes only the origin-main fetch; every other read in this
+        # module keeps _TIMEOUT_SECONDS as on main.
+        self.assertEqual(freshness._TIMEOUT_SECONDS, 5)
+        original_run = subprocess.run
+        limits = []
+
+        def recording_run(argv, *args, **kwargs):
+            limits.append(kwargs.get('timeout'))
+            return original_run(argv, *args, **kwargs)
+
+        with patch.object(freshness, '_fetch_origin_main'), \
+                patch.object(freshness.subprocess, 'run', side_effect=recording_run):
+            self.assertEqual(freshness.source_freshness(), 'OK')
+            self.assertIsNotNone(freshness.code_tree())
+        self.assertTrue(limits)
+        self.assertEqual(set(limits), {freshness._TIMEOUT_SECONDS})
 
     def test_dirty(self):
         (self.root / 'tracked.txt').write_text('dirty\n')
@@ -195,7 +291,7 @@ class SourceFreshnessTests(unittest.TestCase):
         fetch_calls = []
 
         def record_fetch(argv, *args, **kwargs):
-            if argv[:2] == ['git', 'fetch']:
+            if _is_fetch(argv):
                 fetch_calls.append(argv)
             return original_popen(argv, *args, **kwargs)
 
