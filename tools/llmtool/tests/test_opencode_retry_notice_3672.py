@@ -62,17 +62,31 @@ class OpenCodeRetryNoticeTests(unittest.TestCase):
         })
         self.assertEqual(summary['step_finishes'], 1)
 
-    def test_retry_alone_is_never_evidence_of_success(self):
+    def test_retry_without_later_step_finish_is_refused(self):
         raw = stream(event('step_start'), event('retry', attempt=1))
         events, complete = _json_event_prefix(raw)
         self.assertTrue(complete)
         self.assertIsNone(step_usage_evidence(events))
 
-        sid, text, usage = parse_json_events(raw, step_limit=5)
-        self.assertEqual((sid, text, usage), ('ses_Abc123', None, None))
+        self.assert_refused(raw, 'OPENCODE_OUTPUT_INCOMPLETE')
         summary = summarize_events(raw, step_limit=5)
         self.assertEqual(summary['event_counts'], {'step_start': 1, 'retry': 1})
         self.assertEqual(summary['step_finishes'], 0)
+
+        prior_finish_then_retry = stream(
+            event('step_start'),
+            event('text', part={'text': 'partial'}),
+            event('step_finish', part={'tokens': {'input': 10, 'output': 5}}),
+            event('retry', attempt=1),
+        )
+        self.assert_refused(prior_finish_then_retry, 'OPENCODE_OUTPUT_INCOMPLETE')
+
+        retry_then_text_without_finish = stream(
+            event('step_start'),
+            event('retry', attempt=1),
+            event('text', part={'text': 'unconfirmed'}),
+        )
+        self.assert_refused(retry_then_text_without_finish, 'OPENCODE_OUTPUT_INCOMPLETE')
 
     def test_unfinished_stream_after_retry_still_fails_as_before(self):
         transport_then_retry = stream(

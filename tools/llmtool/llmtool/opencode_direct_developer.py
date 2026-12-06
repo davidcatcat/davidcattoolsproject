@@ -707,6 +707,7 @@ def parse_json_events(raw, *, step_limit=DEFAULT_AGENT_STEPS):
     input_tokens = output_tokens = 0
     usage_known = True
     step_finishes = 0
+    pending_retry = False
     recovered = _recovered_transport_indices(events)
     for index, event in enumerate(events):
         if _tool_denied(event):
@@ -720,12 +721,15 @@ def parse_json_events(raw, *, step_limit=DEFAULT_AGENT_STEPS):
                 (sid is not None and sid != event_sid)):
             _reject('OPENCODE_OUTPUT_INVALID')
         sid = event_sid
+        if event_type == 'retry':
+            pending_retry = True
         if event_type == 'text':
             part = event.get('part')
             value = part.get('text') if type(part) is dict else event.get('text')
             if type(value) is str:
                 text.append(value)
         if event_type == 'step_finish':
+            pending_retry = False
             step_finishes += 1
             part = event.get('part')
             tokens = part.get('tokens') if type(part) is dict else event.get('tokens')
@@ -740,7 +744,7 @@ def parse_json_events(raw, *, step_limit=DEFAULT_AGENT_STEPS):
                     usage_known = False
             else:
                 usage_known = False
-    if sid is None:
+    if sid is None or pending_retry:
         _reject('OPENCODE_OUTPUT_INCOMPLETE')
     output_text = ''.join(text)
     usage = (None if not usage_known or step_finishes == 0 else {
