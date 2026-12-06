@@ -83,11 +83,24 @@ class FindPinnedTestsTests(unittest.TestCase):
             '    pass\n'
         )
         tests = {
-            'tools/llmtool/tests/test_fn.py': 'def test_a():\n    changed_fn()\n',
-            'tools/llmtool/tests/test_method.py': 'def test_b():\n    Widget().changed_method()\n',
-            'tools/llmtool/tests/test_type.py': 'def test_c():\n    DerivedType()\n',
-            'tools/llmtool/tests/test_val.py': 'def test_d():\n    return CONST_CHANGED\n',
+            'tools/llmtool/tests/test_fn.py': (
+                'from llmtool.prod import changed_fn\n'
+                'def test_a():\n    changed_fn()\n'
+            ),
+            'tools/llmtool/tests/test_method.py': (
+                'from llmtool.prod import Widget\n'
+                'def test_b():\n    Widget().changed_method()\n'
+            ),
+            'tools/llmtool/tests/test_type.py': (
+                'from llmtool.prod import DerivedType\n'
+                'def test_c():\n    DerivedType()\n'
+            ),
+            'tools/llmtool/tests/test_val.py': (
+                'from llmtool.prod import CONST_CHANGED\n'
+                'def test_d():\n    return CONST_CHANGED\n'
+            ),
             'tools/llmtool/tests/test_unchanged.py': (
+                'from llmtool.prod import CONST_SAME, Widget, unchanged_fn\n'
                 'def test_e():\n'
                 '    unchanged_fn()\n'
                 '    Widget().unchanged_method()\n'
@@ -108,7 +121,12 @@ class FindPinnedTestsTests(unittest.TestCase):
     def test_identical_definitions_return_nothing(self):
         base_prod = 'VAL = 1\ndef fn():\n    return VAL\n'
         head_prod = '# comment only\n\nVAL = 1\n\ndef fn():\n    return VAL\n'
-        tests = {'tools/llmtool/tests/test_fn.py': 'def test_a():\n    fn()\n'}
+        tests = {
+            'tools/llmtool/tests/test_fn.py': (
+                'from llmtool.prod import fn\n'
+                'def test_a():\n    fn()\n'
+            ),
+        }
         result = self._run(
             {'tools/llmtool/llmtool/prod.py': base_prod, **tests},
             {'tools/llmtool/llmtool/prod.py': head_prod, **tests},
@@ -121,8 +139,14 @@ class FindPinnedTestsTests(unittest.TestCase):
         base_prod = 'def removed_fn():\n    return 1\n'
         head_prod = 'def added_fn():\n    return 2\n'
         tests = {
-            'tools/llmtool/tests/test_uses_removed.py': 'def test_r():\n    removed_fn()\n',
-            'tools/llmtool/tests/test_uses_added.py': 'def test_a():\n    added_fn()\n',
+            'tools/llmtool/tests/test_uses_removed.py': (
+                'from llmtool.prod import removed_fn\n'
+                'def test_r():\n    removed_fn()\n'
+            ),
+            'tools/llmtool/tests/test_uses_added.py': (
+                'from llmtool.prod import added_fn\n'
+                'def test_a():\n    added_fn()\n'
+            ),
         }
         result = self._run(
             {'tools/llmtool/llmtool/prod.py': base_prod, **tests},
@@ -135,12 +159,18 @@ class FindPinnedTestsTests(unittest.TestCase):
         base_files = {
             'tools/llmtool/llmtool/good.py': 'def good_fn():\n    return 1\n',
             'tools/llmtool/llmtool/bad.py': 'def bad_fn():\n    return 1\n',
-            'tools/llmtool/tests/test_good.py': 'def test_g():\n    good_fn()\n',
+            'tools/llmtool/tests/test_good.py': (
+                'from llmtool.good import good_fn\n'
+                'def test_g():\n    good_fn()\n'
+            ),
         }
         head_files = {
             'tools/llmtool/llmtool/good.py': 'def good_fn():\n    return 2\n',
             'tools/llmtool/llmtool/bad.py': 'def bad_fn(:\n    return 2\n',
-            'tools/llmtool/tests/test_good.py': 'def test_g():\n    good_fn()\n',
+            'tools/llmtool/tests/test_good.py': (
+                'from llmtool.good import good_fn\n'
+                'def test_g():\n    good_fn()\n'
+            ),
         }
         result = self._run(base_files, head_files)
         self.assertFalse(result.complete)
@@ -157,11 +187,17 @@ class FindPinnedTestsTests(unittest.TestCase):
         result = self._run(
             {
                 'tools/llmtool/llmtool/prod.py': 'def fn():\n    return 1\n',
-                'tools/llmtool/tests/test_fn.py': 'def test_f():\n    fn()\n',
+                'tools/llmtool/tests/test_fn.py': (
+                    'from llmtool.prod import fn\n'
+                    'def test_f():\n    fn()\n'
+                ),
             },
             {
                 'tools/llmtool/llmtool/prod.py': 'def fn():\n    return 2\n',
-                'tools/llmtool/tests/test_fn.py': 'def test_f():\n    fn()\n',
+                'tools/llmtool/tests/test_fn.py': (
+                    'from llmtool.prod import fn\n'
+                    'def test_f():\n    fn()\n'
+                ),
             },
             now=lambda: next(ticks, 16.0),
         )
@@ -172,18 +208,27 @@ class FindPinnedTestsTests(unittest.TestCase):
     def test_only_result_head_unittest_paths_are_admitted(self):
         base_files = {
             'tools/llmtool/llmtool/prod.py': 'def fn():\n    return 1\n',
-            'tools/llmtool/tests/test_removed_at_head.py': 'def test_old():\n    fn()\n',
-            'tools/llmtool/tests/test_present.py': 'def test_new():\n    fn()\n',
-            'scripts/test_script_3662.py': 'def test_s():\n    fn()\n',
-            'docs/test_doc_3662.py': 'fn()\n',
-            'tools/llmtool/llmtool/helper_3662.py': 'fn()\n',
+            'tools/llmtool/tests/test_removed_at_head.py': (
+                'from llmtool.prod import fn\n'
+                'def test_old():\n    fn()\n'
+            ),
+            'tools/llmtool/tests/test_present.py': (
+                'from llmtool.prod import fn\n'
+                'def test_new():\n    fn()\n'
+            ),
+            'scripts/test_script_3662.py': 'from llmtool.prod import fn\ndef test_s():\n    fn()\n',
+            'docs/test_doc_3662.py': 'from llmtool.prod import fn\nfn()\n',
+            'tools/llmtool/llmtool/helper_3662.py': 'from llmtool.prod import fn\nfn()\n',
         }
         head_files = {
             'tools/llmtool/llmtool/prod.py': 'def fn():\n    return 2\n',
-            'tools/llmtool/tests/test_present.py': 'def test_new():\n    fn()\n',
-            'scripts/test_script_3662.py': 'def test_s():\n    fn()\n',
-            'docs/test_doc_3662.py': 'fn()\n',
-            'tools/llmtool/llmtool/helper_3662.py': 'fn()\n',
+            'tools/llmtool/tests/test_present.py': (
+                'from llmtool.prod import fn\n'
+                'def test_new():\n    fn()\n'
+            ),
+            'scripts/test_script_3662.py': 'from llmtool.prod import fn\ndef test_s():\n    fn()\n',
+            'docs/test_doc_3662.py': 'from llmtool.prod import fn\nfn()\n',
+            'tools/llmtool/llmtool/helper_3662.py': 'from llmtool.prod import fn\nfn()\n',
         }
         result = self._run(base_files, head_files)
         self.assertTrue(result.complete)
@@ -195,8 +240,8 @@ class FindPinnedTestsTests(unittest.TestCase):
             {'custom/prod.py': 'def fn():\n    return 1\n'},
             {
                 'custom/prod.py': 'def fn():\n    return 2\n',
-                'custom/tests/test_custom_3662.py': 'fn()\n',
-                'tools/llmtool/tests/test_present.py': 'fn()\n',
+                'custom/tests/test_custom_3662.py': 'from custom.prod import fn\nfn()\n',
+                'tools/llmtool/tests/test_present.py': 'from custom.prod import fn\nfn()\n',
             },
             profile=custom,
         )
@@ -208,7 +253,10 @@ class FindPinnedTestsTests(unittest.TestCase):
         base_prod = '\n'.join(f'def fn_{i}():\n    return {i}' for i in range(count)) + '\n'
         head_prod = '\n'.join(f'def fn_{i}():\n    return {i + 1}' for i in range(count)) + '\n'
         tests = {
-            f'tools/llmtool/tests/test_m_{i:02d}.py': f'def test_x():\n    fn_{i}()\n'
+            f'tools/llmtool/tests/test_m_{i:02d}.py': (
+                f'from llmtool.prod import fn_{i}\n'
+                f'def test_x():\n    fn_{i}()\n'
+            )
             for i in range(count)
         }
         result = self._run(
@@ -217,6 +265,106 @@ class FindPinnedTestsTests(unittest.TestCase):
         )
         self.assertTrue(result.complete)
         self.assertEqual(len(result.modules), count)
+
+    def test_module_level_subscript_attribute_if_and_with_mutations_detected(self):
+        base_prod = (
+            'CONFIG = {"a": 1}\n'
+            'CONFIG["a"] = 1\n'
+            'FLAG_A = True\n'
+            'FLAG_B = False\n'
+            'if FLAG_A:\n'
+            '    COND_VAL = 1\n'
+            'ITEMS = []\n'
+            'ITEMS.append(1)\n'
+        )
+        head_prod = (
+            'CONFIG = {"a": 1}\n'
+            'CONFIG["a"] = 2\n'
+            'FLAG_A = True\n'
+            'FLAG_B = False\n'
+            'if FLAG_B:\n'
+            '    COND_VAL = 1\n'
+            'ITEMS = []\n'
+            'ITEMS.append(2)\n'
+        )
+        tests = {
+            'tools/llmtool/tests/test_cfg.py': 'from llmtool.prod import CONFIG\ndef test_c():\n    return CONFIG\n',
+            'tools/llmtool/tests/test_cond.py': 'from llmtool.prod import COND_VAL\ndef test_d():\n    return COND_VAL\n',
+            'tools/llmtool/tests/test_items.py': 'from llmtool.prod import ITEMS\ndef test_i():\n    return ITEMS\n',
+        }
+        result = self._run(
+            {'tools/llmtool/llmtool/prod.py': base_prod, **tests},
+            {'tools/llmtool/llmtool/prod.py': head_prod, **tests},
+        )
+        self.assertTrue(result.complete)
+        self.assertEqual(result.modules, ('test_cfg', 'test_cond', 'test_items'))
+
+    def test_exact_reference_ignores_comments_strings_and_other_modules(self):
+        base_files = {
+            'tools/llmtool/llmtool/prod.py': 'def target_fn():\n    return 1\n',
+            'tools/llmtool/llmtool/other.py': 'def target_fn():\n    return 9\n',
+        }
+        head_files = {
+            'tools/llmtool/llmtool/prod.py': 'def target_fn():\n    return 2\n',
+            'tools/llmtool/llmtool/other.py': 'def target_fn():\n    return 9\n',
+        }
+        tests = {
+            'tools/llmtool/tests/test_comment_only.py': (
+                '# target_fn mentioned in comment\n'
+                'def test_x():\n    return "target_fn"\n'
+            ),
+            'tools/llmtool/tests/test_other_mod.py': (
+                'from llmtool.other import target_fn\n'
+                'def test_o():\n    return target_fn()\n'
+            ),
+            'tools/llmtool/tests/test_local_def.py': (
+                'def target_fn():\n    return 0\n'
+                'def test_l():\n    return target_fn()\n'
+            ),
+            'tools/llmtool/tests/test_alias.py': (
+                'from llmtool.prod import target_fn as renamed_fn\n'
+                'def test_a():\n    return renamed_fn()\n'
+            ),
+            'tools/llmtool/tests/test_mod_alias.py': (
+                'import llmtool.prod as p\n'
+                'def test_m():\n    return p.target_fn()\n'
+            ),
+            'tools/llmtool/tests/test_patch.py': (
+                'from unittest.mock import patch\n'
+                'def test_p():\n    with patch("llmtool.prod.target_fn"):\n        pass\n'
+            ),
+        }
+        result = self._run({**base_files, **tests}, {**head_files, **tests})
+        self.assertTrue(result.complete)
+        self.assertEqual(result.modules, ('test_alias', 'test_mod_alias', 'test_patch'))
+
+    def test_deadline_reached_on_last_test_file_still_marks_incomplete(self):
+        base_files = {
+            'tools/llmtool/llmtool/prod.py': 'def fn():\n    return 1\n',
+            'tools/llmtool/tests/test_fn.py': 'from llmtool.prod import fn\ndef test_f():\n    fn()\n',
+        }
+        head_files = {
+            'tools/llmtool/llmtool/prod.py': 'def fn():\n    return 2\n',
+            'tools/llmtool/tests/test_fn.py': 'from llmtool.prod import fn\ndef test_f():\n    fn()\n',
+        }
+        current = [0.0]
+
+        class AdvancingReader(MappingReader):
+            def read_file(self, rev, path):
+                if path == 'tools/llmtool/tests/test_fn.py':
+                    current[0] = 20.0
+                return super().read_file(rev, path)
+
+        result = pinned_tests.find_pinned_tests(
+            self.BASE,
+            self.HEAD,
+            AdvancingReader({self.BASE: base_files, self.HEAD: head_files}),
+            deadline=15.0,
+            now=lambda: current[0],
+        )
+        self.assertFalse(result.complete)
+        self.assertEqual(result.code, pinned_tests.PINNED_TESTS_INCOMPLETE)
+        self.assertEqual(result.modules, ())
 
 
 class ExactHeadReplayTests(unittest.TestCase):

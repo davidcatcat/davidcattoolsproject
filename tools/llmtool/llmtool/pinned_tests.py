@@ -88,7 +88,26 @@ def _target_names(target) -> list[str]:
         return names
     if isinstance(target, ast.Starred):
         return _target_names(target.value)
+    if isinstance(target, (ast.Attribute, ast.Subscript)):
+        return _target_names(target.value)
     return []
+
+
+def _named_exprs(node) -> list[tuple[str, str]]:
+    """Collect (name, ast_dump) for walrus bindings outside nested scopes."""
+    if node is None:
+        return []
+    found: list[tuple[str, str]] = []
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(cur, ast.NamedExpr) and isinstance(cur.target, ast.Name):
+            found.append((cur.target.id, ast.dump(cur)))
+        for child in ast.iter_child_nodes(cur):
+            stack.append(child)
+    return found
 
 
 def _is_dunder(name: str) -> bool:
@@ -109,68 +128,306 @@ def _class_own_dump(node: ast.ClassDef) -> str:
     return ast.dump(clone)
 
 
-def _extract_definitions(tree: ast.Module) -> dict[str, tuple[str, ...]]:
-    """Map defined names in a module to canonical AST representation tuples."""
-    collected: dict[str, list[str]] = {}
+def _extract_definitions(tree: ast.Module) -> dict[tuple[Optional[str], str], tuple[str, ...]]:
+    """Map (owner_class, name) definitions in a module to canonical AST tuples."""
+    collected: dict[tuple[Optional[str], str], list[str]] = {}
+    expr_mutations: dict[str, list[str]] = {}
 
-    def add(name: str, dump: str) -> None:
-        collected.setdefault(name, []).append(dump)
+    def add(owner: Optional[str], name: str, dump: str) -> None:
+        collected.setdefault((owner, name), []).append(dump)
 
-    def walk_class(cls_node: ast.ClassDef) -> None:
-        add(cls_node.name, _class_own_dump(cls_node))
+    def ctx_dump(context: tuple[str, ...], dump: str) -> str:
+        return f"{'|'.join(context)}|{dump}" if context else dump
+
+    def walk_class(cls_node: ast.ClassDef, context: tuple[str, ...], prefix: Optional[str] = None) -> None:
+        qual = f'{prefix}.{cls_node.name}' if prefix else cls_node.name
+        add(prefix, cls_node.name, ctx_dump(context, _class_own_dump(cls_node)))
         for item in cls_node.body:
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                add(item.name, ast.dump(item))
+                add(qual, item.name, ctx_dump(context, ast.dump(item)))
             elif isinstance(item, ast.ClassDef):
-                walk_class(item)
+                walk_class(item, context, qual)
 
-    def walk_stmts(stmts) -> None:
+    def walk_stmts(stmts, context: tuple[str, ...] = ()) -> None:
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                add(stmt.name, ast.dump(stmt))
+                add(None, stmt.name, ctx_dump(context, ast.dump(stmt)))
             elif isinstance(stmt, ast.ClassDef):
-                walk_class(stmt)
+                walk_class(stmt, context)
             elif isinstance(stmt, ast.Assign):
-                dump = ast.dump(stmt)
+                dump = ctx_dump(context, ast.dump(stmt))
                 for target in stmt.targets:
                     for name in _target_names(target):
-                        add(name, dump)
+                        add(None, name, dump)
+                for name, ndump in _named_exprs(stmt.value):
+                    add(None, name, ctx_dump(context, ndump))
             elif isinstance(stmt, ast.AnnAssign):
-                if isinstance(stmt.target, ast.Name):
-                    add(stmt.target.id, ast.dump(stmt))
+                dump = ctx_dump(context, ast.dump(stmt))
+                for name in _target_names(stmt.target):
+                    add(None, name, dump)
+                for name, ndump in _named_exprs(stmt.value):
+                    add(None, name, ctx_dump(context, ndump))
             elif isinstance(stmt, ast.AugAssign):
-                if isinstance(stmt.target, ast.Name):
-                    add(stmt.target.id, ast.dump(stmt))
+                dump = ctx_dump(context, ast.dump(stmt))
+                for name in _target_names(stmt.target):
+                    add(None, name, dump)
+                for name, ndump in _named_exprs(stmt.value):
+                    add(None, name, ctx_dump(context, ndump))
+            elif isinstance(stmt, ast.Delete):
+                dump = ctx_dump(context, ast.dump(stmt))
+                for target in stmt.targets:
+                    for name in _target_names(target):
+                        add(None, name, dump)
             elif isinstance(stmt, ast.If):
-                walk_stmts(stmt.body)
-                walk_stmts(stmt.orelse)
+                test_dump = ast.dump(stmt.test)
+                for name, ndump in _named_exprs(stmt.test):
+                    add(None, name, ctx_dump(context, ndump))
+                walk_stmts(stmt.body, context + (f'if:{test_dump}',))
+                walk_stmts(stmt.orelse, context + (f'else:{test_dump}',))
             elif isinstance(stmt, _TRY_TYPES):
-                walk_stmts(stmt.body)
+                walk_stmts(stmt.body, context + ('try',))
                 for handler in stmt.handlers:
-                    walk_stmts(handler.body)
-                walk_stmts(stmt.orelse)
-                walk_stmts(stmt.finalbody)
+                    htype = ast.dump(handler.type) if handler.type is not None else '*'
+                    hctx = context + (f'except:{htype}:{handler.name or ""}',)
+                    if handler.name:
+                        add(None, handler.name, '|'.join(hctx))
+                    walk_stmts(handler.body, hctx)
+                walk_stmts(stmt.orelse, context + ('try-else',))
+                walk_stmts(stmt.finalbody, context + ('finally',))
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                items_dump = '|'.join(ast.dump(item) for item in stmt.items)
+                for item in stmt.items:
+                    for name, ndump in _named_exprs(item.context_expr):
+                        add(None, name, ctx_dump(context, ndump))
+                    if item.optional_vars is not None:
+                        for name in _target_names(item.optional_vars):
+                            add(None, name, ctx_dump(context, f'with:{ast.dump(item)}'))
+                walk_stmts(stmt.body, context + (f'with:{items_dump}',))
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                iter_dump = f'{ast.dump(stmt.target)}:{ast.dump(stmt.iter)}'
+                for name, ndump in _named_exprs(stmt.iter):
+                    add(None, name, ctx_dump(context, ndump))
+                for name in _target_names(stmt.target):
+                    add(None, name, ctx_dump(context, f'for:{iter_dump}'))
+                walk_stmts(stmt.body, context + (f'for:{iter_dump}',))
+                walk_stmts(stmt.orelse, context + (f'for-else:{iter_dump}',))
+            elif isinstance(stmt, ast.While):
+                test_dump = ast.dump(stmt.test)
+                for name, ndump in _named_exprs(stmt.test):
+                    add(None, name, ctx_dump(context, ndump))
+                walk_stmts(stmt.body, context + (f'while:{test_dump}',))
+                walk_stmts(stmt.orelse, context + (f'while-else:{test_dump}',))
+            elif hasattr(ast, 'Match') and isinstance(stmt, ast.Match):
+                subj = ast.dump(stmt.subject)
+                for name, ndump in _named_exprs(stmt.subject):
+                    add(None, name, ctx_dump(context, ndump))
+                for case in stmt.cases:
+                    guard = ast.dump(case.guard) if case.guard is not None else ''
+                    walk_stmts(case.body, context + (f'match:{subj}:{ast.dump(case.pattern)}:{guard}',))
+            elif isinstance(stmt, ast.Expr):
+                for name, ndump in _named_exprs(stmt.value):
+                    add(None, name, ctx_dump(context, ndump))
+                if isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Attribute):
+                    for name in _target_names(stmt.value.func.value):
+                        expr_mutations.setdefault(name, []).append(ctx_dump(context, ast.dump(stmt)))
 
     walk_stmts(tree.body)
-    return {name: tuple(dumps) for name, dumps in collected.items()}
+    for name, dumps in expr_mutations.items():
+        if (None, name) in collected:
+            collected[(None, name)].extend(dumps)
+    return {key: tuple(dumps) for key, dumps in collected.items()}
 
 
-def _changed_names_for_source(base_src: Optional[str], head_src: Optional[str], path: str) -> set[str]:
-    """Return names whose definitions differ between base_src and head_src.
+def _changed_defs_for_source(
+    base_src: Optional[str],
+    head_src: Optional[str],
+    path: str,
+) -> set[tuple[Optional[str], str]]:
+    """Return (owner_class, name) definitions differing between base_src and head_src.
 
     Raises SyntaxError or ValueError if a non-None source cannot be parsed.
     """
-    base_defs: dict[str, tuple[str, ...]] = {}
-    head_defs: dict[str, tuple[str, ...]] = {}
+    base_defs: dict[tuple[Optional[str], str], tuple[str, ...]] = {}
+    head_defs: dict[tuple[Optional[str], str], tuple[str, ...]] = {}
     if base_src is not None:
         base_defs = _extract_definitions(ast.parse(base_src, filename=path))
     if head_src is not None:
         head_defs = _extract_definitions(ast.parse(head_src, filename=path))
-    changed = set()
-    for name in set(base_defs) | set(head_defs):
-        if base_defs.get(name) != head_defs.get(name):
-            changed.add(name)
+    changed: set[tuple[Optional[str], str]] = set()
+    for key in set(base_defs) | set(head_defs):
+        if base_defs.get(key) != head_defs.get(key):
+            changed.add(key)
     return changed
+
+
+def _module_aliases_for_path(path: str) -> tuple[str, ...]:
+    """Return dotted Python module names that can refer to repository file path."""
+    if not path.endswith('.py'):
+        return ()
+    parts = path[:-3].split('/')
+    if parts and parts[-1] == '__init__':
+        parts = parts[:-1]
+    if not parts:
+        return ()
+    return tuple('.'.join(parts[i:]) for i in range(len(parts)))
+
+
+def _resolve_import_from(test_path: str, module: Optional[str], level: int) -> Optional[str]:
+    if level == 0:
+        return module
+    pkg_parts = test_path.rsplit('/', 1)[0].split('/') if '/' in test_path else []
+    up = level - 1
+    if up > len(pkg_parts):
+        return None
+    base_parts = pkg_parts[:len(pkg_parts) - up] if up else pkg_parts
+    if module:
+        return '.'.join([*base_parts, *module.split('.')])
+    return '.'.join(base_parts) if base_parts else None
+
+
+def _attr_chain(node: ast.AST) -> Optional[list[str]]:
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return parts
+    return None
+
+
+def _test_references_changed(
+    test_src: str,
+    test_path: str,
+    changed_by_path: dict[str, set[tuple[Optional[str], str]]],
+    alias_to_paths: dict[str, set[str]],
+) -> bool:
+    """Return True iff test_src AST references any changed definition."""
+    try:
+        tree = ast.parse(test_src, filename=test_path)
+    except (SyntaxError, ValueError):
+        return False
+
+    # Local name -> set of (prod_path, imported_symbol_name)
+    sym_bindings: dict[str, set[tuple[str, str]]] = {}
+    # Local name -> set of dotted module prefixes
+    mod_bindings: dict[str, set[str]] = {}
+    star_paths: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    mod_bindings.setdefault(alias.asname, set()).add(alias.name)
+                else:
+                    top = alias.name.split('.', 1)[0]
+                    mod_bindings.setdefault(top, set()).add(top)
+        elif isinstance(node, ast.ImportFrom):
+            base_mod = _resolve_import_from(test_path, node.module, node.level)
+            if not base_mod:
+                continue
+            for alias in node.names:
+                if alias.name == '*':
+                    star_paths.update(alias_to_paths.get(base_mod, ()))
+                    continue
+                local = alias.asname or alias.name
+                for prod_path in alias_to_paths.get(base_mod, ()):
+                    sym_bindings.setdefault(local, set()).add((prod_path, alias.name))
+                sub_mod = f'{base_mod}.{alias.name}'
+                if sub_mod in alias_to_paths:
+                    mod_bindings.setdefault(local, set()).add(sub_mod)
+
+    used_names: set[str] = set()
+    used_attrs: set[str] = set()
+    attr_chains: list[list[str]] = []
+    str_constants: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(node, ast.Name):
+            used_names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            used_attrs.add(node.attr)
+            chain = _attr_chain(node)
+            if chain is not None:
+                attr_chains.append(chain)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            str_constants.add(node.value)
+
+    def matches_def(prod_path: str, sym: str) -> bool:
+        defs = changed_by_path.get(prod_path, ())
+        if (None, sym) in defs:
+            return True
+        return any(
+            owner == sym and (method in used_attrs or method in str_constants)
+            for owner, method in defs
+            if owner is not None
+        )
+
+    def matches_mod_obj(prod_path: str, sym: str) -> bool:
+        defs = changed_by_path.get(prod_path, ())
+        if (None, sym) in defs:
+            return True
+        return any(
+            owner == sym and (method in used_attrs or method in str_constants)
+            for owner, method in defs
+            if owner is not None
+        )
+
+    # 1. Direct symbol imports (from prod import fn [as alias], or from prod import Widget)
+    for local_name in used_names:
+        for prod_path, sym in sym_bindings.get(local_name, ()):
+            if matches_def(prod_path, sym):
+                return True
+
+    # 2. Star imports (from prod import *)
+    for prod_path in star_paths:
+        for owner, name in changed_by_path.get(prod_path, ()):
+            if owner is None and name in used_names:
+                return True
+            if owner is not None and owner in used_names and name in used_attrs:
+                return True
+
+    # 3. Module imports accessed via attribute chains (import prod; prod.fn() or llmtool.prod.fn())
+    for chain in attr_chains:
+        prefixes = mod_bindings.get(chain[0])
+        if not prefixes:
+            continue
+        for prefix in prefixes:
+            # Reconstruct module path up to each attribute segment
+            for split_idx in range(1, len(chain)):
+                mod_name = '.'.join([prefix, *chain[1:split_idx]])
+                for prod_path in alias_to_paths.get(mod_name, ()):
+                    if matches_mod_obj(prod_path, chain[split_idx]):
+                        return True
+
+    # 4. Dynamic attribute / mock.patch.object(mod, 'sym') on a bound module
+    for local_name in used_names:
+        for mod_name in mod_bindings.get(local_name, ()):
+            for prod_path in alias_to_paths.get(mod_name, ()):
+                for owner, name in changed_by_path.get(prod_path, ()):
+                    if name in str_constants and (owner is None or owner in used_attrs or owner in str_constants):
+                        return True
+
+    # 5. Dotted string targets like unittest.mock.patch('llmtool.prod.fn')
+    for text in str_constants:
+        if '.' not in text:
+            continue
+        parts = text.split('.')
+        mod_2 = '.'.join(parts[:-1])
+        for prod_path in alias_to_paths.get(mod_2, ()):
+            if (None, parts[-1]) in changed_by_path.get(prod_path, ()):
+                return True
+        if len(parts) >= 3:
+            mod_3 = '.'.join(parts[:-2])
+            for prod_path in alias_to_paths.get(mod_3, ()):
+                if (parts[-2], parts[-1]) in changed_by_path.get(prod_path, ()):
+                    return True
+
+    return False
 
 
 def find_pinned_tests(
@@ -209,7 +466,7 @@ def find_pinned_tests(
     if timed_out():
         return _incomplete()
 
-    changed_names: set[str] = set()
+    changed_by_path: dict[str, set[tuple[Optional[str], str]]] = {}
     for path in candidates:
         if timed_out():
             return _incomplete()
@@ -225,19 +482,29 @@ def find_pinned_tests(
         if base_src == head_src:
             continue
         try:
-            changed_names.update(_changed_names_for_source(base_src, head_src, path))
+            defs = _changed_defs_for_source(base_src, head_src, path)
         except (SyntaxError, ValueError):
             return _incomplete()
-
-    if not changed_names:
-        return PinnedTestsResult(modules=(), paths=(), complete=True, code=None)
+        if defs:
+            changed_by_path[path] = defs
 
     if timed_out():
         return _incomplete()
 
+    if not changed_by_path:
+        return PinnedTestsResult(modules=(), paths=(), complete=True, code=None)
+
+    alias_to_paths: dict[str, set[str]] = {}
+    for prod_path in changed_by_path:
+        for alias in _module_aliases_for_path(prod_path):
+            alias_to_paths.setdefault(alias, set()).add(prod_path)
+
     try:
         head_files = sorted(set(reader.list_files(head)))
     except Exception:
+        return _incomplete()
+
+    if timed_out():
         return _incomplete()
 
     test_entries = []
@@ -249,9 +516,6 @@ def find_pinned_tests(
     if not test_entries:
         return PinnedTestsResult(modules=(), paths=(), complete=True, code=None)
 
-    alternatives = '|'.join(re.escape(name) for name in sorted(changed_names))
-    pattern = re.compile(r'(?<![A-Za-z0-9_])(?:' + alternatives + r')(?![A-Za-z0-9_])')
-
     matched_stems: set[str] = set()
     matched_paths: set[str] = set()
     for stem, path in test_entries:
@@ -261,9 +525,12 @@ def find_pinned_tests(
             test_src = reader.read_file(head, path)
         except Exception:
             return _incomplete()
-        if test_src is not None and pattern.search(test_src) is not None:
+        if test_src is not None and _test_references_changed(test_src, path, changed_by_path, alias_to_paths):
             matched_stems.add(stem)
             matched_paths.add(path)
+
+    if timed_out():
+        return _incomplete()
 
     return PinnedTestsResult(
         modules=tuple(sorted(matched_stems)),
