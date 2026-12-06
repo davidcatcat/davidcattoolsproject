@@ -317,6 +317,61 @@ def quota_stop_no_change(developer):
         return False
 
 
+def account_side_failure(developer):
+    """True only for a stored failed Developer record of an account-side run.
+
+    #3662: the two shapes the retry checks admit beyond a true start failure
+    are a no-change quota stop (#2367/#3009) on a route that writes one, and
+    an empty status failure (#3232) the Claude CLI ended at once. The same
+    evidence those checks require is read here, from the Developer record
+    alone. Anything else, including any doubt, is not account-side.
+    """
+    if type(developer) is not dict:
+        return False
+    profile = developer.get('provider_profile')
+    code = developer.get('error_code')
+    if type(profile) is str and QUOTA_STOP_CODES.get(profile) == code:
+        if not quota_stop_no_change(developer):
+            return False
+        # Checks 3-4 of _quota_retry_checks: no result or diagnosis, and the
+        # blocked process was cleaned up. A quota stop may hold its progress
+        # record and the session that progress names.
+        if not (all(field in developer and developer[field] is None
+                    for field in _EMPTY_RESULT_FIELDS) and
+                developer.get('no_changes_diagnosis') is None and
+                developer.get('blocked_reason') is None and
+                developer.get('changed_files') in (None, [])):
+            return False
+        execution = developer.get('execution')
+        return (type(execution) is dict and
+                execution.get('cleanup_status') == 'CONFIRMED')
+    if code != STATUS_FAILURE_CODE:
+        return False
+    evidence = developer.get('claude_failure_evidence')
+    turns = evidence.get('num_turns') if type(evidence) is dict else None
+    if not (developer.get('provider_profile') == 'claude' and
+            developer.get('backend_session_semantics') == 'CLI_REPORTED_SESSION_ID' and
+            developer.get('state') == 'BLOCKED' and
+            type(evidence) is dict and evidence.get('is_error') is True and
+            type(turns) is int and 0 <= turns <= STATUS_FAILURE_MAX_TURNS):
+        return False
+    # Checks 3-4 of _status_failure_retry_checks: no result, usage, progress or
+    # diagnosis, and the blocked process never opened a session.
+    if not (all(field in developer and developer[field] is None
+                for field in _EMPTY_RESULT_FIELDS) and
+            not any(developer.get(field) is not None for field in _ABSENT_RESULT_FIELDS) and
+            developer.get('changed_files') in (None, [])):
+        return False
+    execution = developer.get('execution')
+    return (type(execution) is dict and execution.get('status') == 'BLOCKED' and
+            'native_session_id' in execution and execution['native_session_id'] is None and
+            execution.get('cleanup_status') == 'CONFIRMED')
+
+
+# Readable alias for callers that phrase the predicate as a question.
+is_account_side_failure = account_side_failure
+
+
 def _quota_retry_checks(record):
     """Checks 2-5 for a Claude quota stop whose stored progress proves no change.
 
@@ -402,6 +457,41 @@ def retry_checks(record):
     if record['developer'].get('error_code') == STATUS_FAILURE_CODE:
         return _status_failure_retry_checks(record)
     return _quota_retry_checks(record)
+
+
+def start_retry_allowance_used(record):
+    """True start failures already used by this Task, or None when unreadable.
+
+    #3662: only a true start failure counts. An account-side run did no work
+    and is never archived as a start failure, so its retry is recorded only in
+    the audit and does not count. A record written before this change is judged
+    by its stored archive: its account-side entries are skipped. An archive
+    entry that cannot be read counts as a used retry; an audit record that
+    cannot be read fails closed (None).
+    """
+    if type(record) is not dict:
+        return None
+    stored = record.get('start_failures')
+    audit = record.get('dispatch_audit', [])
+    if type(audit) is not list:
+        return None
+    for entry in audit:
+        if (type(entry) is not dict or
+                type(entry.get('action')) is not str or
+                entry.get('decision') not in ('ALLOWED', 'BLOCKED')):
+            return None
+    if stored is None:
+        return 0
+    if type(stored) is not list:
+        return None
+    used = 0
+    for entry in stored:
+        failed = entry.get('failed_developer') if type(entry) is dict else None
+        if type(failed) is not dict:
+            used += 1
+        elif not account_side_failure(failed):
+            used += 1
+    return used
 
 
 def _classify_with_checks(record, d6_unchanged, checks_fn):

@@ -410,16 +410,23 @@ class StartRetryIdentityTests(unittest.TestCase):
 
     def test_per_task_retry_limit_is_unchanged(self):
         self.assertEqual(worker_dispatch.MAX_START_RETRIES_PER_TASK, 2)
-        allowed = worker_dispatch.audit_entry(worker_dispatch.PolicyDecision(
-            'agy', True, 'OWNER_POLICY_ALLOWED', POLICY_SHA), 'START_RETRY')
+        # #3662: the allowance is read from the true start-failure archive; a
+        # well-formed ALLOWED audit entry alone no longer counts (an
+        # account-side retry leaves no archive). Two true archive entries still
+        # reach the unchanged per-Task limit.
         for profile in self.ROUTES:
             with self.subTest(profile=profile):
+                failed = _failed_developer(profile)
+                stored = [
+                    {'failed_developer': failed, 'record_sha256': RECORD_SHA,
+                     'retry_assignment_id': '1' * 32, 'd6_head': SOURCE,
+                     'retried_at': CREATED_AT, 'pm_session_id': PM_SESSION},
+                    {'failed_developer': failed, 'record_sha256': RECORD_SHA,
+                     'retry_assignment_id': '2' * 32, 'd6_head': SOURCE,
+                     'retried_at': CREATED_AT, 'pm_session_id': PM_SESSION},
+                ]
                 current, changes, expected = _payload(
-                    profile,
-                    record_overrides={'dispatch_audit': [
-                        dict(allowed, attempt_id='1' * 32),
-                        dict(allowed, attempt_id='2' * 32),
-                    ]})
+                    profile, record_overrides={'start_failures': stored})
                 denial = self._authorize(current, changes, expected)
                 self.assertIsInstance(denial, worker_dispatch.WorkerDispatchDenied)
                 self.assertEqual(denial.dispatch_code, 'WORKER_START_RETRY_LIMIT')
