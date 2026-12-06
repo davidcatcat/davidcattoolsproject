@@ -586,37 +586,51 @@
   var stamp = document.getElementById("stamp");
   var problems = document.getElementById("problems");
   var foot = document.getElementById("foot");
+  function applyResponse(meaning, d) {
+    if (meaning === "unreachable") {
+      if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }
+      return;
+    }
+    if (meaning === "rejected") {
+      // Previous view stays as it was, but mark it stale and never update the time stamp.
+      pulse.classList.add("stale");
+      stamp.textContent = "白板資料格式不符";
+      return;
+    }
+    if (!Object.keys(cols).length) buildColumns(d.columns);
+    if (meaning === "loading") {
+      pulse.classList.remove("stale");
+      stamp.textContent = "第一次讀取任務紀錄中…";
+      return;
+    }
+    data = d;
+    lastOk = Date.now();
+    options(document.getElementById("f-project"), uniq(d.cards, "project"), filters.project);
+    options(document.getElementById("f-issue"), issueOptions(d.cards, filters.issue), filters.issue);
+    options(document.getElementById("f-route"), uniq(d.cards, "route"), filters.route);
+    render(d);
+    var age = Math.max(0, Date.now() / 1000 - d.now);
+    stamp.textContent = "更新 " + clock(d.now) + (age > 30 ? "（資料已 " + dur(age) + " 未更新）" : "");
+    pulse.classList.toggle("stale", age > 30);
+    pulse.classList.remove("tick"); void pulse.offsetWidth; pulse.classList.add("tick");
+    problems.hidden = !d.problems.length;
+    problems.textContent = d.problems.join("；");
+    foot.textContent = "資料來源：llmtool TaskStore 真實紀錄＋本機程序表（唯讀）。顯示 " +
+      d.active_hours + " 小時內有活動的工作、" + d.done_hours + " 小時內合併到 main 的工作；" +
+      "結案、放棄或已拆分的 " + (d.counts.ended || 0) + " 件不顯示；" +
+      (d.counts.stale_queued ? "建立超過 24 小時仍未派工的 " + d.counts.stale_queued + " 件不顯示；" : "") +
+      "PR 已關閉、等 llmtool 結案的 " + (d.counts.pr_closed || 0) + " 件不顯示；" +
+      (d.counts.issues_unlisted ? "另有 " + d.counts.issues_unlisted + " 張較舊 Issue 未列出；" : "") +
+      "較舊未結案 " + d.counts.hidden_old + " 件未顯示。";
+  }
   function poll() {
     fetch("board.json", { cache: "no-store" }).then(function (r) {
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (d) {
-      // Every response, including the first, must match board_fields.json;
-      // on rejection the previous view stays as it was.
-      if (BoardCheck.check(d).length) return;
-      if (!Object.keys(cols).length) buildColumns(d.columns);
-      if (d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
-      data = d;
-      lastOk = Date.now();
-      options(document.getElementById("f-project"), uniq(d.cards, "project"), filters.project);
-      options(document.getElementById("f-issue"), issueOptions(d.cards, filters.issue), filters.issue);
-      options(document.getElementById("f-route"), uniq(d.cards, "route"), filters.route);
-      render(d);
-      var age = Math.max(0, Date.now() / 1000 - d.now);
-      stamp.textContent = "更新 " + clock(d.now) + (age > 30 ? "（資料已 " + dur(age) + " 未更新）" : "");
-      pulse.classList.toggle("stale", age > 30);
-      pulse.classList.remove("tick"); void pulse.offsetWidth; pulse.classList.add("tick");
-      problems.hidden = !d.problems.length;
-      problems.textContent = d.problems.join("；");
-      foot.textContent = "資料來源：llmtool TaskStore 真實紀錄＋本機程序表（唯讀）。顯示 " +
-        d.active_hours + " 小時內有活動的工作、" + d.done_hours + " 小時內合併到 main 的工作；" +
-        "結案、放棄或已拆分的 " + (d.counts.ended || 0) + " 件不顯示；" +
-        (d.counts.stale_queued ? "建立超過 24 小時仍未派工的 " + d.counts.stale_queued + " 件不顯示；" : "") +
-        "PR 已關閉、等 llmtool 結案的 " + (d.counts.pr_closed || 0) + " 件不顯示；" +
-        (d.counts.issues_unlisted ? "另有 " + d.counts.issues_unlisted + " 張較舊 Issue 未列出；" : "") +
-        "較舊未結案 " + d.counts.hidden_old + " 件未顯示。";
+      applyResponse(BoardCheck.outcome(d, false), d);
     }).catch(function () {
-      if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }
+      applyResponse(BoardCheck.outcome(null, true), null);
     }).then(function () { setTimeout(poll, document.hidden ? POLL_MS * 4 : POLL_MS); });
   }
   BoardCheck.load().then(poll, function () {

@@ -1017,6 +1017,34 @@
   var stamp = document.getElementById("stamp");
   var problems = document.getElementById("problems");
   var lastOk = 0;
+  function applyResponse(meaning, d) {
+    if (meaning === "unreachable") {
+      if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }
+      return;
+    }
+    if (meaning === "rejected") {
+      // Previous view stays as it was, but mark it stale and never update the time stamp.
+      pulse.classList.add("stale");
+      stamp.textContent = "白板資料格式不符";
+      return;
+    }
+    if (meaning === "loading") {
+      pulse.classList.remove("stale");
+      stamp.textContent = "第一次讀取任務紀錄中…";
+      return;
+    }
+    data = d;
+    lastOk = Date.now();
+    render(d);
+    var age = Math.max(0, Date.now() / 1000 - d.now);
+    var t = new Date(d.now * 1000);
+    stamp.textContent = "更新 " + two(t.getHours()) + ":" + two(t.getMinutes()) + ":" + two(t.getSeconds()) +
+      (age > 30 ? "（資料已 " + dur(age) + " 未更新）" : "");
+    pulse.classList.toggle("stale", age > 30);
+    pulse.classList.remove("tick"); void pulse.offsetWidth; pulse.classList.add("tick");
+    problems.hidden = !d.problems.length;
+    problems.textContent = d.problems.join("；");
+  }
   function poll() {
     var frame = window.frameElement;
     var away = document.hidden || (frame && frame.hidden);
@@ -1024,23 +1052,9 @@
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (d) {
-      // Every response, including the first, must match board_fields.json;
-      // on rejection the previous view stays as it was.
-      if (BoardCheck.check(d).length) return;
-      if (d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
-      data = d;
-      lastOk = Date.now();
-      render(d);
-      var age = Math.max(0, Date.now() / 1000 - d.now);
-      var t = new Date(d.now * 1000);
-      stamp.textContent = "更新 " + two(t.getHours()) + ":" + two(t.getMinutes()) + ":" + two(t.getSeconds()) +
-        (age > 30 ? "（資料已 " + dur(age) + " 未更新）" : "");
-      pulse.classList.toggle("stale", age > 30);
-      pulse.classList.remove("tick"); void pulse.offsetWidth; pulse.classList.add("tick");
-      problems.hidden = !d.problems.length;
-      problems.textContent = d.problems.join("；");
+      applyResponse(BoardCheck.outcome(d, false), d);
     }).catch(function () {
-      if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }
+      applyResponse(BoardCheck.outcome(null, true), null);
     }).then(function () { setTimeout(poll, away ? POLL_MS * 4 : POLL_MS); });
   }
   // for checks: the route rule can be tried without a browser window
