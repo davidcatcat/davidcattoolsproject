@@ -109,4 +109,17 @@ def _pr_changed_test_modules_for_admission(number, head):
                     for item in listed if item.get('status') != 'removed'}
     except Exception:
         return ()
-    return tuple(module for module in modules if module in runnable)
+    changed = [module for module in modules if module in runnable]
+    base = snapshot.get('base') if type(snapshot) is dict else None
+    base_sha = base.get('sha') if type(base) is dict else None
+    if (type(base_sha) is str and _SHA.fullmatch(base_sha) and
+            type(head) is str and _SHA.fullmatch(head)):
+        try:
+            from . import pinned_tests
+            pinned = pinned_tests.pinned_tests_for_repo(
+                base_sha, head, profile=profile)
+            if pinned.complete:
+                changed.extend(pinned.modules)
+        except Exception:
+            pass
+    return tuple(sorted(set(changed)))
