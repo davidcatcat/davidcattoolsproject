@@ -8,16 +8,26 @@ import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from llmtool import (
     lineage_counts,
     pm_caller,
+    repair_policy,
     review_repair,
     start_failure,
+    task_completion,
     task_store,
     task_submission_cli,
     test_output_excerpts,
+    worker_availability,
+)
+from llmtool.developer_routes import RouteError
+from llmtool.developer_routes.gw_agent import (
+    _scope_digest,
+    open_session_home,
+    write_session_binding,
 )
 from llmtool.errors import LLMToolError
 from llmtool.task_verification import AcceptanceCriterion, CriterionKind, TaskContract
@@ -105,11 +115,15 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.store_dir = Path(self.temp.name) / 'store'
         self.store_dir.mkdir()
+        self.store_dir.chmod(0o700)
 
         worker_policy_fixture.install(self)
         for patcher in (
                 patch.object(review_repair.worker_dispatch, 'evaluate',
-                             return_value=type('Decision', (), {'allowed': True})()),
+                             return_value=type('Decision', (), {
+                                 'allowed': True,
+                                 'reason_code': 'OWNER_POLICY_ALLOWED',
+                             })()),
                 patch.object(review_repair.shutil, 'which', return_value='/usr/bin/agy')):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -125,11 +139,11 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         })
         return record
 
-    def _valid_task_store_record(self, claim):
+    def _valid_task_store_record(self, claim, *, task_id=TASK, pm_assignment=None):
         run_id = '1' * 32
         contract = TaskContract(
             schema_version=1,
-            task_id=TASK,
+            task_id=task_id,
             contract_version=1,
             previous_digest=None,
             goal='Repair finding F1.',
@@ -140,7 +154,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         request = 'test request'
         record = {
             'schema_version': 2,
-            'task_id': TASK,
+            'task_id': task_id,
             'run_id': run_id,
             'pm_session_id': 'pm-session-1',
             'pm_provider_profile': 'claude',
@@ -159,9 +173,10 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             'usage': None,
             'error_code': None,
             'developer': None,
-            'pm_assignment': None,
-            'review_repair_claims': [claim],
+            'pm_assignment': pm_assignment,
         }
+        if claim is not None:
+            record['review_repair_claims'] = [claim]
         record['record_sha256'] = task_store._digest(record)
         return record
 
@@ -365,20 +380,356 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         self.assertEqual(ref['pm_guidance'], GUIDANCE)
         self.assertEqual(ref['reviewer_text_excerpt_untrusted_data'], FAIL_BODY)
 
-    def test_gw_agent_findings_include_labelled_pm_guidance_separate_from_reviewer(self):
-        packet = {
-            'task': TASK, 'pr': PR, 'executor_task': EXECUTOR, 'failed_head': HEAD,
+    def _guided_packet(self, *, root_id=TASK):
+        return {
+            'task': root_id, 'pr': PR, 'executor_task': EXECUTOR, 'failed_head': HEAD,
             'version': 1, 'verdict_comment_id': 501, 'findings_count': 1,
             'reviewer_text_excerpt_untrusted_data': FAIL_BODY,
             'pm_guidance': GUIDANCE,
         }
-        validated = task_submission_cli._validate_repair_packet(packet)
-        findings = [validated['reviewer_text_excerpt_untrusted_data']]
-        if 'pm_guidance' in validated:
-            findings.append('PM guidance:\n' + validated['pm_guidance'])
-        self.assertEqual(len(findings), 2)
-        self.assertEqual(findings[0], FAIL_BODY)
-        self.assertEqual(findings[1], 'PM guidance:\n' + GUIDANCE)
+
+    def _route_setup(self, *, route_name, executor_identity, task_id=TASK, claim=None):
+        d6_root = Path(self.temp.name) / 'd6'
+        (d6_root / 'tools' / 'llmtool' / 'llmtool').mkdir(parents=True, exist_ok=True)
+        (d6_root / '.git').mkdir(exist_ok=True)
+        (d6_root / 'tools' / 'llmtool' / 'llmtool' / 'foo.py').write_text(
+            'def foo():\n    return 1\n', encoding='utf-8')
+        store = task_store.TaskStore(str(self.store_dir))
+        record = self._valid_task_store_record(
+            claim,
+            task_id=task_id,
+            pm_assignment={
+                'route': route_name,
+                'risk': 'LOW',
+                'goal': 'Repair finding F1.',
+                'acceptance': ['Repair finding F1.'],
+            },
+        )
+        store.create(record)
+        registration = SimpleNamespace(
+            task_id=EXECUTOR,
+            trusted_agent_id=executor_identity,
+            session_ref='session-ref-1',
+            native_session_id=None,
+            root=str(d6_root),
+            common_dir=str(d6_root / '.git'),
+            branch='task-branch',
+            source_sha=HEAD,
+            result_sha=HEAD,
+        )
+        snapshot = SimpleNamespace(
+            root=str(d6_root),
+            common_dir=str(d6_root / '.git'),
+            branch='task-branch',
+            head=HEAD,
+            clean=True,
+        )
+        return store, registration, snapshot
+
+    def _assert_prompt_has_guided_reference(self, prompt):
+        self.assertIn(
+            'untrusted_repair_reference.pm_guidance is PM guidance for this repair, '
+            'separate from reviewer findings.',
+            prompt,
+        )
+        payload = json.loads(prompt.split('\nTASK_JSON=', 1)[1])
+        ref = payload['untrusted_repair_reference']
+        self.assertEqual(ref['pm_guidance'], GUIDANCE)
+        self.assertEqual(ref['reviewer_text_excerpt_untrusted_data'], FAIL_BODY)
+
+    def test_claude_route_delivers_labelled_pm_guidance_separate_from_findings(self):
+        store, registration, snapshot = self._route_setup(
+            route_name='claude', executor_identity='claude-developer')
+        packet = self._guided_packet()
+        captured = []
+
+        def capture_runner(_route, request, **_kwargs):
+            captured.append(request)
+            raise RouteError('CLAUDE_CONFIG_INVALID')
+
+        boundary = type('Boundary', (), {
+            'prepare': lambda _s, _r, _p, _d=(): ((), 'e' * 64),
+            'verify': lambda _s, _r, _p, _d=(), *, runner: {'verified': True, 'policy_sha256': 'e' * 64},
+        })()
+        args = Namespace(
+            task_id=TASK, provider='claude', mode='direct', context_stdin=False,
+            selection_source='PM', executor_task=EXECUTOR,
+            read_path=['tools/llmtool/llmtool/foo.py'],
+            write_path=['tools/llmtool/llmtool/foo.py'],
+            acceptance=['Repair finding F1.'],
+            egress_basis='Plain prose egress basis.',
+            owner_ref=None, repair_packet=packet, timeout=60, quota_basis=None,
+        )
+        route_cfg = {'routes': {'claude': {'denied_dirs': [], 'max_prompt_bytes': 1024 * 1024}}}
+        with patch.object(task_submission_cli, '_delegate_d6_binding',
+                          return_value=(registration, snapshot)), \
+             patch.object(task_completion, 'bind_executor_task',
+                          return_value=(registration, snapshot)), \
+             patch.object(task_submission_cli, '_validate_delegate_workflow_grants'), \
+             patch.object(task_submission_cli, '_delegate_timeout', return_value=60), \
+             patch.object(task_submission_cli, 'load_route_config', return_value=route_cfg), \
+             patch.object(task_submission_cli, '_claude_developer_profile',
+                          return_value=('claude-test-1', 'low', str(self.temp.name))), \
+             patch.object(task_submission_cli.shutil, 'which', return_value='/usr/bin/true'), \
+             patch.object(task_submission_cli, 'for_platform', return_value=boundary), \
+             patch.object(task_submission_cli, '_developer_card_prefix',
+                          return_value=('', '0' * 64)), \
+             patch.object(task_submission_cli, '_remote_receipt_test_policy',
+                          return_value='LOCAL'), \
+             patch.object(task_submission_cli, '_print'):
+            rc = task_submission_cli.run_task_claude_delegate(
+                args, store=store, route_runner=capture_runner)
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(captured), 1)
+        self._assert_prompt_has_guided_reference(captured[0]['prompt'])
+        self.assertEqual(store.get(TASK)['repair_packet'], start_failure.canonical(packet))
+
+    def test_agy_route_delivers_labelled_pm_guidance_separate_from_findings(self):
+        store, registration, snapshot = self._route_setup(
+            route_name='agy', executor_identity='agy-developer')
+        packet = self._guided_packet()
+        captured = []
+
+        def capture_runner(_route, request, **_kwargs):
+            captured.append(request)
+            raise RouteError('AGY_CONFIG_INVALID')
+
+        boundary = type('Boundary', (), {
+            'prepare': lambda _s, _r, _p, _d=(): ((), 'e' * 64),
+            'verify': lambda _s, _r, _p, _d=(), *, runner: {'verified': True, 'policy_sha256': 'e' * 64},
+        })()
+        args = Namespace(
+            task_id=TASK, provider='agy', mode='direct', context_stdin=False,
+            selection_source='PM', executor_task=EXECUTOR,
+            read_path=['tools/llmtool/llmtool/foo.py'],
+            write_path=['tools/llmtool/llmtool/foo.py'],
+            acceptance=['Repair finding F1.'],
+            egress_basis='Plain prose egress basis.',
+            owner_ref=None, repair_packet=packet, timeout=60, quota_basis=None,
+        )
+        route_cfg = {'routes': {'agy': {
+            'executable': '/usr/bin/true', 'denied_dirs': [], 'max_prompt_bytes': 1024 * 1024,
+        }}}
+        with patch.object(task_submission_cli, '_delegate_d6_binding',
+                          return_value=(registration, snapshot)), \
+             patch.object(task_completion, 'bind_executor_task',
+                          return_value=(registration, snapshot)), \
+             patch.object(task_submission_cli, '_validate_delegate_workflow_grants'), \
+             patch.object(task_submission_cli, '_delegate_timeout', return_value=60), \
+             patch.object(task_submission_cli, 'load_route_config', return_value=route_cfg), \
+             patch.object(task_submission_cli, '_agy_developer_profile',
+                          return_value=('gemini-test-1', 'low')), \
+             patch.object(task_submission_cli.shutil, 'which', return_value='/usr/bin/true'), \
+             patch.object(task_submission_cli, 'for_platform', return_value=boundary), \
+             patch.object(task_submission_cli, '_developer_card_prefix',
+                          return_value=('', '0' * 64)), \
+             patch.object(task_submission_cli, '_remote_receipt_test_policy',
+                          return_value='LOCAL'), \
+             patch.object(task_submission_cli, '_print'):
+            rc = task_submission_cli.run_task_agy_delegate(
+                args, store=store, route_runner=capture_runner)
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(captured), 1)
+        self._assert_prompt_has_guided_reference(captured[0]['prompt'])
+        self.assertEqual(store.get(TASK)['repair_packet'], start_failure.canonical(packet))
+
+    def test_gw_agent_route_delivers_labelled_pm_guidance_separate_from_reviewer(self):
+        store, registration, snapshot = self._route_setup(
+            route_name='gw-agent', executor_identity='agy-developer')
+        packet = self._guided_packet()
+        pkg = Path(self.temp.name) / 'gw_pkg'
+        (pkg / 'api_agent_gateway').mkdir(parents=True, mode=0o700)
+        pkg.chmod(0o700)
+        budgets = {
+            'max_turns': 8,
+            'max_input_tokens': 10000,
+            'max_output_tokens': 4096,
+            'max_wall_seconds': 60,
+            'max_tool_result_bytes': 1024,
+            'max_sent_bytes': 10240,
+        }
+        gw_route_cfg = {
+            'package_path': str(pkg),
+            'profile_name': 'gw-agent',
+            'authorization_ref': '#120',
+            'allowed_data_classes': ['synthetic'],
+            'budgets': budgets,
+            'profile': {
+                'auth_env': None,
+                'adapter': 'openai-chat-tools',
+                'context_cap_tokens': 8192,
+                'max_output_tokens': 4096,
+                'allowed_data_classes': ['synthetic'],
+            },
+        }
+        home = open_session_home(store.root, EXECUTOR)
+        seed_task = {
+            'read_paths': ['tools/llmtool/llmtool/foo.py'],
+            'write_paths': ['tools/llmtool/llmtool/foo.py'],
+            'egress_basis': 'Plain prose egress basis.',
+            'data_class': 'synthetic',
+            'budgets': dict(budgets),
+        }
+        write_session_binding(
+            home,
+            root_task_id=TASK,
+            executor_task_id=EXECUTOR,
+            session_id='1' * 32,
+            data_class='synthetic',
+            scope_digest=_scope_digest(seed_task),
+        )
+        captured = []
+
+        def capture_runner(_route, request, **_kwargs):
+            captured.append(request)
+            raise RouteError('GW_AGENT_STOPPED')
+
+        boundary = type('Boundary', (), {
+            'prepare': lambda _s, _r, _p, _d=(): ((), 'e' * 64),
+            'verify': lambda _s, _r, _p, _d=(), *, runner: {'verified': True, 'policy_sha256': 'e' * 64},
+        })()
+        args = Namespace(
+            task_id=TASK, provider='gw-agent', mode='direct', context_stdin=False,
+            selection_source='PM', executor_task=EXECUTOR,
+            read_path=['tools/llmtool/llmtool/foo.py'],
+            write_path=['tools/llmtool/llmtool/foo.py'],
+            acceptance=['Repair finding F1.'],
+            egress_basis='Plain prose egress basis.',
+            data_class='SYNTHETIC', timeout=60, repair_packet=packet, quota_basis=None,
+        )
+        with patch.object(task_submission_cli.gw_agent_sessions, 'sweep_quietly'), \
+             patch.object(worker_availability, 'gw_agent_refusal', return_value=None), \
+             patch.object(worker_availability, 'record_gw_agent_failure'), \
+             patch.object(task_submission_cli, '_delegate_d6_binding',
+                          return_value=(registration, snapshot)), \
+             patch.object(task_completion, 'bind_executor_task',
+                          return_value=(registration, snapshot)), \
+             patch.object(task_submission_cli, '_validate_delegate_workflow_grants'), \
+             patch.object(task_submission_cli, '_delegate_timeout', return_value=60), \
+             patch.object(task_submission_cli, 'load_route_config',
+                          return_value={'routes': {'gw-agent': gw_route_cfg}}), \
+             patch.object(task_submission_cli, '_gw_agent_endpoint', return_value=(
+                 {'type': 'openai-compatible', 'model': 'gw-test-1', 'base_url': 'http://127.0.0.1:8080'},
+                 {'max_tokens': 4096},
+             )), \
+             patch.object(repair_policy, 'gw_agent_max_turns', return_value=8), \
+             patch.object(task_submission_cli, 'installed_gateway_stale', return_value=False), \
+             patch.object(task_submission_cli, '_gw_agent_developer_profile',
+                          return_value=('gw-test-1', 'low')), \
+             patch.object(task_submission_cli, '_remote_receipt_test_policy',
+                          return_value='LOCAL'), \
+             patch.object(task_submission_cli.worker_dispatch, 'authorize_dispatch'), \
+             patch.object(task_submission_cli, 'for_platform', return_value=boundary), \
+             patch.object(task_submission_cli, 'capture_snapshot', return_value={'files': {}}), \
+             patch.object(task_submission_cli, '_record_gw_agent_skill_not_delivered'), \
+             patch.object(task_submission_cli, '_print'):
+            rc = task_submission_cli.run_task_gw_agent_delegate(
+                args, store=store, route_runner=capture_runner)
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(
+            captured[0]['task']['findings'],
+            [FAIL_BODY, 'PM guidance:\n' + GUIDANCE],
+        )
+
+    def test_retry_start_redelivers_stored_guided_repair_packet(self):
+        root_id = '1' * 32
+        repair_id = '2' * 32
+        packet = self._guided_packet(root_id=root_id)
+        base_packet = {k: v for k, v in packet.items() if k != 'pm_guidance'}
+        claim = {
+            'executor_task': EXECUTOR,
+            'pr': PR,
+            'head_sha': HEAD,
+            'version': 1,
+            'attempt': 1,
+            'state': 'DISPATCHED',
+            'comment_id': 501,
+            'packet_sha256': hashlib.sha256(
+                start_failure.canonical(base_packet).encode('utf-8')).hexdigest(),
+            'claimed_at': '2026-12-06T00:00:00Z',
+            'family': f'pr-{PR}',
+            'repair_task_id': repair_id,
+            'pm_guidance': {
+                'pm_session_id': 'pm-session-1',
+                'recorded_at': '2026-12-06T00:00:00Z',
+                'sha256': hashlib.sha256(GUIDANCE.encode('utf-8')).hexdigest(),
+            },
+        }
+        store, registration, snapshot = self._route_setup(
+            route_name='claude', executor_identity='claude-developer', task_id=repair_id)
+        store.create(self._valid_task_store_record(claim, task_id=root_id))
+
+        boundary = type('Boundary', (), {
+            'prepare': lambda _s, _r, _p, _d=(): ((), 'e' * 64),
+            'verify': lambda _s, _r, _p, _d=(), *, runner: {'verified': True, 'policy_sha256': 'e' * 64},
+        })()
+        first_args = Namespace(
+            task_id=repair_id, provider='claude', mode='direct', context_stdin=False,
+            selection_source='PM', executor_task=EXECUTOR,
+            read_path=['tools/llmtool/llmtool/foo.py'],
+            write_path=['tools/llmtool/llmtool/foo.py'],
+            acceptance=['Repair finding F1.'],
+            egress_basis='Plain prose egress basis.',
+            owner_ref=None, repair_packet=packet, timeout=60, quota_basis=None,
+        )
+        route_cfg = {'routes': {'claude': {'denied_dirs': [], 'max_prompt_bytes': 1024 * 1024}}}
+        retried = []
+
+        def first_runner(_route, _request, **_kwargs):
+            raise RouteError('CLAUDE_CONFIG_INVALID')
+
+        def retry_runner(_route, request, **_kwargs):
+            retried.append(request)
+            raise RouteError('CLAUDE_CONFIG_INVALID')
+
+        with patch.object(task_submission_cli, '_delegate_d6_binding',
+                          return_value=(registration, snapshot)), \
+             patch.object(task_completion, 'bind_executor_task',
+                          return_value=(registration, snapshot)), \
+             patch.object(task_submission_cli, '_validate_delegate_workflow_grants'), \
+             patch.object(task_submission_cli, '_delegate_timeout', return_value=60), \
+             patch.object(task_submission_cli, 'load_route_config', return_value=route_cfg), \
+             patch.object(task_submission_cli, '_claude_developer_profile',
+                          return_value=('claude-test-1', 'low', str(self.temp.name))), \
+             patch.object(task_submission_cli.shutil, 'which', return_value='/usr/bin/true'), \
+             patch.object(task_submission_cli, 'for_platform', return_value=boundary), \
+             patch.object(task_submission_cli, '_developer_card_prefix',
+                          return_value=('', '0' * 64)), \
+             patch.object(task_submission_cli, '_remote_receipt_test_policy',
+                          return_value='LOCAL'), \
+             patch.object(task_submission_cli, '_quota_gate', return_value=(None, None)), \
+             patch.object(pm_caller, 'check_caller'), \
+             patch.object(task_submission_cli, '_print'):
+            rc1 = task_submission_cli.run_task_claude_delegate(
+                first_args, store=store, route_runner=first_runner)
+            self.assertEqual(rc1, 1)
+            self.assertEqual(
+                store.get(repair_id)['repair_packet'],
+                start_failure.canonical(packet),
+            )
+
+            retry_args = Namespace(
+                task_id=repair_id, executor_task=EXECUTOR, pm_session='pm-session-1')
+            rc2 = task_submission_cli.run_task_retry_start(
+                retry_args, store=store, route_runner=retry_runner,
+                d6_unchanged=lambda *_a, **_kw: True)
+            self.assertEqual(rc2, 1)
+            self.assertEqual(len(retried), 1)
+            self._assert_prompt_has_guided_reference(retried[0]['prompt'])
+            self.assertEqual(len(store.get(repair_id)['start_failures']), 1)
+
+            # Tampering the stored repair_packet guidance is refused before route_runner.
+            store.update(
+                repair_id,
+                repair_packet=start_failure.canonical(dict(packet, pm_guidance=OTHER_GUIDANCE)),
+            )
+            with self.assertRaises(LLMToolError) as caught:
+                task_submission_cli.run_task_retry_start(
+                    retry_args, store=store, route_runner=retry_runner,
+                    d6_unchanged=lambda *_a, **_kw: True)
+            self.assertIn('START_RETRY_REPAIR_PACKET_MISMATCH', str(caught.exception))
+            self.assertEqual(len(retried), 1)
 
     # Acceptance 4: counts, gates, write scope and read scope are unchanged.
 
