@@ -337,7 +337,9 @@ class RealStoreArchiveMaxTests(unittest.TestCase):
         )
         callback = cli._direct_result_callback(task, registration, gate_mod.SOURCE, test_policy='LOCAL')
         completion = gate_mod.waiting_completion()
-        completion['evidence'] = dict(callback['evidence'])
+        completion['evidence'] = {
+            k: v for k, v in callback['evidence'].items() if k != 'test_policy'
+        }
         pending = gate_mod.claude_developer(direct_result_callback=callback)
         self.store.d6_bind_compare_and_update(
             task_id, executor_task_id=gate_mod.D6,
