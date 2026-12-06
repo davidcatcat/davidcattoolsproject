@@ -5,6 +5,7 @@ Run: python3 -B -m unittest discover -s scripts -p 'test_llmtool_term.py'
 from __future__ import annotations
 
 import base64
+import errno
 import http.client
 import io
 import json
@@ -582,6 +583,28 @@ class LockFileTests(unittest.TestCase):
         os.chmod(path, 0o666)
         self.assertIsNotNone(self.take(state))
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_a_failed_mode_correction_is_raised_not_taken_for_another_host(self):
+        state = short_tmp(self)
+        path = os.path.join(state, term.LOCK_NAME)
+        with open(path, "w"):
+            pass
+        os.chmod(path, 0o666)
+        with mock.patch.object(term.os, "fchmod", side_effect=PermissionError("fchmod refused")):
+            with self.assertRaises(PermissionError):
+                term._take_lock(state)
+            with self.assertRaises(PermissionError):
+                term.serve(state)                           # serve does not exit as "already running"
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o666)
+        self.assertIsNotNone(self.take(state))              # the failed attempts left no lock held
+
+    def test_a_lock_error_other_than_contention_is_raised(self):
+        state = short_tmp(self)
+        with mock.patch.object(term.fcntl, "flock", side_effect=OSError(errno.ENOLCK, "no locks")):
+            with self.assertRaises(OSError) as caught:
+                term._take_lock(state)
+        self.assertNotIsInstance(caught.exception, BlockingIOError)
+        self.assertEqual(caught.exception.errno, errno.ENOLCK)
 
 
 class VendorHashTests(unittest.TestCase):

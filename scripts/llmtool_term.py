@@ -604,15 +604,27 @@ def _take_lock(state_dir: str) -> int | None:
     to os.open (a mask such as 0777 leaves mode 000), so the opened file is set
     to 0600 with os.fchmod whenever its mode is anything else. A file this user
     owns but cannot open (for example mode 000 left by an earlier start) is set
-    to 0600 and opened once more. A link in its place is not followed."""
+    to 0600 and opened once more. A link in its place is not followed.
+
+    Only lock contention (the lock is held elsewhere) gives None. Any other
+    error, including a failed mode check or mode correction, is raised, so a
+    host that could not make its lock file owner-only does not pass for one
+    that found another host already running."""
     fd = _open_lock(os.path.join(state_dir, LOCK_NAME))
     try:
         if os.fstat(fd).st_mode & 0o7777 != 0o600:
             os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
-        return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
     return fd
 
 
