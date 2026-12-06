@@ -295,6 +295,19 @@ def _ssh_transport(argv, script, timeout):
                           stderr=subprocess.PIPE, timeout=timeout, check=False)
 
 
+def _cached_remote_receipt(store, task_id, task, *, executor_task, sha, selected, command_digest):
+    for known in reversed(task.get('remote_test_receipts', [])):
+        if (known.get('executor_task') != executor_task or known.get('source_sha') != sha):
+            continue
+        if (known.get('modules') == list(selected) and known.get('command_digest') == command_digest and
+                (known.get('result') == 'SHA_MISMATCH' or pass_receipt_covers(known, selected))):
+            record_remote_test_event(store, task_id, known)
+            return known
+        # A newer same-head receipt supersedes older cached test evidence.
+        break
+    return None
+
+
 def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
                     store=None, config_path=None, transport=None,
                     hosted=False, get=None, post=None, get_bytes=None, now=None,
@@ -404,46 +417,67 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     module_timeout, total_timeout = _remote_test_timeouts(timeout)
     argv = _ssh_argv(config, sha, ref, selected, module_timeout, total_timeout)
     command_digest = _command_digest(argv)
-    for known in reversed(task.get('remote_test_receipts', [])):
-        if (known.get('executor_task') != executor_task or known.get('source_sha') != sha):
-            continue
-        if (known.get('modules') == list(selected) and known.get('command_digest') == command_digest and
-                (known.get('result') == 'SHA_MISMATCH' or pass_receipt_covers(known, selected))):
-            record_remote_test_event(store, task_id, known)
-            return known
-        # A newer same-head receipt supersedes older cached test evidence.
-        break
+    cached = _cached_remote_receipt(
+        store, task_id, task, executor_task=executor_task, sha=sha,
+        selected=selected, command_digest=command_digest)
+    if cached is not None:
+        return cached
     if transport is None:
         transport = _ssh_transport
-    try:
-        result = transport(argv, _REMOTE_SCRIPT, timeout)
-    except subprocess.TimeoutExpired as exc:
-        return _record_outcome(store, task_id, task, result='TIMEOUT', code='SSH_TIMEOUT',
-                               executor_task=executor_task, sha=sha, modules=selected,
-                               diagnostic=_ssh_timeout_diagnostic(exc, module_count=len(selected)))
-    except (OSError, ConnectionError):
-        return _record_outcome(store, task_id, task, result='UNAVAILABLE', code='SSH_UNAVAILABLE',
-                               executor_task=executor_task, sha=sha, modules=selected)
-    stdout = result.stdout if type(result.stdout) is bytes else str(result.stdout).encode()
-    if result.returncode != 0 and not stdout:
-        if result.returncode == 75:
-            return _record_outcome(store, task_id, task, result='UNAVAILABLE', code='REMOTE_BUSY',
+    from . import ec2_test_line
+    with ec2_test_line.enter_ec2_test_line(task_id=task_id, head=sha):
+        try:
+            fresh_reg = read_d6_registration(executor_task, common_dir)
+            fresh_head = getattr(fresh_reg, 'result_sha', None)
+            if type(fresh_head) is not str or _SHA.fullmatch(fresh_head) is None:
+                return denied('RECEIPT_HEAD_UNRECORDED')
+        except Exception:
+            return denied('RECEIPT_HEAD_UNRECORDED')
+        if fresh_head != sha:
+            return denied('RECEIPT_HEAD_MISMATCH')
+        try:
+            fresh_task = store.get(task_id)
+        except (KeyError, LLMToolError):
+            return {'result': 'UNKNOWN', 'code': 'TASK_UNREADABLE',
+                    'persisted': False, 'delivery': 'NOT_DELIVERED_TASK_UNREADABLE',
+                    'event_id': None}
+        cached = _cached_remote_receipt(
+            store, task_id, fresh_task, executor_task=executor_task, sha=sha,
+            selected=selected, command_digest=command_digest)
+        if cached is not None:
+            return cached
+        try:
+            result = ec2_test_line.run_with_busy_retry(
+                lambda: transport(argv, _REMOTE_SCRIPT, timeout),
+                busy_budget_seconds=total_timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return _record_outcome(store, task_id, fresh_task, result='TIMEOUT', code='SSH_TIMEOUT',
+                                   executor_task=executor_task, sha=sha, modules=selected,
+                                   diagnostic=_ssh_timeout_diagnostic(exc, module_count=len(selected)))
+        except (OSError, ConnectionError):
+            return _record_outcome(store, task_id, fresh_task, result='UNAVAILABLE', code='SSH_UNAVAILABLE',
                                    executor_task=executor_task, sha=sha, modules=selected)
-        if result.returncode == 76:
-            return _record_outcome(store, task_id, task, result='UNAVAILABLE', code='REMOTE_LOCK_UNSAFE',
+        stdout = result.stdout if type(result.stdout) is bytes else str(result.stdout).encode()
+        if result.returncode != 0 and not stdout:
+            if result.returncode == 75:
+                return _record_outcome(store, task_id, fresh_task, result='UNAVAILABLE', code='REMOTE_BUSY',
+                                       executor_task=executor_task, sha=sha, modules=selected)
+            if result.returncode == 76:
+                return _record_outcome(store, task_id, fresh_task, result='UNAVAILABLE', code='REMOTE_LOCK_UNSAFE',
+                                       executor_task=executor_task, sha=sha, modules=selected)
+            return _record_outcome(store, task_id, fresh_task, result='UNAVAILABLE', code='SSH_FAILED',
                                    executor_task=executor_task, sha=sha, modules=selected)
-        return _record_outcome(store, task_id, task, result='UNAVAILABLE', code='SSH_FAILED',
-                               executor_task=executor_task, sha=sha, modules=selected)
-    parsed = _validate_remote_receipt(stdout, sha=sha, modules=selected)
-    if (parsed is None or
-            (parsed['result'] == 'PASS' and not pass_receipt_covers(parsed, selected))):
-        return _record_outcome(store, task_id, task, result='UNKNOWN', code='RECEIPT_INVALID',
-                               executor_task=executor_task, sha=sha, modules=selected)
-    receipt = dict(parsed, task_id=task_id, run_id=task['run_id'],
-                   executor_task=executor_task, pm_session=task['pm_session_id'],
-                   command_digest=command_digest)
-    receipt['receipt_digest'] = hashlib.sha256(_json_bytes(receipt)).hexdigest()
-    saved = store.append_remote_test_receipt(task_id, receipt)
-    record_remote_test_event(store, task_id, saved)
-    return saved
+        parsed = _validate_remote_receipt(stdout, sha=sha, modules=selected)
+        if (parsed is None or
+                (parsed['result'] == 'PASS' and not pass_receipt_covers(parsed, selected))):
+            return _record_outcome(store, task_id, fresh_task, result='UNKNOWN', code='RECEIPT_INVALID',
+                                   executor_task=executor_task, sha=sha, modules=selected)
+        receipt = dict(parsed, task_id=task_id, run_id=fresh_task['run_id'],
+                       executor_task=executor_task, pm_session=fresh_task['pm_session_id'],
+                       command_digest=command_digest)
+        receipt['receipt_digest'] = hashlib.sha256(_json_bytes(receipt)).hexdigest()
+        saved = store.append_remote_test_receipt(task_id, receipt)
+        record_remote_test_event(store, task_id, saved)
+        return saved
 

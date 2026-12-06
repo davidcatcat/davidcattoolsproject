@@ -882,8 +882,11 @@ class RemoteTestTests(unittest.TestCase):
         def transport(argv, script, timeout):
             return SimpleNamespace(stdout=b'', stderr=b'', returncode=75)
 
+        # #3657: allow the EC2 waiting line without waiting the full busy budget.
         with patch.object(remote_test, 'read_d6_registration',
-                          return_value=SimpleNamespace(result_sha=SHA)):
+                          return_value=SimpleNamespace(result_sha=SHA)), \
+                patch('llmtool.ec2_test_line.run_with_busy_retry',
+                      side_effect=lambda call, **kw: call()):
             result = remote_test.run_remote_test(
                 self.store.task['task_id'], executor_task='d6-task', sha=SHA,
                 ref='refs/pull/425/head', modules=('test_remote_test',), store=self.store,

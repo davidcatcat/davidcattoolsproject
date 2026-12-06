@@ -164,6 +164,45 @@ which called the "GitHub pre-PR" selection decided and closed) is withdrawn for
 this design, while historical evidence stays as recorded. This note assumes no
 workflow file, no hosted CI configuration, and no external repository operation.
 
+## EC2 waiting line (#3657)
+
+Every EC2 exact-head test call (`run_remote_test`) and every EC2 incident test
+call (`run_incident_remote_test`) made from this Mac passes through one
+first-come-first-served waiting line kept in the per-user llmtool state
+directory (`ec2-test-line`), shared by all of the user's processes; `local` and
+`github` (hosted) backends do not use the line. A waiting call blocks in its
+own process and proceeds automatically when it reaches the front, with no waker
+process or daemon.
+
+### Invariants
+
+1. **Single active call:** at most one EC2 call from this Mac is past the line
+   at any moment (`holder.lock`).
+2. **Dead-process liveness:** each place holds an exclusive `flock` on its own
+   place file, so a place held by a process that dies stops counting at once
+   without any cleanup command.
+3. **Arrival order (FCFS):** each arriving call receives a monotonic sequence
+   number under `line.lock` and waits only on earlier places (`seq < my_seq`),
+   never on a place that arrived after it.
+4. **Release on any exit:** leaving the line—normally, by timeout, by
+   exception, or by interrupt—releases and removes the place.
+
+### Bounds
+
+- **Busy retry:** when the first call in line receives an EC2 busy answer
+  (exit code `75` with empty stdout), it keeps its place and retries for no
+  longer than one full remote-test time budget taken from the configured
+  `remote_test_total_timeout_seconds` value, after which it returns the
+  unchanged `UNAVAILABLE` / `REMOTE_BUSY` outcome. Timeout, unreachable, and
+  unsafe-lock outcomes are never retried by the line.
+- **Stale-waiter exit:** when a waiter's turn comes, if its head has moved or a
+  valid receipt for that head and module list already exists, it leaves the line
+  without making an EC2 call.
+- **Directory and file safety:** the line directory and place files are created
+  with owner-only permissions (`0o700` / `0o600`), hold only non-secret
+  metadata (task/incident id, head, pid, arrival time, state), and refuse
+  symlinked or foreign-owned directories.
+
 ## Gates for this note
 
 - Exact-head hosted docs check: this file is verified against the exact
