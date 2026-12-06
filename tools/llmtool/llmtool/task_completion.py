@@ -1219,6 +1219,51 @@ def _review_family_compatible(developer, reviewer_identity):
     return reviewer_family != developer_family
 
 
+def _task_has_recorded_handoff(task):
+    """#3678 HF-1b: True when the Task records a review repair claim.
+
+    Only such a Task can carry a direct handoff to a successor writer; any
+    other Task keeps its root-author family reading exactly as before.
+    """
+    if type(task) is not dict:
+        return False
+    claims = task.get('review_repair_claims')
+    return type(claims) is list and bool(claims)
+
+
+def _head_writer_families(task, store=None):
+    """#3678 HF-1b: the HF-1a writer family set of a reviewed head, or None.
+
+    The set comes from ``reviewer_families.head_writer_families`` and is never
+    restated here. A Task store is opened only when the Task records a handoff
+    and the caller passed none.
+    """
+    from . import reviewer_families
+    if store is None and _task_has_recorded_handoff(task):
+        from .task_store import TaskStore
+        store = TaskStore()
+    return reviewer_families.head_writer_families(task, store)
+
+
+def _review_task_family_compatible(task, reviewer_identity, store=None):
+    """#3678 HF-1b: is this Reviewer allowed for every family that wrote the head.
+
+    A Task with no recorded handoff is decided exactly as before, by the root
+    author record. Otherwise the HF-1a family set decides: the Reviewer is
+    refused when its family matches any writer family, or when the set is the
+    cannot-establish value (None).
+    """
+    if type(task) is not dict:
+        return False
+    if not _review_family_compatible(task.get('developer'), reviewer_identity):
+        return False
+    if not _task_has_recorded_handoff(task):
+        return True
+    from . import reviewer_families
+    return reviewer_families.reviewer_allowed_for_families(
+        _head_writer_families(task, store), reviewer_identity)
+
+
 def _company_gw_text_proposal_pm_session(task_record, executor_identity):
     """Return the PM session of a PM-applied company-gw text-proposal Task, else None.
 
@@ -1395,8 +1440,8 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
         if marker_pass:
             pass_task = load_completion_task_record()
             if (type(pass_task) is not dict or
-                    not _review_family_compatible(
-                        pass_task.get('developer'), reviewer.trusted_agent_id)):
+                    not _review_task_family_compatible(
+                        pass_task, reviewer.trusted_agent_id)):
                 unsupported_family_comment = True
         # #1019: Codex and the AGY Reviewer both return a structured, fully
         # binding PASS. Each is accepted only from its own Reviewer D6 and its
@@ -1456,8 +1501,8 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
                         type(classified) is tuple and len(classified) >= 3 and
                         _rc.eligible_to_pass(_rc.classify_verdict_word(
                             classified[2], _rc.PLACE_EVENT_OUTCOME)) and
-                        _review_family_compatible(
-                            codex_task_record.get('developer'), reviewer.trusted_agent_id) and
+                        _review_task_family_compatible(
+                            codex_task_record, reviewer.trusted_agent_id) and
                         len(matching_claims) == 1 and bool(claim_body) and
                         claim_body == comment_body)
                 except (LLMToolError, KeyError, TypeError, ValueError, IndexError):
@@ -1477,8 +1522,8 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
             claude_family_compatible = (
                 reviewer.trusted_agent_id == 'claude-reviewer' and
                 type(claude_task_record) is dict and
-                _review_family_compatible(claude_task_record.get('developer'),
-                                          reviewer.trusted_agent_id))
+                _review_task_family_compatible(claude_task_record,
+                                               reviewer.trusted_agent_id))
         else:
             claude_family_compatible = False
         accepted = (marker_pass and (
@@ -1525,9 +1570,7 @@ def collect_github_evidence(*, pr_number, result_sha, task_id, run_id,
     if ('REVIEW_DEVELOPER_FAMILY_UNSUPPORTED' not in missing and review is not None and
             (review.get('state') in accepting_states or review_source == 'PR_COMMENT')):
         completion_task = load_completion_task_record()
-        developer = (completion_task.get('developer')
-                     if type(completion_task) is dict else None)
-        if not _review_family_compatible(developer, reviewer.trusted_agent_id):
+        if not _review_task_family_compatible(completion_task, reviewer.trusted_agent_id):
             missing.append('REVIEW_DEVELOPER_FAMILY_UNSUPPORTED')
     if review is None:
         missing.append('FORMAL_REVIEW_MISSING')
