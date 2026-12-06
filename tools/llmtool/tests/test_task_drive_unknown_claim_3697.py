@@ -5,8 +5,12 @@ import unittest
 from llmtool import task_drive
 
 _TREE = 'd' * 64
-# Synthetic 32-hex repair Task id; no real Task or credential is named.
-_REPAIR_TASK = '789ba36f' * 4
+# Synthetic Task and executor names, PR and 32-hex repair Task id; no real Task,
+# D6 or credential is named.
+_TASK = 'root-task'
+_EXECUTOR = 'executor-d6'
+_PR = 1234
+_REPAIR_TASK = '0123456789abcdef' * 2
 
 
 class UnknownRepairClaimDriveTests(unittest.TestCase):
@@ -23,26 +27,34 @@ class UnknownRepairClaimDriveTests(unittest.TestCase):
                 self.fail('drive polled a step it should have stopped on')
             return results.pop(0)
 
-        return task_drive.drive(task_id='t', advance_call=advance,
+        return task_drive.drive(task_id=_TASK, advance_call=advance,
                                 code_tree_read=lambda: _TREE,
                                 quota_read=self.quota_ok, sleep=pauses.append,
                                 **kwargs)
 
     def assert_names_recovery(self, result, repair_task_id):
         command = result['next']
-        self.assertIn('task repair', command)
-        self.assertIn('--recover-claim', command)
-        self.assertIn(repair_task_id, command)
+        expected = (f'llmtool task repair {_TASK} --executor-task {_EXECUTOR} '
+                    f'--pr {_PR} --recover-claim {repair_task_id}')
+        self.assertEqual(command, expected)
         self.assertEqual(result['result']['next_command'], command)
         self.assertEqual(result['result']['next_action'], command)
+        # The root Task is positional; each option keeps its own value.
+        tokens = command.split()
+        self.assertEqual(tokens[3], _TASK)
+        self.assertEqual(tokens[4:6], ['--executor-task', _EXECUTOR])
+        self.assertEqual(tokens[6:8], ['--pr', str(_PR)])
+        self.assertEqual(tokens[8:10], ['--recover-claim', repair_task_id])
 
     def test_unknown_ec2_repair_claim_stops_with_code_and_recovery(self):
         calls, pauses = [], []
         result = self.drive([
-            {'task_id': 't', 'step': 'WAITING_REPAIR',
+            {'task_id': _TASK, 'step': 'WAITING_REPAIR',
              'codes': ['DELEGATE_HOLD_REFUSED'],
              'result': {'claim': {'state': 'UNKNOWN',
                                   'repair_task_id': _REPAIR_TASK,
+                                  'executor_task': _EXECUTOR,
+                                  'pr': _PR,
                                   'next_action': 'task delegate'}}},
         ], calls, pauses, max_steps=30, poll_seconds=1)
 
@@ -56,8 +68,9 @@ class UnknownRepairClaimDriveTests(unittest.TestCase):
     def test_unknown_repair_claim_at_top_level_also_stops(self):
         calls, pauses = [], []
         result = self.drive([
-            {'task_id': 't', 'step': 'WAITING_REPAIR', 'codes': [],
-             'claim': {'state': 'UNKNOWN', 'task_id': _REPAIR_TASK}},
+            {'task_id': _TASK, 'step': 'WAITING_REPAIR', 'codes': [],
+             'claim': {'state': 'UNKNOWN', 'task_id': _REPAIR_TASK,
+                       'executor_task': _EXECUTOR, 'pr': _PR}},
         ], calls, pauses, max_steps=30, poll_seconds=1)
 
         self.assertEqual(len(calls), 1)
@@ -68,10 +81,10 @@ class UnknownRepairClaimDriveTests(unittest.TestCase):
     def test_claimed_repair_claim_is_still_polled_as_before(self):
         calls, pauses = [], []
         result = self.drive([
-            {'task_id': 't', 'step': 'WAITING_REPAIR', 'codes': [],
+            {'task_id': _TASK, 'step': 'WAITING_REPAIR', 'codes': [],
              'result': {'claim': {'state': 'CLAIMED',
                                   'repair_task_id': _REPAIR_TASK}}},
-            {'task_id': 't', 'step': 'CLOSED', 'codes': []},
+            {'task_id': _TASK, 'step': 'CLOSED', 'codes': []},
         ], calls, pauses, max_steps=8, poll_seconds=2)
 
         self.assertEqual(len(calls), 2)

@@ -85,15 +85,23 @@ def _unknown_repair_claim(result):
 def _unknown_repair_claim_stop(task_id, result, claim, completed):
     """Stop on an UNKNOWN repair claim and name its one documented recovery.
 
-    #3697: polling cannot change an UNKNOWN claim. The result names
-    ``task repair`` with ``--recover-claim`` and the claim's repair Task id.
+    #3697: polling cannot change an UNKNOWN claim. The result names the
+    documented ``llmtool task repair TASK --executor-task D6 --pr N
+    --recover-claim REPAIR_TASK_ID`` with the claim's own executor, PR and
+    repair Task id, in that argument order.
     """
     repair_task_id = claim.get('repair_task_id')
     if type(repair_task_id) is not str or not repair_task_id:
         repair_task_id = claim.get('task_id')
-    command = 'llmtool task repair --recover-claim'
-    if type(repair_task_id) is str and repair_task_id:
-        command = f'llmtool task repair {repair_task_id} --recover-claim'
+    executor_task = claim.get('executor_task')
+    if type(executor_task) is not str or not executor_task:
+        executor_task = 'D6'
+    pr_number = claim.get('pr')
+    pr_token = str(pr_number) if type(pr_number) is int and pr_number > 0 else 'N'
+    repair_token = (repair_task_id if type(repair_task_id) is str and repair_task_id
+                    else 'REPAIR_TASK_ID')
+    command = (f'llmtool task repair {task_id} --executor-task {executor_task} '
+               f'--pr {pr_token} --recover-claim {repair_token}')
     body = result.get('result')
     body = dict(body) if type(body) is dict else {}
     body['next_action'] = command
