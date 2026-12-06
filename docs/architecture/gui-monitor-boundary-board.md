@@ -49,6 +49,7 @@ All routes are under `/<access value>/`. The Host check comes first.
 | GET only (HEAD gets 404) | `term-list` | the terminal host's session list (id, title, created, alive, exit code of each session) | `llmtool_board_term.list_sessions`; host side `llmtool_term.py` `Session.info` |
 | GET only (HEAD gets 404) | `term-ws?id=&cols=&rows=` | WebSocket upgrade, then a two-way byte bridge to one terminal session | `llmtool_board_term.websocket` |
 | POST | `term-new`, `term-rename`, `term-close` | a JSON body of at most 4096 bytes (`BODY_MAX`; an absent or zero `Content-Length` is read as `{}`); the keys `id`, `title`, `cols`, `rows` are passed on as host request `new`, `rename` or `close` | `BoardRequestHandler.do_POST`, `llmtool_board_term.post` |
+| POST | `notices-clear` (not on the terminal-only server, and only when the server was given the board's `clear_notices`) | Needs the same `Origin` as the terminal POST routes (`same_origin`), else 403. The body is not read. Calls `Board.clear_notices`, which saves the current time, mode 0600, in `~/.local/state/llmtool/gui-board-notices-seen` (`NOTICE_SEEN_FILE`, `write_private`); `lineage_items` then leaves out notices raised up to that time. Answers `{"ok":true}`, or 500 `{"ok":false}` when the file cannot be written. Owner 2026-12-06. Tests: `ServerTests.test_notices_clear_is_same_origin_only`, `test_cleared_notices_stay_hidden_and_later_ones_show`. | `do_POST`, `Board.clear_notices`, `read_notice_seen` |
 | POST | any other route | 405 with `Allow: GET, HEAD` | `do_POST` |
 | PUT, PATCH, DELETE, OPTIONS | any path | 405 with `Allow: GET, HEAD` after the Host check (no access value needed, no data in the answer) | `llmtool_monitor.py` `StateRequestHandler.do_PUT` and the others |
 | any other method | any path | `BaseHTTPRequestHandler` (stdlib, section 12) finds no handler and calls `send_error`, which is overridden to send `Error <code>` only (no Host check, no data) | `llmtool_monitor.py` `StateRequestHandler.send_error` |
@@ -163,7 +164,7 @@ The board code opens Task records, the umbrella file, the registry files and the
 
 ## 7. The Terminal routes: the one deliberate exception
 
-The board, home and office pages and their data (`board.json`) are read-only towards llmtool Task records and towards GitHub. The Terminal routes are not: they give the Owner an interactive login shell (`BoardRequestHandler` docstring: "the Terminal page ... is the one interactive part").
+The board, home and office pages and their data (`board.json`) are read-only towards llmtool Task records and towards GitHub; the office page's `notices-clear` POST (section 3) writes one local time and nothing else. The Terminal routes are not read-only: they give the Owner an interactive login shell (`BoardRequestHandler` docstring: "the Terminal page ... is the one interactive part").
 
 What the routes let a caller do (`llmtool_board_term.py` `post`, `websocket`, `list_sessions`; `llmtool_term.py` `handle`, `Host`, `Session`):
 
