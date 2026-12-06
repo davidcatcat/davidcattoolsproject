@@ -248,8 +248,6 @@ DEVELOPER_ROUTE = TimeoutPair(Obj(
         "max_diff_bytes": Int(1024, ROUTE_MAX_BYTE_BOUND),
         # #2281: same rule as developer_routes.base max_prompt_bytes_ok (1..5 MiB).
         "max_prompt_bytes": Int(1, ROUTE_MAX_BYTE_BOUND),
-        "max_source_file_bytes": Int(1, ROUTE_MAX_BYTE_BOUND),
-        "max_source_total_bytes": Int(1, ROUTE_MAX_BYTE_BOUND),
         # #2281 L9, #2281 limit unblock: gw-agent per-Task budgets object.
         # max_wall_seconds is 10800 s, no shorter than route default_timeout (10800 s)
         # and bounded by max_timeout (18000 s). Basis: the route default timeout and

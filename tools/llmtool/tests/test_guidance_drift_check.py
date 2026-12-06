@@ -511,11 +511,15 @@ class RuleFileSchemaTests(unittest.TestCase):
         routes["routes"]["fixture"]["max_prompt_bytes"] = 5242880
         self.assertEqual(self.findings_after("developer-routes.json", routes), [])
 
-    def test_max_source_bytes_accepted(self):
-        routes = fixture_routes()
-        routes["routes"]["fixture"]["max_source_file_bytes"] = 5242880
-        routes["routes"]["fixture"]["max_source_total_bytes"] = 5242880
-        self.assertEqual(self.findings_after("developer-routes.json", routes), [])
+    def test_retired_max_source_bytes_rejected(self):
+        for key in ("max_source_file_bytes", "max_source_total_bytes"):
+            with self.subTest(key=key):
+                routes = fixture_routes()
+                routes["routes"]["fixture"][key] = 5242880
+                self.assertIn(
+                    f'tools/llmtool/developer-routes.json: RULE_SCHEMA $.routes.fixture has unknown key "{key}"',
+                    self.findings_after("developer-routes.json", routes),
+                )
 
     def test_budgets_accepted(self):
         routes = fixture_routes()
@@ -564,18 +568,6 @@ class RuleFileSchemaTests(unittest.TestCase):
                 **routes["routes"]["fixture"], "max_prompt_bytes": True}}}, "must be an integer >= 1"),
             ("developer-routes.json", {**routes, "routes": {"fixture": {
                 **routes["routes"]["fixture"], "max_prompt_bytes": "65536"}}}, "must be an integer >= 1"),
-            ("developer-routes.json", {**routes, "routes": {"fixture": {
-                **routes["routes"]["fixture"], "max_source_file_bytes": 0}}}, "must be an integer >= 1"),
-            ("developer-routes.json", {**routes, "routes": {"fixture": {
-                **routes["routes"]["fixture"], "max_source_file_bytes": True}}}, "must be an integer >= 1"),
-            ("developer-routes.json", {**routes, "routes": {"fixture": {
-                **routes["routes"]["fixture"], "max_source_file_bytes": "1048576"}}}, "must be an integer >= 1"),
-            ("developer-routes.json", {**routes, "routes": {"fixture": {
-                **routes["routes"]["fixture"], "max_source_total_bytes": 0}}}, "must be an integer >= 1"),
-            ("developer-routes.json", {**routes, "routes": {"fixture": {
-                **routes["routes"]["fixture"], "max_source_total_bytes": True}}}, "must be an integer >= 1"),
-            ("developer-routes.json", {**routes, "routes": {"fixture": {
-                **routes["routes"]["fixture"], "max_source_total_bytes": "2097152"}}}, "must be an integer >= 1"),
             ("developer-routes.json", {**routes, "routes": {"fixture": {
                 **routes["routes"]["fixture"], "budgets": "not-a-dict"}}}, "must be an object"),
             ("developer-routes.json", {**routes, "routes": {"fixture": {

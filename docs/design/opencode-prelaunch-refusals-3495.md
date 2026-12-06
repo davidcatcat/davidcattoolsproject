@@ -138,13 +138,12 @@ These refusals occur after the CAS in `task_submission_cli.py` `run_task_opencod
 | `TIMEOUT_INVALID` | `opencode_direct_developer.py` `resolved_timeout` | `DEVELOPER_UNAVAILABLE`, `TIMEOUT_INVALID`, `execution=None` | Pre-start only |
 | `TIMEOUT_OVER_HARD_CAP` | `opencode_direct_developer.py` `resolved_timeout` | `DEVELOPER_UNAVAILABLE`, `TIMEOUT_OVER_HARD_CAP`, `execution=None` | Pre-start only |
 | `TIMEOUT_OVER_ROUTE_MAX` | `opencode_direct_developer.py` `resolved_timeout` | `DEVELOPER_UNAVAILABLE`, `TIMEOUT_OVER_ROUTE_MAX`, `execution=None` | Pre-start only |
-| `ROUTE_CONFIG_INVALID` | `opencode_direct_developer.py` `resolved_timeout`, `resolved_max_prompt_bytes`, `resolved_max_source_file_bytes`, `resolved_max_source_total_bytes` | `DEVELOPER_UNAVAILABLE`, `ROUTE_CONFIG_INVALID`, `execution=None` | Pre-start only |
+| `ROUTE_CONFIG_INVALID` | `opencode_direct_developer.py` `resolved_timeout`, `resolved_max_prompt_bytes` | `DEVELOPER_UNAVAILABLE`, `ROUTE_CONFIG_INVALID`, `execution=None` | Pre-start only |
 | `OPENCODE_BUDGET_INVALID` | `opencode_direct_developer.py` `resolved_timeout` | `DEVELOPER_UNAVAILABLE`, `OPENCODE_BUDGET_INVALID`, `execution=None` | Pre-start only |
 | `OPENCODE_PROMPT_INVALID` | `opencode_direct_developer.py` `_screen_prompt` | `DEVELOPER_UNAVAILABLE`, `OPENCODE_PROMPT_INVALID`, `execution=None` | Pre-start only |
 | `OPENCODE_PROMPT_SENSITIVE` | `opencode_direct_developer.py` `_screen_prompt` | `DEVELOPER_UNAVAILABLE`, `OPENCODE_PROMPT_SENSITIVE`, `execution=None` | Pre-start only |
 | `OPENCODE_PROMPT_TOO_LARGE` | `opencode_direct_developer.py` `_screen_prompt` | `DEVELOPER_UNAVAILABLE`, `OPENCODE_PROMPT_TOO_LARGE`, `execution=None` | Pre-start only |
 | `OPENCODE_SOURCE_INVALID` | `opencode_direct_developer.py` `_read_scoped_file` | `DEVELOPER_UNAVAILABLE`, `OPENCODE_SOURCE_INVALID`, `execution=None` | Pre-start only |
-| `OPENCODE_SOURCE_TOO_LARGE` | `opencode_direct_developer.py` `_read_scoped_file`, `_screen_sources` | `DEVELOPER_UNAVAILABLE`, `OPENCODE_SOURCE_TOO_LARGE`, `execution=None` | Pre-start only |
 | `OPENCODE_SOURCE_CHANGED` | `opencode_direct_developer.py` `_read_scoped_file`, `run` | `DEVELOPER_UNAVAILABLE`, `OPENCODE_SOURCE_CHANGED`, `execution=None` | Pre-start only |
 | `OPENCODE_SOURCE_UNAVAILABLE` | `opencode_direct_developer.py` `_screen_sources` | `DEVELOPER_UNAVAILABLE`, `OPENCODE_SOURCE_UNAVAILABLE`, `execution=None` | Pre-start only |
 | `OPENCODE_DELIVERY_CALLBACK_INVALID` | `opencode_direct_developer.py` `run` | `DEVELOPER_UNAVAILABLE`, `OPENCODE_DELIVERY_CALLBACK_INVALID`, `execution=None` | Pre-start only |
@@ -162,6 +161,8 @@ These refusals occur after the CAS in `task_submission_cli.py` `run_task_opencod
 | `OPENCODE_ADAPTER_UNKNOWN` | `task_submission_cli.py` `run_task_opencode_delegate` | `DEVELOPER_OUTCOME_UNKNOWN`, `OPENCODE_ADAPTER_UNKNOWN`, `execution` present (`status='UNKNOWN'`) | **Also post-start** (see [Section 5](#5-refusals-that-can-also-be-raised-after-the-opencode-process-starts)) |
 | `OPENCODE_INTERRUPTED` | `task_submission_cli.py` `_persist_opencode_interruption` | `DEVELOPER_OUTCOME_UNKNOWN`, `OPENCODE_INTERRUPTED`, `execution` present (`status='UNKNOWN'`) | **Also post-start** (see [Section 5](#5-refusals-that-can-also-be-raised-after-the-opencode-process-starts)) |
 | `OPENCODE_HOST_TERMINATED` | `task_submission_cli.py` `_persist_opencode_interruption` | `DEVELOPER_OUTCOME_UNKNOWN`, `OPENCODE_HOST_TERMINATED`, `execution` present (`status='UNKNOWN'`) | **Also post-start** (see [Section 5](#5-refusals-that-can-also-be-raised-after-the-opencode-process-starts)) |
+
+**Removed read-size limit (#3643):** The per-file and total read-size limit (`OPENCODE_SOURCE_TOO_LARGE`, `max_source_file_bytes`, and `max_source_total_bytes`) was removed by Owner decision on [#3643](https://github.com/davidcatcat/davidcattoolsproject/issues/3643) so OpenCode has no read-size limit, matching the other AI Developer routes. The route configuration (`developer-routes.json`) and its loader (`developer_routes.load_route_config()`) no longer define or accept `max_source_file_bytes` or `max_source_total_bytes`; a configuration that still carries either retired key is refused with `ROUTE_CONFIG_INVALID`, the same way the loader treats any unknown or retired key.
 
 ---
 

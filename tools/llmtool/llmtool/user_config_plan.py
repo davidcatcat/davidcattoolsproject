@@ -184,8 +184,6 @@ ROUTE_LIMITS_DECLARATION = MappingProxyType({
     'max_diff_bytes': Field(INTEGER, required=False),
     'max_task_paths': Field(INTEGER, required=False),
     'max_prompt_bytes': Field(INTEGER, required=False),
-    'max_source_file_bytes': Field(INTEGER, required=False),
-    'max_source_total_bytes': Field(INTEGER, required=False),
 })
 
 #: The home LLM (gw-agent) profile: the keys ``GwAgentRoute`` reads, with

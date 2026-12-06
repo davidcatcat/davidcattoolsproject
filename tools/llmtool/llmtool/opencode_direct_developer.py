@@ -45,12 +45,6 @@ MAX_OUTPUT_TOKENS = 32768
 DEFAULT_AGENT_STEPS = 1000
 MIN_AGENT_STEPS = 3
 MAX_AGENT_STEPS = 1000
-# #2281: default bounds from developer-routes.json (resolved_max_source_file_bytes
-# and resolved_max_source_total_bytes).
-DEFAULT_MAX_SOURCE_FILE_BYTES = 5 * 1024 * 1024
-MAX_SOURCE_FILE_BYTES = DEFAULT_MAX_SOURCE_FILE_BYTES
-DEFAULT_MAX_SOURCE_TOTAL_BYTES = 5 * 1024 * 1024
-MAX_SOURCE_TOTAL_BYTES = DEFAULT_MAX_SOURCE_TOTAL_BYTES
 MAX_VERSION_OUTPUT_BYTES = 4096
 # #2281 (Owner 2026-11-19): read and write path counts of a Developer Task scope.
 MAX_TASK_PATHS = 1024
@@ -199,24 +193,6 @@ def resolved_max_prompt_bytes(config=None):
     from .developer_routes import RouteError, resolve_route_max_prompt_bytes
     try:
         return resolve_route_max_prompt_bytes('opencode', config=config)
-    except RouteError as exc:
-        raise DirectOpenCodeError(exc.code) from None
-
-
-def resolved_max_source_file_bytes(config=None):
-    """Return the opencode max_source_file_bytes bound from developer-routes.json (#2281)."""
-    from .developer_routes import RouteError, resolve_route_max_source_file_bytes
-    try:
-        return resolve_route_max_source_file_bytes('opencode', config=config)
-    except RouteError as exc:
-        raise DirectOpenCodeError(exc.code) from None
-
-
-def resolved_max_source_total_bytes(config=None):
-    """Return the opencode max_source_total_bytes bound from developer-routes.json (#2281)."""
-    from .developer_routes import RouteError, resolve_route_max_source_total_bytes
-    try:
-        return resolve_route_max_source_total_bytes('opencode', config=config)
     except RouteError as exc:
         raise DirectOpenCodeError(exc.code) from None
 
@@ -511,10 +487,8 @@ def _valid_paths(root, read_paths, write_paths, *, workflow_grant_base_commit=No
             _reject('OPENCODE_SCOPE_INVALID')
 
 
-def _read_scoped_file(root, name, *, max_file_bytes=None):
-    """Read one bounded regular file through no-follow directory descriptors."""
-    if max_file_bytes is None:
-        max_file_bytes = resolved_max_source_file_bytes()
+def _read_scoped_file(root, name):
+    """Read one regular file through no-follow directory descriptors."""
     parts = name.split('/')
     directory_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | os.O_NOFOLLOW
     root_fd = os.open(root, directory_flags)
@@ -535,16 +509,12 @@ def _read_scoped_file(root, name, *, max_file_bytes=None):
             if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or
                     before.st_size < 0):
                 _reject('OPENCODE_SOURCE_INVALID')
-            if before.st_size > max_file_bytes:
-                _reject('OPENCODE_SOURCE_TOO_LARGE')
             raw = bytearray()
             while True:
-                chunk = os.read(fd, min(65536, max(1, max_file_bytes + 1 - len(raw))))
+                chunk = os.read(fd, 65536)
                 if not chunk:
                     break
                 raw.extend(chunk)
-                if len(raw) > max_file_bytes:
-                    _reject('OPENCODE_SOURCE_TOO_LARGE')
             after = os.fstat(fd)
             identity = lambda info: (info.st_dev, info.st_ino, info.st_mode,
                                      info.st_nlink, info.st_size,
@@ -569,17 +539,13 @@ def _read_scoped_file(root, name, *, max_file_bytes=None):
         os.close(root_fd)
 
 
-def _screen_sources(root, read_paths, *, max_file_bytes=None, max_total_bytes=None):
+def _screen_sources(root, read_paths):
     """Screen and bind every source file before launching any OpenCode process."""
-    if max_file_bytes is None:
-        max_file_bytes = resolved_max_source_file_bytes()
-    if max_total_bytes is None:
-        max_total_bytes = resolved_max_source_total_bytes()
     entries = []
     total = 0
     for name in read_paths:
         try:
-            captured = _read_scoped_file(root, name, max_file_bytes=max_file_bytes)
+            captured = _read_scoped_file(root, name)
         except DirectOpenCodeError:
             raise
         except OSError:
@@ -589,8 +555,6 @@ def _screen_sources(root, read_paths, *, max_file_bytes=None, max_total_bytes=No
             continue
         entry, size = captured
         total += size
-        if total > max_total_bytes:
-            _reject('OPENCODE_SOURCE_TOO_LARGE')
         entries.append(entry)
     encoded = json.dumps(entries, ensure_ascii=True, sort_keys=True,
                          separators=(',', ':'), allow_nan=False).encode('ascii')
@@ -948,12 +912,9 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                  workflow_grant_base_commit=workflow_grant_base_commit,
                  workflow_grant_issue=workflow_grant_issue)
     max_prompt_bytes = resolved_max_prompt_bytes()
-    max_source_file_bytes = resolved_max_source_file_bytes()
-    max_source_total_bytes = resolved_max_source_total_bytes()
     payload = _screen_prompt(prompt, max_prompt_bytes)
     source_bytes, source_file_count, source_manifest_sha256, source_manifest = \
-        _screen_sources(root, read_paths, max_file_bytes=max_source_file_bytes,
-                        max_total_bytes=max_source_total_bytes)
+        _screen_sources(root, read_paths)
     if not callable(prelaunch_validate):
         _reject('OPENCODE_D6_BINDING_CHANGED')
     if delivered_callback is not None and not callable(delivered_callback):
@@ -966,8 +927,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
         _reject('OPENCODE_RUNTIME_UNAVAILABLE')
     version = _version(executable)
     _, _, current_manifest_sha256, current_manifest = _screen_sources(
-        root, read_paths, max_file_bytes=max_source_file_bytes,
-        max_total_bytes=max_source_total_bytes)
+        root, read_paths)
     if (current_manifest_sha256 != source_manifest_sha256 or
             current_manifest != source_manifest):
         _reject('OPENCODE_SOURCE_CHANGED')
