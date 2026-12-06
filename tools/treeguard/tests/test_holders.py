@@ -144,9 +144,41 @@ class HolderTests(unittest.TestCase):
         answer, _ = self._check(stdout='', returncode=1)
         self.assert_unknown(answer, holders.REASON_LSOF_EXIT_NONZERO)
 
+    def test_nonzero_exit_with_parseable_output_is_unknown(self):
+        stdout = _field_output([
+            (7, [('cwd', str(self.base / 'elsewhere'))]),
+        ])
+        answer, _ = self._check(stdout=stdout, returncode=1)
+        self.assert_unknown(answer, holders.REASON_LSOF_EXIT_NONZERO)
+
+    def test_nonzero_exit_with_holders_is_unknown(self):
+        stdout = _field_output([(7, [('cwd', str(self.root))])])
+        answer, _ = self._check(stdout=stdout, returncode=2)
+        self.assert_unknown(answer, holders.REASON_LSOF_EXIT_NONZERO)
+
     def test_empty_output_is_unknown(self):
         answer, _ = self._check(stdout='', returncode=0)
         self.assert_unknown(answer, holders.REASON_LSOF_NO_OUTPUT)
+
+    def test_truncated_output_is_unknown(self):
+        complete = _field_output([
+            (7, [('cwd', str(self.base / 'elsewhere'))]),
+        ])
+        for label, text in (
+                ('missing final newline', complete.rstrip('\n')),
+                ('name field cut short', 'p7\nf3\nn/pa'),
+                ('descriptor without name', 'p7\nf3\n')):
+            with self.subTest(label=label):
+                answer, _ = self._check(stdout=text)
+                self.assert_unknown(answer, holders.REASON_LSOF_UNPARSEABLE)
+
+    def test_undecodable_output_is_unknown(self):
+        answer, _ = self._check(stdout=b'p7\nf3\nn/\xff\n')
+        self.assert_unknown(answer, holders.REASON_LSOF_UNPARSEABLE)
+
+    def test_parser_rejects_output_without_final_newline(self):
+        with self.assertRaises(ValueError):
+            holders.parse_lsof_field_output('p1\nf3\nn/path')
 
     def test_unreadable_output_is_unknown(self):
         for label, text in (

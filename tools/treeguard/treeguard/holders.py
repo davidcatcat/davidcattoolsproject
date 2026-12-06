@@ -65,6 +65,8 @@ def parse_lsof_field_output(text: str) -> Tuple[LsofEntry, ...]:
     an absence of holders.
     """
 
+    if text and not text.endswith('\n'):
+        raise ValueError('truncated field output')
     entries = []
     pid = None
     kind = None
@@ -141,7 +143,7 @@ def _run_process(argv, timeout):
         argv,
         shell=False,
         capture_output=True,
-        text=True,
+        text=False,
         timeout=timeout,
         check=False,
     )
@@ -166,16 +168,24 @@ def find_worktree_holders(worktree_root: str) -> HolderAnswer:
     except OSError:
         return _unknown(REASON_LSOF_START_FAILED)
 
-    output = completed.stdout or ''
-    if isinstance(output, bytes):
-        output = output.decode('utf-8', 'surrogateescape')
-    if completed.returncode != 0 and not output:
+    if completed.returncode != 0:
         return _unknown(REASON_LSOF_EXIT_NONZERO)
-    if not output:
+
+    output = completed.stdout
+    if output is None:
+        output = b''
+    if isinstance(output, str):
+        text = output
+    else:
+        try:
+            text = output.decode('utf-8')
+        except UnicodeDecodeError:
+            return _unknown(REASON_LSOF_UNPARSEABLE)
+    if not text:
         return _unknown(REASON_LSOF_NO_OUTPUT)
 
     try:
-        entries = parse_lsof_field_output(output)
+        entries = parse_lsof_field_output(text)
     except ValueError:
         return _unknown(REASON_LSOF_UNPARSEABLE)
 
