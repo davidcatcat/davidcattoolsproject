@@ -1118,6 +1118,11 @@ def authorize_task_store_change(current, changes, expected=None, d6_unchanged=No
             if prior >= MAX_START_RETRIES_PER_TASK:
                 decision = PolicyDecision(worker_key, False, 'WORKER_START_RETRY_LIMIT',
                                           decision.policy_sha256)
+            elif (decision.allowed and
+                  start_failure.is_account_side_failure(old_developer)):
+                decision = PolicyDecision(
+                    worker_key, True, start_failure.ACCOUNT_SIDE_RETRY_REASON_CODE,
+                    decision.policy_sha256)
         if action == 'COMMITTED_RESULT_CARRY':
             # #2281 row 14 (basis #1148): the carry limit comes from the
             # committed_result_carries_max policy key (repair_policy); a policy

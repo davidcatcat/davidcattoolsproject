@@ -12853,22 +12853,26 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
             # dispatch and the failed start's validated --data-class; the route
             # is never changed.
             delegate_args.data_class = failed['data_class']
-            return _with_quota_observation(
+            status = _with_quota_observation(
                 store, task_id, lambda: run_task_gw_agent_delegate(
                     delegate_args, store=store, route_runner=route_runner,
                     expected_failed_developer=failed, d6_unchanged=d6_unchanged))
-        if agy:
+        elif agy:
             # #3495 B2: the AGY delegate with every refusal of a first dispatch;
             # the route is never changed and no reassignment is made.
             delegate_args.reassign_from = None
-            return _with_quota_observation(
+            status = _with_quota_observation(
                 store, task_id, lambda: run_task_agy_delegate(
                     delegate_args, store=store, route_runner=route_runner,
                     expected_failed_developer=failed, d6_unchanged=d6_unchanged))
-        return _with_quota_observation(
-            store, task_id, lambda: run_task_claude_delegate(
-                delegate_args, store=store, route_runner=route_runner,
-                expected_failed_developer=failed, d6_unchanged=d6_unchanged))
+        else:
+            status = _with_quota_observation(
+                store, task_id, lambda: run_task_claude_delegate(
+                    delegate_args, store=store, route_runner=route_runner,
+                    expected_failed_developer=failed, d6_unchanged=d6_unchanged))
+        if account_side and status != 0:
+            print('llmtool: retry-start failed; the account did not answer', file=sys.stderr)
+        return status
     except LLMToolError as exc:
         if account_side:
             raise _account_side_retry_error(exc) from exc

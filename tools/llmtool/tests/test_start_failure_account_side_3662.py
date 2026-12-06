@@ -20,7 +20,7 @@ import io
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -86,13 +86,13 @@ def _archive(failed, retry_id, *, record_sha256='d' * 64):
     }
 
 
-def _allowed_audit(assignment_id):
+def _allowed_audit(assignment_id, *, reason_code='OWNER_POLICY_ALLOWED'):
     return {
         'attempt_id': new_id(),
         'worker_key': 'claude-developer',
         'action': 'START_RETRY',
         'decision': 'ALLOWED',
-        'reason_code': 'OWNER_POLICY_ALLOWED',
+        'reason_code': reason_code,
         'policy_sha256': 'a' * 64,
         'at': gate_mod.NOW,
         'assignment_id': assignment_id,
@@ -187,6 +187,18 @@ class AccountSideAllowanceTableTests(unittest.TestCase):
             ('two_true_with_account_side',
              [_archive(q1, q1_id), _archive(t1, t1_id), _archive(t2, t2_id)],
              [_allowed_audit(q1_id), _allowed_audit(t1_id), _allowed_audit(t2_id)], 2, False),
+            ('unarchived_account_side_after_full_archive',
+             [_archive(q1, q1_id), _archive(q2, q2_id)],
+             [_allowed_audit(q1_id), _allowed_audit(q2_id),
+              _allowed_audit(new_id(), reason_code=start_failure.ACCOUNT_SIDE_RETRY_REASON_CODE),
+              _allowed_audit(new_id(), reason_code=start_failure.ACCOUNT_SIDE_RETRY_REASON_CODE)],
+             0, True),
+            ('unarchived_true_after_full_archive',
+             [_archive(q1, q1_id), _archive(q2, q2_id)],
+             [_allowed_audit(q1_id), _allowed_audit(q2_id),
+              _allowed_audit(new_id(), reason_code=start_failure.ACCOUNT_SIDE_RETRY_REASON_CODE),
+              _allowed_audit(new_id()), _allowed_audit(new_id())],
+             2, False),
             # F2: one unreadable archive entry counts as reaching the allowance (2).
             ('one_unreadable_archive_entry', ['corrupt-entry'], [], 2, False),
             ('one_missing_failed_developer', [{'retry_assignment_id': new_id()}], [], 2, False),
@@ -248,6 +260,51 @@ class AccountSideRetryStartTests(wired.TaskRetryStartTests):
         after = self.store.get(before_status['task_id'])
         self.assertEqual(after['developer']['state'], 'DEVELOPER_RESPONDED')
         self.assertEqual(len(after['start_failures']), task_store.MAX_START_FAILURES)
+
+    def test_account_side_retries_after_full_archive_do_not_spend_allowance(self):
+        """A3: account-side retries after start_failures is full leave allowance untouched."""
+        record = self.started_task()
+        for _ in range(2):
+            record = self._quota_failed(self.store.get(record['task_id']))
+            status, _route = self.retry(
+                record['task_id'],
+                route=wired.Route(error='CLAUDE_CONFIG_INVALID'),
+            )
+            self.assertEqual(status, 1)
+        # Archive is now at MAX_START_FAILURES (2). Two more account-side failures
+        # (not archived) must still leave true start retry count at 0.
+        for _ in range(2):
+            record = self._status_failed(self.store.get(record['task_id']))
+            status, _route = self.retry(
+                record['task_id'],
+                route=wired.Route(error='CLAUDE_CONFIG_INVALID'),
+            )
+            self.assertEqual(status, 1)
+        current = self.store.get(record['task_id'])
+        self.assertEqual(len(current['start_failures']), task_store.MAX_START_FAILURES)
+        self.assertEqual(cli._start_retry_count(current), 0)
+
+        # Two true start failures after that are both admitted, and a third is refused.
+        for _ in range(2):
+            status, _route = self.retry(
+                record['task_id'],
+                route=wired.Route(error='CLAUDE_CONFIG_INVALID'),
+            )
+            self.assertEqual(status, 1)
+        self.assertEqual(cli._start_retry_count(self.store.get(record['task_id'])), 2)
+        self.assert_refused(record['task_id'], 'START_RETRY_LIMIT_REACHED')
+
+    def test_failed_account_side_retry_without_raise_says_the_account_did_not_answer(self):
+        """A7: a delegate that returns failure (status 1) without raising still states the message."""
+        record = self._quota_failed(self.started_task())
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            status, _route = self.retry(
+                record['task_id'],
+                route=wired.Route(error='CLAUDE_CONFIG_INVALID'),
+            )
+        self.assertEqual(status, 1)
+        self.assertIn('the account did not answer', stderr.getvalue())
 
     def test_fresh_quota_fail_still_refuses_account_side_retry(self):
         """Acceptance 6 & 7: quota gate still refuses first and says account did not answer."""

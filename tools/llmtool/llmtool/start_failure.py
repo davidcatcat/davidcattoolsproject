@@ -375,6 +375,12 @@ def is_account_side_failure(developer):
         return False
 
 
+# #3662: dispatch_audit reason_code for an ALLOWED START_RETRY of an
+# account-side failure, so unarchived retries (when start_failures is already at
+# MAX_START_FAILURES) still do not count toward the Task's start allowance.
+ACCOUNT_SIDE_RETRY_REASON_CODE = 'ACCOUNT_SIDE_START_RETRY'
+
+
 def count_true_start_retries(record, *, limit):
     """Count earlier true start retries of one Task (#3662).
 
@@ -407,7 +413,8 @@ def count_true_start_retries(record, *, limit):
         if type(item) is not dict:
             return limit
         if item.get('action') == 'START_RETRY' and item.get('decision') == 'ALLOWED':
-            if item.get('assignment_id') not in account_side_retry_ids:
+            if (item.get('assignment_id') not in account_side_retry_ids and
+                    item.get('reason_code') != ACCOUNT_SIDE_RETRY_REASON_CODE):
                 audit_true += 1
     return max(stored_true, audit_true)
 
