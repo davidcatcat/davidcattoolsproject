@@ -62,6 +62,20 @@ class RegistryIOTests(unittest.TestCase):
 
         self.assertReason("REGISTRY_DIR_SYMLINK", prepare_registry_dir, self.registry_dir, base_dir=self.base)
 
+    def test_prepare_without_base_validates_parent_components(self):
+        real_parent = self.base / "real_parent"
+        real_parent.mkdir(mode=0o700)
+        os.symlink(real_parent, self.base / "treeguard")
+
+        self.assertReason("REGISTRY_DIR_SYMLINK", prepare_registry_dir, self.registry_dir)
+        self.assertFalse((real_parent / "registry").exists())
+
+        os.unlink(self.base / "treeguard")
+        (self.base / "treeguard").mkdir(mode=0o700)
+        prepared = prepare_registry_dir(self.registry_dir)
+        self.assertEqual(prepared, self.registry_dir)
+        self.assertEqual(stat.S_IMODE(os.lstat(self.registry_dir).st_mode), 0o700)
+
     def test_prepare_refuses_non_directory_component_or_target(self):
         (self.base / "treeguard").write_text("not a dir", encoding="utf-8")
         self.assertReason("REGISTRY_DIR_NOT_DIRECTORY", prepare_registry_dir, self.registry_dir, base_dir=self.base)
@@ -283,6 +297,26 @@ class RegistryIOTests(unittest.TestCase):
             read_record,
             self.registry_dir,
             "bool_ver.json",
+            expected_schema_version=1,
+            allowed_fields={"record_id"},
+        )
+
+        write_record(self.registry_dir, "float_ver.json", {"schema_version": 1.0, "record_id": "rec-1"})
+        self.assertReason(
+            "REGISTRY_RECORD_SCHEMA_VERSION_MISMATCH",
+            read_record,
+            self.registry_dir,
+            "float_ver.json",
+            expected_schema_version=1,
+            allowed_fields={"record_id"},
+        )
+
+        write_record(self.registry_dir, "str_ver.json", {"schema_version": "1", "record_id": "rec-1"})
+        self.assertReason(
+            "REGISTRY_RECORD_SCHEMA_VERSION_MISMATCH",
+            read_record,
+            self.registry_dir,
+            "str_ver.json",
             expected_schema_version=1,
             allowed_fields={"record_id"},
         )

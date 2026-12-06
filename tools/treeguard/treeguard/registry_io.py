@@ -103,6 +103,29 @@ def _open_validated_dir_fd(
     return fd
 
 
+def _open_validated_ancestors_fd(dir_path: Path) -> int:
+    """Open and validate every existing ancestor component of ``dir_path`` without following symlinks."""
+    parts = dir_path.parts
+    anchor = Path(parts[0])
+    cur_fd = _open_validated_dir_fd(anchor, check_owner_and_mode=False)
+    try:
+        cur_path = anchor
+        for part in parts[1:-1]:
+            cur_path = cur_path / part
+            next_fd = _open_validated_dir_fd(
+                cur_path,
+                check_owner_and_mode=False,
+                dir_fd=cur_fd,
+            )
+            prev_fd = cur_fd
+            cur_fd = next_fd
+            os.close(prev_fd)
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
 def _open_validated_registry_dir_fd(
     dir_path: Path,
     *,
@@ -140,25 +163,18 @@ def _open_validated_registry_dir_fd(
             raise
 
     parts = dir_path.parts
-    anchor = Path(parts[0])
-    cur_fd = _open_validated_dir_fd(anchor, check_owner_and_mode=(len(parts) == 1))
+    if len(parts) == 1:
+        return _open_validated_dir_fd(Path(parts[0]), check_owner_and_mode=True)
+
+    parent_fd = _open_validated_ancestors_fd(dir_path)
     try:
-        cur_path = anchor
-        last_index = len(parts) - 1
-        for idx, part in enumerate(parts[1:], start=1):
-            cur_path = cur_path / part
-            next_fd = _open_validated_dir_fd(
-                cur_path,
-                check_owner_and_mode=(idx == last_index),
-                dir_fd=cur_fd,
-            )
-            prev_fd = cur_fd
-            cur_fd = next_fd
-            os.close(prev_fd)
-        return cur_fd
-    except Exception:
-        os.close(cur_fd)
-        raise
+        return _open_validated_dir_fd(
+            dir_path,
+            check_owner_and_mode=True,
+            dir_fd=parent_fd,
+        )
+    finally:
+        os.close(parent_fd)
 
 
 def _ensure_dir_fd(path: Path, *, dir_fd: int | None = None) -> int:
@@ -229,8 +245,17 @@ def prepare_registry_dir(
         finally:
             os.close(cur_fd)
     else:
-        fd = _ensure_dir_fd(target_abs)
-        os.close(fd)
+        parts = target_abs.parts
+        if len(parts) == 1:
+            fd = _open_validated_dir_fd(Path(parts[0]), check_owner_and_mode=True)
+            os.close(fd)
+        else:
+            parent_fd = _open_validated_ancestors_fd(target_abs)
+            try:
+                fd = _ensure_dir_fd(target_abs, dir_fd=parent_fd)
+                os.close(fd)
+            finally:
+                os.close(parent_fd)
 
     return target_abs
 
@@ -396,8 +421,8 @@ def read_record(
 
     actual_version = data["schema_version"]
     if (
-        actual_version != expected_schema_version
-        or isinstance(actual_version, bool) != isinstance(expected_schema_version, bool)
+        type(actual_version) is not type(expected_schema_version)
+        or actual_version != expected_schema_version
     ):
         raise RegistryIOError(
             "REGISTRY_RECORD_SCHEMA_VERSION_MISMATCH",
