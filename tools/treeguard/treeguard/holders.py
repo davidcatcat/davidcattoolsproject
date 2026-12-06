@@ -68,16 +68,20 @@ def parse_lsof_field_output(text: str) -> Tuple[LsofEntry, ...]:
     entries = []
     pid = None
     kind = None
+    has_use = False
     for line in text.splitlines():
         if not line:
             raise ValueError('empty field line')
         field, value = line[0], line[1:]
         if field == 'p':
+            if pid is not None and not has_use:
+                raise ValueError('process record without file use')
             if kind is not None:
                 raise ValueError('process field before name field')
             if not value.isdigit():
                 raise ValueError('invalid process id')
             pid = int(value)
+            has_use = False
         elif field == 'f':
             if pid is None or kind is not None:
                 raise ValueError('invalid file descriptor field')
@@ -87,10 +91,13 @@ def parse_lsof_field_output(text: str) -> Tuple[LsofEntry, ...]:
                 raise ValueError('invalid name field')
             entries.append(LsofEntry(pid=pid, kind=kind, path=value))
             kind = None
+            has_use = True
         else:
             raise ValueError('unexpected field %r' % field)
     if kind is not None:
         raise ValueError('file descriptor field without name field')
+    if pid is not None and not has_use:
+        raise ValueError('process record without file use')
     return tuple(entries)
 
 
@@ -115,7 +122,9 @@ def _is_regular_executable(path: str) -> bool:
         info = os.stat(path)
     except OSError:
         return False
-    return stat.S_ISREG(info.st_mode) and bool(info.st_mode & 0o111)
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    return os.access(path, os.X_OK)
 
 
 def find_lsof_executable() -> Optional[str]:

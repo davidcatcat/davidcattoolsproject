@@ -93,6 +93,15 @@ class HolderTests(unittest.TestCase):
         self.assert_unknown(answer, holders.REASON_LSOF_NOT_FOUND)
         self.assertEqual(calls, [])
 
+    def test_regular_file_without_execute_access_is_not_lsof(self):
+        candidate = self.base / 'execute-bit-lsof'
+        candidate.write_text('synthetic fake lsof, never executed\n', encoding='utf-8')
+        candidate.chmod(0o100)
+        with patch.object(holders.os, 'access', return_value=False):
+            answer, calls = self._check(paths=(str(candidate),))
+        self.assert_unknown(answer, holders.REASON_LSOF_NOT_FOUND)
+        self.assertEqual(calls, [])
+
     def test_fixed_arguments_fixed_timeout_and_no_shell(self):
         stdout = _field_output([(7, [('cwd', str(self.base / 'elsewhere'))])])
         calls = []
@@ -145,6 +154,8 @@ class HolderTests(unittest.TestCase):
                 ('bad process id', 'pnotanumber\n'),
                 ('name without descriptor', 'p12\nn/path\n'),
                 ('descriptor without name', 'p12\nf3\n'),
+                ('process without use', 'p12\n'),
+                ('trailing process record', 'p1\nf3\nn/outside\np2\n'),
                 ('blank line', 'p12\n\nf3\nn/path\n')):
             with self.subTest(label=label):
                 answer, _ = self._check(stdout=text)
