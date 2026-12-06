@@ -1002,15 +1002,107 @@ def _adoption_candidates(store, old_session_key, old_native_id, cwd):
     return candidates, next(iter(runtimes), None)
 
 
+# #3590: at most this many ended successors may stand between the old session
+# and the requester in a fence chain.
+_FENCE_CHAIN_LIMIT = 8
+
+
+def _fence_chain(fence, old_session_key, new_session_key, root):
+    """The native IDs of the successors between a fenced old session and the requester.
+
+    Reads fences only and writes nothing. Empty when the old session has no
+    fence or its fence names the requester (the direct path, as before #3590).
+    Otherwise each named session must itself carry a readable fence, and the
+    chain must reach the requester within ``_FENCE_CHAIN_LIMIT`` successors. A
+    chain that ends at an unfenced session other than the requester, or passes
+    an unreadable fence or a key that is not a PM session, is refused as on
+    main; a loop or an over-long chain has its own fixed code.
+    """
+    from . import pm_runtime
+
+    if fence is None:
+        return []
+    successors, seen = [], {old_session_key}
+    target = fence.get('new_session_key')
+    while target != new_session_key:
+        # An unreadable fence has no target, so it never matches.
+        if (type(target) is not str or not target.startswith('pm-') or
+                PM_NATIVE_SESSION_ID.fullmatch(target[3:]) is None):
+            _refuse_adoption('PM_SESSION_ADOPTION_FENCED_OTHER_TARGET')
+        if target in seen:
+            _refuse_adoption('PM_SESSION_ADOPTION_FENCE_CHAIN_LOOP')
+        if len(successors) >= _FENCE_CHAIN_LIMIT:
+            _refuse_adoption('PM_SESSION_ADOPTION_FENCE_CHAIN_TOO_LONG')
+        seen.add(target)
+        native = target[3:]
+        next_fence = pm_runtime.read_session_fence(native, root)
+        if next_fence is None:
+            # The chain ends at a live-or-unknown session that is not the requester.
+            _refuse_adoption('PM_SESSION_ADOPTION_FENCED_OTHER_TARGET')
+        successors.append(native)
+        target = next_fence.get('new_session_key')
+    return successors
+
+
+def _successor_runtime(native_id, predecessor_runtime, root):
+    """The runtime a successor's liveness is checked under; None when unknown.
+
+    A bound successor runs under its binding's runtime. An unbound successor
+    could only have taken the Tasks under its predecessor's runtime (an unbound
+    new session shares the Task runtime, ``_resolve_new_session``), so it is
+    checked under the runtime of the link before it, not the old Task's.
+    """
+    from . import pm_runtime, pm_session_liveness
+
+    try:
+        if not pm_session_liveness._exists(pm_runtime._binding_path(root, native_id)):
+            return predecessor_runtime
+        binding = pm_runtime.current_binding(native_id, state_root=root,
+                                             resolve_legacy_account=False)
+    except (LLMToolError, OSError):
+        return None
+    return None if binding is None else binding.get('runtime')
+
+
+def _hold_ended_successors(held, successors, task_runtime, cwd, *, root, environ, home, clock,
+                           process_lister):
+    """Take each successor's lock and prove it STOPPED; refuse on any doubt.
+
+    The locks stay held in ``held`` until the move ends, so no successor can
+    take a driver lock meanwhile. Nothing is written apart from the lock files.
+    """
+    from . import pm_runtime, pm_session_liveness
+
+    # Each link's runtime carries forward to the next unbound link.
+    runtime = task_runtime
+    for native_id in successors:
+        try:
+            held.enter_context(pm_runtime.transfer_lock(native_id, root))
+        except LLMToolError as exc:
+            _refuse_adoption('PM_SESSION_ADOPTION_SUCCESSOR_ACTIVE'
+                             if getattr(exc, 'pm_runtime_code', None) == 'PM_SESSION_BUSY'
+                             else 'PM_SESSION_ADOPTION_SUCCESSOR_LIVENESS_UNKNOWN')
+        runtime = _successor_runtime(native_id, runtime, root)
+        if runtime is None:
+            _refuse_adoption('PM_SESSION_ADOPTION_SUCCESSOR_LIVENESS_UNKNOWN')
+        liveness = pm_session_liveness.check_session(
+            native_id, runtime, cwd, state_root=root, environ=environ, home=home,
+            clock=clock, process_lister=process_lister, lock_held=True)
+        if liveness['state'] == pm_session_liveness.ACTIVE:
+            _refuse_adoption('PM_SESSION_ADOPTION_SUCCESSOR_ACTIVE')
+        if liveness['state'] != pm_session_liveness.STOPPED:
+            _refuse_adoption('PM_SESSION_ADOPTION_SUCCESSOR_LIVENESS_UNKNOWN')
+
+
 def _adopt_under_lock(store, old_session_key, new_session_key, old_native_id, cwd, *, root,
                       environ, home, clock, process_lister):
     from . import pm_runtime, pm_session_liveness
 
     new_native_id = new_session_key[3:]
     fence = pm_runtime.read_session_fence(old_native_id, root)
-    # An unreadable fence has no target, so it never matches.
-    if fence is not None and fence.get('new_session_key') != new_session_key:
-        _refuse_adoption('PM_SESSION_ADOPTION_FENCED_OTHER_TARGET')
+    # #3590: a fence naming another session is followed through ended successors
+    # to the requester; every other fence refuses as before.
+    successors = _fence_chain(fence, old_session_key, new_session_key, root)
     if pm_runtime.read_session_fence(new_native_id, root) is not None:
         _refuse_adoption('PM_SESSION_ADOPTION_TARGET_FENCED')
     candidates, old_runtime = _adoption_candidates(store, old_session_key, old_native_id, cwd)
@@ -1027,22 +1119,27 @@ def _adopt_under_lock(store, old_session_key, new_session_key, old_native_id, cw
         _refuse_adoption('PM_SESSION_ADOPTION_OLD_PM_ACTIVE')
     if liveness['state'] != pm_session_liveness.STOPPED:
         _refuse_adoption('PM_SESSION_ADOPTION_LIVENESS_UNKNOWN')
-    at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-    if fence is None:
-        pm_runtime.write_session_fence(old_native_id, new_session_key, at, root)
-    moved, skipped = [], []
-    for task_id, record in candidates:
-        try:
-            store.adopt_pm_session(
-                task_id, old_session_key=old_session_key,
-                new_session_key=new_session_key, at=at,
-                expected_record_sha256=record['record_sha256'],
-                old_runtime=old_runtime, new_runtime=new_runtime,
-                new_account=new_account, liveness=liveness['evidence'])
-        except TaskStoreConflict:
-            skipped.append(task_id)
-        else:
-            moved.append(task_id)
+    with contextlib.ExitStack() as successor_locks:
+        _hold_ended_successors(successor_locks, successors, old_runtime, cwd, root=root,
+                               environ=environ, home=home, clock=clock,
+                               process_lister=process_lister)
+        at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        # After a chain adoption the old fence is left naming its first successor.
+        if fence is None:
+            pm_runtime.write_session_fence(old_native_id, new_session_key, at, root)
+        moved, skipped = [], []
+        for task_id, record in candidates:
+            try:
+                store.adopt_pm_session(
+                    task_id, old_session_key=old_session_key,
+                    new_session_key=new_session_key, at=at,
+                    expected_record_sha256=record['record_sha256'],
+                    old_runtime=old_runtime, new_runtime=new_runtime,
+                    new_account=new_account, liveness=liveness['evidence'])
+            except TaskStoreConflict:
+                skipped.append(task_id)
+            else:
+                moved.append(task_id)
     return {'moved': moved, 'skipped': skipped}
 
 
@@ -1055,6 +1152,11 @@ def adopt_pm_session(store, old_session_key, new_session_key, *, old_native_id,
     is never touched. A rerun with the same new session resumes an interrupted
     move. Per-Task conflicts are skipped and returned in ``skipped``; remaining
     eligible Tasks are still adopted. With no eligible Task nothing is written.
+
+    #3590: when the old session's fence names another session, the fences are
+    followed (at most ``_FENCE_CHAIN_LIMIT`` successors, no loop) to the
+    requester. Each successor on the way must be fenced and, under its own
+    lock, proven STOPPED; the old fence is then left as it was.
     """
     from . import pm_runtime
 
