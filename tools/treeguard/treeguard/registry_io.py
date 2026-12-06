@@ -21,15 +21,21 @@ class RegistryIOError(Exception):
         super().__init__(f"{reason}: {message}" if message else reason)
 
 
-def _check_dir_stat(st: os.stat_result, path: Path, *, check_owner_and_mode: bool) -> None:
+def _check_dir_stat(
+    st: os.stat_result,
+    path: Path,
+    *,
+    check_owner_and_mode: bool,
+    is_base: bool = False,
+) -> None:
     if stat.S_ISLNK(st.st_mode):
         raise RegistryIOError(
-            "REGISTRY_DIR_SYMLINK" if check_owner_and_mode else "REGISTRY_BASE_SYMLINK",
+            "REGISTRY_BASE_SYMLINK" if is_base else "REGISTRY_DIR_SYMLINK",
             f"symbolic link is not allowed: {path}",
         )
     if not stat.S_ISDIR(st.st_mode):
         raise RegistryIOError(
-            "REGISTRY_DIR_NOT_DIRECTORY" if check_owner_and_mode else "REGISTRY_BASE_NOT_DIRECTORY",
+            "REGISTRY_BASE_NOT_DIRECTORY" if is_base else "REGISTRY_DIR_NOT_DIRECTORY",
             f"not a directory: {path}",
         )
     if check_owner_and_mode:
@@ -86,11 +92,11 @@ def _open_validated_dir_fd(
             "REGISTRY_BASE_NOT_FOUND" if is_base else "REGISTRY_DIR_NOT_FOUND",
             f"directory does not exist: {path}",
         ) from exc
-    _check_dir_stat(st, path, check_owner_and_mode=check_owner_and_mode)
+    _check_dir_stat(st, path, check_owner_and_mode=check_owner_and_mode, is_base=is_base)
 
     fd = _open_dir_nofollow(path, dir_fd=dir_fd, is_base=is_base)
     try:
-        _check_dir_stat(os.fstat(fd), path, check_owner_and_mode=check_owner_and_mode)
+        _check_dir_stat(os.fstat(fd), path, check_owner_and_mode=check_owner_and_mode, is_base=is_base)
     except Exception:
         os.close(fd)
         raise
