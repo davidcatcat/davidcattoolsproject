@@ -9,7 +9,9 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from llmtool import skill_manifest as skill_manifest_module
 from llmtool.skill_manifest import (
     COMMON_CORE_CARD_PATH,
     DEVELOPER_CARD_PATH,
@@ -187,7 +189,7 @@ class SkillManifestTests(unittest.TestCase):
         self.assertIn(GIT_READ_PREFIX + ('rev-parse', '--verify', self.commit + '^{commit}'), calls)
         self.assertTrue(any(call[len(GIT_READ_PREFIX):len(GIT_READ_PREFIX) + 2] == ('cat-file', 'blob') for call in calls))
 
-    def test_git_reads_disable_stdin_and_have_a_timeout(self):
+    def test_git_reads_disable_stdin_and_pass_the_configured_limit(self):
         observed = []
         calls = []
 
@@ -508,6 +510,64 @@ class SkillManifestTests(unittest.TestCase):
             [call[-1] for call in tree_reads], [COMMON_CORE_CARD_PATH, DEVELOPER_CARD_PATH],
         )
         self.assertTrue(all(self.commit in call for call in tree_reads))
+
+    # #3715: rule-card Git reads have no wall-clock limit by default.
+
+    def _long_read_runner(self, reported_seconds, seen):
+        """A Git runner whose every read takes ``reported_seconds``."""
+        def runner(args, **kwargs):
+            seen.append(kwargs.get('timeout'))
+            limit = kwargs.get('timeout')
+            if limit is not None and limit < reported_seconds:
+                raise subprocess.TimeoutExpired(list(args), limit)
+            return subprocess.run(args, **kwargs)
+        return runner
+
+    def _jumping_clock(self):
+        """subprocess's clock, on which every look is 1000 seconds after the last."""
+        ticks = iter(range(0, 10 ** 9, 1000))
+        return patch.object(subprocess, '_time', side_effect=lambda: next(ticks))
+
+    def test_card_reads_have_no_wall_clock_limit_by_default(self):
+        self.assertIsNone(skill_manifest_module.GIT_READ_TIMEOUT_SECONDS)
+
+    def test_long_card_reads_succeed_without_a_limit(self):
+        # The formal Reviewer card is not in FILES; add it at a newer main commit.
+        self._write_files({'.claude/skills/role-cards/reviewer.md': b'reviewer card\n'})
+        commit = self._commit()
+        builders = (
+            ('developer', lambda runner: build_role_cards(
+                self.repo, commit, 'claude-developer', git_runner=runner)),
+            ('review', lambda runner: build_review_cards(
+                self.repo, commit, git_runner=runner)),
+        )
+        for name, build in builders:
+            with self.subTest(builder=name):
+                seen = []
+                built = build(self._long_read_runner(3600, seen))
+                self.assertTrue(built['cards'])
+                self.assertTrue(seen)
+                self.assertEqual(set(seen), {None})
+
+    def test_long_card_reads_are_cut_off_with_a_numeric_limit(self):
+        seen = []
+        with patch.object(skill_manifest_module, 'GIT_READ_TIMEOUT_SECONDS', 10):
+            self._assert_card_code(
+                SKILL_MANIFEST_COMMIT_INVALID, self.commit, 'claude-developer',
+                git_runner=self._long_read_runner(3600, seen))
+        self.assertEqual(seen, [10])
+
+    def test_card_reads_succeed_on_a_clock_that_jumps_ahead(self):
+        with self._jumping_clock():
+            built = build_role_cards(self.repo, self.commit, 'claude-developer')
+        self.assertEqual([card['text'] for card in built['cards']],
+                         ['common core\n', 'developer card\n'])
+
+    def test_card_reads_on_a_jumping_clock_are_cut_off_with_a_numeric_limit(self):
+        with patch.object(skill_manifest_module, 'GIT_READ_TIMEOUT_SECONDS', 10), \
+                self._jumping_clock():
+            self._assert_card_code(
+                SKILL_MANIFEST_COMMIT_INVALID, self.commit, 'claude-developer')
 
     def test_role_cards_refuse_unknown_route_before_any_git_read(self):
         calls = []
