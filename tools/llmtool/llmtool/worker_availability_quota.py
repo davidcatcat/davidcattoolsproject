@@ -34,6 +34,10 @@ _TOKEN_FIELDS = ('total_tokens', 'prompt_tokens', 'completion_tokens',
 _REVIEWER_QUOTA_WORKERS = frozenset(('claude-reviewer',))
 _SLUG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$')
 _OWNER_RECOVERY_MARKER = '<!-- activity: type=pm_progress actor=PM target=Owner status=ANSWERED -->'
+_STATED_RESET_DIGEST_PREFIX = hashlib.sha256(
+    b'llmtool:quota_hold:stated_reset:v1').hexdigest()[:16]
+_FALLBACK_DIGEST_PREFIX = hashlib.sha256(
+    b'llmtool:quota_hold:fallback:v1').hexdigest()[:16]
 
 
 def _tokens_reported(usage):
@@ -74,10 +78,10 @@ def observe(store, record, *, now=None, reset_at=None):
     the route outcome ('PAUSE', 'COUNT', 'RESET', 'PAUSED') or None.
 
     FAIL for QUOTA_EXHAUSTED/RATE_LIMITED, PASS for AVAILABLE, nothing for None.
-    fresh_until is min(reset, observed + FRESH_FOR) for a FAIL with a valid
-    provider reset, else observed + FRESH_FOR (30 min; a provider reset only
-    shortens it). PASS stays observed + FRESH_FOR. PAUSED codex-developer and
-    retired company-gw are never written.
+    fresh_until is reset for a FAIL with a valid provider reset (whether
+    earlier or later than 30 min; #3662), else observed + FRESH_FOR (30 min).
+    PASS stays observed + FRESH_FOR. PAUSED codex-developer and retired
+    company-gw are never written.
 
     #2622: AGY and OpenCode also record their route-failure streak. A result
     that reached the route resets it; route-level failures increment it and
@@ -92,14 +96,17 @@ def observe(store, record, *, now=None, reset_at=None):
     if result is not None:
         status = 'PASS' if result == _m.AVAILABLE else 'FAIL'
         reset = _m._reset_time(reset_at, observed) if status == 'FAIL' else None
-        fresh_until = (min(reset, observed + _m.FRESH_FOR) if reset is not None
-                       else observed + _m.FRESH_FOR)
+        fresh_until = reset if reset is not None else observed + _m.FRESH_FOR
         developer = record['developer']
         digest = hashlib.sha256(json.dumps({
             'task_id': record.get('task_id'),
             'assignment_id': developer.get('assignment_id'),
             'worker_key': worker, 'result': result,
         }, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+        if status == 'FAIL':
+            prefix = (_STATED_RESET_DIGEST_PREFIX if reset is not None
+                      else _FALLBACK_DIGEST_PREFIX)
+            digest = prefix + digest[len(prefix):]
         store.record_worker_observation(
             worker_key=worker, layer=_m.QUOTA_LAYER, status=status,
             observed_at=_m._stamp(observed), fresh_until=_m._stamp(fresh_until),
@@ -122,14 +129,16 @@ def observe_reviewer(store, worker, *, task_id=None, reviewer_task=None,
         return None
     observed = _m._utc_now(now)
     reset = _m._reset_time(reset_at, observed)
-    fresh_until = (min(reset, observed + _m.FRESH_FOR) if reset is not None
-                   else observed + _m.FRESH_FOR)
+    fresh_until = reset if reset is not None else observed + _m.FRESH_FOR
     digest = hashlib.sha256(json.dumps({
         'task_id': task_id,
         'reviewer_task': reviewer_task,
         'worker_key': worker,
         'result': _m.QUOTA_EXHAUSTED,
     }, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+    prefix = (_STATED_RESET_DIGEST_PREFIX if reset is not None
+              else _FALLBACK_DIGEST_PREFIX)
+    digest = prefix + digest[len(prefix):]
     store.record_worker_observation(
         worker_key=worker, layer=_m.QUOTA_LAYER, status='FAIL',
         observed_at=_m._stamp(observed), fresh_until=_m._stamp(fresh_until),
@@ -319,3 +328,33 @@ def quota_refusal(store, worker, *, owner_assignment_ref=None, policy_task_id=No
     if not decision.allowed:
         return None
     return _m.route_pause_message(worker) if paused else _m.REFUSAL_CODE
+
+
+def quota_hold(store, worker):
+    """Return {'until', 'stated_reset'} for a fresh quota FAIL, else None (#3662)."""
+    if type(worker) is not str or worker in _m.NO_WRITE_WORKERS:
+        return None
+    reader = getattr(store, 'get_worker_observations', None)
+    if not callable(reader):
+        return None
+    try:
+        view = reader()
+        entry = view[worker][_m.QUOTA_LAYER]
+    except Exception:
+        return None
+    if type(entry) is not dict or entry.get('status') != 'FAIL':
+        return None
+    fresh_until = entry.get('fresh_until')
+    until_dt = _m._parse_strict_utc(fresh_until)
+    if until_dt is None:
+        return None
+    evidence = entry.get('evidence_sha256')
+    if type(evidence) is str and evidence.startswith(_STATED_RESET_DIGEST_PREFIX):
+        stated_reset = True
+    elif type(evidence) is str and evidence.startswith(_FALLBACK_DIGEST_PREFIX):
+        stated_reset = False
+    else:
+        observed_dt = _m._parse_strict_utc(entry.get('observed_at'))
+        stated_reset = (observed_dt is not None and
+                        until_dt != observed_dt + _m.FRESH_FOR)
+    return {'until': fresh_until, 'stated_reset': stated_reset}
