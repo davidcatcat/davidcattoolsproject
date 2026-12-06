@@ -210,6 +210,24 @@ class EvaluatePolicyTests(unittest.TestCase):
         self.assert_denied_with(evaluate_policy(_boom_again, CONTEXT),
                                 REASON_POLICY_RAISED)
 
+    def test_every_raising_policy_is_denied_with_its_own_reason(self):
+        for raised in (RuntimeError('synthetic'), ValueError('synthetic'),
+                       SystemExit(1), KeyboardInterrupt(),
+                       GeneratorExit()):
+            def _raises(context, raised=raised):
+                raise raised
+
+            with self.subTest(raised=type(raised).__name__):
+                self.assert_denied_with(evaluate_policy(_raises, CONTEXT),
+                                        REASON_POLICY_RAISED)
+
+        class _SystemExitPolicy(Policy):
+            def evaluate(self, context):
+                raise SystemExit(1)
+
+        self.assert_denied_with(evaluate_policy(_SystemExitPolicy(), CONTEXT),
+                                REASON_POLICY_RAISED)
+
     def test_only_an_allowed_decision_value_gives_an_allowed_result(self):
         def _allow(context):
             return Decision(True, 'ALLOWED_BY_POLICY')

@@ -129,12 +129,14 @@ def evaluate_policy(policy: PolicyCallback,
     The policy may be an object of the defined Policy interface or any
     callable taking one EvidenceContext. An answer that is not a Decision
     (a boolean, a dictionary, a string, nothing at all) and a policy that
-    raises are each treated as denied with their own stable reason. Only
-    an allowed Decision value from the policy gives an allowed result.
+    raises are each treated as denied with their own stable reason. A
+    policy that raises, including with a BaseException subclass such as
+    SystemExit, is denied with REASON_POLICY_RAISED. Only an allowed
+    Decision value from the policy gives an allowed result.
     """
     try:
         answer = _invoke(policy, context)
-    except Exception:
+    except BaseException:
         return Decision(allowed=False, reason=REASON_POLICY_RAISED)
     if type(answer) is not Decision:
         return Decision(allowed=False, reason=REASON_POLICY_NOT_DECISION)
