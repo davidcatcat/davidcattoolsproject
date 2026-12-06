@@ -21,6 +21,7 @@ from . import active_pm_inbox, ci_failure_overlap, ci_profile, github_events, re
 from . import github_identity, review_result, sensitive_paths, task_completion
 from . import lineage_counts, mac_full_due, mac_full_suite, repair_policy, review_transcript
 from . import remote_test, selfdev_test_backend, start_failure, task_submission_cli
+from . import pinned_tests, read_scope_advice
 from . import review_classify
 from . import guidance_refresh
 from . import main_incident_graph
@@ -6035,6 +6036,132 @@ def _admission_test_module_stem(profile, path):
     return stem if profile.kind_for(path) == 'unittest' else None
 
 
+# #3662: a pinned set that could not be computed completely.  Advance stops
+# with this fixed code and neither runs a partial list nor dispatches review.
+PINNED_TESTS_INCOMPLETE = pinned_tests.INCOMPLETE
+
+
+def _pinned_test_modules_for_repo(root, base, head, *, profile=_PROFILE_UNSET):
+    """Return (pinned test module stems, None) or (None, PINNED_TESTS_INCOMPLETE).
+
+    The reader is the local repository at root.  It reads the changed paths and
+    both revisions with read-only git commands under the same deadline as the
+    read-scope reference search.  A named revision whose commit is unavailable,
+    a production module that cannot be parsed or an unfinished search is
+    incomplete, never a shortened list.  No comparison is possible when the
+    base is absent or equals the head, or when root names no repository content:
+    that set is complete and empty.
+    """
+    if (type(base) is not str or _HEX40.fullmatch(base) is None or
+            type(head) is not str or _HEX40.fullmatch(head) is None or base == head):
+        return (), None
+    if (type(root) is not str or not root or not os.path.isdir(root) or
+            not os.path.exists(os.path.join(root, '.git'))):
+        # No repository content is available, so there is no revision pair to
+        # compare.  A real D6 always has its repository root; a stub without one
+        # is the historical "nothing to compare" case.
+        return (), None
+    resolved = _admission_test_profile(profile)
+    if resolved is None:
+        return None, PINNED_TESTS_INCOMPLETE
+    deadline = time.monotonic() + read_scope_advice.PRECISE_SEARCH_MAX_SECONDS
+
+    def commit_present(revision):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        result = subprocess.run(
+            ['git', '-C', root, 'cat-file', '-e', f'{revision}^{{commit}}'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, check=False,
+            timeout=min(remaining, read_scope_advice.PRECISE_CALL_TIMEOUT_SECONDS))
+        return getattr(result, 'returncode', 1) == 0
+
+    try:
+        for revision in (base, head):
+            if not commit_present(revision):
+                # A named revision that is not readable here cannot be compared;
+                # the pinned set is unknown, never a complete empty list.
+                return None, PINNED_TESTS_INCOMPLETE
+    except Exception:
+        return None, PINNED_TESTS_INCOMPLETE
+
+    def run(args):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        result = subprocess.run(
+            ['git', '-C', root, *args], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+            timeout=min(remaining, read_scope_advice.PRECISE_CALL_TIMEOUT_SECONDS))
+        if getattr(result, 'returncode', 1) != 0:
+            raise OSError('git read failed')
+        return getattr(result, 'stdout', b'') or b''
+
+    def changed_paths():
+        raw = run(['--no-replace-objects', 'diff', '--name-only', '-z',
+                   '--no-renames', base, head])
+        return [path for path in raw.decode('utf-8', 'surrogateescape').split('\0')
+                if path]
+
+    def list_files(revision):
+        raw = run(['--no-replace-objects', 'ls-tree', '-r', '-z', '--name-only',
+                   revision])
+        return [path for path in raw.decode('utf-8', 'surrogateescape').split('\0')
+                if path]
+
+    def read(revision, path):
+        spec = f'{revision}:{path}'
+        try:
+            raw = run(['--no-replace-objects', 'show', spec])
+        except Exception:
+            if time.monotonic() >= deadline:
+                raise
+            present = subprocess.run(
+                ['git', '-C', root, 'cat-file', '-e', spec],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, check=False, timeout=10)
+            if getattr(present, 'returncode', 1) != 0:
+                return None
+            raise
+        try:
+            return raw.decode('utf-8')
+        except UnicodeDecodeError:
+            raise OSError('source is not UTF-8') from None
+
+    def is_test_path(path):
+        return resolved.kind_for(path) is not None
+
+    def test_module(path):
+        return _admission_test_module_stem(resolved, path)
+
+    try:
+        changed = changed_paths()
+    except Exception:
+        return None, PINNED_TESTS_INCOMPLETE
+    return pinned_tests.pinned_test_modules(
+        base=base, head=head, changed_paths=changed, list_files=list_files,
+        read=read, test_module=test_module, is_test_path=is_test_path,
+        deadline=deadline)
+
+
+def _pinned_test_modules(d6, *, profile=_PROFILE_UNSET):
+    """Return (pinned stems, None) or (None, PINNED_TESTS_INCOMPLETE) for a D6."""
+    if type(d6) is not dict:
+        return (), None
+    base, head = d6.get('base_sha'), d6.get('result_head')
+    if (type(base) is not str or _HEX40.fullmatch(base) is None or
+            type(head) is not str or _HEX40.fullmatch(head) is None or base == head):
+        # No revision pair to compare: the pinned set is complete and empty.
+        return (), None
+    return _pinned_test_modules_for_repo(d6.get('root'), base, head, profile=profile)
+
+
+def _extra_test_modules(pr_changed, pinned):
+    """#3662: the PR-changed and pinned test modules as one sorted extra set."""
+    return tuple(sorted(set(pr_changed or ()) | set(pinned or ())))
+
+
 def _pr_changed_test_modules(number, head, github_get, pr, profile=_PROFILE_UNSET):
     """Return (test module stems, None) the PR adds or changes at this exact head.
 
@@ -9163,6 +9290,17 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         except selfdev_test_backend.SelfdevTestBackendError as exc:
             ack_context['failed'] = True
             return _advance_refused(task_id, exc.code)
+    # #3662: the pinned set of this head is needed before any test run or
+    # review.  A real base and result head are compared; when there is nothing
+    # to compare the set is complete and empty.  A partial result never runs.
+    pinned_modules = ()
+    if (not plan and ci is not None and
+            step not in ('PUBLISH', 'DEVELOPER_ATTENTION') and type(d6) is dict):
+        pinned_modules, pinned_code = _pinned_test_modules(d6)
+        if pinned_code is not None:
+            ack_context['failed'] = True
+            return {'task_id': task_id, 'step': 'STOPPED', 'result': None,
+                    'next': pinned_code, 'codes': [pinned_code]}
     if step == 'REVIEW_OUTCOME_UNKNOWN':
         # #3572 part (ii): a usage-limit UNKNOWN claim on this exact head either
         # waits for its Reviewer's availability record or, once clear, takes the
@@ -9274,10 +9412,14 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 if ci_code is not None and ci_code in codes:
                     codes.remove(ci_code)
                 codes.append(pr_test_modules_code)
-            elif pr_test_modules:
+            elif pr_test_modules or pinned_modules:
+                # #3662: the PR-changed test modules and the pinned modules are
+                # one extra set, so the run request, the admission and the
+                # receipt coverage all use it.
+                extra_modules = _extra_test_modules(pr_test_modules, pinned_modules)
                 try:
                     action = _pre_review_action(record, d6, pr, related, d6['result_head'],
-                                                extra_modules=pr_test_modules)
+                                                extra_modules=extra_modules)
                 except selfdev_test_backend.SelfdevTestBackendError as exc:
                     ack_context['failed'] = True
                     return _advance_refused(task_id, exc.code)
