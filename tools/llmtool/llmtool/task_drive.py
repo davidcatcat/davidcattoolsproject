@@ -190,6 +190,12 @@ def drive(*, task_id, store=None, merge=False, max_steps=100, poll_seconds=5,
                 return {'task_id': task_id, 'step': 'UNKNOWN', 'result': None,
                         'codes': ['ADVANCE_RESULT_INVALID'], 'steps': completed}
             last_result = merged
+            # #3697: a merge advance can route a failed Mac check to a repair
+            # and return an UNKNOWN claim; polling cannot change it either.
+            unknown_claim = _unknown_repair_claim(merged)
+            if unknown_claim is not None:
+                return _unknown_repair_claim_stop(task_id, merged, unknown_claim,
+                                                  completed)
             if merged.get('step') == 'WAITING_CI':
                 if attempts >= max_steps:
                     break
@@ -306,6 +312,11 @@ def drive(*, task_id, store=None, merge=False, max_steps=100, poll_seconds=5,
             if type(merged) is not dict:
                 return {'task_id': task_id, 'step': 'UNKNOWN', 'result': None,
                         'codes': ['ADVANCE_RESULT_INVALID'], 'steps': completed}
+            # #3697: apply the same UNKNOWN-claim stop to merge advance results.
+            unknown_claim = _unknown_repair_claim(merged)
+            if unknown_claim is not None:
+                return _unknown_repair_claim_stop(task_id, merged, unknown_claim,
+                                                  completed)
             # A pending exact-head Mac check keeps the existing merge path
             # active; READY_FOR_INTEGRATION alone cannot retry the merge.
             if merged.get('step') == 'WAITING_CI':

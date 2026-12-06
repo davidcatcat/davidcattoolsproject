@@ -78,6 +78,46 @@ class UnknownRepairClaimDriveTests(unittest.TestCase):
         self.assertIn(task_drive.REPAIR_CLAIM_UNKNOWN, result['codes'])
         self.assert_names_recovery(result, _REPAIR_TASK)
 
+    def test_merge_advance_unknown_repair_claim_stops_with_recovery(self):
+        calls, pauses = [], []
+        result = self.drive([
+            {'task_id': _TASK, 'step': 'READY_FOR_INTEGRATION', 'codes': []},
+            {'task_id': _TASK, 'step': 'WAITING_REPAIR',
+             'codes': ['DELEGATE_HOLD_REFUSED'],
+             'result': {'claim': {'state': 'UNKNOWN',
+                                  'repair_task_id': _REPAIR_TASK,
+                                  'executor_task': _EXECUTOR,
+                                  'pr': _PR,
+                                  'next_action': 'task delegate'}}},
+        ], calls, pauses, merge=True, max_steps=30, poll_seconds=1)
+
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(calls[0]['merge'])
+        self.assertTrue(calls[1]['merge'])
+        self.assertEqual(pauses, [])
+        self.assertEqual(result['step'], 'WAITING_REPAIR')
+        self.assertIn(task_drive.REPAIR_CLAIM_UNKNOWN, result['codes'])
+        self.assert_names_recovery(result, _REPAIR_TASK)
+
+    def test_pending_mac_merge_advance_unknown_claim_also_stops(self):
+        calls, pauses = [], []
+        result = self.drive([
+            {'task_id': _TASK, 'step': 'READY_FOR_INTEGRATION', 'codes': []},
+            {'task_id': _TASK, 'step': 'WAITING_CI', 'codes': []},
+            {'task_id': _TASK, 'step': 'WAITING_REPAIR',
+             'codes': ['DELEGATE_HOLD_REFUSED'],
+             'result': {'claim': {'state': 'UNKNOWN',
+                                  'repair_task_id': _REPAIR_TASK,
+                                  'executor_task': _EXECUTOR,
+                                  'pr': _PR}}},
+        ], calls, pauses, merge=True, max_steps=8, poll_seconds=2)
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(pauses, [2])
+        self.assertEqual(result['step'], 'WAITING_REPAIR')
+        self.assertIn(task_drive.REPAIR_CLAIM_UNKNOWN, result['codes'])
+        self.assert_names_recovery(result, _REPAIR_TASK)
+
     def test_claimed_repair_claim_is_still_polled_as_before(self):
         calls, pauses = [], []
         result = self.drive([
