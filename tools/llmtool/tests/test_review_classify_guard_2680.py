@@ -288,6 +288,7 @@ MIGRATED = frozenset((
     ('review_result', '_comment_verdict'),
     ('review_result', '_completed_claim_result'),
     ('review_result', '_hold_claude_fail'),
+    ('review_result', '_record_claude_claim_usage'),
     ('review_result', '_settle_candidate'),
     ('review_result', 'diagnosis_review_body'),
     # review_transcript
