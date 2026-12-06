@@ -12,6 +12,7 @@ match.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -380,6 +381,110 @@ def is_account_side_failure(developer):
 # MAX_START_FAILURES) still do not count toward the Task's start allowance.
 ACCOUNT_SIDE_RETRY_REASON_CODE = 'ACCOUNT_SIDE_START_RETRY'
 
+_START_FAILURE_ENTRY_FIELDS = frozenset((
+    'failed_developer', 'record_sha256', 'retry_assignment_id', 'd6_head',
+    'retried_at', 'pm_session_id',
+))
+_START_FAILURE_ROUTE_STATES = {
+    'claude': 'BLOCKED',
+    'agy': 'BLOCKED',
+    'gw-agent': 'DEVELOPER_UNAVAILABLE',
+}
+_DISPATCH_AUDIT_FIELDS = frozenset((
+    'attempt_id', 'worker_key', 'action', 'decision', 'reason_code',
+    'policy_sha256', 'at',
+))
+_DISPATCH_AUDIT_BINDING_FIELDS = frozenset((
+    'assignment_id', 'source_sha', 'contract_digest',
+))
+_DISPATCH_AUDIT_PHASE_FIELDS = frozenset(('retry_phase',))
+_DISPATCH_AUDIT_ACTIONS = frozenset((
+    'DISPATCH', 'RETRY', 'REASSIGN', 'RECOVERY', 'REPAIR',
+    'TIMEOUT_CONTINUATION', 'REVIEWER_HANDOFF', 'REVIEWER_RETRY',
+    'COMMITTED_RESULT_CARRY', 'ROLE_TIMEOUT_RETRY', 'START_RETRY',
+))
+
+
+def _hex_n(value, length):
+    return (type(value) is str and len(value) == length and
+            all(ch in '0123456789abcdef' for ch in value))
+
+
+def _valid_utc_seconds(value):
+    if (type(value) is not str or
+            re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', value) is None):
+        return False
+    try:
+        stamp = datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ')
+    except ValueError:
+        return False
+    return stamp.strftime('%Y-%m-%dT%H:%M:%SZ') == value
+
+
+def _valid_archive_entry(entry, retry_ids):
+    if type(entry) is not dict or set(entry) != _START_FAILURE_ENTRY_FIELDS:
+        return False
+    failed = entry.get('failed_developer')
+    if type(failed) is not dict:
+        return False
+    expected_state = _START_FAILURE_ROUTE_STATES.get(failed.get('provider_profile'))
+    failed_assignment = failed.get('assignment_id')
+    retry_id = entry.get('retry_assignment_id')
+    return (
+        expected_state is not None and
+        failed.get('state') == expected_state and
+        _hex_n(failed_assignment, 32) and
+        _hex_n(entry.get('record_sha256'), 64) and
+        _hex_n(retry_id, 32) and
+        retry_id != failed_assignment and
+        retry_id not in retry_ids and
+        _hex_n(entry.get('d6_head'), 40) and
+        _valid_utc_seconds(entry.get('retried_at')) and
+        type(entry.get('pm_session_id')) is str and
+        re.fullmatch(r'pm-[a-z0-9-]{1,60}', entry['pm_session_id']) is not None
+    )
+
+
+def _valid_audit_entry(item, seen_attempts):
+    if type(item) is not dict:
+        return False
+    action = item.get('action')
+    if type(action) is not str or action not in _DISPATCH_AUDIT_ACTIONS:
+        return False
+    role_retry = action == 'ROLE_TIMEOUT_RETRY'
+    phase_field = _DISPATCH_AUDIT_PHASE_FIELDS if role_retry else frozenset()
+    if set(item) not in (
+            _DISPATCH_AUDIT_FIELDS | phase_field,
+            _DISPATCH_AUDIT_FIELDS | _DISPATCH_AUDIT_BINDING_FIELDS | phase_field,
+            _DISPATCH_AUDIT_FIELDS | _DISPATCH_AUDIT_BINDING_FIELDS | phase_field |
+            frozenset(('authorization_id',))):
+        return False
+    attempt_id = item.get('attempt_id')
+    if not _hex_n(attempt_id, 32) or attempt_id in seen_attempts:
+        return False
+    if (type(item.get('worker_key')) is not str or
+            re.fullmatch(r'[a-z][a-z0-9-]{0,63}', item['worker_key']) is None or
+            item.get('decision') not in ('ALLOWED', 'BLOCKED') or
+            type(item.get('reason_code')) is not str or
+            re.fullmatch(r'[A-Z0-9_]{1,64}', item['reason_code']) is None or
+            (item.get('policy_sha256') is not None and
+             not _hex_n(item.get('policy_sha256'), 64)) or
+            not _valid_utc_seconds(item.get('at'))):
+        return False
+    if role_retry and (
+            type(item.get('retry_phase')) is not str or
+            item['retry_phase'] not in ('TRANSITION', 'ADAPTER') or
+            ('authorization_id' in item and item['retry_phase'] != 'ADAPTER')):
+        return False
+    if _DISPATCH_AUDIT_BINDING_FIELDS.issubset(item) and not (
+            _hex_n(item.get('assignment_id'), 32) and
+            _hex_n(item.get('source_sha'), 40) and
+            _hex_n(item.get('contract_digest'), 64)):
+        return False
+    if 'authorization_id' in item and not _hex_n(item.get('authorization_id'), 32):
+        return False
+    return True
+
 
 def count_true_start_retries(record, *, limit):
     """Count earlier true start retries of one Task (#3662).
@@ -397,24 +502,27 @@ def count_true_start_retries(record, *, limit):
         return limit
     stored_true = 0
     account_side_retry_ids = set()
+    retry_ids = set()
     for entry in stored:
-        if type(entry) is not dict:
+        if not _valid_archive_entry(entry, retry_ids):
             return limit
-        failed = entry.get('failed_developer')
-        retry_id = entry.get('retry_assignment_id')
-        if type(failed) is not dict or type(retry_id) is not str or not retry_id:
-            return limit
-        if is_account_side_failure(failed):
+        retry_id = entry['retry_assignment_id']
+        retry_ids.add(retry_id)
+        if is_account_side_failure(entry['failed_developer']):
             account_side_retry_ids.add(retry_id)
         else:
             stored_true += 1
     audit_true = 0
+    seen_attempts = set()
     for item in audit:
-        if type(item) is not dict:
+        if not _valid_audit_entry(item, seen_attempts):
             return limit
-        if item.get('action') == 'START_RETRY' and item.get('decision') == 'ALLOWED':
-            if (item.get('assignment_id') not in account_side_retry_ids and
-                    item.get('reason_code') != ACCOUNT_SIDE_RETRY_REASON_CODE):
+        seen_attempts.add(item['attempt_id'])
+        if item['action'] == 'START_RETRY' and item['decision'] == 'ALLOWED':
+            if item['reason_code'] == ACCOUNT_SIDE_RETRY_REASON_CODE:
+                if not _DISPATCH_AUDIT_BINDING_FIELDS.issubset(item):
+                    return limit
+            elif item.get('assignment_id') not in account_side_retry_ids:
                 audit_true += 1
     return max(stored_true, audit_true)
 

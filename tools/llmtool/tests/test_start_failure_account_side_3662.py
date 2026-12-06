@@ -202,7 +202,20 @@ class AccountSideAllowanceTableTests(unittest.TestCase):
             # F2: one unreadable archive entry counts as reaching the allowance (2).
             ('one_unreadable_archive_entry', ['corrupt-entry'], [], 2, False),
             ('one_missing_failed_developer', [{'retry_assignment_id': new_id()}], [], 2, False),
+            ('one_archive_missing_metadata',
+             [{k: v for k, v in _archive(q1, q1_id).items() if k != 'pm_session_id'}],
+             [], 2, False),
+            ('one_archive_missing_failed_assignment_id',
+             [_archive({k: v for k, v in q1.items() if k != 'assignment_id'}, q1_id)],
+             [], 2, False),
             ('one_unreadable_audit_entry', [], ['corrupt-audit'], 2, False),
+            ('account_side_audit_missing_assignment_id', [],
+             [{k: v for k, v in _allowed_audit(
+                 new_id(), reason_code=start_failure.ACCOUNT_SIDE_RETRY_REASON_CODE).items()
+               if k not in ('assignment_id', 'source_sha', 'contract_digest')}],
+             2, False),
+            ('malformed_audit_dict', [],
+             [{'action': 'START_RETRY', 'decision': 'ALLOWED'}], 2, False),
         ]
         for name, stored, audit, expected_count, expected_admit in cases:
             with self.subTest(case=name):
