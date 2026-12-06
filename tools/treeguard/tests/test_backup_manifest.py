@@ -18,6 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from treeguard import backup_manifest
 from treeguard.backup_manifest import (  # noqa: E402
     CHUNK_SIZE,
     DIGEST_CHANGED,
@@ -97,6 +98,44 @@ class BackupManifestTests(unittest.TestCase):
         with self.assertRaises(ManifestError) as caught:
             build_manifest(self.backup, ['folder'])
         self.assertEqual(caught.exception.reason, NOT_REGULAR_FILE)
+
+    def test_build_refuses_symlink_swapped_in_after_lstat(self):
+        self.write('victim.bin', b'expected bytes')
+        outside = self.root / 'outside.bin'
+        outside.write_bytes(b'expected bytes')
+        real_opener = backup_manifest._no_follow_opener
+
+        def swapping_opener(path, flags):
+            (self.backup / 'victim.bin').unlink()
+            os.symlink(outside, self.backup / 'victim.bin')
+            return real_opener(path, flags)
+
+        with mock.patch.object(backup_manifest, '_no_follow_opener',
+                               swapping_opener):
+            with self.assertRaises(ManifestError) as caught:
+                build_manifest(self.backup, ['victim.bin'])
+        self.assertEqual(caught.exception.reason, SYMLINK)
+
+    def test_verify_refuses_symlink_swapped_in_after_lstat(self):
+        self.write('item.bin', b'same bytes')
+        manifest = build_manifest(self.backup, ['item.bin'])
+        outside = self.root / 'outside.bin'
+        outside.write_bytes(b'same bytes')
+        real_opener = backup_manifest._no_follow_opener
+
+        def swapping_opener(path, flags):
+            (self.backup / 'item.bin').unlink()
+            os.symlink(outside, self.backup / 'item.bin')
+            return real_opener(path, flags)
+
+        with mock.patch.object(backup_manifest, '_no_follow_opener',
+                               swapping_opener):
+            result = verify_manifest(self.backup, manifest)
+        self.assertFalse(result.verified)
+        self.assertEqual(
+            [(difference.name, difference.reason)
+             for difference in result.differences],
+            [('item.bin', NOT_REGULAR_FILE)])
 
     def test_verify_reports_every_difference(self):
         for name, data in (('changed.bin', b'abcdef'),
@@ -180,6 +219,9 @@ class BackupManifestTests(unittest.TestCase):
                 sizes.append(size)
                 return self._handle.read(size)
 
+            def fileno(self):
+                return self._handle.fileno()
+
         def recording_open(*args, **kwargs):
             return RecordingFile(real_open(*args, **kwargs))
 
@@ -209,8 +251,8 @@ class BackupManifestTests(unittest.TestCase):
 
         self.assertTrue(imported)
         self.assertTrue(imported <= {
-            '__future__', 'hashlib', 'json', 'os', 'stat', 'dataclasses',
-            'typing'})
+            '__future__', 'errno', 'hashlib', 'json', 'os', 'stat',
+            'dataclasses', 'typing'})
         marker = 'dont_write' + '_bytecode'
         self.assertNotIn(marker, source)
         test_source = Path(__file__).resolve().read_text(encoding='utf-8')

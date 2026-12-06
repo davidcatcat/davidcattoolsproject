@@ -8,6 +8,7 @@ standard library and does not import any other TreeGuard module.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -102,11 +103,38 @@ def _valid_digest(value: object) -> bool:
     )
 
 
-def _digest_file(path: str) -> Tuple[str, int]:
-    """Hash ``path`` in bounded chunks and return (hex digest, byte size)."""
-    digest = hashlib.sha256()
-    size = 0
-    with open(path, 'rb') as handle:
+def _no_follow_opener(path: str, flags: int) -> int:
+    """Open ``path`` without following a symbolic link in the final component."""
+    return os.open(path, flags | getattr(os, 'O_NOFOLLOW', 0))
+
+
+def _digest_regular_file(path: str) -> Tuple[str, int]:
+    """Hash a regular file in bounded chunks without following symlinks.
+
+    The path is opened with ``O_NOFOLLOW`` and the *opened descriptor* is
+    checked with ``fstat`` before any byte is read.  A symlink or other
+    non-regular file swapped in after an earlier ``lstat`` therefore cannot be
+    read, and its target's bytes can never be mistaken for the expected file.
+    """
+    name = os.path.basename(path)
+    try:
+        handle = open(path, 'rb', opener=_no_follow_opener)
+    except FileNotFoundError:
+        raise ManifestError(MISSING, name) from None
+    except OSError as error:
+        if error.errno == getattr(errno, 'ELOOP', None):
+            raise ManifestError(SYMLINK, name) from None
+        raise ManifestError(UNREADABLE, name) from error
+    with handle:
+        try:
+            info = os.fstat(handle.fileno())
+        except OSError as error:
+            raise ManifestError(UNREADABLE, name) from error
+        if not stat.S_ISREG(info.st_mode):
+            reason = SYMLINK if stat.S_ISLNK(info.st_mode) else NOT_REGULAR_FILE
+            raise ManifestError(reason, name)
+        digest = hashlib.sha256()
+        size = 0
         while True:
             chunk = handle.read(CHUNK_SIZE)
             if not chunk:
@@ -133,12 +161,7 @@ def build_manifest(directory: object, names: object) -> Manifest:
             raise ManifestError(SYMLINK, clean)
         if not stat.S_ISREG(info.st_mode):
             raise ManifestError(NOT_REGULAR_FILE, clean)
-        try:
-            digest, size = _digest_file(path)
-        except FileNotFoundError:
-            raise ManifestError(MISSING, clean) from None
-        except OSError as error:
-            raise ManifestError(UNREADABLE, clean) from error
+        digest, size = _digest_regular_file(path)
         files[clean] = FileEntry(digest, size)
     return Manifest(files=files)
 
@@ -169,7 +192,12 @@ def verify_manifest(directory: object, manifest: Manifest) -> VerificationResult
             differences.append(Difference(clean, SIZE_CHANGED))
             continue
         try:
-            digest, size = _digest_file(path)
+            digest, size = _digest_regular_file(path)
+        except ManifestError as error:
+            reason = (NOT_REGULAR_FILE if error.reason == SYMLINK
+                      else error.reason)
+            differences.append(Difference(clean, reason))
+            continue
         except FileNotFoundError:
             differences.append(Difference(clean, MISSING))
             continue
