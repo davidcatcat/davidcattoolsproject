@@ -309,6 +309,55 @@ class PmPackTests(unittest.TestCase):
         self.assertEqual(board.lineage_items(summaries(record(ROOT)), NOW), ([], []))
         self.assertEqual(board.lineage_items({ROOT: {"id": ROOT, "unreadable": True}}, NOW), ([], []))
 
+    def test_cleared_notices_stay_hidden_and_later_ones_show(self):
+        """Owner 2026-12-06: the notices can be cleared; only a local time is saved."""
+        def ended(task, ago):
+            return record(task, ago=ago + 100, lineage={
+                "kind": "child", "state": "STOPPED", "lineage_id": ROOT,
+                "recorded_at": stamp(ago), "reason": "synthetic reason"})
+        sums = summaries(ended(CHILD, 600), ended(OTHER, 200))
+
+        def ids(seen):
+            return [i["id"] for i in board.lineage_items(sums, NOW, seen=seen)[1]]
+        self.assertEqual(ids(0.0), [OTHER, CHILD])
+        self.assertEqual(ids(NOW - 400), [OTHER])       # raised after the clear
+        self.assertEqual(ids(NOW - 200), [])            # the clear time itself is covered
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state", "seen")
+            self.assertEqual(board.read_notice_seen(path), 0.0)
+            self.assertEqual(board.read_notice_seen(None), 0.0)
+            b = board.Board(board.TaskScan(tmp), process_source=lambda: [],
+                            cli_source=lambda procs: {}, host_source=lambda: {},
+                            notice_seen_path=path)
+            self.assertEqual(b.notice_seen, 0.0)
+            b.clear_notices(NOW - 300)
+            self.assertEqual(b.notice_seen, NOW - 300)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            self.assertEqual(board.read_notice_seen(path, NOW), NOW - 300)
+            # a saved time later than now cannot hide later notices
+            self.assertEqual(board.read_notice_seen(path, NOW - 1000), NOW - 1000)
+            for text in ("", "soon", "nan", "inf", "-5"):
+                with open(path, "w", encoding="ascii") as handle:
+                    handle.write(text)
+                self.assertEqual(board.read_notice_seen(path, NOW), 0.0, text)
+            memory = board.Board(board.TaskScan(tmp), process_source=lambda: [])
+            memory.clear_notices(NOW)                    # no path: kept in memory only
+            self.assertEqual(memory.notice_seen, NOW)
+            # The cut is the newest notice the page was showing, not the click
+            # time: a notice raised after the page's last poll stays.
+            shown = board.Board(board.TaskScan(tmp), process_source=lambda: [])
+            shown.clear_notices(NOW, upto=NOW - 600)
+            self.assertEqual(shown.notice_seen, NOW - 600)
+            self.assertEqual(ids(shown.notice_seen), [OTHER])
+            shown.clear_notices(NOW, upto=NOW - 900)     # never moves back
+            self.assertEqual(shown.notice_seen, NOW - 600)
+            shown.clear_notices(NOW, upto=NOW + 900)     # never later than now
+            self.assertEqual(shown.notice_seen, NOW)
+        for text, want in (("1765000000", 1765000000.0), ("1765000000.250", 1765000000.25),
+                           (None, None), ("", None), ("-1", None), ("nan", None), ("inf", None),
+                           ("1e9", None), ("1.", None), ("9" * 13, None), (" 5", None)):
+            self.assertEqual(board.notice_cut(text), want, text)
+
     def test_lineage_end_states_match_the_program(self):
         policy = board.monitor._checkout_llmtool_module("repair_policy", "owner_notice")
         if policy is None:
@@ -1012,6 +1061,36 @@ class ServerTests(unittest.TestCase):
         body = response.read()
         conn.close()
         return response.status, response.getheader("Content-Type"), body
+
+    def test_notices_clear_is_same_origin_only(self):
+        """Owner 2026-12-06: the one POST of the board pages; it calls the board, nothing else."""
+        t, calls = self.token, []
+
+        def post(headers=None, query="?upto=1765000000.5"):
+            return self.get(f"/{t}/notices-clear{query}", method="POST",
+                            headers=dict({"Content-Length": "0"}, **(headers or {})))
+        origin = {"Origin": f"http://127.0.0.1:{self.port}"}
+        self.assertEqual(post(origin)[0], 405)           # a server without the board gives none
+        self.server.clear_notices = lambda upto: calls.append(upto)
+        self.assertEqual(post()[0], 403)                 # no Origin
+        self.assertEqual(post({"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(post({"Origin": f"http://127.0.0.1:{self.port + 1}"})[0], 403)
+        self.assertEqual(self.get("/wrong-value/notices-clear", method="POST", headers=origin)[0], 404)
+        self.assertEqual(self.get(f"/{t}/notices-clear")[0], 404)   # GET changes nothing
+        # The request must name the newest notice the page was showing.
+        for query in ("", "?upto=", "?upto=now", "?upto=-1", "?upto=1e9", "?other=1"):
+            self.assertEqual(post(origin, query)[0], 400, query)
+        self.assertEqual(calls, [])
+        status, kind, body = post(origin)
+        self.assertEqual((status, kind, json.loads(body)), (200, "application/json", {"ok": True}))
+        self.assertEqual(calls, [1765000000.5])
+
+        def fail(upto):
+            raise OSError("disk")
+        self.server.clear_notices = fail
+        self.assertEqual(post(origin)[0], 500)
+        self.server.mode = "terminal"                    # the terminal server has no board
+        self.assertEqual(post(origin)[0], 405)
 
     def test_page_and_files_need_the_token(self):
         t = self.token

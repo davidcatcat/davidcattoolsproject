@@ -866,7 +866,7 @@ def _work_ref(summary: dict) -> str:
 
 
 def lineage_items(summaries: dict[str, dict], now: float, done_hours: float = 24.0,
-                  active_hours: float = 12.0) -> tuple[list, list]:
+                  active_hours: float = 12.0, seen: float = 0.0) -> tuple[list, list]:
     """(consult, notices) from the Tasks' lineage records, newest first.
 
     consult: a ROOT that was split (lineage PARKED with children) while at
@@ -874,7 +874,8 @@ def lineage_items(summaries: dict[str, dict], now: float, done_hours: float = 24
     (not merged, closed or abandoned, lineage not in an end state) and, like
     a card, had real work within ``active_hours``.
     notices: a Task whose lineage ended in a state that notifies the Owner
-    (D4: work that did not end successfully), within ``done_hours``."""
+    (D4: work that did not end successfully), within ``done_hours`` and newer
+    than ``seen``, the time the Owner last cleared the notices on the page."""
     readable = [s for s in summaries.values() if not s.get("unreadable")]
     members: dict[str, list] = {}
     for s in readable:
@@ -895,7 +896,7 @@ def lineage_items(summaries: dict[str, dict], now: float, done_hours: float = 24
                     state))
         elif state in OWNER_NOTICE_STATES:
             at = s.get("lineage_at")
-            if at is not None and 0 <= now - at <= done_hours * 3600:
+            if at is not None and at > seen and 0 <= now - at <= done_hours * 3600:
                 notices.append(_item(
                     "notice", s["id"], _work_ref(s), s.get("title") or UNKNOWN,
                     f"沒有成功結束（{state}）" + (f"：{s['lineage_reason']}" if s.get("lineage_reason") else ""),
@@ -1521,6 +1522,50 @@ def column_since(cards: list, since: dict, now: float) -> dict:
     return out
 
 
+NOTICE_SEEN_FILE = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool",
+                                "gui-board-notices-seen")
+
+
+def read_notice_seen(path: str | None, now: float | None = None) -> float:
+    """The saved time the notices were last cleared; 0 when there is none.
+    A time later than now is read as now, so it cannot hide later notices."""
+    if not path:
+        return 0.0
+    try:
+        with open(path, encoding="ascii") as handle:
+            value = float(handle.read(64).strip())
+    except (OSError, ValueError):
+        return 0.0
+    if not 0 <= value < float("inf"):
+        return 0.0
+    return min(value, time.time() if now is None else now)
+
+
+def notice_cut(text) -> float | None:
+    """The time a ``notices-clear`` request names, or None when it names none."""
+    if type(text) is not str or not re.fullmatch(r"[0-9]{1,12}(\.[0-9]{1,6})?", text):
+        return None
+    return float(text)
+
+
+def write_private(path: str, text: str) -> None:
+    """Replace ``path`` with ``text`` in one step, mode 0600."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".gui-board-", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 # ---------------------------------------------------------------------------
 # Board state (shared by the HTTP page and --once)
 # ---------------------------------------------------------------------------
@@ -1529,8 +1574,12 @@ class Board:
     def __init__(self, scan: TaskScan, interval: float = 3.0, active_hours: float = 12.0,
                  done_hours: float = 24.0, process_source=None, ci: CiSource | None = None,
                  snapshot_path: str | None = None, cli_source=None, host_source=None,
-                 debug_source=None):
+                 debug_source=None, notice_seen_path: str | None = None):
         self.scan = scan
+        # When the Owner last cleared the notices (page button, Owner
+        # 2026-12-06 「通知可以清掉了」). One local time; no Task record changes.
+        self.notice_seen_path = notice_seen_path
+        self.notice_seen = read_notice_seen(notice_seen_path)
         # The D6 registry's view of AI Debug worktrees (#3617). A board built
         # with its own process source (a test) reads none unless given one.
         self.debug_source = debug_source or (self._debug_details if process_source is None
@@ -1618,7 +1667,8 @@ class Board:
                              merged=merged_issues(summaries), umbrellas=umbrellas)
         place_external(cards, counts, badges is not None)
         self.since = column_since(cards, self.since, now)
-        consult, notices = lineage_items(summaries, now, self.done_hours, self.active_hours)
+        consult, notices = lineage_items(summaries, now, self.done_hours, self.active_hours,
+                                         self.notice_seen)
         payload = {
             "schema_version": SCHEMA_VERSION,
             "generated_at": datetime.fromtimestamp(now, timezone.utc).strftime(
@@ -1659,6 +1709,16 @@ class Board:
     def get_bytes(self) -> bytes:
         with self.lock:
             return self.payload
+
+    def clear_notices(self, now: float | None = None, upto: float | None = None) -> None:
+        """Hide the notices raised up to ``upto``, the newest one the page was
+        showing; later ones show as before. Without ``upto`` the cut is now.
+        The cut is never later than now and never moves back."""
+        now = time.time() if now is None else now
+        cut = max(self.notice_seen, now if upto is None else min(upto, now))
+        if self.notice_seen_path:
+            write_private(self.notice_seen_path, f"{cut:.3f}\n")
+        self.notice_seen = cut
 
     def run_forever(self, stop: threading.Event) -> None:
         while not stop.is_set():
@@ -1847,8 +1907,10 @@ def _static(name: str) -> bytes:
 class BoardRequestHandler(monitor.StateRequestHandler):
     """Same host check, headers and token rule as the monitor's state server.
 
-    The board itself is read-only. The Terminal page (#3416, Owner 2026-12-04)
-    is the one interactive part; its routes are in llmtool_board_term."""
+    The board itself is read-only towards Task records and GitHub. The
+    Terminal page (#3416, Owner 2026-12-04) is the one interactive part; its
+    routes are in llmtool_board_term. ``notices-clear`` (Owner 2026-12-06)
+    only saves the time the Owner cleared the notices, in a local file."""
 
     def _route(self, send_body: bool = True):
         """(name under the token, query) or None after answering 404."""
@@ -1893,6 +1955,23 @@ class BoardRequestHandler(monitor.StateRequestHandler):
         name = route[0]
         if name in ("term-new", "term-rename", "term-close") and self.server.mode != "board":
             board_term.post(self, name, self.server.term_state_dir)
+        elif name == "notices-clear" and self.server.mode != "terminal" and self.server.clear_notices:
+            # Same-origin only, like the terminal POST routes; the body is not read.
+            if not board_term.same_origin(self):
+                self._send_reply(403, b"Forbidden\n")
+                return
+            # The page names the newest notice it was showing, so a notice
+            # raised after its last poll is never cleared unseen.
+            upto = notice_cut(route[1].get("upto"))
+            if upto is None:
+                self._send_reply(400, b'{"ok":false}\n', "application/json")
+                return
+            try:
+                self.server.clear_notices(upto=upto)
+            except OSError:
+                self._send_reply(500, b'{"ok":false}\n', "application/json")
+                return
+            self._send_reply(200, b'{"ok":true}\n', "application/json")
         else:
             self._send_reply(405, b"Method Not Allowed\n", extra_headers={"Allow": "GET, HEAD"})
 
@@ -1987,7 +2066,7 @@ def board_token(path: str = TOKEN_FILE, renew: bool = False) -> str:
 
 def make_board_server(get_bytes, port: int = 0, token: str | None = None,
                       term_state_dir: str | None = None, mode: str = "both",
-                      terminal_port: int = 0):
+                      terminal_port: int = 0, clear_notices=None):
     """``mode`` "board" needs ``terminal_port``: where the terminal server listens."""
     if mode not in ("both", "board", "terminal") or (mode == "board") != bool(terminal_port):
         raise ValueError("mode")
@@ -1996,6 +2075,7 @@ def make_board_server(get_bytes, port: int = 0, token: str | None = None,
                                  get_bytes=get_bytes, token=token)
     server.term_state_dir = term_state_dir or board_term.term.STATE_DIR
     server.mode = mode
+    server.clear_notices = clear_notices
     server.terminal_port = terminal_port
     server.terminal_url = f"http://127.0.0.1:{terminal_port}/{token}/terminal" if terminal_port else ""
     return server, f"http://127.0.0.1:{server.server_port}/{token}/"
@@ -2232,7 +2312,8 @@ def main(argv: list[str] | None = None) -> int:
     board = Board(TaskScan(window=window, step_reader=_load_step_reader()),
                   interval=args.interval, active_hours=args.active_hours,
                   done_hours=args.done_hours, ci=ci,
-                  snapshot_path=None if (args.no_snapshot or args.once or args.text) else SNAPSHOT_FILE)
+                  snapshot_path=None if (args.no_snapshot or args.once or args.text) else SNAPSHOT_FILE,
+                  notice_seen_path=NOTICE_SEEN_FILE)
     if ci is not None and (args.once or args.text):
         ci.refresh()
     if args.once:
@@ -2247,7 +2328,8 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr, flush=True)
     server, url = make_board_server(board.get_bytes, args.port, token=token,
                                     mode="board" if args.terminal_port else "both",
-                                    terminal_port=args.terminal_port)
+                                    terminal_port=args.terminal_port,
+                                    clear_notices=board.clear_notices)
     stop = threading.Event()
     threading.Thread(target=board.run_forever, args=(stop,), daemon=True).start()
     if ci is not None:
