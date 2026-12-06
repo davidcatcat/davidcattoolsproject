@@ -1,6 +1,7 @@
 """Issue #3094 S-1: the plan-first setup orchestrator writes nothing."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -122,7 +123,9 @@ class RefusalTests(unittest.TestCase):
     def test_one_refused_step_does_not_hide_the_others(self):
         with patch.object(
                 setup_plan.user_config_plan, 'build_user_config_plan',
-                side_effect=fake_user_config(error=Refusal('WORKER_POLICY_INVALID'))
+                side_effect=fake_user_config(
+                    error=setup_plan.user_config_plan.UserConfigPlanError(
+                        'WORKER_POLICY_INVALID'))
         ), patch.object(
                 setup_plan.project_register_plan, 'build_register_plan',
                 side_effect=fake_register()):
@@ -151,8 +154,22 @@ class RefusalTests(unittest.TestCase):
             home='/nonexistent/setup-plan-home', env={}, readiness=source)
         step = plan.steps[0]
         self.assertEqual(step.status, setup_plan.STATUS_REFUSED)
-        self.assertEqual(step.code, 'RUNTIME_FAILED')
+        self.assertEqual(step.code, setup_plan.SETUP_PLAN_FAILED)
+        self.assertNotIn('RUNTIME_FAILED', repr(plan))
         self.assertFalse(plan.appliable)
+
+    def test_an_identifier_shaped_readiness_code_is_not_trusted(self):
+        sentinel = 'PRIVATE_VALUE'
+
+        def source():
+            raise Refusal(sentinel)
+
+        plan = setup_plan.build_setup_plan(
+            home='/nonexistent/setup-plan-home', env={}, readiness=source)
+        step = plan.steps[0]
+        self.assertEqual(step.status, setup_plan.STATUS_REFUSED)
+        self.assertEqual(step.code, setup_plan.SETUP_PLAN_FAILED)
+        self.assertNotIn(sentinel, repr(plan))
 
     def test_required_readiness_failure_blocks_but_optional_does_not(self):
         cases = (
@@ -193,16 +210,44 @@ class RefusalTests(unittest.TestCase):
         self.assertNotIn(sentinel, repr(plan))
 
     def test_an_unfixed_code_is_replaced_and_its_value_never_echoed(self):
-        sentinel = '/private/input-value'
+        sentinel = 'PRIVATE_VALUE'
         with patch.object(
                 setup_plan.user_config_plan, 'build_user_config_plan',
-                side_effect=fake_user_config(error=Refusal(sentinel))):
+                side_effect=fake_user_config(
+                    error=setup_plan.user_config_plan.UserConfigPlanError(
+                        sentinel))):
             plan = setup_plan.build_setup_plan(
                 home='/nonexistent/setup-plan-home', env={}, user_config=b'{}')
         step = plan.steps[1]
         self.assertEqual(step.status, setup_plan.STATUS_REFUSED)
         self.assertEqual(step.code, setup_plan.SETUP_PLAN_FAILED)
         self.assertNotIn(sentinel, repr(plan))
+
+
+class ReadinessContextTests(unittest.TestCase):
+    def test_readiness_true_uses_the_supplied_home_and_environment(self):
+        seen = {}
+
+        def collect():
+            seen['home'] = Path.home()
+            seen['marker'] = os.environ.get('SETUP_PLAN_3094_MARKER')
+            return [component()]
+
+        home = '/nonexistent/setup-plan-home'
+        marker_before = os.environ.get('SETUP_PLAN_3094_MARKER')
+        home_before = os.environ.get('HOME')
+        with patch.object(
+                setup_plan.doctor, 'collect_doctor_components',
+                side_effect=collect):
+            plan = setup_plan.build_setup_plan(
+                home=home, env={'SETUP_PLAN_3094_MARKER': 'marker-value'},
+                readiness=True)
+        self.assertEqual(seen['home'], Path(home))
+        self.assertEqual(seen['marker'], 'marker-value')
+        self.assertEqual(os.environ.get('SETUP_PLAN_3094_MARKER'),
+                         marker_before)
+        self.assertEqual(os.environ.get('HOME'), home_before)
+        self.assertEqual(plan.steps[0].status, setup_plan.STATUS_PLANNED)
 
 
 class CombinedDigestTests(unittest.TestCase):
@@ -237,30 +282,37 @@ class CombinedDigestTests(unittest.TestCase):
 
     def test_each_step_refusal_code_changes_the_combined_digest(self):
         baseline = self._build()
-
-        def refuses(code):
-            def source():
-                raise Refusal(code)
-            return source
-
         cases = {
-            'readiness': self._build(readiness=refuses('RUNTIME_FAILED')),
-            'user config': self._build(user_error=Refusal('WORKER_POLICY_INVALID')),
-            'project register': self._build(
-                project_error=Refusal('PLAN_CONFIG_INVALID')),
+            'user config': (
+                setup_plan.user_config_plan.UserConfigPlanError(
+                    'WORKER_POLICY_INVALID'),
+                setup_plan.user_config_plan.UserConfigPlanError(
+                    'WORKER_POLICY_CHANGED'),
+                'user_error'),
+            'project register': (
+                setup_plan.project_register_plan.RegisterPlanError(
+                    'PLAN_CONFIG_INVALID'),
+                setup_plan.project_register_plan.RegisterPlanError(
+                    'PROJECT_SELECTION_REQUIRED'),
+                'project_error'),
         }
-        other_codes = {
-            'readiness': self._build(readiness=refuses('RUNTIME_OTHER')),
-            'user config': self._build(
-                user_error=Refusal('WORKER_POLICY_CHANGED')),
-            'project register': self._build(
-                project_error=Refusal('PROJECT_SELECTION_REQUIRED')),
-        }
-        for label, changed in cases.items():
+        for label, (code, other_code, keyword) in cases.items():
+            changed = self._build(**{keyword: code})
+            other = self._build(**{keyword: other_code})
             with self.subTest(step=label):
                 self.assertNotEqual(baseline.plan_digest, changed.plan_digest)
-                self.assertNotEqual(changed.plan_digest,
-                                    other_codes[label].plan_digest)
+                self.assertNotEqual(changed.plan_digest, other.plan_digest)
+
+    def test_a_readiness_refusal_changes_the_combined_digest(self):
+        baseline = self._build()
+
+        def refuses():
+            raise Refusal('RUNTIME_FAILED')
+
+        refused = self._build(readiness=refuses)
+        self.assertEqual(refused.steps[0].status, setup_plan.STATUS_REFUSED)
+        self.assertEqual(refused.steps[0].code, setup_plan.SETUP_PLAN_FAILED)
+        self.assertNotEqual(baseline.plan_digest, refused.plan_digest)
 
     def test_requesting_a_step_changes_the_combined_digest(self):
         requested = self._build()

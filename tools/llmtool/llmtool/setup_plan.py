@@ -28,9 +28,12 @@ registration and no prompt.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
+import os
+import sys
 
 from . import doctor, project_register_plan, user_config_plan
 
@@ -58,17 +61,52 @@ _CODE_CHARS = frozenset(
     'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-')
 
 
-def _code_of(error):
+def _declared_codes(module):
+    """Return the identifier-shaped codes a module declares as uppercase data."""
+    codes = set()
+    for name, value in vars(module).items():
+        if not name.isupper():
+            continue
+        if type(value) is str:
+            candidates = (value,)
+        elif isinstance(value, frozenset) and 'CODE' in name:
+            candidates = value
+        else:
+            continue
+        codes.update(item for item in candidates
+                     if (type(item) is str and item and
+                         set(item) <= _CODE_CHARS))
+    return frozenset(codes)
+
+
+_PROJECT_REGISTER_CODES = _declared_codes(project_register_plan)
+
+
+def _is_operation_refusal(error):
+    """Return True only for a refusal type defined by an llmtool operation."""
+    module = type(error).__module__
+    return type(module) is str and module.startswith('llmtool.')
+
+
+def _code_of(error, codes, module_codes=False):
     """Return one fixed refusal code, never a message or a value.
 
-    An operation's own code is kept unchanged.  A code that is not a short
-    identifier is not trusted as fixed and becomes ``SETUP_PLAN_FAILED`` so no
-    arbitrary text can reach a refusal.
+    An operation's own code is kept unchanged only when the exception is a
+    refusal type defined by an llmtool operation and its code is one that
+    operation declares.  Any other exception, and any other identifier (for
+    example a value carried in from an input document or a file), becomes
+    ``SETUP_PLAN_FAILED`` so no arbitrary text can reach a refusal.
     """
     code = getattr(error, 'code', None)
-    if (type(code) is str and 1 <= len(code) <= 64 and
-            set(code) <= _CODE_CHARS):
+    if (not _is_operation_refusal(error) or type(code) is not str or
+            not 1 <= len(code) <= 64 or not set(code) <= _CODE_CHARS):
+        return SETUP_PLAN_FAILED
+    if code in codes:
         return code
+    if module_codes:
+        module = sys.modules.get(type(error).__module__)
+        if module is not None and code in _declared_codes(module):
+            return code
     return SETUP_PLAN_FAILED
 
 
@@ -155,12 +193,50 @@ def _readiness_plan(source):
     return ReadinessPlan(components, overall, _sha256(payload))
 
 
-def _readiness_step(source):
+@contextmanager
+def _readiness_environment(home, env):
+    """Expose the caller's home and environment while readiness checks run.
+
+    The doctor checks read the process environment (``Path.home`` and the
+    tools on ``PATH``).  The overlay makes that the same context the
+    user-config and registration steps receive, and it is restored even when
+    a check raises.
+    """
+    overlay = {}
+    if isinstance(env, Mapping):
+        for key, value in env.items():
+            if type(key) is str and type(value) is str:
+                overlay[key] = value
     try:
-        plan = _readiness_plan(source)
+        home_text = os.fspath(home)
+    except TypeError:
+        home_text = None
+    if type(home_text) is str:
+        overlay['HOME'] = home_text
+        overlay['USERPROFILE'] = home_text
+    missing = object()
+    before = {key: os.environ.get(key, missing) for key in overlay}
+    try:
+        os.environ.update(overlay)
+        yield
+    finally:
+        for key, value in before.items():
+            if value is missing:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _readiness_step(source, home, env):
+    try:
+        with _readiness_environment(home, env):
+            plan = _readiness_plan(source)
         return SetupStep(STEP_READINESS, STATUS_PLANNED, plan, plan.plan_digest)
-    except Exception as error:
-        return _refused(STEP_READINESS, _code_of(error))
+    except Exception:
+        # Readiness refusal is a component state, not a coded exception.  A
+        # source that raises is an unexpected fault, so no code from it is
+        # trusted or reported.
+        return _refused(STEP_READINESS, SETUP_PLAN_FAILED)
 
 
 def _user_config_step(input_bytes, env, home):
@@ -170,7 +246,8 @@ def _user_config_step(input_bytes, env, home):
         return SetupStep(STEP_USER_CONFIG, STATUS_PLANNED, plan,
                          plan.plan_digest)
     except Exception as error:
-        return _refused(STEP_USER_CONFIG, _code_of(error))
+        return _refused(STEP_USER_CONFIG,
+                        _code_of(error, user_config_plan.PASSTHROUGH_CODES))
 
 
 def _project_request(request):
@@ -197,7 +274,9 @@ def _project_register_step(request, home):
         return SetupStep(STEP_PROJECT_REGISTER, STATUS_PLANNED, plan,
                          plan.plan_digest)
     except Exception as error:
-        return _refused(STEP_PROJECT_REGISTER, _code_of(error))
+        return _refused(STEP_PROJECT_REGISTER,
+                        _code_of(error, _PROJECT_REGISTER_CODES,
+                                 module_codes=True))
 
 
 def _combined_digest(steps):
@@ -238,9 +317,10 @@ def build_setup_plan(*, home, env, readiness=None, user_config=None,
     if readiness is None or readiness is False:
         steps.append(_not_requested(STEP_READINESS))
     elif readiness is True:
-        steps.append(_readiness_step(doctor.collect_doctor_components))
+        steps.append(_readiness_step(
+            doctor.collect_doctor_components, home, env))
     else:
-        steps.append(_readiness_step(readiness))
+        steps.append(_readiness_step(readiness, home, env))
     if user_config is None:
         steps.append(_not_requested(STEP_USER_CONFIG))
     else:
