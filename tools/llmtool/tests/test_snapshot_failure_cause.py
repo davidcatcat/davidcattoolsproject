@@ -297,7 +297,9 @@ class SnapshotCauseStoreTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.store = TaskStore(Path(temp.name).resolve() / 'tasks')
 
-    def _running_opencode_task(self):
+    def _running_opencode_task(self, executor_task_id='executor-one'):
+        # A failed record keeps holding its D6 (cleanup is UNKNOWN), so each
+        # Task in one store needs its own D6 name.
         response = json.dumps({
             'schema_version': 1, 'summary': 'Bounded snapshot cause test.',
             'developer_assignment': {
@@ -313,7 +315,7 @@ class SnapshotCauseStoreTests(unittest.TestCase):
         task_id = task['task_id']
         developer = {
             'assignment_id': new_id(), 'selection_source': 'PM',
-            'executor_task_id': 'executor-one', 'state': 'DEVELOPER_PENDING',
+            'executor_task_id': executor_task_id, 'state': 'DEVELOPER_PENDING',
             'provider_profile': 'opencode', 'provider_type': None, 'model': None,
             'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
             'session_id': 'dev-' + new_id(), 'source_sha': SOURCE,
@@ -350,12 +352,13 @@ class SnapshotCauseStoreTests(unittest.TestCase):
 
     def test_real_store_accepts_and_returns_the_snapshot_cause(self):
         step, inner = 'a' + 'b' * 63, 'C' * 64
-        for facts, expected in (
-                (dict(VALID_FACTS), FULL),
-                ({'snapshot_step': step, 'inner_code': inner,
-                  'git_subcommand': 'd' + 'e' * 31, 'git_exit_status': 10 ** 40}, None)):
+        for executor, facts, expected in (
+                ('executor-one', dict(VALID_FACTS), FULL),
+                ('executor-two', {'snapshot_step': step, 'inner_code': inner,
+                                  'git_subcommand': 'd' + 'e' * 31,
+                                  'git_exit_status': 10 ** 40}, None)):
             with self.subTest(expected=expected):
-                task_id = self._running_opencode_task()
+                task_id = self._running_opencode_task(executor)
                 current = self.store.get(task_id)['developer']
                 exc = _refusal(facts, code='OPENCODE_GIT_STATE_CHANGED_PRE_SPAWN_SNAPSHOT')
                 failed = self._failed(current, exc)
