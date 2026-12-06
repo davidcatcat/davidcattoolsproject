@@ -149,7 +149,7 @@ def _refuse(code, message='Reviewer dispatch refused; details omitted', *, reaso
             claim_reason=None, mismatch_keys=None, excerpt=None,
             reply_diagnostic=None, reply_diagnostic_label=None,
             stream_diagnostic=None, bind_reason=None, binding_diagnostic=None,
-            exit_facts=None):
+            exit_facts=None, native_session_id=None):
     error = LLMToolError(message)
     error.review_dispatch_code = code
     if exit_facts is not None:
@@ -161,6 +161,8 @@ def _refuse(code, message='Reviewer dispatch refused; details omitted', *, reaso
         error.review_bind_failure_reason = bind_reason
     if claim_reason is not None:
         error.review_claim_reason = claim_reason
+    if native_session_id is not None:
+        error.native_session_id = native_session_id
     if mismatch_keys is not None:
         # Fixed JSON key names only; never a returned or expected value.
         error.review_binding_mismatch_keys = tuple(mismatch_keys)
@@ -1562,8 +1564,11 @@ def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
             env=env,
             check=False,
             timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _refuse('REVIEWER_TIMEOUT')
+    except subprocess.TimeoutExpired as exc:
+        tid = _codex_thread_id(exc.stdout)
+        if tid is not None and session_out is not None:
+            session_out['thread_id'] = tid
+        _refuse('REVIEWER_TIMEOUT', native_session_id=tid)
     except OSError:
         _refuse('REVIEWER_RUNTIME_UNAVAILABLE')
     if usage_out is not None:
@@ -1925,6 +1930,8 @@ def _dispatch(*, task_id, prompt, repo_root, env, model,
         error = RuntimeError('REVIEWER_DISPATCH_UNKNOWN')
         session_id = receipt.get('actual_session_id') if type(receipt) is dict else None
         has_session = type(session_id) is str and bool(session_id)
+        if has_session:
+            error.native_session_id = session_id
         receipt_reason = receipt.get('reason') if type(receipt) is dict else None
         if receipt_reason in ('QUOTA_OR_USAGE_LIMIT', 'LOGIN_REFUSED'):
             error.review_claim_reason = receipt_reason
@@ -3737,6 +3744,8 @@ def dispatch_arbiter(*, store, task_id, executor_task, pr_number, finding_id,
             ), None)
             if claim_idx is not None and fresh_entry_idx is not None:
                 unknown = dict(fresh_claims[claim_idx], state='UNKNOWN', updated_at=_now())
+                if not (type(session_id) is str and session_id):
+                    session_id = None
                 exc_session_id = getattr(exc, 'native_session_id', None)
                 if session_id is None and type(exc_session_id) is str and exc_session_id:
                     session_id = exc_session_id
