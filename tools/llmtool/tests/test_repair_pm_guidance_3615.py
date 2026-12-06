@@ -118,15 +118,9 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         self.store_dir.chmod(0o700)
 
         worker_policy_fixture.install(self)
-        for patcher in (
-                patch.object(review_repair.worker_dispatch, 'evaluate',
-                             return_value=type('Decision', (), {
-                                 'allowed': True,
-                                 'reason_code': 'OWNER_POLICY_ALLOWED',
-                             })()),
-                patch.object(review_repair.shutil, 'which', return_value='/usr/bin/agy')):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = patch.object(review_repair.shutil, 'which', return_value='/usr/bin/agy')
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _base_record(self, **overrides):
         record = _record()
@@ -619,7 +613,6 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
                           return_value=('gw-test-1', 'low')), \
              patch.object(task_submission_cli, '_remote_receipt_test_policy',
                           return_value='LOCAL'), \
-             patch.object(task_submission_cli.worker_dispatch, 'authorize_dispatch'), \
              patch.object(task_submission_cli, 'for_platform', return_value=boundary), \
              patch.object(task_submission_cli, 'capture_snapshot', return_value={'files': {}}), \
              patch.object(task_submission_cli, '_record_gw_agent_skill_not_delivered'), \
@@ -720,11 +713,21 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             self._assert_prompt_has_guided_reference(retried[0]['prompt'])
             self.assertEqual(len(store.get(repair_id)['start_failures']), 1)
 
-            # Tampering the stored repair_packet guidance is refused before route_runner.
-            store.update(
-                repair_id,
-                repair_packet=start_failure.canonical(dict(packet, pm_guidance=OTHER_GUIDANCE)),
+            # TaskStore refuses overwriting repair_packet once written.
+            tampered_packet = start_failure.canonical(dict(packet, pm_guidance=OTHER_GUIDANCE))
+            with self.assertRaises(LLMToolError) as store_caught:
+                store.update(repair_id, repair_packet=tampered_packet)
+            self.assertEqual(
+                getattr(store_caught.exception, 'task_store_error_code', None),
+                'REPAIR_PACKET_IMMUTABLE',
             )
+
+            # Tampering the stored repair_packet on disk is refused before route_runner.
+            tampered_record = store.get(repair_id)
+            tampered_record['repair_packet'] = tampered_packet
+            tampered_record['record_sha256'] = task_store._digest(tampered_record)
+            (self.store_dir / f'{repair_id}.json').write_bytes(
+                task_store._json_bytes(tampered_record))
             with self.assertRaises(LLMToolError) as caught:
                 task_submission_cli.run_task_retry_start(
                     retry_args, store=store, route_runner=retry_runner,
