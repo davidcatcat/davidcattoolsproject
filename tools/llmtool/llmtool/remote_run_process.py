@@ -49,14 +49,16 @@ def _write_frame(data):
     sys.stdout.buffer.flush()
 
 
-def _kill_process_group(proc):
+def _kill_process_group(proc, timeout):
     pgid = proc.pid
+    term_wait = min(0.1, timeout * 0.05)
+    kill_wait = min(0.5, timeout * 0.1)
     try:
         os.killpg(pgid, signal.SIGTERM)
     except OSError:
         pass
     try:
-        proc.wait(timeout=0.2)
+        proc.wait(timeout=term_wait)
     except subprocess.TimeoutExpired:
         pass
     try:
@@ -64,7 +66,7 @@ def _kill_process_group(proc):
     except OSError:
         pass
     try:
-        proc.wait(timeout=1.0)
+        proc.wait(timeout=kill_wait)
         return True
     except subprocess.TimeoutExpired:
         return False
@@ -80,6 +82,12 @@ def _main():
     max_stderr = payload['max_stderr_bytes']
 
     _write_frame(b'LLMTOOL_RUN_V1:STARTED\n')
+
+    if os.geteuid() == 0 or os.getuid() == 0:
+        msg = b'refusing to run as uid 0\n'[:max_stderr]
+        _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
+        _write_frame(b'X 126\n')
+        return 0
 
     host_env = {name: os.environ[name] for name in FIXED_ENV_NAMES if name in os.environ}
     try:
@@ -111,7 +119,7 @@ def _main():
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _kill_process_group(proc)
+                _kill_process_group(proc, timeout)
                 _write_frame(b'T\n')
                 return 0
             for key, _ in selector.select(min(remaining, 0.1)):
@@ -122,25 +130,25 @@ def _main():
                 if key.data == b'O':
                     out_total += len(chunk)
                     if out_total > max_stdout:
-                        _kill_process_group(proc)
+                        _kill_process_group(proc, timeout)
                         _write_frame(b'L stdout\n')
                         return 0
                 else:
                     err_total += len(chunk)
                     if err_total > max_stderr:
-                        _kill_process_group(proc)
+                        _kill_process_group(proc, timeout)
                         _write_frame(b'L stderr\n')
                         return 0
                 _write_frame(key.data + f' {len(chunk)}\n'.encode('ascii') + chunk)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            _kill_process_group(proc)
+            _kill_process_group(proc, timeout)
             _write_frame(b'T\n')
             return 0
         try:
             code = proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
-            _kill_process_group(proc)
+            _kill_process_group(proc, timeout)
             _write_frame(b'T\n')
             return 0
         _write_frame(f'X {code}\n'.encode('ascii'))
@@ -172,7 +180,7 @@ def _validate_host(host: Any) -> str:
 
 
 def _validate_user(user: Any) -> str:
-    if type(user) is not str or _USER_RE.fullmatch(user) is None:
+    if type(user) is not str or _USER_RE.fullmatch(user) is None or user.lower() == 'root':
         raise RouteError(REMOTE_TARGET_INVALID)
     return user
 
@@ -324,7 +332,7 @@ def build_remote_runner(
             'executable': valid_executable,
             'dir': valid_dir,
             'args': list(argv[1:]),
-            'timeout': valid_timeout,
+            'timeout': valid_timeout * 0.8,
             'max_stdout_bytes': valid_max_stdout,
             'max_stderr_bytes': valid_max_stderr,
         }
@@ -335,8 +343,22 @@ def build_remote_runner(
 
         try:
             result = execute_transport(tuple(ssh_argv), script, valid_timeout)
-        except (subprocess.TimeoutExpired, TimeoutError):
-            raise TimeoutError('remote runner timed out') from None
+        except (subprocess.TimeoutExpired, TimeoutError) as exc:
+            partial_stdout = getattr(exc, 'stdout', None)
+            if type(partial_stdout) is bytes and partial_stdout.startswith(_STARTED_HEADER):
+                try:
+                    _parse_framed_output(
+                        partial_stdout,
+                        max_stdout_bytes=valid_max_stdout,
+                        max_stderr_bytes=valid_max_stderr,
+                    )
+                except TimeoutError:
+                    runner.last_cleanup_status = 'CONFIRMED'
+                    raise TimeoutError('remote runner timed out') from None
+                except RouteError:
+                    pass
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
+            raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False}) from None
         except (OSError, ConnectionError):
             raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False}) from None
 

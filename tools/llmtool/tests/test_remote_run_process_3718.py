@@ -310,18 +310,56 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
-                transport=_local_script_transport(observed_calls=calls, harness_grace=2.0),
+                transport=_local_script_transport(observed_calls=calls),
             )
             caller_timeout = 0.4
             with self.assertRaises(TimeoutError):
                 runner(['/local/claude'], '/local/d6', {}, caller_timeout)
 
+            self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
             self.assertEqual(calls[0][2], caller_timeout)
             time.sleep(0.05)
             pids = json.loads(pid_file.read_text(encoding='utf-8'))
             for pid in pids:
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
+
+    def test_transport_timeout_without_confirmed_cleanup_reports_unknown_result(self):
+        def timeout_after_start(_argv, _script, _timeout):
+            raise subprocess.TimeoutExpired(
+                cmd=['ssh'],
+                timeout=0.4,
+                output=b'LLMTOOL_RUN_V1:STARTED\n',
+            )
+
+        runner_started = rrp.build_remote_runner(
+            host='host.example',
+            user='runner',
+            remote_executable='/usr/bin/claude',
+            remote_dir='/srv/work',
+            transport=timeout_after_start,
+        )
+        with self.assertRaises(routes_base.RouteError) as ctx:
+            runner_started(['/local/claude'], '/local/d6', {}, 0.4)
+        self.assertEqual(ctx.exception.code, rrp.REMOTE_CONNECTION_LOST)
+        self.assertEqual(ctx.exception.facts.get('result_known'), False)
+        self.assertEqual(runner_started.last_cleanup_status, 'UNKNOWN')
+
+        def timeout_before_start(_argv, _script, _timeout):
+            raise subprocess.TimeoutExpired(cmd=['ssh'], timeout=0.4, output=b'')
+
+        runner_unstarted = rrp.build_remote_runner(
+            host='host.example',
+            user='runner',
+            remote_executable='/usr/bin/claude',
+            remote_dir='/srv/work',
+            transport=timeout_before_start,
+        )
+        with self.assertRaises(routes_base.RouteError) as ctx:
+            runner_unstarted(['/local/claude'], '/local/d6', {}, 0.4)
+        self.assertEqual(ctx.exception.code, rrp.REMOTE_CONNECTION_FAILED)
+        self.assertEqual(ctx.exception.facts.get('result_known'), False)
+        self.assertEqual(runner_unstarted.last_cleanup_status, 'UNKNOWN')
 
     def test_validation_refuses_bad_inputs_before_connection(self):
         called = False
@@ -339,6 +377,8 @@ class RemoteRunProcessTests(unittest.TestCase):
             {'host': 'a..b', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
             {'host': 'host.ok', 'user': 'bad user', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
             {'host': 'host.ok', 'user': 'u$1', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
+            {'host': 'host.ok', 'user': 'root', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
+            {'host': 'host.ok', 'user': 'ROOT', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
             {'host': 'host.ok', 'user': 'u', 'remote_executable': 'bin/c', 'remote_dir': '/work'},
             {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/../c', 'remote_dir': '/work'},
             {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c;id', 'remote_dir': '/work'},
@@ -357,8 +397,10 @@ class RemoteRunProcessTests(unittest.TestCase):
     def test_no_sudo_su_root_and_no_other_module_imports(self):
         pkg_dir = Path(__file__).resolve().parents[1] / 'llmtool'
         module_text = (pkg_dir / 'remote_run_process.py').read_text(encoding='utf-8')
-        for forbidden in ('sudo', 'su ', 'root'):
+        for forbidden in ('sudo', 'su '):
             self.assertNotIn(forbidden, module_text.lower())
+        for forbidden in ('sudo', 'su ', 'root'):
+            self.assertNotIn(forbidden, rrp._REMOTE_SCRIPT_TEMPLATE.lower())
 
         for py_file in sorted(pkg_dir.rglob('*.py')):
             if py_file.name == 'remote_run_process.py':
