@@ -33,6 +33,9 @@ _UNKNOWN = {
     'UNKNOWN', 'OUTCOME_UNKNOWN', 'REVIEW_OUTCOME_UNKNOWN',
     'REPAIR_OUTCOME_UNKNOWN', 'MERGE_OUTCOME_UNKNOWN',
 }
+# #3697: a repair claim left UNKNOWN cannot be changed by polling; only the
+# documented recovery can. Drive stops on that step at once.
+REPAIR_CLAIM_UNKNOWN = 'REPAIR_CLAIM_UNKNOWN'
 # #1502 WP-D D11: CI_FAILED is not terminal. Without codes advance has just
 # dispatched a CI repair and the next step waits for it (WAITING_REPAIR); with
 # codes the generic codes rule below still returns it to the caller. STOPPED
@@ -59,6 +62,50 @@ def _quota_stop(task_id, read_quota, last_result, completed):
         'codes': ['GITHUB_QUOTA_LOW'],
         'steps': completed,
     }
+
+
+def _unknown_repair_claim(result):
+    """Return the UNKNOWN repair claim inside one advance step result, or None.
+
+    #3697: advance carries a repair claim either inside ``result`` or, for an
+    older result shape, at the top level. Every other claim state is left to
+    the existing waiting rules.
+    """
+    if type(result) is not dict:
+        return None
+    body = result.get('result')
+    claim = body.get('claim') if type(body) is dict else None
+    if type(claim) is not dict:
+        claim = result.get('claim')
+    if type(claim) is not dict or claim.get('state') != 'UNKNOWN':
+        return None
+    return claim
+
+
+def _unknown_repair_claim_stop(task_id, result, claim, completed):
+    """Stop on an UNKNOWN repair claim and name its one documented recovery.
+
+    #3697: polling cannot change an UNKNOWN claim. The result names
+    ``task repair`` with ``--recover-claim`` and the claim's repair Task id.
+    """
+    repair_task_id = claim.get('repair_task_id')
+    if type(repair_task_id) is not str or not repair_task_id:
+        repair_task_id = claim.get('task_id')
+    command = 'llmtool task repair --recover-claim'
+    if type(repair_task_id) is str and repair_task_id:
+        command = f'llmtool task repair {repair_task_id} --recover-claim'
+    body = result.get('result')
+    body = dict(body) if type(body) is dict else {}
+    body['next_action'] = command
+    body['next_command'] = command
+    if type(repair_task_id) is str and repair_task_id:
+        body['repair_task_id'] = repair_task_id
+    codes = result.get('codes')
+    codes = list(codes) if type(codes) is list else []
+    if REPAIR_CLAIM_UNKNOWN not in codes:
+        codes.append(REPAIR_CLAIM_UNKNOWN)
+    return dict(result, task_id=task_id, result=body, next=command,
+                next_action=command, codes=codes, steps=completed)
 
 
 def drive(*, task_id, store=None, merge=False, max_steps=100, poll_seconds=5,
@@ -176,6 +223,14 @@ def drive(*, task_id, store=None, merge=False, max_steps=100, poll_seconds=5,
         if type(step) is not str:
             return {'task_id': task_id, 'step': 'UNKNOWN', 'result': None,
                     'codes': ['ADVANCE_RESULT_INVALID'], 'steps': completed}
+        # #3697: an UNKNOWN repair claim cannot change by polling. Return on
+        # this step and name the documented recovery instead of WAITING_REPAIR
+        # spinning to MAX_STEPS with no code.
+        unknown_claim = _unknown_repair_claim(result)
+        if unknown_claim is not None:
+            completed += 1
+            return _unknown_repair_claim_stop(task_id, result, unknown_claim,
+                                              completed)
         # Completion can stop on invalid Mac job evidence before the workflow
         # reaches READY_FOR_INTEGRATION. The label-only helper verifies the
         # exact-head skipped check and cannot enter the merge path.
