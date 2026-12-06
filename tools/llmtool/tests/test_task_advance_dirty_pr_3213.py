@@ -135,6 +135,9 @@ class DirtyPullRequestTests(unittest.TestCase):
                 patch.object(task_advance, '_review_outcomes', return_value=[]), \
                 patch.object(task_advance, '_pr_changed_test_modules',
                              return_value=((), None)), \
+                # #3662: synthetic fixture has no git repo for pinned-test discovery.
+                patch.object(task_advance, '_extra_modules_for_head',
+                             return_value=((), None)), \
                 patch.object(task_submission_cli, 'run_task_complete', return_value=0), \
                 patch.object(task_submission_cli, 'run_task_remote_test', return_value=0):
             result = entry(

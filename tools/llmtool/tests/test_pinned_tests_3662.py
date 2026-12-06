@@ -73,8 +73,8 @@ def _ci_ok_get(base_sha, head_sha, changed_entries, pr_number=PR):
             return list(changed_entries)
         if path.startswith('commits/') and path.endswith('/check-runs?per_page=100'):
             return {'total_count': 1, 'check_runs': [{
-                'id': 1, 'name': 'check (docs)', 'head_sha': head_sha,
-                'status': 'completed', 'conclusion': 'success'}]}
+                'id': 1, 'name': task_advance._default_ci_profile().linux_code_check,
+                'head_sha': head_sha, 'status': 'completed', 'conclusion': 'success'}]}
         return []
     return get
 

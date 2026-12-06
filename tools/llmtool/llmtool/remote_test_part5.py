@@ -98,9 +98,13 @@ def _pr_changed_test_modules_for_admission(number, head):
     if profile is None:
         return ()
     listed = []
+    cache = {}
 
     def read(path):
+        if path in cache:
+            return cache[path]
         value = _github_get(path)
+        cache[path] = value
         if path.startswith(f'pulls/{number}/files?') and type(value) is list:
             listed.extend(value)
         return value
@@ -108,9 +112,16 @@ def _pr_changed_test_modules_for_admission(number, head):
     try:
         from . import task_advance
         snapshot = read(f'pulls/{number}')
+        pr_dict = snapshot if type(snapshot) is dict else None
         modules, code = task_advance._extra_modules_for_head(
-            number, head, read, snapshot if type(snapshot) is dict else None,
+            number, head, read, pr_dict,
             root=_pinned_repo_root(), profile=profile)
+        if code == task_advance.PINNED_TESTS_INCOMPLETE:
+            # #3662: admission never narrows when pinned discovery is
+            # incomplete; fall back to PR-changed modules only, never a partial
+            # pinned list.
+            modules, code = task_advance._pr_changed_test_modules(
+                number, head, read, pr_dict, profile=profile)
         if code is not None:
             return ()
         removed = {_remote_module_stem(profile, item['filename'])
