@@ -29,6 +29,14 @@ FINDING = tdal.FINDING
 THREAD_ID = tdal.THREAD_ID
 
 
+def setUpModule():
+    tdal.review_trust_fixture.start_module()
+
+
+def tearDownModule():
+    tdal.review_trust_fixture.stop_module()
+
+
 class ArbiterUnknownReasonDispatchTests(tdal._ArbitrateLaunchCase):
     def _arbiter_claim_from_store(self):
         stored = self.store.get(TASK)
