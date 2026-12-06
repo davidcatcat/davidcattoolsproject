@@ -30,13 +30,25 @@ def _validate_observation(observed_at: object) -> datetime | None:
     """Return observed_at normalized to UTC if it is a timezone-aware datetime."""
     if not isinstance(observed_at, datetime):
         return None
-    if observed_at.tzinfo is None:
-        return None
     try:
+        if observed_at.tzinfo is None:
+            return None
         if observed_at.utcoffset() is None:
             return None
-        return observed_at.astimezone(timezone.utc)
-    except (TypeError, ValueError, OverflowError):
+        utc_dt = observed_at.astimezone(timezone.utc)
+        if type(utc_dt) is not datetime:
+            return datetime(
+                utc_dt.year,
+                utc_dt.month,
+                utc_dt.day,
+                utc_dt.hour,
+                utc_dt.minute,
+                utc_dt.second,
+                utc_dt.microsecond,
+                tzinfo=timezone.utc,
+            )
+        return utc_dt
+    except Exception:
         return None
 
 
@@ -105,7 +117,7 @@ def _load_zone(zone_name: str) -> ZoneInfo | None:
         return None
     try:
         return ZoneInfo(zone_name)
-    except (ZoneInfoNotFoundError, ValueError):
+    except (ZoneInfoNotFoundError, ValueError, OSError):
         return None
 
 

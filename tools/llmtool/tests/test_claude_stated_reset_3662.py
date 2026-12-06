@@ -32,6 +32,17 @@ class _NullOffsetTz(tzinfo):
         return None
 
 
+class _FailingOffsetTz(tzinfo):
+    def utcoffset(self, dt):
+        raise RuntimeError('utcoffset failed')
+
+    def dst(self, dt):
+        return None
+
+    def tzname(self, dt):
+        return None
+
+
 class ClaudeStatedResetTests(unittest.TestCase):
     def test_same_day_next_day_exact_match_and_utc_date_difference(self):
         ny = ZoneInfo('America/New_York')
@@ -215,6 +226,11 @@ class ClaudeStatedResetTests(unittest.TestCase):
         for text in bad_texts:
             with self.subTest(text=repr(text)):
                 self.assertIsNone(csr.parse_stated_reset(text, valid_obs))
+
+    def test_failing_supplied_tzinfo_returns_none_without_raising(self):
+        valid_text = 'Synthetic message: resets 3pm (UTC).'
+        failing_obs = datetime(2026, 12, 6, 10, 0, 0, tzinfo=_FailingOffsetTz())
+        self.assertIsNone(csr.parse_stated_reset(valid_text, failing_obs))
 
     def test_each_helper_step_produces_result_for_valid_statement(self):
         ny = ZoneInfo('America/New_York')
