@@ -225,28 +225,30 @@ class RefusalTests(unittest.TestCase):
 
 
 class ReadinessContextTests(unittest.TestCase):
-    def test_readiness_true_uses_the_supplied_home_and_environment(self):
+    def test_readiness_leaves_the_process_environment_unchanged(self):
+        marker = 'SETUP_PLAN_3094_MARKER'
+        keys = (marker, 'HOME', 'USERPROFILE')
+        missing = object()
+        before = {key: os.environ.get(key, missing) for key in keys}
         seen = {}
 
         def collect():
-            seen['home'] = Path.home()
-            seen['marker'] = os.environ.get('SETUP_PLAN_3094_MARKER')
+            seen.update(
+                {key: os.environ.get(key, missing) for key in keys})
             return [component()]
 
         home = '/nonexistent/setup-plan-home'
-        marker_before = os.environ.get('SETUP_PLAN_3094_MARKER')
-        home_before = os.environ.get('HOME')
         with patch.object(
                 setup_plan.doctor, 'collect_doctor_components',
                 side_effect=collect):
             plan = setup_plan.build_setup_plan(
-                home=home, env={'SETUP_PLAN_3094_MARKER': 'marker-value'},
+                home=home,
+                env={marker: 'marker-value', 'HOME': home,
+                     'USERPROFILE': home},
                 readiness=True)
-        self.assertEqual(seen['home'], Path(home))
-        self.assertEqual(seen['marker'], 'marker-value')
-        self.assertEqual(os.environ.get('SETUP_PLAN_3094_MARKER'),
-                         marker_before)
-        self.assertEqual(os.environ.get('HOME'), home_before)
+        self.assertEqual(seen, before)
+        self.assertEqual(
+            {key: os.environ.get(key, missing) for key in keys}, before)
         self.assertEqual(plan.steps[0].status, setup_plan.STATUS_PLANNED)
 
 

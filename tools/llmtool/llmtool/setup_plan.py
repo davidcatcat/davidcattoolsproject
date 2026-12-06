@@ -21,18 +21,16 @@ readiness is requested, no required readiness component failed.
 
 The whole result carries one combined digest over the ordered step names and
 their plan digests or refusal codes.  Nothing is written: no file, directory,
-lock or process is created by this module.  There is no apply form, no command
-registration and no prompt.
+lock or process is created by this module, and the process environment is left
+unchanged.  There is no apply form, no command registration and no prompt.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 import sys
 
 from . import doctor, project_register_plan, user_config_plan
@@ -193,44 +191,12 @@ def _readiness_plan(source):
     return ReadinessPlan(components, overall, _sha256(payload))
 
 
-@contextmanager
-def _readiness_environment(home, env):
-    """Expose the caller's home and environment while readiness checks run.
-
-    The doctor checks read the process environment (``Path.home`` and the
-    tools on ``PATH``).  The overlay makes that the same context the
-    user-config and registration steps receive, and it is restored even when
-    a check raises.
-    """
-    overlay = {}
-    if isinstance(env, Mapping):
-        for key, value in env.items():
-            if type(key) is str and type(value) is str:
-                overlay[key] = value
+def _readiness_step(source):
+    # The readiness plan is the existing doctor collection.  It takes no
+    # caller context, so this module never changes the process environment
+    # for it; the supplied home and env belong to the other operations.
     try:
-        home_text = os.fspath(home)
-    except TypeError:
-        home_text = None
-    if type(home_text) is str:
-        overlay['HOME'] = home_text
-        overlay['USERPROFILE'] = home_text
-    missing = object()
-    before = {key: os.environ.get(key, missing) for key in overlay}
-    try:
-        os.environ.update(overlay)
-        yield
-    finally:
-        for key, value in before.items():
-            if value is missing:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-
-
-def _readiness_step(source, home, env):
-    try:
-        with _readiness_environment(home, env):
-            plan = _readiness_plan(source)
+        plan = _readiness_plan(source)
         return SetupStep(STEP_READINESS, STATUS_PLANNED, plan, plan.plan_digest)
     except Exception:
         # Readiness refusal is a component state, not a coded exception.  A
@@ -308,19 +274,20 @@ def build_setup_plan(*, home, env, readiness=None, user_config=None,
     ``(key, config_path)`` pair.  Each argument is optional; omitting it
     reports that step as not requested.
 
-    ``home`` and ``env`` are the inputs the called plan functions receive.
-    The result is appliable only when no requested step refused and no
-    required readiness component failed.  Every requested step is reported,
-    even when another one refused.
+    ``home`` is passed to the user-config and registration plans, and ``env``
+    to the user-config plan.  Readiness is the existing doctor collection,
+    which takes no caller context; this module does not change the process
+    environment for it.  The result is appliable only when no requested step
+    refused and no required readiness component failed.  Every requested step
+    is reported, even when another one refused.
     """
     steps = []
     if readiness is None or readiness is False:
         steps.append(_not_requested(STEP_READINESS))
     elif readiness is True:
-        steps.append(_readiness_step(
-            doctor.collect_doctor_components, home, env))
+        steps.append(_readiness_step(doctor.collect_doctor_components))
     else:
-        steps.append(_readiness_step(readiness, home, env))
+        steps.append(_readiness_step(readiness))
     if user_config is None:
         steps.append(_not_requested(STEP_USER_CONFIG))
     else:
