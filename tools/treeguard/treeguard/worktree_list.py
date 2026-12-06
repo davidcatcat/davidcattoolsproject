@@ -8,7 +8,8 @@ other TreeGuard module.  Running Git and comparing the entries against
 registry records are later slices.
 
 Input format (one field per porcelain line, fields NUL-separated, the
-final field followed by a trailing NUL)::
+final field followed by a trailing NUL; each ``worktree`` field begins
+a new entry)::
 
     worktree /path/to/main
     HEAD <sha>
@@ -19,8 +20,8 @@ final field followed by a trailing NUL)::
     prunable
     reason: <text>
 
-Every non-bare entry carries exactly one of ``branch`` / ``detached``
-after its ``HEAD`` line; a ``reason`` line immediately follows the
+Every entry that carries a ``HEAD`` line also carries exactly one of
+``branch`` / ``detached``; a ``reason`` line immediately follows the
 ``locked`` or ``prunable`` line that refers to it.
 """
 
@@ -234,11 +235,15 @@ def parse_worktree_list(text):
             continue
         attribute, value = _parse_line(field)
         if attribute == _WORKTREE_ATTR:
+            # A ``worktree`` field begins a new record; the record
+            # currently open (if any) ends there.
             if entry is not None:
-                _fail(DuplicatedAttribute)
+                _finalize(entry)
+                entries.append(entry)
             if value == '':
                 _fail(EmptyPath)
             entry = WorktreeEntry(path=value)
+            seen = set()
             seen.add(attribute)
             previous = attribute
             continue

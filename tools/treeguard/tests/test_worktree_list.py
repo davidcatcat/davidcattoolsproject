@@ -9,9 +9,10 @@ c7458044565):
 * neither this module nor the module under test contains a switch
   that changes interpreter bytecode writing.
 
-The parser itself is pure: it never runs Git, never reads or writes
-files, and never consults the environment.  All input below is
-synthetic ``git worktree list --porcelain -z`` text.
+The input follows ``git worktree list --porcelain -z``: fields are
+NUL-separated, each ``worktree`` field begins a new entry (there is
+no explicit record delimiter; the trailing NUL ends the final entry),
+and every synthetic input below is valid for that format.
 """
 
 import os
@@ -96,6 +97,8 @@ class ParseWorktreeListTests(unittest.TestCase):
         self.assertIsNone(entry.prunable_reason)
 
     def test_linked_worktree_on_branch(self):
+        # In real porcelain output the next ``worktree`` field simply
+        # starts the next entry; no explicit delimiter is present.
         text = nul(
             'worktree /w/main',
             'HEAD %s' % SHA,
@@ -140,7 +143,25 @@ class ParseWorktreeListTests(unittest.TestCase):
         self.assertFalse(main.detached)
         self.assertEqual(main.branch, 'refs/heads/main')
 
-    def test_bare_worktree(self):
+    def test_bare_worktree_without_head(self):
+        # ``git worktree list`` prints a bare repository as just
+        # ``worktree <path>`` + ``bare`` (no HEAD, no branch).
+        text = nul(
+            'worktree /w/bare.git',
+            'bare',
+            'worktree /w/main',
+            'HEAD %s' % SHA,
+            'branch refs/heads/main',
+        )
+        bare, main = parse_worktree_list(text)
+        self.assertTrue(bare.bare)
+        self.assertIsNone(bare.head)
+        self.assertIsNone(bare.branch)
+        self.assertFalse(bare.detached)
+        self.assertFalse(main.bare)
+        self.assertEqual(main.path, '/w/main')
+
+    def test_bare_flag_with_head(self):
         text = nul(
             'worktree /w/bare.git',
             'HEAD %s' % SHA,
@@ -258,13 +279,30 @@ class ParseWorktreeListTests(unittest.TestCase):
         expect_refusal(
             self,
             nul('worktree /w/main', 'HEAD %s' % SHA,
-                'branch refs/heads/m', 'worktree /w/other'),
+                'branch refs/heads/m', 'bare', 'bare'),
             DuplicatedAttribute, 'DUPLICATED_ATTRIBUTE')
         expect_refusal(
             self,
             nul('worktree /w/main', 'HEAD %s' % SHA,
-                'branch refs/heads/m', 'bare', 'bare'),
+                'branch refs/heads/m', 'detached'),
             DuplicatedAttribute, 'DUPLICATED_ATTRIBUTE')
+
+    def test_worktree_field_starts_a_new_entry(self):
+        # A ``worktree`` field never repeats an attribute inside one
+        # entry: it closes the open entry and starts the next one.
+        text = nul(
+            'worktree /w/main',
+            'HEAD %s' % SHA,
+            'branch refs/heads/main',
+            'worktree /w/other',
+            'HEAD %s' % SHA2,
+            'detached',
+        )
+        main, other = parse_worktree_list(text)
+        self.assertEqual(main.path, '/w/main')
+        self.assertEqual(other.path, '/w/other')
+        self.assertTrue(other.detached)
+        self.assertIsNone(other.branch)
 
     def test_empty_path(self):
         expect_refusal(self, nul('worktree ', 'HEAD %s' % SHA,
