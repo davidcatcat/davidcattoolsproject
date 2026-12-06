@@ -1,0 +1,501 @@
+"""Tests for the TreeGuard R6 "Retire" pure plan evaluator (issue #2787).
+
+The module under test (``treeguard/retire_plan.py``) is imported through a
+``sys.path`` bootstrap so that plain ``unittest`` discovery of this
+directory finds these tests without any package marker file (there is no
+``__init__.py`` in this directory or in the ``treeguard`` package
+directory).  Only the Python standard library is used.
+
+All facts are synthetic: plain booleans, the two lease-state words, the
+"unknown" sentinel and generic process-holder names.  No credential-shaped
+strings appear anywhere in this file.  No test creates files or
+directories outside a temporary directory that the test itself creates
+and removes.
+"""
+
+import ast
+import hashlib
+import inspect
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_TESTS_DIR = Path(__file__).resolve().parent
+_PACKAGE_DIR = _TESTS_DIR.parent
+if str(_PACKAGE_DIR) not in sys.path:
+    sys.path.insert(0, str(_PACKAGE_DIR))
+
+try:
+    from treeguard import retire_plan
+except ImportError:
+    # A different ``treeguard`` name already occupies sys.path: load the
+    # module under test straight from its file location instead.
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec
+
+    _FILE = _PACKAGE_DIR / 'treeguard' / 'retire_plan.py'
+    _loader = SourceFileLoader('treeguard.retire_plan', str(_FILE))
+    retire_plan = module_from_spec(_loader.spec_from_file_location(
+        'treeguard.retire_plan', str(_FILE)))
+    _loader.exec_module(retire_plan)
+
+from treeguard.retire_plan import (  # noqa: E402
+    ALL_REASONS,
+    FACT_NAMES,
+    LEASE_STATES,
+    MISSING_FACT_REASONS,
+    RetirePlanResult,
+    UNKNOWN,
+    VALUE_REASONS,
+    WRONG_TYPE_REASONS,
+    canonical_facts,
+    evaluate_retire_plan,
+)
+
+_HEX64 = '^[0-9a-f]{64}$'
+
+# The forbidden interpreter switch (bytecode writing toggle) is built from
+# two halves so this file's own source cannot contain the contiguous token.
+_BYTECODE_SWITCH = 'dont_write' + '_bytecode'
+
+
+def clean_facts():
+    """A fully clean synthetic facts mapping: retirement may proceed."""
+    return {
+        'identity_match': True,
+        'head_matches_record': True,
+        'lease_state': 'none',
+        'lease_holder_is_self': False,
+        'worktree_clean': True,
+        'commits_published': True,
+        'commits_integrated': False,
+        'process_holder_result': [],
+    }
+
+
+def everything_wrong():
+    """A synthetic facts mapping in which every value-based condition fails."""
+    return {
+        'identity_match': False,
+        'head_matches_record': False,
+        'lease_state': 'held',
+        'lease_holder_is_self': False,
+        'worktree_clean': False,
+        'commits_published': False,
+        'commits_integrated': False,
+        'process_holder_result': ['retire-harness-worker'],
+    }
+
+
+def one_wrong_type(name, value):
+    """Clean facts with a single fact replaced by a wrong-typed ``value``."""
+    facts = clean_facts()
+    facts[name] = value
+    return facts
+
+
+def mutate(name, value):
+    """Return a different (but well-typed) value for a well-typed fact."""
+    if isinstance(value, bool):
+        return not value
+    if name == 'lease_state':
+        return 'held' if value == 'none' else 'none'
+    if name == 'process_holder_result':
+        return ['extra-holder'] if value == [] else UNKNOWN
+    raise AssertionError('no known mutation for fact ' + name)
+
+
+class ShapeAndCatalogTests(unittest.TestCase):
+    """One function, a result with the reasons list and the digest."""
+
+    def test_one_function_of_one_facts_argument(self):
+        params = list(inspect.signature(evaluate_retire_plan).parameters)
+        self.assertEqual(params, ['facts'])
+
+    def test_result_carries_reasons_list_and_digest(self):
+        result = evaluate_retire_plan(clean_facts())
+        self.assertIsInstance(result, RetirePlanResult)
+        self.assertIsInstance(result.refusal_reasons, list)
+        self.assertIsInstance(result.digest, str)
+        self.assertEqual(result.refusal_reasons, [])
+        self.assertTrue(result.may_proceed)
+
+    def test_reasons_are_stable_upper_case_strings_from_this_module(self):
+        self.assertEqual(len(set(ALL_REASONS)), len(ALL_REASONS))
+        for reason in ALL_REASONS:
+            self.assertIsInstance(reason, str)
+            self.assertEqual(reason, reason.upper())
+        result = evaluate_retire_plan(everything_wrong())
+        for reason in result.refusal_reasons:
+            self.assertIn(reason, ALL_REASONS)
+
+    def test_fixed_documented_order_of_the_reason_catalog(self):
+        self.assertEqual(
+            list(MISSING_FACT_REASONS),
+            ['FACT_MISSING_' + name for name in FACT_NAMES])
+        self.assertEqual(
+            list(WRONG_TYPE_REASONS),
+            ['FACT_WRONG_TYPE_' + name for name in FACT_NAMES])
+        self.assertEqual(
+            list(ALL_REASONS),
+            list(MISSING_FACT_REASONS) + list(WRONG_TYPE_REASONS)
+            + list(VALUE_REASONS))
+
+
+class ValueReasonTests(unittest.TestCase):
+    """Each value condition has its own reason; all apply together."""
+
+    def test_each_condition_refuses_with_its_own_reason(self):
+        cases = {
+            'identity_match': (False, 'IDENTITY_MISMATCH'),
+            'head_matches_record': (False, 'HEAD_MISMATCH'),
+            'lease_state': ('held', 'LEASE_CONFLICT'),
+            'worktree_clean': (False, 'DIRTY_WORKTREE'),
+            'process_holder_result': (
+                ['retire-harness-worker'], 'PROCESS_HOLDERS_PRESENT'),
+            'process_holder_result_unknown': (
+                None, 'PROCESS_HOLDERS_UNKNOWN'),
+        }
+        for label, (value, reason) in cases.items():
+            with self.subTest(condition=label):
+                facts = clean_facts()
+                if label == 'lease_state':
+                    facts['lease_holder_is_self'] = False
+                elif label == 'process_holder_result_unknown':
+                    facts['process_holder_result'] = UNKNOWN
+                elif label in ('identity_match', 'head_matches_record',
+                               'worktree_clean'):
+                    facts[label] = value
+                else:
+                    facts['process_holder_result'] = value
+                self.assertEqual(
+                    evaluate_retire_plan(facts).refusal_reasons, [reason])
+        # Commits are covered by their own reason only when neither flag
+        # is set; a single flag is enough to pass.
+        self.assertEqual(
+            evaluate_retire_plan(one_wrong_type(
+                'commits_published', False)).refusal_reasons,
+            [])
+        facts = clean_facts()
+        facts['commits_published'] = False
+        facts['commits_integrated'] = False
+        self.assertEqual(evaluate_retire_plan(facts).refusal_reasons,
+                         ['COMMITS_NOT_PUBLISHED'])
+        for flag in ('commits_published', 'commits_integrated'):
+            facts = clean_facts()
+            facts['commits_published'] = False
+            facts['commits_integrated'] = False
+            facts[flag] = True
+            self.assertEqual(evaluate_retire_plan(facts).refusal_reasons,
+                             [])
+
+    def test_lease_held_by_self_is_not_a_conflict(self):
+        facts = clean_facts()
+        facts['lease_state'] = 'held'
+        facts['lease_holder_is_self'] = True
+        self.assertEqual(evaluate_retire_plan(facts).refusal_reasons, [])
+
+    def test_lease_none_is_not_a_conflict_even_holder_unknown(self):
+        facts = clean_facts()
+        facts['lease_state'] = 'none'
+        facts['lease_holder_is_self'] = False
+        self.assertEqual(evaluate_retire_plan(facts).refusal_reasons, [])
+
+    def test_all_applying_reasons_returned_together_in_order(self):
+        result = evaluate_retire_plan(everything_wrong())
+        self.assertEqual(result.refusal_reasons, list(VALUE_REASONS))
+        self.assertEqual(len(result.refusal_reasons), len(VALUE_REASONS))
+        self.assertFalse(result.may_proceed)
+
+    def test_partial_combo_keeps_documented_order(self):
+        facts = clean_facts()
+        facts['identity_match'] = False
+        facts['process_holder_result'] = UNKNOWN
+        self.assertEqual(
+            evaluate_retire_plan(facts).refusal_reasons,
+            ['IDENTITY_MISMATCH', 'PROCESS_HOLDERS_UNKNOWN'])
+        facts = clean_facts()
+        facts['process_holder_result'] = ['retire-harness-worker']
+        facts['head_matches_record'] = False
+        self.assertEqual(
+            evaluate_retire_plan(facts).refusal_reasons,
+            ['HEAD_MISMATCH', 'PROCESS_HOLDERS_PRESENT'])
+
+
+class MissingAndWrongTypeTests(unittest.TestCase):
+    """A missing or wrong-typed fact refuses with its own reason, never passes."""
+
+    def test_each_missing_fact_refuses_with_its_own_reason(self):
+        for name in FACT_NAMES:
+            with self.subTest(fact=name):
+                facts = clean_facts()
+                del facts[name]
+                result = evaluate_retire_plan(facts)
+                self.assertEqual(
+                    result.refusal_reasons, ['FACT_MISSING_' + name])
+                self.assertFalse(result.may_proceed)
+
+    def test_empty_mapping_refuses_every_missing_fact_in_order(self):
+        result = evaluate_retire_plan({})
+        self.assertEqual(
+            result.refusal_reasons, list(MISSING_FACT_REASONS))
+
+    def test_each_wrong_type_refuses_with_its_own_reason(self):
+        wrong_values = {
+            'identity_match': 1,
+            'head_matches_record': 0,
+            'lease_state': 'expired',
+            'lease_holder_is_self': 'yes',
+            'worktree_clean': 'yes',
+            'commits_published': 0,
+            'commits_integrated': 1,
+            'process_holder_result': ('retire-harness-worker',),
+        }
+        for name, value in wrong_values.items():
+            with self.subTest(fact=name):
+                result = evaluate_retire_plan(one_wrong_type(name, value))
+                self.assertEqual(
+                    result.refusal_reasons, ['FACT_WRONG_TYPE_' + name])
+                self.assertFalse(result.may_proceed)
+        for value in (3, [1], {}):
+            with self.subTest(fact='process_holder_result', value=repr(value)):
+                result = evaluate_retire_plan(
+                    one_wrong_type('process_holder_result', value))
+                self.assertEqual(result.refusal_reasons,
+                                 ['FACT_WRONG_TYPE_process_holder_result'])
+                self.assertFalse(result.may_proceed)
+
+    def test_wrong_type_is_never_a_pass_and_never_a_value_reason(self):
+        # A falsy wrong-typed value must not masquerade as a value-based
+        # refusal, and an out-of-range lease state must not pass as clean.
+        self.assertEqual(
+            evaluate_retire_plan(
+                one_wrong_type('identity_match', 0)).refusal_reasons,
+            ['FACT_WRONG_TYPE_identity_match'])
+        self.assertEqual(
+            evaluate_retire_plan(
+                one_wrong_type('lease_state', 'expired')).refusal_reasons,
+            ['FACT_WRONG_TYPE_lease_state'])
+        self.assertEqual(
+            evaluate_retire_plan(
+                one_wrong_type('worktree_clean', '')).refusal_reasons,
+            ['FACT_WRONG_TYPE_worktree_clean'])
+
+    def test_missing_and_wrong_type_together_in_documented_order(self):
+        facts = clean_facts()
+        del facts['identity_match']
+        facts['worktree_clean'] = 0
+        facts['commits_integrated'] = 'maybe'
+        self.assertEqual(
+            evaluate_retire_plan(facts).refusal_reasons,
+            ['FACT_MISSING_identity_match',
+             'FACT_WRONG_TYPE_worktree_clean',
+             'FACT_WRONG_TYPE_commits_integrated'])
+
+    def test_non_mapping_facts_raises_type_error(self):
+        for bad in (None, [], 'facts', 7):
+            with self.subTest(value=repr(bad)):
+                with self.assertRaises(TypeError):
+                    evaluate_retire_plan(bad)
+
+
+class DigestTests(unittest.TestCase):
+    """The plan digest: hex SHA-256 over the canonical encoding."""
+
+    def test_digest_is_hex_sha256_of_the_canonical_encoding(self):
+        facts = clean_facts()
+        result = evaluate_retire_plan(facts)
+        self.assertRegex(result.digest, _HEX64)
+        expected = hashlib.sha256(
+            canonical_facts(facts).encode('utf-8')).hexdigest()
+        self.assertEqual(result.digest, expected)
+
+    def test_digest_equal_for_equal_facts_regardless_of_mapping_order(self):
+        facts = clean_facts()
+        reordered = {}
+        for name in reversed(FACT_NAMES):
+            reordered[name] = facts[name]
+        self.assertEqual(evaluate_retire_plan(facts).digest,
+                         evaluate_retire_plan(reordered).digest)
+        self.assertEqual(canonical_facts(facts), canonical_facts(reordered))
+
+    def test_digest_changes_when_any_fact_differs(self):
+        facts = clean_facts()
+        base = evaluate_retire_plan(facts).digest
+        for name in FACT_NAMES:
+            with self.subTest(fact=name, kind='value'):
+                mutated = dict(facts)
+                mutated[name] = mutate(name, facts[name])
+                self.assertNotEqual(evaluate_retire_plan(mutated).digest,
+                                    base)
+            with self.subTest(fact=name, kind='missing'):
+                mutated = dict(facts)
+                del mutated[name]
+                self.assertNotEqual(evaluate_retire_plan(mutated).digest,
+                                    base)
+            with self.subTest(fact=name, kind='wrong_type'):
+                mutated = dict(facts)
+                mutated[name] = 1 if isinstance(facts[name], (bool, int)) \
+                    else 'nope'
+                self.assertNotEqual(evaluate_retire_plan(mutated).digest,
+                                    base)
+
+    def test_digest_covers_extra_and_unrelated_keys(self):
+        base = evaluate_retire_plan(clean_facts()).digest
+        extra = clean_facts()
+        extra['note'] = 'synthetic'
+        self.assertNotEqual(evaluate_retire_plan(extra).digest, base)
+        odd = clean_facts()
+        odd[('identity_match', 'backup')] = True
+        self.assertNotEqual(evaluate_retire_plan(odd).digest, base)
+
+    def test_digest_differs_between_refusal_and_clean_facts(self):
+        self.assertNotEqual(evaluate_retire_plan(clean_facts()).digest,
+                            evaluate_retire_plan(everything_wrong()).digest)
+
+
+class PurityTests(unittest.TestCase):
+    """No processes, no file access, no environment, no writes anywhere."""
+
+    @staticmethod
+    def _boom(*args, **kwargs):
+        raise AssertionError(
+            'evaluator attempted I/O, process or environment access: '
+            + repr(args))
+
+    def _blocked_io(self):
+        import subprocess
+        return (
+            mock.patch.multiple(
+                subprocess,
+                Popen=_boom, run=_boom, call=_boom,
+                check_call=_boom, check_output=_boom,
+                getoutput=_boom, getstatusoutput=_boom),
+            mock.patch('os.system', side_effect=_boom),
+            mock.patch('os.open', side_effect=_boom),
+            mock.patch('os.mkdir', side_effect=_boom),
+            mock.patch('os.makedirs', side_effect=_boom),
+            mock.patch('os.remove', side_effect=_boom),
+            mock.patch('os.unlink', side_effect=_boom),
+            mock.patch('os.rename', side_effect=_boom),
+            mock.patch('os.rmdir', side_effect=_boom),
+            mock.patch('builtins.open', side_effect=_boom),
+            mock.patch('os.getenv', side_effect=_boom),
+            mock.patch('os.environ.get', side_effect=_boom),
+        )
+
+    def test_refusal_evaluation_touches_no_process_file_or_env(self):
+        contexts = self._blocked_io()
+        with contexts[0], contexts[1], contexts[2], contexts[3], contexts[4], \
+                contexts[5], contexts[6], contexts[7], contexts[8], \
+                contexts[9], contexts[10], contexts[11], contexts[12]:
+            self.assertEqual(
+                evaluate_retire_plan(clean_facts()).refusal_reasons, [])
+            self.assertEqual(
+                evaluate_retire_plan(everything_wrong()).refusal_reasons,
+                list(VALUE_REASONS))
+            self.assertEqual(
+                evaluate_retire_plan({}).refusal_reasons,
+                list(MISSING_FACT_REASONS))
+
+    def test_cwd_independence(self):
+        original = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            digest = evaluate_retire_plan(clean_facts()).digest
+            self.assertEqual(evaluate_retire_plan(clean_facts()).digest,
+                             digest)
+            os.chdir(original)
+        self.assertFalse(Path(tmp).exists())
+
+    def test_nothing_created_in_source_tree_or_home(self):
+        def entries(root):
+            seen = set()
+            for dirpath, dirnames, filenames in os.walk(root):
+                for name in dirnames + filenames:
+                    seen.add(os.path.relpath(os.path.join(dirpath, name),
+                                             root))
+            return seen
+
+        before_tree = entries(_PACKAGE_DIR)
+        home = Path.home()
+        before_home = set(home.iterdir()) if home.is_dir() else None
+        evaluate_retire_plan(clean_facts())
+        evaluate_retire_plan(everything_wrong())
+        evaluate_retire_plan({})
+        self.assertEqual(entries(_PACKAGE_DIR), before_tree)
+        if before_home is not None:
+            self.assertEqual(set(home.iterdir()), before_home)
+
+    def test_sources_contain_no_bytecode_write_switch(self):
+        self.assertNotIn(
+            _BYTECODE_SWITCH, inspect.getsource(retire_plan))
+        self.assertNotIn(
+            _BYTECODE_SWITCH, inspect.getsource(sys.modules[__name__]))
+
+    def test_extra_keys_never_pass_or_error(self):
+        facts = clean_facts()
+        facts['note'] = 'synthetic'
+        result = evaluate_retire_plan(facts)
+        self.assertEqual(result.refusal_reasons, [])
+        self.assertTrue(result.may_proceed)
+
+
+class DependencyTests(unittest.TestCase):
+    """Standard library only; no other TreeGuard module is imported."""
+
+    @staticmethod
+    def _imported_top_levels(source):
+        names = set()
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                names.update(alias.name.partition('.')[0]
+                             for alias in node.names)
+            elif (isinstance(node, ast.ImportFrom) and node.module
+                  and node.level == 0):
+                names.add(node.module.partition('.')[0])
+        return names
+
+    @staticmethod
+    def _stdlib_names():
+        if hasattr(sys, 'stdlib_module_names'):
+            return set(sys.stdlib_module_names)
+        # Fallback for interpreters before 3.10: builtins plus the
+        # standard-library modules these two files import.
+        return set(sys.builtin_module_names) | {
+            'ast', 'dataclasses', 'hashlib', 'importlib', 'inspect',
+            'json', 'os', 'pathlib', 'subprocess', 'sys', 'tempfile',
+            'unittest',
+        }
+
+    def test_module_imports_only_the_standard_library(self):
+        imported = self._imported_top_levels(inspect.getsource(retire_plan))
+        stdlib = self._stdlib_names()
+        self.assertTrue(imported <= stdlib, imported - stdlib)
+        self.assertNotIn('treeguard', imported)
+
+    def test_this_test_uses_only_stdlib_and_the_module_under_test(self):
+        imported = self._imported_top_levels(
+            inspect.getsource(sys.modules[__name__]))
+        allowed = self._stdlib_names() | {'treeguard'}
+        self.assertTrue(imported <= allowed, imported - allowed)
+
+
+class DiscoveryLayoutTests(unittest.TestCase):
+    """Discovered by stdlib unittest without a package marker file."""
+
+    def test_no_package_marker_file_in_discovered_directories(self):
+        self.assertFalse((_TESTS_DIR / '__init__.py').is_file())
+        self.assertFalse((_PACKAGE_DIR / '__init__.py').is_file())
+
+    def test_module_loaded_from_the_source_tree(self):
+        self.assertIn('treeguard', sys.modules)
+        self.assertTrue(retire_plan.__file__.startswith(
+            str(_PACKAGE_DIR) + os.sep))
+
+
+if __name__ == '__main__':
+    unittest.main()
