@@ -35,11 +35,11 @@ REASON_ARGUMENT_NOT_A_STRING = 'ARGUMENT_NOT_A_STRING'
 # addition must extend this mapping with its own requirement and update the
 # pinned tests; nothing else may reach the Git runner.
 ALLOWED_GIT_SUBCOMMANDS = {
-    'status': 'R4, R5, R6, R7, R8, R9 worktree and index state',
-    'rev-parse': 'R1 resolving HEAD, refs and commit identifiers',
-    'diff': 'R6 comparing tree contents between commits',
+    'status': 'R4, R5, R8, R9 worktree and index state',
+    'rev-parse': 'R1, R2 HEAD, ref and commit identifier resolution',
+    'diff': 'R6 tree-content comparison between commits',
     'log': 'R7 history and ancestry traversal',
-    'cat-file': 'B1 reading blob and commit object contents, P1 metadata',
+    'cat-file': 'R3, B1, P1 blob and commit object contents and metadata',
 }
 
 # Immutable view of the allowed subcommands (the keys of the mapping above).

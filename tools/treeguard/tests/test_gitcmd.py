@@ -32,11 +32,11 @@ class TestAllowList(unittest.TestCase):
         # Every requirement R1-R9, B1 and P1 is covered by at least one
         # entry, and every entry carries the requirement it serves.
         expected = {
-            'status': 'R4',
-            'rev-parse': 'R1',
+            'status': 'R4, R5, R8, R9',
+            'rev-parse': 'R1, R2',
             'diff': 'R6',
             'log': 'R7',
-            'cat-file': 'B1, P1',
+            'cat-file': 'R3, B1, P1',
         }
         self.assertEqual(set(ALLOWED_GIT_SUBCOMMANDS), set(expected))
         self.assertEqual(set(GIT_SUBCOMMAND_ALLOW_LIST), set(expected))
