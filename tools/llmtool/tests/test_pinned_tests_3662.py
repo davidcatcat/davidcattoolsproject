@@ -167,7 +167,7 @@ class PinnedDefinitionTests(unittest.TestCase):
     def test_unparseable_test_module_is_incomplete(self):
         files = {BASE: dict(FILES[BASE]), HEAD: dict(FILES[HEAD])}
         files[HEAD]['tools/llmtool/tests/test_3662_pins_function.py'] = (
-            'changed_function\ndef bad(:\n')
+            'import alpha_3662\nchanged_function\ndef bad(:\n')
         modules, code = pinned_tests.pinned_test_modules(
             base=BASE, head=HEAD, list_files=Reader(files).list_files,
             read=Reader(files).read, test_module=test_module,
@@ -199,7 +199,8 @@ class PinnedDefinitionTests(unittest.TestCase):
 
     def test_non_ascii_test_module_is_still_parsed(self):
         files = {BASE: dict(FILES[BASE]), HEAD: dict(FILES[HEAD])}
-        files[HEAD]['tools/llmtool/tests/test_3662_stable.py'] = '# caf\u00e9\ndef bad(:\n'
+        files[HEAD]['tools/llmtool/tests/test_3662_stable.py'] = (
+            '# caf\u00e9 alpha_3662\ndef bad(:\n')
         modules, code = pinned_tests.pinned_test_modules(
             base=BASE, head=HEAD, list_files=Reader(files).list_files,
             read=Reader(files).read, test_module=test_module,

@@ -3,7 +3,8 @@
 The function here is pure apart from the injected repository reader.  It reads
 the production module at the base and the result head, works out which
 function, method, class or module-level value definitions differ, and returns
-the test modules at the result head that reference a differing name.
+the test modules at the result head that reference a differing name and mention
+the changed module or a module that leads to it (see ``_carriers``).
 
 A result is complete or explicitly incomplete.  A production module that
 cannot be parsed, a test module that cannot be read, a test module that holds a
@@ -146,6 +147,129 @@ def _name_finder(names):
     return can_name
 
 
+_WORD = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+
+def _word_finder(words):
+    """Return a function telling whether a text holds one of ``words`` whole."""
+    pattern = re.compile(
+        r'(?<![A-Za-z0-9_])(?:' + '|'.join(sorted(map(re.escape, words))) +
+        r')(?![A-Za-z0-9_])')
+    return lambda source: pattern.search(source) is not None
+
+
+def _stem(path):
+    """The module name a path is imported by, or None when it has none."""
+    parts = path.split('/')
+    base = parts[-1][:-3]
+    if base == '__init__':
+        base = parts[-2] if len(parts) > 1 else ''
+    return base if _WORD.fullmatch(base) else None
+
+
+_STATEMENT_FIELDS = ('body', 'orelse', 'finalbody', 'handlers', 'cases')
+
+
+def _imported_names(text):
+    """Return {module name: names imported from it} for one source, or None.
+
+    Only ``from <module> import <names>`` statements count, wherever they
+    stand (module level, a function, a branch); ``*`` is kept as a name.
+    ``None`` means the source cannot be parsed.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, TypeError, RecursionError, MemoryError):
+        return None
+    found = {}
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        for field in _STATEMENT_FIELDS:
+            for child in getattr(node, field, None) or ():
+                if isinstance(child, ast.ImportFrom):
+                    if child.module:
+                        names = found.setdefault(child.module.rsplit('.', 1)[-1], set())
+                        names.update(alias.name for alias in child.names)
+                elif isinstance(child, ast.AST):
+                    stack.append(child)
+    return found
+
+
+def _carriers(files, changed_by_path, read, head, test_module, check_deadline):
+    """Return {(changed path, name): module names a pinning test must mention}.
+
+    Matching by name alone pinned every test that used a common name such as
+    ``remove`` or ``__init__`` when an unrelated module defined it: one new
+    module pinned 76 test modules, more than one exact-head test run can hold.
+    A test reaches a changed definition by its name through the changed module
+    or through a module that hands that name on, so a test pinning a changed
+    name must also mention one of those module names.
+
+    Module B hands a name of module A on when B imports that name (or ``*``)
+    from A, or when B's text holds A's file name, which is how a module made
+    of several source parts loads them; and so on outward from B.  A module
+    that mentions A and cannot be parsed counts as handing every name on.
+    ``None`` means the module names could not be worked out for certain (an
+    unreadable file or a changed path with no module name); the caller then
+    matches by name alone, as before.
+    """
+    starts = {}
+    for path in changed_by_path:
+        stem = _stem(path)
+        if stem is None:
+            return None
+        starts[path] = stem
+    sources = []
+    for path in files:
+        if type(path) is not str or not path.endswith('.py'):
+            continue
+        try:
+            if test_module(path) is not None:
+                continue
+        except Exception:
+            raise _Incomplete() from None
+        stem = _stem(path)
+        if stem is None:
+            continue
+        check_deadline()
+        try:
+            text = _read_source(read, head, path)
+        except _Incomplete:
+            return None
+        if text is not None:
+            sources.append((stem, text, set(_WORD.findall(text))))
+    imported = {}
+
+    def hands_on(index, module, name):
+        stem, text, words = sources[index]
+        if module not in words:
+            return False
+        if module + '.py' in text:
+            return True
+        if index not in imported:
+            check_deadline()
+            imported[index] = _imported_names(text)
+        names = imported[index]
+        if names is None:
+            return True
+        taken = names.get(module, ())
+        return name in taken or '*' in taken
+
+    carriers = {}
+    for path, start in starts.items():
+        for name in changed_by_path[path]:
+            seen, frontier = {start}, [start]
+            while frontier:
+                module = frontier.pop()
+                for index, (stem, _text, _words) in enumerate(sources):
+                    if stem not in seen and hands_on(index, module, name):
+                        seen.add(stem)
+                        frontier.append(stem)
+            carriers[path, name] = frozenset(seen)
+    return carriers
+
+
 def _read_source(read, revision, path):
     """Read one path at one revision; None when absent; raise on any doubt."""
     try:
@@ -218,6 +342,7 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
             candidates = sorted({path for path in changed_paths if type(path) is str})
 
         changed_names = set()
+        changed_by_path = {}
         for path in candidates:
             if not path.endswith('.py'):
                 continue
@@ -238,6 +363,7 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
             for key in set(old) | set(new):
                 if old.get(key) != new.get(key):
                     changed_names.add(key[-1])
+                    changed_by_path.setdefault(path, set()).add(key[-1])
         if not changed_names:
             # The comparison itself may have reached the deadline.
             check_deadline()
@@ -251,7 +377,13 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
         if files is None:
             raise _Incomplete()
         found = set()
-        can_name = _name_finder(changed_names)
+        carriers = _carriers(files, changed_by_path, read, head, test_module,
+                             check_deadline)
+        groups = [({name}, _name_finder({name}),
+                   None if carriers is None else _word_finder(carriers[path, name]))
+                  for path, names in sorted(changed_by_path.items())
+                  for name in sorted(names)]
+        can_name_any = _name_finder(changed_names)
         for path in files:
             if type(path) is not str:
                 raise _Incomplete()
@@ -265,10 +397,19 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
             source = _read_source(read, head, path)
             if source is None:
                 raise _Incomplete()
-            if not can_name(source):
+            references = None
+            if not can_name_any(source):
                 continue
-            if _references(source) & changed_names:
-                found.add(module)
+            for names, can_name, can_carry in groups:
+                if not can_name(source):
+                    continue
+                if can_carry is not None and not can_carry(source):
+                    continue
+                if references is None:
+                    references = _references(source)
+                if references & names:
+                    found.add(module)
+                    break
         # Parsing the last test module may have reached the deadline.
         check_deadline()
         return tuple(sorted(found)), None
