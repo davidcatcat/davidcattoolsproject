@@ -74,10 +74,10 @@ def observe(store, record, *, now=None, reset_at=None):
     the route outcome ('PAUSE', 'COUNT', 'RESET', 'PAUSED') or None.
 
     FAIL for QUOTA_EXHAUSTED/RATE_LIMITED, PASS for AVAILABLE, nothing for None.
-    fresh_until is min(reset, observed + FRESH_FOR) for a FAIL with a valid
-    provider reset, else observed + FRESH_FOR (30 min; a provider reset only
-    shortens it). PASS stays observed + FRESH_FOR. PAUSED codex-developer and
-    retired company-gw are never written.
+    fresh_until is the valid provider reset (whether earlier or later than
+    FRESH_FOR, within MAX_RESET_WINDOW) for a FAIL when given, else
+    observed + FRESH_FOR (30 min). PASS stays observed + FRESH_FOR. PAUSED
+    codex-developer and retired company-gw are never written.
 
     #2622: AGY and OpenCode also record their route-failure streak. A result
     that reached the route resets it; route-level failures increment it and
@@ -92,8 +92,7 @@ def observe(store, record, *, now=None, reset_at=None):
     if result is not None:
         status = 'PASS' if result == _m.AVAILABLE else 'FAIL'
         reset = _m._reset_time(reset_at, observed) if status == 'FAIL' else None
-        fresh_until = (min(reset, observed + _m.FRESH_FOR) if reset is not None
-                       else observed + _m.FRESH_FOR)
+        fresh_until = reset if reset is not None else observed + _m.FRESH_FOR
         developer = record['developer']
         digest = hashlib.sha256(json.dumps({
             'task_id': record.get('task_id'),
@@ -114,16 +113,16 @@ def observe_reviewer(store, worker, *, task_id=None, reviewer_task=None,
 
     Writes a FAIL observation in the quota layer only when ``worker`` is an
     eligible reviewer worker and ``reason == 'QUOTA_OR_USAGE_LIMIT'``, so the
-    existing 30-minute quota block (``fresh_quota_fail`` / ``quota_refusal``)
-    applies to the next reviewer choice. Never stores CLI text.
+    quota block (``fresh_quota_fail`` / ``quota_refusal``) applies to the next
+    reviewer choice until a valid ``reset_at`` (within MAX_RESET_WINDOW) or
+    for 30 minutes. Never stores CLI text.
     """
     if (type(worker) is not str or worker not in _m._REVIEWER_QUOTA_WORKERS or
             worker in _m.NO_WRITE_WORKERS or reason != 'QUOTA_OR_USAGE_LIMIT'):
         return None
     observed = _m._utc_now(now)
     reset = _m._reset_time(reset_at, observed)
-    fresh_until = (min(reset, observed + _m.FRESH_FOR) if reset is not None
-                   else observed + _m.FRESH_FOR)
+    fresh_until = reset if reset is not None else observed + _m.FRESH_FOR
     digest = hashlib.sha256(json.dumps({
         'task_id': task_id,
         'reviewer_task': reviewer_task,
@@ -319,3 +318,39 @@ def quota_refusal(store, worker, *, owner_assignment_ref=None, policy_task_id=No
     if not decision.allowed:
         return None
     return _m.route_pause_message(worker) if paused else _m.REFUSAL_CODE
+
+
+def quota_hold(store, worker):
+    """Return the active quota-FAIL hold end and source, or None.
+
+    When ``worker`` holds a fresh quota FAIL with a valid ``fresh_until``
+    timestamp, returns ``{'fresh_until': <UTC stamp>, 'stated_reset': <bool>}``,
+    where ``stated_reset`` is True when ``fresh_until`` differs from
+    ``observed_at + FRESH_FOR`` (provider-stated reset) and False when it
+    equals the thirty-minute fallback. Returns None when there is no fresh
+    quota FAIL or the store cannot be read.
+    """
+    if type(worker) is not str or worker in _m.NO_WRITE_WORKERS:
+        return None
+    reader = getattr(store, 'get_worker_observations', None)
+    if not callable(reader):
+        return None
+    try:
+        view = reader()
+    except Exception:
+        return None
+    if type(view) is not dict:
+        return None
+    worker_entry = view.get(worker)
+    if type(worker_entry) is not dict:
+        return None
+    entry = worker_entry.get(_m.QUOTA_LAYER)
+    if type(entry) is not dict or entry.get('status') != 'FAIL':
+        return None
+    fresh_until = entry.get('fresh_until')
+    fresh_dt = _parse_strict_utc(fresh_until)
+    if fresh_dt is None:
+        return None
+    observed_dt = _parse_strict_utc(entry.get('observed_at'))
+    stated_reset = observed_dt is not None and fresh_dt != observed_dt + _m.FRESH_FOR
+    return {'fresh_until': fresh_until, 'stated_reset': stated_reset}
