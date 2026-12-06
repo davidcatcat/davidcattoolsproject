@@ -5459,52 +5459,10 @@ def _remote_test_status(record, d6, extra_modules=()):
 # #2602 item k: an EC2 run that could not reach the runner is retried once on
 # the same commit, then waited on with an Owner notice, never counted as a repair.
 _UNREACHABLE_OUTCOME_CODES = frozenset(('SSH_UNAVAILABLE', 'SSH_FAILED'))
-# #3560 slice S1: consecutive EC2 REMOTE_BUSY outcomes on the same head stop
-# at the configured bound instead of retrying without limit.
-REMOTE_TEST_BUSY_LIMIT = 'REMOTE_TEST_BUSY_LIMIT'
-
-
-def _remote_test_busy_count(record, d6):
-    """Count trailing consecutive exact-head EC2 REMOTE_BUSY outcomes."""
-    head = d6.get('result_head') if type(d6) is dict else None
-    completion = record.get('completion') if type(record) is dict else None
-    executor_task = completion.get('executor_task_id') if type(completion) is dict else None
-    if type(head) is not str or type(executor_task) is not str:
-        return 0
-    outcomes = record.get('remote_test_outcomes', [])
-    if type(outcomes) is not list:
-        return 0
-    count = 0
-    for outcome in reversed(outcomes):
-        if (type(outcome) is not dict or
-                outcome.get('executor_task') != executor_task or
-                outcome.get('sha') != head):
-            continue
-        if (outcome.get('result') == 'UNAVAILABLE' and
-                outcome.get('code') == 'REMOTE_BUSY'):
-            count += 1
-            continue
-        break
-    return count
-
-
-def _remote_test_busy_stop_result(task_id, number, head, busy_count, busy_limit):
-    """Build (codes, result, instruction) for a REMOTE_TEST_BUSY_LIMIT stop."""
-    instruction = selfdev_test_backend.switch_to_hosted_instruction()
-    return (
-        [REMOTE_TEST_BUSY_LIMIT],
-        {
-            'task_id': task_id,
-            'pr': number,
-            'head': head,
-            'busy_count': busy_count,
-            'busy_limit': busy_limit,
-            # #3560 slice S1 (R3): a busy stop counts only EC2 attempts.
-            'backend': selfdev_test_backend.BACKEND_EC2,
-            'instruction': instruction,
-        },
-        instruction,
-    )
+# #3657: an EC2 REMOTE_BUSY outcome never stops a head. Since #3657 package 1 an
+# EC2 test that finds EC2 busy waits its turn, so a head whose latest outcomes
+# are busy is handled like a head with no exact-head result: the next advance
+# runs the test again.
 
 
 # #3560 slice S1 (R3): the GitHub-hosted run could not be confirmed as started or
@@ -6145,8 +6103,7 @@ def _pr_docs_only(number, head, github_get):
 _EC2_DERIVED_STEPS = frozenset((
     'RUN_REMOTE_TEST', 'REPAIR_REVIEW', 'NEEDS_ATTENTION', 'WAITING_OWNER',
     'WAITING_REPAIR', 'REPAIR_RETRY', 'DEVELOPER_START_FAILED',
-    'REPAIR_OUTCOME_UNKNOWN', TEST_REPAIR_NO_CHANGE_STOP,
-    REMOTE_TEST_BUSY_LIMIT))
+    'REPAIR_OUTCOME_UNKNOWN', TEST_REPAIR_NO_CHANGE_STOP))
 
 
 def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=None,
@@ -6232,11 +6189,8 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
         return 'PR_MERGED_NO_REVIEW'
     if not docs_only and remote_status is None:
         setting = selfdev_test_backend.read_setting()
-        # #3560 slice S2 (R5): the EC2 busy stop applies to the EC2 selection
-        # only, so a local selection never gets its switch instruction.
-        if (setting['backend'] == selfdev_test_backend.BACKEND_EC2 and
-                _remote_test_busy_count(record, d6) >= setting['ec2_busy_limit']):
-            return REMOTE_TEST_BUSY_LIMIT
+        # #3657: trailing EC2 busy outcomes no longer stop the head; it is run
+        # again below like a head with no exact-head result.
         # #3560 slice S1 (R3): the hosted wait with no older attempt on the head.
         if _hosted_unavailable_wait(record, d6, setting['backend'], remote_status,
                                     status_receipt):
@@ -8804,8 +8758,7 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             # #3273: the wait names its detail and next step, as the real advance does.
             planned['next'] = result['next']
             planned['result'] = result.get('result')
-        if ((REMOTE_TEST_BUSY_LIMIT in planned['codes'] or
-                'REMOTE_TEST_UNREACHABLE' in planned['codes'] or
+        if (('REMOTE_TEST_UNREACHABLE' in planned['codes'] or
                 REMOTE_TEST_HOSTED_UNAVAILABLE in planned['codes']) and
                 type(result.get('next')) is str):
             # #3560 slice S1: the stop/wait names the explicit switch instruction.
@@ -9411,13 +9364,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         instruction = selfdev_test_backend.switch_to_hosted_instruction()
                         result['instruction'] = instruction
                         review_unknown_next = instruction
-                    elif code == 'REMOTE_BUSY':
-                        busy_count = _remote_test_busy_count(fresh_record, d6)
-                        if busy_count >= setting['ec2_busy_limit']:
-                            step = 'STOPPED'
-                            codes, result, review_unknown_next = _remote_test_busy_stop_result(
-                                task_id, number, d6['result_head'],
-                                busy_count, setting['ec2_busy_limit'])
+                    # #3657: a REMOTE_BUSY outcome is recorded and reported
+                    # with no stop; the next advance runs the test again.
                 elif (hosted_unavailable and
                         _remote_test_hosted_unavailable_count(fresh_record, d6) >=
                         selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT):
@@ -9933,17 +9881,6 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # #3268: stop for the PM. A no-change answer to a test repair is not
         # retried automatically, so no new counted claim is made.
         codes.append(step)
-    elif step == REMOTE_TEST_BUSY_LIMIT:
-        try:
-            setting = selfdev_test_backend.read_setting()
-        except selfdev_test_backend.SelfdevTestBackendError as exc:
-            ack_context['failed'] = True
-            return _advance_refused(task_id, exc.code)
-        step = 'STOPPED'
-        busy_codes, result, review_unknown_next = _remote_test_busy_stop_result(
-            task_id, number, d6.get('result_head') if type(d6) is dict else None,
-            _remote_test_busy_count(record, d6), setting['ec2_busy_limit'])
-        codes.extend(busy_codes)
     elif step == 'WAITING_OWNER':
         try:
             backend = selfdev_test_backend.read_setting()['backend']
