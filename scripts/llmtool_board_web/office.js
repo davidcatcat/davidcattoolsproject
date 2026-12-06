@@ -195,12 +195,16 @@
   }
   // Owner 2026-12-06: the notices can be cleared from the page. The server
   // saves only the time; until its next data arrives the page hides them itself.
-  var clearBtn = null, noticeCut = 0;
+  // The cut is the newest notice this page is showing, never the click time:
+  // a notice raised after the last poll has not been seen and must stay.
+  var clearBtn = null, noticeCut = 0, noticeShown = 0;
   function clearNotices() {
+    var upto = noticeShown;
+    if (!(upto > 0)) return;
     clearBtn.disabled = true; clearBtn.textContent = "清掉中…";
-    fetch("notices-clear", { method: "POST", cache: "no-store" }).then(function (r) {
+    fetch("notices-clear?upto=" + encodeURIComponent(upto.toFixed(6)), { method: "POST", cache: "no-store" }).then(function (r) {
       if (!r.ok) throw new Error("HTTP " + r.status);
-      noticeCut = Date.now() / 1000;
+      noticeCut = upto;
       clearBtn.hidden = true;
     }).catch(function () {
       clearBtn.textContent = "這裡清不了";
@@ -797,7 +801,8 @@
     var asks = m.asksKnown ? d.asks.length : 0;
     R.owner.cnt.textContent = (m.asksKnown ? "等你 " + (asks + rooms.owner.length) : "等你 " + BoardCheck.shown(d.asks)) +
       (m.notices.length ? "・通知 " + m.notices.length : "");
-    if (!clearBtn.disabled) clearBtn.hidden = !m.notices.length;
+    noticeShown = m.notices.reduce(function (t, x) { return typeof x.since === "number" && x.since > t ? x.since : t; }, 0);
+    if (!clearBtn.disabled) clearBtn.hidden = !(noticeShown > 0);
     R.consult.cnt.textContent = "已拆單 " + m.consult.length;
     R.advisor.cnt.textContent = m.advisorKnown ? "開著 " + m.advisor.length : BoardCheck.shown(d.advisor);
     setMood(advFig, m.advisor.length > 0, !m.advisor.length, m.advisor.length ? "focus" : "sleep");
