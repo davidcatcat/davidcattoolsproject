@@ -56,7 +56,11 @@ _PROPOSAL_FILE_LIMIT = 128
 _PROPOSAL_TREE_LIMIT = 8 * 1024 * 1024
 # #2281 (Owner 2026-11-19): read and write path counts of a Developer Task scope.
 _TASK_PATH_LIMIT = 1024
-_TIMEOUT = 10
+# Seconds one Git read or helper call may take; None means no limit. The former
+# value 10 had no recorded basis and made slow reads on a loaded machine fail as
+# *_GIT_STATE_CHANGED_*SNAPSHOT (measured 2026-12-06: one ref listing took 11.56 s).
+# Owner decision 2026-12-06 (chat, relayed by the independent line): the limit is removed.
+_TIMEOUT = None
 # seconds per registered test module. #1703: test_task_completion alone needs about
 # 310 s on the Mac (300 s caused TEST_RUNNER_TIMEOUT); the gw-agent wiring module ~240 s.
 # #2281 row 10: the optional policy.json key local_test_timeout_seconds overrides
@@ -378,17 +382,17 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
         _stop_git('GIT_INSPECTION_UNAVAILABLE', started=False)
     selector = None
     out, errors = bytearray(), 0
-    deadline = time.monotonic() + _TIMEOUT
+    deadline = None if _TIMEOUT is None else time.monotonic() + _TIMEOUT
     try:
         selector = selectors.DefaultSelector()
         for stream, kind in ((process.stdout, 'out'), (process.stderr, 'err')):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, kind)
         while selector.get_map():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
                 _stop_git('GIT_INSPECTION_TIMEOUT', subcommand=subcommand, started=True)
-            for key, _ in selector.select(min(remaining, .1)):
+            for key, _ in selector.select(.1 if remaining is None else min(remaining, .1)):
                 chunk = os.read(key.fileobj.fileno(), 65536)
                 if not chunk:
                     selector.unregister(key.fileobj)
@@ -400,8 +404,9 @@ def _git(root, args, *, limit=_GIT_LIMIT, allow_exit_1=False,
                     errors += len(chunk)
                     if errors > 16 * 1024:
                         _stop_git('GIT_INSPECTION_FAILED', subcommand=subcommand, started=True)
-        returncode = process.wait(timeout=max(0, deadline-time.monotonic()))
-        if (time.monotonic() >= deadline or
+        returncode = process.wait(
+            timeout=None if deadline is None else max(0, deadline-time.monotonic()))
+        if ((deadline is not None and time.monotonic() >= deadline) or
                 returncode not in ((0, 1) if allow_exit_1 else (0,)) or errors):
             _stop_git('GIT_INSPECTION_FAILED', subcommand=subcommand, started=True,
                       exit_status=returncode)
