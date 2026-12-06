@@ -242,6 +242,18 @@ class HeadWriterFamiliesTests(unittest.TestCase):
         bad_head = self._repair_task('repair-bad-head', 'opencode')
         bad_head['developer']['source_sha'] = 'f' * 40
 
+        bad_audit_entry = self._repair_task('repair-bad-audit-entry', 'opencode')
+        bad_audit_entry['dispatch_audit'] = [
+            bad_audit_entry['dispatch_audit'][0],
+            'not-a-dict',
+        ]
+
+        bad_audit_type = self._repair_task('repair-bad-audit-type', 'opencode')
+        bad_audit_type['dispatch_audit'] = 'not-a-list'
+
+        missing_audit = self._repair_task('repair-missing-audit', 'opencode')
+        del missing_audit['dispatch_audit']
+
         claims = [
             'not-a-dict',
             {'repair_task_id': 'repair-bad-status', 'executor_task': EXECUTOR_TASK,
@@ -256,6 +268,9 @@ class HeadWriterFamiliesTests(unittest.TestCase):
             self._claim('repair-bad-shape'),
             self._claim('repair-missing-new'),
             self._claim('repair-bad-head'),
+            self._claim('repair-bad-audit-entry'),
+            self._claim('repair-bad-audit-type'),
+            self._claim('repair-missing-audit'),
         ]
         root = self._root({'provider_profile': 'claude'}, claims=claims)
         store = _FailingStore({
@@ -266,6 +281,9 @@ class HeadWriterFamiliesTests(unittest.TestCase):
             'repair-bad-shape': bad_handoff_shape,
             'repair-missing-new': missing_new_assignment,
             'repair-bad-head': bad_head,
+            'repair-bad-audit-entry': bad_audit_entry,
+            'repair-bad-audit-type': bad_audit_type,
+            'repair-missing-audit': missing_audit,
         }, 'failing-repair')
         self.assertEqual(head_writer_families(root, store), frozenset({'claude'}))
 

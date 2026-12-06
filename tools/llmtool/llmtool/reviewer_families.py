@@ -52,6 +52,9 @@ def _verified_handoff_developers(task, store):
                 type(repair_completion.get('evidence')) is not dict or
                 type(repair_dev.get('execution')) is not dict):
             continue
+        audit = repair.get('dispatch_audit')
+        if type(audit) is not list or any(type(entry) is not dict for entry in audit):
+            continue
         try:
             direct_reassignment.verified_repair_result(task, claim, repair)
         except LLMToolError:
