@@ -349,20 +349,21 @@ def _formal_reviewer_order():
     return repair_policy.formal_reviewer_order()
 
 
-def _mapped_reviewer(task, family, *, store=None):
+def _mapped_reviewer(task, families, *, store=None):
     """#1019, #3572: the eligible Reviewer policy.json maps to this Developer route.
 
-    None when the route has no mapping or its Reviewer is same-family
-    or not allowed (or quota-blocked); the caller then makes its normal
-    implicit selection. agy-reviewer is explicit-only, so a mapping never
-    selects it.
+    None when the route has no mapping or its Reviewer shares a family with
+    any writer of the head (#3678: ``families`` is the HF-1a writer family
+    set) or is not allowed (or quota-blocked); the caller then makes its
+    normal implicit selection. agy-reviewer is explicit-only, so a mapping
+    never selects it.
     """
     developer = task.get('developer')
     # A stored record may still carry a retired worker id (#1502 WP-E).
     route = worker_dispatch.stored_worker_id(developer.get('provider_profile'))
     reviewer_key = repair_policy.formal_reviewer_by_author_route().get(route)
     if (reviewer_key is None or reviewer_key == 'agy-reviewer' or
-            _reviewer_family(reviewer_key) == family or
+            _reviewer_family(reviewer_key) in families or
             not _policy(task, reviewer_key).allowed or
             (store is not None and worker_availability.fresh_quota_fail(store, reviewer_key))):
         return None
@@ -370,20 +371,25 @@ def _mapped_reviewer(task, family, *, store=None):
 
 
 def _select_reviewer(task, requested=None, *, store=None):
-    """Choose the implicit or explicit Reviewer and enforce family separation."""
-    developer = task.get('developer') if type(task) is dict else None
-    family = task_completion._reviewer_author_family(developer)
-    if family is None:
+    """Choose the implicit or explicit Reviewer and enforce family separation.
+
+    #3678 HF-1b: separation is from every family that wrote the reviewed head
+    (the HF-1a set: the root author plus each verified handoff successor). For
+    a Task with no handoff that set is the root author's family alone.
+    """
+    families = task_completion._head_writer_families(
+        task if type(task) is dict else None, store)
+    if families is None:
         _refuse('REVIEWER_FAMILY_UNSUPPORTED')
     if requested is None:
         order = _formal_reviewer_order()
-        mapped = _mapped_reviewer(task, family, store=store)
+        mapped = _mapped_reviewer(task, families, store=store)
         if mapped == 'codex-reviewer':
             return mapped
         if mapped is not None:
             # #3572: for non-Claude routes, an eligible codex-reviewer takes
             # precedence over a mapped claude-reviewer unless order excludes it.
-            if (family != 'codex' and
+            if ('codex' not in families and
                     (order is None or 'codex-reviewer' in order) and
                     _policy(task, 'codex-reviewer').allowed and
                     not (store is not None and
@@ -402,7 +408,7 @@ def _select_reviewer(task, requested=None, *, store=None):
         # so an eligible codex-reviewer short-circuits without extra policy calls.
         candidates = [
             key for key in effective_order
-            if key != 'agy-reviewer' and _reviewer_family(key) != family]
+            if key != 'agy-reviewer' and _reviewer_family(key) not in families]
         if 'codex-reviewer' in candidates:
             candidates = ['codex-reviewer'] + [
                 key for key in candidates if key != 'codex-reviewer']
@@ -420,8 +426,8 @@ def _select_reviewer(task, requested=None, *, store=None):
     reviewer_key = requested
     if reviewer_key not in _FORMAL_REVIEWERS:
         _refuse('REVIEWER_INVALID')
-    reviewer_family = _reviewer_family(reviewer_key)
-    if reviewer_family == family:
+    from . import reviewer_families
+    if not reviewer_families.reviewer_allowed_for_families(families, reviewer_key):
         _refuse('REVIEWER_SAME_FAMILY')
     policy = _policy(task, reviewer_key)
     if not policy.allowed:
