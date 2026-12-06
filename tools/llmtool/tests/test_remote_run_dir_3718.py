@@ -274,6 +274,30 @@ class HostProgramTests(unittest.TestCase):
         self.assertEqual(sorted(entry['content'] for entry in reply['entries']),
                          [b'1234', b'12345678'])
 
+    def test_collect_with_invalid_arguments_still_removes_a_prepared_directory(self):
+        cases = (
+            dict(max_file_bytes=-1),
+            dict(max_total_bytes='10'),
+            dict(max_entries=True),
+            dict(sha=self.sha_two + ';true'),
+            dict(repo_path='relative/repo'),
+        )
+        for change in cases:
+            with self.subTest(change=change):
+                self.host = LocalHost()
+                directory = self.prepared()
+                arguments = dict(user=USER, host=HOST, repo_path=str(self.repo),
+                                 directory=str(directory), sha=self.sha_two,
+                                 max_file_bytes=4096, max_total_bytes=65536,
+                                 max_entries=100, timeout=120, base=str(self.base),
+                                 transport=self.host)
+                arguments.update(change)
+                reply = rrd.collect(**arguments)
+                self.assertEqual(reply, {'ok': False, 'code': 'ARGUMENT_INVALID',
+                                         'removal': 'REMOVED'})
+                self.assertFalse(os.path.lexists(directory))
+                self.assertEqual(self.host.ops(), ['prepare', 'remove'])
+
     def test_collect_of_a_missing_directory_has_its_own_code(self):
         directory = self.prepared()
         self.assertEqual(self.remove(str(directory)), {'ok': True, 'state': 'REMOVED'})
@@ -428,13 +452,34 @@ class MacSideTests(unittest.TestCase):
     def test_malformed_answers_have_their_own_code(self):
         answers = (b'not json', b'[]', b'{"ok":"yes"}', b'{"ok":false,"code":"INVENTED"}',
                    b'{"ok":true,"state":"MAYBE"}', b'\xff\xfe',
-                   b'{"ok":false,"code":"REMOVE_FAILED","extra":1}')
+                   b'{"ok":false,"code":"REMOVE_FAILED","extra":1}',
+                   b'{"ok":false,"code":[]}', b'{"ok":false,"code":{}}',
+                   b'{"ok":false,"code":1}', b'{"ok":true,"state":[]}',
+                   b'{"ok":true,"state":{"a":1}}')
         for answer in answers:
             with self.subTest(answer=answer):
                 host = Scripted(lambda words, answer=answer: (0, answer))
                 self.assertEqual(rrd.remove(user=USER, host=HOST, directory=self.directory,
                                             timeout=30, transport=host),
                                  {'ok': False, 'code': 'ANSWER_MALFORMED'})
+
+    def test_collect_with_invalid_bounds_attempts_removal_of_a_valid_directory(self):
+        host = Scripted(lambda words: (0, b'{"ok":true,"state":"REMOVED"}'))
+        result = rrd.collect(user=USER, host=HOST, repo_path='/srv/repo',
+                             directory=self.directory, sha=self.sha, max_file_bytes=-1,
+                             max_total_bytes=10, max_entries=2, timeout=30, transport=host)
+        self.assertEqual(result, {'ok': False, 'code': 'ARGUMENT_INVALID',
+                                  'removal': 'REMOVED'})
+        self.assertEqual(host.ops(), ['remove'])
+        self.assertEqual(_words(host.calls[0][0]), ['remove', '30', '/tmp', self.directory])
+        # Without a usable time limit no call is made at all.
+        never = Scripted(lambda words: AssertionError('called'))
+        self.assertEqual(
+            rrd.collect(user=USER, host=HOST, repo_path='/srv/repo', directory=self.directory,
+                        sha=self.sha, max_file_bytes=1, max_total_bytes=1, max_entries=1,
+                        timeout=0, transport=never),
+            {'ok': False, 'code': 'ARGUMENT_INVALID', 'removal': None})
+        self.assertEqual(never.calls, [])
 
     def test_prepare_answer_naming_another_directory_is_malformed(self):
         def reply(words):
@@ -477,6 +522,9 @@ class MacSideTests(unittest.TestCase):
             [{'path': 'a', 'status': 'added', 'kind': 'symlink', 'content_b64': content}],
             [{'path': 'a', 'status': 'added', 'kind': 'fifo'},
              {'path': 'a', 'status': 'added', 'kind': 'fifo'}],
+            [{'path': 'a', 'status': [], 'kind': 'fifo'}],
+            [{'path': 'a', 'status': 'added', 'kind': {}}],
+            [{'path': 'a', 'status': {'x': 1}, 'kind': ['file']}],
         )
         for entries in bad:
             with self.subTest(entries=entries):

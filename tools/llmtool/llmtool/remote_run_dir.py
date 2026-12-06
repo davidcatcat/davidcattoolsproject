@@ -499,7 +499,8 @@ def _call(target, words, timeout, limit, transport):
     if type(value) is not dict or type(value.get('ok')) is not bool:
         raise _Refused(ANSWER_MALFORMED)
     if not value['ok']:
-        if set(value) != {'ok', 'code'} or value['code'] not in HOST_CODES:
+        code = value.get('code')
+        if set(value) != {'ok', 'code'} or type(code) is not str or code not in HOST_CODES:
             raise _Refused(ANSWER_MALFORMED)
         raise _Refused(value['code'])
     return value
@@ -511,7 +512,9 @@ def _remove_state(target, base, directory, timeout, transport):
                       timeout, _SMALL_ANSWER_LIMIT, transport)
     except _Refused as exc:
         return {'ok': False, 'code': exc.code}
-    if set(value) != {'ok', 'state'} or value['state'] not in ('REMOVED', 'ALREADY_GONE'):
+    state = value.get('state')
+    if (set(value) != {'ok', 'state'} or type(state) is not str or
+            state not in ('REMOVED', 'ALREADY_GONE')):
         return {'ok': False, 'code': ANSWER_MALFORMED}
     return {'ok': True, 'state': value['state']}
 
@@ -558,8 +561,9 @@ def _parse_entries(value, max_file_bytes, max_total_bytes, max_entries):
         if type(item) is not dict:
             raise _Refused(ANSWER_MALFORMED)
         path, status, kind = item.get('path'), item.get('status'), item.get('kind')
-        if (not _relative_ok(path) or path in seen or status not in STATUSES or
-                kind not in KINDS or (status == 'removed' and kind not in _REMOVED_KINDS)):
+        if (not _relative_ok(path) or path in seen or
+                type(status) is not str or status not in STATUSES or
+                type(kind) is not str or kind not in KINDS or (status == 'removed' and kind not in _REMOVED_KINDS)):
             raise _Refused(ANSWER_MALFORMED)
         seen.add(path)
         entry = {'path': path, 'status': status, 'kind': kind}
@@ -592,16 +596,19 @@ def collect(*, user, host, repo_path, directory, sha, max_file_bytes, max_total_
     (relative, '/'-separated), ``status`` (added, changed, removed) and
     ``kind``. An added or changed regular file also has ``size``,
     ``executable`` and ``content`` (bytes). Links, empty directories and
-    special files are reported by kind only. Any failure attempts removal.
+    special files are reported by kind only. Any failure attempts removal
+    whenever the target, base, directory and time limit allow a remove call.
     """
     target = _target(user, host)
-    if (target is None or not _absolute(base) or not _absolute(repo_path) or
-            type(sha) is not str or _SHA.fullmatch(sha) is None or
-            not _count(max_file_bytes) or not _count(max_total_bytes) or
-            not _count(max_entries) or not _count(timeout, 1)):
+    if target is None or not _absolute(base) or not _count(timeout, 1):
         return {'ok': False, 'code': ARGUMENT_INVALID, 'removal': None}
     if not _directory_ok(base, directory):
         return {'ok': False, 'code': DIRECTORY_REFUSED, 'removal': None}
+    if (not _absolute(repo_path) or type(sha) is not str or _SHA.fullmatch(sha) is None or
+            not _count(max_file_bytes) or not _count(max_total_bytes) or
+            not _count(max_entries)):
+        return {'ok': False, 'code': ARGUMENT_INVALID,
+                'removal': _removal(target, base, directory, timeout, transport)}
     limit = (_SMALL_ANSWER_LIMIT + max_entries * _ENTRY_ANSWER_BYTES +
              4 * (max_total_bytes // 3 + max_entries + 1))
     try:
