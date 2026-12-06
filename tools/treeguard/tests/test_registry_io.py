@@ -411,6 +411,63 @@ class RegistryIOTests(unittest.TestCase):
         self.assertTrue(read_swapped)
         self.assertEqual(loaded, payload)
 
+    def test_write_and_read_refuse_symlink_in_parent_component(self):
+        real_parent = self.base / "real_parent"
+        real_parent.mkdir(mode=0o700)
+        real_registry = real_parent / "registry"
+        real_registry.mkdir(mode=0o700)
+        existing_record = real_registry / "entry.json"
+        existing_record.write_text(json.dumps({"schema_version": 1, "record_id": "real"}), encoding="utf-8")
+        os.chmod(existing_record, 0o600)
+
+        os.symlink(real_parent, self.base / "treeguard")
+
+        self.assertReason(
+            "REGISTRY_DIR_SYMLINK",
+            write_record,
+            self.registry_dir,
+            "new.json",
+            {"schema_version": 1, "record_id": "new"},
+        )
+        self.assertFalse((real_registry / "new.json").exists())
+
+        self.assertReason(
+            "REGISTRY_DIR_SYMLINK",
+            read_record,
+            self.registry_dir,
+            "entry.json",
+            expected_schema_version=1,
+            allowed_fields={"record_id"},
+        )
+
+    def test_write_and_read_refuse_symlink_registry_dir(self):
+        (self.base / "treeguard").mkdir(mode=0o700)
+        real_registry = self.base / "real_registry"
+        real_registry.mkdir(mode=0o700)
+        existing_record = real_registry / "entry.json"
+        existing_record.write_text(json.dumps({"schema_version": 1, "record_id": "real"}), encoding="utf-8")
+        os.chmod(existing_record, 0o600)
+
+        os.symlink(real_registry, self.registry_dir)
+
+        self.assertReason(
+            "REGISTRY_DIR_SYMLINK",
+            write_record,
+            self.registry_dir,
+            "new.json",
+            {"schema_version": 1, "record_id": "new"},
+        )
+        self.assertFalse((real_registry / "new.json").exists())
+
+        self.assertReason(
+            "REGISTRY_DIR_SYMLINK",
+            read_record,
+            self.registry_dir,
+            "entry.json",
+            expected_schema_version=1,
+            allowed_fields={"record_id"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -97,6 +97,64 @@ def _open_validated_dir_fd(
     return fd
 
 
+def _open_validated_registry_dir_fd(
+    dir_path: Path,
+    *,
+    base_dir: Path | None = None,
+) -> int:
+    if base_dir is not None:
+        try:
+            rel = dir_path.relative_to(base_dir)
+        except ValueError as exc:
+            raise RegistryIOError(
+                "REGISTRY_PATH_OUTSIDE_BASE",
+                f"registry path {dir_path} is outside base {base_dir}",
+            ) from exc
+
+        cur_fd = _open_validated_dir_fd(base_dir, check_owner_and_mode=False, is_base=True)
+        try:
+            if not rel.parts:
+                _check_dir_stat(os.fstat(cur_fd), dir_path, check_owner_and_mode=True)
+                return cur_fd
+
+            cur_path = base_dir
+            for part in rel.parts:
+                cur_path = cur_path / part
+                next_fd = _open_validated_dir_fd(
+                    cur_path,
+                    check_owner_and_mode=True,
+                    dir_fd=cur_fd,
+                )
+                prev_fd = cur_fd
+                cur_fd = next_fd
+                os.close(prev_fd)
+            return cur_fd
+        except Exception:
+            os.close(cur_fd)
+            raise
+
+    parts = dir_path.parts
+    anchor = Path(parts[0])
+    cur_fd = _open_validated_dir_fd(anchor, check_owner_and_mode=(len(parts) == 1))
+    try:
+        cur_path = anchor
+        last_index = len(parts) - 1
+        for idx, part in enumerate(parts[1:], start=1):
+            cur_path = cur_path / part
+            next_fd = _open_validated_dir_fd(
+                cur_path,
+                check_owner_and_mode=(idx == last_index),
+                dir_fd=cur_fd,
+            )
+            prev_fd = cur_fd
+            cur_fd = next_fd
+            os.close(prev_fd)
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
 def _ensure_dir_fd(path: Path, *, dir_fd: int | None = None) -> int:
     target: str | Path = path.name if dir_fd is not None else path
     created = False
@@ -187,13 +245,16 @@ def write_record(
     registry_dir: str | os.PathLike[str],
     name: str,
     record: dict[str, Any],
+    *,
+    base_dir: str | os.PathLike[str] | None = None,
 ) -> Path:
     """Atomically write ``record`` as JSON with mode 0600 into ``registry_dir``."""
     safe_name = _validate_filename(name)
     dir_path = Path(os.path.abspath(os.fspath(registry_dir)))
+    base_abs = Path(os.path.abspath(os.fspath(base_dir))) if base_dir is not None else None
     target_path = dir_path / safe_name
 
-    dir_fd = _open_validated_dir_fd(dir_path, check_owner_and_mode=True)
+    dir_fd = _open_validated_registry_dir_fd(dir_path, base_dir=base_abs)
     try:
         if not isinstance(record, dict):
             raise RegistryIOError("REGISTRY_RECORD_NOT_OBJECT", "record must be a JSON object")
@@ -280,13 +341,15 @@ def read_record(
     *,
     expected_schema_version: Any,
     allowed_fields: Iterable[str],
+    base_dir: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Read and validate one JSON object record without following symbolic links."""
     safe_name = _validate_filename(name)
     dir_path = Path(os.path.abspath(os.fspath(registry_dir)))
+    base_abs = Path(os.path.abspath(os.fspath(base_dir))) if base_dir is not None else None
     target_path = dir_path / safe_name
 
-    dir_fd = _open_validated_dir_fd(dir_path, check_owner_and_mode=True)
+    dir_fd = _open_validated_registry_dir_fd(dir_path, base_dir=base_abs)
     try:
         try:
             pre_st = os.stat(safe_name, dir_fd=dir_fd, follow_symlinks=False)
