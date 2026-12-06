@@ -6039,14 +6039,19 @@ def _admission_test_module_stem(profile, path):
 # #3662: a pinned set that could not be computed completely.  Advance stops
 # with this fixed code and neither runs a partial list nor dispatches review.
 PINNED_TESTS_INCOMPLETE = pinned_tests.INCOMPLETE
+# The whole pinned search for one head.  It reads local Git objects only, so
+# the bound exists to end a hung process, not to judge a busy machine.  Measured
+# on this repository (862 test modules, load 7): about 6 s after the batch read;
+# the 15 s read-scope bound it used before was reached on every such Task.
+PINNED_SEARCH_MAX_SECONDS = 300.0
 
 
 def _pinned_test_modules_for_repo(root, base, head, *, profile=_PROFILE_UNSET):
     """Return (pinned test module stems, None) or (None, PINNED_TESTS_INCOMPLETE).
 
     The reader is the local repository at root.  It reads the changed paths and
-    both revisions with read-only git commands under the same deadline as the
-    read-scope reference search.  A named revision whose commit is unavailable,
+    both revisions with read-only git commands under one deadline
+    (PINNED_SEARCH_MAX_SECONDS).  A named revision whose commit is unavailable,
     a production module that cannot be parsed or an unfinished search is
     incomplete, never a shortened list.  No comparison is possible when the
     base is absent or equals the head, or when root names no repository content:
@@ -6064,7 +6069,7 @@ def _pinned_test_modules_for_repo(root, base, head, *, profile=_PROFILE_UNSET):
     resolved = _admission_test_profile(profile)
     if resolved is None:
         return None, PINNED_TESTS_INCOMPLETE
-    deadline = time.monotonic() + read_scope_advice.PRECISE_SEARCH_MAX_SECONDS
+    deadline = time.monotonic() + PINNED_SEARCH_MAX_SECONDS
 
     def commit_present(revision):
         remaining = deadline - time.monotonic()
@@ -6110,7 +6115,56 @@ def _pinned_test_modules_for_repo(root, base, head, *, profile=_PROFILE_UNSET):
         return [path for path in raw.decode('utf-8', 'surrogateescape').split('\0')
                 if path]
 
+    head_tests = {}
+    batch = {'tried': False}
+
+    def load_head_tests():
+        # One git process reads every test file of the head.  One process per
+        # file took longer than the whole deadline on a large repository, so
+        # every Task that changed a production definition stopped here.  Any
+        # doubt about the batch answer leaves the per-file read in charge.
+        batch['tried'] = True
+        paths = [path for path in list_files(head)
+                 if '\n' not in path and is_test_path(path)]
+        remaining = deadline - time.monotonic()
+        if not paths or remaining <= 0:
+            return
+        request = ''.join(f'{head}:{path}\n' for path in paths)
+        result = subprocess.run(
+            ['git', '-C', root, '--no-replace-objects', 'cat-file', '--batch'],
+            input=request.encode('utf-8', 'surrogateescape'),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+            timeout=remaining)
+        data = getattr(result, 'stdout', None)
+        if getattr(result, 'returncode', 1) != 0 or type(data) is not bytes:
+            return
+        loaded, position = {}, 0
+        for path in paths:
+            end = data.find(b'\n', position)
+            if end < 0:
+                return
+            header = data[position:end].split(b' ')
+            if len(header) != 3 or header[1] != b'blob' or not header[2].isdigit():
+                return
+            start, size = end + 1, int(header[2])
+            if data[start + size:start + size + 1] != b'\n':
+                return
+            loaded[path] = data[start:start + size]
+            position = start + size + 1
+        if position == len(data):
+            head_tests.update(loaded)
+
     def read(revision, path):
+        if revision == head and not batch['tried'] and is_test_path(path):
+            try:
+                load_head_tests()
+            except Exception:
+                pass
+        if revision == head and path in head_tests:
+            try:
+                return head_tests[path].decode('utf-8')
+            except UnicodeDecodeError:
+                raise OSError('source is not UTF-8') from None
         spec = f'{revision}:{path}'
         try:
             raw = run(['--no-replace-objects', 'show', spec])

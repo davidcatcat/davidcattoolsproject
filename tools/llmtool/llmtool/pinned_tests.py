@@ -6,12 +6,14 @@ function, method, class or module-level value definitions differ, and returns
 the test modules at the result head that reference a differing name.
 
 A result is complete or explicitly incomplete.  A production module that
-cannot be parsed, a test module that cannot be read or parsed, a reader error
-or a search that reaches its deadline returns ``INCOMPLETE``; no partial list is
-ever presented as complete.
+cannot be parsed, a test module that cannot be read, a test module that holds a
+changed name in its text and cannot be parsed, a reader error or a search that
+reaches its deadline returns ``INCOMPLETE``; no partial list is ever presented
+as complete.
 """
 
 import ast
+import re
 import time
 
 from .read_scope_advice import PRECISE_SEARCH_MAX_SECONDS
@@ -123,6 +125,27 @@ def _references(source):
     return names
 
 
+def _name_finder(names):
+    """Return a function telling whether a text can hold one of ``names``.
+
+    A reference to a name is an identifier or an import of that name, and both
+    spell the name out in the text as a whole word.  Parsing every test module
+    of a large repository took longer than the whole search deadline, so a
+    module whose text holds no changed name as a whole word is left unparsed:
+    it cannot pin one.  The shortcut is taken for plain ASCII text only, where
+    the written identifier and the parsed one are the same characters; any
+    other text is always parsed.
+    """
+    pattern = re.compile(
+        r'(?<![A-Za-z0-9_])(?:' + '|'.join(sorted(map(re.escape, names))) +
+        r')(?![A-Za-z0-9_])')
+
+    def can_name(source):
+        return not source.isascii() or pattern.search(source) is not None
+
+    return can_name
+
+
 def _read_source(read, revision, path):
     """Read one path at one revision; None when absent; raise on any doubt."""
     try:
@@ -228,6 +251,7 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
         if files is None:
             raise _Incomplete()
         found = set()
+        can_name = _name_finder(changed_names)
         for path in files:
             if type(path) is not str:
                 raise _Incomplete()
@@ -241,6 +265,8 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
             source = _read_source(read, head, path)
             if source is None:
                 raise _Incomplete()
+            if not can_name(source):
+                continue
             if _references(source) & changed_names:
                 found.add(module)
         # Parsing the last test module may have reached the deadline.
