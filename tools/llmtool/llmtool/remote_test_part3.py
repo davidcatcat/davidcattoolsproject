@@ -139,29 +139,56 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
 
     if transport is None:
         transport = _ssh_transport
-    try:
-        result = transport(argv, _REMOTE_SCRIPT, timeout)
-    except subprocess.TimeoutExpired:
-        return finish('TIMEOUT', 'SSH_TIMEOUT')
-    except (OSError, ConnectionError):
-        return finish('UNAVAILABLE', 'SSH_UNAVAILABLE')
-    stdout = result.stdout if type(result.stdout) is bytes else str(result.stdout).encode()
-    if result.returncode != 0 and not stdout:
-        code = {75: 'REMOTE_BUSY', 76: 'REMOTE_LOCK_UNSAFE'}.get(result.returncode, 'SSH_FAILED')
-        return finish('UNAVAILABLE', code)
-    parsed = _validate_remote_receipt(stdout, sha=sha, modules=selected)
-    if parsed is None:
-        return finish('UNKNOWN', 'RECEIPT_INVALID')
-    # #2119 WP-1: keep the incident receipt shape unchanged (design section 5.2).
-    parsed.pop('module_results', None)
-    screened = _screen_incident_receipt(parsed)
-    if screened is None:
-        return finish('UNKNOWN', INCIDENT_RECEIPT_SENSITIVE)
-    receipt = dict(screened, incident_id=incident_id, command_digest=command_digest)
-    if not incident_store.receipt_consistent(receipt):
-        return finish('UNKNOWN', INCIDENT_RECEIPT_INCONSISTENT)
-    receipt['receipt_digest'] = incident_store.remote_test_digest(receipt)
-    return finish(parsed['result'], None, receipt)
+    from . import ec2_test_line
+    with ec2_test_line.enter_ec2_test_line(task_id=incident_id, head=sha):
+        try:
+            fresh_record = incident_store.get(incident_id, root)
+        except LLMToolError as exc:
+            missing = getattr(exc, 'incident_code', None) == incident_store.INCIDENT_RECORD_UNAVAILABLE
+            return _incident_denied(INCIDENT_UNKNOWN if missing else INCIDENT_UNREADABLE,
+                                    incident_id)
+        if fresh_record['outcome'] != incident_store.OPEN:
+            return _incident_denied(INCIDENT_NOT_OPEN, incident_id)
+        if sha not in incident_store.admitted_shas(fresh_record):
+            return _incident_denied(INCIDENT_SHA_NOT_RECORDED, incident_id)
+        if not set(selected) <= incident_store.failing_modules(fresh_record):
+            return _incident_denied(INCIDENT_MODULE_NOT_FAILING, incident_id)
+        for entry in reversed(fresh_record.get(incident_store.REMOTE_TESTS, [])):
+            if (type(entry) is dict and entry.get('sha') == sha and
+                    entry.get('modules') == list(selected) and
+                    type(entry.get('receipt')) is dict and
+                    entry['receipt'].get('command_digest') == command_digest and
+                    (entry.get('result') == 'SHA_MISMATCH' or
+                     (entry.get('result') == 'PASS' and
+                      pass_receipt_covers(entry['receipt'], selected)))):
+                return dict(entry, incident_id=incident_id, persisted=True,
+                            record_sha256=fresh_record['record_sha256'])
+        try:
+            result = ec2_test_line.run_with_busy_retry(
+                lambda: transport(argv, _REMOTE_SCRIPT, timeout),
+                busy_budget_seconds=total_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return finish('TIMEOUT', 'SSH_TIMEOUT')
+        except (OSError, ConnectionError):
+            return finish('UNAVAILABLE', 'SSH_UNAVAILABLE')
+        stdout = result.stdout if type(result.stdout) is bytes else str(result.stdout).encode()
+        if result.returncode != 0 and not stdout:
+            code = {75: 'REMOTE_BUSY', 76: 'REMOTE_LOCK_UNSAFE'}.get(result.returncode, 'SSH_FAILED')
+            return finish('UNAVAILABLE', code)
+        parsed = _validate_remote_receipt(stdout, sha=sha, modules=selected)
+        if parsed is None:
+            return finish('UNKNOWN', 'RECEIPT_INVALID')
+        # #2119 WP-1: keep the incident receipt shape unchanged (design section 5.2).
+        parsed.pop('module_results', None)
+        screened = _screen_incident_receipt(parsed)
+        if screened is None:
+            return finish('UNKNOWN', INCIDENT_RECEIPT_SENSITIVE)
+        receipt = dict(screened, incident_id=incident_id, command_digest=command_digest)
+        if not incident_store.receipt_consistent(receipt):
+            return finish('UNKNOWN', INCIDENT_RECEIPT_INCONSISTENT)
+        receipt['receipt_digest'] = incident_store.remote_test_digest(receipt)
+        return finish(parsed['result'], None, receipt)
 
 
 def _new_nonce():

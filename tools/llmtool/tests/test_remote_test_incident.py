@@ -201,12 +201,15 @@ class IncidentRemoteTestTests(unittest.TestCase):
             ({'stdout': self.receipt(sha=OUTSIDE)}, 'UNKNOWN', 'RECEIPT_INVALID'),
             ({'stdout': self.receipt(modules=('test_beta',))}, 'UNKNOWN', 'RECEIPT_INVALID'),
         )
-        for options, result_name, code in cases:
-            with self.subTest(code=code, options=sorted(options)):
-                result = self.run_it(transport=self.transport(**options))
-                self.assertEqual((result['result'], result['code']), (result_name, code))
-                self.assertIsNone(result['receipt'])
-                self.assertTrue(result['persisted'])
+        # #3657: allow the EC2 waiting line without waiting the full busy budget.
+        with patch('llmtool.ec2_test_line.run_with_busy_retry',
+                   side_effect=lambda call, **kw: call()):
+            for options, result_name, code in cases:
+                with self.subTest(code=code, options=sorted(options)):
+                    result = self.run_it(transport=self.transport(**options))
+                    self.assertEqual((result['result'], result['code']), (result_name, code))
+                    self.assertIsNone(result['receipt'])
+                    self.assertTrue(result['persisted'])
         self.assertEqual(len(self.stored()[incident_store.REMOTE_TESTS]), len(cases))
 
     def test_failure_excerpt_goes_through_the_output_screen(self):
