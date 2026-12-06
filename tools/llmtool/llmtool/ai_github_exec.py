@@ -65,13 +65,15 @@ def verified_ai_env(base_env=None, home=None, runner=None):
             shell=False,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        raise AiIdentityError("AI_GH_LOGIN_TIMEOUT") from None
     except (OSError, subprocess.SubprocessError):
-        raise AiIdentityError("AI_GH_LOGIN_MISMATCH") from None
+        raise AiIdentityError("AI_GH_LOGIN_CHECK_FAILED") from None
     except Exception:
-        raise AiIdentityError("AI_GH_LOGIN_MISMATCH") from None
+        raise AiIdentityError("AI_GH_LOGIN_CHECK_FAILED") from None
 
     if getattr(result, "returncode", 1) != 0:
-        raise AiIdentityError("AI_GH_LOGIN_MISMATCH")
+        raise AiIdentityError("AI_GH_LOGIN_CHECK_FAILED")
 
     try:
         stdout = getattr(result, "stdout", b"")
@@ -80,9 +82,9 @@ def verified_ai_env(base_env=None, home=None, runner=None):
         elif isinstance(stdout, str):
             login = stdout.rstrip("\r\n")
         else:
-            raise AiIdentityError("AI_GH_LOGIN_MISMATCH")
+            raise AiIdentityError("AI_GH_LOGIN_CHECK_FAILED")
     except (AttributeError, UnicodeDecodeError):
-        raise AiIdentityError("AI_GH_LOGIN_MISMATCH") from None
+        raise AiIdentityError("AI_GH_LOGIN_CHECK_FAILED") from None
 
     if login != ai_login():
         raise AiIdentityError("AI_GH_LOGIN_MISMATCH")

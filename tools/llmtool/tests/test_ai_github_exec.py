@@ -129,26 +129,122 @@ class AiGithubExecTests(unittest.TestCase):
         self.assertEqual(seen["launch"][2]["GH_CONFIG_DIR"],
                          os.path.join(self.home, ".config", "gh-ai"))
 
-    def test_login_failures_share_stable_refusal_without_leaking_output(self):
+    def test_login_failures_have_distinct_fixed_reason_words_without_leaking_output(self):
         cases = (
-            lambda argv, **kwargs: subprocess.CompletedProcess(
-                argv, 1, b"secret-account", b"private diagnostic"
+            (
+                "cannot start",
+                "AI_GH_LOGIN_CHECK_FAILED",
+                lambda argv, **kwargs: (_ for _ in ()).throw(
+                    OSError("secret environment")
+                ),
             ),
-            lambda argv, **kwargs: subprocess.CompletedProcess(
-                argv, 0, b"owner-login\n", b"private diagnostic"
+            (
+                "failure status",
+                "AI_GH_LOGIN_CHECK_FAILED",
+                lambda argv, **kwargs: subprocess.CompletedProcess(
+                    argv, 1, b"secret-account", b"private diagnostic"
+                ),
             ),
-            lambda argv, **kwargs: (_ for _ in ()).throw(
-                subprocess.TimeoutExpired(argv, 30, output=b"secret-account")
+            (
+                "unreadable answer",
+                "AI_GH_LOGIN_CHECK_FAILED",
+                lambda argv, **kwargs: subprocess.CompletedProcess(
+                    argv, 0, b"\xff", b"private diagnostic"
+                ),
             ),
-            lambda argv, **kwargs: (_ for _ in ()).throw(OSError("secret environment")),
+            (
+                "time limit",
+                "AI_GH_LOGIN_TIMEOUT",
+                lambda argv, **kwargs: (_ for _ in ()).throw(
+                    subprocess.TimeoutExpired(argv, 30, output=b"secret-account")
+                ),
+            ),
+            (
+                "different login",
+                "AI_GH_LOGIN_MISMATCH",
+                lambda argv, **kwargs: subprocess.CompletedProcess(
+                    argv, 0, b"owner-login\n", b"private diagnostic"
+                ),
+            ),
+            (
+                "empty answer is a different login",
+                "AI_GH_LOGIN_MISMATCH",
+                lambda argv, **kwargs: subprocess.CompletedProcess(
+                    argv, 0, b"", b"private diagnostic"
+                ),
+            ),
         )
-        for runner in cases:
-            with self.subTest(runner=runner):
-                code, stderr = self.invoke(["--", "git", "status"], runner)
-                self.assertEqual(code, 2)
-                self.assertEqual(stderr, "AI_GH_LOGIN_MISMATCH\n")
+        words = {code for _, code, _ in cases}
+        self.assertEqual(len(words), 3)
+        for label, code, runner in cases:
+            with self.subTest(case=label):
+                exit_code, stderr = self.invoke(["--", "git", "status"], runner)
+                self.assertEqual(exit_code, 2)
+                self.assertEqual(stderr, code + "\n")
                 self.assertNotIn("secret", stderr)
                 self.assertNotIn("owner-login", stderr)
+                self.assertNotIn("private diagnostic", stderr)
+
+    def test_each_refused_login_check_leaves_no_cache_and_next_success_verifies(self):
+        failures = (
+            (
+                "time limit",
+                "AI_GH_LOGIN_TIMEOUT",
+                lambda argv, **kwargs: (_ for _ in ()).throw(
+                    subprocess.TimeoutExpired(argv, 30)
+                ),
+            ),
+            (
+                "cannot start",
+                "AI_GH_LOGIN_CHECK_FAILED",
+                lambda argv, **kwargs: (_ for _ in ()).throw(
+                    OSError("unavailable")
+                ),
+            ),
+            (
+                "failure status",
+                "AI_GH_LOGIN_CHECK_FAILED",
+                lambda argv, **kwargs: subprocess.CompletedProcess(
+                    argv, 1, b"", b""
+                ),
+            ),
+            (
+                "unreadable answer",
+                "AI_GH_LOGIN_CHECK_FAILED",
+                lambda argv, **kwargs: subprocess.CompletedProcess(
+                    argv, 0, b"\xff", b""
+                ),
+            ),
+        )
+        for label, code, failing_runner in failures:
+            with self.subTest(case=label):
+                clear_verified_ai_env_cache()
+                with self.assertRaises(AiIdentityError) as caught:
+                    verified_ai_env(
+                        base_env=self.base_env,
+                        home=self.home,
+                        runner=failing_runner,
+                    )
+                self.assertEqual(caught.exception.code, code)
+
+                calls = []
+
+                def success_runner(argv, **kwargs):
+                    calls.append(argv)
+                    return subprocess.CompletedProcess(
+                        argv, 0, f"{ai_login()}\n".encode("utf-8"), b""
+                    )
+
+                env = verified_ai_env(
+                    base_env=self.base_env,
+                    home=self.home,
+                    runner=success_runner,
+                )
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(
+                    env["GH_CONFIG_DIR"],
+                    os.path.join(self.home, ".config", "gh-ai"),
+                )
 
     def test_ai_identity_error_code(self):
         err = AiIdentityError("CUSTOM_CODE")
@@ -177,7 +273,7 @@ class AiGithubExecTests(unittest.TestCase):
                     home=temp_dir,
                     runner=failing_runner,
                 )
-            self.assertEqual(caught.exception.code, "AI_GH_LOGIN_MISMATCH")
+            self.assertEqual(caught.exception.code, "AI_GH_LOGIN_CHECK_FAILED")
 
             def os_error_runner(argv, **kwargs):
                 raise OSError("gh process error")
@@ -188,7 +284,7 @@ class AiGithubExecTests(unittest.TestCase):
                     home=temp_dir,
                     runner=os_error_runner,
                 )
-            self.assertEqual(caught.exception.code, "AI_GH_LOGIN_MISMATCH")
+            self.assertEqual(caught.exception.code, "AI_GH_LOGIN_CHECK_FAILED")
 
     def test_verified_ai_env_wrong_login_refuses(self):
         with tempfile.TemporaryDirectory() as temp_dir:
