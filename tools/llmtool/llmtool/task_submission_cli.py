@@ -743,6 +743,22 @@ def _attributed_paths(result):
     return result.get('changed_paths') if paths is None else paths
 
 
+# The completion packet bound of a provider PM request (`task complete`).
+PROVIDER_PM_COMPLETION_PACKET_MAX_BYTES = 16 * 1024
+
+
+def _completion_packet_limit(task):
+    """The size bound `task complete` screens the completion packet at.
+
+    As for the direct result (#2718): the 16 KiB bound limits a request sent to
+    a provider PM. A live-runtime PM gets no request; it reads the persisted
+    evidence, so only the larger store-side bound applies. The content screen
+    is the same on both paths.
+    """
+    return (ACTIVE_PM_PACKET_MAX_BYTES if _active_pm_runtime(task)
+            else PROVIDER_PM_COMPLETION_PACKET_MAX_BYTES)
+
+
 def _completion_packet(task, evidence):
     """Bounded completion summary for the original PM; never code/diff/output."""
     developer_packet = {key: value for key, value in evidence['developer'].items()
@@ -13910,7 +13926,7 @@ def run_task_complete(args, *, store=None, reviewer_adapter=None):
     # statuses and hashes needed to reason about this exact Task/Run.
     packet = _completion_packet(task, evidence)
     content = json.dumps(packet, ensure_ascii=True, sort_keys=True, separators=(',', ':'))
-    _screen_text(content, 16 * 1024)
+    _screen_text(content, _completion_packet_limit(task))
     if _active_pm_runtime(task):
         # The PM is the live runtime that recorded this Task (record-pm). There is
         # no provider profile to call, and none is resolved: persist the verified
