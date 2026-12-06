@@ -5,6 +5,8 @@ git command runs for real in the fixture repository. The stderr samples are plai
 git messages: none holds a credential-shaped string, and none may reach the result.
 """
 
+import contextlib
+import io
 import subprocess
 import unittest
 from unittest import mock
@@ -14,6 +16,10 @@ import test_task_advance
 
 CAUSES = ('NON_FAST_FORWARD', 'REMOTE_REJECTED', 'AUTHENTICATION',
           'NETWORK_OR_TIMEOUT', 'RUNNER_EXCEPTION', 'OTHER')
+# Follow-up: the closed list of reason words, carried only with REMOTE_REJECTED.
+REASONS = ('LOCK_OR_UPDATE', 'RULE_OR_PROTECTED_BRANCH', 'PUSH_PROTECTION',
+           'HOOK_DECLINED', 'REMOTE_INTERNAL_ERROR', 'OTHER_REASON')
+PASSING_REASONS = ('LOCK_OR_UPDATE', 'REMOTE_INTERNAL_ERROR')
 
 # Distinct marker text: if any of it appears in a result, stderr leaked.
 LEAK = 'LEAKMARK-stderr-body'
@@ -61,11 +67,24 @@ class PublishPushCauseTests(unittest.TestCase):
         self.assertEqual(refusal.code, 'PUBLISH_PUSH_FAILED')
         return refusal, task_advance._publish_refusal_result(None, self.TASK_ID, refusal)
 
-    def assert_cause(self, runner, cause):
+    def assert_cause(self, runner, cause, reason=None):
         refusal, result = self.refusal(runner)
         self.assertEqual(result['codes'], ['PUBLISH_PUSH_FAILED'])
         self.assertEqual(result['push_cause'], cause)
-        self.assertEqual(refusal.details, {'push_cause': cause})
+        expected = {'push_cause': cause}
+        if cause == 'REMOTE_REJECTED':
+            # Follow-up: REMOTE_REJECTED also carries one word from the reason list.
+            stated = refusal.details.get('push_reason')
+            self.assertIn(stated, REASONS)
+            if reason is not None:
+                self.assertEqual(stated, reason)
+            expected['push_reason'] = stated
+            self.assertEqual(result['push_reason'], stated)
+            self.assertIn(f'reason {stated}', result['message'])
+        else:
+            self.assertIsNone(reason)
+            self.assertNotIn('push_reason', result)
+        self.assertEqual(refusal.details, expected)
         self.assertIn(cause, result['message'])
         self.assertNotIn(LEAK, repr(result))
         self.assertNotIn(LEAK, result['message'])
@@ -236,6 +255,148 @@ class PublishPushCauseTests(unittest.TestCase):
             with self.subTest(cause=cause):
                 self.assertNotIn('git push', hint)
                 self.assertNotIn('by hand', hint)
+
+    # Follow-up: the REMOTE_REJECTED reason word. The remote text below is plain
+    # git/GitHub wording; none holds a credential-shaped string (#763 A).
+
+    def test_each_remote_reason_maps_to_its_word(self):
+        cases = (
+            ('LOCK_OR_UPDATE', " ! [remote rejected] HEAD -> feat (cannot lock ref "
+                               "'refs/heads/feat': is at 1111111 but expected 2222222)"),
+            ('LOCK_OR_UPDATE', ' ! [remote rejected] HEAD -> feat (failed to update ref)'),
+            ('LOCK_OR_UPDATE', ' ! [remote rejected] HEAD -> feat (incorrect old value provided)'),
+            ('RULE_OR_PROTECTED_BRANCH',
+             ' ! [remote rejected] HEAD -> feat (protected branch hook declined)'),
+            ('RULE_OR_PROTECTED_BRANCH',
+             'remote: error: GH006: Protected branch update failed for refs/heads/feat.\n'
+             ' ! [remote rejected] HEAD -> feat (protected branch hook declined)'),
+            ('RULE_OR_PROTECTED_BRANCH',
+             'remote: error: GH013: Repository rule violations found for refs/heads/feat.\n'
+             'remote: - Changes must be made through a pull request.\n'
+             ' ! [remote rejected] HEAD -> feat (push declined due to repository rule violations)'),
+            ('PUSH_PROTECTION',
+             'remote: error: GH013: Repository rule violations found for refs/heads/feat.\n'
+             'remote: - GITHUB PUSH PROTECTION\n'
+             'remote:   Resolve the following violations before pushing again\n'
+             ' ! [remote rejected] HEAD -> feat (push declined due to repository rule violations)'),
+            ('PUSH_PROTECTION',
+             'remote: - Push cannot contain secrets\n'
+             ' ! [remote rejected] HEAD -> feat (push declined due to repository rule violations)'),
+            ('HOOK_DECLINED', ' ! [remote rejected] HEAD -> feat (pre-receive hook declined)'),
+            ('HOOK_DECLINED', 'remote: error: hook declined to update refs/heads/feat\n'
+                              ' ! [remote rejected] HEAD -> feat (hook declined)'),
+            ('REMOTE_INTERNAL_ERROR', ' ! [remote rejected] HEAD -> feat (Internal Server Error)'),
+            ('REMOTE_INTERNAL_ERROR',
+             'error: remote unpack failed: unable to create temporary object directory\n'
+             ' ! [remote rejected] HEAD -> feat (unpacker error)'),
+            ('REMOTE_INTERNAL_ERROR', 'remote: fatal error in commit_refs\n'
+                                      ' ! [remote rejected] HEAD -> feat (failure)'),
+            ('OTHER_REASON', ' ! [remote rejected] HEAD -> feat (shallow update not allowed)'),
+            ('OTHER_REASON',
+             ' ! [remote rejected] HEAD -> feat (deletion of the current branch prohibited)'),
+        )
+        self.assertEqual({reason for reason, _ in cases}, set(REASONS))
+        for reason, text in cases:
+            with self.subTest(reason=reason, text=text):
+                self.setUp()
+                result = self.assert_cause(
+                    self.push_runner(returncode=1, stderr=_stderr(text)),
+                    'REMOTE_REJECTED', reason)
+                self.assertEqual(result['push_reason'], reason)
+
+    def test_reason_function_returns_only_listed_words(self):
+        for stderr in (b'', None, 7, b'\xff\xfe', _stderr('[remote rejected] (odd)'),
+                       _stderr('[remote rejected] (cannot lock ref)')):
+            with self.subTest(stderr=stderr):
+                value = task_advance._publish_push_reason(
+                    subprocess.CompletedProcess([], 1, b'', stderr))
+                self.assertIn(value, REASONS)
+                self.assertNotIn(LEAK, value)
+
+    def test_other_causes_carry_no_reason_word(self):
+        for cause in CAUSES:
+            if cause == 'REMOTE_REJECTED':
+                continue
+            with self.subTest(cause=cause):
+                refusal = task_advance._publish_push_refusal(
+                    'PUBLISH_PUSH_FAILED', cause, 'LOCK_OR_UPDATE')
+                self.assertEqual(refusal.details, {'push_cause': cause})
+                self.assertNotIn(', reason ', refusal.message)
+                result = task_advance._publish_refusal_result(None, self.TASK_ID, refusal)
+                self.assertNotIn('push_reason', result)
+                for word in REASONS:
+                    self.assertNotIn(word, result['message'])
+
+    def test_reason_outside_the_list_never_leaves_the_refusal(self):
+        refusal = task_advance._publish_push_refusal(
+            'PUBLISH_PUSH_FAILED', 'REMOTE_REJECTED', LEAK)
+        self.assertEqual(refusal.details,
+                         {'push_cause': 'REMOTE_REJECTED', 'push_reason': 'OTHER_REASON'})
+        self.assertNotIn(LEAK, repr(vars(refusal)))
+
+    def test_remote_text_never_reaches_refusal_result_record_or_stdout(self):
+        # Markers for each kind of stated text. The token-like text is a plain
+        # identifier-shaped word, not a credential shape (#763 A).
+        token_like = 'QZXV_OPAQUE_WORD_7731'
+        path = '/srv/remote-hooks/unusual-check.d/rule-file.txt'
+        long_message = ('zyzzyva-unusual ' * 500) + LEAK
+        text = (f'remote: {token_like} refused by {path}\n'
+                f'remote: {long_message}\n'
+                f' ! [remote rejected] HEAD -> feat ({long_message} {token_like})\n')
+
+        class RecordingStore:
+            def __init__(self):
+                self.calls = []
+
+            def __getattr__(self, name):
+                def record(*args, **kwargs):
+                    self.calls.append((name, args, kwargs))
+                return record
+
+        store = RecordingStore()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            refusal, plain = self.refusal(self.push_runner(stderr=text.encode('utf-8')))
+            result = task_advance._publish_refusal_result(store, self.TASK_ID, refusal)
+        self.assertEqual(result['push_cause'], 'REMOTE_REJECTED')
+        self.assertIn(result['push_reason'], REASONS)
+        self.assertEqual(result, plain)
+        for seen in (repr(vars(refusal)), str(refusal), repr(result), repr(store.calls),
+                     out.getvalue(), err.getvalue()):
+            for marker in (token_like, path, 'zyzzyva', LEAK):
+                self.assertNotIn(marker, seen)
+
+    def test_passing_reasons_say_run_advance_again_and_others_keep_the_hint(self):
+        self.assertEqual(set(task_advance._PUSH_REASONS), set(REASONS))
+        self.assertEqual(set(task_advance._PUSH_REASON_HINTS), set(PASSING_REASONS))
+        rules_hint = task_advance._PUSH_CAUSE_HINTS['REMOTE_REJECTED']
+        for reason in REASONS:
+            with self.subTest(reason=reason):
+                refusal = task_advance._publish_push_refusal(
+                    'PUBLISH_PUSH_FAILED', 'REMOTE_REJECTED', reason)
+                hint = task_advance._PUSH_REASON_HINTS.get(reason, rules_hint)
+                self.assertEqual(
+                    refusal.message,
+                    f'PUBLISH_PUSH_FAILED: cause REMOTE_REJECTED, reason {reason}. '
+                    f'Next step: {hint}')
+                if reason in PASSING_REASONS:
+                    self.assertNotEqual(hint, rules_hint)
+                    self.assertIn('passing condition', hint)
+                    self.assertIn('run llmtool task advance again', hint.lower())
+                    self.assertNotIn('git push', hint)
+                    self.assertNotIn('by hand', hint)
+                else:
+                    self.assertEqual(hint, rules_hint)
+                for value in (reason, refusal.message):
+                    self.assertEqual(task_submission_cli._screen_text(value, 4096), value)
+
+    def test_reason_free_remote_rejected_keeps_the_existing_message(self):
+        refusal = task_advance._publish_push_refusal('PUBLISH_PUSH_FAILED', 'REMOTE_REJECTED')
+        self.assertEqual(refusal.details, {'push_cause': 'REMOTE_REJECTED'})
+        self.assertEqual(
+            refusal.message,
+            'PUBLISH_PUSH_FAILED: cause REMOTE_REJECTED. Next step: '
+            f"{task_advance._PUSH_CAUSE_HINTS['REMOTE_REJECTED']}")
 
 
 if __name__ == '__main__':
