@@ -393,7 +393,14 @@ class RealStoreArchiveMaxTests(unittest.TestCase):
         self.store.update(task_id, developer=true_fail)
 
         # Retry 3 via run_task_retry_start must be admitted AND persist without exceeding MAX_START_FAILURES.
-        route = wired.Route()
+        class _RealStoreRoute(wired.Route):
+            def __call__(self, route_obj, request, *, gate, boundary, snapshot):
+                result = super().__call__(route_obj, request, gate=gate,
+                                          boundary=boundary, snapshot=snapshot)
+                result.session_id = '00000000-0000-4000-8000-000000000001'
+                return result
+
+        route = _RealStoreRoute()
         with patch.object(cli, '_delegate_d6_binding', return_value=(registration, snapshot)), \
                 patch.object(cli.task_completion, 'validate_task_binding', return_value=None), \
                 patch.object(cli.task_completion, 'bind_executor_task',
