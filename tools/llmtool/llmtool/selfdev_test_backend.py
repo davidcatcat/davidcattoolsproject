@@ -9,6 +9,10 @@ the user's own machine. It is accepted only when the same setting also holds
 ``"local_risk_acknowledged": true``; ``local`` without it, the acknowledgement
 with any other value, or the acknowledgement next to any other backend is the
 existing invalid-setting refusal. Nothing selects ``local`` by itself.
+
+#3657: the setting has no EC2 busy limit any more. An EC2 test that finds EC2
+busy waits its turn, so a busy outcome never stops a head. A file that still
+carries the former ``ec2_busy_limit`` key is accepted and the key is ignored.
 """
 
 import json
@@ -24,9 +28,9 @@ __all__ = (
     'BACKEND_GITHUB_HOSTED',
     'BACKEND_LOCAL',
     'DEFAULT_BACKEND',
-    'DEFAULT_EC2_BUSY_LIMIT',
     'HOSTED_UNAVAILABLE_CODES',
     'HOSTED_UNAVAILABLE_LIMIT',
+    'IGNORED_KEYS',
     'KNOWN_BACKENDS',
     'LOCAL_OUTCOME_CODE_PREFIX',
     'LOCAL_RISK_KEY',
@@ -48,14 +52,16 @@ BACKEND_GITHUB_HOSTED = 'github-hosted'
 # #3560 slice S2 (R5): the same value as selfdev_local_check.BACKEND_LOCAL.
 BACKEND_LOCAL = 'local'
 DEFAULT_BACKEND = BACKEND_EC2
-DEFAULT_EC2_BUSY_LIMIT = 3
 KNOWN_BACKENDS = frozenset((BACKEND_EC2, BACKEND_GITHUB_HOSTED, BACKEND_LOCAL))
 # attempt_backend takes an explicit "backend" key only for these two, as in S1.
 _ATTEMPT_NAMED_BACKENDS = frozenset((BACKEND_EC2, BACKEND_GITHUB_HOSTED))
 # #3560 slice S2 (R5): the explicit acknowledgement of the local risk. Only the
 # JSON value true next to "backend": "local" is accepted.
 LOCAL_RISK_KEY = 'local_risk_acknowledged'
-ALLOWED_KEYS = frozenset(('backend', 'ec2_busy_limit', LOCAL_RISK_KEY))
+# #3657: keys a file written before may still carry. They are accepted, whatever
+# their value, and have no effect; read_setting never returns them.
+IGNORED_KEYS = frozenset(('ec2_busy_limit',))
+ALLOWED_KEYS = frozenset(('backend', LOCAL_RISK_KEY)) | IGNORED_KEYS
 # Every outcome code of a local attempt starts with this prefix (the codes of
 # selfdev_local_check and those remote_test adds for local attempts).
 LOCAL_OUTCOME_CODE_PREFIX = 'SELFDEV_LOCAL_'
@@ -213,23 +219,20 @@ def read_setting(config_path=None):
     """Return the validated setting dict or raise SelfdevTestBackendError.
 
     Single entry validation step for ``selfdev-test-backend.json``. Returns
-    ``{'backend': <str>, 'ec2_busy_limit': <int >= 1>}`` using
-    ``DEFAULT_BACKEND`` (EC2) when the file is absent and
-    ``DEFAULT_EC2_BUSY_LIMIT`` (3) when the file is absent or omits
-    ``ec2_busy_limit``. ``"backend": "local"`` is accepted only together with
-    ``"local_risk_acknowledged": true`` and then adds that key, set to True, to
-    the returned dict; the key is refused with any other value or backend. For
-    any other input, raises :class:`SelfdevTestBackendError` with code
+    ``{'backend': <str>}`` using ``DEFAULT_BACKEND`` (EC2) when the file is
+    absent. A key in ``IGNORED_KEYS`` (the former ``ec2_busy_limit``, #3657)
+    is accepted with any value and has no effect. ``"backend": "local"`` is
+    accepted only together with ``"local_risk_acknowledged": true`` and then
+    adds that key, set to True, to the returned dict; the key is refused with
+    any other value or backend. For any other input, raises
+    :class:`SelfdevTestBackendError` with code
     ``SELFDEV_TEST_BACKEND_INVALID``. No other exception leaves this function.
     """
     try:
         path = default_config_path() if config_path is None else Path(config_path)
         raw = _read_bounded_regular_file(path)
         if raw is None:
-            return {
-                'backend': DEFAULT_BACKEND,
-                'ec2_busy_limit': DEFAULT_EC2_BUSY_LIMIT,
-            }
+            return {'backend': DEFAULT_BACKEND}
         text = raw.decode('utf-8', 'strict')
         doc = json.loads(
             text,
@@ -241,28 +244,15 @@ def read_setting(config_path=None):
         backend = doc['backend']
         if type(backend) is not str or backend not in KNOWN_BACKENDS:
             raise SelfdevTestBackendError()
-        if 'ec2_busy_limit' in doc:
-            busy_limit = doc['ec2_busy_limit']
-            if type(busy_limit) is not int or busy_limit < 1:
-                raise SelfdevTestBackendError()
-        else:
-            busy_limit = DEFAULT_EC2_BUSY_LIMIT
         # #3560 slice S2 (R5): local needs the acknowledgement in this same
         # setting, and the acknowledgement belongs to local alone.
         if backend == BACKEND_LOCAL:
             if doc.get(LOCAL_RISK_KEY, None) is not True:
                 raise SelfdevTestBackendError()
-            return {
-                'backend': backend,
-                'ec2_busy_limit': busy_limit,
-                LOCAL_RISK_KEY: True,
-            }
+            return {'backend': backend, LOCAL_RISK_KEY: True}
         if LOCAL_RISK_KEY in doc:
             raise SelfdevTestBackendError()
-        return {
-            'backend': backend,
-            'ec2_busy_limit': busy_limit,
-        }
+        return {'backend': backend}
     except SelfdevTestBackendError:
         raise
     except Exception:
