@@ -381,10 +381,44 @@ def _darwin_only_modules(stems, *, manifest=None, tests_dir=None):
     return frozenset(found)
 
 
+def _task_pinned_modules(task, profile):
+    """#3662: pinned test modules from task base/head when a local git root is present."""
+    if type(task) is not dict:
+        return ()
+    base = task.get('source_sha')
+    if type(base) is not str or _SHA.fullmatch(base) is None:
+        return ()
+    evidence = (task.get('completion', {}).get('evidence')
+                if type(task.get('completion')) is dict else None)
+    if not (type(evidence) is dict and evidence.get('root')):
+        callback = (task.get('developer', {}).get('direct_result_callback')
+                    if type(task.get('developer')) is dict else None)
+        if type(callback) is dict and type(callback.get('evidence')) is dict:
+            evidence = callback['evidence']
+    if type(evidence) is not dict:
+        return ()
+    root = evidence.get('root')
+    result_info = evidence.get('result')
+    head = result_info.get('result_head') if type(result_info) is dict else None
+    if (type(root) is not str or not os.path.isdir(root) or
+            type(head) is not str or _SHA.fullmatch(head) is None or base == head):
+        return ()
+    from . import pinned_tests
+    try:
+        res = pinned_tests.pinned_test_modules(
+            base, head, reader=pinned_tests.GitRepoReader(root), profile=profile)
+    except Exception:
+        return ()
+    return res.modules if res.complete else ()
+
+
 def remote_required_modules(task, extra_modules=()):
-    """Task test modules a Linux remote receipt must cover (#2573, #2491).
+    """Task test modules a Linux remote receipt must cover (#2573, #2491, #3662).
 
     extra_modules are the exact-head test modules the PR adds or changes.
+    Pinned test modules referencing definitions changed between the Task's
+    base and result head are also admitted when a complete pinned search
+    succeeds.
     Darwin-only modules the profile selects in the default tests directory
     are left to the exact-head Mac CI merge gate.
     None means the TestProfile is unusable: the set is unknown, never empty.
@@ -392,7 +426,8 @@ def remote_required_modules(task, extra_modules=()):
     profile = _remote_test_profile()
     if profile is None:
         return None
-    extras = {module for module in extra_modules
+    pinned = _task_pinned_modules(task, profile)
+    extras = {module for module in (*extra_modules, *pinned)
               if type(module) is str and _MODULE.fullmatch(module)}
     required = extras.union(_task_path_modules(task, profile))
     darwin = _darwin_only_modules(
