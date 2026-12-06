@@ -12584,23 +12584,30 @@ def _start_retry_callback_kept(failed, developer):
 
 
 def _start_retry_count(record):
-    """Earlier start retries of one Task: archive entries or ALLOWED START_RETRY audits.
+    """#3662: earlier true start failures of one Task, for the retry allowance.
 
-    The larger count is used; anything unreadable counts as the limit.
+    Account-side failures do not count. Shared with the dispatch gate through
+    start_failure.retry_allowance_count, so both reach the same answer.
     """
-    stored = record.get('start_failures', []) if type(record) is dict else None
-    audit = record.get('dispatch_audit', []) if type(record) is dict else None
-    if type(stored) is not list or type(audit) is not list:
-        return worker_dispatch.MAX_START_RETRIES_PER_TASK
-    allowed = sum(1 for item in audit if type(item) is dict and
-                  item.get('action') == 'START_RETRY' and item.get('decision') == 'ALLOWED')
-    return max(len(stored), allowed)
+    return start_failure.retry_allowance_count(
+        record, worker_dispatch.MAX_START_RETRIES_PER_TASK)
 
 
 def _not_start_failure(verdict):
     return LLMToolError(f'START_RETRY_NOT_START_FAILURE: check {verdict.failed_check} '
                         'of the #2188 start-failure definition did not pass; '
                         'no Task or D6 write was made')
+
+
+def _note_account_did_not_answer(exc):
+    """#3662: a refusal of an account-side retry says the account did not answer."""
+    message = str(exc)
+    note = 'the account did not answer'
+    if note in message:
+        return exc
+    separator = '; ' if message else ''
+    exc.args = (message + separator + note,)
+    return exc
 
 
 def _start_retry_claim_family(claim):
@@ -12714,23 +12721,46 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
         if _start_retry_repair_packet(store, current) != validated_packet:
             raise LLMToolError('START_RETRY_REPAIR_PACKET_MISMATCH')
         stored = current.get('start_failures', [])
-        entry = {
-            'failed_developer': failed, 'record_sha256': current.get('record_sha256'),
-            'retry_assignment_id': developer['assignment_id'], 'd6_head': snapshot.head,
-            'retried_at': _timestamp(), 'pm_session_id': current.get('pm_session_id'),
-        }
+        if type(stored) is not list:
+            raise LLMToolError('START_RETRY_LIMIT_REACHED: a third start failure goes to the PM')
+        changes = {'developer': developer}
+        if len(stored) < start_failure.START_FAILURE_ARCHIVE_MAX:
+            entry = {
+                'failed_developer': failed, 'record_sha256': current.get('record_sha256'),
+                'retry_assignment_id': developer['assignment_id'], 'd6_head': snapshot.head,
+                'retried_at': _timestamp(), 'pm_session_id': current.get('pm_session_id'),
+            }
+            changes['start_failures'] = list(stored) + [entry]
+        # #3662: a retry admitted when the archive is already full must persist
+        # without appending a third entry the store would refuse.
         return store.d6_bind_compare_and_update(
             task['task_id'], executor_task_id=registration.task_id,
             expected={'schema_version': 2, 'state': 'PM_RESPONDED', 'developer': failed,
                       'completion': stored_completion,
                       'record_sha256': current.get('record_sha256')},
-            d6_unchanged=probe, developer=developer,
-            start_failures=list(stored) + [entry])
+            d6_unchanged=probe, **changes)
 
     return claim
 
 
 def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=None):
+    """CLI entry for ``task retry-start``; #3662 notes an account-side refusal."""
+    store = TaskStore() if store is None else store
+    try:
+        failed = store.get(args.task_id).get('developer')
+    except Exception:
+        failed = None
+    account_side = start_failure.account_side_failure(failed)
+    try:
+        return _run_task_retry_start(args, store=store, route_runner=route_runner,
+                                     d6_unchanged=d6_unchanged)
+    except LLMToolError as exc:
+        if account_side:
+            _note_account_did_not_answer(exc)
+        raise
+
+
+def _run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=None):
     """CLI entry for ``task retry-start`` (#2188 design sections 3 and 4).
 
     Re-dispatches one Claude Developer start failure of a Task as a new

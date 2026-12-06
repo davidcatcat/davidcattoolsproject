@@ -185,6 +185,15 @@ class WorkerDispatchDenied(LLMToolError):
         self.dispatch_code = code
 
 
+def _account_side_denial(denial, developer):
+    """#3662: a refusal of an account-side retry says the account did not answer."""
+    if start_failure.account_side_failure(developer):
+        message = str(denial)
+        if 'the account did not answer' not in message:
+            denial.args = (message + '; the account did not answer',)
+    return denial
+
+
 @dataclass(frozen=True)
 class PolicyDecision:
     worker_key: str
@@ -813,6 +822,12 @@ def _start_retry_executor_bound(current, old, new):
     return True
 
 
+def _start_retry_prior_count(record):
+    """#3662: the same earlier true-start-failure count the retry command uses."""
+    return start_failure.retry_allowance_count(
+        record, MAX_START_RETRIES_PER_TASK)
+
+
 def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
                        worker_key=None):
     """#2188 design section 3 / #3495 B1: a start failure D re-dispatched as a new assignment.
@@ -840,7 +855,7 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
             'completion' in expected and
             expected['completion'] == current.get('completion') and
             valid_start and
-            set(changes) == {'developer', 'start_failures'} and
+            set(changes) in ({'developer', 'start_failures'}, {'developer'}) and
             new.get('state') == 'DEVELOPER_PENDING' and
             all(field in new and new[field] is None for field in _START_RETRY_EMPTY_FIELDS) and
             _start_retry_same_identity(old, new, profile) and
@@ -857,14 +872,26 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
         return False
     for entry in stored:
         archived = entry.get('failed_developer') if type(entry) is dict else None
-        if (type(archived) is not dict or
-                assignment_id in (archived.get('assignment_id'),
-                                  entry.get('retry_assignment_id')) or
+        if type(archived) is not dict:
+            # #3662: an unreadable archive entry reaches the allowance; the
+            # shared count below refuses it as the limit, not as a precondition.
+            continue
+        if (assignment_id in (archived.get('assignment_id'),
+                              entry.get('retry_assignment_id')) or
                 session_id == archived.get('session_id')):
             return False
-    proposed = changes['start_failures']
+    proposed = changes.get('start_failures')
+    if proposed is None:
+        # #3662: only an already-full archive may be left unchanged. A retry it
+        # admitted then persists without the third entry the store would refuse.
+        if ('start_failures' in changes or
+                len(stored) < start_failure.START_FAILURE_ARCHIVE_MAX or
+                type(current.get('record_sha256')) is not str):
+            return False
+        return True
     if not (type(proposed) is list and len(proposed) == len(stored) + 1 and
-            proposed[:-1] == stored):
+            proposed[:-1] == stored and
+            len(proposed) <= start_failure.START_FAILURE_ARCHIVE_MAX):
         return False
     added = proposed[-1]
     record_sha256 = current.get('record_sha256')
@@ -1106,9 +1133,9 @@ def authorize_task_store_change(current, changes, expected=None, d6_unchanged=No
                 decision = PolicyDecision(worker_key, False,
                                           'WORKER_START_RETRY_PRECONDITION',
                                           decision.policy_sha256)
-            prior = sum(1 for item in audit if type(item) is dict and
-                        item.get('action') == 'START_RETRY' and
-                        item.get('decision') == 'ALLOWED')
+            # #3662: account-side failures do not count, and an audit-only
+            # retry (admitted at the store ceiling) counts as a true failure.
+            prior = _start_retry_prior_count(current)
             if prior >= MAX_START_RETRIES_PER_TASK:
                 decision = PolicyDecision(worker_key, False, 'WORKER_START_RETRY_LIMIT',
                                           decision.policy_sha256)
@@ -1196,6 +1223,14 @@ def authorize_task_store_change(current, changes, expected=None, d6_unchanged=No
                 decision = PolicyDecision(worker_key, False,
                                           'WORKER_REASSIGN_NEW_ASSIGNMENT_REQUIRED',
                                           decision.policy_sha256)
+        if (action == 'START_RETRY' and decision.allowed and
+                'start_failures' not in changes and
+                start_failure.account_side_failure(old_developer)):
+            # #3662: mark an admitted account-side retry that the full archive
+            # could not record, so the audit-only retry is never counted.
+            decision = PolicyDecision(
+                worker_key, True, start_failure.ACCOUNT_SIDE_RETRY_REASON,
+                decision.policy_sha256)
         entries.append(audit_entry(
             decision, action, binding=binding,
             retry_phase='TRANSITION' if action == 'ROLE_TIMEOUT_RETRY' else None))
@@ -1203,7 +1238,10 @@ def authorize_task_store_change(current, changes, expected=None, d6_unchanged=No
     current['dispatch_audit'] = audit + entries
     for decision in decisions:
         if not decision.allowed:
-            return WorkerDispatchDenied(decision.reason_code)
+            denial = WorkerDispatchDenied(decision.reason_code)
+            if any(action == 'START_RETRY' for _worker, action in attempts):
+                _account_side_denial(denial, old_developer)
+            return denial
     return None
 
 
