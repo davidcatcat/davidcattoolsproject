@@ -5052,8 +5052,23 @@ def _claims(record):
 
 
 def _is_ruling_claim(claim):
-    """#2087: a ruling claim is a dict with a purpose key, whatever its value."""
-    return type(claim) is dict and 'purpose' in claim
+    """#2087, #2680: whether the one claim given is left out as a ruling claim.
+
+    The decision comes from review_classify; this reader reads no purpose, kind
+    or version of its own and adds no shape check. A claim classified ``ruling``
+    is a ruling claim; ``formal`` and ``security`` claims are not. A claim
+    classified ``unknown`` that carries the ruling marker (a broken or future
+    ruling shape) is left out too, so it never becomes a claim a step may choose
+    from. A claim classified ``unknown`` without the marker (a missing, bool,
+    non-int or security-space version without a kind, or an unrecognised kind)
+    stays in, as before: the readers that choose from these claims see it and
+    stop on it (``REVIEW_CLAIMS_AMBIGUOUS`` in idle_route_reminder), where
+    leaving it out would let the claim beside it decide alone.
+    """
+    kind = review_classify.classify_item_kind(claim)
+    if kind == review_classify.KIND_RULING:
+        return True
+    return kind == review_classify.UNKNOWN and review_classify.has_ruling_marker(claim)
 
 
 def _non_ruling_claims(record):

@@ -49,6 +49,10 @@ folding, no stripping. The derived event outcomes ``REVIEW_PASS``,
 for every verdict category), and ``is_listed_word(word, place)`` is True exactly
 for the words section 3 lists for the place, ruling words included.
 
+``has_ruling_marker(item)`` is True for a dict (a subclass included) that has
+a ``purpose`` key, whatever its value: the items ``classify_item_kind`` sends
+down the ruling branch (``'ruling'`` or ``'unknown'``).
+
 ``classify_repair_packet_version(packet)`` returns the review version (an int
 from 1 to 9999) that a review repair packet names, or ``'unknown'``. A packet
 is not a claim item and carries no kind.
@@ -232,6 +236,20 @@ def classify_item_kind(item):
     if type(version) is int and version < _FIRST_SECURITY_VERSION:
         return KIND_FORMAL
     return UNKNOWN
+
+
+def has_ruling_marker(item):
+    """True when item is a dict (a subclass included) that has a ``purpose`` key.
+
+    #2680: the ruling marker, whatever its value or the rest of the shape.
+    ``classify_item_kind`` answers ``'ruling'`` or ``'unknown'`` for every item
+    this is True for, and never ``'formal'`` or ``'security'``. A reader that
+    must keep an ``unknown`` item that carries the marker apart from an
+    ``unknown`` item that does not (task_advance ``_is_ruling_claim``: a broken
+    ruling claim is never a review claim a step may choose from) asks this
+    instead of reading the key itself. A non-dict item gives False.
+    """
+    return isinstance(item, dict) and 'purpose' in item
 
 
 def classify_item_version(item):

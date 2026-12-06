@@ -913,6 +913,63 @@ class TestFailurePacketTableTest(unittest.TestCase):
                     expected)
 
 
+RULING_MARKER_ROWS = (
+    ('stored ruling', _ruling(), True),
+    ('stored ruling, version 95', _ruling(version=95), True),
+    ('ruling without dispute', _ruling(dispute=_DROP), True),
+    ('ruling, version missing', _ruling(version=_DROP), True),
+    ('ruling shape with formal key', _ruling(review_kind='formal'), True),
+    ('purpose other, version 1', {'version': 1, 'purpose': 'future_purpose'}, True),
+    ('purpose None', {'purpose': None}, True),
+    ('purpose empty string', {'purpose': ''}, True),
+    ('purpose only', {'purpose': 'dispute_ruling'}, True),
+    ('formal key, version 1', {'version': 1, 'review_kind': 'formal'}, False),
+    ('security key, version 91', {'version': 91, 'review_kind': 'security'}, False),
+    ('unkinded version 1', {'version': 1}, False),
+    ('unkinded version 91', {'version': 91}, False),
+    ('unkinded version missing', {'pr': 1, 'state': 'COMPLETED'}, False),
+    ('review_kind other', {'version': 1, 'review_kind': 'other'}, False),
+    ('purpose only as a value', {'review_kind': 'purpose', 'version': 1}, False),
+    ('purpose only nested', {'version': 1, 'dispute': {'purpose': 'dispute_ruling'}}, False),
+    ('empty dict', {}, False),
+    ('non-dict None', None, False),
+    ('non-dict list of purpose', ['purpose'], False),
+    ('non-dict str purpose', 'purpose', False),
+    ('non-dict tuple', (('purpose', 'dispute_ruling'),), False),
+    ('non-dict frozenset', frozenset(('purpose',)), False),
+)
+
+
+class RulingMarkerTableTest(unittest.TestCase):
+    def test_every_row(self):
+        for case, item, expected in RULING_MARKER_ROWS:
+            with self.subTest(case=case):
+                before = copy.deepcopy(item)
+                self.assertIs(review_classify.has_ruling_marker(item), expected)
+                self.assertEqual(item, before)
+
+    def test_a_dict_subclass_item_is_read_without_change(self):
+        for case, item, expected in RULING_MARKER_ROWS:
+            if type(item) is not dict:
+                continue
+            with self.subTest(case=case):
+                self.assertIs(review_classify.has_ruling_marker(_FrozenDict(item)), expected)
+
+    def test_a_marked_item_is_never_formal_or_security(self):
+        rows = [(case, item) for case, item, _e in RULING_MARKER_ROWS] + [
+            (case, item) for case, _r, item, *_rest in KIND_ROWS]
+        for case, item in rows:
+            if review_classify.has_ruling_marker(item):
+                with self.subTest(case=case):
+                    self.assertIn(classify_item_kind(item), ('ruling', UNKNOWN))
+
+    def test_every_ruling_row_carries_the_marker(self):
+        for case, _readers, item, new, *_rest in KIND_ROWS:
+            if new == 'ruling':
+                with self.subTest(case=case):
+                    self.assertIs(review_classify.has_ruling_marker(item), True)
+
+
 class VerdictWordTableTest(unittest.TestCase):
     def test_every_place_accepts_exactly_its_words(self):
         self.assertEqual(set(review_classify.PLACES), set(EXPECTED_WORDS))
