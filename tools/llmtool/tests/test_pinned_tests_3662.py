@@ -422,6 +422,7 @@ class PendingCompletionPinnedTests(unittest.TestCase):
 
     PINNED = 'test_3662_pending_pin'
     TEST = f'tools/llmtool/tests/{PINNED}.py'
+    REPAIR_PINNED = 'test_3662_pending_repair'
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -512,6 +513,35 @@ class PendingCompletionPinnedTests(unittest.TestCase):
                     remote_test._pinned_module_names(task, profile), (self.PINNED,))
                 self.assertEqual(
                     remote_test.remote_required_modules(task), (self.PINNED,))
+
+    def test_registered_repair_head_derives_pins_not_older_evidence_head(self):
+        older_head = self.head
+        self._write({
+            'tools/llmtool/llmtool/beta_3662_pending.py':
+                'def repair_function():\n    return 1\n',
+            f'tools/llmtool/tests/{self.REPAIR_PINNED}.py':
+                'from llmtool.beta_3662_pending import repair_function\n'
+                'repair_function()\n',
+        })
+        self._git('add', '.')
+        self._git('commit', '-m', 'repair result')
+        registered_head = self._git('rev-parse', 'HEAD')
+        self.assertNotEqual(registered_head, older_head)
+        self._write_registration(head=registered_head)
+        profile = remote_test._remote_test_profile()
+        self.assertIsNotNone(profile)
+        older_modules, older_code = task_advance._pinned_test_modules_for_repo(
+            self.root, self.base, older_head, profile=profile)
+        repair_modules, repair_code = task_advance._pinned_test_modules_for_repo(
+            self.root, self.base, registered_head, profile=profile)
+        self.assertEqual((older_code, repair_code), (None, None))
+        self.assertEqual(older_modules, (self.PINNED,))
+        self.assertEqual(repair_modules, (self.PINNED, self.REPAIR_PINNED))
+        self.assertNotEqual(older_modules, repair_modules)
+        task = self._task()
+        task['completion']['evidence']['result'] = {'result_head': older_head}
+        self.assertEqual(
+            remote_test._pinned_module_names(task, profile), repair_modules)
 
     def test_registration_without_a_result_sha_is_refused(self):
         self._write_registration(include_head=False)

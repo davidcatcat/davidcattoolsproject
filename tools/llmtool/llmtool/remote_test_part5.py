@@ -153,13 +153,14 @@ def _task_result_evidence(task):
 def _pinned_module_names(task, profile):
     """#3662: test modules pinning the definitions this Task changed.
 
-    The D6 registration names the base and the result head; the shared pinned
-    search reads both revisions.  Before completion is collected the Task's
-    evidence has no result head yet, so the registration's required result SHA
-    is used there.  A Task that names no D6 common directory, or a D6 location
-    with no repository content, has no revision pair to compare, so the set is
-    the complete empty set.  A bound D6 missing its executor, a registration
-    without a required result SHA, a D6 whose registration cannot be read, or an
+    The D6 registration names the base and the registered result head; the
+    shared pinned search reads both revisions.  The registered head is used even
+    when completion evidence has no result head yet or still names an older
+    admitted repair head, because remote-test validates and tests the registered
+    head.  A Task that names no D6 common directory, or a D6 location with no
+    repository content, has no revision pair to compare, so the set is the
+    complete empty set.  A bound D6 missing its executor, a registration without
+    a required result SHA, a D6 whose registration cannot be read, or an
     incomplete search gives None, so the caller fails closed instead of running
     a shortened list.
     """
@@ -168,8 +169,6 @@ def _pinned_module_names(task, profile):
         evidence = _task_result_evidence(task)
         executor = completion.get('executor_task_id') if type(completion) is dict else None
         common_dir = evidence.get('common_dir') if type(evidence) is dict else None
-        result = evidence.get('result') if type(evidence) is dict else None
-        head = result.get('result_head') if type(result) is dict else None
         if type(common_dir) is not str or not common_dir:
             # The Task names no D6 location, so there is no revision pair to
             # compare: the pinned set is complete and empty.
@@ -185,12 +184,10 @@ def _pinned_module_names(task, profile):
         registration = read_d6_registration(executor, common_dir)
         root = getattr(registration, 'root', None)
         base = getattr(registration, 'source_sha', None)
-        registered_head = getattr(registration, 'result_sha', None)
-        # Before completion is collected the Task's evidence has no result head.
-        # The D6 registration remote-test already validates names that exact
-        # registered result SHA, so the pinned set is still derivable there.
-        if not (type(head) is str and head):
-            head = registered_head
+        # The registration remote-test validates names the exact result head.
+        # Completion evidence may still hold an older admitted repair head, so
+        # the pinned set follows the registered head that is actually tested.
+        head = getattr(registration, 'result_sha', None)
         if not all(type(value) is str and value for value in (root, base, head)):
             # A registration without its required result SHA cannot be compared.
             return None
