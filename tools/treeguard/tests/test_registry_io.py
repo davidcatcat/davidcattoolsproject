@@ -75,25 +75,35 @@ class RegistryIOTests(unittest.TestCase):
         os.chmod(self.registry_dir, 0o705)
         self.assertReason("REGISTRY_DIR_INSECURE_PERMISSIONS", prepare_registry_dir, self.registry_dir, base_dir=self.base)
 
+    @staticmethod
+    def _stat_with_uid(real_st, uid):
+        return os.stat_result(
+            (
+                real_st.st_mode,
+                real_st.st_ino,
+                real_st.st_dev,
+                real_st.st_nlink,
+                uid,
+                real_st.st_gid,
+                real_st.st_size,
+                real_st.st_atime,
+                real_st.st_mtime,
+                real_st.st_ctime,
+            )
+        )
+
     def test_prepare_refuses_untrusted_owner(self):
         (self.base / "treeguard").mkdir(mode=0o700)
         self.registry_dir.mkdir(mode=0o700)
-        real_lstat = os.lstat(self.registry_dir)
-        fake_stat = os.stat_result(
-            (
-                real_lstat.st_mode,
-                real_lstat.st_ino,
-                real_lstat.st_dev,
-                real_lstat.st_nlink,
-                os.geteuid() + 1,
-                real_lstat.st_gid,
-                real_lstat.st_size,
-                real_lstat.st_atime,
-                real_lstat.st_mtime,
-                real_lstat.st_ctime,
-            )
-        )
-        with patch("treeguard.registry_io.os.lstat", side_effect=[os.lstat(self.base), os.lstat(self.base / "treeguard"), fake_stat]):
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            if path == "registry":
+                return self._stat_with_uid(st, os.geteuid() + 1)
+            return st
+
+        with patch("treeguard.registry_io.os.stat", side_effect=fake_stat):
             self.assertReason("REGISTRY_DIR_UNTRUSTED_OWNER", prepare_registry_dir, self.registry_dir, base_dir=self.base)
 
     def test_prepare_refuses_path_outside_base(self):
@@ -200,23 +210,16 @@ class RegistryIOTests(unittest.TestCase):
 
     def test_read_refuses_untrusted_record_owner(self):
         prepare_registry_dir(self.registry_dir, base_dir=self.base)
-        record_path = write_record(self.registry_dir, "entry.json", {"schema_version": 1})
-        real_lstat = os.lstat(record_path)
-        fake_stat = os.stat_result(
-            (
-                real_lstat.st_mode,
-                real_lstat.st_ino,
-                real_lstat.st_dev,
-                real_lstat.st_nlink,
-                os.geteuid() + 1,
-                real_lstat.st_gid,
-                real_lstat.st_size,
-                real_lstat.st_atime,
-                real_lstat.st_mtime,
-                real_lstat.st_ctime,
-            )
-        )
-        with patch("treeguard.registry_io.os.lstat", side_effect=[os.lstat(self.registry_dir), fake_stat]):
+        write_record(self.registry_dir, "entry.json", {"schema_version": 1})
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            if path == "entry.json":
+                return self._stat_with_uid(st, os.geteuid() + 1)
+            return st
+
+        with patch("treeguard.registry_io.os.stat", side_effect=fake_stat):
             self.assertReason(
                 "REGISTRY_RECORD_UNTRUSTED_OWNER",
                 read_record,
@@ -299,6 +302,114 @@ class RegistryIOTests(unittest.TestCase):
             expected_schema_version=1,
             allowed_fields={"record_id"},
         )
+
+    def test_read_refuses_nonstandard_json_constants(self):
+        prepare_registry_dir(self.registry_dir, base_dir=self.base)
+        for bad_literal in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(bad_literal=bad_literal):
+                bad_file = self.registry_dir / "const.json"
+                bad_file.write_text(f'{{"schema_version": 1, "value": {bad_literal}}}', encoding="utf-8")
+                os.chmod(bad_file, 0o600)
+                self.assertReason(
+                    "REGISTRY_RECORD_INVALID_JSON",
+                    read_record,
+                    self.registry_dir,
+                    "const.json",
+                    expected_schema_version=1,
+                    allowed_fields={"value"},
+                )
+
+    def test_write_refuses_existing_directory_at_target_name(self):
+        prepare_registry_dir(self.registry_dir, base_dir=self.base)
+        (self.registry_dir / "subdir").mkdir(mode=0o700)
+        self.assertReason(
+            "REGISTRY_RECORD_NOT_REGULAR_FILE",
+            write_record,
+            self.registry_dir,
+            "subdir",
+            {"schema_version": 1},
+        )
+        leftover_tmps = [p for p in self.registry_dir.iterdir() if p.name.startswith(".tmp.")]
+        self.assertEqual(leftover_tmps, [])
+
+    def test_prepare_anchors_to_verified_dir_fd_against_parent_swap(self):
+        parent = self.base / "treeguard"
+        parent.mkdir(mode=0o700)
+        moved_parent = self.base / "treeguard_moved"
+        outside = self.base / "outside_dir"
+        outside.mkdir(mode=0o700)
+
+        real_mkdir = os.mkdir
+        swapped = False
+
+        def swap_before_mkdir(path, *args, **kwargs):
+            nonlocal swapped
+            if not swapped and path == "registry":
+                swapped = True
+                os.rename(parent, moved_parent)
+                os.symlink(outside, parent)
+            return real_mkdir(path, *args, **kwargs)
+
+        with patch("treeguard.registry_io.os.mkdir", side_effect=swap_before_mkdir):
+            prepare_registry_dir(self.registry_dir, base_dir=self.base)
+
+        self.assertTrue(swapped)
+        self.assertTrue((moved_parent / "registry").is_dir())
+        self.assertFalse((outside / "registry").exists())
+
+    def test_write_and_read_anchor_to_verified_dir_fd_against_parent_swap(self):
+        prepare_registry_dir(self.registry_dir, base_dir=self.base)
+        moved_dir = self.base / "registry_moved"
+        outside = self.base / "outside_registry"
+        outside.mkdir(mode=0o700)
+
+        real_replace = os.replace
+        write_swapped = False
+
+        def swap_before_replace(src, dst, *args, **kwargs):
+            nonlocal write_swapped
+            if not write_swapped and dst == "entry.json":
+                write_swapped = True
+                os.rename(self.registry_dir, moved_dir)
+                os.symlink(outside, self.registry_dir)
+            return real_replace(src, dst, *args, **kwargs)
+
+        payload = {"schema_version": 1, "record_id": "anchored"}
+        with patch("treeguard.registry_io.os.replace", side_effect=swap_before_replace):
+            write_record(self.registry_dir, "entry.json", payload)
+
+        self.assertTrue(write_swapped)
+        self.assertTrue((moved_dir / "entry.json").is_file())
+        self.assertFalse((outside / "entry.json").exists())
+
+        # Reset directory layout for read path-swap test.
+        os.unlink(self.registry_dir)
+        os.rename(moved_dir, self.registry_dir)
+        outside_record = outside / "entry.json"
+        outside_record.write_text(json.dumps({"schema_version": 1, "record_id": "redirected"}), encoding="utf-8")
+        os.chmod(outside_record, 0o600)
+
+        real_stat = os.stat
+        read_swapped = False
+
+        def swap_before_record_stat(path, *args, **kwargs):
+            nonlocal read_swapped
+            if not read_swapped and path == "entry.json":
+                read_swapped = True
+                os.rename(self.registry_dir, moved_dir)
+                os.symlink(outside, self.registry_dir)
+            return real_stat(path, *args, **kwargs)
+
+        with patch("treeguard.registry_io.os.stat", side_effect=swap_before_record_stat):
+            loaded = read_record(
+                self.registry_dir,
+                "entry.json",
+                expected_schema_version=1,
+                allowed_fields={"record_id"},
+            )
+
+        self.assertTrue(read_swapped)
+        self.assertEqual(loaded, payload)
 
 
 if __name__ == "__main__":
