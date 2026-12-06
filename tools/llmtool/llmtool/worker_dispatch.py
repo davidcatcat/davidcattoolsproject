@@ -56,6 +56,15 @@ AUDIT_ACTIONS = frozenset((
 ))
 # #2188 design section 3: at most this many ALLOWED START_RETRY entries per Task.
 MAX_START_RETRIES_PER_TASK = 2
+
+
+def start_retry_prior(record):
+    """#3662: the true start failures this Task has already used, or None.
+
+    The retry-start command and this gate both read the allowance through this
+    one predicate, so the same stored record reaches the same answer at both.
+    """
+    return start_failure.start_retry_allowance_used(record)
 # #1019 A11 row 41: a ROLE_TIMEOUT_RETRY entry names the writer that made it.
 RETRY_PHASES = frozenset(('TRANSITION', 'ADAPTER'))
 MAX_TIMEOUT_CONTINUATIONS_PER_TASK = 1  # default; policy.json timeout_continuation_max (#1815)
@@ -833,14 +842,23 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
                        classifier(current, probe).start_failure)
     except Exception:
         valid_start = False
+    account_side = start_failure.account_side_failure(old)
     if not (type(current) is dict and type(changes) is dict and
             type(old) is dict and type(new) is dict and
-            type(expected) is dict and
-            'developer' in expected and expected['developer'] == old and
+            type(expected) is dict):
+        return False
+    # #3662: a true start failure adds its archive entry. An account-side run
+    # did no work and is retried without one.
+    if set(changes) == {'developer', 'start_failures'}:
+        archive_change = True
+    elif set(changes) == {'developer'} and account_side:
+        archive_change = False
+    else:
+        return False
+    if not ('developer' in expected and expected['developer'] == old and
             'completion' in expected and
             expected['completion'] == current.get('completion') and
             valid_start and
-            set(changes) == {'developer', 'start_failures'} and
             new.get('state') == 'DEVELOPER_PENDING' and
             all(field in new and new[field] is None for field in _START_RETRY_EMPTY_FIELDS) and
             _start_retry_same_identity(old, new, profile) and
@@ -862,6 +880,8 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
                                   entry.get('retry_assignment_id')) or
                 session_id == archived.get('session_id')):
             return False
+    if not archive_change:
+        return True
     proposed = changes['start_failures']
     if not (type(proposed) is list and len(proposed) == len(stored) + 1 and
             proposed[:-1] == stored):
@@ -1098,7 +1118,9 @@ def authorize_task_store_change(current, changes, expected=None, d6_unchanged=No
                                              'WORKER_ROLE_TIMEOUT_RETRY_LIMIT')
         if action == 'START_RETRY':
             # #2188 design section 3: the Owner policy above, then the recorded
-            # start failure, then the per-Task cap of earlier ALLOWED retries.
+            # start failure, then the per-Task cap of earlier true start
+            # failures (#3662: an account-side run did no work and does not
+            # count).
             if not _start_retry_valid(current, changes, expected,
                                       old_developer, new_developer,
                                       d6_unchanged=d6_unchanged,
@@ -1106,10 +1128,9 @@ def authorize_task_store_change(current, changes, expected=None, d6_unchanged=No
                 decision = PolicyDecision(worker_key, False,
                                           'WORKER_START_RETRY_PRECONDITION',
                                           decision.policy_sha256)
-            prior = sum(1 for item in audit if type(item) is dict and
-                        item.get('action') == 'START_RETRY' and
-                        item.get('decision') == 'ALLOWED')
-            if prior >= MAX_START_RETRIES_PER_TASK:
+            # #3662: only a true start failure counts toward the allowance.
+            prior = start_retry_prior(current)
+            if prior is None or prior >= MAX_START_RETRIES_PER_TASK:
                 decision = PolicyDecision(worker_key, False, 'WORKER_START_RETRY_LIMIT',
                                           decision.policy_sha256)
         if action == 'COMMITTED_RESULT_CARRY':

@@ -338,11 +338,18 @@ class TaskRetryStartTests(unittest.TestCase):
                       'acceptance', 'egress_basis', 'owner_assignment_ref'):
             self.assertEqual(developer[field], failed[field], field)
         self.assertEqual(record['completion'], completion)
-        entry = record['start_failures'][-1]
-        self.assertEqual(entry['failed_developer'], failed)
-        self.assertEqual(entry['retry_assignment_id'], developer['assignment_id'])
-        self.assertEqual(entry['d6_head'], HEAD)
-        self.assertEqual(entry['pm_session_id'], PM_SESSION)
+        if start_failure.account_side_failure(failed):
+            # #3662: an account-side failure did no work and is not archived;
+            # no retry of it may be the one an archive entry names.
+            for entry in record.get('start_failures', []):
+                self.assertNotEqual(entry.get('retry_assignment_id'),
+                                    developer['assignment_id'])
+        else:
+            entry = record['start_failures'][-1]
+            self.assertEqual(entry['failed_developer'], failed)
+            self.assertEqual(entry['retry_assignment_id'], developer['assignment_id'])
+            self.assertEqual(entry['d6_head'], HEAD)
+            self.assertEqual(entry['pm_session_id'], PM_SESSION)
         audit = record['dispatch_audit']
         start = [item for item in audit if item['action'] == 'START_RETRY']
         self.assertEqual(start[-1]['decision'], 'ALLOWED')
