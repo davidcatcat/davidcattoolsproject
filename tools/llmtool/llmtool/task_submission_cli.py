@@ -36,7 +36,7 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
                          valid_claude_failure_evidence_record, _valid_reported_text,
                          DEVELOPER_STDERR_EXCERPT_MAX_BYTES, valid_quota_basis,
                          QUOTA_BASIS_OBSERVATION_KEYS, QUOTA_BASIS_UNKNOWN_REASON,
-                         valid_outside_reads)
+                         valid_outside_reads, MAX_START_FAILURES)
 from . import active_pm_inbox
 from . import ci_profile
 from . import remote_test
@@ -12584,22 +12584,22 @@ def _start_retry_callback_kept(failed, developer):
 
 
 def _start_retry_count(record):
-    """Earlier start retries of one Task: archive entries or ALLOWED START_RETRY audits.
+    """Earlier true start failures of one Task; unreadable evidence is the limit.
 
-    The larger count is used; anything unreadable counts as the limit.
+    #3662: account-side failures never count, whether archived or only audited.
+    The count itself lives in start_failure.start_retry_count so task retry-start
+    and the dispatch gate always reach the same answer for the same record.
     """
-    stored = record.get('start_failures', []) if type(record) is dict else None
-    audit = record.get('dispatch_audit', []) if type(record) is dict else None
-    if type(stored) is not list or type(audit) is not list:
-        return worker_dispatch.MAX_START_RETRIES_PER_TASK
-    allowed = sum(1 for item in audit if type(item) is dict and
-                  item.get('action') == 'START_RETRY' and item.get('decision') == 'ALLOWED')
-    return max(len(stored), allowed)
+    count = start_failure.start_retry_count(record)
+    return worker_dispatch.MAX_START_RETRIES_PER_TASK if count is None else count
 
 
-def _not_start_failure(verdict):
+def _not_start_failure(verdict, developer=None):
+    detail = ''
+    if start_failure.account_side_failure(developer):
+        detail = '; the account did not answer'
     return LLMToolError(f'START_RETRY_NOT_START_FAILURE: check {verdict.failed_check} '
-                        'of the #2188 start-failure definition did not pass; '
+                        f'of the #2188 start-failure definition did not pass{detail}; '
                         'no Task or D6 write was made')
 
 
@@ -12706,26 +12706,34 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
                                'write; nothing was written')
         verdict = classify(current, probe)
         if not verdict.start_failure:
-            raise _not_start_failure(verdict)
+            raise _not_start_failure(verdict, current.get('developer'))
         limit = min(repair_policy.start_retries_max(),
                     worker_dispatch.MAX_START_RETRIES_PER_TASK)
         if _start_retry_count(current) >= limit:
-            raise LLMToolError('START_RETRY_LIMIT_REACHED: a third start failure goes to the PM')
+            detail = ('; the account did not answer'
+                      if start_failure.account_side_failure(current.get('developer')) else '')
+            raise LLMToolError('START_RETRY_LIMIT_REACHED: a third start failure goes to the PM'
+                               + detail)
         if _start_retry_repair_packet(store, current) != validated_packet:
             raise LLMToolError('START_RETRY_REPAIR_PACKET_MISMATCH')
         stored = current.get('start_failures', [])
-        entry = {
-            'failed_developer': failed, 'record_sha256': current.get('record_sha256'),
-            'retry_assignment_id': developer['assignment_id'], 'd6_head': snapshot.head,
-            'retried_at': _timestamp(), 'pm_session_id': current.get('pm_session_id'),
-        }
+        if type(stored) is not list:
+            raise LLMToolError('START_RETRY_CONFLICT: the stored start failures cannot be '
+                               'read; nothing was written')
+        changes = {'developer': developer}
+        if len(stored) < MAX_START_FAILURES:
+            entry = {
+                'failed_developer': failed, 'record_sha256': current.get('record_sha256'),
+                'retry_assignment_id': developer['assignment_id'], 'd6_head': snapshot.head,
+                'retried_at': _timestamp(), 'pm_session_id': current.get('pm_session_id'),
+            }
+            changes['start_failures'] = list(stored) + [entry]
         return store.d6_bind_compare_and_update(
             task['task_id'], executor_task_id=registration.task_id,
             expected={'schema_version': 2, 'state': 'PM_RESPONDED', 'developer': failed,
                       'completion': stored_completion,
                       'record_sha256': current.get('record_sha256')},
-            d6_unchanged=probe, developer=developer,
-            start_failures=list(stored) + [entry])
+            d6_unchanged=probe, **changes)
 
     return claim
 
@@ -12773,7 +12781,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
                else _gw_agent_retry_checks(task) if gw_agent
                else start_failure.retry_checks(task))
     if not verdict.start_failure:
-        raise _not_start_failure(verdict)
+        raise _not_start_failure(verdict, failed)
     executor_task = _start_retry_executor(task)
     if (((agy or gw_agent) and executor_task is None) or
             getattr(args, 'executor_task', None) != executor_task):
@@ -12782,7 +12790,10 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
     limit = min(repair_policy.start_retries_max(),
                 worker_dispatch.MAX_START_RETRIES_PER_TASK)
     if _start_retry_count(task) >= limit:
-        raise LLMToolError('START_RETRY_LIMIT_REACHED: a third start failure goes to the PM')
+        detail = ('; the account did not answer'
+                  if start_failure.account_side_failure(failed) else '')
+        raise LLMToolError('START_RETRY_LIMIT_REACHED: a third start failure goes to the PM'
+                           + detail)
     owner_ref = failed.get('owner_assignment_ref')
     # The route's own dispatch key, as on a first dispatch: Claude is keyed
     # by its D6, AGY and gw-agent by the llmtool Task (run_task_agy_delegate,
@@ -12805,7 +12816,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
         policy_task_id=policy_task)
     if code is not None:
         raise LLMToolError(f'{code}: a fresh quota observation for {worker} is FAIL; '
-                           'no Task or D6 write was made')
+                           'the account did not answer; no Task or D6 write was made')
     assignment = task.get('pm_assignment')
     acceptance = failed.get('acceptance')
     if type(assignment) is not dict or assignment.get('acceptance') != acceptance:

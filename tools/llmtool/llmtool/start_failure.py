@@ -108,6 +108,13 @@ NEVER_START_FAILURE_CODES = frozenset((
 STATUS_FAILURE_CODE = 'CLAUDE_STATUS_FAILED'
 STATUS_FAILURE_MAX_TURNS = 1
 
+# #3662: an account-side failure is a run that did no work because the account
+# did not answer (a no-change quota stop or an empty status failure). It never
+# counts toward the per-Task start allowance. An allowed retry of one records
+# this reason in its START_RETRY audit entry, so a later count can tell it apart
+# from a true start failure without archiving another start_failures entry.
+ACCOUNT_SIDE_RETRY_REASON = 'WORKER_START_RETRY_ACCOUNT_SIDE'
+
 # #2367 P0-B: the quota stop each progress-recording route writes (AGY and
 # Claude; task_store gates 'progress' to these two profiles), and the exact
 # progress shape developer_routes.base records for it.
@@ -315,6 +322,116 @@ def quota_stop_no_change(developer):
         return native is None or native == session_id
     except Exception:
         return False
+
+
+def _status_failure_developer(developer):
+    """Checks 2-4 of a status failure whose stored Developer record proves no work.
+
+    The same evidence ``_status_failure_retry_checks`` requires, without its
+    check 5 (which reads the Task record): the status code, the CLI's own
+    error evidence of an empty run, no result, usage, progress or diagnosis,
+    and a blocked process that never opened a session and was cleaned up.
+    """
+    if type(developer) is not dict:
+        return False
+    evidence = developer.get('claude_failure_evidence')
+    turns = evidence.get('num_turns') if type(evidence) is dict else None
+    if (developer.get('error_code') != STATUS_FAILURE_CODE or
+            type(evidence) is not dict or evidence.get('is_error') is not True or
+            type(turns) is not int or not 0 <= turns <= STATUS_FAILURE_MAX_TURNS):
+        return False
+    if not (all(field in developer and developer[field] is None
+                for field in _EMPTY_RESULT_FIELDS) and
+            not any(developer.get(field) is not None for field in _ABSENT_RESULT_FIELDS) and
+            developer.get('changed_files') in (None, [])):
+        return False
+    execution = developer.get('execution')
+    return (type(execution) is dict and execution.get('status') == 'BLOCKED' and
+            'native_session_id' in execution and execution['native_session_id'] is None and
+            execution.get('cleanup_status') == 'CONFIRMED')
+
+
+def _quota_stop_developer(developer):
+    """Checks 2-4 of a no-change quota stop on a stored Developer record.
+
+    The route's own quota code and complete no-change progress (the same proof
+    #2367 uses), no result or diagnosis, and a blocked process that was cleaned
+    up. The route may be any route ``QUOTA_STOP_CODES`` names.
+    """
+    if type(developer) is not dict or not quota_stop_no_change(developer):
+        return False
+    if not (all(field in developer and developer[field] is None
+                for field in _EMPTY_RESULT_FIELDS) and
+            all(developer.get(field) is None
+                for field in ('no_changes_diagnosis', 'blocked_reason')) and
+            developer.get('changed_files') in (None, [])):
+        return False
+    execution = developer.get('execution')
+    return type(execution) is dict and execution.get('cleanup_status') == 'CONFIRMED'
+
+
+def account_side_failure(developer):
+    """True when a stored failed Developer record is an account-side failure.
+
+    It is exactly the two shapes ``task retry-start`` admits beyond a true
+    start failure: a no-change quota stop and an empty status failure, with the
+    evidence those checks require. A non-dict or malformed record, a true start
+    failure, and every other code are not account-side. This predicate reads
+    only the stored Developer record, so records written before #3662 are
+    judged by the fields they already carry.
+    """
+    try:
+        return _quota_stop_developer(developer) or _status_failure_developer(developer)
+    except Exception:
+        return False
+
+
+def start_retry_count(record):
+    """Earlier true start failures counted against the per-Task allowance, or None.
+
+    Archived account-side failures do not count, whichever route wrote them.
+    An archive entry whose failed Developer cannot be read makes the count
+    unknown, as does an unreadable audit entry or a stored/audit value that is
+    not a list; the caller then treats the allowance as reached, as before. The
+    START_RETRY audit entries are the second witness: an allowed account-side
+    retry carries ACCOUNT_SIDE_RETRY_REASON, and a pre-#3662 account-side retry
+    is matched to its archive entry by the retry assignment id.
+    """
+    if type(record) is not dict:
+        return None
+    stored = record.get('start_failures', [])
+    audit = record.get('dispatch_audit', [])
+    if type(stored) is not list or type(audit) is not list:
+        return None
+    archive_by_retry = {}
+    archived = 0
+    for entry in stored:
+        if type(entry) is not dict:
+            return None
+        failed = entry.get('failed_developer')
+        if type(failed) is not dict:
+            return None
+        retry_id = entry.get('retry_assignment_id')
+        if type(retry_id) is str:
+            archive_by_retry[retry_id] = failed
+        if not account_side_failure(failed):
+            archived += 1
+    audited = 0
+    for item in audit:
+        if type(item) is not dict:
+            return None
+        if (item.get('action') != 'START_RETRY' or
+                item.get('decision') != 'ALLOWED'):
+            continue
+        if item.get('reason_code') == ACCOUNT_SIDE_RETRY_REASON:
+            continue
+        retry_id = item.get('assignment_id')
+        if retry_id in archive_by_retry:
+            failed = archive_by_retry[retry_id]
+            if type(failed) is dict and account_side_failure(failed):
+                continue
+        audited += 1
+    return max(archived, audited)
 
 
 def _quota_retry_checks(record):

@@ -833,6 +833,10 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
                        classifier(current, probe).start_failure)
     except Exception:
         valid_start = False
+    from .task_store import MAX_START_FAILURES
+    account_side = start_failure.account_side_failure(old)
+    stored = current.get('start_failures', []) if type(current) is dict else None
+    archive_full = type(stored) is list and len(stored) >= MAX_START_FAILURES
     if not (type(current) is dict and type(changes) is dict and
             type(old) is dict and type(new) is dict and
             type(expected) is dict and
@@ -840,7 +844,8 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
             'completion' in expected and
             expected['completion'] == current.get('completion') and
             valid_start and
-            set(changes) == {'developer', 'start_failures'} and
+            (set(changes) == {'developer', 'start_failures'} or
+             ((account_side or archive_full) and set(changes) == {'developer'})) and
             new.get('state') == 'DEVELOPER_PENDING' and
             all(field in new and new[field] is None for field in _START_RETRY_EMPTY_FIELDS) and
             _start_retry_same_identity(old, new, profile) and
@@ -862,6 +867,10 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
                                   entry.get('retry_assignment_id')) or
                 session_id == archived.get('session_id')):
             return False
+    if 'start_failures' not in changes:
+        # #3662: an account-side retry, or one whose archive is already full,
+        # is audited without appending another start_failures entry.
+        return True
     proposed = changes['start_failures']
     if not (type(proposed) is list and len(proposed) == len(stored) + 1 and
             proposed[:-1] == stored):
@@ -1106,11 +1115,18 @@ def authorize_task_store_change(current, changes, expected=None, d6_unchanged=No
                 decision = PolicyDecision(worker_key, False,
                                           'WORKER_START_RETRY_PRECONDITION',
                                           decision.policy_sha256)
-            prior = sum(1 for item in audit if type(item) is dict and
-                        item.get('action') == 'START_RETRY' and
-                        item.get('decision') == 'ALLOWED')
-            if prior >= MAX_START_RETRIES_PER_TASK:
+            # #3662: account-side failures (the account did not answer) never
+            # count toward the allowance, so both this gate and task retry-start
+            # read the same count from the stored record.
+            prior = start_failure.start_retry_count(current)
+            if prior is None or prior >= MAX_START_RETRIES_PER_TASK:
                 decision = PolicyDecision(worker_key, False, 'WORKER_START_RETRY_LIMIT',
+                                          decision.policy_sha256)
+            elif decision.allowed and start_failure.account_side_failure(old_developer):
+                # Mark the allowed retry in its audit entry, so a later count can
+                # tell it from a true start failure even without an archive entry.
+                decision = PolicyDecision(worker_key, True,
+                                          start_failure.ACCOUNT_SIDE_RETRY_REASON,
                                           decision.policy_sha256)
         if action == 'COMMITTED_RESULT_CARRY':
             # #2281 row 14 (basis #1148): the carry limit comes from the
