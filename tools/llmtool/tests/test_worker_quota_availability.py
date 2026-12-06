@@ -223,8 +223,8 @@ class ObserveTest(_StoreCase):
     def test_reset_at_only_when_provider_reported_for_a_fail(self):
         reset_2h = self.now + timedelta(hours=2)
         self.observe('claude', 'CLAUDE_QUOTA_EXHAUSTED', QUOTA, reset_at=wa._stamp(reset_2h))
-        self.assertEqual(self.quota('claude-developer')['fresh_until'],
-                         wa._stamp(self.now + wa.FRESH_FOR))
+        # #3662: a valid provider-stated reset holds until that reset, even when > 30 min.
+        self.assertEqual(self.quota('claude-developer')['fresh_until'], wa._stamp(reset_2h))
         reset_10m = self.now + timedelta(minutes=10)
         self.observe('claude', 'CLAUDE_QUOTA_EXHAUSTED', QUOTA, reset_at=wa._stamp(reset_10m))
         self.assertEqual(self.quota('claude-developer')['fresh_until'], wa._stamp(reset_10m))
