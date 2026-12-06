@@ -187,8 +187,12 @@ class MissingFormalClaimTests(unittest.TestCase):
         self.assertEqual(store.events, [])
 
     def test_an_unknown_claim_is_refused_and_not_recorded(self):
-        # main: an unrecognised purpose or a non-int version was refused
-        # CLAIM_INVALID by the raw purpose/version fallback (or read as formal).
+        # main: an unrecognised purpose, or a broken ruling shape, at the same
+        # executor and PR and the requested raw version, was refused
+        # CLAIM_INVALID by the old raw purpose fallback. The missing-version, bool-version and unrecognised-
+        # review_kind cases were already refused CLAIM_MISSING: _claim_for
+        # already used classify_item_version, and the old fallback read only a
+        # purpose key whose raw version equalled the requested version.
         missing_version = _formal(version=2)
         del missing_version['version']
         cases = {
