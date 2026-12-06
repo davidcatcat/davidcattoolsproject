@@ -77,22 +77,34 @@ def _darwin_candidates(profile, task, required, extras):
     return required - elsewhere
 
 
+def _pinned_repo_root():
+    """Repository root used when admission resolves pinned tests."""
+    from . import pinned_tests
+    return pinned_tests.default_repo_root()
+
+
 def _pr_changed_test_modules_for_admission(number, head):
-    """PR added or changed test modules when exact-head data is readable, else ().
+    """PR added/changed and pinned test modules when exact-head data is readable, else ().
 
     #2491: remote-test admission only widens with this set. A missing or
     unreadable PR file list is never an admission refusal; the declared modules
     are used instead, while the pre-review EC2 gate fails closed.
     #2793: only a module with a present path that the ordered TestProfile
     classifies as unittest widens admission.
+    #3662 item 6: pinned test modules (present at head and classified as
+    unittest) join PR-changed test modules via task_advance._extra_modules_for_head.
     """
     profile = _remote_test_profile()
     if profile is None:
         return ()
     listed = []
+    cache = {}
 
     def read(path):
+        if path in cache:
+            return cache[path]
         value = _github_get(path)
+        cache[path] = value
         if path.startswith(f'pulls/{number}/files?') and type(value) is list:
             listed.extend(value)
         return value
@@ -100,13 +112,23 @@ def _pr_changed_test_modules_for_admission(number, head):
     try:
         from . import task_advance
         snapshot = read(f'pulls/{number}')
-        modules, code = task_advance._pr_changed_test_modules(
-            number, head, read, snapshot if type(snapshot) is dict else None,
-            profile=profile)
+        pr_dict = snapshot if type(snapshot) is dict else None
+        modules, code = task_advance._extra_modules_for_head(
+            number, head, read, pr_dict,
+            root=_pinned_repo_root(), profile=profile)
+        if code == task_advance.PINNED_TESTS_INCOMPLETE:
+            # #3662: admission never narrows when pinned discovery is
+            # incomplete; fall back to PR-changed modules only, never a partial
+            # pinned list.
+            modules, code = task_advance._pr_changed_test_modules(
+                number, head, read, pr_dict, profile=profile)
         if code is not None:
             return ()
+        removed = {_remote_module_stem(profile, item['filename'])
+                   for item in listed if item.get('status') == 'removed'}
         runnable = {_remote_module_stem(profile, item['filename'])
                     for item in listed if item.get('status') != 'removed'}
     except Exception:
         return ()
-    return tuple(module for module in modules if module in runnable)
+    return tuple(module for module in modules
+                 if module not in removed or module in runnable)

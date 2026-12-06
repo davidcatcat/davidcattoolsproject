@@ -201,6 +201,8 @@ class GateOutcomeTests(unittest.TestCase):
                                      return_value=False), \
                         patch.object(task_advance, '_remote_test_failure_details',
                                      return_value=({}, [])), \
+                        patch.object(task_advance.pinned_tests, 'pinned_test_modules',
+                                     return_value=((), None)), \
                         redirect_stdout(io.StringIO()):
                     task_advance.advance(
                         task_id=TASK, store=_Store(_record(**fields)), pr_number=PR,
