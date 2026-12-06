@@ -36,7 +36,7 @@ _USER_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_-]{0,31}\Z')
 _ABS_POSIX_PATH_RE = re.compile(r'/[A-Za-z0-9._/-]{1,1023}\Z')
 _STARTED_HEADER = b'LLMTOOL_RUN_V1:STARTED\n'
 
-_REMOTE_SCRIPT_TEMPLATE = r'''import base64, json, os, selectors, signal, subprocess, sys, time
+_REMOTE_SCRIPT_TEMPLATE = r'''import base64, json, os, select, selectors, signal, subprocess, sys, time
 
 FIXED_ENV_NAMES = (
     'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
@@ -47,6 +47,19 @@ FIXED_ENV_NAMES = (
 def _write_frame(data):
     sys.stdout.buffer.write(data)
     sys.stdout.buffer.flush()
+
+
+def _stdout_closed(poller):
+    if poller is None:
+        return False
+    for _fd, revents in poller.poll(0):
+        if revents & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+            return True
+    return False
+
+
+def _handle_term_signal(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 def _kill_process_group(proc, timeout):
@@ -112,15 +125,27 @@ def _main():
     out_total = 0
     err_total = 0
     selector = selectors.DefaultSelector()
+    poller = None
+    if hasattr(select, 'poll'):
+        poller = select.poll()
+        poller.register(sys.stdout.fileno(), 0)
+    for sig_name in ('SIGTERM', 'SIGHUP'):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            signal.signal(sig, _handle_term_signal)
+    completed = False
     try:
         for stream, tag in ((proc.stdout, b'O'), (proc.stderr, b'E')):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, tag)
         while selector.get_map():
+            if _stdout_closed(poller):
+                return 1
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _kill_process_group(proc, timeout)
                 _write_frame(b'T\n')
+                completed = True
                 return 0
             for key, _ in selector.select(min(remaining, 0.1)):
                 chunk = os.read(key.fileobj.fileno(), 8192)
@@ -132,28 +157,38 @@ def _main():
                     if out_total > max_stdout:
                         _kill_process_group(proc, timeout)
                         _write_frame(b'L stdout\n')
+                        completed = True
                         return 0
                 else:
                     err_total += len(chunk)
                     if err_total > max_stderr:
                         _kill_process_group(proc, timeout)
                         _write_frame(b'L stderr\n')
+                        completed = True
                         return 0
                 _write_frame(key.data + f' {len(chunk)}\n'.encode('ascii') + chunk)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            _kill_process_group(proc, timeout)
-            _write_frame(b'T\n')
-            return 0
-        try:
-            code = proc.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            _kill_process_group(proc, timeout)
-            _write_frame(b'T\n')
-            return 0
+        while True:
+            if _stdout_closed(poller):
+                return 1
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_process_group(proc, timeout)
+                _write_frame(b'T\n')
+                completed = True
+                return 0
+            try:
+                code = proc.wait(timeout=min(remaining, 0.1))
+                break
+            except subprocess.TimeoutExpired:
+                continue
         _write_frame(f'X {code}\n'.encode('ascii'))
+        completed = True
         return 0
+    except (BrokenPipeError, OSError):
+        return 1
     finally:
+        if not completed:
+            _kill_process_group(proc, timeout)
         selector.close()
         proc.stdout.close()
         proc.stderr.close()
@@ -332,7 +367,7 @@ def build_remote_runner(
             'executable': valid_executable,
             'dir': valid_dir,
             'args': list(argv[1:]),
-            'timeout': valid_timeout * 0.8,
+            'timeout': valid_timeout,
             'max_stdout_bytes': valid_max_stdout,
             'max_stderr_bytes': valid_max_stderr,
         }

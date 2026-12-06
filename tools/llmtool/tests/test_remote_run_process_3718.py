@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -310,7 +312,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
-                transport=_local_script_transport(observed_calls=calls),
+                transport=_local_script_transport(observed_calls=calls, harness_grace=2.0),
             )
             caller_timeout = 0.4
             with self.assertRaises(TimeoutError):
@@ -318,11 +320,118 @@ class RemoteRunProcessTests(unittest.TestCase):
 
             self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
             self.assertEqual(calls[0][2], caller_timeout)
+            match = re.search(r"base64\.b64decode\('([^']+)'\)", calls[0][1])
+            self.assertIsNotNone(match)
+            sent_payload = json.loads(base64.b64decode(match.group(1)).decode('utf-8'))
+            self.assertEqual(sent_payload['timeout'], caller_timeout)
             time.sleep(0.05)
             pids = json.loads(pid_file.read_text(encoding='utf-8'))
             for pid in pids:
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
+
+    def test_healthy_command_past_eighty_percent_of_timeout_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            standin = _make_standin_executable(
+                tmp_path,
+                'almost_timeout.py',
+                'import sys, time\n'
+                'time.sleep(0.42)\n'
+                'sys.stdout.buffer.write(b"ok\\n")\n',
+            )
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                transport=_local_script_transport(harness_grace=2.0),
+            )
+            code, out, err = runner(['/local/claude'], '/local/d6', {}, 0.5)
+            self.assertEqual(code, 0)
+            self.assertEqual(out, b'ok\n')
+            self.assertEqual(err, b'')
+
+    def test_transport_timeout_connection_loss_kills_remote_process_tree(self):
+        for mode in ('silent', 'streaming'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                remote_dir = tmp_path / 'remote_work'
+                remote_dir.mkdir()
+                pid_file = tmp_path / 'pids.json'
+                if mode == 'silent':
+                    body = (
+                        'import json, os, subprocess, sys, time\n'
+                        'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
+                        f'open({str(pid_file)!r}, "w").write(json.dumps([os.getpid(), child.pid]))\n'
+                        'time.sleep(30)\n'
+                    )
+                else:
+                    body = (
+                        'import json, os, subprocess, sys, time\n'
+                        'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
+                        f'open({str(pid_file)!r}, "w").write(json.dumps([os.getpid(), child.pid]))\n'
+                        'while True:\n'
+                        '    sys.stdout.buffer.write(b"tick\\n")\n'
+                        '    sys.stdout.buffer.flush()\n'
+                        '    time.sleep(0.05)\n'
+                    )
+                standin = _make_standin_executable(tmp_path, f'{mode}_child.py', body)
+                host_proc_holder = []
+
+                def dropping_transport(argv, script, timeout):
+                    proc = subprocess.Popen(
+                        [sys.executable, '-'],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        shell=False,
+                    )
+                    host_proc_holder.append(proc)
+                    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+                    proc.stdin.write(script.encode('utf-8'))
+                    proc.stdin.close()
+                    header = proc.stdout.readline()
+                    deadline = time.monotonic() + 2.0
+                    while (not pid_file.exists() or pid_file.stat().st_size == 0) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    proc.stdout.close()
+                    proc.stderr.close()
+                    raise subprocess.TimeoutExpired(cmd=list(argv), timeout=timeout, output=header)
+
+                runner = rrp.build_remote_runner(
+                    host='host.example',
+                    user='runner',
+                    remote_executable=str(standin),
+                    remote_dir=str(remote_dir),
+                    transport=dropping_transport,
+                )
+                try:
+                    with self.assertRaises(routes_base.RouteError) as ctx:
+                        runner(['/local/claude'], '/local/d6', {}, 10)
+                    self.assertEqual(ctx.exception.code, rrp.REMOTE_CONNECTION_LOST)
+                    self.assertEqual(ctx.exception.facts.get('result_known'), False)
+
+                    host_proc = host_proc_holder[0]
+                    host_proc.wait(timeout=2.0)
+                    pids = json.loads(pid_file.read_text(encoding='utf-8'))
+                    deadline = time.monotonic() + 2.0
+                    for pid in pids:
+                        while time.monotonic() < deadline:
+                            try:
+                                os.kill(pid, 0)
+                            except ProcessLookupError:
+                                break
+                            time.sleep(0.02)
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(pid, 0)
+                finally:
+                    for proc in host_proc_holder:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=1.0)
 
     def test_transport_timeout_without_confirmed_cleanup_reports_unknown_result(self):
         def timeout_after_start(_argv, _script, _timeout):
