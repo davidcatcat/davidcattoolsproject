@@ -3842,6 +3842,8 @@ def run_task_repair(args, *, store=None, github_get=None, dispatch_adapter=None,
         for key in ('high_debug_task', 'high_debug_ref', 'high_debug_family')
         if getattr(args, key, None) is not None
     }
+    guidance = getattr(args, 'guidance', None)
+    guidance_kwargs = {'pm_guidance': guidance} if guidance is not None else {}
     result = repair_review(
         store=store, task_id=args.task_id,
         executor_task=args.executor_task, pr_number=args.pr,
@@ -3852,7 +3854,7 @@ def run_task_repair(args, *, store=None, github_get=None, dispatch_adapter=None,
         review_dispatcher=review_dispatcher,
         delegate_callable=delegate_callable,
         repair_task_recorder=repair_task_recorder,
-        pm_guidance=getattr(args, 'guidance', None),
+        **guidance_kwargs,
         **high_debug_kwargs)
     return _print(result)
 
