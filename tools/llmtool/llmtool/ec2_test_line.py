@@ -31,8 +31,10 @@ file is refused with ``EC2_LINE_UNSAFE`` and no EC2 call is made.
 call's turn comes it first asks ``recheck`` whether the run is still needed;
 a non-None reply leaves the line with no EC2 call (``Left``). A busy answer
 from the EC2 host lock (exit 75, no output) is retried while the call keeps
-its place, for at most the SSH timeout of that call (one full remote-test
-time budget); after that the busy result is returned unchanged. Other
+its place. The SSH timeout of that call (one full remote-test time budget)
+bounds all attempts together: each retry is given only the time left of it,
+so the call is past the line for at most that budget; after that the busy
+result is returned unchanged. Other
 results and errors are returned or raised unchanged and never retried here.
 """
 
@@ -209,9 +211,14 @@ class Line:
 
     @contextmanager
     def place(self, *, task, head):
-        """Take the next place, wait until it is first, and hold it in the body."""
+        """Take the next place, wait until it is first, and hold it in the body.
+
+        The body receives True when a live place was ahead of this one at
+        some point, so the call really waited for its turn.
+        """
         dfd = self._open_dir()
         fd = None
+        waited = False
         try:
             try:
                 with self._locked(dfd):
@@ -227,10 +234,11 @@ class Line:
                                  if number < mine and self._alive(dfd, number)]
                     if not ahead:
                         break
+                    waited = True
                     self.sleep(self.poll_seconds)
             except OSError:
                 raise LineUnsafe() from None
-            yield mine
+            yield waited
         finally:
             self._release(dfd, fd, mine if fd is not None else None)
 
@@ -290,22 +298,31 @@ def _busy(result):
 def call(transport, argv, script, timeout, *, task, head, recheck=None, line=None):
     """Run ``transport(argv, script, timeout)`` once this call is first in line.
 
-    ``recheck()`` runs at the turn; a non-None reply raises ``Left(reply)``
-    with no EC2 call. A busy answer is retried every ``busy_retry_seconds``
-    while the call keeps its place; no attempt starts once ``timeout`` (the
-    SSH timeout, one full remote-test time budget) would be passed, and the
-    last result is returned. ``LineUnsafe`` means no EC2 call was made.
+    ``recheck(waited)`` runs at the turn; ``waited`` is True when another
+    place was ahead of this call, so checks that read GitHub again need run
+    only then. A non-None reply raises ``Left(reply)`` with no EC2 call. A
+    busy answer is retried every ``busy_retry_seconds`` while the call keeps
+    its place. ``timeout`` (the SSH timeout, one full
+    remote-test time budget) bounds all attempts together: the first attempt
+    gets the whole of it, as on main; each retry gets only what is left of it
+    and none starts once it would be used up, so the call never stays past the
+    line longer than ``timeout``. After that the last result is returned
+    unchanged. ``LineUnsafe`` means no EC2 call was made.
     """
     line = default_line() if line is None else line
-    with line.place(task=task, head=head):
+    with line.place(task=task, head=head) as waited:
         if recheck is not None:
-            reply = recheck()
+            reply = recheck(waited)
             if reply is not None:
                 raise Left(reply)
         deadline = line.clock() + timeout
+        budget = timeout
         while True:
-            result = transport(argv, script, timeout)
+            result = transport(argv, script, budget)
             if (not _busy(result) or
                     line.clock() + line.busy_retry_seconds >= deadline):
                 return result
             line.sleep(line.busy_retry_seconds)
+            budget = deadline - line.clock()
+            if budget <= 0:
+                return result

@@ -417,12 +417,19 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
             # A newer same-head receipt supersedes older cached test evidence.
             break
 
-    def turn():  # #3657: the same checks again when this call is first in the line
+    def turn(waited):  # #3657: the same checks again when this call is first in the line
         try:
             fresh = store.get(task_id)
             moved = read_d6_registration(executor_task, common_dir).result_sha != sha
         except Exception:
             return denied('RECEIPT_HEAD_UNRECORDED')
+        if not moved and pr is not None and waited:
+            # The PR head may have moved during the wait: read it again.
+            now_head = _fresh_pr_head(pr)
+            if now_head is None:
+                return denied('RECEIPT_HEAD_MISMATCH' if older_heads
+                              else 'RECEIPT_HEAD_UNRECORDED')
+            moved = now_head != sha
         return denied('RECEIPT_HEAD_MISMATCH') if moved else cached(fresh)
     known = cached(task)
     if known is not None:

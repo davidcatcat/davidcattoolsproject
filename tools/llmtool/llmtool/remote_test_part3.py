@@ -137,7 +137,7 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
                  'recorded_at': incident_store.utc_stamp(now)}
         return _record_incident_result(incident_store, incident_id, entry, root)
 
-    def turn():  # #3657: leave the line if the incident closed while this call waited
+    def turn(waited):  # #3657: leave the line if the incident closed while this call waited
         try:
             still_open = incident_store.get(incident_id, root)['outcome'] == incident_store.OPEN
         except LLMToolError:

@@ -357,7 +357,10 @@ class BusyTests(RouteCase):
                     result = self.run_task(Store(), transport)
                 step = ec2_test_line.BUSY_RETRY_SECONDS
                 self.assertEqual(len(started), int(ssh_timeout // step))
-                self.assertTrue(all(at < ssh_timeout and timeout == ssh_timeout
+                # The first attempt gets the whole SSH timeout, as on main; every
+                # retry gets only what is left, so no attempt can end after it.
+                self.assertEqual(started[0], (0.0, ssh_timeout))
+                self.assertTrue(all(at < ssh_timeout and at + timeout == ssh_timeout
                                     for at, timeout in started))
                 self.assertGreaterEqual(started[-1][0] + step, ssh_timeout)
                 # The same outcome main records for one busy answer.
@@ -408,6 +411,44 @@ class BusyTests(RouteCase):
         self.assertEqual((result['result'], result['code']), ('UNAVAILABLE', 'REMOTE_BUSY'))
         self.assertEqual(len(started), int(900 // ec2_test_line.BUSY_RETRY_SECONDS))
         self.assertTrue(all(at < 900 for at in started))
+
+    def test_slow_busy_attempts_together_stay_within_one_budget(self):
+        # Review finding F1 of #3657: each retry is bounded by what is left of
+        # the SSH timeout, not given the whole timeout again.
+        line, clock = self.fake_time()
+        attempts = []
+
+        def transport(argv, script, timeout):
+            attempts.append((clock[0], timeout))
+            if len(attempts) < 3:
+                clock[0] += 100.0  # a slow busy answer
+                return BUSY
+            clock[0] += timeout  # the third attempt runs until its own timeout
+            raise subprocess.TimeoutExpired('ssh', timeout)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            ec2_test_line.call(transport, ['ssh'], 'script', 900, task='slow',
+                               head=SHA, line=line)
+        step = ec2_test_line.BUSY_RETRY_SECONDS
+        self.assertEqual(attempts, [(0.0, 900),
+                                    (100.0 + step, 900 - (100.0 + step)),
+                                    (230.0 + step, 900 - (230.0 + step))])
+        self.assertEqual(clock[0], 900)
+        self.assertEqual(line.snapshot(), [])
+
+    def test_slow_busy_answers_end_with_the_main_outcome_inside_the_budget(self):
+        line, clock = self.fake_time()
+        attempts = []
+
+        def transport(argv, script, timeout):
+            attempts.append((clock[0], timeout))
+            clock[0] += min(100.0, timeout)
+            return BUSY
+        with self.task_route(line, ssh_timeout=900) as recorded:
+            result = self.run_task(Store(), transport)
+        self.assertEqual((result['result'], result['code']), ('UNAVAILABLE', 'REMOTE_BUSY'))
+        self.assertEqual(len(recorded), 1)
+        self.assertTrue(all(at + timeout == 900 for at, timeout in attempts))
+        self.assertLessEqual(clock[0], 900)
 
 
 @contextlib.contextmanager
@@ -468,13 +509,13 @@ class CallSiteTests(RouteCase):
                 backend.assert_called_once()
         self.assertFalse(self.directory.exists())
 
-    def queued_task_call(self, store, registration, transport):
+    def queued_task_call(self, store, registration, transport, **options):
         """Run the Task route in a thread that waits behind a holder."""
         release, _, _ = self.holder()
         out = {}
         with self.task_route(self.line, registration=registration) as recorded:
             thread = threading.Thread(
-                target=lambda: out.update(value=self.run_task(store, transport)),
+                target=lambda: out.update(value=self.run_task(store, transport, **options)),
                 daemon=True)
             thread.start()
             self.wait_places(2)
@@ -494,6 +535,74 @@ class CallSiteTests(RouteCase):
         self.assertEqual((out['value']['result'], out['value']['code']),
                          ('ADMISSION_DENIED', 'RECEIPT_HEAD_MISMATCH'))
         self.assertEqual(self.line.snapshot(), [])
+
+    @staticmethod
+    def pr_store():
+        store = Store()
+        store.published = []
+        store.record_published_pr = lambda task_id, pr, head: store.published.append(
+            (pr, head))
+        return store
+
+    @staticmethod
+    def github(heads):
+        """An injected GitHub reader whose PR head is ``heads[0]``."""
+        return lambda path: {'number': 7, 'head': {'sha': heads[0]}}
+
+    def test_a_waiter_whose_pr_head_moved_leaves_without_an_ec2_call(self):
+        # Review finding F2 of #3657: the existing PR-head check runs again.
+        heads = [SHA]
+        with patch.object(remote_test, '_github_get',
+                          side_effect=self.github(heads)) as get:
+            steps = self.queued_task_call(self.pr_store(), SimpleNamespace(result_sha=SHA),
+                                          lambda *args: self.fail('transport called'), pr=7)
+            next(steps)
+            heads[0] = OTHER
+            out = next(steps)
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual((out['value']['result'], out['value']['code']),
+                         ('ADMISSION_DENIED', 'RECEIPT_HEAD_MISMATCH'))
+        self.assertEqual(self.line.snapshot(), [])
+
+    def test_a_waiter_whose_pr_head_became_unreadable_leaves_without_an_ec2_call(self):
+        heads = [SHA]
+
+        def get(path):
+            if heads[0] is None:
+                raise OSError('unavailable')
+            return {'number': 7, 'head': {'sha': heads[0]}}
+        with patch.object(remote_test, '_github_get', side_effect=get):
+            steps = self.queued_task_call(self.pr_store(), SimpleNamespace(result_sha=SHA),
+                                          lambda *args: self.fail('transport called'), pr=7)
+            next(steps)
+            heads[0] = None
+            out = next(steps)
+        self.assertEqual((out['value']['result'], out['value']['code']),
+                         ('ADMISSION_DENIED', 'RECEIPT_HEAD_UNRECORDED'))
+
+    def test_a_waiter_whose_pr_head_did_not_move_makes_its_ec2_call(self):
+        ran = []
+
+        def transport(argv, script, timeout):
+            ran.append(argv)
+            return answer(255, b'')
+        with patch.object(remote_test, '_github_get',
+                          side_effect=self.github([SHA])) as get:
+            steps = self.queued_task_call(self.pr_store(), SimpleNamespace(result_sha=SHA),
+                                          transport, pr=7)
+            next(steps)
+            out = next(steps)
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(len(ran), 1)
+        self.assertEqual(out['recorded'][0]['code'], 'SSH_FAILED')
+
+    def test_a_call_that_did_not_wait_reads_the_pr_head_once(self):
+        with patch.object(remote_test, '_github_get',
+                          side_effect=self.github([SHA])) as get, \
+                self.task_route(self.line) as recorded:
+            self.run_task(self.pr_store(), lambda *args: answer(255, b''), pr=7)
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(recorded[0]['code'], 'SSH_FAILED')
 
     def test_a_waiter_whose_receipt_now_exists_leaves_without_an_ec2_call(self):
         store = Store()

@@ -189,13 +189,17 @@ number of attempts. This first package adds the waiting line
   arrived after it; (4) leaving the line, normally, by any error or by an
   interrupt, releases the place.
 - At its turn: the call runs the existing checks again and leaves without an
-  EC2 call when its test is no longer needed (the Task head moved, a receipt
-  for that head and module list now exists, or the incident closed).
+  EC2 call when its test is no longer needed (the D6 head moved, the PR head
+  moved, a receipt for that head and module list now exists, or the incident
+  closed). The PR head is read from GitHub again only when the call really
+  waited behind another place.
 - Busy bound: when the first call gets a busy answer from the EC2 host lock it
-  retries every 30 seconds and keeps its place, for no longer than its own SSH
-  timeout (one full remote-test time budget). After that bound it records the
-  same busy outcome as before. Timeout, unreachable and unsafe-lock outcomes
-  are unchanged and never retried by the line.
+  retries every 30 seconds and keeps its place. Its own SSH timeout (one full
+  remote-test time budget) bounds all attempts together: the first attempt
+  gets the whole timeout, as before, and each retry gets only the time left of
+  it, so the call is past the line for no longer than that budget. After that
+  bound it records the same busy outcome as before. Timeout, unreachable and
+  unsafe-lock outcomes are unchanged and never retried by the line.
 - Readable state and safety: each place records only the Task or incident id,
   the head SHA, the process id and the arrival time, so who holds and who
   waits can be read. The directory is owner-only (`0700`) and its files
