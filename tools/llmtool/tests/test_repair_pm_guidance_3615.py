@@ -1,7 +1,6 @@
 """#3615: bounded, auditable PM guidance on review repair."""
 
 import argparse
-import copy
 import hashlib
 import json
 import tempfile
@@ -15,6 +14,7 @@ from llmtool import (
     gw_agent_sessions,
     lineage_counts,
     pm_caller,
+    read_scope_advice,
     repair_policy,
     review_repair,
     start_failure,
@@ -55,18 +55,18 @@ FAIL_BODY = (
 )
 
 
-def _fail_body(record):
+def _fail_body(record, *, finding_line='Finding: F1 [High] tools/llmtool/llmtool/foo.py:10 Missing empty-input check.'):
     return (
         '<!-- activity: type=review_verdict actor=Codex target=PM status=FIX -->\n'
         f'Verdict: FAIL | Version: v1 | HEAD: {HEAD}\n'
         f"LLMTOOL-REVIEW-BINDING v1 task={record['task_id']} run={record['run_id']} "
         f"contract={record['task_binding']['contract_digest']} head={HEAD}\n"
-        'Finding: F1 [High] tools/llmtool/llmtool/foo.py:10 Missing empty-input check.\n'
+        f'{finding_line}\n'
     )
 
 
-def _github_comments(record):
-    body = _fail_body(record)
+def _github_comments(record, *, finding_line='Finding: F1 [High] tools/llmtool/llmtool/foo.py:10 Missing empty-input check.'):
+    body = _fail_body(record, finding_line=finding_line)
 
     def get(path):
         if path.startswith(f'issues/{PR}/comments'):
@@ -78,36 +78,6 @@ def _github_comments(record):
             }]
         return []
     return get
-
-
-class _InMemoryTaskStore:
-    """Minimal multi-record TaskStore test double supporting create and update."""
-
-    def __init__(self, *records):
-        self._records = {rec['task_id']: copy.deepcopy(rec) for rec in records}
-
-    def task_ids(self):
-        return list(self._records)
-
-    def get(self, task_id):
-        if task_id not in self._records:
-            raise LLMToolError(f'Task not found: {task_id}')
-        return copy.deepcopy(self._records[task_id])
-
-    def create(self, record):
-        self._records[record['task_id']] = copy.deepcopy(record)
-
-    def update(self, task_id, **changes):
-        rec = self._records[task_id]
-        rec.update(copy.deepcopy(changes))
-        return copy.deepcopy(rec)
-
-    def compare_and_update(self, task_id, *, expected=None, **changes):
-        rec = self._records[task_id]
-        if expected is not None and any(rec.get(k) != v for k, v in expected.items()):
-            raise task_store.TaskStoreConflict()
-        rec.update(copy.deepcopy(changes))
-        return copy.deepcopy(rec)
 
 
 class RepairPmGuidance3615Tests(unittest.TestCase):
@@ -134,7 +104,9 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         })
         return record
 
-    def _valid_task_store_record(self, claim, *, task_id=TASK, pm_assignment=None):
+    def _valid_task_store_record(self, claim, *, task_id=TASK, pm_assignment=None,
+                                 claims=None, developer=None, completion=None,
+                                 lineage=None, continues=None, review_disputes=None):
         run_id = '1' * 32
         contract = TaskContract(
             schema_version=1,
@@ -167,16 +139,86 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             'response': 'test response',
             'usage': None,
             'error_code': None,
-            'developer': None,
+            'developer': developer,
             'pm_assignment': pm_assignment,
         }
-        if claim is not None:
+        if completion is not None:
+            record['completion'] = completion
+        if claims is not None:
+            record['review_repair_claims'] = claims
+        elif claim is not None:
             record['review_repair_claims'] = [claim]
+        if lineage is not None:
+            record['lineage'] = lineage
+        if continues is not None:
+            record['continues'] = continues
+        if review_disputes is not None:
+            record['review_disputes'] = review_disputes
         record['record_sha256'] = task_store._digest(record)
         return record
 
+    def _repair_source_record(self, *, task_id=TASK, claims=None, lineage=None,
+                              continues=None, review_disputes=None):
+        artifact = 'diff --git a/tools/llmtool/llmtool/foo.py b/tools/llmtool/llmtool/foo.py\n'
+        developer = {
+            'assignment_id': '3' * 32,
+            'selection_source': 'PM',
+            'state': 'DEVELOPER_RESPONDED',
+            'provider_profile': 'agy',
+            'provider_type': 'agy-cli',
+            'model': 'gemini-test-1',
+            'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
+            'session_id': 'dev-first',
+            'source_sha': HEAD,
+            'source_sha_binding': 'D6_REGISTRY_OBSERVED',
+            'read_paths': ['tools/llmtool/llmtool/foo.py'],
+            'write_paths': ['tools/llmtool/llmtool/foo.py'],
+            'acceptance': ['Repair finding F1.'],
+            'context_sha256': '4' * 64,
+            'egress_basis': 'Plain prose egress basis.',
+            'input_bytes': 100,
+            'max_tokens': None,
+            'artifact_format': 'unified_diff',
+            'artifact': artifact,
+            'artifact_sha256': hashlib.sha256(artifact.encode('utf-8')).hexdigest(),
+            'usage': None,
+            'error_code': None,
+            'created_at': '2026-12-06T00:00:00Z',
+            'owner_assignment_ref': None,
+        }
+        completion = {
+            'state': 'WAITING_REVIEW',
+            'executor_task_id': EXECUTOR,
+            'reviewer_task_id': None,
+            'evidence': None,
+            'missing_gates': [],
+            'pm_dispatch': 'NOT_STARTED',
+            'pm_response': None,
+            'pm_recommendation': None,
+            'pm_usage': None,
+            'pm_error_code': None,
+        }
+        return self._valid_task_store_record(
+            None,
+            task_id=task_id,
+            claims=claims,
+            developer=developer,
+            completion=completion,
+            lineage=lineage,
+            continues=continues,
+            review_disputes=review_disputes,
+        )
+
+    def _new_store(self, *records):
+        store_dir = Path(tempfile.mkdtemp(dir=self.temp.name))
+        store_dir.chmod(0o700)
+        store = task_store.TaskStore(str(store_dir))
+        for rec in records:
+            store.create(rec)
+        return store
+
     def _dispatch(self, record, *, pm_guidance=None):
-        store = _InMemoryTaskStore(record)
+        store = self._new_store(record)
         dispatched = []
 
         def adapter(**request):
@@ -268,7 +310,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
     # Acceptance 2 & 5: audit metadata, replay/retry consistency, and older packets.
 
     def test_guidance_recorded_with_claim_and_preserved_on_replay_and_retry(self):
-        record = self._base_record()
+        record = self._repair_source_record()
         store, result, dispatched = self._dispatch(record, pm_guidance=GUIDANCE)
         self.assertEqual(len(dispatched), 1)
         packet = dispatched[0]['packet']
@@ -302,25 +344,21 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         self.assertFalse(start_failure.repair_packet_matches(
             packet, claim_without_guidance, saved, store))
 
-        # Undelegated CLAIMED replay: same guidance succeeds, different/missing refuses.
+        # Undelegated CLAIMED replay against a real TaskStore: same guidance succeeds,
+        # different/missing refuses.
         repair_id = claim['repair_task_id']
-        saved['review_repair_claims'][0]['state'] = 'CLAIMED'
-        store.update(TASK, review_repair_claims=saved['review_repair_claims'])
-        store.create({
-            **self._base_record(),
-            'task_id': repair_id,
-            'developer': None,
-            'completion': None,
-            'review_dispatch_claim': None,
-            'completion_events': [],
-        })
+        claimed_record = self._repair_source_record(claims=[dict(claim, state='CLAIMED')])
+        replay_store = self._new_store(
+            claimed_record,
+            self._valid_task_store_record(None, task_id=repair_id),
+        )
 
         for bad_guidance in (None, OTHER_GUIDANCE):
             with self.subTest(replay_bad=bad_guidance):
                 with self.assertRaises(LLMToolError) as caught:
                     review_repair.repair_review(
-                        store=store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
-                        github_get=_github_comments(record),
+                        store=replay_store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
+                        github_get=_github_comments(claimed_record),
                         current_head=lambda _t, _e: HEAD,
                         pm_guidance=bad_guidance,
                     )
@@ -329,8 +367,8 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
 
         replayed = []
         review_repair.repair_review(
-            store=store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
-            github_get=_github_comments(record),
+            store=replay_store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
+            github_get=_github_comments(claimed_record),
             dispatch_adapter=lambda **req: replayed.append(req) or {'status': 'DISPATCHED'},
             current_head=lambda _t, _e: HEAD,
             pm_guidance=GUIDANCE,
@@ -339,7 +377,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         self.assertEqual(replayed[0]['packet']['pm_guidance'], GUIDANCE)
 
     def test_without_guidance_and_older_stored_packet(self):
-        record = self._base_record()
+        record = self._repair_source_record()
         store, _res, dispatched = self._dispatch(record, pm_guidance=None)
         packet = dispatched[0]['packet']
         self.assertNotIn('pm_guidance', packet)
@@ -739,8 +777,8 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
     # Acceptance 4: counts, gates, write scope and read scope are unchanged.
 
     def test_guidance_does_not_change_counts_or_scopes(self):
-        rec_plain = self._base_record()
-        rec_guided = self._base_record()
+        rec_plain = self._repair_source_record()
+        rec_guided = self._repair_source_record()
         orig_read = list(rec_guided['developer']['read_paths'])
         orig_write = list(rec_guided['developer']['write_paths'])
 
@@ -759,6 +797,97 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             disp_plain[0]['packet']['findings_count'],
         )
 
+        # Open-dispute gate still refuses when pm_guidance is given.
+        rec_dispute = self._repair_source_record(review_disputes=[{
+            'finding_id': 'F1',
+            'pr': PR,
+            'head_sha': HEAD,
+            'review_version': 1,
+            'severity': 'High',
+            'state': 'OPEN',
+            'evidence_ref': f'https://github.com/owner/repo/pull/{PR}#issuecomment-502',
+            'opened_at': '2026-12-06T00:00:00Z',
+        }])
+        dispute_store = self._new_store(rec_dispute)
+        with self.assertRaises(LLMToolError) as caught:
+            review_repair.repair_review(
+                store=dispute_store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
+                github_get=_github_comments(rec_dispute),
+                current_head=lambda _t, _e: HEAD,
+                pm_guidance=GUIDANCE,
+            )
+        self.assertEqual(getattr(caught.exception, 'review_repair_code', None), 'REPAIR_DISPUTE_OPEN')
+        self.assertEqual(dispute_store.get(TASK).get('review_repair_claims', []), [])
+
+        # Read-scope gate still refuses when pm_guidance is given.
+        rec_scope = self._repair_source_record()
+        scope_store = self._new_store(rec_scope)
+        with patch.object(review_repair, '_registered_d6',
+                          return_value=(SimpleNamespace(root=str(self.temp.name)), None)), \
+             patch.object(read_scope_advice, 'git_tracked_files',
+                          return_value=['tools/llmtool/llmtool/foo.py',
+                                        'tools/llmtool/llmtool/bar.py']), \
+             self.assertRaises(LLMToolError) as caught:
+            review_repair.repair_review(
+                store=scope_store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
+                github_get=_github_comments(
+                    rec_scope,
+                    finding_line='Finding: F1 [High] tools/llmtool/llmtool/bar.py:10 Missing check.',
+                ),
+                current_head=lambda _t, _e: HEAD,
+                pm_guidance=GUIDANCE,
+            )
+        self.assertEqual(getattr(caught.exception, 'review_repair_code', None),
+                         'REPAIR_READ_SCOPE_MISSING')
+        self.assertEqual(scope_store.get(TASK).get('review_repair_claims', []), [])
+
+        # Review gate still refuses non-blocking verdicts and missing Debug RCA when pm_guidance is given.
+        rec_low = self._repair_source_record()
+        low_store = self._new_store(rec_low)
+        with self.assertRaises(LLMToolError) as caught:
+            review_repair.repair_review(
+                store=low_store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
+                github_get=_github_comments(
+                    rec_low,
+                    finding_line='Finding: F1 [Low] tools/llmtool/llmtool/foo.py:10 Minor note.',
+                ),
+                current_head=lambda _t, _e: HEAD,
+                pm_guidance=GUIDANCE,
+            )
+        self.assertEqual(getattr(caught.exception, 'review_repair_code', None),
+                         'REPAIR_NO_BLOCKING_FINDING')
+        self.assertEqual(low_store.get(TASK).get('review_repair_claims', []), [])
+
+        head_prefix = '0' if HEAD[0] != '0' else 'f'
+        prior_claims = [
+            {
+                'executor_task': EXECUTOR,
+                'pr': PR,
+                'head_sha': head_prefix + f'{i}' * 39,
+                'version': 1,
+                'attempt': i,
+                'state': 'DISPATCHED',
+                'comment_id': 400 + i,
+                'packet_sha256': f'{i}' * 64,
+                'claimed_at': '2026-12-06T00:00:00Z',
+                'family': f'pr-{PR}',
+                'repair_task_id': f'{i}' * 32,
+            }
+            for i in range(1, 4)
+        ]
+        rec_debug = self._repair_source_record(claims=prior_claims)
+        debug_store = self._new_store(rec_debug)
+        with self.assertRaises(LLMToolError) as caught:
+            review_repair.repair_review(
+                store=debug_store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
+                github_get=_github_comments(rec_debug),
+                current_head=lambda _t, _e: HEAD,
+                pm_guidance=GUIDANCE,
+            )
+        self.assertEqual(getattr(caught.exception, 'review_repair_code', None),
+                         'REPAIR_DEBUG_REQUIRED')
+        self.assertEqual(len(debug_store.get(TASK)['review_repair_claims']), 3)
+
     # Acceptance 6: root Task, split child, REPLAN Task, and continuation.
 
     def test_works_for_root_split_child_replan_and_continuation(self):
@@ -769,32 +898,35 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         now = '2026-12-06T00:00:00Z'
 
         cases = (
-            ('root', self._base_record(task_id=root_id), []),
-            ('split_child', self._base_record(
+            ('root', self._repair_source_record(task_id=root_id), []),
+            ('split_child', self._repair_source_record(
                 task_id=child_id,
                 lineage={
                     'lineage_id': root_id, 'kind': 'child', 'parent': root_id,
                     'replaces': [], 'state': 'OPEN', 'reason': 'split',
                     'base_sha': HEAD, 'recorded_at': now,
                 },
-            ), [self._base_record(task_id=root_id)]),
-            ('replan', self._base_record(
+            ), [self._valid_task_store_record(None, task_id=root_id)]),
+            ('replan', self._repair_source_record(
                 task_id=replan_id,
                 lineage={
                     'lineage_id': root_id, 'kind': 'replan', 'parent': root_id,
                     'replaces': [child_id], 'state': 'OPEN', 'reason': 'replan',
                     'base_sha': HEAD, 'recorded_at': now,
                 },
-            ), [self._base_record(task_id=root_id), self._base_record(task_id=child_id)]),
-            ('continuation', self._base_record(
+            ), [
+                self._valid_task_store_record(None, task_id=root_id),
+                self._valid_task_store_record(None, task_id=child_id),
+            ]),
+            ('continuation', self._repair_source_record(
                 task_id=cont_id,
                 continues=root_id,
-            ), [self._base_record(task_id=root_id)]),
+            ), [self._valid_task_store_record(None, task_id=root_id)]),
         )
 
         for name, target_rec, extra_records in cases:
             with self.subTest(kind=name):
-                store = _InMemoryTaskStore(target_rec, *extra_records)
+                store = self._new_store(target_rec, *extra_records)
                 dispatched = []
                 review_repair.repair_review(
                     store=store,
