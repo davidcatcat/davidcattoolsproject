@@ -6017,17 +6017,18 @@ def _agy_blocked_run_ended(developer):
 _D6_UNSET = object()
 
 
-def _agy_exit_nonzero_run_ended(developer, d6=_D6_UNSET):
+def _agy_exit_nonzero_run_ended(developer, d6=_D6_UNSET, record=None):
     """#3794: True only for an AGY non-zero exit whose run ended and left nothing.
 
     task_submission_cli records state BLOCKED with error code AGY_EXIT_NONZERO
     when the AGY route refuses after its process exited non-zero. With a
     confirmed cleanup, no committed artifact and no recorded partial work, the
     run is a no-change result like AGY_BLOCKED (#3190), so it may be retried.
-    When the caller supplies the live D6 snapshot, the working tree must also be
-    clean at the run's claim head (the recorded source head), with both the
-    observed and recorded result heads on that head; otherwise the outcome
-    stays unknown. A missing or unconfirmed cleanup, another route, a committed
+    The working tree must also be clean at the run's claim head (the recorded
+    source head), with both the observed and recorded result heads on that head;
+    otherwise the outcome stays unknown. When the caller supplies no snapshot,
+    the record's own completion evidence is read for the live D6. A missing
+    snapshot, a missing or unconfirmed cleanup, another route, a committed
     result or any recorded leftover edit is never this outcome.
     """
     if (type(developer) is not dict or developer.get('provider_profile') != 'agy' or
@@ -6048,9 +6049,17 @@ def _agy_exit_nonzero_run_ended(developer, d6=_D6_UNSET):
     if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
         return False
     if d6 is _D6_UNSET:
-        # The manual retry path has no live snapshot; the record's own evidence
-        # must show no leftover edit.
-        return True
+        # The record-only read must still check the live D6, never trust the
+        # record's own fields alone.
+        completion = record.get('completion') if type(record) is dict else None
+        executor_task = (completion.get('executor_task_id')
+                         if type(completion) is dict else None)
+        if type(executor_task) is not str:
+            return False
+        try:
+            d6 = _d6_snapshot(record, executor_task)
+        except Exception:
+            return False
     if type(d6) is not dict:
         return False
     return (d6.get('dirty') is False and d6.get('state') != 'DIRTY' and
@@ -6086,10 +6095,11 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
     on it.
 
     #3794: an AGY non-zero exit with a confirmed cleanup and no committed
-    result is a no-change answer when the D6 is clean at its claim head, so it
-    derives BLOCKED and the existing manual retry admits it. When d6 is given,
-    that live snapshot proves cleanliness; without it the record's own evidence
-    must show no leftover edit. Any other outcome keeps its former state.
+    result is a no-change answer only when the live D6 is clean at its claim
+    head, so it derives BLOCKED and the existing manual retry admits it. When
+    d6 is not given, the record's own completion evidence is read for that live
+    snapshot; without a readable clean snapshot the outcome stays UNKNOWN. Any
+    other outcome keeps its former state.
     """
     if type(repair_record) is not dict:
         return 'UNKNOWN'
@@ -6101,7 +6111,7 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
         return 'BLOCKED'
     if _agy_blocked_run_ended(developer):
         return 'BLOCKED'
-    if _agy_exit_nonzero_run_ended(developer, d6):
+    if _agy_exit_nonzero_run_ended(developer, d6, repair_record):
         return 'BLOCKED'
     profile = developer.get('provider_profile') if type(developer) is dict else None
     route_check = _START_FAILURE_ROUTE_CHECKS.get(profile)
