@@ -1212,25 +1212,42 @@ def _task_has_recorded_handoff(task):
     return type(claims) is list and bool(claims)
 
 
+def _task_has_earlier_lineage(task):
+    # #3678 I4: a continuation or split child/replan has earlier lineage Tasks
+    # whose Developers may have written part of the reviewed head.
+    if type(task) is not dict:
+        return False
+    if 'continues' in task:
+        return True
+    if 'lineage' not in task or task['lineage'] is None:
+        return False
+    lineage = task['lineage']
+    if type(lineage) is not dict:
+        return True
+    return lineage.get('kind') in ('child', 'replan')
+
+
 def _head_writer_families(task, store=None):
     """#3678 HF-1b: the HF-1a writer family set of a reviewed head, or None."""
     from . import reviewer_families
-    if store is None and _task_has_recorded_handoff(task):
+    if store is None and (_task_has_recorded_handoff(task) or
+                          _task_has_earlier_lineage(task)):
         from .task_store import TaskStore
         store = TaskStore()
     return reviewer_families.head_writer_families(task, store)
 
 
 def _review_task_family_compatible(task, reviewer_identity, store=None):
-    """#3678 HF-1b: refuse a Reviewer of any family that wrote the head.
+    """#3678 HF-1b / #3678 I4: refuse a Reviewer of any family that wrote the head.
 
-    With no recorded handoff the root author record decides, as on main;
-    otherwise the HF-1a set does (None, cannot establish, refuses).
+    With no recorded handoff and no earlier lineage Task, the root author
+    record decides, as on main; otherwise the head_writer_families set does
+    (None, cannot establish, refuses).
     """
     if type(task) is not dict or not _review_family_compatible(
             task.get('developer'), reviewer_identity):
         return False
-    if not _task_has_recorded_handoff(task):
+    if not _task_has_recorded_handoff(task) and not _task_has_earlier_lineage(task):
         return True
     from . import reviewer_families
     return reviewer_families.reviewer_allowed_for_families(
