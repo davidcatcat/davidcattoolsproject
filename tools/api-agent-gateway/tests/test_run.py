@@ -253,6 +253,8 @@ class StandaloneTests(unittest.TestCase):
                 os.path.join(llmtool, 'tests', 'test_gw_probe_finish_1019.py'),
                 # This only creates an empty package dir in a temporary tree.
                 os.path.join(llmtool, 'tests', 'test_user_config_plan.py'),
+                # This only creates an empty package dir for gw-agent route setup.
+                os.path.join(llmtool, 'tests', 'test_repair_pm_guidance_3615.py'),
             }
             self.assertLessEqual(set(hits.stdout.splitlines()), allowed)
 
