@@ -120,14 +120,15 @@ class ReconcileReport:
         """
         if self.consistent:
             return ('registry consistent: no findings',)
-        return tuple(
-            '- %s: %s (%s)' % (
-                finding.item,
-                ' + '.join(finding.reasons),
-                '; '.join('%s=%s' % kv for kv in finding.details),
-            )
-            for finding in self.findings
-        )
+        lines = []
+        for finding in self.findings:
+            header = '- %s: %s' % (finding.item, ' + '.join(finding.reasons))
+            if finding.details:
+                detail_text = '; '.join('%s=%s' % kv for kv in finding.details)
+                lines.append('%s (%s)' % (header, detail_text))
+            else:
+                lines.append(header)
+        return tuple(lines)
 
 
 def _bad_fields(mapping: Mapping[str, Any], required) -> Tuple[Tuple[str, str], ...]:
@@ -206,14 +207,21 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
         else:
             record_problems = (('type', type(record).__name__),)
         if record_problems:
-            path = record.get('path') if isinstance(record, Mapping) else None
-            if isinstance(path, str) and path.strip():
+            path_ok, raw_path = (
+                _valid_field(record, 'path', str)
+                if isinstance(record, Mapping)
+                else (False, None)
+            )
+            path = raw_path if path_ok else None
+            if path is not None:
                 recorded_paths.add(path)
+            item = _item_label(index, 'record')
             reasons = [INVALID_RECORD]
-            details = [record_problems]
+            details = list(record_problems)
         else:
             path = record['path']
             recorded_paths.add(path)
+            item = path
             reasons = []
             details = []
         # The record's observed worktree is the first entry with a usable
@@ -236,7 +244,6 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
         if observed is None:
             if path is not None:
                 reasons.append(GONE)
-                details.append(('observed', 'path absent from the worktree list'))
         else:
             locked_ok, locked = _valid_field(observed, 'locked', bool)
             if locked_ok and locked is not True:
@@ -259,10 +266,7 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
                 details.append(('recorded', record_head))
                 details.append(('observed', head))
         if reasons:
-            findings.append(Finding(_item_label(index, 'record'),
-                                    tuple(reasons),
-                                    tuple(detail for d in details
-                                          for detail in d)))
+            findings.append(Finding(item, tuple(reasons), tuple(details)))
 
     # Pass two: one finding per entry that needs attention -- malformed
     # entries carry every malformed field plus UNRECORDED_WORKTREE when
@@ -274,23 +278,27 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
         else:
             entry_problems = (('type', type(entry).__name__),)
         if entry_problems:
+            item = _item_label(index, 'entry')
             reasons = [MALFORMED_ENTRY]
-            details = [entry_problems]
-            path = entry.get('path') if isinstance(entry, Mapping) else None
+            details = list(entry_problems)
+            path_ok, raw_path = (
+                _valid_field(entry, 'path', str)
+                if isinstance(entry, Mapping)
+                else (False, None)
+            )
+            path = raw_path if path_ok else None
         else:
+            path = entry['path']
+            item = path
             reasons = []
             details = []
-            path = entry['path']
         # A path is usable only when it is a non-blank string; anything
         # else is already covered by the entry's own MALFORMED_ENTRY
         # finding, and no unrecorded-worktree claim is made for it.
-        if isinstance(path, str) and path.strip() and path not in recorded_paths:
+        if path is not None and path not in recorded_paths:
             reasons.append(UNRECORDED_WORKTREE)
             details.append(('observed', 'no registry record names this path'))
         if reasons:
-            findings.append(Finding(_item_label(index, 'entry'),
-                                    tuple(reasons),
-                                    tuple(detail for d in details
-                                          for detail in d)))
+            findings.append(Finding(item, tuple(reasons), tuple(details)))
 
     return ReconcileReport(findings=tuple(findings), consistent=not findings)

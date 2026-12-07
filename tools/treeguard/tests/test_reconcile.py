@@ -228,16 +228,17 @@ class ReconcileTests(unittest.TestCase):
 
     def test_invalid_record_with_usable_path_keeps_mismatch_reasons(self):
         # The invalid record's worktree lists a different branch and head:
-        # both mismatch reasons are kept in the same one finding.
+        # the valid head field's mismatch reason is kept in the same one
+        # finding (the missing branch is covered by INVALID_RECORD).
         record = {'path': '/tmp/wt-a', 'head': 'a' * 40}  # branch missing
         entry = _entry(branch='feature', head='b' * 40)
         report = reconcile([record], [entry])
         self.assertEqual(
             report.findings[0].reasons,
-            (INVALID_RECORD, BRANCH_MISMATCH, HEAD_MISMATCH))
+            (INVALID_RECORD, HEAD_MISMATCH))
         self.assertEqual(
             self.reasons(report),
-            [INVALID_RECORD, BRANCH_MISMATCH, HEAD_MISMATCH])
+            [INVALID_RECORD, HEAD_MISMATCH])
 
     def test_entry_locked_wrong_type_is_malformed_not_exception(self):
         # bool(0) is a real bool; the int 0 is not and must be rejected.
