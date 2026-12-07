@@ -951,7 +951,13 @@ class LiveTests(unittest.TestCase):
 
         def proc(pid, ppid, **facts):
             return P(pid, ppid, pid, "00:10", "S", "x", **facts)
-        ssh = ("ssh", "", "abcdef0", ("tests.test_x",))
+        # The command llmtool really starts (remote_test_part2._ssh_argv): the
+        # two time limits come before the modules.
+        sha = "abcdef0" + "1" * 33
+        ssh = board.monitor._remote_test_job(" ".join([
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "user@host", "python3", "-",
+            sha, sha, "/srv/repo", "/srv/venv/bin/python", "600", "3000", "test_alpha", "test_beta"]))
+        self.assertEqual(ssh, ("ssh", "", "abcdef0", ("test_alpha", "test_beta")))
         procs = [proc(10, 1, drive_task=ROOT),
                  proc(11, 10), proc(12, 11, job=ssh),             # below a helper of the drive
                  proc(20, 1, llmtool_run=("repair", CHILD)), proc(21, 20, job=ssh),
