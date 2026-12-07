@@ -253,6 +253,58 @@ class PmPackTests(unittest.TestCase):
         plain, _ = cards_for(summaries(record(ROOT)), {ROOT: "REPAIR_REVIEW"}, debugging=runs)
         self.assertEqual((plain[0]["debug_now"], plain[0]["rca"]), ("", False))
 
+    def test_a_running_high_debug_command_puts_its_card_in_debug_before_the_worktree_is_registered(self):
+        """#3650: PR #3726 stayed in the review area while `task high-debug`
+        ran, because its Debug worktree is registered minutes after the start."""
+        d6 = "work-agy-42-20261207"
+        sums = summaries(record(ROOT, completion={"executor_task_id": d6}))
+        procs = [mock.Mock(debug_task=ROOT, role="llmtool CLI", elapsed="03:20"),
+                 mock.Mock(debug_task=ROOT, role="llmtool CLI", elapsed="01:00"),
+                 mock.Mock(debug_task=OTHER, role="llmtool CLI (zombie)", elapsed="00:10"),
+                 mock.Mock(debug_task=CHILD, role="llmtool CLI", elapsed="?"),
+                 mock.Mock(debug_task="", role="llmtool CLI", elapsed="00:10"),
+                 mock.Mock(role="Codex CLI", elapsed="00:10")]
+        running = board.debug_tasks(procs, NOW)
+        self.assertEqual(running, {ROOT: NOW - 200, CHILD: None})
+        self.assertEqual(board.debug_tasks(None, NOW), {})
+        cards, _ = cards_for(sums, {ROOT: "RECORD_REVIEW_RESULT"}, debug_live=running)
+        self.assertEqual((cards[0]["debug_now"], cards[0]["debug_since"]),
+                         (board.DEBUG_STARTING, NOW - 200))
+        # the start is not readable: still in Debug, the time is unknown
+        cards, _ = cards_for(sums, {ROOT: "RECORD_REVIEW_RESULT"}, debug_live={ROOT: None})
+        self.assertEqual((cards[0]["debug_now"], cards[0]["debug_since"]),
+                         (board.DEBUG_STARTING, None))
+        # once the worktree is registered, the registry says who diagnoses
+        runs = {d6: {"by": "codex", "since": NOW - 30}}
+        cards, _ = cards_for(sums, {ROOT: "RECORD_REVIEW_RESULT"}, debugging=runs,
+                             debug_live=running)
+        self.assertEqual((cards[0]["debug_now"], cards[0]["debug_since"]), ("codex", NOW - 30))
+        # a Debug for another Task, or none, leaves the card where it was
+        for live in ({OTHER: NOW - 5}, {}, None):
+            cards, _ = cards_for(sums, {ROOT: "RECORD_REVIEW_RESULT"}, debug_live=live)
+            self.assertEqual((cards[0]["debug_now"], cards[0]["debug_since"]), ("", None))
+
+    def test_the_board_reads_running_debug_commands_from_its_process_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, ROOT + ".json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(record(ROOT), handle)
+            os.utime(path, (NOW - 10, NOW - 10))
+            scan = board.TaskScan(tmp, step_reader=mock.Mock(
+                task_step=lambda rec, read_child: "REPAIR_REVIEW"))
+            procs = []
+            made = board.Board(scan, process_source=lambda: procs, cli_source=lambda p: {},
+                               host_source=lambda: {})
+            self.assertEqual([c["debug_now"] for c in json.loads(made.refresh(NOW))["cards"]], [""])
+            procs.append(mock.Mock(drive_task="", llmtool_run=(), job=(), debug_task=ROOT,
+                                   role="llmtool CLI", elapsed="00:40"))
+            # the same second, nothing else changed: the new command alone redraws the card
+            self.assertEqual([(c["debug_now"], c["debug_since"])
+                              for c in json.loads(made.refresh(NOW))["cards"]],
+                             [(board.DEBUG_STARTING, NOW - 40)])
+            procs.clear()
+            self.assertEqual([c["debug_now"] for c in json.loads(made.refresh(NOW))["cards"]], [""])
+
     def test_the_board_reads_open_debug_worktrees_from_its_debug_source(self):
         d6 = "work-claude-42-20261205"
         with tempfile.TemporaryDirectory() as tmp:
