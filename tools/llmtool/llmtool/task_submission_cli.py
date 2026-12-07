@@ -7369,18 +7369,18 @@ def _developer_card_prefix(task, registration, provider):
         raise _prelaunch_error(label + '_SKILL_PIN_FAILED: PIN_INVALID',
                                label + '_SKILL_PIN_FAILED')
     # #2029: a merge during dispatch can leave the authenticated pin newer than the local fetch.
-    # #3715: ensure_main_commit already fetched once when the pin was not
-    # local. Only then can a second fetch here change the answer; a pin that
-    # is already local but off main keeps the existing not-on-main refusal.
-    ensured = task_completion.ensure_main_commit(registration.root, pinned)
+    # #3715: ensure_main_commit fetches once when the pin is not local, but a
+    # pin that is local yet off main can still appear on origin/main after a
+    # fresh fetch. Both refusals therefore fetch once more and report a failed
+    # fetch as its own cause.
+    task_completion.ensure_main_commit(registration.root, pinned)
     try:
         try:
             built = skill_manifest.build_role_cards(
                 registration.root, pinned, route, main_ref=skill_manifest.DEFAULT_MAIN_REF)
         except skill_manifest.SkillManifestError as exc:
-            if (exc.code in (skill_manifest.SKILL_MANIFEST_COMMIT_NOT_LOCAL,
-                             skill_manifest.SKILL_MANIFEST_COMMIT_NOT_ON_MAIN) and
-                    ensured is False):
+            if exc.code in (skill_manifest.SKILL_MANIFEST_COMMIT_NOT_LOCAL,
+                            skill_manifest.SKILL_MANIFEST_COMMIT_NOT_ON_MAIN):
                 # #3715: name a failed fetch as its own cause. A successful
                 # fetch that still cannot place the commit keeps the existing
                 # not-on-main refusal.

@@ -92,12 +92,21 @@ class CardPinFetchTests(unittest.TestCase):
         self.assertEqual(digest, hashlib.sha256(prefix.encode('utf-8')).hexdigest())
         self.assertEqual(fetch.call_count, 1)
 
-    def test_local_pin_off_main_keeps_not_on_main_without_a_second_fetch(self):
+    def test_local_pin_off_main_fetches_and_keeps_not_on_main(self):
         value, exc, fetch = self._run(
-            [SkillManifestError(NOT_ON_MAIN)], True, ensured=True)
+            [SkillManifestError(NOT_ON_MAIN), SkillManifestError(NOT_ON_MAIN)], True,
+            ensured=True)
         self.assertIsNone(value)
         self.assertEqual(exc.code, NOT_ON_MAIN)
-        self.assertEqual(fetch.call_count, 0)
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_local_pin_off_main_with_failed_fetch_has_its_own_code(self):
+        value, exc, fetch = self._run(
+            [SkillManifestError(NOT_ON_MAIN), SkillManifestError(NOT_ON_MAIN)], False,
+            ensured=True)
+        self.assertIsNone(value)
+        self.assertEqual(exc.code, task_submission_cli.SKILL_MANIFEST_FETCH_FAILED)
+        self.assertEqual(fetch.call_count, 1)
 
 
 class FetchHelperTests(unittest.TestCase):
