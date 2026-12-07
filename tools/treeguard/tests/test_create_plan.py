@@ -6,6 +6,13 @@ together in the documented order, every invalid-input reason, the never-raises
 guarantee, the no-filesystem-access guarantee, and that the module imports
 nothing from the other TreeGuard modules.
 
+Notes:
+
+* A ``/`` is a valid Git branch namespace character, so a branch with a slash
+  is accepted; only whitespace is malformed.
+* The list inputs must be ``list`` objects; a tuple (or set, string, ...)
+  is refused with the fixed ``invalid-input`` reason.
+
 Nothing is written outside a temporary directory.
 """
 
@@ -214,10 +221,15 @@ class TestShapeReasons(_PlanCaseBase):
         self.assert_refused(result, ['path-relative'])
 
     def test_relative_parent_step_path(self):
-        # A relative path with a parent step reports only the relative
-        # reason; the parent step cannot be classified without a root.
+        # A relative path with a parent step carries both reasons, in the
+        # documented order.
         result = self.plan(path='..')
-        self.assert_refused(result, ['path-relative'])
+        self.assert_refused(result, ['path-relative', 'path-parent-step'])
+        self.assert_reasons_in_documented_order(result)
+
+    def test_relative_path_with_nested_parent_step(self):
+        result = self.plan(path='a/../b')
+        self.assert_refused(result, ['path-relative', 'path-parent-step'])
 
     def test_path_with_dot_segment(self):
         result = self.plan(path='/home/dev/./wt-r2')
@@ -235,8 +247,20 @@ class TestShapeReasons(_PlanCaseBase):
         result = self.plan(path=self.PATH + '/')
         self.assert_refused(result, ['path-malformed'])
 
-    def test_branch_with_slash(self):
-        result = self.plan(branch=self.BRANCH + '/x')
+    def test_branch_with_slash_is_accepted(self):
+        # A '/' is a valid Git branch namespace character, so an unused
+        # branch with a slash must yield the full five-step plan.
+        result = self.plan(branch='feature/r2')
+        self.assertEqual(result['reasons'], [])
+        self.assertEqual(
+            [step['step'] for step in result['steps']],
+            [STEP_ADD_WORKTREE, STEP_VERIFY_HEAD_BRANCH, STEP_WRITE_RECORD,
+             STEP_LOCK_WORKTREE, STEP_MARK_USABLE])
+        for step in result['steps']:
+            self.assertEqual(step['branch'], 'feature/r2')
+
+    def test_branch_with_slash_and_space_is_malformed(self):
+        result = self.plan(branch='feature/r2 x')
         self.assert_refused(result, ['branch-malformed'])
 
     def test_branch_with_space(self):
@@ -257,6 +281,19 @@ class TestInvalidListInputs(_PlanCaseBase):
 
     def test_record_paths_set(self):
         result = self.plan(record_paths={self.PATH})
+        self.assert_refused(result, ['invalid-input'])
+
+    def test_worktree_paths_tuple_is_refused(self):
+        # A tuple is a non-list and is refused even when it holds strings.
+        result = self.plan(worktree_paths=(self.PATH,))
+        self.assert_refused(result, ['invalid-input'])
+
+    def test_branch_names_tuple_is_refused(self):
+        result = self.plan(branch_names=(self.BRANCH,))
+        self.assert_refused(result, ['invalid-input'])
+
+    def test_record_paths_tuple_is_refused(self):
+        result = self.plan(record_paths=(self.PATH,))
         self.assert_refused(result, ['invalid-input'])
 
     def test_worktree_paths_non_string_member(self):
@@ -289,7 +326,8 @@ class TestNeverRaises(_PlanCaseBase):
 
     WEIRD_SCALARS = (None, 12345, 1.5, True, _full_40_hex(), b'/x',
                      ['nested'], object(), _EqRaises())
-    WEIRD_LISTS = (None, 42, 'string', {0: 1}, [None],
+    WEIRD_LISTS = (None, 42, 'string', (self.PATH,), {0: 1}, {self.PATH},
+                   [None],
                    [12345, '/home/dev/scratch/wt-r2', None], [_EqRaises()])
 
     def _check_result(self, result):
@@ -348,7 +386,8 @@ class TestPurity(_PlanCaseBase):
             self.plan()
             # '/' is a string path, so only the malformed-shape reason applies.
             self.assert_refused(self.plan(path='/'), ['path-malformed'])
-            self.assert_refused(self.plan(branch='x/y'),
+            # A whitespace character (not the allowed '/') is malformed.
+            self.assert_refused(self.plan(branch='x y'),
                                 ['branch-malformed'])
             self.assert_refused(self.plan(worktree_paths=[None]),
                                 ['invalid-input'])

@@ -14,23 +14,24 @@ The single entry point :func:`plan_worktree_creation` accepts:
   leading ``/`` (absolute), no duplicate ``/``, no empty segment, and no
   ``.`` or ``..`` segment (no parent step).
 * ``branch``: the requested new branch name. Must be a non-empty ``str`` with
-  no ``/`` (no ref namespace) and no whitespace.
+  no whitespace. Git branch namespaces use ``/``, so a slash is allowed.
 * ``base_commit``: the base commit to start from. Must be a full
   40-character lower-case hexadecimal string.
 * ``existing_worktree_paths``: the paths already used by worktrees. Must be a
-  ``list`` (or ``tuple``) of strings; anything else, or a non-string member,
-  is an invalid input.
+  ``list`` of strings; a non-list, or a non-string member, is an invalid
+  input.
 * ``existing_branch_names``: the branch names that already exist. Must be a
-  ``list`` (or ``tuple``) of strings; anything else, or a non-string member,
-  is an invalid input.
+  ``list`` of strings; a non-list, or a non-string member, is an invalid
+  input.
 * ``registry_record_paths``: the paths already named by registry records.
-  Must be a ``list`` (or ``tuple``) of strings; anything else, or a
-  non-string member, is an invalid input.
+  Must be a ``list`` of strings; a non-list, or a non-string member, is an
+  invalid input.
 
 Reason codes (fixed order, first to last)
 -----------------------------------------
-1. ``'invalid-input'`` -- a list input is not a list/tuple of strings, or a
-   member is not a string.
+1. ``'invalid-input'`` -- a list input is not a list of strings, or a
+   member is not a string. A tuple, set, string, ``None`` or number is a
+   non-list.
 2. ``'path-not-string'`` -- ``path`` is not a ``str``.
 3. ``'branch-not-string'`` -- ``branch`` is not a ``str``.
 4. ``'base-not-string'`` -- ``base_commit`` is not a ``str``.
@@ -42,10 +43,13 @@ Reason codes (fixed order, first to last)
 9. ``'path-malformed'`` -- ``path`` has a duplicate ``/`` or an empty
    segment.
 10. ``'path-parent-step'`` -- ``path`` contains a ``.`` or ``..`` segment.
+    Reasons 8-10 are independent, so a path can carry several at once (e.g. a
+    relative path that also has a parent step).
 11. ``'path-used-by-worktree'`` -- ``path`` is already used by a worktree.
 12. ``'path-in-registry'`` -- ``path`` is already named by a registry record.
 13. ``'branch-exists'`` -- ``branch`` already exists as a branch name.
-14. ``'branch-malformed'`` -- ``branch`` contains ``/`` or whitespace.
+14. ``'branch-malformed'`` -- ``branch`` contains whitespace. (A ``/`` is
+    allowed; Git branch namespaces use it.)
 
 All reasons that apply are returned together, in the fixed order above, and
 no step is returned whenever any reason applies. Reason codes never contain
@@ -94,8 +98,9 @@ CREATE_STEP_ORDER = (
 # Full 40-character lower-case hexadecimal commit id.
 _BASE_COMMIT_RE = re.compile(r'[0-9a-f]{40}')
 
-# Branch names must not contain a ref namespace slash or whitespace.
-_BRANCH_MALFORMED_RE = re.compile(r'/|\s')
+# Branch names must not contain whitespace. A '/' is allowed because Git
+# branch namespaces use it.
+_BRANCH_MALFORMED_RE = re.compile(r'\s')
 
 
 def _is_full_40_hex(value):
@@ -106,24 +111,25 @@ def _is_full_40_hex(value):
 
 
 def _path_segments(value):
-    """Return the path segments of ``value``, or None when malformed.
+    """Return the ``/``-separated segments of ``value`` (non-empty path).
 
-    A valid absolute path has exactly the form ``/seg/seg/...``: it starts
-    with ``/``, has no duplicate ``/`` and no empty segment.
+    For an absolute path the leading ``/`` is dropped, so ``/a/b`` yields
+    ``['a', 'b']`` and ``/`` yields ``['']``. For a relative path the whole
+    value is split, so ``../x`` yields ``['..', 'x']``. Empty segments are
+    preserved so the caller can detect a duplicate ``/`` or a trailing ``/``.
     """
-    if not value.startswith('/'):
-        return None
-    if value.endswith('/'):
-        return None
-    segments = value[1:].split('/')
-    if any(segment == '' for segment in segments):
-        return None
-    return segments
+    if value.startswith('/'):
+        return value[1:].split('/')
+    return value.split('/')
 
 
 def _is_bad_string_list(value):
-    """Return True when a list input is not a list/tuple of strings."""
-    if not isinstance(value, (list, tuple)):
+    """Return True when a list input is not a list of strings.
+
+    A tuple (or set, string, ``None``, number, ...) is a non-list and is
+    therefore an invalid input.
+    """
+    if not isinstance(value, list):
         return True
     return any(not isinstance(member, str) for member in value)
 
@@ -131,10 +137,10 @@ def _is_bad_string_list(value):
 def _in_string_list(value, items):
     """Return True when ``value`` is in ``items`` (safe on malformed items).
 
-    Only string members are compared, so a malformed list can never cause a
-    raised exception.
+    ``items`` must be a list; only string members are compared, so a
+    malformed list can never cause a raised exception.
     """
-    if not isinstance(items, (list, tuple)):
+    if not isinstance(items, list):
         return False
     return any(member == value for member in items
                if isinstance(member, str))
@@ -185,15 +191,15 @@ def plan_worktree_creation(path, branch, base_commit,
         reasons.append('base-not-full-40-hex')
 
     # 8-10. Path shape (only for a non-empty string path; the empty path
-    #       already carries 'path-empty').
+    #       already carries 'path-empty'). Each check is independent, so a
+    #       path can carry several of these reasons at once.
     if path_is_str and path:
+        if not path.startswith('/'):
+            reasons.append('path-relative')
         segments = _path_segments(path)
-        if segments is None:
-            if not path.startswith('/'):
-                reasons.append('path-relative')
-            else:
-                reasons.append('path-malformed')
-        elif any(segment in ('.', '..') for segment in segments):
+        if any(segment == '' for segment in segments):
+            reasons.append('path-malformed')
+        if any(segment in ('.', '..') for segment in segments):
             reasons.append('path-parent-step')
 
     # 11-13. Facts about existing worktrees, records and branches.
