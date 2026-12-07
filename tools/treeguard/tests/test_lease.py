@@ -4,6 +4,7 @@ import ast
 import importlib.util
 import json
 import os
+import py_compile
 import shutil
 import stat
 import subprocess
@@ -19,35 +20,6 @@ ROOT = _TESTS_DIR.parent
 _SOURCE_PATH = ROOT / 'treeguard' / 'lease.py'
 _WORKSPACE = None
 lease = None
-
-
-def _discard_own_bytecode_cache():
-    """Remove the cache discovery wrote for this module before setUpModule.
-
-    Standard discovery imports this source file before ``setUpModule`` runs, so
-    the interpreter can cache that import inside the source directory.  Delete
-    only this module's cache, then the cache directory when it is empty, so no
-    test artifact is left in the source tree.  No interpreter setting is changed.
-    """
-    try:
-        cache = Path(importlib.util.cache_from_source(__file__)).resolve()
-    except (NotImplementedError, ValueError, OSError):
-        return
-    if _TESTS_DIR.resolve() not in cache.parents:
-        return
-    try:
-        cache.unlink()
-    except FileNotFoundError:
-        pass
-    except OSError:
-        return
-    try:
-        cache.parent.rmdir()
-    except OSError:
-        pass
-
-
-_discard_own_bytecode_cache()
 
 
 def setUpModule():
@@ -67,7 +39,6 @@ def setUpModule():
 def tearDownModule():
     if _WORKSPACE is not None:
         shutil.rmtree(_WORKSPACE, ignore_errors=True)
-    _discard_own_bytecode_cache()
 
 
 CHILD = r'''
@@ -376,14 +347,79 @@ class LeaseTests(unittest.TestCase):
             for needle in needles:
                 self.assertNotIn(needle, source)
 
-    def test_discovery_leaves_no_bytecode_cache_in_the_source_tree(self):
+    def _run_python(self, arguments):
+        return subprocess.run(
+            [sys.executable] + arguments,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+
+    def _copy_lease_fixture(self, directory):
+        # Minimal fixture holding the two required files, never a repo clone.
+        root = Path(directory)
+        tests = root / 'tests'
+        package = root / 'treeguard'
+        tests.mkdir()
+        package.mkdir()
+        shutil.copyfile(Path(__file__), tests / 'test_lease.py')
+        shutil.copyfile(_SOURCE_PATH, package / 'lease.py')
+        return tests
+
+    def test_supported_launch_writes_nothing_into_the_source_fixture(self):
+        # Bytecode writing is disabled before discovery imports any module, so
+        # importing this test module leaves the fixture's sources untouched.
+        with tempfile.TemporaryDirectory(dir=_TEMP_DIR) as fixture:
+            tests = self._copy_lease_fixture(fixture)
+            root = Path(fixture)
+            before = sorted(str(path.relative_to(root)) for path in root.rglob('*'))
+            result = self._run_python([
+                '-B', '-m', 'unittest', 'discover', '-s', str(tests), '-t', str(tests),
+                '-k', 'test_test_directory_needs_no_package_marker',
+            ])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            after = sorted(str(path.relative_to(root)) for path in root.rglob('*'))
+            self.assertEqual(after, before)
+
+    def test_existing_valid_bytecode_cache_is_not_deleted_or_replaced(self):
+        with tempfile.TemporaryDirectory(dir=_TEMP_DIR) as fixture:
+            tests = self._copy_lease_fixture(fixture)
+            cache = Path(py_compile.compile(str(tests / 'test_lease.py'), doraise=True))
+            self.assertTrue(cache.is_file())
+            contents = cache.read_bytes()
+            modified = cache.stat().st_mtime_ns
+            result = self._run_python([
+                '-m', 'unittest', 'discover', '-s', str(tests), '-t', str(tests),
+                '-k', 'no_test_matches_this_filter',
+            ])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(cache.is_file())
+            self.assertEqual(cache.read_bytes(), contents)
+            self.assertEqual(cache.stat().st_mtime_ns, modified)
+
+    def test_failed_discovery_keeps_cleanup_inside_its_own_temporary_directory(self):
+        fixture = tempfile.mkdtemp(prefix='treeguard-lease-failure-', dir=_TEMP_DIR)
         try:
-            cache = Path(importlib.util.cache_from_source(__file__)).resolve()
-        except (NotImplementedError, ValueError, OSError):
-            self.skipTest('the interpreter defines no cache path')
-        if _TESTS_DIR.resolve() not in cache.parents:
-            self.skipTest('bytecode caching is redirected away from the source tree')
-        self.assertFalse(cache.exists())
+            root = Path(fixture)
+            (root / 'test_failing.py').write_text(
+                'import tempfile\n'
+                'import unittest\n\n\n'
+                'class FailingTests(unittest.TestCase):\n'
+                '    def test_fails_after_creating_a_temporary_directory(self):\n'
+                '        with tempfile.TemporaryDirectory() as scratch:\n'
+                '            self.assertTrue(scratch)\n'
+                '            self.fail("expected failure")\n',
+                encoding='utf-8',
+            )
+            result = self._run_python([
+                '-B', '-m', 'unittest', 'discover', '-s', str(root), '-t', str(root),
+            ])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(sorted(path.name for path in root.iterdir()),
+                             ['test_failing.py'])
+        finally:
+            shutil.rmtree(fixture, ignore_errors=True)
 
     def test_module_is_imported_from_a_temporary_directory(self):
         workspace = Path(_WORKSPACE).resolve()
