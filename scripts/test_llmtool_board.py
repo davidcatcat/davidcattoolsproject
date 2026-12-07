@@ -1022,6 +1022,33 @@ class CiTests(unittest.TestCase):
             13: {"mac": "skipped"},
         })
 
+    def test_running_shard_jobs_make_a_skipped_or_missing_check_read_as_running(self):
+        """PR #3747, 2026-12-07: the Mac shards ran for 21 minutes while the
+        chip said 略過 (the skipped check of the run before the `mac-ci` label)."""
+        head = board.monitor.HeadChecks
+        mac = frozenset({"mac"})
+        checks = {
+            (20, self.SHA): head(frozenset({"linux", "mac"}), {
+                "linux": ("completed", "success"), "mac": ("completed", "skipped")}, False, mac),
+            (21, self.SHA): head(frozenset({"linux"}), {"linux": ("completed", "success")},
+                                 False, mac),
+            # a finished or running check of its own keeps its own state
+            (22, self.SHA): head(frozenset({"mac"}), {"mac": ("completed", "failure")}, False, mac),
+            (23, self.SHA): head(frozenset({"mac"}), {"mac": ("completed", "success")}, False, mac),
+            (24, self.SHA): head(None, None, False, mac),
+            (25, self.SHA): head(frozenset({"linux", "mac"}), {
+                "linux": ("completed", "skipped"), "mac": ("completed", "skipped")}, False,
+                frozenset({"linux"})),
+        }
+        self.assertEqual(board.ci_badges(checks), {
+            20: {"linux": "pass", "mac": "running"},
+            21: {"linux": "pass", "mac": "running"},
+            22: {"mac": "fail"},
+            23: {"mac": "pass"},
+            24: {"all": board.UNKNOWN},
+            25: {"linux": "running", "mac": "skipped"},
+        })
+
     def test_only_unfinished_cards_with_an_open_pr_get_chips(self):
         cards = [{"pr": 10, "column": "reviewing"}, {"pr": 10, "column": "done"},
                  {"pr": 99, "column": "testing"}, {"pr": None, "column": "developing"}]

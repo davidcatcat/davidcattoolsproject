@@ -9694,6 +9694,26 @@ class PrBoardTests(unittest.TestCase):
         found = mon.pr_head_checks(self._answer(self._node(1, self.SHA, runs=bad + [failed])))
         self.assertEqual(found[(1, self.SHA)].runs, {"linux": ("completed", "failure")})
 
+    def test_unfinished_shard_jobs_on_the_head_are_named_for_display(self):
+        """PR #3747, 2026-12-07: a labelled Mac run starts its shards first, so
+        the newest `check (macOS 3.13)` is still the skipped one of the run
+        before the label. The shard jobs say that the Mac check is running."""
+        runs = [self._run(10, self.LINUX), self._run(20, self.MAC, conclusion="SKIPPED"),
+                self._run(30, "shards (1/3)", status="IN_PROGRESS", conclusion=None),
+                self._run(31, "shards (2/3)", status="QUEUED", conclusion=None),
+                self._run(32, "linux shard 1/3 (3.14)"),
+                self._run(33, "select"), {"__typename": "StatusContext"}, None,
+                self._run(34, "shards (3/3)", conclusion="SKIPPED")]
+        found = mon.pr_head_checks(self._answer(self._node(1, self.SHA, runs=runs)))[(1, self.SHA)]
+        self.assertEqual(found.parts_running, frozenset({"mac"}))
+        self.assertEqual(found.runs, {"linux": ("completed", "success"),
+                                      "mac": ("completed", "skipped")})   # the gate's reading is unchanged
+        done = [self._run(10, self.LINUX), self._run(30, "shards (1/3)"),
+                self._run(35, "linux shard 2/3 (3.14)", status="IN_PROGRESS", conclusion=None)]
+        found = mon.pr_head_checks(self._answer(self._node(1, self.SHA, runs=done)))[(1, self.SHA)]
+        self.assertEqual(found.parts_running, frozenset({"linux"}))
+        self.assertEqual(mon.HeadChecks(None, None).parts_running, frozenset())
+
     def test_results_are_keyed_by_pr_number_and_full_head_sha(self):
         # Two open PRs whose heads share the seven-character prefix abcdef0.
         first, second = "abcdef0" + "1" * 33, "abcdef0" + "2" * 33

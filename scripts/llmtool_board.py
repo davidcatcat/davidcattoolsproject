@@ -1108,7 +1108,9 @@ def ci_badges(checks) -> dict:
     A check shows when the PR's changed paths require it or a run of it exists
     on the head. State: pass, fail, running, waiting (required, no run yet),
     skipped (a skipped check the PR does not need gets no chip); a PR whose
-    check list could not be read is {"all": UNKNOWN}."""
+    check list could not be read is {"all": UNKNOWN}. A check whose shard jobs
+    run on the head, while the check itself has no run yet or only a skipped
+    one (the run before the `mac-ci` label), is running, not skipped."""
     out: dict = {}
     for key, head in (checks or {}).items():
         number = key[0] if type(key) is tuple and key else None
@@ -1119,10 +1121,16 @@ def ci_badges(checks) -> dict:
             out[number] = {"all": UNKNOWN}
             continue
         required = getattr(head, "required", None)
-        wanted = set(runs) | set(required or ())
+        parts = getattr(head, "parts_running", None)
+        parts = parts if type(parts) in (set, frozenset) else ()
+        wanted = set(runs) | set(required or ()) | set(parts)
         badge = {}
         for check in CI_KEYS:
             if check not in wanted:
+                continue
+            if check in parts and (check not in runs or runs[check] in (
+                    ("completed", "skipped"), ("completed", "neutral"))):
+                badge[check] = "running"
                 continue
             if (required is not None and check not in required and check in runs
                     and runs[check] == ("completed", "skipped")):
