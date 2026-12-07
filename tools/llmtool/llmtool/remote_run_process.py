@@ -7,6 +7,7 @@ import json
 import math
 import re
 import subprocess
+import time
 from typing import Any, Callable, Mapping, Sequence
 
 from .developer_routes.base import MAX_STDERR_BYTES, MAX_STDOUT_BYTES, RouteError
@@ -36,7 +37,7 @@ _USER_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_-]{0,31}\Z')
 _ABS_POSIX_PATH_RE = re.compile(r'/[A-Za-z0-9._/-]{1,1023}\Z')
 _STARTED_HEADER = b'LLMTOOL_RUN_V1:STARTED\n'
 
-_REMOTE_SCRIPT_TEMPLATE = r'''import base64, json, os, select, selectors, signal, subprocess, sys, time
+_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, select, selectors, signal, subprocess, sys, time
 
 FIXED_ENV_NAMES = (
     'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
@@ -62,27 +63,144 @@ def _handle_term_signal(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-def _kill_process_group(proc, timeout):
-    pgid = proc.pid
+def _enable_subreaper():
+    if not sys.platform.startswith('linux'):
+        return
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(36, 1, 0, 0, 0)
+    except Exception:
+        pass
+
+
+def _reap_children():
+    while True:
+        try:
+            pid, _status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        except OSError:
+            return
+        if pid == 0:
+            return
+
+
+def _read_process_table():
+    entries = []
+    if os.path.isdir('/proc'):
+        try:
+            names = os.listdir('/proc')
+        except OSError:
+            names = []
+        for name in names:
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            try:
+                with open(f'/proc/{pid}/stat', 'r', encoding='utf-8', errors='replace') as fh:
+                    stat_line = fh.read()
+            except OSError:
+                continue
+            rparen = stat_line.rfind(')')
+            if rparen == -1:
+                continue
+            fields = stat_line[rparen + 2:].split()
+            if len(fields) < 20:
+                continue
+            state = fields[0]
+            try:
+                ppid = int(fields[1])
+            except ValueError:
+                continue
+            start_token = fields[19]
+            entries.append((pid, ppid, state, start_token))
+        return entries
+    try:
+        res = subprocess.run(
+            ['ps', '-axo', 'pid=,ppid=,state=,lstart='],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            shell=False,
+            check=False,
+            timeout=2.0,
+        )
+    except Exception:
+        return entries
+    for line in res.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        entries.append((pid, ppid, parts[2], parts[3].strip()))
+    return entries
+
+
+def _list_descendants(owner_pid):
+    children_by_ppid = {}
+    for pid, ppid, state, start_token in _read_process_table():
+        if state.startswith('Z'):
+            continue
+        children_by_ppid.setdefault(ppid, []).append((pid, start_token))
+    descendants = []
+    seen = {owner_pid}
+    queue = [owner_pid]
+    while queue:
+        current = queue.pop(0)
+        for child_pid, start_token in children_by_ppid.get(current, ()):
+            if child_pid in seen:
+                continue
+            seen.add(child_pid)
+            descendants.append((child_pid, start_token))
+            queue.append(child_pid)
+    return descendants
+
+
+def _signal_descendants(descendants, sig, known_tokens):
+    for pid, start_token in descendants:
+        if pid in known_tokens and known_tokens[pid] != start_token:
+            continue
+        known_tokens[pid] = start_token
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _kill_process_tree(proc, timeout):
+    owner_pid = os.getpid()
     term_wait = min(0.1, timeout * 0.05)
     kill_wait = min(0.5, timeout * 0.1)
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=term_wait)
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=kill_wait)
-        return True
-    except subprocess.TimeoutExpired:
-        return False
+    known_tokens = {}
+
+    term_deadline = time.monotonic() + term_wait
+    while True:
+        _reap_children()
+        descendants = _list_descendants(owner_pid)
+        if not descendants and proc.poll() is not None:
+            return True
+        _signal_descendants(descendants, signal.SIGTERM, known_tokens)
+        if time.monotonic() >= term_deadline:
+            break
+        time.sleep(min(0.01, max(0.0, term_deadline - time.monotonic())))
+
+    kill_deadline = time.monotonic() + kill_wait
+    while True:
+        _reap_children()
+        descendants = _list_descendants(owner_pid)
+        if not descendants and proc.poll() is not None:
+            return True
+        _signal_descendants(descendants, signal.SIGKILL, known_tokens)
+        if time.monotonic() >= kill_deadline:
+            break
+        time.sleep(min(0.01, max(0.0, kill_deadline - time.monotonic())))
+
+    _reap_children()
+    return proc.poll() is not None and not _list_descendants(owner_pid)
 
 
 def _main():
@@ -94,12 +212,23 @@ def _main():
     max_stdout = payload['max_stdout_bytes']
     max_stderr = payload['max_stderr_bytes']
 
+    deadline = time.monotonic() + timeout
     _write_frame(b'LLMTOOL_RUN_V1:STARTED\n')
 
     if os.geteuid() == 0 or os.getuid() == 0:
         msg = b'refusing to run as uid 0\n'[:max_stderr]
         _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
         _write_frame(b'X 126\n')
+        return 0
+
+    _enable_subreaper()
+    for sig_name in ('SIGTERM', 'SIGHUP'):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            signal.signal(sig, _handle_term_signal)
+
+    if time.monotonic() >= deadline:
+        _write_frame(b'T 1\n')
         return 0
 
     host_env = {name: os.environ[name] for name in FIXED_ENV_NAMES if name in os.environ}
@@ -121,7 +250,6 @@ def _main():
         _write_frame(b'X 127\n')
         return 0
 
-    deadline = time.monotonic() + timeout
     out_total = 0
     err_total = 0
     selector = selectors.DefaultSelector()
@@ -129,10 +257,6 @@ def _main():
     if hasattr(select, 'poll'):
         poller = select.poll()
         poller.register(sys.stdout.fileno(), 0)
-    for sig_name in ('SIGTERM', 'SIGHUP'):
-        sig = getattr(signal, sig_name, None)
-        if sig is not None:
-            signal.signal(sig, _handle_term_signal)
     completed = False
     try:
         for stream, tag in ((proc.stdout, b'O'), (proc.stderr, b'E')):
@@ -143,8 +267,8 @@ def _main():
                 return 1
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _kill_process_group(proc, timeout)
-                _write_frame(b'T\n')
+                cleaned = _kill_process_tree(proc, timeout)
+                _write_frame(b'T 1\n' if cleaned else b'T 0\n')
                 completed = True
                 return 0
             for key, _ in selector.select(min(remaining, 0.1)):
@@ -155,15 +279,15 @@ def _main():
                 if key.data == b'O':
                     out_total += len(chunk)
                     if out_total > max_stdout:
-                        _kill_process_group(proc, timeout)
-                        _write_frame(b'L stdout\n')
+                        cleaned = _kill_process_tree(proc, timeout)
+                        _write_frame(b'L stdout 1\n' if cleaned else b'L stdout 0\n')
                         completed = True
                         return 0
                 else:
                     err_total += len(chunk)
                     if err_total > max_stderr:
-                        _kill_process_group(proc, timeout)
-                        _write_frame(b'L stderr\n')
+                        cleaned = _kill_process_tree(proc, timeout)
+                        _write_frame(b'L stderr 1\n' if cleaned else b'L stderr 0\n')
                         completed = True
                         return 0
                 _write_frame(key.data + f' {len(chunk)}\n'.encode('ascii') + chunk)
@@ -172,8 +296,8 @@ def _main():
                 return 1
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _kill_process_group(proc, timeout)
-                _write_frame(b'T\n')
+                cleaned = _kill_process_tree(proc, timeout)
+                _write_frame(b'T 1\n' if cleaned else b'T 0\n')
                 completed = True
                 return 0
             try:
@@ -188,7 +312,7 @@ def _main():
         return 1
     finally:
         if not completed:
-            _kill_process_group(proc, timeout)
+            _kill_process_tree(proc, timeout)
         selector.close()
         proc.stdout.close()
         proc.stderr.close()
@@ -264,6 +388,18 @@ def _ssh_transport(argv: Sequence[str], script: str, timeout: int | float) -> su
     )
 
 
+class _RemoteTimeout(TimeoutError):
+    def __init__(self, cleanup_confirmed: bool) -> None:
+        super().__init__('remote process timed out')
+        self.cleanup_confirmed = cleanup_confirmed
+
+
+class _RemoteOutputTooLarge(RouteError):
+    def __init__(self, cleanup_confirmed: bool) -> None:
+        super().__init__(REMOTE_OUTPUT_TOO_LARGE, facts={'result_known': False})
+        self.cleanup_confirmed = cleanup_confirmed
+
+
 def _parse_framed_output(
     raw: bytes,
     *,
@@ -285,10 +421,14 @@ def _parse_framed_output(
         header = raw[pos:nl]
         pos = nl + 1
 
-        if header == b'T':
-            raise TimeoutError('remote process timed out')
-        if header in (b'L stdout', b'L stderr'):
-            raise RouteError(REMOTE_OUTPUT_TOO_LARGE, facts={'result_known': False})
+        if header in (b'T', b'T 1'):
+            raise _RemoteTimeout(True)
+        if header == b'T 0':
+            raise _RemoteTimeout(False)
+        if header in (b'L stdout', b'L stderr', b'L stdout 1', b'L stderr 1'):
+            raise _RemoteOutputTooLarge(True)
+        if header in (b'L stdout 0', b'L stderr 0'):
+            raise _RemoteOutputTooLarge(False)
         if header.startswith(b'X '):
             if pos != total_len:
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
@@ -346,7 +486,16 @@ def build_remote_runner(
         raise RouteError(REMOTE_TARGET_INVALID)
     execute_transport = transport if transport is not None else _ssh_transport
 
-    ssh_argv: list[str] = ['ssh', '-o', 'BatchMode=yes']
+    ssh_argv: list[str] = [
+        'ssh',
+        '-F', '/dev/null',
+        '-T',
+        '-o', 'BatchMode=yes',
+        '-o', 'ForwardAgent=no',
+        '-o', 'ForwardX11=no',
+        '-o', 'ClearAllForwardings=yes',
+        '-o', 'PermitLocalCommand=no',
+    ]
     if valid_port is not None:
         ssh_argv.extend(['-p', str(valid_port)])
     ssh_argv.extend([f'{valid_user}@{valid_host}', 'python3', '-'])
@@ -362,6 +511,7 @@ def build_remote_runner(
         if type(argv) not in (list, tuple) or not argv or any(type(item) is not str for item in argv):
             raise RouteError(REMOTE_RUN_INVALID)
         valid_timeout = _validate_timeout(timeout)
+        caller_deadline = time.monotonic() + valid_timeout
 
         payload = {
             'executable': valid_executable,
@@ -376,9 +526,11 @@ def build_remote_runner(
         ).decode('ascii')
         script = _REMOTE_SCRIPT_TEMPLATE.replace('__PAYLOAD_B64__', encoded_payload, 1)
 
-        transport_timeout = valid_timeout * 2
+        remaining = caller_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('remote runner timed out')
         try:
-            result = execute_transport(tuple(ssh_argv), script, transport_timeout)
+            result = execute_transport(tuple(ssh_argv), script, remaining)
         except (subprocess.TimeoutExpired, TimeoutError) as exc:
             partial_stdout = getattr(exc, 'stdout', None)
             if type(partial_stdout) is bytes and partial_stdout.startswith(_STARTED_HEADER):
@@ -388,12 +540,19 @@ def build_remote_runner(
                         max_stdout_bytes=valid_max_stdout,
                         max_stderr_bytes=valid_max_stderr,
                     )
-                except TimeoutError:
-                    runner.last_cleanup_status = 'CONFIRMED'
+                except _RemoteTimeout as rto:
+                    runner.last_cleanup_status = 'CONFIRMED' if rto.cleanup_confirmed else 'UNKNOWN'
                     raise TimeoutError('remote runner timed out') from None
+                except _RemoteOutputTooLarge as rotl:
+                    runner.last_cleanup_status = 'CONFIRMED' if rotl.cleanup_confirmed else 'UNKNOWN'
+                    raise
                 except RouteError:
                     pass
+                if time.monotonic() >= caller_deadline:
+                    raise TimeoutError('remote runner timed out') from None
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
+            if time.monotonic() >= caller_deadline:
+                raise TimeoutError('remote runner timed out') from None
             raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False}) from None
         except (OSError, ConnectionError):
             raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False}) from None
@@ -408,8 +567,11 @@ def build_remote_runner(
                 max_stdout_bytes=valid_max_stdout,
                 max_stderr_bytes=valid_max_stderr,
             )
-        except TimeoutError:
-            runner.last_cleanup_status = 'CONFIRMED'
+        except _RemoteTimeout as rto:
+            runner.last_cleanup_status = 'CONFIRMED' if rto.cleanup_confirmed else 'UNKNOWN'
+            raise TimeoutError('remote runner timed out') from None
+        except _RemoteOutputTooLarge as rotl:
+            runner.last_cleanup_status = 'CONFIRMED' if rotl.cleanup_confirmed else 'UNKNOWN'
             raise
         runner.last_cleanup_status = 'CONFIRMED'
         return exit_code, stdout_bytes, stderr_bytes

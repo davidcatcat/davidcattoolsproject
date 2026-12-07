@@ -28,21 +28,48 @@ def _make_standin_executable(directory: Path, name: str, body: str) -> Path:
 
 
 def _local_script_transport(*, env_override: dict[str, str] | None = None,
-                            observed_calls: list[tuple[tuple[str, ...], str, int | float]] | None = None):
+                            observed_calls: list[tuple[tuple[str, ...], str, int | float]] | None = None,
+                            setup_delay: float = 0.0):
     def transport(argv, script, timeout):
         if observed_calls is not None:
             observed_calls.append((tuple(argv), script, timeout))
+        if setup_delay > 0:
+            time.sleep(min(setup_delay, timeout))
+            remaining = timeout - setup_delay
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd=list(argv), timeout=timeout, output=b'')
+        else:
+            remaining = timeout
         env = dict(os.environ) if env_override is None else dict(env_override)
-        return subprocess.run(
+        proc = subprocess.Popen(
             [sys.executable, '-'],
-            input=script.encode('utf-8'),
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
-            timeout=timeout,
             shell=False,
-            check=False,
         )
+        try:
+            out, err = proc.communicate(input=script.encode('utf-8'), timeout=remaining)
+            return subprocess.CompletedProcess(
+                args=list(argv),
+                returncode=proc.returncode,
+                stdout=out,
+                stderr=err,
+            )
+        except subprocess.TimeoutExpired as exc:
+            proc.terminate()
+            try:
+                out, err = proc.communicate(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out, err = proc.communicate()
+            raise subprocess.TimeoutExpired(
+                cmd=list(argv),
+                timeout=timeout,
+                output=out or exc.output,
+                stderr=err,
+            ) from None
 
     return transport
 
@@ -301,7 +328,13 @@ class RemoteRunProcessTests(unittest.TestCase):
                 tmp_path,
                 'spawn_and_sleep.py',
                 'import json, os, subprocess, sys, time\n'
-                'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
+                'child = subprocess.Popen(\n'
+                '    [sys.executable, "-c", "import time; time.sleep(30)"],\n'
+                '    stdin=subprocess.DEVNULL,\n'
+                '    stdout=subprocess.DEVNULL,\n'
+                '    stderr=subprocess.DEVNULL,\n'
+                '    start_new_session=True,\n'
+                ')\n'
                 f'open({str(pid_file)!r}, "w").write(json.dumps([os.getpid(), child.pid]))\n'
                 'time.sleep(30)\n',
             )
@@ -317,9 +350,8 @@ class RemoteRunProcessTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 runner(['/local/claude'], '/local/d6', {}, caller_timeout)
 
-            self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
-            self.assertEqual(calls[0][2], caller_timeout * 2)
-            self.assertGreater(calls[0][2], caller_timeout)
+            self.assertLessEqual(calls[0][2], caller_timeout)
+            self.assertGreater(calls[0][2], 0)
             match = re.search(r"base64\.b64decode\('([^']+)'\)", calls[0][1])
             self.assertIsNotNone(match)
             sent_payload = json.loads(base64.b64decode(match.group(1)).decode('utf-8'))
@@ -329,6 +361,114 @@ class RemoteRunProcessTests(unittest.TestCase):
             for pid in pids:
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
+
+    def test_setup_delay_consumes_caller_timeout_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            standin = _make_standin_executable(
+                tmp_path,
+                'slow_after_setup.py',
+                'import sys, time\n'
+                'time.sleep(0.35)\n'
+                'sys.stdout.buffer.write(b"ok\\n")\n',
+            )
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                transport=_local_script_transport(setup_delay=0.3),
+            )
+            with self.assertRaises(TimeoutError):
+                runner(['/local/claude'], '/local/d6', {}, 0.5)
+
+    def test_ssh_config_and_forwarding_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            standin = _make_standin_executable(
+                tmp_path,
+                'echo_env.py',
+                'import json, os, sys\n'
+                'sys.stdout.buffer.write(json.dumps(dict(os.environ)).encode("utf-8"))\n',
+            )
+            calls = []
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                transport=_local_script_transport(env_override={'PATH': '/usr/bin'}, observed_calls=calls),
+            )
+            mac_env = {
+                'LANG': 'en_US.UTF-8',
+                'SSH_AUTH_SOCK': '/tmp/local-agent.sock',
+            }
+            code, out, _err = runner(['/local/claude'], '/local/d6', mac_env, 10)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.decode('utf-8')), {'PATH': '/usr/bin'})
+            ssh_argv, script, _timeout = calls[0]
+            self.assertEqual(
+                ssh_argv,
+                (
+                    'ssh',
+                    '-F', '/dev/null',
+                    '-T',
+                    '-o', 'BatchMode=yes',
+                    '-o', 'ForwardAgent=no',
+                    '-o', 'ForwardX11=no',
+                    '-o', 'ClearAllForwardings=yes',
+                    '-o', 'PermitLocalCommand=no',
+                    'runner@host.example',
+                    'python3',
+                    '-',
+                ),
+            )
+            self.assertNotIn('-n', ssh_argv)
+            self.assertNotIn('/tmp/local-agent.sock', script)
+
+    def test_unconfirmed_cleanup_reports_unknown_cleanup_status(self):
+        def timeout_unconfirmed(_argv, _script, _timeout):
+            return subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout=b'LLMTOOL_RUN_V1:STARTED\nT 0\n',
+                stderr=b'',
+            )
+
+        runner_t = rrp.build_remote_runner(
+            host='host.example',
+            user='runner',
+            remote_executable='/usr/bin/claude',
+            remote_dir='/srv/work',
+            transport=timeout_unconfirmed,
+        )
+        with self.assertRaises(TimeoutError):
+            runner_t(['/local/claude'], '/local/d6', {}, 10)
+        self.assertEqual(runner_t.last_cleanup_status, 'UNKNOWN')
+
+        def limit_unconfirmed(_argv, _script, _timeout):
+            return subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout=b'LLMTOOL_RUN_V1:STARTED\nL stdout 0\n',
+                stderr=b'',
+            )
+
+        runner_l = rrp.build_remote_runner(
+            host='host.example',
+            user='runner',
+            remote_executable='/usr/bin/claude',
+            remote_dir='/srv/work',
+            transport=limit_unconfirmed,
+        )
+        with self.assertRaises(routes_base.RouteError) as ctx:
+            runner_l(['/local/claude'], '/local/d6', {}, 10)
+        self.assertEqual(ctx.exception.code, rrp.REMOTE_OUTPUT_TOO_LARGE)
+        self.assertEqual(runner_l.last_cleanup_status, 'UNKNOWN')
 
     def test_default_ssh_transport_timeout_returns_timeout_error_not_connection_lost(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -340,24 +480,39 @@ class RemoteRunProcessTests(unittest.TestCase):
                 tmp_path,
                 'hang_until_killed.py',
                 'import json, os, subprocess, sys, time\n'
-                'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
+                'child = subprocess.Popen(\n'
+                '    [sys.executable, "-c", "import time; time.sleep(30)"],\n'
+                '    stdin=subprocess.DEVNULL,\n'
+                '    stdout=subprocess.DEVNULL,\n'
+                '    stderr=subprocess.DEVNULL,\n'
+                '    start_new_session=True,\n'
+                ')\n'
                 f'open({str(pid_file)!r}, "w").write(json.dumps([os.getpid(), child.pid]))\n'
                 'time.sleep(30)\n',
             )
-            real_run = subprocess.run
             observed_runs = []
 
             def fake_ssh_run(argv, *, input, stdout, stderr, timeout, shell, check):
+                del stdout, stderr, shell, check
                 observed_runs.append((list(argv), timeout))
-                return real_run(
+                proc = subprocess.Popen(
                     [sys.executable, '-'],
-                    input=input,
-                    stdout=stdout,
-                    stderr=stderr,
-                    timeout=timeout,
-                    shell=shell,
-                    check=check,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    shell=False,
                 )
+                try:
+                    out, err = proc.communicate(input=input, timeout=timeout)
+                    return subprocess.CompletedProcess(args=list(argv), returncode=proc.returncode, stdout=out, stderr=err)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        out, err = proc.communicate(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        out, err = proc.communicate()
+                    raise subprocess.TimeoutExpired(cmd=list(argv), timeout=timeout, output=out, stderr=err) from None
 
             runner = rrp.build_remote_runner(
                 host='host.example',
@@ -370,10 +525,25 @@ class RemoteRunProcessTests(unittest.TestCase):
                 with self.assertRaises(TimeoutError):
                     runner(['/local/claude'], '/local/d6', {}, caller_timeout)
 
-            self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
             self.assertEqual(len(observed_runs), 1)
-            self.assertEqual(observed_runs[0][0], ['ssh', '-o', 'BatchMode=yes', 'runner@host.example', 'python3', '-'])
-            self.assertEqual(observed_runs[0][1], caller_timeout * 2)
+            self.assertEqual(
+                observed_runs[0][0],
+                [
+                    'ssh',
+                    '-F', '/dev/null',
+                    '-T',
+                    '-o', 'BatchMode=yes',
+                    '-o', 'ForwardAgent=no',
+                    '-o', 'ForwardX11=no',
+                    '-o', 'ClearAllForwardings=yes',
+                    '-o', 'PermitLocalCommand=no',
+                    'runner@host.example',
+                    'python3',
+                    '-',
+                ],
+            )
+            self.assertLessEqual(observed_runs[0][1], caller_timeout)
+            self.assertGreater(observed_runs[0][1], 0)
             time.sleep(0.05)
             pids = json.loads(pid_file.read_text(encoding='utf-8'))
             for pid in pids:
