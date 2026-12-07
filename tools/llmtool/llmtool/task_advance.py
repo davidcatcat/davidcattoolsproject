@@ -3863,8 +3863,18 @@ def _security_comment_code(comments, head):
     return None
 
 
+# #3795: TaskStore inbox states of a persisted completion event (task_store).
+_INBOX_EVENT_STATES = frozenset(('PENDING', 'PM_CONSUMED', 'ACKED'))
+
+
 def _merge_security_claim(record, number, head, events, github_get=None):
-    """Refuse when any security verdict at (number, head) is not PASS, failing closed."""
+    """Refuse when any security verdict at (number, head) is not PASS, failing closed.
+
+    A persisted security REVIEWER event has no outcome (only its inbox state).
+    It is skipped only when a COMPLETED security claim at this head recorded
+    PASS; without such a claim it still fails closed (#3795).
+    """
+    security_pass_claim = False
     try:
         if type(record) is not dict:
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
@@ -3905,6 +3915,7 @@ def _merge_security_claim(record, number, head, events, github_get=None):
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
             verdict = result.get('verdict')
             if verdict == 'PASS':
+                security_pass_claim = True
                 continue
             if verdict in ('FIX', 'FAIL', 'BLOCKED'):
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
@@ -3921,6 +3932,12 @@ def _merge_security_claim(record, number, head, events, github_get=None):
             if type(session_id) is str and session_id.startswith('secreview-') and kind != 'security':
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
             if kind != 'security':
+                continue
+            if (security_pass_claim and 'outcome' not in event and
+                    event.get('state') in _INBOX_EVENT_STATES):
+                # #3795: a persisted security REVIEWER event is the inbox
+                # delivery record; it never carries a verdict. Its verdict is
+                # the bound security claim at this head, checked PASS above.
                 continue
             outcome = event.get('outcome') or event.get('state')
             if outcome == 'REVIEW_PASS':
