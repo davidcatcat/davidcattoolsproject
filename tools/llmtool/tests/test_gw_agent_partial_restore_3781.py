@@ -663,7 +663,7 @@ class GwAgentPartialRestoreTests(unittest.TestCase):
         saved = self.store.get(task['task_id'])['developer']
         self.assertNotEqual(saved.get('error_cause'), partial_restore.D6_DIRTY_AFTER_FAILURE)
 
-    def test_persistence_rejected_sets_dirty_cause_when_d6_dirty(self):
+    def test_persistence_rejected_keeps_writes_and_store_error_cause_when_d6_dirty(self):
         task = self._create_task()
         expected_developer = {
             'assignment_id': task_store.new_id(),
@@ -713,7 +713,7 @@ class GwAgentPartialRestoreTests(unittest.TestCase):
         saved = self.store.get(task['task_id'])['developer']
         self.assertEqual(saved['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
         self.assertEqual(saved['error_code'], 'DEVELOPER_RESULT_PERSISTENCE_REJECTED')
-        self.assertEqual(saved.get('error_cause'), partial_restore.D6_DIRTY_AFTER_FAILURE)
+        self.assertEqual(saved.get('error_cause'), 'TASK_STORE_CONFLICT')
 
     def test_persistence_rejected_keeps_store_error_cause_when_d6_clean(self):
         task = self._create_task()

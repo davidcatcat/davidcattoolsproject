@@ -9788,7 +9788,8 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
         )
     except Exception:
         dirty_after_failure = True
-    if dirty_after_failure:
+    if (dirty_after_failure and
+            error_code != 'DEVELOPER_RESULT_PERSISTENCE_REJECTED'):
         error_cause = gw_agent_partial_restore.D6_DIRTY_AFTER_FAILURE
     # Start from the last saved record, never the in-flight one: the refused
     # write may be what carries the fault, and the saved identity is the only
