@@ -116,6 +116,33 @@ class WorktreeIdentityFactsConstructionTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.reason, expected_reason)
                 self.assertEqual(ctx.exception.reason, ctx.exception.reason.upper())
 
+    def test_positional_arguments_raise_verify_error(self):
+        for args in (("/tmp/worktrees/task-1",), ("a", "b")):
+            with self.subTest(args=args):
+                with self.assertRaises(VerifyError) as ctx:
+                    WorktreeIdentityFacts(*args)
+                self.assertEqual(ctx.exception.reason, "UNEXPECTED_POSITIONAL_ARGS")
+                self.assertEqual(ctx.exception.reason, ctx.exception.reason.upper())
+
+        with self.assertRaises(VerifyError) as ctx_with_kwargs:
+            WorktreeIdentityFacts("extra", **_baseline_kwargs())
+        self.assertEqual(ctx_with_kwargs.exception.reason, "UNEXPECTED_POSITIONAL_ARGS")
+        self.assertEqual(ctx_with_kwargs.exception.reason, ctx_with_kwargs.exception.reason.upper())
+
+    def test_unexpected_keyword_arguments_raise_verify_error(self):
+        kwargs = _baseline_kwargs()
+        kwargs["unexpected_fact"] = "value"
+        with self.assertRaises(VerifyError) as ctx:
+            WorktreeIdentityFacts(**kwargs)
+        self.assertEqual(ctx.exception.reason, "UNEXPECTED_KEYWORD_ARGS")
+        self.assertEqual(ctx.exception.reason, ctx.exception.reason.upper())
+        self.assertIn("unexpected_fact", str(ctx.exception))
+
+        with self.assertRaises(VerifyError) as ctx_only_bad:
+            WorktreeIdentityFacts(unknown_key=123)
+        self.assertEqual(ctx_only_bad.exception.reason, "UNEXPECTED_KEYWORD_ARGS")
+        self.assertEqual(ctx_only_bad.exception.reason, ctx_only_bad.exception.reason.upper())
+
 
 class VerifyWorktreeIdentityTests(unittest.TestCase):
     def test_identical_facts_are_verified_with_empty_mismatches(self):

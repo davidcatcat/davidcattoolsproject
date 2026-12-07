@@ -58,7 +58,7 @@ class WorktreeIdentityFacts:
 
     def __init__(
         self,
-        *,
+        *args: object,
         real_path: object = _MISSING,
         device_id: object = _MISSING,
         inode: object = _MISSING,
@@ -68,7 +68,19 @@ class WorktreeIdentityFacts:
         head_commit: object = _MISSING,
         lock_present: object = _MISSING,
         record_digest: object = _MISSING,
+        **kwargs: object,
     ) -> None:
+        if args:
+            raise VerifyError(
+                "UNEXPECTED_POSITIONAL_ARGS",
+                f"positional arguments are not supported ({len(args)} given)",
+            )
+        if kwargs:
+            unexpected = ", ".join(sorted(kwargs))
+            raise VerifyError(
+                "UNEXPECTED_KEYWORD_ARGS",
+                f"unexpected keyword argument(s): {unexpected}",
+            )
         object.__setattr__(
             self,
             "real_path",
