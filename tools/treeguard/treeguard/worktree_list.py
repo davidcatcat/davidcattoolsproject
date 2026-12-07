@@ -18,9 +18,10 @@ separated by ``\\0\\0`` and the final record ends with ``\\0\\0``)::
     locked <optional reason>
     prunable <optional reason>
 
-Every entry that carries a ``HEAD`` line also carries exactly one of
-``branch`` / ``detached``; ``locked`` and ``prunable`` carry their
-optional reason text after a single space on the same field.
+A ``bare`` entry carries no ``HEAD``, ``branch``, or ``detached``
+line; every non-bare entry carries a ``HEAD`` line and exactly one
+of ``branch`` / ``detached``.  ``locked`` and ``prunable`` carry
+their optional reason text after a single space on the same field.
 """
 
 import re
@@ -180,9 +181,15 @@ def _fail(cls):
 
 
 def _finalize(entry):
-    """Refuse an entry that lacks its branch/detached state line."""
-    if entry.head is not None and entry.branch is None \
-            and not entry.detached:
+    """Validate that a completed entry has a consistent, complete state."""
+    if entry.bare:
+        if entry.head is not None or entry.branch is not None \
+                or entry.detached:
+            _fail(MalformedPorcelain)
+        return
+    if entry.branch is not None and entry.detached:
+        _fail(MalformedPorcelain)
+    if entry.head is None or (entry.branch is None and not entry.detached):
         _fail(IncompleteEntry)
 
 
@@ -202,8 +209,11 @@ def parse_worktree_list(text):
             before any ``worktree`` line, an unknown attribute, a
             repeated attribute inside one entry, an empty path, a
             ``HEAD`` value that is not 40 or 64 lower-case hexadecimal
-            characters, an entry missing its ``branch``/``detached``
-            line, and an unterminated final entry.
+            characters, an entry missing its ``HEAD`` or
+            ``branch``/``detached`` line, contradictory state
+            attributes (``bare`` with ``HEAD``/``branch``/``detached``,
+            or ``branch`` with ``detached``), boolean attributes
+            carrying a value, and an unterminated final entry.
     """
     if not isinstance(text, str):
         raise TypeError('expected str, got %s' % type(text).__name__)

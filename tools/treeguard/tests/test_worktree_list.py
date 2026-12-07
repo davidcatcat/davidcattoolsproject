@@ -22,6 +22,7 @@ import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 _TESTS_DIR = Path(__file__).resolve().parent
@@ -164,16 +165,6 @@ class ParseWorktreeListTests(unittest.TestCase):
         self.assertFalse(bare.detached)
         self.assertFalse(main.bare)
         self.assertEqual(main.path, '/w/main')
-
-    def test_bare_flag_with_head(self):
-        text = nul(
-            'worktree /w/bare.git',
-            'HEAD %s' % SHA,
-            'branch refs/heads/main',
-            'bare',
-        )
-        (entry,) = parse_worktree_list(text)
-        self.assertTrue(entry.bare)
 
     def test_locked_with_reason(self):
         text = nul(
@@ -343,11 +334,37 @@ class ParseWorktreeListTests(unittest.TestCase):
                 InvalidHEAD, 'INVALID_HEAD',
             )
 
-    def test_entry_missing_branch_or_detached(self):
-        expect_refusal(
-            self,
-            nul('worktree /w/main', 'HEAD %s' % SHA),
-            IncompleteEntry, 'INCOMPLETE_ENTRY')
+    def test_incomplete_non_bare_entries_are_refused(self):
+        for text in (
+                nul('worktree /w/main'),
+                nul('worktree /w/main', 'HEAD %s' % SHA),
+                nul('worktree /w/main', 'branch refs/heads/m'),
+                nul('worktree /w/main', 'detached'),
+                nul('worktree /w/main', 'HEAD %s' % SHA,
+                    'branch refs/heads/m', '', 'worktree /w/other')):
+            expect_refusal(self, text, IncompleteEntry, 'INCOMPLETE_ENTRY')
+
+    def test_contradictory_entry_states_are_refused(self):
+        for text in (
+                nul('worktree /w/main', 'HEAD %s' % SHA,
+                    'branch refs/heads/m', 'detached'),
+                nul('worktree /w/main', 'HEAD %s' % SHA,
+                    'detached', 'branch refs/heads/m'),
+                nul('worktree /w/bare.git', 'HEAD %s' % SHA,
+                    'branch refs/heads/main', 'bare'),
+                nul('worktree /w/bare.git', 'bare',
+                    'HEAD %s' % SHA, 'branch refs/heads/main'),
+                nul('worktree /w/bare.git', 'HEAD %s' % SHA,
+                    'detached', 'bare'),
+                nul('worktree /w/bare.git', 'HEAD %s' % SHA, 'bare'),
+                nul('worktree /w/bare.git', 'branch refs/heads/main', 'bare'),
+                nul('worktree /w/bare.git', 'detached', 'bare'),
+                nul('worktree /w/main', 'HEAD %s' % SHA,
+                    'branch refs/heads/main', '',
+                    'worktree /w/bad', 'HEAD %s' % SHA2,
+                    'branch refs/heads/other', 'detached')):
+            expect_refusal(self, text, MalformedPorcelain,
+                           'MALFORMED_PORCELAIN')
 
     def test_unterminated_final_entry(self):
         expect_refusal(
@@ -397,7 +414,9 @@ class ParseWorktreeListTests(unittest.TestCase):
         for text in (
                 nul('HEAD %s' % SHA, 'worktree /w/main'),
                 nul('worktree /w/main', 'HEAD %s' % SHA,
-                    'HEAD %s' % SHA)):
+                    'HEAD %s' % SHA),
+                nul('worktree /w/main', 'HEAD %s' % SHA,
+                    'branch refs/heads/main', '', 'worktree /w/other')):
             with self.assertRaises(MalformedPorcelain):
                 parse_worktree_list(text)
 
@@ -423,14 +442,27 @@ class ParseWorktreeListTests(unittest.TestCase):
         before = parse_worktree_list(
             nul('worktree /w/main', 'HEAD %s' % SHA,
                 'branch refs/heads/main'))
-        saved = dict(os.environ)
-        self.addCleanup(os.environ.update, saved)
-        os.environ['HOME'] = str(self.home)
-        os.environ['GIT_DIR'] = '/nonexistent'
-        after = parse_worktree_list(
-            nul('worktree /w/main', 'HEAD %s' % SHA,
-                'branch refs/heads/main'))
+        with unittest.mock.patch.dict(
+                os.environ,
+                {'HOME': str(self.home), 'GIT_DIR': '/nonexistent'}):
+            after = parse_worktree_list(
+                nul('worktree /w/main', 'HEAD %s' % SHA,
+                    'branch refs/heads/main'))
         self.assertEqual(before, after)
+
+    def test_environment_patch_restores_absent_and_present_keys(self):
+        env = {'EXISTING': 'orig'}
+        with unittest.mock.patch.dict(
+                env, {'EXISTING': 'changed', 'ABSENT': 'added'}):
+            self.assertEqual(env['EXISTING'], 'changed')
+            self.assertEqual(env['ABSENT'], 'added')
+        self.assertEqual(env, {'EXISTING': 'orig'})
+
+        with self.assertRaises(RuntimeError):
+            with unittest.mock.patch.dict(
+                    env, {'EXISTING': 'changed', 'ABSENT': 'added'}):
+                raise RuntimeError('boom')
+        self.assertEqual(env, {'EXISTING': 'orig'})
 
 
 class DisciplineTests(unittest.TestCase):
