@@ -121,13 +121,22 @@ class FilterAttributeReasonTest(unittest.TestCase):
             evaluate([], [('src/lib/core.rs', 'filter', 'lfs')], False),
             [REASON_FILTER_ATTRIBUTE])
 
-    def test_unset_filter_attribute_is_not_a_reason(self):
-        for value in ('', 'unset', 'UNSET', ' Unset '):
+    def test_unset_or_unspecified_filter_attribute_is_not_a_reason(self):
+        for value in ('', 'unset', 'UNSET', ' Unset ', 'unspecified',
+                      'UNSPECIFIED', ' unspecified '):
             self.assertEqual(
                 evaluate([], [('src/lib/core.rs', 'filter', value)], False),
                 _supported(), value)
 
-    def test_unspecified_filter_attribute_is_not_a_reason(self):
+    def test_unspecified_filter_attribute_answer_is_not_a_reason(self):
+        # The exact filter-attribute answer the reviewer probed: a
+        # value of 'unspecified' for the 'filter' attribute is not a
+        # reason.
+        self.assertEqual(
+            evaluate([], [('p', 'filter', 'unspecified')], False),
+            _supported())
+
+    def test_unspecified_attribute_is_not_a_reason(self):
         # The attribute answer is about some other attribute at all.
         self.assertEqual(
             evaluate([], [('src/lib/core.rs', 'binary', 'true')], False),

@@ -17,9 +17,10 @@ Input facts (plain data)::
     attributes
         A list of three-tuples ``(path, attribute, value)`` -- the
         attribute answers for the paths to be checked out, all
-        strings.  A value of the empty string or ``'unset'``
-        (case-insensitive, surrounding whitespace ignored) means the
-        attribute is unspecified or unset.
+        strings.  A value of the empty string, ``'unset'`` or
+        ``'unspecified'`` (each case-insensitive, surrounding
+        whitespace ignored) means the attribute is unspecified or
+        unset.
     submodule_present
         ``True`` or ``False`` -- whether a submodule file is present.
 
@@ -110,7 +111,7 @@ def _is_filter_driver_key(key):
 def _is_filter_attribute_set(_path, attribute, value):
     if attribute.strip().lower() != 'filter':
         return False
-    return value.strip().lower() not in ('', 'unset')
+    return value.strip().lower() not in ('', 'unset', 'unspecified')
 
 
 def evaluate(config, attributes, submodule_present):
