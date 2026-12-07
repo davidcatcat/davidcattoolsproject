@@ -26,6 +26,7 @@ sys.path.insert(0, str(PACKAGE_ROOT))
 
 import treeguard  # noqa: E402
 from treeguard.codes import (  # noqa: E402
+    _CODE_REGISTRATIONS,
     KIND_EXIT_STATUS,
     OK,
     OUTCOME_CODES,
@@ -33,6 +34,7 @@ from treeguard.codes import (  # noqa: E402
     OutcomeInfo,
     OutcomeKind,
     UnknownOutcomeCodeError,
+    _build_outcome_codes,
     lookup_outcome,
 )
 
@@ -58,20 +60,35 @@ class OutcomeCodesTests(unittest.TestCase):
         self.assertNotEqual(refusal_info.exit_status, 0)
 
     def test_every_code_is_unique_uppercase_and_single_kind(self):
-        self.assertGreaterEqual(len(OUTCOME_CODES), 2)
+        self.assertGreaterEqual(len(_CODE_REGISTRATIONS), 2)
         seen_codes = set()
-        for key, info in OUTCOME_CODES.items():
-            with self.subTest(code=key):
-                self.assertIsInstance(key, str)
-                self.assertRegex(key, _UPPER_CODE_RE)
-                self.assertNotIn(key, seen_codes)
-                seen_codes.add(key)
+        for code, kind in _CODE_REGISTRATIONS:
+            with self.subTest(code=code):
+                self.assertIsInstance(code, str)
+                self.assertRegex(code, _UPPER_CODE_RE)
+                self.assertNotIn(code, seen_codes)
+                seen_codes.add(code)
 
+                self.assertIsInstance(kind, OutcomeKind)
+                self.assertIn(code, OUTCOME_CODES)
+                info = OUTCOME_CODES[code]
                 self.assertIsInstance(info, OutcomeInfo)
-                self.assertEqual(info.code, key)
-                self.assertIsInstance(info.kind, OutcomeKind)
-                self.assertEqual(info.exit_status, KIND_EXIT_STATUS[info.kind])
-                self.assertEqual(lookup_outcome(key), info)
+                self.assertEqual(info.code, code)
+                self.assertEqual(info.kind, kind)
+                self.assertEqual(info.exit_status, KIND_EXIT_STATUS[kind])
+                self.assertEqual(lookup_outcome(code), info)
+
+        self.assertEqual(len(OUTCOME_CODES), len(_CODE_REGISTRATIONS))
+        self.assertEqual(set(OUTCOME_CODES.keys()), seen_codes)
+
+    def test_registry_builder_rejects_duplicate_registrations(self):
+        for duplicate_registrations in (
+            ((OK, OutcomeKind.SUCCESS), (OK, OutcomeKind.SUCCESS)),
+            ((OK, OutcomeKind.SUCCESS), (OK, OutcomeKind.REFUSAL)),
+        ):
+            with self.subTest(registrations=duplicate_registrations):
+                with self.assertRaises(ValueError):
+                    _build_outcome_codes(duplicate_registrations)
 
     def test_every_kind_has_one_fixed_status_and_success_differs_from_refusal(self):
         for kind in OutcomeKind:
