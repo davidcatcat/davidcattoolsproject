@@ -34,6 +34,16 @@ def _runtime_parts(*pieces):
     return ''.join(pieces)
 
 
+def _no_rule_files_github_get(*, pr_number=42, head=HEAD):
+    def _get(path):
+        if path == f'pulls/{pr_number}':
+            return {'number': pr_number, 'head': {'sha': head}, 'base': {'sha': 'd' * 40}}
+        if path == f'pulls/{pr_number}/files?per_page=100':
+            return [{'filename': 'README.md'}]
+        raise AssertionError(f'unexpected github_get path: {path}')
+    return _get
+
+
 import review_trust_fixture
 import worker_policy_fixture
 
@@ -277,7 +287,8 @@ class ReviewDispatchTests(unittest.TestCase):
                              side_effect=resolve_test_role) as resolve_role:
             result = review_dispatch.dispatch_review(
                 store=self.store, task_id=TASK, executor_task='executor-d6',
-                pr_number=42, version=1, create_d6=create, dispatch_session=send,
+                pr_number=42, version=1, github_get=_no_rule_files_github_get(head=selected[2]),
+                create_d6=create, dispatch_session=send,
                 bind_session=bind, prompt_renderer=lambda *_: 'bound prompt',
                 codex_runner=codex_runner, agy_runner=agy_runner)
             if creates_claim:
@@ -645,7 +656,7 @@ class ReviewDispatchTests(unittest.TestCase):
             with self.assertRaises(LLMToolError) as raised:
                 review_dispatch.dispatch_review(
                     store=self.store, task_id=TASK, executor_task='executor-d6',
-                    pr_number=42, version=1,
+                    pr_number=42, version=1, github_get=_no_rule_files_github_get(),
                     create_d6=lambda **kw: self.created.append(kw),
                     dispatch_session=lambda **kw: (self.sent.append(kw) or 'native-session'),
                     bind_session=lambda **kw: self.bound.append(kw),
@@ -721,7 +732,7 @@ class ReviewDispatchTests(unittest.TestCase):
                     with self.assertRaises(LLMToolError) as raised:
                         review_dispatch.dispatch_review(
                             store=self.store, task_id=TASK, executor_task='executor-d6',
-                            pr_number=42, version=1,
+                            pr_number=42, version=1, github_get=_no_rule_files_github_get(),
                             create_d6=lambda **kw: self.created.append(kw),
                             dispatch_session=lambda **kw: (
                                 self.sent.append(kw) or 'native-session'),
@@ -797,6 +808,7 @@ class ReviewDispatchTests(unittest.TestCase):
                 return review_dispatch.dispatch_review(
                     store=self.store, task_id=TASK, executor_task='executor-d6',
                     pr_number=42, version=version,
+                    github_get=_no_rule_files_github_get(head=head),
                     create_d6=lambda **_: None,
                     dispatch_session=lambda **_: 'native-' + str(version),
                     bind_session=lambda **_: None,
@@ -822,6 +834,7 @@ class ReviewDispatchTests(unittest.TestCase):
                 return review_dispatch.dispatch_review(
                     store=self.store, task_id=TASK, executor_task=executor_task,
                     pr_number=pr_number, version=version,
+                    github_get=_no_rule_files_github_get(pr_number=pr_number, head=head),
                     create_d6=lambda **kw: self.created.append(kw),
                     dispatch_session=lambda **kw: (self.sent.append(kw) or ('native-' + str(version))),
                     bind_session=lambda **kw: self.bound.append(kw),
@@ -898,7 +911,8 @@ class ReviewDispatchTests(unittest.TestCase):
             with self.assertRaises(LLMToolError):
                 review_dispatch.dispatch_review(
                     store=self.store, task_id=TASK, executor_task='executor-d6',
-                    pr_number=42, create_d6=lambda **kw: self.created.append(kw),
+                    pr_number=42, github_get=_no_rule_files_github_get(),
+                    create_d6=lambda **kw: self.created.append(kw),
                     dispatch_session=lambda **kw: self.sent.append(kw),
                     prompt_renderer=lambda *_: 'bound prompt')
         self.assertEqual(self.created, [])
@@ -1783,7 +1797,8 @@ class RealTaskStoreReviewClaimTests(unittest.TestCase):
                                  return_value=reviewer):
                 return review_dispatch.dispatch_review(
                     store=store, task_id=self.task_id, executor_task='executor-d6',
-                    pr_number=42, create_d6=lambda **_: None,
+                    pr_number=42, github_get=_no_rule_files_github_get(),
+                    create_d6=lambda **_: None,
                     bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt',
                     codex_runner=lambda **_: (calls.append('called') or {
                         'thread_id': '0123456789abcdef', 'review_text': review_text,
@@ -1820,7 +1835,8 @@ class RealTaskStoreReviewClaimTests(unittest.TestCase):
                                  return_value=reviewer):
                 return review_dispatch.dispatch_review(
                     store=store, task_id=self.task_id, executor_task='executor-d6',
-                    pr_number=42, create_d6=lambda **_: None,
+                    pr_number=42, github_get=_no_rule_files_github_get(),
+                    create_d6=lambda **_: None,
                     bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt',
                     codex_runner=lambda **_: (calls.append('called') or {
                         'thread_id': '0123456789abcdef', 'review_text': review_text,
@@ -1868,7 +1884,8 @@ class RealTaskStoreReviewClaimTests(unittest.TestCase):
                 self.assertRaises(LLMToolError) as raised:
             review_dispatch.dispatch_review(
                 store=self.store, task_id=self.task_id, executor_task='executor-d6',
-                pr_number=42, create_d6=lambda **_: None,
+                pr_number=42, github_get=_no_rule_files_github_get(),
+                create_d6=lambda **_: None,
                 bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt',
                 codex_runner=run_codex)
         self.assertEqual(raised.exception.review_failure_reason, 'VERDICT_BINDING_MISMATCH')
@@ -2147,7 +2164,9 @@ class ReviewRefusalReceiptTests(unittest.TestCase):
                              return_value=self.reviewer):
             return review_dispatch.dispatch_review(
                 store=store, task_id=self.task_id, executor_task='executor-d6',
-                pr_number=42, version=version, create_d6=lambda **_: None,
+                pr_number=42, version=version,
+                github_get=_no_rule_files_github_get(head=head),
+                create_d6=lambda **_: None,
                 bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt',
                 codex_runner=runner)
 
@@ -2445,7 +2464,8 @@ class ReviewRefusalReceiptTests(unittest.TestCase):
                 self.assertRaises(LLMToolError) as raised:
             review_dispatch.dispatch_review(
                 store=self.store, task_id=self.task_id, executor_task='executor-d6',
-                pr_number=42, version=1, create_d6=lambda **_: None,
+                pr_number=42, version=1, github_get=_no_rule_files_github_get(),
+                create_d6=lambda **_: None,
                 bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt')
 
         exc = raised.exception
@@ -2928,7 +2948,8 @@ class AgyReviewerTests(unittest.TestCase):
                              return_value=reviewer):
             result = review_dispatch.dispatch_review(
                 store=store, task_id=TASK, executor_task='executor-d6',
-                pr_number=42, version=1, create_d6=lambda **kw: created.append(kw),
+                pr_number=42, version=1, github_get=_no_rule_files_github_get(),
+                create_d6=lambda **kw: created.append(kw),
                 dispatch_session=lambda **kw: self.fail('Claude bridge used'),
                 bind_session=lambda **kw: bound.append(kw),
                 prompt_renderer=lambda *_: 'bound prompt', agy_runner=run_agy)

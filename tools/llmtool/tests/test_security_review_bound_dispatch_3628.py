@@ -339,6 +339,7 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
                 pr_number=PR,
                 version=1,
                 kind='formal',
+                github_get=_fake_github_get(files=[{'filename': 'README.md'}]),
                 create_d6=lambda **_kw: None,
                 bind_session=lambda **_kw: None,
                 prompt_renderer=lambda *_a: 'formal prompt',
@@ -548,6 +549,7 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
                 pr_number=PR,
                 version=1,
                 kind='formal',
+                github_get=_fake_github_get(files=[{'filename': 'README.md'}]),
                 create_d6=lambda **_kw: None,
                 bind_session=lambda **_kw: None,
                 prompt_renderer=lambda *_a: 'formal prompt',
@@ -563,6 +565,64 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
         claims = self.store.get(TASK)['review_dispatch_claim']
         self.assertEqual(len(claims), 1)
         self.assertEqual(claims[0]['review_kind'], 'formal')
+
+    def test_formal_dispatch_refused_when_security_requirement_unknown_and_recovers_to_security_first(self):
+        preflight = (TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')
+        formal_text = _verdict_text(digest=self.digest, verdict='PASS', version=1, kind='formal')
+        before_record = self.store.get(TASK)
+        side_effects = []
+
+        def _dispatch_formal(gh_get):
+            with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+                    patch.object(review_dispatch.worker_dispatch, 'evaluate',
+                                 return_value=SimpleNamespace(allowed=True, reason_code='ALLOWED')), \
+                    patch.object(review_dispatch, '_resolve_github_login',
+                                 return_value='reviewer-user'), \
+                    patch.object(review_dispatch, '_review_rules',
+                                 return_value=('RULES\nRULES_END\n\n', 'e' * 64)), \
+                    patch.object(review_dispatch, '_verdict_post_dir',
+                                 lambda _s: review_dispatch._private_post_dir(self.posts_dir)), \
+                    patch.object(review_dispatch.task_completion, 'read_d6_registration',
+                                 return_value=self.reviewer):
+                return review_dispatch.dispatch_review(
+                    store=self.store,
+                    task_id=TASK,
+                    executor_task=EXECUTOR,
+                    pr_number=PR,
+                    version=1,
+                    kind='formal',
+                    github_get=gh_get,
+                    create_d6=lambda **_kw: side_effects.append('create_d6'),
+                    bind_session=lambda **_kw: side_effects.append('bind_session'),
+                    prompt_renderer=lambda *_a: (side_effects.append('prompt_renderer') or 'formal prompt'),
+                    codex_runner=lambda **_kw: (side_effects.append('codex_runner') or {
+                        'thread_id': '0123456789abcdef',
+                        'review_text': formal_text,
+                        'verdict': 'PASS',
+                    }),
+                )
+
+        with self.assertRaises(LLMToolError) as unknown_err:
+            _dispatch_formal(_fake_github_get(files=RuntimeError('github down')))
+        self.assertEqual(unknown_err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED_UNKNOWN')
+        self.assertEqual(side_effects, [])
+        self.assertEqual(self.store.get(TASK), before_record)
+        self.assertNotIn('review_dispatch_claim', self.store.get(TASK))
+
+        rule_gh_get = _fake_github_get(files=[{'filename': 'AGENTS.md'}])
+        with self.assertRaises(LLMToolError) as req_err:
+            _dispatch_formal(rule_gh_get)
+        self.assertEqual(req_err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED')
+        self.assertEqual(side_effects, [])
+        self.assertEqual(self.store.get(TASK), before_record)
+
+        sec_res = self._dispatch_security(version=91, verdict='PASS', github_get=rule_gh_get)
+        self.assertEqual(sec_res['state'], 'COMPLETED')
+        self.assertEqual(sec_res['review_kind'], 'security')
+
+        formal_res = _dispatch_formal(rule_gh_get)
+        self.assertEqual(formal_res['state'], 'COMPLETED')
+        self.assertEqual(formal_res['review_kind'], 'formal')
 
     def test_formal_shaped_verdict_rejected_for_security_dispatch_and_result(self):
         formal_text = _verdict_text(digest=self.digest, verdict='PASS', version=91, kind='formal')

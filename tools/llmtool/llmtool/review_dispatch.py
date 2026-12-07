@@ -3135,6 +3135,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                     review_classify.classify_stored_verdict(latest_security)))
             if not has_security_pass:
                 _refuse('SECURITY_REVIEW_REQUIRED')
+        elif required is not False:
+            _refuse('SECURITY_REVIEW_REQUIRED_UNKNOWN')
     reviewer_role = _resolve_reviewer_role(reviewer_key)
     config_dir = reviewer_role['config_dir'] if reviewer_role is not None else None
     # #1777 (CWE-863): the Claude Reviewer never runs under another provider's
