@@ -103,6 +103,24 @@ _PENDING_STATUSES = frozenset({'queued', 'in_progress', 'waiting', 'requested', 
 _UNKNOWN_CONCLUSIONS = frozenset({
     'cancelled', 'skipped', 'neutral', 'stale', 'action_required', 'startup_failure'
 })
+HOSTED_WORKFLOW_DISABLED = 'HOSTED_WORKFLOW_DISABLED'
+_HOSTED_WORKFLOW_API_PATH = 'actions/workflows/' + _HOSTED_WORKFLOW_PATH.rsplit('/', 1)[-1]
+
+
+def _hosted_workflow_state(*, get=None):
+    """Return GitHub's workflow state string (e.g. 'active'), or None if unreadable."""
+    if get is None:
+        get = _github_get
+    try:
+        data = get(_HOSTED_WORKFLOW_API_PATH)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    state = data.get('state')
+    if type(state) is not str or not state.strip():
+        return None
+    return state
 
 
 def _hosted_actions_block(run, job, nonce):
@@ -306,6 +324,9 @@ def _hosted_start(store, task_id, task, *, executor_task, sha, ref, modules,
     if entry is not None:
         nonce = entry['nonce']
     else:
+        workflow_state = _hosted_workflow_state(get=get)
+        if workflow_state is not None and workflow_state != 'active':
+            return ('OUTCOME', 'UNAVAILABLE', HOSTED_WORKFLOW_DISABLED, None)
         nonce = _new_nonce()
         dispatched_at = now_dt.replace(microsecond=0).strftime('%Y-%m-%dT%H:%M:%SZ')
         candidate = {
