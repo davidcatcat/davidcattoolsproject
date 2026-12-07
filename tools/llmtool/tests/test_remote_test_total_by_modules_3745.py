@@ -8,9 +8,14 @@ and the EC2 line budget do not change with N.
 """
 
 import contextlib
+import hashlib
+import io
 import json
+import re
 import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -155,6 +160,7 @@ class TaskRouteTests(_PolicyMixin, unittest.TestCase):
         task = self._task(modules)
         store = mock.Mock()
         store.get.return_value = task
+        store.append_remote_test_receipt.side_effect = lambda task_id, receipt: receipt
         recorded = []
         budgets = []
         real_line = ec2_test_line.run_in_line
@@ -215,7 +221,100 @@ class TaskRouteTests(_PolicyMixin, unittest.TestCase):
                       remote_test_total_timeout_seconds=540)
         self.assertTrue(str(caught.exception).startswith('REMOTE_TEST_TIMEOUT_INVALID'))
 
+    @staticmethod
+    def _script_part(start, end):
+        script = remote_test._REMOTE_SCRIPT
+        first = script.index(start)
+        last = script.index(end, first) + len(end)
+        return textwrap.dedent(script[first:last])
+
+    def _host_module_loop(self, argv, over_limit):
+        """Run the host program's own module loop with the argv words it is given.
+
+        Only the per-module command is replaced: the module named ``over_limit``
+        gives exit code 124, which is what the host program's
+        ``/usr/bin/timeout`` wrapper returns when a module exceeds its own limit.
+        """
+        source = '\n'.join((
+            self._script_part('def final_line(lines):', '"final":final}\n'),
+            self._script_part('def mark(name):', '{total}\\n")\n    sys.stderr.flush()\n'),
+            self._script_part('            stage="tests"; mark("tests")\n',
+                              'result="PASS"; code=0\n')))
+        sha, ref, repo, python, ml, tl, *mods = argv[8:]
+        limits = []
+
+        def nobody_run(work, command, limit=None, env=None, cleanup=False, **kw):
+            module = command[-1][:-len('.py')]
+            limits.append((module, limit))
+            if module == over_limit:
+                return subprocess.CompletedProcess(command, 124, stdout=b'', stderr=b'')
+            return subprocess.CompletedProcess(
+                command, 0, stdout=b'',
+                stderr=b'.\n' + b'-' * 70 + b'\nRan 1 test in 0.001s\n\nOK\n')
+
+        state = {'re': re, 'sys': sys, 'subprocess': subprocess, 'mods': mods,
+                 'ml': ml, 'work': '/srv/work', 'nobody_run': nobody_run,
+                 'stage': 'package', 'log': b'', 'finals': [], 'failures': [],
+                 'module_results': [], 'failed_outputs': [], 'ran': 0,
+                 'result': 'FAIL', 'code': 1}
+        markers = io.StringIO()
+        with contextlib.redirect_stderr(markers):
+            exec(compile(source, '<host module loop>', 'exec'), state)
+        return state, limits, markers.getvalue()
+
     def test_a_module_over_its_own_limit_still_ends_as_timeout_with_its_diagnostic(self):
+        modules = _modules(3)
+        seen = {}
+
+        def transport(argv, script, timeout):
+            self.assertIs(script, remote_test._REMOTE_SCRIPT)
+            state, limits, markers = self._host_module_loop(argv, over_limit='test_m02')
+            seen.update(argv=argv, limits=limits, markers=markers, timeout=timeout)
+            log = state['log']
+            receipt = {
+                'result': state['result'], 'exit_code': state['code'],
+                'source_sha': _SHA, 'tree': 'b' * 40, 'fetch_head': _SHA,
+                'modules': list(modules), 'identity': {'uid': 1000},
+                'started_at': '2026-12-07T00:00:00Z', 'ended_at': '2026-12-07T00:06:00Z',
+                'elapsed_s': 360.0, 'ran_total': state['ran'], 'final': state['finals'],
+                'failures': state['failures'][:10], 'log_bytes': len(log),
+                'log_sha256': hashlib.sha256(log).hexdigest(),
+                'remote_log_path': '/tmp/llmtool-remote-log.Ab12/remote-test.log',
+                'failure_excerpt': '', 'module_results': state['module_results'],
+            }
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps(receipt).encode(),
+                stderr=('LLMTOOL_REMOTE_PHASE:workspace\n' + markers).encode())
+
+        with mock.patch.object(remote_test, 'record_remote_test_event') as event:
+            result, recorded, _ = self._run(modules, transport)
+
+        # The whole-run limit for 3 modules is 3 * 180 + 60; it did not end the run.
+        self.assertEqual(['180', '600', *modules], seen['argv'][-5:])
+        self.assertEqual(seen['timeout'], 1800)
+        # Module 1 passed inside its limit, module 2 exceeded it and the loop stopped.
+        self.assertEqual(seen['limits'], [('test_m01', 180), ('test_m02', 180)])
+        self.assertEqual(seen['markers'], 'LLMTOOL_REMOTE_PHASE:tests\n'
+                         'LLMTOOL_REMOTE_MODULE:1/3\nLLMTOOL_REMOTE_MODULE:2/3\n')
+        # The saved receipt is TIMEOUT and names the module that exceeded its limit.
+        self.assertEqual(recorded, [])
+        event.assert_called_once()
+        self.assertEqual((result['result'], result['exit_code']), ('TIMEOUT', 124))
+        self.assertEqual(result['failures'], ['test_m02'])
+        self.assertEqual(result['final'], ['OK', 'NO_FINAL'])
+        self.assertEqual([entry['module'] for entry in result['module_results']],
+                         ['test_m01', 'test_m02'])
+        self.assertEqual(result['ran_total'], 1)
+        # The phase and module markers the loop wrote give the existing diagnostic.
+        self.assertEqual(remote_test._ssh_timeout_diagnostic(
+            subprocess.TimeoutExpired(seen['argv'], 1800,
+                                      stderr=('LLMTOOL_REMOTE_PHASE:workspace\n' +
+                                              seen['markers']).encode()),
+            module_count=3), {
+            'phase': 'TESTS', 'stage': 'TESTS', 'module_stage': 'STARTED',
+            'module_ordinal': 2, 'module_total': 3})
+
+    def test_a_whole_session_timeout_still_records_its_phase_and_module_diagnostic(self):
         stderr = (b'LLMTOOL_REMOTE_PHASE:workspace\nLLMTOOL_REMOTE_PHASE:tests\n'
                   b'LLMTOOL_REMOTE_MODULE:1/3\nLLMTOOL_REMOTE_MODULE:2/3\n')
 
