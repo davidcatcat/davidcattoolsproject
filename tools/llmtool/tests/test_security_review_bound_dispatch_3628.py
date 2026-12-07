@@ -52,7 +52,7 @@ def tearDownModule():
     review_trust_fixture.stop_module()
 
 
-def _make_task_record(task_id=TASK, *, profile='claude', lineage=None):
+def _make_task_record(task_id=TASK, *, profile='claude'):
     contract = TaskContract(
         schema_version=1,
         task_id=task_id,
@@ -168,8 +168,6 @@ def _make_task_record(task_id=TASK, *, profile='claude', lineage=None):
             'pm_error_code': None,
         },
     }
-    if lineage is not None:
-        record['lineage'] = lineage
     return record
 
 
@@ -399,18 +397,20 @@ class SecurityReviewRepairTests(unittest.TestCase):
             self.store.create(_make_task_record(
                 task_id=ROOT_TASK,
                 profile='agy',
-                lineage={
-                    'lineage_id': ROOT_TASK,
-                    'kind': 'root',
-                    'parent': None,
-                    'replaces': [],
-                    'state': 'OPEN',
-                    'reason': None,
-                    'base_sha': HEAD,
-                    'recorded_at': STAMP,
-                },
             ))
-        task = self.store.create(_make_task_record(task_id=task_id, profile='agy', lineage=lineage))
+            task_store.record_lineage(self.store, ROOT_TASK, {
+                'lineage_id': ROOT_TASK,
+                'kind': 'root',
+                'parent': None,
+                'replaces': [],
+                'state': 'OPEN',
+                'reason': None,
+                'base_sha': HEAD,
+                'recorded_at': STAMP,
+            })
+        task = self.store.create(_make_task_record(task_id=task_id, profile='agy'))
+        if lineage is not None:
+            task = task_store.record_lineage(self.store, task_id, lineage)
         digest = task['task_binding']['contract_digest']
         fail_text = _verdict_text(
             task_id=task_id, digest=digest, verdict='FAIL', version=91)
