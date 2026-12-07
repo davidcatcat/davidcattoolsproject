@@ -1371,6 +1371,7 @@ class ConcurrencyGuardTests(unittest.TestCase):
             crash_hold = json.loads(hold_path.read_text(encoding='utf-8'))
             decision_path = Path(crash_hold['launch_record_path'])
             captured_remote_dir = Path(crash_hold['remote_dir'])
+            captured_remote_dir.mkdir(parents=True, exist_ok=True)
 
             current_boot = ['boot-interval-1']
 
