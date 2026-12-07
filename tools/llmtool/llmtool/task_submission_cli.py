@@ -7569,7 +7569,6 @@ def _env_bootstrap_redispatch_scope_matches(
             task.get('repair_packet') == repair_packet_text)
 
 
-@_serialize_direct_dispatch
 def _persist_opencode_adapter_failure(store, task_id, developer, exc, *, model,
                                       expected_developer):
     """The OpenCode delegate's failure writer for any other adapter failure.
@@ -7602,6 +7601,7 @@ def _persist_opencode_adapter_failure(store, task_id, developer, exc, *, model,
         raise LLMToolError('OpenCode outcome is ambiguous and could not be persisted') from None
 
 
+@_serialize_direct_dispatch
 def run_task_opencode_delegate(args, *, store, d6_binding=None):
     """Claim one PM-bound OpenCode run and capture its real scoped workspace diff.
 
@@ -8189,7 +8189,6 @@ def _optional_agy_owner_ref(args):
     return owner_ref
 
 
-@_serialize_direct_dispatch
 def _persist_agy_route_refusal(store, task_id, developer, exc, *, model, result,
                                owner_gate_denied, expected_developer):
     """The AGY delegate's failure writer for a route refusal (RouteError).
@@ -8225,6 +8224,7 @@ def _persist_agy_route_refusal(store, task_id, developer, exc, *, model, result,
                              developer=developer)
 
 
+@_serialize_direct_dispatch
 def run_task_agy_delegate(args, *, store, route_runner=None,
                           expected_failed_developer=None, d6_unchanged=None):
     """Run the provider-neutral AGY adapter against its registered D6 task.

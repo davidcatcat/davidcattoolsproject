@@ -490,6 +490,20 @@ class DelegateFailureWriterTests(unittest.TestCase):
                 with self.subTest(delegate=delegate.__name__, writer=writer):
                     self.assertIn(writer, source)
 
+    def test_dispatch_lease_wraps_the_delegates_not_the_writers(self):
+        # The OpenCode and AGY delegates keep their direct-dispatch lease; the
+        # failure writers moved out of them are plain functions under that lease.
+        for delegate in (submission_cli.run_task_opencode_delegate,
+                         submission_cli.run_task_agy_delegate):
+            with self.subTest(delegate=delegate.__name__):
+                self.assertTrue(hasattr(delegate, '__wrapped__'))
+        for writer in (submission_cli._persist_opencode_adapter_failure,
+                       submission_cli._persist_agy_route_refusal,
+                       submission_cli._persist_claude_route_refusal,
+                       submission_cli._persist_gw_agent_route_refusal):
+            with self.subTest(writer=writer.__name__):
+                self.assertFalse(hasattr(writer, '__wrapped__'))
+
 
 class SnapshotCauseStoreTests(unittest.TestCase):
     """The OpenCode writer's record is accepted by the real TaskStore and reads back."""
