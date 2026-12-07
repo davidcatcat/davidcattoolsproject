@@ -5515,7 +5515,11 @@ def _next_version(versions, security_at_head):
     at the head the rule is unchanged (one above every version).
     """
     if security_at_head:
-        versions = [v for v in versions if v <= FORMAL_REVIEW_MAX_VERSION]
+        # The same version-space rule dispatch_review uses to derive the kind.
+        versions = [v for v in versions
+                    if review_classify.classify_version_space(
+                        {'review_kind': review_classify.KIND_FORMAL, 'version': v})
+                    == review_classify.KIND_FORMAL]
     return max(versions, default=0) + 1
 REVIEW_VERSION_RANGE_EXHAUSTED = 'REVIEW_VERSION_RANGE_EXHAUSTED'
 
