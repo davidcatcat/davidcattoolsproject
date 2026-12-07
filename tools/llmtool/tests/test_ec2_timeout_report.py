@@ -415,6 +415,57 @@ class Ec2TimeoutReportTest(unittest.TestCase):
             self.assertIn('- test_second: 1', output)
             self.assertIn('- test_hung: 1', output)
 
+    def test_ok_suffix_final_is_normalized_and_counted(self):
+        task_id = 'c' * 31 + '1'
+        prefix_spaced = 'CUSTOM_OK_PREFIX_TEXT'
+        prefix_compact = 'COMPACT_PREFIX'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            _write_task(state_dir, task_id, [
+                _make_receipt(
+                    task_id=task_id,
+                    result='TIMEOUT',
+                    started_at='2026-12-01T10:00:00Z',
+                    ended_at='2026-12-01T10:02:00Z',
+                    elapsed_s=120,
+                    modules=['test_alpha', 'test_beta'],
+                    final=[f'{prefix_spaced} OK', 'NO_FINAL'],
+                ),
+                _make_receipt(
+                    task_id=task_id,
+                    result='TIMEOUT',
+                    started_at='2026-12-01T11:00:00Z',
+                    ended_at='2026-12-01T11:05:00Z',
+                    elapsed_s=300,
+                    modules=['test_gamma', 'test_delta'],
+                    final=[f'{prefix_compact}OK'],
+                ),
+            ])
+
+            output = self._run_main(state_dir)
+
+            self.assertIn('TIMEOUT receipts: 2', output)
+            self.assertIn('Unreadable records: 0', output)
+            self.assertIn(
+                f'- task_id={task_id} started_at=2026-12-01T10:00:00Z '
+                'ended_at=2026-12-01T10:02:00Z elapsed_s=120 planned=2 '
+                'running_module=test_beta finished=[test_alpha: OK]',
+                output,
+            )
+            self.assertIn(
+                f'- task_id={task_id} started_at=2026-12-01T11:00:00Z '
+                'ended_at=2026-12-01T11:05:00Z elapsed_s=300 planned=2 '
+                'running_module=test_delta finished=[test_gamma: OK]',
+                output,
+            )
+            self.assertNotIn(prefix_spaced, output)
+            self.assertNotIn(prefix_compact, output)
+            self.assertIn('- test_beta: 1', output)
+            self.assertIn('- test_delta: 1', output)
+            self.assertIn('- 60s-299s: 1', output)
+            self.assertIn('- 300s-599s: 1', output)
+
     def test_mixed_valid_and_malformed_record_contributes_no_receipt(self):
         mixed_id = 'b' * 31 + '1'
         missing_task_id = 'b' * 31 + '2'

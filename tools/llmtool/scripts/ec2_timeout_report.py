@@ -57,6 +57,8 @@ def _normalize_final_word(word):
         return 'ERROR'
     if word.endswith('FAILED'):
         return 'FAILED'
+    if word.endswith('OK'):
+        return 'OK'
     return None
 
 
