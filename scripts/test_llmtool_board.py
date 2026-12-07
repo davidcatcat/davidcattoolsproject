@@ -943,6 +943,31 @@ class LiveTests(unittest.TestCase):
                          {ROOT: "drive", CHILD: "developer", OTHER[:8]: "ec2"})
 
 
+    def test_an_ec2_test_started_by_a_drive_is_found_through_its_ssh_child(self):
+        """Owner 2026-12-07: the EC2 robot never showed work. A drive starts
+        the EC2 test itself, so no `task remote-test` process exists; only the
+        ssh below the drive shows it, and that command names no Task."""
+        P = board.monitor.Process
+
+        def proc(pid, ppid, **facts):
+            return P(pid, ppid, pid, "00:10", "S", "x", **facts)
+        # The command llmtool really starts (remote_test_part2._ssh_argv): the
+        # two time limits come before the modules.
+        sha = "abcdef0" + "1" * 33
+        ssh = board.monitor._remote_test_job(" ".join([
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "user@host", "python3", "-",
+            sha, sha, "/srv/repo", "/srv/venv/bin/python", "600", "3000", "test_alpha", "test_beta"]))
+        self.assertEqual(ssh, ("ssh", "", "abcdef0", ("test_alpha", "test_beta")))
+        procs = [proc(10, 1, drive_task=ROOT),
+                 proc(11, 10), proc(12, 11, job=ssh),             # below a helper of the drive
+                 proc(20, 1, llmtool_run=("repair", CHILD)), proc(21, 20, job=ssh),
+                 proc(30, 1, drive_task=OTHER),                   # a drive with no test running
+                 proc(40, 1, job=ssh),                            # an ssh with no llmtool above it
+                 proc(50, 51, job=ssh), proc(51, 50)]             # a parent loop ends
+        self.assertEqual(board.live_tasks(procs),
+                         {ROOT: "ec2", CHILD: "ec2", OTHER: "drive"})
+
+
 class TextTests(unittest.TestCase):
     PAYLOAD = {
         "generated_at": "2026-12-03T01:00:00Z",
