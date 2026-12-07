@@ -28,6 +28,11 @@ the record comparison and covered by the entry's own finding, and a record
 is reported ``GONE`` only when no entry names its path at all.  A record
 that matches its listed, locked worktree on path, branch and head produces
 no finding, and a report with no findings says the registry is consistent.
+An invalid record or a malformed entry that still carries a usable path
+keeps every other reason that applies to it in its one finding: an invalid
+record is also reported ``GONE``, ``UNLOCKED`` or ``BRANCH_MISMATCH`` /
+``HEAD_MISMATCH`` as applicable, and a malformed entry is also reported
+``UNRECORDED_WORKTREE`` when no record names its path.
 """
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Sequence, Tuple
@@ -189,75 +194,103 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
     # entry with a usable path that equals its own, field by field: the
     # entry's valid fields participate, its malformed fields do not (the
     # entry's own MALFORMED_ENTRY finding covers those), and only a record
-    # with no such entry at all is GONE.  A usable path is always preserved
-    # as recorded, even on an invalid record, so a matching observed
-    # worktree is never falsely called unrecorded.
+    # with no such entry at all is GONE.  An invalid record with a usable
+    # path keeps comparing on its valid fields and collects GONE, UNLOCKED
+    # and any branch or head mismatch in the same one finding as
+    # INVALID_RECORD; its usable path is always preserved, so a matching
+    # observed worktree is never falsely called unrecorded.
     recorded_paths = set()
     for index, record in enumerate(records):
         if isinstance(record, Mapping):
-            problems = _bad_fields(record, _RECORD_REQUIRED)
+            record_problems = _bad_fields(record, _RECORD_REQUIRED)
         else:
-            problems = (('type', type(record).__name__),)
-        if problems:
+            record_problems = (('type', type(record).__name__),)
+        if record_problems:
             path = record.get('path') if isinstance(record, Mapping) else None
             if isinstance(path, str) and path.strip():
                 recorded_paths.add(path)
-            findings.append(
-                Finding(_item_label(index, 'record'), (INVALID_RECORD,), problems))
-            continue
-        recorded_paths.add(record['path'])
+            reasons = [INVALID_RECORD]
+            details = [record_problems]
+        else:
+            path = record['path']
+            recorded_paths.add(path)
+            reasons = []
+            details = []
         # The record's observed worktree is the first entry with a usable
         # path equal to the record's.  Its valid fields are compared one by
         # one: a field that is present and of the right kind takes part in
         # the comparison (a differing branch or head therefore always gets
         # its own reason), while a field that is missing or wrong-typed is
         # left out -- the entry's own MALFORMED_ENTRY finding covers it.
+        # The comparison runs for invalid records with a usable path as
+        # well, so no applicable reason is ever dropped.
         observed = None
-        for entry in entries:
-            if not isinstance(entry, Mapping):
-                continue
-            path_ok, path = _valid_field(entry, 'path', str)
-            if path_ok and path == record['path']:
-                observed = entry
-                break
+        if path is not None:
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                path_ok, entry_path = _valid_field(entry, 'path', str)
+                if path_ok and entry_path == path:
+                    observed = entry
+                    break
         if observed is None:
-            findings.append(
-                Finding(record['path'], (GONE,),
-                        (('observed', 'path absent from the worktree list'),)))
-            continue
-        reasons: list = []
-        details: list = []
-        locked_ok, locked = _valid_field(observed, 'locked', bool)
-        if locked_ok and locked is not True:
-            reasons.append(UNLOCKED)
-            details.append(('locked', str(locked)))
-        branch_ok, branch = _valid_field(observed, 'branch', str)
-        if branch_ok and branch != record['branch']:
-            reasons.append(BRANCH_MISMATCH)
-            details.append(('recorded', record['branch']))
-            details.append(('observed', branch))
-        head_ok, head = _valid_field(observed, 'head', str)
-        if head_ok and head != record['head']:
-            reasons.append(HEAD_MISMATCH)
-            details.append(('recorded', record['head']))
-            details.append(('observed', head))
+            if path is not None:
+                reasons.append(GONE)
+                details.append(('observed', 'path absent from the worktree list'))
+        else:
+            locked_ok, locked = _valid_field(observed, 'locked', bool)
+            if locked_ok and locked is not True:
+                reasons.append(UNLOCKED)
+                details.append(('locked', str(locked)))
+            # A field takes part in the comparison only when it is present
+            # and of the right kind on both sides; a record field that is
+            # missing or wrong-typed is already covered by the record's
+            # own INVALID_RECORD finding.
+            branch_ok, branch = _valid_field(observed, 'branch', str)
+            record_branch_ok, record_branch = _valid_field(record, 'branch', str)
+            if branch_ok and record_branch_ok and branch != record_branch:
+                reasons.append(BRANCH_MISMATCH)
+                details.append(('recorded', record_branch))
+                details.append(('observed', branch))
+            head_ok, head = _valid_field(observed, 'head', str)
+            record_head_ok, record_head = _valid_field(record, 'head', str)
+            if head_ok and record_head_ok and head != record_head:
+                reasons.append(HEAD_MISMATCH)
+                details.append(('recorded', record_head))
+                details.append(('observed', head))
         if reasons:
-            findings.append(
-                Finding(record['path'], tuple(reasons), tuple(details)))
+            findings.append(Finding(_item_label(index, 'record'),
+                                    tuple(reasons),
+                                    tuple(detail for d in details
+                                          for detail in d)))
 
-    # Pass two: one finding per malformed entry, then one per well-formed
-    # observed worktree no record names, both in input order.
+    # Pass two: one finding per entry that needs attention -- malformed
+    # entries carry every malformed field plus UNRECORDED_WORKTREE when
+    # their usable path no record names, then well-formed unrecorded
+    # worktrees -- in input order.
     for index, entry in enumerate(entries):
         if isinstance(entry, Mapping):
-            details = _bad_fields(entry, _ENTRY_REQUIRED)
+            entry_problems = _bad_fields(entry, _ENTRY_REQUIRED)
         else:
-            details = (('type', type(entry).__name__),)
-        if details:
-            findings.append(
-                Finding(_item_label(index, 'entry'), (MALFORMED_ENTRY,), details))
-        elif entry['path'] not in recorded_paths:
-            findings.append(
-                Finding(entry['path'], (UNRECORDED_WORKTREE,),
-                        (('observed', 'no registry record names this path'),)))
+            entry_problems = (('type', type(entry).__name__),)
+        if entry_problems:
+            reasons = [MALFORMED_ENTRY]
+            details = [entry_problems]
+            path = entry.get('path') if isinstance(entry, Mapping) else None
+        else:
+            reasons = []
+            details = []
+            path = entry['path']
+        # A path is usable only when it is a non-blank string; anything
+        # else is already covered by the entry's own MALFORMED_ENTRY
+        # finding, and no unrecorded-worktree claim is made for it.
+        if isinstance(path, str) and path.strip() and path not in recorded_paths:
+            reasons.append(UNRECORDED_WORKTREE)
+            details.append(('observed', 'no registry record names this path'))
+        if reasons:
+            findings.append(Finding(_item_label(index, 'entry'),
+                                    tuple(reasons),
+                                    tuple(detail for d in details
+                                          for detail in d)))
 
     return ReconcileReport(findings=tuple(findings), consistent=not findings)

@@ -110,12 +110,13 @@ class ReconcileTests(unittest.TestCase):
         records = [
             _record(),                                # -> one finding: unlocked, branch, head
             {'branch': 'main'},                       # -> invalid (missing path)
-            {'path': '/tmp/wt-b', 'branch': 7, 'head': None},  # -> invalid (wrong types)
+            {'path': '/tmp/wt-b', 'branch': 7, 'head': None},  # -> invalid (wrong types) + gone
             {'path': '/tmp/wt-g', 'branch': 'main', 'head': 'd' * 40},  # -> gone
         ]
         entries = [
             _entry(locked=False, branch='x', head='e' * 40),
-            {'branch': 'main', 'head': 'f' * 40, 'locked': 0},  # -> malformed entry
+            {'path': '/tmp/wt-x', 'branch': 'main', 'head': 'f' * 40,
+             'locked': 0},  # -> malformed entry + unrecorded
             _entry(path='/tmp/wt-u'),                            # -> unrecorded
         ]
         report = reconcile(records, entries)
@@ -127,16 +128,30 @@ class ReconcileTests(unittest.TestCase):
             report.findings[0].reasons,
             (UNLOCKED, BRANCH_MISMATCH, HEAD_MISMATCH),
         )
+        # The invalid record 1 has no usable path, so it cannot be GONE:
+        # its one finding carries INVALID_RECORD alone.
+        self.assertEqual(
+            report.findings[1].reasons, (INVALID_RECORD,))
+        # The invalid record 2 names a usable path that no entry names, so
+        # its one finding carries INVALID_RECORD and GONE together, never
+        # only the first.
+        self.assertEqual(
+            report.findings[2].reasons, (INVALID_RECORD, GONE))
+        # The malformed entry also names a usable path no record names, so
+        # its one finding carries MALFORMED_ENTRY and UNRECORDED_WORKTREE.
+        self.assertEqual(
+            report.findings[4].reasons, (MALFORMED_ENTRY, UNRECORDED_WORKTREE))
         self.assertEqual(
             self.reasons(report),
             [UNLOCKED, BRANCH_MISMATCH, HEAD_MISMATCH,
              INVALID_RECORD, INVALID_RECORD, GONE,
-             MALFORMED_ENTRY, UNRECORDED_WORKTREE],
+             GONE, MALFORMED_ENTRY, UNRECORDED_WORKTREE,
+             UNRECORDED_WORKTREE],
         )
         self.assertEqual(
             report.reason_counts,
-            {INVALID_RECORD: 2, GONE: 1, UNLOCKED: 1, BRANCH_MISMATCH: 1,
-             HEAD_MISMATCH: 1, MALFORMED_ENTRY: 1, UNRECORDED_WORKTREE: 1},
+            {INVALID_RECORD: 2, GONE: 2, UNLOCKED: 1, BRANCH_MISMATCH: 1,
+             HEAD_MISMATCH: 1, MALFORMED_ENTRY: 1, UNRECORDED_WORKTREE: 2},
         )
         self.assertEqual(self.items(report), [
             '/tmp/wt-a',
@@ -151,7 +166,19 @@ class ReconcileTests(unittest.TestCase):
             with self.subTest(missing=missing):
                 report = reconcile([record], [])
                 self.assertFalse(report.consistent)
-                self.assertEqual(self.reasons(report), [INVALID_RECORD])
+                if missing == 'path':
+                    # No usable path: the record cannot be compared, so it
+                    # carries INVALID_RECORD alone (and nothing can hide it
+                    # or claim its path).
+                    self.assertEqual(self.reasons(report), [INVALID_RECORD])
+                else:
+                    # A usable path stays a record: the record's worktree
+                    # is still absent from the list, so GONE rides along in
+                    # the same finding, never dropped.
+                    self.assertEqual(
+                        self.reasons(report), [INVALID_RECORD, GONE])
+                    self.assertEqual(
+                        report.findings[0].reasons, (INVALID_RECORD, GONE))
                 self.assertEqual(report.findings[0].details, (('missing', missing),))
                 self.assertNotEqual(report.findings[0].item, '')
 
@@ -188,9 +215,33 @@ class ReconcileTests(unittest.TestCase):
                 self.assertEqual(self.reasons(report), [INVALID_RECORD])
                 self.assertEqual(self.items(report), ['<record 0>'])
 
+    def test_invalid_record_with_usable_path_keeps_unlocked_reason(self):
+        # The invalid record's worktree is listed but unlocked: the
+        # UNLOCKED reason is kept in the same one finding as
+        # INVALID_RECORD, never dropped because the record is invalid.
+        record = {'path': '/tmp/wt-a', 'head': 'a' * 40}  # branch missing
+        report = reconcile([record], [_entry(locked=False)])
+        self.assertEqual(
+            report.findings[0].reasons, (INVALID_RECORD, UNLOCKED))
+        self.assertEqual(self.reasons(report), [INVALID_RECORD, UNLOCKED])
+        self.assertIn(('locked', 'False'), report.findings[0].details)
+
+    def test_invalid_record_with_usable_path_keeps_mismatch_reasons(self):
+        # The invalid record's worktree lists a different branch and head:
+        # both mismatch reasons are kept in the same one finding.
+        record = {'path': '/tmp/wt-a', 'head': 'a' * 40}  # branch missing
+        entry = _entry(branch='feature', head='b' * 40)
+        report = reconcile([record], [entry])
+        self.assertEqual(
+            report.findings[0].reasons,
+            (INVALID_RECORD, BRANCH_MISMATCH, HEAD_MISMATCH))
+        self.assertEqual(
+            self.reasons(report),
+            [INVALID_RECORD, BRANCH_MISMATCH, HEAD_MISMATCH])
+
     def test_entry_locked_wrong_type_is_malformed_not_exception(self):
         # bool(0) is a real bool; the int 0 is not and must be rejected.
-        for locked in (0, 1, 'yes', None):
+        for locked in (0, 1, 'yes', None, [True]):
             entry = {'path': '/tmp/wt-a', 'branch': 'main', 'head': 'a' * 40,
                      'locked': locked}
             with self.subTest(locked=locked):
@@ -199,13 +250,32 @@ class ReconcileTests(unittest.TestCase):
                 self.assertIn(
                     ('locked', type(locked).__name__), report.findings[0].details)
 
+    def test_entry_path_wrong_type_or_blank_is_malformed_only(self):
+        # A path that is not a usable string is malformed: it must not
+        # claim any unrecorded worktree, and the unrecorded-path check
+        # must not raise on it.
+        for bad_path in ([1, 2], 5, '   '):
+            entry = {'path': bad_path, 'branch': 'main', 'head': 'a' * 40,
+                     'locked': True}
+            with self.subTest(path=bad_path):
+                report = reconcile([], [entry])
+                self.assertEqual(self.reasons(report), [MALFORMED_ENTRY])
+                self.assertIn(
+                    ('path', type(bad_path).__name__), report.findings[0].details)
+
     def test_entry_missing_or_wrong_typed_fields_are_malformed(self):
         entry = {'path': '/tmp/wt-a', 'branch': None, 'head': 3}
         report = reconcile([], [entry])
-        self.assertEqual(self.reasons(report), [MALFORMED_ENTRY])
+        # The entry is malformed AND no record names its usable path, so
+        # both reasons ride along in the one finding.
+        self.assertEqual(
+            self.reasons(report), [MALFORMED_ENTRY, UNRECORDED_WORKTREE])
+        self.assertEqual(
+            report.findings[0].reasons, (MALFORMED_ENTRY, UNRECORDED_WORKTREE))
         self.assertEqual(
             report.findings[0].details,
-            (('branch', 'NoneType'), ('head', 'int'), ('missing', 'locked')),
+            (('branch', 'NoneType'), ('head', 'int'), ('missing', 'locked'),
+             ('observed', 'no registry record names this path')),
         )
         non_mapping = ['not', 'an', 'entry']
         report = reconcile([], [non_mapping])
