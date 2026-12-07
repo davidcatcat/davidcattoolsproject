@@ -11,6 +11,8 @@ from . import review_repair, start_failure, task_completion
 from .errors import LLMToolError
 
 AGENTS = {'opencode': 'opencode-developer', 'agy': 'agy-developer'}
+SOURCE_AGENTS = {**AGENTS, 'claude': 'claude-developer', 'gw-agent': 'gw-agent'}
+_FAILED_REPAIR_STATES = ('BLOCKED', 'DEVELOPER_UNAVAILABLE', 'DEVELOPER_OUTPUT_REJECTED')
 ROOT_INVALID = 'DIRECT_REASSIGN_ROOT_INVALID'
 REPAIR_EVIDENCE_INVALID = 'DIRECT_REASSIGN_RESULT_EVIDENCE_INVALID'
 
@@ -28,6 +30,7 @@ class Reassignment:
     assignment: str
     repair_packet: dict | None
     resumed: bool = False
+    pm_reason: str | None = None
 
 
 def test_policy(plan):
@@ -50,12 +53,54 @@ def replacement_candidate(developer):
 
 
 def _checked_scope(args, developer, read_paths, write_paths):
+    data_class = getattr(args, 'data_class', None)
+    data_class_ok = (data_class == developer.get('data_class') or
+                     (developer.get('provider_profile') == 'gw-agent' and data_class is None))
     if (read_paths != developer.get('read_paths') or write_paths != developer.get('write_paths') or
             args.acceptance != developer.get('acceptance') or
             args.egress_basis != developer.get('egress_basis') or
             args.selection_source != developer.get('selection_source') or
-            getattr(args, 'data_class', None) != developer.get('data_class')):
+            not data_class_ok):
         _refuse('DIRECT_REASSIGN_SCOPE_MISMATCH')
+
+
+def _validated_pm_reason(args):
+    from .test_output_excerpts import _emitted_sensitive
+    reason = getattr(args, 'reassign_reason', None)
+    if reason is None:
+        return None
+    if (type(reason) is not str or not 0 < len(reason) <= 512 or not reason.strip() or
+            not reason.isprintable() or _emitted_sensitive(reason)):
+        _refuse('DIRECT_REASSIGN_REASON_INVALID')
+    return reason
+
+
+def _source_identity_matches(source_profile, evidence, registration):
+    if source_profile in AGENTS:
+        expected = AGENTS[source_profile]
+        return (evidence.get('executor_identity') == expected and
+                registration.trusted_agent_id == expected)
+    if source_profile == 'claude':
+        return (evidence.get('executor_identity') == 'claude-developer' and
+                registration.trusted_agent_id == 'claude-developer')
+    if source_profile == 'gw-agent':
+        return (type(registration.trusted_agent_id) is str and
+                bool(registration.trusted_agent_id) and
+                registration.trusted_agent_id != 'claude-developer' and
+                evidence.get('executor_identity') == registration.trusted_agent_id)
+    return False
+
+
+def _replay_old_agent_matches(old_profile, evidence, registration):
+    if old_profile in AGENTS:
+        return registration.trusted_agent_id == AGENTS[old_profile]
+    if old_profile == 'claude':
+        return registration.trusted_agent_id == 'claude-developer'
+    if old_profile == 'gw-agent':
+        return (type(registration.trusted_agent_id) is str and
+                bool(registration.trusted_agent_id) and
+                registration.trusted_agent_id != 'claude-developer')
+    return False
 
 
 def _repair_packet(store, task, developer, registration, *, require_closed=True):
@@ -121,6 +166,7 @@ def inspect(args, store, task, registration, snapshot, profile, read_paths, writ
             type(previous) is not dict or profile not in AGENTS):
         _refuse('DIRECT_REASSIGN_ASSIGNMENT_MISMATCH')
     _checked_scope(args, previous, read_paths, write_paths)
+    pm_reason = _validated_pm_reason(args)
     completion = task.get('completion') or {}
     evidence = completion.get('evidence') or {}
     if (completion.get('executor_task_id') != args.executor_task or
@@ -139,29 +185,40 @@ def inspect(args, store, task, registration, snapshot, profile, read_paths, writ
         successor = replace(registration, trusted_agent_id=AGENTS[profile],
                             session_ref='handoff-' + assignment, native_session_id=None)
         if (registration != successor and
-                (registration.trusted_agent_id != AGENTS[last['old_profile']] or
+                (not _replay_old_agent_matches(last['old_profile'], evidence, registration) or
                  registration.session_ref != last['old_session_ref'])):
             _refuse('DIRECT_REASSIGN_D6_BINDING_MISMATCH')
         packet = _repair_packet(store, task, previous, registration)
-        return Reassignment(task, registration, successor, snapshot, assignment, packet, True)
+        return Reassignment(task, registration, successor, snapshot, assignment, packet, True,
+                            pm_reason=last.get('pm_reason'))
 
     source_profile = previous.get('provider_profile')
-    if (old_assignment != previous.get('assignment_id') or source_profile not in AGENTS or
+    if (old_assignment != previous.get('assignment_id') or source_profile not in SOURCE_AGENTS or
             source_profile == profile):
         _refuse('DIRECT_REASSIGN_ASSIGNMENT_MISMATCH')
     state = previous.get('state')
     if state == 'DEVELOPER_DISPATCHING':
         if previous.get('dispatch_boundary') != 'PREPARED':
             _refuse('DIRECT_REASSIGN_LAUNCH_UNVERIFIED')
+    elif state in _FAILED_REPAIR_STATES:
+        pass
     elif state != 'DEVELOPER_PENDING' and not (
             state == 'DEVELOPER_OUTCOME_UNKNOWN' and
             previous.get('dispatch_boundary') == 'STOPPED'):
         _refuse('DIRECT_REASSIGN_STATE_REFUSED')
-    if ((previous.get('execution') is not None and
-         previous.get('dispatch_boundary') != 'STOPPED') or
-            previous.get('artifact') is not None or
-            evidence.get('executor_identity') != AGENTS[source_profile] or
-            registration.trusted_agent_id != AGENTS[source_profile] or
+    execution = previous.get('execution')
+    if state in ('DEVELOPER_PENDING', 'DEVELOPER_DISPATCHING'):
+        if execution is not None:
+            _refuse('DIRECT_REASSIGN_D6_BINDING_MISMATCH')
+    elif state in _FAILED_REPAIR_STATES and execution is not None:
+        if type(execution) is not dict or execution.get('status') == 'RUNNING':
+            _refuse('DIRECT_REASSIGN_LAUNCH_UNVERIFIED')
+        if ((execution.get('process_exit_code') is not None or
+             execution.get('native_session_id') not in (None, 'UNKNOWN')) and
+                execution.get('cleanup_status') != 'CONFIRMED'):
+            _refuse('DIRECT_REASSIGN_SESSION_UNVERIFIED')
+    if (previous.get('artifact') is not None or
+            not _source_identity_matches(source_profile, evidence, registration) or
             evidence.get('executor_session_ref') != registration.session_ref or
             evidence.get('executor_native_session_id') != registration.native_session_id):
         _refuse('DIRECT_REASSIGN_D6_BINDING_MISMATCH')
@@ -169,7 +226,13 @@ def inspect(args, store, task, registration, snapshot, profile, read_paths, writ
     successor = replace(registration, trusted_agent_id=AGENTS[profile],
                         session_ref='handoff-' + assignment, native_session_id=None)
     packet = _repair_packet(store, task, previous, registration)
-    return Reassignment(task, registration, successor, snapshot, assignment, packet)
+    if packet is None:
+        if source_profile not in AGENTS:
+            _refuse('DIRECT_REASSIGN_ASSIGNMENT_MISMATCH')
+        if state in _FAILED_REPAIR_STATES:
+            _refuse('DIRECT_REASSIGN_STATE_REFUSED')
+    return Reassignment(task, registration, successor, snapshot, assignment, packet,
+                        pm_reason=pm_reason)
 
 
 def _install_successor(store, plan, expected_record_sha):
@@ -260,7 +323,7 @@ def claim(store, plan, developer, completion):
     else:
         saved = store.reassign_direct_developer(
             task_id, current=plan.current, developer=developer, completion=completion,
-            verify_binding=verify)
+            verify_binding=verify, pm_reason=plan.pm_reason)
     _install_successor(store, plan, saved['record_sha256'])
     if task_completion.bind_executor_task(
             plan.successor.task_id, expected_common_dir=plan.successor.common_dir,
