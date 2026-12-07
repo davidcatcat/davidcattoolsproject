@@ -214,6 +214,32 @@ def _parse_nul_paths(raw: bytes) -> Tuple[str, ...]:
     return tuple(os.fsdecode(item) for item in parts)
 
 
+def _find_special_entries(worktree_real: str) -> Tuple[str, ...]:
+    """Return relative POSIX paths of non-regular, non-symlink, non-dir entries."""
+    special: list[str] = []
+    stack: list[Tuple[str, str]] = [(worktree_real, '')]
+    while stack:
+        current_dir, rel_prefix = stack.pop()
+        try:
+            with os.scandir(current_dir) as entries:
+                for entry in entries:
+                    if entry.name == '.git':
+                        continue
+                    rel_path = (
+                        f'{rel_prefix}/{entry.name}' if rel_prefix else entry.name
+                    )
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((entry.path, rel_path))
+                    elif not entry.is_file(follow_symlinks=False):
+                        special.append(rel_path)
+        except OSError as exc:
+            raise BackupError(REASON_IO_ERROR, str(exc)) from exc
+    special.sort()
+    return tuple(special)
+
+
 def _no_follow_opener(path: str, flags: int) -> int:
     return os.open(path, flags | getattr(os, 'O_NOFOLLOW', 0))
 
@@ -346,9 +372,30 @@ def create_backup(
     )
     ignored_paths = _parse_nul_paths(ignored_raw)
 
+    special_paths = _find_special_entries(worktree_real)
+    if special_paths:
+        check_res = _run_git(
+            git_exe,
+            ['check-ignore', '-z', '--', *special_paths],
+            active_runner,
+            worktree=worktree_real,
+        )
+        if check_res.returncode not in (0, 1):
+            _require_git_ok(check_res, 'check-ignore')
+        raw_ignored = check_res.stdout or b''
+        if isinstance(raw_ignored, str):
+            raw_ignored = raw_ignored.encode('utf-8')
+        ignored_special = set(_parse_nul_paths(raw_ignored))
+        special_paths = tuple(p for p in special_paths if p not in ignored_special)
+
+    untracked_set = set(untracked_paths)
+    scan_paths = untracked_paths + tuple(
+        p for p in special_paths if p not in untracked_set
+    )
+
     scan_result = backup_scan.scan_backup_paths(
         worktree_real,
-        untracked_paths,
+        scan_paths,
         exclusions=exclusions,
     )
     if not scan_result.ok:
