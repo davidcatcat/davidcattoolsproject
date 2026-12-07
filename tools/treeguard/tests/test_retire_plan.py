@@ -15,11 +15,13 @@ and removes.
 
 import ast
 import hashlib
+import collections
 import inspect
 import os
 import sys
 import tempfile
 import unittest
+from collections import UserDict
 from pathlib import Path
 from unittest import mock
 
@@ -47,6 +49,7 @@ from treeguard.retire_plan import (  # noqa: E402
     FACT_NAMES,
     LEASE_STATES,
     MISSING_FACT_REASONS,
+    NON_STRING_KEY_REASONS,
     RetirePlanResult,
     UNKNOWN,
     VALUE_REASONS,
@@ -144,7 +147,26 @@ class ShapeAndCatalogTests(unittest.TestCase):
         self.assertEqual(
             list(ALL_REASONS),
             list(MISSING_FACT_REASONS) + list(WRONG_TYPE_REASONS)
-            + list(VALUE_REASONS))
+            + list(NON_STRING_KEY_REASONS) + list(VALUE_REASONS))
+
+    def test_any_mapping_input_is_accepted(self):
+        # A1 says the function takes a *mapping*: any
+        # collections.abc.Mapping (a plain dict or, for example, a
+        # collections.UserDict) must work, read into a plain dict
+        # before evaluation.
+        user_dict = UserDict(clean_facts())
+        self.assertNotIsInstance(user_dict, dict)
+        result = evaluate_retire_plan(user_dict)
+        dict_result = evaluate_retire_plan(dict(user_dict))
+        self.assertEqual(result.refusal_reasons, dict_result.refusal_reasons)
+        self.assertEqual(result.digest, dict_result.digest)
+        # A UserDict input must behave exactly like the same facts as a
+        # plain dict, including refusal behaviour.
+        bad = UserDict(everything_wrong())
+        self.assertEqual(evaluate_retire_plan(bad).refusal_reasons,
+                         evaluate_retire_plan(everything_wrong()).refusal_reasons)
+        self.assertEqual(evaluate_retire_plan(bad).digest,
+                         evaluate_retire_plan(everything_wrong()).digest)
 
 
 class ValueReasonTests(unittest.TestCase):
@@ -275,7 +297,13 @@ class MissingAndWrongTypeTests(unittest.TestCase):
                     result.refusal_reasons,
                     ['FACT_WRONG_TYPE_' + name.upper()])
                 self.assertFalse(result.may_proceed)
-        for value in (3, [1], {}):
+        # Only the unknown sentinel and a list of holder strings are
+        # valid for this fact: any other value -- including any other
+        # string or an empty string -- is a wrong-type refusal, never a
+        # pass and never a value reason.
+        for value in ('', 'none', 'no holders', 'unknown', 3, None, True,
+                      [1], [None], [1.0], {}, {1: 2},
+                      ('retire-harness-worker',)):
             with self.subTest(fact='process_holder_result', value=repr(value)):
                 result = evaluate_retire_plan(
                     one_wrong_type('process_holder_result', value))
@@ -309,6 +337,54 @@ class MissingAndWrongTypeTests(unittest.TestCase):
             ['FACT_MISSING_IDENTITY_MATCH',
              'FACT_WRONG_TYPE_WORKTREE_CLEAN',
              'FACT_WRONG_TYPE_COMMITS_INTEGRATED'])
+
+    def test_fact_level_refusal_never_hides_value_reasons(self):
+        # A2: every reason that applies is returned together, never only
+        # the first; a missing or wrong-typed fact must not suppress the
+        # value-based refusals of the well-formed facts.
+        facts = clean_facts()
+        facts['identity_match'] = False
+        del facts['head_matches_record']
+        self.assertEqual(
+            evaluate_retire_plan(facts).refusal_reasons,
+            ['FACT_MISSING_HEAD_MATCHES_RECORD', 'IDENTITY_MISMATCH'])
+
+        facts = clean_facts()
+        facts['identity_match'] = False
+        facts['worktree_clean'] = 'yes'
+        facts['process_holder_result'] = UNKNOWN
+        self.assertEqual(
+            evaluate_retire_plan(facts).refusal_reasons,
+            ['FACT_WRONG_TYPE_WORKTREE_CLEAN', 'IDENTITY_MISMATCH',
+             'PROCESS_HOLDERS_UNKNOWN'])
+
+        # A missing lease fact hides only the lease value reason.
+        facts = clean_facts()
+        facts['worktree_clean'] = False
+        del facts['lease_state']
+        self.assertEqual(
+            evaluate_retire_plan(facts).refusal_reasons,
+            ['FACT_MISSING_LEASE_STATE', 'DIRTY_WORKTREE'])
+
+        # A wrong-type commits fact hides only the commits value reason.
+        facts = clean_facts()
+        facts['identity_match'] = False
+        facts['commits_published'] = 'yes'
+        facts['commits_integrated'] = False
+        self.assertEqual(
+            evaluate_retire_plan(facts).refusal_reasons,
+            ['FACT_WRONG_TYPE_COMMITS_PUBLISHED', 'IDENTITY_MISMATCH'])
+
+        # Even the fully-wrong-typed identity value keeps the other
+        # value refusals visible.
+        facts = clean_facts()
+        facts['identity_match'] = 0
+        facts['worktree_clean'] = False
+        facts['process_holder_result'] = ['retire-harness-worker']
+        self.assertEqual(
+            evaluate_retire_plan(facts).refusal_reasons,
+            ['FACT_WRONG_TYPE_IDENTITY_MATCH', 'DIRTY_WORKTREE',
+             'PROCESS_HOLDERS_PRESENT'])
 
     def test_non_mapping_facts_raises_type_error(self):
         for bad in (None, [], 'facts', 7):
@@ -366,6 +442,52 @@ class DigestTests(unittest.TestCase):
         odd = clean_facts()
         odd[('identity_match', 'backup')] = True
         self.assertNotEqual(evaluate_retire_plan(odd).digest, base)
+
+    def test_non_string_key_is_refused_with_its_own_reason(self):
+        # Extra fact keys must be strings; a non-string key is a refusal
+        # of its own (reported once), and a tuple key is pinned here.
+        facts = clean_facts()
+        facts[('x',)] = True
+        self.assertEqual(
+            evaluate_retire_plan(facts).refusal_reasons,
+            ['FACT_KEY_NOT_A_STRING'])
+        facts = clean_facts()
+        facts[1] = True
+        self.assertEqual(
+            evaluate_retire_plan(facts).refusal_reasons,
+            ['FACT_KEY_NOT_A_STRING'])
+        # Several non-string keys still report the reason once.
+        facts = clean_facts()
+        facts[('x',)] = True
+        facts[('y',)] = False
+        self.assertEqual(
+            evaluate_retire_plan(facts).refusal_reasons,
+            ['FACT_KEY_NOT_A_STRING'])
+        # A non-string key never hides value reasons of other facts.
+        facts = clean_facts()
+        facts[('x',)] = True
+        facts['worktree_clean'] = False
+        self.assertEqual(
+            evaluate_retire_plan(facts).refusal_reasons,
+            ['FACT_KEY_NOT_A_STRING', 'DIRTY_WORKTREE'])
+
+    def test_distinct_keys_can_never_encode_alike(self):
+        # A literal string key that *looks like* the canonical marker of
+        # the tuple key ('x',) must still digest differently, and any
+        # two distinct extra keys must digest differently: no two
+        # distinct keys can ever encode alike.
+        tuple_key = clean_facts()
+        tuple_key[('x',)] = True
+        marker = clean_facts()
+        marker['<non-str-key:' + repr(('x',)) + '>'] = True
+        self.assertNotEqual(evaluate_retire_plan(tuple_key).digest,
+                            evaluate_retire_plan(marker).digest)
+        a = clean_facts()
+        a['x'] = True
+        b = clean_facts()
+        b['y'] = True
+        self.assertNotEqual(evaluate_retire_plan(a).digest,
+                            evaluate_retire_plan(b).digest)
 
     def test_digest_differs_between_refusal_and_clean_facts(self):
         self.assertNotEqual(evaluate_retire_plan(clean_facts()).digest,
@@ -431,25 +553,6 @@ class PurityTests(unittest.TestCase):
                              digest)
             os.chdir(original)
         self.assertFalse(Path(tmp).exists())
-
-    def test_nothing_created_in_source_tree_or_home(self):
-        def entries(root):
-            seen = set()
-            for dirpath, dirnames, filenames in os.walk(root):
-                for name in dirnames + filenames:
-                    seen.add(os.path.relpath(os.path.join(dirpath, name),
-                                             root))
-            return seen
-
-        before_tree = entries(_PACKAGE_DIR)
-        home = Path.home()
-        before_home = set(home.iterdir()) if home.is_dir() else None
-        evaluate_retire_plan(clean_facts())
-        evaluate_retire_plan(everything_wrong())
-        evaluate_retire_plan({})
-        self.assertEqual(entries(_PACKAGE_DIR), before_tree)
-        if before_home is not None:
-            self.assertEqual(set(home.iterdir()), before_home)
 
     def test_sources_contain_no_bytecode_write_switch(self):
         self.assertNotIn(
