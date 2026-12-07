@@ -286,6 +286,13 @@ class TestShapeReasons(_PlanCaseBase):
                 'x/',          # empty segment (trailing slash)
                 'x//y',        # empty segment (double slash)
                 'x/.',         # dot segment
+                'x/..',        # dot-dot segment
+                '.x',          # a component that begins with a dot
+                'x/.y',        # a dot-begun component mid-name
+                'a.lock',      # trailing .lock
+                'a.lock/b',    # lock component mid-name; the whole name
+                               # does not end in .lock, yet is refused
+                'a/b.lock',    # lock component at the end of the name
                 'bad~x',       # character outside [A-Za-z0-9._-]
                 'bad^x',
                 'bad:x',
@@ -372,6 +379,74 @@ class TestInvalidListInputs(_PlanCaseBase):
                                      'base-not-full-40-hex',
                                      'path-relative'])
         self.assert_reasons_in_documented_order(result)
+
+
+class _StrEqRaises(str):
+    """A string subclass that raises from every overridable method.
+
+    The plan must reject such a value with a fixed reason instead of
+    calling any of its overridable methods (``startswith``, ``endswith``,
+    ``split`` or ``__eq__``); otherwise the module's never-raises
+    guarantee fails (review finding F2).
+    """
+
+    def startswith(self, *args, **kwargs):
+        raise RuntimeError('startswith must not be called')
+
+    def endswith(self, *args, **kwargs):
+        raise RuntimeError('endswith must not be called')
+
+    def split(self, *args, **kwargs):
+        raise RuntimeError('split must not be called')
+
+    def __eq__(self, other):
+        raise RuntimeError('__eq__ must not be called')
+
+
+class TestStringSubclassInputs(_PlanCaseBase):
+    """String subclasses are not plain strings: refuse, never validate.
+
+    Review finding F2: a string subclass may override ``startswith``,
+    ``split`` or ``__eq__`` to raise; the plan must refuse it without
+    calling any overridable method (never-raises).
+    """
+
+    def test_path_subclass_refused_not_string(self):
+        result = self.plan(path=_StrEqRaises(self.PATH))
+        self.assert_refused(result, ['path-not-string'])
+
+    def test_branch_subclass_refused_not_string(self):
+        result = self.plan(branch=_StrEqRaises(self.BRANCH))
+        self.assert_refused(result, ['branch-not-string'])
+
+    def test_base_subclass_refused_not_string(self):
+        result = self.plan(base=_StrEqRaises(_full_40_hex()))
+        self.assert_refused(result, ['base-not-string', 'base-not-full-40-hex'])
+
+    def test_subclass_member_in_list_is_invalid_input(self):
+        # A string subclass inside an existing-name list can raise from
+        # ``__eq__`` if compared, so it must be rejected as an invalid
+        # input before any comparison is attempted.
+        result = self.plan(worktree_paths=[_StrEqRaises(self.PATH)])
+        self.assert_refused(result, ['invalid-input'])
+        result = self.plan(branch_names=[_StrEqRaises(self.BRANCH)])
+        self.assert_refused(result, ['invalid-input'])
+        result = self.plan(record_paths=[_StrEqRaises(self.PATH)])
+        self.assert_refused(result, ['invalid-input'])
+
+    def test_subclass_inputs_do_not_raise(self):
+        # The plan completes with its fixed refusal and no step, even
+        # though every overridable string method of the subclass raises.
+        result = self.plan(path=_StrEqRaises(self.PATH),
+                           branch=_StrEqRaises(self.BRANCH),
+                           base=_StrEqRaises(_full_40_hex()),
+                           worktree_paths=[_StrEqRaises(self.PATH)],
+                           branch_names=[_StrEqRaises(self.BRANCH)],
+                           record_paths=[])
+        self.assert_refused(result, ['invalid-input', 'path-not-string',
+                                     'branch-not-string',
+                                     'base-not-string',
+                                     'base-not-full-40-hex'])
 
 
 class TestNeverRaises(_PlanCaseBase):
