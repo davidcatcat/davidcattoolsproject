@@ -1212,5 +1212,82 @@ class RemoteRunProcessTests(unittest.TestCase):
             self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
 
 
+class ConfigDirTests(unittest.TestCase):
+    def test_config_dir_sets_claude_config_dir_on_host_and_drops_mac_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            standin = _make_standin_executable(
+                tmp_path,
+                'env_echo.py',
+                'import json, os, sys\n'
+                'sys.stdout.buffer.write(json.dumps(dict(os.environ), sort_keys=True).encode("utf-8"))\n',
+            )
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
+                config_dir='/srv/claude-accounts/acct-a',
+                transport=_local_script_transport(
+                    env_override={'PATH': os.environ.get('PATH', ''), 'MAC_ONLY_VAR': 'mac_val'}
+                ),
+            )
+            code, out, err = runner(
+                ['/local/claude'],
+                '/local/d6',
+                {'CLAUDE_CONFIG_DIR': '/mac/should-not-pass', 'MAC_CALLER_VAR': 'x'},
+                10,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(err, b'')
+            seen_env = json.loads(out.decode('utf-8'))
+            self.assertEqual(seen_env.get('CLAUDE_CONFIG_DIR'), '/srv/claude-accounts/acct-a')
+            self.assertNotIn('MAC_ONLY_VAR', seen_env)
+            self.assertNotIn('MAC_CALLER_VAR', seen_env)
+
+    def test_omitted_config_dir_does_not_set_claude_config_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            standin = _make_standin_executable(
+                tmp_path,
+                'env_echo_none.py',
+                'import json, os, sys\n'
+                'sys.stdout.buffer.write(json.dumps(dict(os.environ), sort_keys=True).encode("utf-8"))\n',
+            )
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
+                transport=_local_script_transport(
+                    env_override={'PATH': os.environ.get('PATH', ''), 'CLAUDE_CONFIG_DIR': '/host/leaked'}
+                ),
+            )
+            code, out, _ = runner(['/local/claude'], '/local/d6', {'CLAUDE_CONFIG_DIR': '/mac/leaked'}, 10)
+            self.assertEqual(code, 0)
+            seen_env = json.loads(out.decode('utf-8'))
+            self.assertNotIn('CLAUDE_CONFIG_DIR', seen_env)
+
+    def test_invalid_config_dir_is_refused(self):
+        for bad in ('', 'relative/dir', '/', '/srv/acct/', '/srv/../acct', '/srv/a\nb', 123):
+            with self.subTest(bad=bad):
+                with self.assertRaises(routes_base.RouteError) as ctx:
+                    rrp.build_remote_runner(
+                        host='host.example',
+                        user='runner',
+                        remote_executable='/usr/local/bin/claude',
+                        remote_dir='/tmp/run',
+                        expected_executable='/local/claude',
+                        config_dir=bad,
+                    )
+                self.assertEqual(ctx.exception.code, rrp.REMOTE_TARGET_INVALID)
+
+
 if __name__ == '__main__':
     unittest.main()

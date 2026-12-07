@@ -269,6 +269,7 @@ def _main():
     payload = json.loads(base64.b64decode('__PAYLOAD_B64__').decode('utf-8'))
     executable = payload['executable']
     remote_dir = payload['dir']
+    config_dir = payload.get('config_dir')
     args = payload['args']
     timeout = payload['timeout']
     max_stdout = payload['max_stdout_bytes']
@@ -300,6 +301,8 @@ def _main():
         return 0
 
     host_env = {name: os.environ[name] for name in FIXED_ENV_NAMES if name in os.environ}
+    if config_dir is not None:
+        host_env['CLAUDE_CONFIG_DIR'] = config_dir
     try:
         proc = subprocess.Popen(
             [executable, *args],
@@ -558,6 +561,7 @@ def build_remote_runner(
     remote_executable: str,
     remote_dir: str,
     expected_executable: str,
+    config_dir: str | None = None,
     port: int | None = None,
     max_stdout_bytes: int = MAX_STDOUT_BYTES,
     max_stderr_bytes: int = MAX_STDERR_BYTES,
@@ -569,6 +573,10 @@ def build_remote_runner(
     valid_executable = _validate_remote_path(remote_executable, allow_slash_only=False)
     valid_dir = _validate_remote_path(remote_dir, allow_slash_only=True)
     valid_expected_executable = _validate_expected_executable(expected_executable)
+    valid_config_dir = (
+        _validate_remote_path(config_dir, allow_slash_only=False)
+        if config_dir is not None else None
+    )
     valid_port = _validate_port(port)
     valid_max_stdout = _validate_byte_bound(max_stdout_bytes)
     valid_max_stderr = _validate_byte_bound(max_stderr_bytes)
@@ -613,6 +621,8 @@ def build_remote_runner(
             'max_stdout_bytes': valid_max_stdout,
             'max_stderr_bytes': valid_max_stderr,
         }
+        if valid_config_dir is not None:
+            payload['config_dir'] = valid_config_dir
         encoded_payload = base64.b64encode(
             json.dumps(payload, ensure_ascii=True, separators=(',', ':')).encode('ascii')
         ).decode('ascii')
