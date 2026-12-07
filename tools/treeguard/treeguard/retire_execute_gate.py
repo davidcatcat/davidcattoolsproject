@@ -29,10 +29,16 @@ is a refusal carrying every applicable fixed reason, in this order:
 
 ``STALE_PLAN``
     Both digests are well-formed lowercase SHA-256 hex strings but the
-    approved and recomputed digests differ.
+    approved and recomputed digests differ. The comparison is a plain
+    string comparison (unbound ``str.__eq__``) made fail-closed, so a
+    ``str`` subclass that overrides ``__ne__`` (to lie, or to raise
+    and break the never-raises contract) cannot suppress this reason.
 ``FRESH_REFUSALS_PRESENT``
-    ``fresh_reasons`` is a list and is non-empty. Its count is reported in
-    ``GateDecision.fresh_count``; the count is never embedded in the
+    ``fresh_reasons`` is a list and is non-empty. The count is derived
+    from the validated snapshot of the list items (its iterator), not
+    from ``__len__``, so a list subclass whose ``__len__`` lies about
+    the number of items cannot hide the reason. The count is reported
+    in ``GateDecision.fresh_count``; the count is never embedded in the
     reason.
 ``MALFORMED_DIGEST``
     ``approved_digest`` or ``recomputed_digest`` is not a well-formed
@@ -43,9 +49,11 @@ is a refusal carrying every applicable fixed reason, in this order:
     ``fresh_reasons`` is not a list, an element of it is not an
     upper-case reason string (lower-case text, a space, a dash, a
     trailing newline, digits only, the empty string, or a non-string
-    value), or the list is a subclass that raises from ``__len__`` or
-    iteration (reported with ``fresh_count == 0`` and empty
-    ``passthrough``).
+    value), or iteration over the list raises so no validated snapshot
+    of its items can be built (reported with ``fresh_count == 0`` and
+    empty ``passthrough``). A ``__len__`` override that raises or lies
+    does not matter: the count is derived from the iterator snapshot,
+    never from ``__len__``.
 
 Guarantees: the module performs no file, process, network or environment
 access, never raises, puts no digest into a reason (reasons are the fixed
@@ -101,8 +109,11 @@ class GateDecision:
         Every applicable fixed refusal reason, in fixed order. Empty when
         ``allowed`` is ``True``. Never contains a digest or a count.
     ``fresh_count``
-        The number of fresh refusal reasons supplied in ``fresh_reasons``
-        when it was a list, otherwise ``0``.
+        The number of fresh refusal reasons in the validated snapshot
+        of the list items (its iterator), or ``0`` when
+        ``fresh_reasons`` is not a list or iteration over it raised.
+        Never taken from ``__len__``, which a list subclass may lie
+        about or break.
     ``passthrough``
         The fresh reasons passed through unchanged: only the elements that
         are upper-case reason strings, in their original order.
@@ -125,6 +136,27 @@ def _is_uppercase_reason(value):
     return _REASON_HAS_LETTER_RE.search(value) is not None
 
 
+def _digests_differ(a, b):
+    """Whether two known-well-formed digests differ as plain strings.
+
+    Both values have already been validated as well-formed lowercase
+    SHA-256 hex strings. The comparison goes through the unbound
+    ``str.__eq__`` rather than the ``==``/``!=`` operators, so a
+    ``str`` subclass that overrides ``__ne__`` (to lie, returning
+    ``False`` for different digests) or that raises from it (to break
+    the never-raises contract) cannot affect the result: an
+    ``str.__eq__`` comparison consults ``__eq__``, never ``__ne__``.
+    The result is fail-closed: only a definite ``True`` counts as
+    "equal"; anything else (a non-bool, ``NotImplemented``, or an
+    exception from an override) is treated as differing.
+    """
+    try:
+        equal = str.__eq__(a, b)
+    except Exception:
+        return True
+    return equal is not True
+
+
 def decide_execute_gate(approved_digest, recomputed_digest, fresh_reasons):
     """Decide the execute gate from plain facts; never raises.
 
@@ -139,17 +171,17 @@ def decide_execute_gate(approved_digest, recomputed_digest, fresh_reasons):
     fresh_elements_ok = False
     passthrough = ()
     if fresh_is_list:
-        # A list subclass may raise from __len__ or __iter__; the never-raises
-        # contract requires treating that as a fixed INVALID_INPUT refusal.
+        # A list subclass may raise from __len__ or __iter__, or report a
+        # different length than its iterator yields. The never-raises
+        # contract and the "every refusal reason" rule require a validated
+        # snapshot of the items: the count is derived from that snapshot,
+        # never from a possibly lying __len__.
         try:
-            fresh_count = len(fresh_reasons)
             items = list(fresh_reasons)
         except Exception:
-            fresh_count = 0
-            fresh_elements_ok = False
-            passthrough = ()
             items = None
-        else:
+        if items is not None:
+            fresh_count = len(items)
             fresh_elements_ok = all(
                 _is_uppercase_reason(item) for item in items)
             passthrough = tuple(
@@ -157,9 +189,10 @@ def decide_execute_gate(approved_digest, recomputed_digest, fresh_reasons):
                 if _is_uppercase_reason(item))
 
     reasons = []
-    if approved_ok and recomputed_ok and approved_digest != recomputed_digest:
+    if approved_ok and recomputed_ok and _digests_differ(
+            approved_digest, recomputed_digest):
         reasons.append(REASON_STALE_PLAN)
-    if fresh_is_list and fresh_count > 0:
+    if fresh_count > 0:
         reasons.append(REASON_FRESH_REFUSALS_PRESENT)
     if not (approved_ok and recomputed_ok):
         reasons.append(REASON_MALFORMED_DIGEST)

@@ -226,8 +226,10 @@ class NewlineRegressionTest(unittest.TestCase):
 
 
 class RaisingListRegressionTest(unittest.TestCase):
-    """Regression (review F2): a list subclass that raises from __len__ or
-    __iter__ must be a fixed INVALID_INPUT refusal, never an exception."""
+    """Regression (review F1 and F2, round 2): a list subclass that
+    raises or lies about __len__, or that raises from __iter__, must
+    never raise out of the gate. The count is derived from the
+    iterator snapshot, never from __len__."""
 
     def _check_refused(self, fresh):
         decision = geg.decide_execute_gate(DIGEST_A, DIGEST_A, fresh)
@@ -236,13 +238,6 @@ class RaisingListRegressionTest(unittest.TestCase):
         self.assertEqual(decision.fresh_count, 0)
         self.assertEqual(decision.passthrough, ())
 
-    def test_list_subclass_raising_from_len_is_refused(self):
-        class RaisingLenList(list):
-            def __len__(self):
-                raise RuntimeError('boom')
-
-        self._check_refused(RaisingLenList(['LEASE_EXPIRED']))
-
     def test_list_subclass_raising_from_iter_is_refused(self):
         class RaisingIterList(list):
             def __iter__(self):
@@ -250,7 +245,7 @@ class RaisingListRegressionTest(unittest.TestCase):
 
         self._check_refused(RaisingIterList(['LEASE_EXPIRED']))
 
-    def test_list_subclass_raising_from_both_is_refused(self):
+    def test_list_subclass_raising_from_iter_and_len_is_refused(self):
         class RaisingBothList(list):
             def __len__(self):
                 raise RuntimeError('boom')
@@ -260,12 +255,77 @@ class RaisingListRegressionTest(unittest.TestCase):
 
         self._check_refused(RaisingBothList(['LEASE_EXPIRED']))
 
-    def test_empty_raising_list_subclass_is_refused(self):
+    def test_list_subclass_lying_len_is_counted_from_iterator(self):
+        # __len__ lies (0) but the iterator yields one reason: the count
+        # comes from the snapshot, so the reason must appear and the
+        # gate must refuse.
+        class LyingLenList(list):
+            def __len__(self):
+                return 0
+
+        decision = geg.decide_execute_gate(
+            DIGEST_A, DIGEST_A, LyingLenList(['LEASE_EXPIRED']))
+        self.assertFalse(decision.allowed)
+        self.assertEqual(
+            decision.reasons, (geg.REASON_FRESH_REFUSALS_PRESENT,))
+        self.assertEqual(decision.fresh_count, 1)
+        self.assertEqual(decision.passthrough, ('LEASE_EXPIRED',))
+
+    def test_list_subclass_raising_len_but_iterating_is_counted(self):
+        # __len__ raises but iteration is fine: the count comes from the
+        # snapshot, so the reason must appear and the gate must refuse.
         class RaisingLenList(list):
             def __len__(self):
                 raise RuntimeError('boom')
 
-        self._check_refused(RaisingLenList())
+        decision = geg.decide_execute_gate(
+            DIGEST_A, DIGEST_A, RaisingLenList(['LEASE_EXPIRED']))
+        self.assertFalse(decision.allowed)
+        self.assertEqual(
+            decision.reasons, (geg.REASON_FRESH_REFUSALS_PRESENT,))
+        self.assertEqual(decision.fresh_count, 1)
+        self.assertEqual(decision.passthrough, ('LEASE_EXPIRED',))
+
+
+class DigestSubclassRegressionTest(unittest.TestCase):
+    """Regression (review F2): a str subclass that overrides __ne__ to lie
+    or to raise must not suppress STALE_PLAN nor break never-raises."""
+
+    def test_str_subclass_lying_ne_does_not_hide_stale_plan(self):
+        class LyingNeDigest(str):
+            def __ne__(self, other):
+                return False
+
+        lying = LyingNeDigest(DIGEST_A)
+        self.assertFalse(
+            lying.__ne__(DIGEST_B))  # sanity: the lie holds
+        decision = geg.decide_execute_gate(lying, DIGEST_B, [])
+        self.assertFalse(decision.allowed)
+        self.assertEqual(
+            decision.reasons, (geg.REASON_STALE_PLAN,))
+
+    def test_str_subclass_raising_ne_does_not_hide_stale_plan(self):
+        class RaisingNeDigest(str):
+            def __ne__(self, other):
+                raise RuntimeError('boom')
+
+        raising = RaisingNeDigest(DIGEST_A)
+        with self.assertRaises(RuntimeError):
+            raising.__ne__(DIGEST_B)  # sanity: the raise holds
+        decision = geg.decide_execute_gate(raising, DIGEST_B, [])
+        self.assertFalse(decision.allowed)
+        self.assertEqual(
+            decision.reasons, (geg.REASON_STALE_PLAN,))
+
+    def test_str_subclass_lying_equal_digests_still_allowed(self):
+        class LyingNeDigest(str):
+            def __ne__(self, other):
+                return False
+
+        lying = LyingNeDigest(DIGEST_A)
+        decision = geg.decide_execute_gate(lying, DIGEST_A, [])
+        self.assertTrue(decision.allowed)
+        self.assertEqual(decision.reasons, ())
 
 
 if __name__ == '__main__':
