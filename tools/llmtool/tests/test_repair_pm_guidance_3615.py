@@ -84,7 +84,8 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.store_dir = Path(self.temp.name) / 'store'
+        self.temp_root = Path(self.temp.name).resolve()
+        self.store_dir = self.temp_root / 'store'
         self.store_dir.mkdir()
         self.store_dir.chmod(0o700)
 
@@ -247,7 +248,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         )
 
     def _new_store(self, *records):
-        store_dir = Path(tempfile.mkdtemp(dir=self.temp.name))
+        store_dir = Path(tempfile.mkdtemp(dir=self.temp_root)).resolve()
         store_dir.chmod(0o700)
         store = task_store.TaskStore(str(store_dir))
         for rec in records:
@@ -479,7 +480,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         }
 
     def _route_setup(self, *, route_name, executor_identity, task_id=TASK, claim=None):
-        d6_root = Path(self.temp.name) / 'd6'
+        d6_root = self.temp_root / 'd6'
         (d6_root / 'tools' / 'llmtool' / 'llmtool').mkdir(parents=True, exist_ok=True)
         (d6_root / '.git').mkdir(exist_ok=True)
         (d6_root / 'tools' / 'llmtool' / 'llmtool' / 'foo.py').write_text(
@@ -560,7 +561,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
              patch.object(task_submission_cli, '_delegate_timeout', return_value=60), \
              patch.object(task_submission_cli, 'load_route_config', return_value=route_cfg), \
              patch.object(task_submission_cli, '_claude_developer_profile',
-                          return_value=('claude-test-1', 'low', str(self.temp.name))), \
+                          return_value=('claude-test-1', 'low', str(self.temp_root))), \
              patch.object(task_submission_cli.shutil, 'which', return_value='/usr/bin/true'), \
              patch.object(task_submission_cli, 'for_platform', return_value=boundary), \
              patch.object(task_submission_cli, '_developer_card_prefix',
@@ -628,7 +629,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         store, registration, snapshot = self._route_setup(
             route_name='gw-agent', executor_identity='agy-developer')
         packet = self._guided_packet()
-        pkg = Path(self.temp.name) / 'gw_pkg'
+        pkg = self.temp_root / 'gw_pkg'
         (pkg / 'api_agent_gateway').mkdir(parents=True, mode=0o700)
         pkg.chmod(0o700)
         budgets = {
@@ -781,7 +782,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
              patch.object(task_submission_cli, '_delegate_timeout', return_value=60), \
              patch.object(task_submission_cli, 'load_route_config', return_value=route_cfg), \
              patch.object(task_submission_cli, '_claude_developer_profile',
-                          return_value=('claude-test-1', 'low', str(self.temp.name))), \
+                          return_value=('claude-test-1', 'low', str(self.temp_root))), \
              patch.object(task_submission_cli.shutil, 'which', return_value='/usr/bin/true'), \
              patch.object(task_submission_cli, 'for_platform', return_value=boundary), \
              patch.object(task_submission_cli, '_developer_card_prefix',
@@ -880,7 +881,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         rec_scope = self._repair_source_record()
         scope_store = self._new_store(rec_scope)
         with patch.object(review_repair, '_registered_d6',
-                          return_value=(SimpleNamespace(root=str(self.temp.name)), None)), \
+                          return_value=(SimpleNamespace(root=str(self.temp_root)), None)), \
              patch.object(read_scope_advice, 'git_tracked_files',
                           return_value=['tools/llmtool/llmtool/foo.py',
                                         'tools/llmtool/llmtool/bar.py']), \
