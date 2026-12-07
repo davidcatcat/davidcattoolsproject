@@ -182,6 +182,12 @@ class NoPathLeakTest(unittest.TestCase):
     """No input path ever appears in the report or a reason."""
 
     def test_no_input_path_appears_in_the_answer(self):
+        valid_cases = (
+            (['scratch/a.log'], 'backup only'),
+            (TWO, 'backup only'),
+            (TWO, 'retire'),
+            (TWO, 'discard'),
+        )
         cases = (
             (['scratch/a.log', 'tmp/..\\x'], 'backup only'),
             (['scratch/a.log', 'tmp/..\\x'], 'retire'),
@@ -189,7 +195,7 @@ class NoPathLeakTest(unittest.TestCase):
             ([], 'retire'),
             (['weird name/..\\abs.log', '\xc3\xa9/..\x00.bin'], 'discard'),
         )
-        for files, operation in cases:
+        for files, operation in valid_cases + cases:
             with self.subTest(files=files, operation=operation):
                 text = answer_text(evaluate(files, operation))
                 for path in files:

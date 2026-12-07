@@ -13,10 +13,12 @@ Input
 ``evaluate(ignored_files, operation)`` takes two plain facts:
 
 * ``ignored_files``: the list of ignored file paths inside a worktree.
-  Every entry must be a non-empty string and a relative path: no
-  leading slash, no backslash anywhere in the entry, no drive-letter
-  prefix (the second character is a colon, e.g. ``C:``), and no parent
-  (``..``) step under either separator.
+  The forward slash is the primary path separator; the backslash is
+  accepted as an alternative separator inside an entry. Every entry
+  must be a non-empty string and a relative path: no leading slash or
+  backslash (absolute), no drive-letter prefix (the second character
+  is a colon, e.g. ``C:``), and no parent (``..``) step under either
+  separator.
 * ``operation``: the name of the planned operation, drawn from the fixed
   documented set
 
