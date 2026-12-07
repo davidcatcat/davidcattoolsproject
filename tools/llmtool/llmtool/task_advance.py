@@ -3789,6 +3789,22 @@ def _is_ruling_comment(comment, body):
         return False
 
 
+def _verdict_marker_status(line):
+    """The status of a verdict marker line, or None when it is not one.
+
+    #3806: a security verdict comment posted by the #3628 flow starts with the
+    security marker (type=security_review_verdict) instead of the formal
+    review_verdict marker; both name the verdict status.
+    """
+    formal = task_completion._VERDICT_MARKER.fullmatch(line)
+    if formal is not None:
+        return formal.group(2)
+    security = review_result._SECURITY_VERDICT_MARKER.fullmatch(line)
+    if security is not None:
+        return security.group(1)
+    return None
+
+
 def _security_comment_code(comments, head):
     """Refuse when any security verdict comment (v91+) at head is not PASS, failing closed.
 
@@ -3810,7 +3826,7 @@ def _security_comment_code(comments, head):
         if _is_ruling_comment(comment, body):
             continue
         raw_lines = [line.strip() for line in body.splitlines() if line.strip()]
-        marker = task_completion._VERDICT_MARKER.fullmatch(raw_lines[0]) if raw_lines else None
+        marker = _verdict_marker_status(raw_lines[0]) if raw_lines else None
         has_verdict_prefix = any(line.startswith('Verdict:') for line in raw_lines)
         has_binding_prefix = any(line.startswith('LLMTOOL-REVIEW-BINDING ') for line in raw_lines)
         ver_nums = [int(v) for v in _VERDICT_VERSION_RE.findall(body)]
@@ -3839,9 +3855,15 @@ def _security_comment_code(comments, head):
             continue
         if binding is not None and binding.group(4) != raw_head:
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
+        # #3806: a security verdict carries its own binding line (#3628).
+        security_binding = next(
+            (m for line in raw_lines
+             if (m := review_result._SECURITY_BINDING.fullmatch(line)) is not None), None)
+        if security_binding is not None and security_binding.group(4) != raw_head:
+            return 'MERGE_SECURITY_REVIEW_UNKNOWN'
         if raw_head != head:
             continue
-        if len(raw_lines) < 2 or status_line is None or marker is None or marker.group(2) != status:
+        if len(raw_lines) < 2 or status_line is None or marker is None or marker != status:
             if status in ('FIX', 'FAIL', 'BLOCKED'):
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
