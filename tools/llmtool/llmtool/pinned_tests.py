@@ -6,8 +6,10 @@ function, method, class or module-level value definitions differ, and returns
 the test modules at the result head that reference a differing name and mention
 the changed module or a module that leads to it (see ``_carriers``).
 
-A result is complete or explicitly incomplete.  A production module that
-cannot be parsed, a test module that cannot be read, a test module that holds a
+A result is complete or explicitly incomplete.  A production module whose
+result-head source does not parse while its base parses (or is absent) pins
+every test module that names it (#3781).  A production module that cannot be
+parsed at the base, a test module that cannot be read, a test module that holds a
 changed name in its text and cannot be parsed, a reader error or a search that
 reaches its deadline returns ``INCOMPLETE``; no partial list is ever presented
 as complete.
@@ -348,6 +350,8 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
 
         changed_names = set()
         changed_by_path = {}
+        # #3781: module names whose result-head source does not parse.
+        broken = set()
         for path in candidates:
             if not path.endswith('.py'):
                 continue
@@ -364,12 +368,25 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
                 continue
             check_deadline()
             old = _definitions(before)
-            new = _definitions(after)
+            try:
+                new = _definitions(after)
+            except _Incomplete:
+                # #3781: the result head broke a module whose base parses (or
+                # which is new).  Every test that names the module fails to
+                # import it, so those tests are the complete pinned set for
+                # it; stopping here instead left the Task with no test run, no
+                # review and so no repair.  A base that does not parse still
+                # leaves the set incomplete (raised above).
+                stem = _stem(path)
+                if stem is None:
+                    raise _Incomplete() from None
+                broken.add(stem)
+                continue
             for key in set(old) | set(new):
                 if old.get(key) != new.get(key):
                     changed_names.add(key[-1])
                     changed_by_path.setdefault(path, set()).add(key[-1])
-        if not changed_names:
+        if not changed_names and not broken:
             # The comparison itself may have reached the deadline.
             check_deadline()
             return (), None
@@ -382,12 +399,16 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
         if files is None:
             raise _Incomplete()
         found = set()
-        carriers = _carriers(files, changed_by_path, read, head, test_module,
-                             check_deadline)
-        groups = [(name, None if carriers is None else carriers[path, name])
-                  for path, names in sorted(changed_by_path.items())
-                  for name in sorted(names)]
-        can_name_any = _name_finder(changed_names)
+        if changed_names:
+            carriers = _carriers(files, changed_by_path, read, head, test_module,
+                                 check_deadline)
+            groups = [(name, None if carriers is None else carriers[path, name])
+                      for path, names in sorted(changed_by_path.items())
+                      for name in sorted(names)]
+            can_name_any = _name_finder(changed_names)
+        else:
+            groups = []
+            can_name_any = None
         for path in files:
             if type(path) is not str:
                 raise _Incomplete()
@@ -401,8 +422,12 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
             source = _read_source(read, head, path)
             if source is None:
                 raise _Incomplete()
+            if broken and not broken.isdisjoint(_words(source)):
+                # #3781: it names a module the result head broke.
+                found.add(module)
+                continue
             references = None
-            if not can_name_any(source):
+            if can_name_any is None or not can_name_any(source):
                 continue
             # A non-ASCII text is always parsed for a name (see _name_finder);
             # the carrier test is a plain whole-word test for any text.
