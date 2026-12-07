@@ -41,8 +41,9 @@ _REDACT_PATTERNS = (
     ),
     re.compile(r'\b[a-z][a-z0-9+.-]*://[^\s/:]+:[^\s/@]+@[^\s/]+', re.I),
 )
+_PATH_COMPONENT = r'[^\x00-\x1f\x7f\s/"\'`()\[\]{}<>,;:!?\\]+'
 _EXTERNAL_PATH = re.compile(
-    r'(?:^|(?<=[\s"\'`(=,;:\[{<+-])|(?<=file://))/(?!/)[A-Za-z0-9._~@-]+(?:/[A-Za-z0-9._~@-]+)*'
+    rf'(?:^|(?<=[\s"\'`(=,;:\[{<+-])|(?<=file://))/(?!/){_PATH_COMPONENT}(?:/{_PATH_COMPONENT})*/?'
 )
 
 
@@ -217,6 +218,11 @@ def _sanitize_diff_text(text: str, root: Path) -> str:
     return cleaned
 
 
+def _has_binary_patch(diff_text: str) -> bool:
+    """Return True when git diff output contains an unscreenable binary patch."""
+    return any(line == 'GIT binary patch' for line in diff_text.splitlines())
+
+
 def _collect_partial_diff(
     root: Path,
     git_runner,
@@ -240,7 +246,13 @@ def _collect_partial_diff(
         if res.returncode != 0:
             return None
         if res.stdout:
-            chunks.append(res.stdout.decode('utf-8', 'replace'))
+            try:
+                chunk = res.stdout.decode('utf-8', 'strict')
+            except UnicodeDecodeError:
+                return None
+            if _has_binary_patch(chunk):
+                return None
+            chunks.append(chunk)
 
     for rel in created:
         target = root / rel
@@ -257,7 +269,13 @@ def _collect_partial_diff(
         if res.returncode not in (0, 1):
             return None
         if res.stdout:
-            chunks.append(res.stdout.decode('utf-8', 'replace'))
+            try:
+                chunk = res.stdout.decode('utf-8', 'strict')
+            except UnicodeDecodeError:
+                return None
+            if _has_binary_patch(chunk):
+                return None
+            chunks.append(chunk)
 
     combined = '\n'.join(c.rstrip('\n') for c in chunks if c)
     if combined:
