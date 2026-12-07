@@ -8,10 +8,14 @@ nothing from the other TreeGuard modules.
 
 Notes:
 
-* A ``/`` is a valid Git branch namespace character, so a branch with a slash
-  is accepted; only whitespace is malformed.
-* The list inputs must be ``list`` objects; a tuple (or set, string, ...)
-  is refused with the fixed ``invalid-input`` reason.
+* A branch must be a name Git accepts (``git check-ref-format`` style):
+  slash-separated segments from ``[A-Za-z0-9._-]``, no ``..`` or ``@{``,
+  no trailing ``.`` or ``.lock``, and no empty or ``.`` segment; so a
+  slash is accepted while ``a..b`` and ``x y`` are refused with
+  ``branch-malformed``.
+* The list inputs must be plain ``list`` objects (exact type); a tuple,
+  a list subclass, a set or a string is refused with the fixed
+  ``invalid-input`` reason without ever being iterated.
 
 Nothing is written outside a temporary directory.
 """
@@ -270,9 +274,45 @@ class TestShapeReasons(_PlanCaseBase):
         result = self.plan(branch=self.BRANCH + ' x')
         self.assert_refused(result, ['branch-malformed'])
 
+    def test_git_invalid_branch_names_are_malformed(self):
+        # Names Git's check-ref-format rejects must be refused, so the
+        # first create step can always execute.
+        for name in (
+                'a..b',        # consecutive dots
+                'a.b.',        # trailing dot
+                'a.b.lock',    # trailing .lock
+                'bad@{',       # '@{' sequence
+                '/x',          # empty segment (leading slash)
+                'x/',          # empty segment (trailing slash)
+                'x//y',        # empty segment (double slash)
+                'x/.',         # dot segment
+                'bad~x',       # character outside [A-Za-z0-9._-]
+                'bad^x',
+                'bad:x',
+                'bad?x',
+                'bad*x',
+                'bad[x',
+                'a\\b',
+        ):
+            self.assert_refused(self.plan(branch=name),
+                                ['branch-malformed'])
+
+    def test_git_invalid_branch_with_existing_facts_in_order(self):
+        result = self.plan(branch='a..b', branch_names=['a..b'])
+        self.assert_refused(result, ['branch-exists', 'branch-malformed'])
+        self.assert_reasons_in_documented_order(result)
+
+
+class _IterRaisesList(list):
+    """A list subclass whose ``__iter__`` raises (review F2 probe)."""
+
+    def __iter__(self):
+        raise RuntimeError('the plain-list check must never iterate it')
+
 
 class TestInvalidListInputs(_PlanCaseBase):
-    """Non-list or non-string members give the fixed invalid-input reason."""
+    """Non-plain-list inputs or non-string members give the fixed
+    invalid-input reason."""
 
     def test_worktree_paths_not_a_list(self):
         result = self.plan(worktree_paths='not-a-list')
@@ -315,6 +355,16 @@ class TestInvalidListInputs(_PlanCaseBase):
         result = self.plan(record_paths=[42])
         self.assert_refused(result, ['invalid-input'])
 
+    def test_list_subclass_is_refused_without_iteration(self):
+        # A list subclass is not a plain list: it must be refused before
+        # it is ever iterated, even when its __iter__ raises.
+        result = self.plan(worktree_paths=_IterRaisesList(['unused']))
+        self.assert_refused(result, ['invalid-input'])
+        result = self.plan(branch_names=_IterRaisesList([self.BRANCH]))
+        self.assert_refused(result, ['invalid-input'])
+        result = self.plan(record_paths=_IterRaisesList([self.PATH]))
+        self.assert_refused(result, ['invalid-input'])
+
     def test_invalid_list_input_combined_with_other_reasons_in_order(self):
         result = self.plan(path='relative', base='nope',
                            worktree_paths=['/a', None])
@@ -331,7 +381,8 @@ class TestNeverRaises(_PlanCaseBase):
                      ['nested'], object(), _EqRaises())
     WEIRD_LISTS = (None, 42, 'string', (_WT_PATH,), {0: 1}, {_WT_PATH},
                    [None],
-                   [12345, _WT_PATH, None], [_EqRaises()])
+                   [12345, _WT_PATH, None], [_EqRaises()],
+                   _IterRaisesList([_WT_PATH]))
 
     def _check_result(self, result):
         self.assertIsInstance(result, dict)

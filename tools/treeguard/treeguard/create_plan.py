@@ -13,25 +13,26 @@ The single entry point :func:`plan_worktree_creation` accepts:
 * ``path``: the requested worktree path. Must be a non-empty ``str`` with a
   leading ``/`` (absolute), no duplicate ``/``, no empty segment, and no
   ``.`` or ``..`` segment (no parent step).
-* ``branch``: the requested new branch name. Must be a non-empty ``str`` with
-  no whitespace. Git branch namespaces use ``/``, so a slash is allowed.
+* ``branch``: the requested new branch name. Must be a non-empty ``str``
+  that Git accepts as a branch name: no ``..``, no ``@{``, no trailing
+  ``.`` or ``.lock``, and every ``/``-separated segment drawn from
+  ``[A-Za-z0-9._-]`` (a slash is allowed; Git branch namespaces use it).
 * ``base_commit``: the base commit to start from. Must be a full
   40-character lower-case hexadecimal string.
-* ``existing_worktree_paths``: the paths already used by worktrees. Must be a
-  ``list`` of strings; a non-list, or a non-string member, is an invalid
-  input.
-* ``existing_branch_names``: the branch names that already exist. Must be a
-  ``list`` of strings; a non-list, or a non-string member, is an invalid
-  input.
-* ``registry_record_paths``: the paths already named by registry records.
-  Must be a ``list`` of strings; a non-list, or a non-string member, is an
+* ``existing_worktree_paths``: the paths already used by worktrees. Must be
+  a plain ``list`` of strings; a non-plain list (tuple, set, list
+  subclass, string, ``None``, number, ...) or a non-string member is an
   invalid input.
+* ``existing_branch_names``: the branch names that already exist. Same
+  plain-``list`` requirement as above.
+* ``registry_record_paths``: the paths already named by registry records.
+  Same plain-``list`` requirement as above.
 
 Reason codes (fixed order, first to last)
 -----------------------------------------
-1. ``'invalid-input'`` -- a list input is not a list of strings, or a
-   member is not a string. A tuple, set, string, ``None`` or number is a
-   non-list.
+1. ``'invalid-input'`` -- a list input is not a plain ``list`` of strings,
+   or a member is not a string. A tuple, set, string, ``None``, number or
+   list subclass is a non-plain list.
 2. ``'path-not-string'`` -- ``path`` is not a ``str``.
 3. ``'branch-not-string'`` -- ``branch`` is not a ``str``.
 4. ``'base-not-string'`` -- ``base_commit`` is not a ``str``.
@@ -48,8 +49,11 @@ Reason codes (fixed order, first to last)
 11. ``'path-used-by-worktree'`` -- ``path`` is already used by a worktree.
 12. ``'path-in-registry'`` -- ``path`` is already named by a registry record.
 13. ``'branch-exists'`` -- ``branch`` already exists as a branch name.
-14. ``'branch-malformed'`` -- ``branch`` contains whitespace. (A ``/`` is
-    allowed; Git branch namespaces use it.)
+14. ``'branch-malformed'`` -- ``branch`` is not a valid Git branch name:
+    it contains ``..`` or ``@{``, it ends with ``.`` or ``.lock``, or one
+    of its ``/``-separated segments is empty, is ``.`` or contains a
+    character outside ``[A-Za-z0-9._-]`` (whitespace included). A ``/`` is
+    allowed; Git branch namespaces use it.
 
 All reasons that apply are returned together, in the fixed order above, and
 no step is returned whenever any reason applies. Reason codes never contain
@@ -98,9 +102,31 @@ CREATE_STEP_ORDER = (
 # Full 40-character lower-case hexadecimal commit id.
 _BASE_COMMIT_RE = re.compile(r'[0-9a-f]{40}')
 
-# Branch names must not contain whitespace. A '/' is allowed because Git
-# branch namespaces use it.
-_BRANCH_MALFORMED_RE = re.compile(r'\s')
+# A valid branch name is '/'-separated segments drawn from [A-Za-z0-9._-]
+# (a '/' is allowed because Git branch namespaces use it).
+_BRANCH_SEGMENT_RE = re.compile(r'[A-Za-z0-9._-]+')
+
+
+def _is_malformed_branch(value):
+    """Return True when a non-empty string is not a valid branch name.
+
+    Mirrors ``git check-ref-format`` for branch names: no ``..`` or
+    ``@{`` anywhere, no trailing ``.`` or ``.lock``, no empty segment
+    (which rejects a leading, trailing or doubled ``/``), no ``.``
+    segment, and only the characters [A-Za-z0-9._-] (which also rejects
+    whitespace, ``~``, ``^``, ``:``, ``?``, ``*``, ``[``, backslash and
+    control characters).
+    """
+    if '..' in value or '@{' in value:
+        return True
+    if value.endswith(('.', '.lock')):
+        return True
+    for segment in value.split('/'):
+        if segment in ('', '.'):
+            return True
+        if _BRANCH_SEGMENT_RE.fullmatch(segment) is None:
+            return True
+    return False
 
 
 def _is_full_40_hex(value):
@@ -124,12 +150,15 @@ def _path_segments(value):
 
 
 def _is_bad_string_list(value):
-    """Return True when a list input is not a list of strings.
+    """Return True when a list input is not a plain list of strings.
 
-    A tuple (or set, string, ``None``, number, ...) is a non-list and is
-    therefore an invalid input.
+    Only objects whose exact type is ``list`` are accepted; a list
+    subclass, tuple, set, string, ``None``, number, ... is a non-plain
+    list and is therefore an invalid input. The exact-type check is what
+    upholds the never-raises guarantee: a plain list's iteration can
+    never raise, while a subclass's ``__iter__`` could.
     """
-    if not isinstance(value, list):
+    if type(value) is not list:
         return True
     return any(not isinstance(member, str) for member in value)
 
@@ -137,10 +166,11 @@ def _is_bad_string_list(value):
 def _in_string_list(value, items):
     """Return True when ``value`` is in ``items`` (safe on malformed items).
 
-    ``items`` must be a list; only string members are compared, so a
-    malformed list can never cause a raised exception.
+    ``items`` must be a plain list (exact type); only string members are
+    compared, and a non-plain list is rejected before it is ever
+    iterated, so a malformed list can never cause a raised exception.
     """
-    if not isinstance(items, list):
+    if type(items) is not list:
         return False
     return any(member == value for member in items
                if isinstance(member, str))
@@ -210,8 +240,9 @@ def plan_worktree_creation(path, branch, base_commit,
     if branch_is_str and _in_string_list(branch, existing_branch_names):
         reasons.append('branch-exists')
 
-    # 14. Branch shape (only for a non-empty string branch).
-    if branch_is_str and branch and _BRANCH_MALFORMED_RE.search(branch):
+    # 14. Branch shape (only for a non-empty string branch): the name must
+    #     be one Git accepts.
+    if branch_is_str and branch and _is_malformed_branch(branch):
         reasons.append('branch-malformed')
 
     if reasons:
