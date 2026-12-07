@@ -870,6 +870,70 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(scan.step(ROOT), "DEVELOPER_RUNNING")
 
 
+class StepBudgetTests(unittest.TestCase):
+    """A rebuild starts next-step work only within its time; a card whose step
+    is not worked out yet waits (or keeps its last step), it is never guessed."""
+
+    def board(self, tmp, clock, cost, budget=4.0):
+        def task_step(rec, read_child):
+            clock[0] += cost    # each next-step read takes `cost` seconds
+            return "REPAIR_REVIEW"
+        scan = board.TaskScan(tmp, step_reader=mock.Mock(task_step=task_step))
+        scan.clock = lambda: clock[0]
+        return board.Board(scan, process_source=lambda: [], cli_source=lambda p: {},
+                           host_source=lambda: {}, step_budget=budget)
+
+    def write(self, tmp, task_id, ago=10):
+        path = os.path.join(tmp, task_id + ".json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(record(task_id, request=f"#{int(task_id[0], 16)} work"), handle)
+        os.utime(path, (NOW - ago, NOW - ago))
+
+    def test_slow_steps_spread_over_rebuilds_and_then_stay_cached(self):
+        clock = [1000.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            for task_id in (ROOT, CHILD, OTHER):
+                self.write(tmp, task_id)
+            made = self.board(tmp, clock, cost=3.0)
+            first = json.loads(made.refresh(NOW))
+            # 3 s + 3 s pass the 4 s budget: the third card waits for the next rebuild
+            self.assertEqual(len(first["cards"]), 2)
+            self.assertTrue(any(p.startswith("STEPS_PENDING：1 ") for p in first["problems"]))
+            second = json.loads(made.refresh(NOW))    # same second, nothing changed: it still goes on
+            self.assertEqual(len(second["cards"]), 3)
+            self.assertFalse(any(p.startswith("STEPS_PENDING") for p in second["problems"]))
+            before = clock[0]
+            third = json.loads(made.refresh(NOW + 40))
+            self.assertEqual((len(third["cards"]), clock[0]), (3, before))    # all cached: no new work
+
+    def test_a_changed_record_keeps_its_last_step_until_the_new_one_is_read(self):
+        clock = [1000.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(tmp, ROOT)
+            made = self.board(tmp, clock, cost=0.0)
+            self.assertEqual([c["step"] for c in json.loads(made.refresh(NOW))["cards"]],
+                             ["REPAIR_REVIEW"])
+            self.write(tmp, ROOT, ago=5)
+            made.scan.steps[ROOT] = made.scan.steps[ROOT][:2] + ("PUBLISH",)
+            made.step_budget = 0.0    # no time at all in this rebuild
+            later = json.loads(made.refresh(NOW + 40))
+            self.assertEqual([c["step"] for c in later["cards"]], ["PUBLISH"])    # the last step read
+            self.assertTrue(any(p.startswith("STEPS_PENDING：1 ") for p in later["problems"]))
+            made.step_budget = 4.0
+            self.assertEqual([c["step"] for c in json.loads(made.refresh(NOW + 41))["cards"]],
+                             ["REPAIR_REVIEW"])
+
+    def test_without_a_budget_every_step_is_read_in_one_rebuild(self):
+        clock = [1000.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            for task_id in (ROOT, CHILD, OTHER):
+                self.write(tmp, task_id)
+            made = self.board(tmp, clock, cost=30.0, budget=None)
+            data = json.loads(made.refresh(NOW))
+            self.assertEqual(len(data["cards"]), 3)
+            self.assertFalse(any(p.startswith("STEPS_PENDING") for p in data["problems"]))
+
+
 class LiveTests(unittest.TestCase):
     def test_live_tasks_from_monitor_process_facts(self):
         procs = [mock.Mock(drive_task=ROOT, llmtool_run=(), job=()),
