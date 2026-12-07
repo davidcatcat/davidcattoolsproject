@@ -955,7 +955,7 @@ def _hold_claude_fail(store, task_id, *, executor_task, pr_number, version, kind
 
 def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
                          reviewer_session_done=False, github_get=None, inline_io=None,
-                         common_dir=None, kind='formal', config_dir=None):
+                         common_dir=None, kind=None, config_dir=None):
     """Classify the latest claim-bound verdict and persist one idempotent event.
 
     #2962: once the event is recorded for a DISPATCHED (or just settled) claim,
@@ -970,6 +970,11 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
     ``REVIEW_KIND_UNSUPPORTED`` before the store or GitHub is read and before
     any event is written.
     """
+    if kind is None:
+        space = review_classify.classify_version_space(
+            {'review_kind': review_classify.KIND_FORMAL, 'version': version})
+        kind = (space if space != review_classify.UNKNOWN
+                else review_classify.KIND_FORMAL)
     if (type(kind) is not str or
             kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)):
         _refuse('REVIEW_KIND_UNSUPPORTED')

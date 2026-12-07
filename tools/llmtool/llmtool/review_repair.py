@@ -2111,9 +2111,7 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
     finally:
         dispatch_guard.close()
     claim['state'] = 'DISPATCHED'
-    next_cmd = (f"review-dispatch --kind security --version {packet_version + 1}"
-                if packet_kind == 'security'
-                else f"review-dispatch --version {packet_version + 1}")
+    next_cmd = f"review-dispatch --version {packet_version + 1}"
     response = {'result': result, 'attempt': claim['attempt'],
                 'repair_task_id': repair_task['task_id'],
                 'claim': claim,

@@ -3005,7 +3005,7 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                     prompt_renderer=None, codex_runner=None, agy_runner=None,
                     reviewer=None,
                     comment_lister=None, comment_poster=None, post_clock=None,
-                    kind='formal', refusal_rerun=False, github_get=None):
+                    kind=None, refusal_rerun=False, github_get=None):
     """Claim once, create a read-only Reviewer D6 and bind its dispatched session.
 
     #1705: a fresh COMPLETED Codex verdict is handed to the caller to post under
@@ -3017,7 +3017,13 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
     ``REVIEW_KIND_UNSUPPORTED`` before the store is read, before any preflight,
     claim, Reviewer D6 or session. The kind-aware readers below stay in place.
     """
-    if type(kind) is not str or kind not in ('formal', 'security'):
+    if kind is None:
+        space = review_classify.classify_version_space(
+            {'review_kind': review_classify.KIND_FORMAL, 'version': version})
+        kind = (space if space != review_classify.UNKNOWN
+                else review_classify.KIND_FORMAL)
+    if (type(kind) is not str or
+            kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)):
         _refuse('REVIEW_KIND_UNSUPPORTED')
     clock = post_clock or time.time
     task = store.get(task_id)
@@ -3109,6 +3115,26 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             _refuse('SECURITY_REVIEW_NOT_REQUIRED')
         if required is not True:
             _refuse('SECURITY_REVIEW_REQUIRED_UNKNOWN')
+    else:
+        from . import review_result
+        required = review_result.security_required(
+            task, pr_number, head, github_get=github_get)
+        if required is True:
+            security_claims = [
+                item for item in claims
+                if type(item) is dict and
+                item.get('pr') == pr_number and
+                item.get('head_sha') == head and
+                review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY
+            ]
+            latest_security = security_claims[-1] if security_claims else None
+            has_security_pass = (
+                latest_security is not None and
+                latest_security.get('state') == 'COMPLETED' and
+                review_classify.eligible_to_pass(
+                    review_classify.classify_stored_verdict(latest_security)))
+            if not has_security_pass:
+                _refuse('SECURITY_REVIEW_REQUIRED')
     reviewer_role = _resolve_reviewer_role(reviewer_key)
     config_dir = reviewer_role['config_dir'] if reviewer_role is not None else None
     # #1777 (CWE-863): the Claude Reviewer never runs under another provider's

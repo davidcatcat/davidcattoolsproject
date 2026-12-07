@@ -436,6 +436,97 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
         self.assertEqual(sticky_res['state'], 'COMPLETED')
         self.assertEqual(sticky_res['version'], 92)
 
+    def test_formal_dispatch_refused_before_security_pass_when_required(self):
+        preflight = (TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')
+        gh_get = _fake_github_get()
+        formal_text = _verdict_text(digest=self.digest, verdict='PASS', version=1, kind='formal')
+
+        def _dispatch_formal():
+            with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+                    patch.object(review_dispatch.worker_dispatch, 'evaluate',
+                                 return_value=SimpleNamespace(allowed=True, reason_code='ALLOWED')), \
+                    patch.object(review_dispatch, '_resolve_github_login',
+                                 return_value='reviewer-user'), \
+                    patch.object(review_dispatch, '_review_rules',
+                                 return_value=('RULES\nRULES_END\n\n', 'e' * 64)), \
+                    patch.object(review_dispatch, '_verdict_post_dir',
+                                 lambda _s: review_dispatch._private_post_dir(self.posts_dir)), \
+                    patch.object(review_dispatch.task_completion, 'read_d6_registration',
+                                 return_value=self.reviewer):
+                return review_dispatch.dispatch_review(
+                    store=self.store,
+                    task_id=TASK,
+                    executor_task=EXECUTOR,
+                    pr_number=PR,
+                    version=1,
+                    github_get=gh_get,
+                    create_d6=lambda **_kw: None,
+                    bind_session=lambda **_kw: None,
+                    prompt_renderer=lambda *_a: 'formal prompt',
+                    codex_runner=lambda **_kw: {
+                        'thread_id': '0123456789abcdef',
+                        'review_text': formal_text,
+                        'verdict': 'PASS',
+                    },
+                )
+
+        # Premature formal dispatch is refused before any security claim exists.
+        with self.assertRaises(LLMToolError) as before_err:
+            _dispatch_formal()
+        self.assertEqual(before_err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED')
+        self.assertNotIn('review_dispatch_claim', self.store.get(TASK))
+
+        # Security dispatch (with kind omitted, selected by version >= 91) succeeds with FAIL.
+        sec_fail_text = _verdict_text(
+            task_id=TASK, digest=self.digest, verdict='FAIL', version=91, kind='security')
+        with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+                patch.object(review_dispatch.worker_dispatch, 'evaluate',
+                             return_value=SimpleNamespace(allowed=True, reason_code='ALLOWED')), \
+                patch.object(review_dispatch, '_resolve_github_login',
+                             return_value='reviewer-user'), \
+                patch.object(review_dispatch, '_review_rules',
+                             return_value=('RULES\nRULES_END\n\n', 'e' * 64)), \
+                patch.object(review_dispatch, '_verdict_post_dir',
+                             lambda _s: review_dispatch._private_post_dir(self.posts_dir)), \
+                patch.object(review_dispatch.task_completion, 'read_d6_registration',
+                             return_value=self.reviewer):
+            sec_fail = review_dispatch.dispatch_review(
+                store=self.store,
+                task_id=TASK,
+                executor_task=EXECUTOR,
+                pr_number=PR,
+                version=91,
+                github_get=gh_get,
+                create_d6=lambda **_kw: None,
+                bind_session=lambda **_kw: None,
+                prompt_renderer=lambda *_a: 'security prompt',
+                codex_runner=lambda **_kw: {
+                    'thread_id': '0123456789abcdef',
+                    'review_text': sec_fail_text,
+                    'verdict': 'FAIL',
+                },
+            )
+        self.assertEqual(sec_fail['review_kind'], 'security')
+        sec_recorded = review_result.record_review_result(
+            store=self.store,
+            task_id=TASK,
+            executor_task=EXECUTOR,
+            pr_number=PR,
+            version=91,
+        )
+        self.assertEqual(sec_recorded['state'], 'REVIEW_FAIL')
+
+        # Formal dispatch is still refused while the latest security claim is FAIL.
+        with self.assertRaises(LLMToolError) as fail_err:
+            _dispatch_formal()
+        self.assertEqual(fail_err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED')
+
+        # Once a security PASS completes on this head, formal dispatch succeeds.
+        self._dispatch_security(version=92, verdict='PASS', github_get=gh_get)
+        formal_res = _dispatch_formal()
+        self.assertEqual(formal_res['state'], 'COMPLETED')
+        self.assertEqual(formal_res['review_kind'], 'formal')
+
     def test_security_dispatch_refused_after_formal_claim_at_same_head(self):
         preflight = (TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')
         formal_text = _verdict_text(digest=self.digest, verdict='PASS', version=1, kind='formal')
@@ -677,7 +768,7 @@ class SecurityReviewRepairTests(unittest.TestCase):
                     )
 
                 self.assertEqual(res['attempt'], 1)
-                self.assertEqual(res['next_action'], 'review-dispatch --kind security --version 92')
+                self.assertEqual(res['next_action'], 'review-dispatch --version 92')
                 self.assertEqual(recorded_packets[0]['version'], 91)
                 self.assertEqual(len(dispatched_review), 1)
                 self.assertEqual(dispatched_review[0]['kind'], 'security')
