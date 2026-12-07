@@ -460,10 +460,16 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
     comment that review-result bound to a DISPATCHED Claude claim.
 
     #2680: every claim kind, version and stored word comes from review_classify.
-    A candidate is a formal claim, or a ruling claim in the formal version space
-    (1 to 90), with a version review_classify returns; a claim it answers
-    unknown for is skipped by itself and never changes the choice among the
-    others.
+    A candidate is a formal claim with a version review_classify returns; a
+    claim it answers unknown for is skipped by itself and never changes the
+    choice among the others.
+
+    #3812: a dispute ruling claim is never a candidate, whatever its version
+    space. A ruling answers one finding of a formal FAIL and holds no blocking
+    findings of its own, so reading it as the newest candidate hid the FAIL it
+    ruled on (Task 71488b36, PR 3722). A head with only a ruling claim reads
+    as a head with no claim; an explicit version selects that version among
+    the formal (or, below, security) claims only.
 
     #3783: when no such candidate binds the head, a bound security claim at
     the head is the candidate instead. A head that needs security review gets
@@ -481,10 +487,8 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
             continue
         kind = review_classify.classify_item_kind(claim)
         claim_version = review_classify.classify_item_version(claim)
-        candidate = (kind == review_classify.KIND_FORMAL or
-                     (kind == review_classify.KIND_RULING and
-                      review_classify.classify_version_space(claim) ==
-                      review_classify.KIND_FORMAL))
+        # #3812: a ruling claim (any version space) is skipped here.
+        candidate = kind == review_classify.KIND_FORMAL
         if ((not candidate and kind != review_classify.KIND_SECURITY) or
                 claim_version == review_classify.UNKNOWN or
                 claim.get('head_sha') != head or claim.get('executor_task') != executor or
