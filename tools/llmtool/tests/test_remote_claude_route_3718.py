@@ -35,7 +35,9 @@ POLICY_SHA = 'b' * 64
 SESSION_ID = '12345678-1234-4123-8123-1234567890ab'
 MODEL_ID = 'claude-sonnet-4-20250514'
 PROMPT = 'Update target.py as the Task asks.'
-HOST = 'build-host.example'
+# A host name no other test module uses: the one-run-per-host admission set in
+# remote_developer_run is process-global, so a shared name could couple modules.
+HOST = 'r4-claude-route-host.example'
 HOST_EXE = '/opt/claude/bin/claude'
 LOCAL_PREFIX = ('/usr/bin/sandbox-exec', '-p', 'policy')
 NEW_CONTENT = b'value = 2\n'
@@ -173,7 +175,13 @@ class _RouteFixture(unittest.TestCase):
         self.locks = base / 'locks'
         self.local_exe = str(base / 'mac-bin' / 'claude')
         self.gate_calls = []
+        # A minimal process environment, so the executor's own variables never
+        # reach build_env or the setting lookup.
+        env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(self.home)}
+        if 'TMPDIR' in os.environ:
+            env['TMPDIR'] = os.environ['TMPDIR']
         for patcher in (
+                mock.patch.dict(os.environ, env, clear=True),
                 mock.patch('llmtool.config.Path.home', return_value=self.home),
                 mock.patch.object(rdr, '_lock_dir', return_value=self.locks),
                 mock.patch.object(route_base.task_completion, 'collect_git_snapshot',
@@ -221,6 +229,7 @@ class SettingTests(unittest.TestCase):
         self.home = Path(temp.name).resolve()
         (self.home / '.config/llmtool').mkdir(parents=True)
         self.path = self.home / '.config/llmtool' / rrs.SETTING_FILE_NAME
+        llmtool_config._YAML_CACHE.clear()
 
     def test_absent_setting_means_the_mac(self):
         self.assertEqual(rrs.setting_path(self.home), self.path)
@@ -597,26 +606,39 @@ class DoctorLineTests(unittest.TestCase):
 
     @unittest.skipIf(os.name != 'posix' or os.geteuid() == 0, 'needs a non-root POSIX user')
     def test_check_script_reads_the_cli_report_locally(self):
+        # A POSIX shell stand-in: the check script starts the CLI with only its
+        # fixed environment names, which a Python interpreter may not run under.
         fake_cli = self.base / 'fake-claude'
         fake_cli.write_text(
-            f'#!{sys.executable}\n'
-            'import sys\n'
-            "if sys.argv[1:] == ['--version']:\n"
-            "    print('2.3.4 (Claude Code)')\n"
-            "elif sys.argv[1:] == ['auth', 'status']:\n"
-            "    print('{\"loggedIn\": false}')\n"
-            '    sys.exit(1)\n'
-            'else:\n'
-            '    sys.exit(2)\n', encoding='utf-8')
+            '#!/bin/sh\n'
+            'if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then\n'
+            "    echo '2.3.4 (Claude Code)'\n"
+            '    exit 0\n'
+            'fi\n'
+            'if [ "$#" -eq 2 ] && [ "$1" = "auth" ] && [ "$2" = "status" ]; then\n'
+            "    echo '{\"loggedIn\": false}'\n"
+            '    exit 1\n'
+            'fi\n'
+            'exit 2\n', encoding='utf-8')
         os.chmod(fake_cli, 0o755)
         config_dir = self.base / 'claude-config'
         config_dir.mkdir()
-        self.write_setting(_remote_setting(host=_host_entry(
-            executable=str(fake_cli), config_dirs={'acct-alpha': str(config_dir)})))
+        self.write_setting(_remote_setting())
+        marker = "base64.b64decode('"
 
         def local_python(argv, script, timeout):
+            # The setting names host paths; the payload is checked, then pointed
+            # at the local stand-ins (temporary paths need not match host rules).
             self.calls.append(tuple(argv))
-            return subprocess.run([sys.executable, '-I', '-'], input=script.encode('utf-8'),
+            self.assertEqual(_decode_runner_payload(script),
+                             {'executable': HOST_EXE, 'config_dir': '/srv/claude/alpha'})
+            start = script.index(marker) + len(marker)
+            end = script.index("'", start)
+            local_payload = base64.b64encode(json.dumps(
+                {'executable': str(fake_cli), 'config_dir': str(config_dir)}).encode('ascii'))
+            local_script = script[:start] + local_payload.decode('ascii') + script[end:]
+            return subprocess.run([sys.executable, '-I', '-'],
+                                  input=local_script.encode('utf-8'),
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   timeout=timeout, check=False)
 
