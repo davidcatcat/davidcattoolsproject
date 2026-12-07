@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 
-from . import review_classify, review_inline, review_session_stop, task_completion
+from . import review_classify, review_inline, review_session_stop, sensitive_paths, task_completion
 from .errors import LLMToolError
 
 
@@ -16,6 +16,12 @@ _VERDICT_VERSION_HEAD = re.compile(
     r'Verdict: (PASS|FIX|FAIL|BLOCKED) \| Version: v([1-9][0-9]{0,3}) \| HEAD: ([0-9a-f]{40})\Z')
 _CODEX_BINDING = re.compile(
     r'LLMTOOL-REVIEW-BINDING v1 task=([0-9a-f]{32}) run=([0-9a-f]{32}) '
+    r'contract=([0-9a-f]{64}) head=([0-9a-f]{40})\Z')
+_SECURITY_VERDICT_MARKER = re.compile(
+    r'<!-- activity: type=security_review_verdict actor=Codex target=PM '
+    r'status=(PASS|FIX|FAIL) -->\Z')
+_SECURITY_BINDING = re.compile(
+    r'LLMTOOL-SECURITY-REVIEW-BINDING v1 task=([0-9a-f]{32}) run=([0-9a-f]{32}) '
     r'contract=([0-9a-f]{64}) head=([0-9a-f]{40})\Z')
 _PRIORITY_FINDING = re.compile(r'^(?:\*\*)?\[P[0-3]\]')
 
@@ -63,6 +69,168 @@ def _codex_formal_pass(lines, *, head, version, task_id, run_id, contract_digest
         (f'LLMTOOL-REVIEW-BINDING v1 task={task_id} run={run_id} '
          f'contract={contract_digest} head={head}') in lines[2:]
     )
+
+
+def _codex_security_pass(lines, *, head, version, task_id, run_id, contract_digest):
+    """Match a structured Codex security PASS header and its exact accept and binding lines."""
+    if len(lines) < 4:
+        return False
+    return (
+        lines[0] == ('<!-- activity: type=security_review_verdict actor=Codex '
+                     'target=PM status=PASS -->') and
+        lines[1] == f'Verdict: PASS | Version: v{version} | HEAD: {head}' and
+        'SECURITY ACCEPT' in lines[2:] and
+        (f'LLMTOOL-SECURITY-REVIEW-BINDING v1 task={task_id} run={run_id} '
+         f'contract={contract_digest} head={head}') in lines[2:]
+    )
+
+
+def _security_verdict(text, *, head, version, task, updated_at='2000-01-01T00:00:00Z'):
+    """Classify a bound security review text using the security marker and binding line."""
+    if type(text) is not str or len(text.encode('utf-8', 'replace')) > 65536:
+        return None
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) < 3:
+        return None
+    marker = _SECURITY_VERDICT_MARKER.fullmatch(lines[0])
+    if marker is None:
+        return None
+    writer_families = task_completion._head_writer_families(task)
+    if writer_families is None or 'codex' in writer_families:
+        return None
+    binding = next((match for line in lines[1:]
+                    if (match := _SECURITY_BINDING.fullmatch(line)) is not None), None)
+    task_binding = task.get('task_binding')
+    if (binding is None or type(task_binding) is not dict or
+            binding.group(1) != task.get('task_id') or
+            binding.group(2) != task.get('run_id') or
+            binding.group(3) != task_binding.get('contract_digest') or
+            binding.group(4) != head):
+        return None
+    status_line = _VERDICT_VERSION_HEAD.fullmatch(lines[1])
+    if status_line is None:
+        return None
+    status, raw_version, raw_head = status_line.groups()
+    if raw_head != head or int(raw_version) != version:
+        return None
+    marker_word = review_classify.classify_verdict_word(
+        marker.group(1), review_classify.PLACE_MARKER_STATUS)
+    status_word = review_classify.classify_verdict_word(
+        status, review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
+    if status_word == review_classify.UNKNOWN:
+        return None
+    marker_matches = (marker_word != review_classify.UNKNOWN and
+                      marker_word == status_word)
+    if marker_matches and review_classify.eligible_to_pass(status_word):
+        security_pass = _codex_security_pass(
+            lines, head=head, version=version,
+            task_id=task['task_id'], run_id=task['run_id'],
+            contract_digest=task_binding['contract_digest'])
+        if not security_pass:
+            return None
+    else:
+        security_pass = False
+    outcome = 'REVIEW_PASS' if security_pass else 'REVIEW_FAIL'
+    findings = sum(1 for line in lines[2:]
+                   if line.lstrip().startswith(('-', '*')) or
+                   re.match(r'(?i)^finding\b', line.strip()) or
+                   _PRIORITY_FINDING.match(line.strip()) or
+                   _FINDING_ID.search(line))
+    return (updated_at, 0, outcome, findings)
+
+
+def _is_security_rule_file(path):
+    """Return True if path is a security rule file, False if not, or None if unknown."""
+    if type(path) is not str or not path:
+        return None
+    if path in ('AGENTS.md', 'CLAUDE.md') or path.startswith('.claude/skills/'):
+        return True
+    try:
+        ans = sensitive_paths.is_sensitive(path)
+    except Exception:
+        return None
+    if ans is True:
+        return True
+    if ans is False:
+        return False
+    return None
+
+
+def security_required(record, number, head, github_get=None):
+    """Return True if (number, head) requires security review, False if not, or None if unknown."""
+    if type(record) is not dict or type(number) is not int or type(head) is not str:
+        return None
+    raw_claims = record.get('review_dispatch_claim')
+    if raw_claims is None:
+        claims = []
+    elif isinstance(raw_claims, dict):
+        claims = [raw_claims]
+    elif type(raw_claims) is list:
+        claims = raw_claims
+    else:
+        return None
+    sticky = False
+    has_unknown_claim = False
+    for item in claims:
+        item_kind = review_classify.classify_item_kind(item)
+        if item_kind == review_classify.UNKNOWN:
+            has_unknown_claim = True
+            continue
+        if item.get('pr') != number:
+            continue
+        if item_kind == review_classify.KIND_FORMAL and item.get('head_sha') == head:
+            break
+        if item_kind == review_classify.KIND_SECURITY:
+            sticky = True
+            break
+    if sticky:
+        return True
+    if has_unknown_claim:
+        return None
+    get = task_completion._github_get if github_get is None else github_get
+    try:
+        pr1 = get(f'pulls/{number}')
+    except Exception:
+        return None
+    if (type(pr1) is not dict or pr1.get('number') != number or
+            type(pr1.get('head')) is not dict or pr1['head'].get('sha') != head):
+        return None
+    from . import task_advance
+    files, code = task_advance._pr_files(number, get)
+    if code is not None or type(files) is not list:
+        return None
+    try:
+        pr2 = get(f'pulls/{number}')
+    except Exception:
+        return None
+    if (type(pr2) is not dict or pr2.get('number') != number or
+            type(pr2.get('head')) is not dict or pr2['head'].get('sha') != head):
+        return None
+    any_rule = False
+    any_unknown = False
+    for entry in files:
+        if type(entry) is not dict:
+            return None
+        filename = entry.get('filename')
+        if type(filename) is not str or not filename:
+            return None
+        paths = [filename]
+        if 'previous_filename' in entry:
+            prev = entry.get('previous_filename')
+            if type(prev) is not str or not prev:
+                return None
+            paths.append(prev)
+        for path in paths:
+            matched = _is_security_rule_file(path)
+            if matched is True:
+                any_rule = True
+            elif matched is None:
+                any_unknown = True
+    if any_rule:
+        return True
+    if any_unknown:
+        return None
+    return False
 
 
 def _comment_verdict(comment, *, head, version, task):
@@ -547,10 +715,18 @@ def _completed_claim_result(task, claim, *, version):
             type(result.get('review_text')) is not str):
         _refuse('REVIEW_RESULT_INVALID')
     claim_stamp = claim.get('updated_at')
-    latest = _comment_verdict(
-        {'id': 0, 'body': result['review_text'],
-         'created_at': claim_stamp, 'updated_at': claim_stamp},
-        head=head, version=version, task=task)
+    claim_kind = review_classify.classify_item_kind(claim)
+    if claim_kind == review_classify.KIND_SECURITY:
+        if type(claim_stamp) is not str or not claim_stamp:
+            _refuse('REVIEW_RESULT_INVALID')
+        latest = _security_verdict(
+            result['review_text'], head=head, version=version, task=task,
+            updated_at=claim_stamp)
+    else:
+        latest = _comment_verdict(
+            {'id': 0, 'body': result['review_text'],
+             'created_at': claim_stamp, 'updated_at': claim_stamp},
+            head=head, version=version, task=task)
     if latest is None:
         _refuse('REVIEW_RESULT_INVALID')
     outcome = review_classify.classify_verdict_word(
@@ -559,7 +735,6 @@ def _completed_claim_result(task, claim, *, version):
             (word == review_classify.WORD_PASS) !=
             (outcome == review_classify.WORD_PASS)):
         _refuse('REVIEW_RESULT_INVALID')
-    claim_kind = review_classify.classify_item_kind(claim)
     identity = {'task': task_id, 'run': run_id, 'head': head,
                 'version': version, 'outcome': latest[2], 'comment_id': latest[1]}
     if claim_kind == review_classify.KIND_SECURITY:

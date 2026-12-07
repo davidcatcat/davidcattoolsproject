@@ -172,22 +172,42 @@ def _make_task_record(task_id=TASK, *, profile='claude'):
 
 
 def _verdict_text(*, task_id=TASK, digest, verdict='PASS', version=91, head=HEAD,
-                  actor='Codex'):
+                  actor='Codex', kind='security'):
     marker = 'PASS' if verdict == 'PASS' else 'FIX'
     displayed = 'PASS' if verdict == 'PASS' else 'FAIL'
+    marker_type = 'security_review_verdict' if kind == 'security' else 'review_verdict'
+    accept_line = 'SECURITY ACCEPT' if kind == 'security' else 'FORMAL SECURITY/FUNCTIONAL/QA ACCEPT'
+    binding_prefix = ('LLMTOOL-SECURITY-REVIEW-BINDING v1' if kind == 'security'
+                      else 'LLMTOOL-REVIEW-BINDING v1')
     lines = [
-        f'<!-- activity: type=review_verdict actor={actor} target=PM status={marker} -->',
+        f'<!-- activity: type={marker_type} actor={actor} target=PM status={marker} -->',
         f'Verdict: {displayed} | Version: v{version} | HEAD: {head}',
     ]
     if verdict == 'PASS':
-        lines.append('FORMAL SECURITY/FUNCTIONAL/QA ACCEPT')
+        lines.append(accept_line)
     else:
         lines.append('Finding: F1 [High] tools/llmtool/llmtool/review_dispatch.py:10 missing check')
     lines.append(
-        f'LLMTOOL-REVIEW-BINDING v1 task={task_id} run={RUN} '
+        f'{binding_prefix} task={task_id} run={RUN} '
         f'contract={digest} head={head}'
     )
     return '\n'.join(lines)
+
+
+def _fake_github_get(*, pr_number=PR, head=HEAD, files=None):
+    pr_files = ([{'filename': 'tools/llmtool/llmtool/review_dispatch.py'}]
+                if files is None else files)
+
+    def _get(path):
+        if path == f'pulls/{pr_number}':
+            return {'number': pr_number, 'head': {'sha': head}, 'base': {'sha': 'd' * 40}}
+        if path == f'pulls/{pr_number}/files?per_page=100':
+            if isinstance(pr_files, Exception):
+                raise pr_files
+            return pr_files
+        raise AssertionError(f'unexpected github_get path: {path}')
+
+    return _get
 
 
 class SecurityReviewBoundDispatchTests(unittest.TestCase):
@@ -204,10 +224,13 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
         self.reviewer = SimpleNamespace(root='/repo/reviewer-d6')
         self.posts_dir = Path(self.temp.name).resolve() / 'posts'
 
-    def _dispatch_security(self, *, version=91, verdict='PASS', review_text=None):
+    def _dispatch_security(self, *, version=91, verdict='PASS', review_text=None,
+                           github_get=None, task_id=TASK):
         text = review_text or _verdict_text(
-            digest=self.digest, verdict=verdict, version=version)
-        preflight = (TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')
+            task_id=task_id, digest=self.digest, verdict=verdict, version=version,
+            kind='security')
+        preflight = (task_id, self.executor, HEAD, 'd' * 40, 'codex-reviewer')
+        gh_get = github_get or _fake_github_get()
         with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='ALLOWED')), \
@@ -221,11 +244,12 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
                              return_value=self.reviewer):
             return review_dispatch.dispatch_review(
                 store=self.store,
-                task_id=TASK,
+                task_id=task_id,
                 executor_task=EXECUTOR,
                 pr_number=PR,
                 version=version,
                 kind='security',
+                github_get=gh_get,
                 create_d6=lambda **_kw: None,
                 bind_session=lambda **_kw: None,
                 prompt_renderer=lambda *_a: 'security prompt',
@@ -296,7 +320,7 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
 
     def test_formal_pass_does_not_satisfy_security_gate(self):
         preflight = (TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')
-        formal_text = _verdict_text(digest=self.digest, verdict='PASS', version=1)
+        formal_text = _verdict_text(digest=self.digest, verdict='PASS', version=1, kind='formal')
         with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
                 patch.object(review_dispatch.worker_dispatch, 'evaluate',
                              return_value=SimpleNamespace(allowed=True, reason_code='ALLOWED')), \
@@ -384,6 +408,141 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
             )
         self.assertEqual(caught.exception.review_dispatch_code, 'REVIEW_RESULT_INVALID')
 
+    def test_security_dispatch_requires_rule_file_or_sticky_and_refuses_unknown(self):
+        with self.assertRaises(LLMToolError) as not_req:
+            self._dispatch_security(
+                version=91,
+                github_get=_fake_github_get(files=[{'filename': 'README.md'}]),
+            )
+        self.assertEqual(not_req.exception.review_dispatch_code, 'SECURITY_REVIEW_NOT_REQUIRED')
+        self.assertNotIn('review_dispatch_claim', self.store.get(TASK))
+
+        with self.assertRaises(LLMToolError) as unknown_req:
+            self._dispatch_security(
+                version=91,
+                github_get=_fake_github_get(files=RuntimeError('github down')),
+            )
+        self.assertEqual(unknown_req.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED_UNKNOWN')
+        self.assertNotIn('review_dispatch_claim', self.store.get(TASK))
+
+        # Sticky: once a security claim exists on the PR, a later head without
+        # rule files still satisfies the security precondition.
+        self._dispatch_security(version=91, verdict='FAIL')
+        sticky_res = self._dispatch_security(
+            version=92,
+            verdict='PASS',
+            github_get=_fake_github_get(files=[{'filename': 'README.md'}]),
+        )
+        self.assertEqual(sticky_res['state'], 'COMPLETED')
+        self.assertEqual(sticky_res['version'], 92)
+
+    def test_security_dispatch_refused_after_formal_claim_at_same_head(self):
+        preflight = (TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')
+        formal_text = _verdict_text(digest=self.digest, verdict='PASS', version=1, kind='formal')
+        with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+                patch.object(review_dispatch.worker_dispatch, 'evaluate',
+                             return_value=SimpleNamespace(allowed=True, reason_code='ALLOWED')), \
+                patch.object(review_dispatch, '_resolve_github_login',
+                             return_value='reviewer-user'), \
+                patch.object(review_dispatch, '_review_rules',
+                             return_value=('RULES\nRULES_END\n\n', 'e' * 64)), \
+                patch.object(review_dispatch, '_verdict_post_dir',
+                             lambda _s: review_dispatch._private_post_dir(self.posts_dir)), \
+                patch.object(review_dispatch.task_completion, 'read_d6_registration',
+                             return_value=self.reviewer):
+            review_dispatch.dispatch_review(
+                store=self.store,
+                task_id=TASK,
+                executor_task=EXECUTOR,
+                pr_number=PR,
+                version=1,
+                kind='formal',
+                create_d6=lambda **_kw: None,
+                bind_session=lambda **_kw: None,
+                prompt_renderer=lambda *_a: 'formal prompt',
+                codex_runner=lambda **_kw: {
+                    'thread_id': '0123456789abcdef',
+                    'review_text': formal_text,
+                    'verdict': 'PASS',
+                },
+            )
+        with self.assertRaises(LLMToolError) as order_err:
+            self._dispatch_security(version=91, verdict='PASS')
+        self.assertEqual(order_err.exception.review_dispatch_code, 'SECURITY_REVIEW_AFTER_FORMAL')
+        claims = self.store.get(TASK)['review_dispatch_claim']
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(claims[0]['review_kind'], 'formal')
+
+    def test_formal_shaped_verdict_rejected_for_security_dispatch_and_result(self):
+        formal_text = _verdict_text(digest=self.digest, verdict='PASS', version=91, kind='formal')
+        raw_jsonl = (
+            json.dumps({'type': 'thread.started', 'thread_id': '0123456789abcdef'}) + '\n' +
+            json.dumps({
+                'type': 'item.completed',
+                'item': {
+                    'type': 'agent_message',
+                    'text': json.dumps({
+                        'task_id': TASK,
+                        'run_id': RUN,
+                        'head': HEAD,
+                        'verdict': 'PASS',
+                        'review': formal_text,
+                    }),
+                },
+            }) + '\n'
+        ).encode('utf-8')
+        with self.assertRaises(LLMToolError) as parse_err:
+            review_dispatch._parse_codex_review_inner(
+                raw_jsonl, task_id=TASK, run_id=RUN,
+                contract_digest=self.digest, head=HEAD, version=91, kind='security',
+            )
+        self.assertEqual(parse_err.exception.review_dispatch_code, 'REVIEW_NOT_POSTED')
+        self.assertEqual(parse_err.exception.review_failure_reason, 'REVIEW_HEADER_MISMATCH')
+
+        # Even if stored on a security claim, record_review_result rejects a formal-shaped verdict.
+        self._dispatch_security(version=91, verdict='PASS')
+        stored = self.store.get(TASK)
+        claims = list(stored['review_dispatch_claim'])
+        bad_claim = dict(claims[0])
+        bad_claim['review_result'] = dict(bad_claim['review_result'], review_text=formal_text)
+        path = self.store.root / f'{TASK}.json'
+        tampered = dict(stored, review_dispatch_claim=[bad_claim])
+        tampered['record_sha256'] = task_store._digest(tampered)
+        path.write_bytes(task_store._json_bytes(tampered))
+
+        with self.assertRaises(LLMToolError) as result_err:
+            review_result.record_review_result(
+                store=self.store,
+                task_id=TASK,
+                executor_task=EXECUTOR,
+                pr_number=PR,
+                version=91,
+                kind='security',
+            )
+        self.assertEqual(result_err.exception.review_dispatch_code, 'REVIEW_RESULT_INVALID')
+
+    def test_security_prompt_renderer_uses_security_marker_and_binding(self):
+        formal_prompt = '\n'.join([
+            f'Review PR #{PR} at exact HEAD {HEAD}.',
+            f'Scope: git diff {"d" * 40}...{HEAD}',
+            '<!-- activity: type=review_verdict actor=Codex target=PM status=PASS -->',
+            f'Verdict: PASS | Version: v91 | HEAD: {HEAD}',
+            'FORMAL SECURITY/FUNCTIONAL/QA ACCEPT',
+            f'LLMTOOL-REVIEW-BINDING v1 task={TASK} run={RUN} contract={self.digest} head={HEAD}',
+        ]) + '\n'
+        with patch('llmtool.task_submission_cli.run_task_review_prompt',
+                   side_effect=lambda *_a, **_kw: print(formal_prompt, end='')):
+            rendered = review_dispatch._render_review_prompt(
+                self.store, task_id=TASK, executor_task=EXECUTOR,
+                reviewer_task='reviewer-' + '1' * 20, pr_number=PR,
+                version=91, kind='security',
+            )
+        self.assertIn('type=security_review_verdict', rendered)
+        self.assertIn('SECURITY ACCEPT', rendered)
+        self.assertIn('LLMTOOL-SECURITY-REVIEW-BINDING v1', rendered)
+        self.assertNotIn('type=review_verdict', rendered)
+        self.assertNotIn('FORMAL SECURITY/FUNCTIONAL/QA ACCEPT', rendered)
+
 
 class SecurityReviewRepairTests(unittest.TestCase):
     def setUp(self):
@@ -438,6 +597,7 @@ class SecurityReviewRepairTests(unittest.TestCase):
                 pr_number=PR,
                 version=91,
                 kind='security',
+                github_get=_fake_github_get(),
                 create_d6=lambda **_kw: None,
                 bind_session=lambda **_kw: None,
                 prompt_renderer=lambda *_a: 'security prompt',
