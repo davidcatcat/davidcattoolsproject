@@ -381,6 +381,9 @@ class FastForwardOverlapTests(_Base):
         expected.update(second)
         for path, text in expected.items():
             self.assertEqual(repos.read(repos.canon, path), text, f'{label}: {path}')
+        folder = task_advance._ff_progress_dir(repos.canon)
+        self.assertEqual(os.listdir(folder) if os.path.isdir(folder) else [], [],
+                         f'{label}: no in-progress record is left behind')
 
     def test_both_overlapping_fast_forwards_succeed_at_every_overtaking_step(self):
         for name, early, second in self.VARIANTS:
@@ -418,6 +421,33 @@ class FastForwardOverlapTests(_Base):
         self.assertIsNone(outcome['b'])
         self.assertEqual(result, {'step': 'MERGED', 'codes': [], 'result': {'pr': 17}})
         self.assert_at_origin_main(repos, outcome['m2'], second, 'wiring')
+
+    def test_staged_changes_equal_to_origin_main_still_refuse_dirty(self):
+        """Review #3768 v1 F1: a staged tree is never taken for another writer's update."""
+        for variant in ('no record', 'a record that starts from another commit'):
+            with self.subTest(variant):
+                repos = self.repos()
+                target = repos.publish_c2()
+                repos.git(repos.canon, 'fetch', '-q', 'origin')
+                # The user stages exactly the tree of origin's main; nothing else moves.
+                repos.git(repos.canon, 'read-tree', '-m', '-u', repos.c1, target)
+                if variant != 'no record':
+                    folder = task_advance._ff_progress_dir(repos.canon)
+                    os.makedirs(folder)
+                    repos.write(folder, 'other', f'{repos.c0} {target}\n')
+                staged = repos.status()
+                self.assertNotEqual(staged, '')
+                before = repos.heads()
+                runner, calls = FastForwardAttemptsEndTests.counting(repos)
+                result = {'step': 'MERGED', 'codes': []}
+                task_advance._fast_forward_after_merge(
+                    result, {'common_dir': os.path.join(repos.canon, '.git')}, runner)
+                self.assertEqual(result, {'step': 'MERGED', 'codes': [CODE],
+                                          REASON_KEY: 'DIRTY'})
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(repos.heads(), before)
+                self.assertEqual(repos.heads()['refs/heads/main'], repos.c1)
+                self.assertEqual(repos.status(), staged)
 
     def test_main_already_holding_the_merge_at_a_refusal_is_success(self):
         repos = self.repos()

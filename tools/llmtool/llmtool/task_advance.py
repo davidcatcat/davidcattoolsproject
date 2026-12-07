@@ -8249,31 +8249,112 @@ def _ff_moved(run, root, before, after):
             status_after != status_before)
 
 
+_FF_PROGRESS_DIR = 'llmtool-ff-progress'
+_FF_PROGRESS_MAX_BYTES = 256
+
+
+def _ff_progress_dir(root):
+    return os.path.join(root, '.git', _FF_PROGRESS_DIR)
+
+
+def _ff_progress_begin(root, local, target):
+    """Record that this fast-forward is about to update the tree from local to target.
+
+    One file per writer under .git/llmtool-ff-progress, holding only the two
+    SHAs. It is the evidence another fast-forward needs before it may take a
+    tree that differs from main as this writer's partly completed update
+    (_ff_in_progress_base); a tree without such a record stays DIRTY. Returns
+    the file path, or None when it could not be written (the update still runs;
+    another writer then only refuses DIRTY, which is safe). Never raises.
+    """
+    try:
+        folder = _ff_progress_dir(root)
+        if os.path.islink(folder):
+            return None
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f'{os.getpid()}-{os.urandom(8).hex()}')
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0),
+                     0o600)
+        try:
+            os.write(fd, f'{local} {target}\n'.encode('ascii'))
+        finally:
+            os.close(fd)
+        return path
+    except Exception:
+        return None
+
+
+def _ff_progress_end(path):
+    if path is None:
+        return
+    try:
+        os.unlink(path)
+    except Exception:
+        pass
+
+
+def _ff_progress_targets(root, local):
+    """Targets of recorded in-progress fast-forwards that start from local. Never raises."""
+    found = []
+    try:
+        folder = _ff_progress_dir(root)
+        if os.path.islink(folder) or not os.path.isdir(folder):
+            return found
+        names = sorted(os.listdir(folder))
+    except Exception:
+        return found
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            with open(path, 'rb') as handle:
+                data = handle.read(_FF_PROGRESS_MAX_BYTES + 1)
+        except Exception:
+            continue
+        if len(data) > _FF_PROGRESS_MAX_BYTES:
+            continue
+        try:
+            parts = data.decode('ascii').split()
+        except UnicodeDecodeError:
+            continue
+        if (len(parts) == 2 and parts[0] == local and _HEX40.fullmatch(parts[1]) and
+                parts[1] not in found):
+            found.append(parts[1])
+    return found
+
+
 def _ff_in_progress_base(run, root, local, target, status):
     """The commit whose tree the index and working tree hold, mid fast-forward; else None.
 
     Another fast-forward of this checkout updates the tree first and moves main
     second. Between the two, main is still at local while the index and the
-    working tree hold the tree of a commit on main's first-parent line from
-    local to target. Only that exact state is returned: any untracked file, any
-    working-tree change against the index, or an index that matches no such
-    commit gives None and the caller refuses DIRTY as before.
+    working tree hold the tree of that writer's target. That writer records the
+    pair (local, its target) before its tree update (_ff_progress_begin). Only
+    that exact, recorded state is returned: no record from local, any untracked
+    file, any working-tree change against the index, a recorded target that is
+    not on the way from local to this target, or an index that does not match
+    the recorded target gives None and the caller refuses DIRTY as before. So
+    local changes a user staged, even ones equal to a commit on origin's main,
+    are never taken for another writer's update.
     """
     if local == target:
+        return None
+    candidates = _ff_progress_targets(root, local)
+    if not candidates:
         return None
     for entry in status.split('\0'):
         if entry.startswith('??') or entry.startswith('!!'):
             return None
-    if not _ff_is_ancestor(run, root, local, target):
-        return None
     clean = _ff_git(run, root, ['diff-files', '--quiet'], 'DIRTY', allowed=(0, 1))
     if getattr(clean, 'returncode', None) != 0:
         return None
-    listed = _ff_text(_ff_git(run, root, ['rev-list', '--first-parent', f'{local}..{target}'],
-                              'DIRTY'), 'DIRTY').split()
-    for sha in listed:
-        if not _HEX40.fullmatch(sha):
-            return None
+    for sha in candidates:
+        if sha == local:
+            continue
+        if not (_ff_is_ancestor(run, root, local, sha) and
+                _ff_is_ancestor(run, root, sha, target)):
+            continue
         same = _ff_git(run, root, ['diff-index', '--cached', '--quiet', sha], 'DIRTY',
                        allowed=(0, 1))
         if getattr(same, 'returncode', None) == 0:
@@ -8294,8 +8375,11 @@ def _fast_forward_steps(root, run, seen=None):
     update (refuses, all or nothing, on any local change), then the ref CAS.
 
     A tree another fast-forward already updated, with main not yet moved, is
-    taken as the start of the tree update (_ff_in_progress_base); main still
-    moves only from the verified local SHA. When the ref CAS loses to a writer
+    taken as the start of the tree update only when that writer recorded the
+    update under .git/llmtool-ff-progress (_ff_in_progress_base); staged local
+    changes without such a record refuse DIRTY. Each writer keeps its own
+    record only while its tree and ref update run. Main still moves only from
+    the verified local SHA. When the ref CAS loses to a writer
     that moved main to or past the target, the tree is not undone: it is that
     writer's. seen['merged'] records the first fetched target.
     """
@@ -8350,6 +8434,17 @@ def _fast_forward_steps(root, run, seen=None):
 
     if not _ff_head_on_main(run, root):
         raise _FastForwardRefused('NOT_ON_MAIN')
+    # The record that this writer's tree update from local to target is under
+    # way lives from before the tree update until the ref update is settled.
+    progress = _ff_progress_begin(root, local, target) if base != target else None
+    try:
+        _fast_forward_tree_and_ref(root, run, local, base, target, undo_tree)
+    finally:
+        _ff_progress_end(progress)
+
+
+def _fast_forward_tree_and_ref(root, run, local, base, target, undo_tree):
+    """The tree update then the ref compare-and-swap of _fast_forward_steps."""
     # Tree update between two explicit commits: independent of HEAD. It refuses
     # (changing nothing) when a local or ignored file is in the way.
     if base != target:
