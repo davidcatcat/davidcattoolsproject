@@ -207,6 +207,21 @@ def _require_git_ok(
     return stdout
 
 
+def _normalize_rel_str(rel_path: PathLikeStr) -> str:
+    raw = os.fspath(rel_path)
+    seps = (os.sep, os.altsep) if os.altsep else (os.sep,)
+    prefixes = tuple(f'.{sep}' for sep in seps)
+    while raw.startswith(prefixes):
+        for prefix in prefixes:
+            if raw.startswith(prefix):
+                raw = raw[len(prefix):]
+                break
+    sep_chars = ''.join(seps)
+    if raw not in ('', *seps):
+        raw = raw.rstrip(sep_chars)
+    return raw
+
+
 def _parse_nul_paths(raw: bytes) -> Tuple[str, ...]:
     if not raw:
         return ()
@@ -399,17 +414,64 @@ def create_backup(
         p for p in special_paths if p not in untracked_set
     )
 
+    exclusions_tuple = tuple(exclusions) if exclusions is not None else ()
+    exclusion_set = {_normalize_rel_str(item) for item in exclusions_tuple}
+
+    tracked_index_raw = _require_git_ok(
+        _run_git(
+            git_exe,
+            ['ls-files', '-z'],
+            active_runner,
+            worktree=worktree_real,
+        ),
+        'ls-files tracked',
+    )
+    tracked_head_raw = _require_git_ok(
+        _run_git(
+            git_exe,
+            ['ls-tree', '-r', '--name-only', '-z', 'HEAD'],
+            active_runner,
+            worktree=worktree_real,
+        ),
+        'ls-tree HEAD',
+    )
+    tracked_paths = tuple(dict.fromkeys(
+        _parse_nul_paths(tracked_index_raw) + _parse_nul_paths(tracked_head_raw)
+    ))
+
+    tracked_excluded: list[str] = []
+    tracked_refused: list[backup_scan.PathRefusal] = []
+    for tracked_path in tracked_paths:
+        if backup_scan.is_credential_path(tracked_path):
+            if _normalize_rel_str(tracked_path) in exclusion_set:
+                tracked_excluded.append(tracked_path)
+            else:
+                tracked_refused.append(
+                    backup_scan.PathRefusal(
+                        path=tracked_path,
+                        reason=backup_scan.REASON_CREDENTIAL_PATH,
+                    )
+                )
+
     scan_result = backup_scan.scan_backup_paths(
         worktree_real,
         scan_paths,
-        exclusions=exclusions,
+        exclusions=exclusions_tuple,
     )
-    if not scan_result.ok:
-        detail = ', '.join(f'{r.path} ({r.reason})' for r in scan_result.refused)
-        raise BackupError(
-            scan_result.reason or backup_scan.REASON_STAT_ERROR,
-            detail,
+    all_refused = scan_result.refused + tuple(tracked_refused)
+    if all_refused:
+        distinct_reasons = {r.reason for r in all_refused}
+        top_reason = (
+            next(iter(distinct_reasons))
+            if len(distinct_reasons) == 1
+            else backup_scan.REASON_MULTIPLE_REFUSALS
         )
+        detail = ', '.join(f'{r.path} ({r.reason})' for r in all_refused)
+        raise BackupError(top_reason, detail)
+
+    excluded_files = tuple(dict.fromkeys(
+        scan_result.excluded + tuple(tracked_excluded)
+    ))
 
     diff_bytes = _require_git_ok(
         _run_git(
@@ -435,7 +497,10 @@ def create_backup(
     try:
         bundle_res = _run_git(
             git_exe,
-            ['bundle', 'create', os.fspath(bundle_path), 'HEAD', f'refs/heads/{branch}'],
+            [
+                'bundle', 'create', os.path.abspath(os.fspath(bundle_path)),
+                'HEAD', f'refs/heads/{branch}',
+            ],
             active_runner,
             worktree=worktree_real,
         )
@@ -459,7 +524,7 @@ def create_backup(
     report = (
         f'Backup created for branch {branch} ({head_sha}); '
         f'archived untracked files: {len(scan_result.archivable)}; '
-        f'explicitly excluded paths: {len(scan_result.excluded)}; '
+        f'explicitly excluded paths: {len(excluded_files)}; '
         f'ignored files: {ignored_count} (excluded; not archived).'
     )
 
@@ -473,7 +538,7 @@ def create_backup(
         branch=branch,
         head_sha=head_sha,
         archivable_files=scan_result.archivable,
-        excluded_files=scan_result.excluded,
+        excluded_files=excluded_files,
         ignored_count=ignored_count,
         ignored_excluded=True,
         report=report,
@@ -590,11 +655,12 @@ def restore_backup(
 
     bundle_path = src_dir / BUNDLE_FILENAME
     diff_path = src_dir / DIFF_FILENAME
+    dest_abs = os.path.abspath(os.fspath(dest_dir))
 
     try:
         clone_res = _run_git(
             git_exe,
-            ['clone', os.fspath(bundle_path), os.fspath(dest_dir)],
+            ['clone', os.path.abspath(os.fspath(bundle_path)), dest_abs],
             active_runner,
         )
         _require_git_ok(clone_res, 'clone bundle')
@@ -602,9 +668,9 @@ def restore_backup(
         if diff_path.stat().st_size > 0:
             apply_res = _run_git(
                 git_exe,
-                ['apply', '--binary', os.fspath(diff_path)],
+                ['apply', '--binary', os.path.abspath(os.fspath(diff_path))],
                 active_runner,
-                worktree=os.fspath(dest_dir),
+                worktree=dest_abs,
             )
             _require_git_ok(apply_res, 'apply diff')
 

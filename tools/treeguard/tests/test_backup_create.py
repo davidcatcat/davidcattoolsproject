@@ -249,6 +249,68 @@ class BackupCreateTests(unittest.TestCase):
             self.assertNotIn('HOME', env)
             self.assertEqual(timeout, backup_create.GIT_TIMEOUT_SECONDS)
 
+    def test_tracked_credential_path_without_exclusion_refuses_and_leaves_no_partial_dir(self) -> None:
+        (self.repo / '.env').write_text('', encoding='utf-8')
+        self._git(self.repo, 'add', '.env')
+        self._git(self.repo, 'commit', '-m', 'Add tracked dotenv')
+
+        with self.assertRaises(backup_create.BackupError) as caught:
+            backup_create.create_backup(self.repo, self.backup_dir)
+
+        self.assertEqual(caught.exception.reason, backup_scan.REASON_CREDENTIAL_PATH)
+        self.assertFalse(self.backup_dir.exists())
+
+    def test_modified_tracked_credential_path_without_exclusion_refuses(self) -> None:
+        (self.repo / 'cert.pem').write_text('', encoding='utf-8')
+        self._git(self.repo, 'add', 'cert.pem')
+        self._git(self.repo, 'commit', '-m', 'Add tracked pem')
+        (self.repo / 'cert.pem').write_text('updated\n', encoding='utf-8')
+
+        with self.assertRaises(backup_create.BackupError) as caught:
+            backup_create.create_backup(self.repo, self.backup_dir)
+
+        self.assertEqual(caught.exception.reason, backup_scan.REASON_CREDENTIAL_PATH)
+        self.assertFalse(self.backup_dir.exists())
+
+    def test_tracked_credential_path_with_explicit_exclusion_succeeds(self) -> None:
+        (self.repo / '.env').write_text('', encoding='utf-8')
+        self._git(self.repo, 'add', '.env')
+        self._git(self.repo, 'commit', '-m', 'Add tracked dotenv')
+
+        result = backup_create.create_backup(
+            self.repo, self.backup_dir, exclusions=['.env'],
+        )
+        self.assertIn('.env', result.excluded_files)
+        self.assertTrue(result.bundle_path.is_file())
+
+    def test_relative_backup_and_restore_destinations_succeed(self) -> None:
+        (self.repo / 'tracked.txt').write_text('relative change\n', encoding='utf-8')
+        (self.repo / 'extra.txt').write_text('relative extra\n', encoding='utf-8')
+
+        caller_dir = self.tmp_path / 'caller_cwd'
+        caller_dir.mkdir()
+        old_cwd = os.getcwd()
+        os.chdir(caller_dir)
+        self.addCleanup(os.chdir, old_cwd)
+
+        rel_backup = Path('rel_backup')
+        rel_restore = Path('rel_restore')
+
+        backup = backup_create.create_backup(self.repo, rel_backup)
+        self.assertTrue((caller_dir / rel_backup / backup_create.BUNDLE_FILENAME).is_file())
+        self.assertTrue((caller_dir / rel_backup / backup_create.MANIFEST_FILENAME).is_file())
+
+        restored = backup_create.restore_backup(rel_backup, rel_restore)
+        self.assertEqual(restored.head_sha, backup.head_sha)
+        self.assertEqual(
+            (caller_dir / rel_restore / 'tracked.txt').read_text(encoding='utf-8'),
+            'relative change\n',
+        )
+        self.assertEqual(
+            (caller_dir / rel_restore / 'extra.txt').read_text(encoding='utf-8'),
+            'relative extra\n',
+        )
+
     def test_default_git_runner_disables_shell_and_stdin(self) -> None:
         fake_completed = subprocess.CompletedProcess(
             args=['/usr/bin/git'], returncode=0, stdout=b'', stderr=b'',
