@@ -231,6 +231,8 @@ def inspect(args, store, task, registration, snapshot, profile, read_paths, writ
             _refuse('DIRECT_REASSIGN_ASSIGNMENT_MISMATCH')
         if state in _FAILED_REPAIR_STATES:
             _refuse('DIRECT_REASSIGN_STATE_REFUSED')
+    elif pm_reason is None:
+        _refuse('DIRECT_REASSIGN_REASON_INVALID')
     return Reassignment(task, registration, successor, snapshot, assignment, packet,
                         pm_reason=pm_reason)
 

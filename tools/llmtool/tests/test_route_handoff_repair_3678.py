@@ -14,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import llmtool.direct_reassignment as dr
 from llmtool.errors import LLMToolError
+import llmtool.lineage_counts as lineage_counts
+import llmtool.opencode_direct_developer as opencode_direct_developer
 import llmtool.review_dispatch as review_dispatch
 import llmtool.reviewer_families as reviewer_families
 import llmtool.start_failure as start_failure
@@ -159,6 +161,22 @@ class MemoryStore:
                 item['state'] = 'DISPATCHED'
         return json.loads(json.dumps(rec))
 
+    def prepare_direct_dispatch(self, task_id, *, expected_developer, developer):
+        updated = dict(developer, dispatch_boundary='PREPARED')
+        return self.compare_and_update(
+            task_id, expected={'developer': expected_developer}, developer=updated)
+
+    def authorize_direct_spawn(self, task_id, *, expected_developer):
+        updated = dict(expected_developer, dispatch_boundary='STARTING')
+        return self.compare_and_update(
+            task_id, expected={'developer': expected_developer}, developer=updated)
+
+    def record_agy_launch(self, task_id, *, assignment_id, pid, start_time, pgid):
+        return self.get(task_id)
+
+    def record_opencode_launch(self, task_id, *, assignment_id, pid, start_time, pgid):
+        return self.get(task_id)
+
 
 def _review_packet():
     return {
@@ -246,7 +264,7 @@ def _make_tasks(*, source_profile='claude', source_state='BLOCKED', source_execu
             'packet_sha256': packet_sha,
             'claimed_at': '2026-12-07T11:00:00Z',
         }],
-        'high_debug': [],
+        'high_debug': [{'task_id': 'debug-3678', 'state': 'RCA_CONFIRMED', 'head_sha': SOURCE_SHA}],
     }
     repair_dev = {
         'assignment_id': OLD_ASSIGNMENT,
@@ -334,6 +352,13 @@ class RouteHandoffRepair3678Tests(unittest.TestCase):
                     root_profile=old_prof,
                     root_model='claude-opus-4-6' if old_prof == 'claude' else 'gw',
                 )
+                root_before = store.get(ROOT_ID)
+                counts_before = lineage_counts.lineage_counts(
+                    store, root_before, base_family='pr-42', include_successors=True)
+                self.assertEqual(counts_before['review_repairs'], 1)
+                self.assertEqual(counts_before['review_heads'], {SOURCE_SHA: 'FAIL'})
+                self.assertEqual(len(root_before['high_debug']), 1)
+
                 args = _make_args(provider=new_prof, reassign_reason=f'{old_prof} unavailable')
                 task = store.get(REPAIR_ID)
                 plan = dr.inspect(args, store, task, reg, StubSnapshot(), new_prof, READ_PATHS, WRITE_PATHS)
@@ -365,9 +390,68 @@ class RouteHandoffRepair3678Tests(unittest.TestCase):
                 self.assertEqual(handoff['new_profile'], new_prof)
                 self.assertEqual(handoff['reason'], 'FAILED_CONFIRMED')
                 self.assertEqual(handoff['pm_reason'], f'{old_prof} unavailable')
-                # Same Task ID, lineage and repair claim preserved.
-                self.assertEqual(saved['task_id'], REPAIR_ID)
-                self.assertEqual(len(store.get(ROOT_ID)['review_repair_claims']), 1)
+
+                # Successor run completes and produces a new head on the same PR.
+                native_sid = 'agy-conv-3678' if new_prof == 'agy' else 'ses_3678'
+                exec_status = 'DONE' if new_prof == 'agy' else 'SUCCEEDED'
+                responded_dev = dict(saved['developer'],
+                                     state='DEVELOPER_RESPONDED',
+                                     dispatch_boundary='STARTING',
+                                     model='gemini-3-pro' if new_prof == 'agy' else 'opencode-go/model',
+                                     artifact='diff --git a/x b/x\n',
+                                     artifact_sha256=hashlib.sha256(b'diff --git a/x b/x\n').hexdigest(),
+                                     execution={
+                                         'status': exec_status,
+                                         'process_exit_code': 0,
+                                         'cleanup_status': 'CONFIRMED',
+                                         'native_session_id': native_sid,
+                                     })
+                responded_comp = dict(saved['completion'], evidence=dict(
+                    saved['completion']['evidence'],
+                    executor_native_session_id=native_sid,
+                    executor_native_session='VERIFIED',
+                    result_head=NEW_HEAD_SHA,
+                ))
+                binding = worker_dispatch._assignment_audit_binding(saved, responded_dev)
+                dispatch_entry = {
+                    'attempt_id': 'd' * 32,
+                    'worker_key': worker_dispatch.worker_key_for(new_prof),
+                    'action': 'DISPATCH',
+                    'decision': 'ALLOWED',
+                    'reason_code': 'OWNER_POLICY_ALLOWED',
+                    'policy_sha256': '0' * 64,
+                    'at': '2026-12-07T12:05:00Z',
+                    **binding,
+                }
+                store.compare_and_update(
+                    REPAIR_ID,
+                    developer=responded_dev,
+                    completion=responded_comp,
+                    dispatch_audit=[*saved['dispatch_audit'], dispatch_entry],
+                )
+                successor_reg = replace(plan.successor, native_session_id=native_sid)
+                with mock.patch.object(task_completion, 'read_d6_registration', return_value=successor_reg):
+                    dr.reconcile_claim(store, REPAIR_ID, OLD_ASSIGNMENT)
+
+                repair_after = store.get(REPAIR_ID)
+                root_after = store.get(ROOT_ID)
+                counts_after = lineage_counts.lineage_counts(
+                    store, root_after, base_family='pr-42', include_successors=True)
+                # Same Task ID, lineage, same PR, new result head, and every count preserved.
+                self.assertEqual(repair_after['task_id'], REPAIR_ID)
+                self.assertIsNone(repair_after.get('continues'))
+                self.assertEqual(repair_after['completion']['evidence']['result_head'], NEW_HEAD_SHA)
+                self.assertEqual(len(root_after['review_repair_claims']), 1)
+                self.assertEqual(root_after['review_repair_claims'][0]['pr'], 42)
+                self.assertEqual(root_after['review_repair_claims'][0]['repair_task_id'], REPAIR_ID)
+                self.assertEqual(root_after['review_repair_claims'][0]['state'], 'DISPATCHED')
+                self.assertEqual(counts_after, counts_before)
+                self.assertEqual(len(root_after['high_debug']), len(root_before['high_debug']))
+                with mock.patch.object(task_completion, 'read_d6_registration', return_value=successor_reg):
+                    admitted = dr.effective_writer_admission(
+                        store, root_after, root_after['completion']['evidence'], D6_TASK)
+                self.assertEqual(admitted['executor_identity'], dr.AGENTS[new_prof])
+                self.assertEqual(admitted['executor_native_session_id'], native_sid)
 
     def test_ci_repair_admitted_for_handoff(self):
         store, reg, packet = _make_tasks(
@@ -565,6 +649,158 @@ class RouteHandoffRepair3678Tests(unittest.TestCase):
                     dr.inspect(args, store, store.get(REPAIR_ID), reg, StubSnapshot(), target, READ_PATHS, WRITE_PATHS)
                 self.assertIn('DIRECT_REASSIGN_ASSIGNMENT_MISMATCH', str(ctx2.exception))
                 self.assertEqual(store.get(REPAIR_ID), before)
+
+    def test_repair_handoff_requires_nonempty_pm_reason(self):
+        for bad_reason in (None, '', '   '):
+            with self.subTest(reassign_reason=bad_reason):
+                store, reg, _ = _make_tasks(source_profile='claude', source_state='BLOCKED')
+                before = store.get(REPAIR_ID)
+                args = _make_args(provider='agy', reassign_reason=bad_reason)
+                with self.assertRaises(LLMToolError) as ctx:
+                    dr.inspect(args, store, store.get(REPAIR_ID), reg, StubSnapshot(), 'agy', READ_PATHS, WRITE_PATHS)
+                self.assertIn('DIRECT_REASSIGN_REASON_INVALID', str(ctx.exception))
+                self.assertEqual(store.get(REPAIR_ID), before)
+
+    def test_successor_uses_own_session_handling_and_timeout(self):
+        # Old writer has timeout_seconds=900, session_ref='sess-root-ref', native_session_id='sess-root-1'.
+        # AGY successor resolves timeout 1800 and binds its own AGY session; OpenCode resolves 2400 and binds ses_*.
+        route_timeouts = {'agy': 1800, 'opencode': 2400}
+
+        # 1. AGY successor
+        store, reg, _ = _make_tasks(source_profile='claude', source_state='BLOCKED')
+        args = _make_args(provider='agy', reassign_reason='claude quota out')
+        allowed_agy = worker_dispatch.PolicyDecision('agy', True, 'OWNER_POLICY_ALLOWED', '0' * 64)
+        captured_agy = {}
+
+        def fake_agy_runner(_route, request, *, on_launch, **_kwargs):
+            captured_agy['timeout'] = request['timeout']
+            on_launch()
+            return Namespace(
+                model='gemini-3-pro', session_id='agy-conv-3678', exit_code=0,
+                stdout_sha256='0' * 64, elapsed_ms=10, cleanup_status='CONFIRMED',
+                usage=None, summary='fixed', stderr_excerpt=None, provider_evidence=None,
+            )
+
+        bind_calls = []
+
+        def fake_bind_executor(task_id, *, expected_common_dir=None, root=None):
+            bind_calls.append(task_id)
+            if len(bind_calls) == 1:
+                return (reg, StubSnapshot())
+            rec = store.get(REPAIR_ID)
+            handoff = rec['developer']['direct_handoffs'][-1]
+            succ = replace(reg, trusted_agent_id='agy-developer',
+                           session_ref='handoff-' + handoff['new_assignment'],
+                           native_session_id=None)
+            return (succ, StubSnapshot())
+
+        def fake_read_d6(task_id, common_dir, **_kwargs):
+            rec = store.get(REPAIR_ID)
+            handoff = rec['developer']['direct_handoffs'][-1]
+            succ = replace(reg, trusted_agent_id='agy-developer',
+                           session_ref='handoff-' + handoff['new_assignment'],
+                           native_session_id=None)
+            if fake_bind_native.called:
+                return replace(succ, native_session_id='agy-conv-3678')
+            return succ
+
+        fake_bind_native = mock.Mock(return_value='BOUND')
+        with mock.patch.object(cli, 'resolve_route_timeout', side_effect=lambda r, _t: route_timeouts[r]), \
+             mock.patch.object(cli, '_delegate_d6_binding', return_value=(reg, StubSnapshot())), \
+             mock.patch.object(worker_dispatch, 'evaluate', return_value=allowed_agy), \
+             mock.patch.object(cli, '_validate_delegate_workflow_grants'), \
+             mock.patch.object(cli, 'load_route_config', return_value={'routes': {'agy': {'executable': 'agy', 'default_model': 'gemini-3-pro', 'default_effort': 'medium', 'max_prompt_bytes': 65536, 'max_diff_bytes': 1048576, 'denied_dirs': []}}}), \
+             mock.patch.object(cli, '_agy_developer_profile', return_value=('gemini-3-pro', 'medium')), \
+             mock.patch.object(cli.shutil, 'which', return_value='/usr/bin/agy'), \
+             mock.patch.object(cli, 'resolve_route_max_prompt_bytes', return_value=65536), \
+             mock.patch.object(cli, 'resolve_route_max_diff_bytes', return_value=1048576), \
+             mock.patch.object(cli, '_developer_card_prefix', return_value=('', '0' * 64)), \
+             mock.patch.object(dr, '_install_successor'), \
+             mock.patch.object(task_completion, 'bind_executor_task', side_effect=fake_bind_executor), \
+             mock.patch.object(task_completion, 'read_d6_registration', side_effect=fake_read_d6), \
+             mock.patch.object(task_completion, 'collect_git_snapshot', return_value=StubSnapshot()), \
+             mock.patch.object(task_completion, '_worktree_diff', return_value=(['tools/llmtool/llmtool/direct_reassignment.py'], b'diff --git a/x b/x\n')), \
+             mock.patch.object(cli, '_record_skill_delivery'), \
+             mock.patch.object(cli, '_bind_codex_native_session', fake_bind_native), \
+             mock.patch.object(cli, 'run_task_direct_result_event', return_value=0):
+            rc = cli.run_task_agy_delegate(args, store=store, route_runner=fake_agy_runner)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured_agy['timeout'], 1800)
+        saved_agy = store.get(REPAIR_ID)
+        self.assertEqual(saved_agy['developer']['timeout_seconds'], 1800)
+        self.assertEqual(saved_agy['developer']['execution']['native_session_id'], 'agy-conv-3678')
+        self.assertEqual(saved_agy['completion']['evidence']['executor_native_session_id'], 'agy-conv-3678')
+        self.assertTrue(saved_agy['completion']['evidence']['executor_session_ref'].startswith('handoff-'))
+        self.assertNotEqual(saved_agy['completion']['evidence']['executor_session_ref'], 'sess-root-ref')
+
+        # 2. OpenCode successor
+        store2, reg2, _ = _make_tasks(source_profile='claude', source_state='BLOCKED')
+        args2 = _make_args(provider='opencode', reassign_reason='claude quota out')
+        allowed_oc = worker_dispatch.PolicyDecision('opencode-developer', True, 'OWNER_POLICY_ALLOWED', '0' * 64)
+        captured_oc = {}
+
+        def fake_opencode_run(**kwargs):
+            captured_oc['timeout_seconds'] = kwargs['timeout_seconds']
+            kwargs['spawn_authorization']()
+            return Namespace(
+                session_id='ses_3678', exit_code=0, stdout_sha256='0' * 64,
+                elapsed_ms=10, cleanup_status='CONFIRMED', usage=None,
+                source_bytes=128, source_file_count=1, source_manifest_sha256='1' * 64,
+                text='fixed', stderr_excerpt=None,
+            )
+
+        bind_calls2 = []
+
+        def fake_bind_executor2(task_id, *, expected_common_dir=None, root=None):
+            bind_calls2.append(task_id)
+            if len(bind_calls2) == 1:
+                return (reg2, StubSnapshot())
+            rec = store2.get(REPAIR_ID)
+            handoff = rec['developer']['direct_handoffs'][-1]
+            succ = replace(reg2, trusted_agent_id='opencode-developer',
+                           session_ref='handoff-' + handoff['new_assignment'],
+                           native_session_id=None)
+            return (succ, StubSnapshot())
+
+        def fake_read_d6_oc(task_id, common_dir, **_kwargs):
+            rec = store2.get(REPAIR_ID)
+            handoff = rec['developer']['direct_handoffs'][-1]
+            succ = replace(reg2, trusted_agent_id='opencode-developer',
+                           session_ref='handoff-' + handoff['new_assignment'],
+                           native_session_id=None)
+            return replace(succ, native_session_id='ses_3678')
+
+        with mock.patch.object(cli, 'resolve_route_timeout', side_effect=lambda r, _t: route_timeouts[r]), \
+             mock.patch.object(cli, '_delegate_d6_binding', return_value=(reg2, StubSnapshot())), \
+             mock.patch.object(cli, '_validate_delegate_workflow_grants'), \
+             mock.patch.object(cli, '_opencode_developer_profile', return_value=('opencode-go/model', 10)), \
+             mock.patch.object(cli.shutil, 'which', return_value='/usr/bin/opencode'), \
+             mock.patch.object(worker_dispatch, 'evaluate', return_value=allowed_oc), \
+             mock.patch.object(cli, '_developer_card_prefix', return_value=('', '0' * 64)), \
+             mock.patch.object(dr, '_install_successor'), \
+             mock.patch.object(task_completion, 'bind_executor_task', side_effect=fake_bind_executor2), \
+             mock.patch.object(cli, '_bootstrap_registered_d6'), \
+             mock.patch.object(cli, '_refresh_d6_binding_after_bootstrap', side_effect=lambda r, *_a, **_kw: r), \
+             mock.patch.object(opencode_direct_developer, 'run', side_effect=fake_opencode_run), \
+             mock.patch.object(cli, '_record_skill_delivery'), \
+             mock.patch.object(task_completion, 'collect_git_snapshot', return_value=StubSnapshot()), \
+             mock.patch.object(task_completion, '_worktree_diff', return_value=(['tools/llmtool/llmtool/direct_reassignment.py'], b'diff --git a/x b/x\n')), \
+             mock.patch.object(cli, '_developer_output_rejection', return_value=None), \
+             mock.patch.object(cli, '_revision_sources', return_value={}), \
+             mock.patch.object(cli, '_bind_codex_native_session', return_value='BOUND'), \
+             mock.patch.object(task_completion, 'read_d6_registration', side_effect=fake_read_d6_oc), \
+             mock.patch.object(cli, 'run_task_direct_result_event', return_value=0):
+            rc2 = cli.run_task_opencode_delegate(args2, store=store2)
+
+        self.assertEqual(rc2, 0)
+        self.assertEqual(captured_oc['timeout_seconds'], 2400)
+        saved_oc = store2.get(REPAIR_ID)
+        self.assertEqual(saved_oc['developer']['timeout_seconds'], 2400)
+        self.assertEqual(saved_oc['developer']['execution']['native_session_id'], 'ses_3678')
+        self.assertEqual(saved_oc['completion']['evidence']['executor_native_session_id'], 'ses_3678')
+        self.assertTrue(saved_oc['completion']['evidence']['executor_session_ref'].startswith('handoff-'))
+        self.assertNotEqual(saved_oc['completion']['evidence']['executor_session_ref'], 'sess-root-ref')
 
 
 if __name__ == '__main__':
