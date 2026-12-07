@@ -219,6 +219,66 @@ class WrongTypeInputTest(unittest.TestCase):
                 ps.check_support(value, value, value),
                 [ps.REASON_INVALID_INPUT])
 
+    def test_str_subclass_with_raising_strip_is_handled(self):
+        # A str subclass passes an isinstance(str) check but may
+        # override strip/lower to raise; check_support must not invoke
+        # those methods and must not raise.  'linux' with local types
+        # is supported, so the coercion of the OS name to a plain
+        # string must preserve the value: the result is the empty
+        # list (not a reason, and no exception).
+        class EvilOS(str):
+            def strip(self):
+                raise RuntimeError('strip')
+            def lower(self):
+                raise RuntimeError('lower')
+        self.assertEqual(
+            ps.check_support(EvilOS('linux'), 'ext4', 'ext4'), [])
+        # Same value, not supported: the fixed OS reason, not a raise.
+        self.assertEqual(
+            ps.check_support(EvilOS('android'), 'ext4', 'ext4'),
+            [ps.REASON_UNSUPPORTED_OS])
+
+    def test_str_subclass_with_raising_strip_on_filesystem(self):
+        # The filesystem inputs go through the same coercion: the
+        # underlying value still selects the fixed network reason.
+        class EvilFS(str):
+            def strip(self):
+                raise RuntimeError('strip')
+            def lower(self):
+                raise RuntimeError('lower')
+        self.assertEqual(
+            ps.check_support('Linux', EvilFS('nfs'), EvilFS('ext4')),
+            [ps.REASON_NETWORK_FILESYSTEM + ' (repository)'])
+        self.assertEqual(
+            ps.check_support('Linux', EvilFS('ext4'), EvilFS('nfs')),
+            [ps.REASON_NETWORK_FILESYSTEM + ' (worktree)'])
+
+    def test_str_subclass_with_raising_str_is_invalid_input(self):
+        # A str subclass whose coercion (str(value)) raises cannot be
+        # coerced to a plain string; the fixed invalid-input reason is
+        # returned instead of a raise.
+        class EvilCoerce(str):
+            def __str__(self):
+                raise RuntimeError('str')
+        v = EvilCoerce('x')
+        with self.subTest():
+            self.assertEqual(
+                ps.check_support(v, 'ext4', 'ext4'),
+                [ps.REASON_INVALID_INPUT])
+            self.assertEqual(
+                ps.check_support('Linux', v, 'ext4'),
+                [ps.REASON_INVALID_INPUT])
+            self.assertEqual(
+                ps.check_support('Linux', 'ext4', v),
+                [ps.REASON_INVALID_INPUT])
+
+    def test_str_subclass_with_raising_methods_never_embeds_input(self):
+        class EvilFS(str):
+            def strip(self):
+                raise RuntimeError('strip')
+        for reason in ps.check_support('Linux', EvilFS('nfs'), 'ext4'):
+            self.assertNotIn('nfs', reason.lower())
+
 
 class ReasonContentTest(unittest.TestCase):
     """No reason contains an input value."""

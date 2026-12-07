@@ -21,7 +21,12 @@ Inputs (plain facts, passed by the caller)::
 Behaviour.  The module is pure: it performs no file, process, network or
 environment access, never raises, and imports nothing from the other
 TreeGuard modules.  It never places an input value into a reason; every
-reason is a fixed literal.  ``check_support(...)`` returns the list of
+reason is a fixed literal.  A string input is coerced to a plain built-in
+string before comparison, and no method that a ``str`` subclass could
+override (``strip``, ``lower``, ...) is ever invoked on it; an input that
+is not a string or cannot be coerced this way (including a ``str``
+subclass whose coercion raises) produces the fixed ``invalid-input``
+reason.  ``check_support(...)`` returns the list of
 every refusal reason in a fixed order (operating system first, then the
 repository filesystem, then the worktree filesystem).  An empty list
 means supported.
@@ -192,6 +197,25 @@ def _is_string(value):
     return isinstance(value, str) and not isinstance(value, bool)
 
 
+def _to_plain_str(value):
+    """Return a plain built-in ``str`` for ``value`` or ``None``.
+
+    A ``str`` subclass may override methods such as ``strip`` or
+    ``lower`` to raise; ``check_support`` must not invoke any method
+    that a subclass could override.  Coercing with ``str(value)`` calls
+    only the value itself (never a method on it) and yields a plain
+    built-in string, whose ``strip`` and ``lower`` are the safe
+    built-in implementations.  ``None`` is returned when coercion is
+    impossible (the value is not a string, or ``str(value)`` raises).
+    """
+    if not _is_string(value):
+        return None
+    try:
+        return str(value)
+    except Exception:
+        return None
+
+
 def _reason_code(code, location):
     """Return the reason string for ``code`` applied to ``location``."""
     if location is None:
@@ -226,22 +250,25 @@ def check_support(os_name, repository_filesystem, worktree_filesystem):
     """
     reasons = []
 
-    # Wrong-type input: return a single fixed reason and do not inspect
-    # the other (possibly also wrong) values.
-    if not (_is_string(os_name)
-            and _is_string(repository_filesystem)
-            and _is_string(worktree_filesystem)):
+    # Coerce each string input to a plain built-in string without
+    # invoking any method a str subclass could override.  If any input
+    # is not a string, or coercion fails, return the single fixed
+    # invalid-input reason and never raise.
+    plain_os = _to_plain_str(os_name)
+    plain_repo = _to_plain_str(repository_filesystem)
+    plain_work = _to_plain_str(worktree_filesystem)
+    if plain_os is None or plain_repo is None or plain_work is None:
         return [REASON_INVALID_INPUT]
 
-    lowered_os = os_name.strip().lower()
+    lowered_os = plain_os.strip().lower()
     if lowered_os not in _SUPPORTED_OS_NAMES:
         reasons.append(REASON_UNSUPPORTED_OS)
 
-    repo_code = _fs_reason_for(repository_filesystem)
+    repo_code = _fs_reason_for(plain_repo)
     if repo_code is not None:
         reasons.append(_reason_code(repo_code, _LOCATION_REPOSITORY))
 
-    work_code = _fs_reason_for(worktree_filesystem)
+    work_code = _fs_reason_for(plain_work)
     if work_code is not None:
         reasons.append(_reason_code(work_code, _LOCATION_WORKTREE))
 
