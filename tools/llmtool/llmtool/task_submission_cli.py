@@ -6182,8 +6182,12 @@ _SNAPSHOT_CAUSE_MAX = 64
 # 64 - len('__') - len('__H') - _SNAPSHOT_CAUSE_DIGEST_CHARS.
 _SNAPSHOT_CAUSE_DIGEST_CHARS = 8
 _SNAPSHOT_CAUSE_SHORT_ROOM = (_SNAPSHOT_CAUSE_MAX - 2 - 3 - _SNAPSHOT_CAUSE_DIGEST_CHARS)
-# An exit status longer than this can never fit; it is left out unread.
-_SNAPSHOT_EXIT_STATUS_BOUND = 10 ** 18
+# The shortest STEP__INNER the closed forms allow is 'A__0' (4 characters),
+# so a status part ('__X' + digits) has at most 64 - 4 - 3 = 57 digits. A
+# status with more digits can never fit and is left out without converting it
+# to text; every status below the bound is encoded and kept whenever the
+# length rule below lets it fit (#3347 review F2).
+_SNAPSHOT_EXIT_STATUS_BOUND = 10 ** (_SNAPSHOT_CAUSE_MAX - len('A__0') - len('__X'))
 
 
 def _snapshot_failure_cause(exc):
@@ -7566,6 +7570,38 @@ def _env_bootstrap_redispatch_scope_matches(
 
 
 @_serialize_direct_dispatch
+def _persist_opencode_adapter_failure(store, task_id, developer, exc, *, model,
+                                      expected_developer):
+    """The OpenCode delegate's failure writer for any other adapter failure.
+
+    This covers a route refusal (RouteError) that reaches the adapter. #3347:
+    moved unchanged out of run_task_opencode_delegate, which calls only this,
+    so the writer itself can be tested with a real refusal. It updates
+    ``developer`` in place, writes it with one compare-and-update and returns
+    the saved Task.
+    """
+    developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
+        provider_type='opencode-cli', model=model,
+        max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
+        error_code='OPENCODE_ADAPTER_UNKNOWN',
+        execution={
+            'status': 'UNKNOWN', 'native_session_id': None,
+            'process_exit_code': None, 'stdout_sha256': None,
+            'elapsed_ms': None, 'cleanup_status': 'UNKNOWN',
+            'usage_source': 'UNKNOWN',
+            'source_bytes': None, 'source_file_count': None,
+            'source_manifest_sha256': None,
+        })
+    # #3347: a route refusal (RouteError) with fixed snapshot facts that
+    # reaches the adapter keeps them; any other failure is unchanged.
+    _attach_snapshot_failure_cause(developer, exc)
+    try:
+        return store.compare_and_update(
+            task_id, expected={'developer': expected_developer}, developer=developer)
+    except Exception:
+        raise LLMToolError('OpenCode outcome is ambiguous and could not be persisted') from None
+
+
 def run_task_opencode_delegate(args, *, store, d6_binding=None):
     """Claim one PM-bound OpenCode run and capture its real scoped workspace diff.
 
@@ -7875,27 +7911,9 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         _print_without_masking_interrupt(saved)
         raise
     except Exception as exc:
-        developer.update(state='DEVELOPER_OUTCOME_UNKNOWN',
-            provider_type='opencode-cli', model=model,
-            max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
-            error_code='OPENCODE_ADAPTER_UNKNOWN',
-            execution={
-                'status': 'UNKNOWN', 'native_session_id': None,
-                'process_exit_code': None, 'stdout_sha256': None,
-                'elapsed_ms': None, 'cleanup_status': 'UNKNOWN',
-                'usage_source': 'UNKNOWN',
-                'source_bytes': None, 'source_file_count': None,
-                'source_manifest_sha256': None,
-            })
-        # #3347: a route refusal (RouteError) with fixed snapshot facts that
-        # reaches the adapter keeps them; any other failure is unchanged.
-        _attach_snapshot_failure_cause(developer, exc)
-        try:
-            saved = store.compare_and_update(
-                task['task_id'], expected={'developer': expected_developer},
-                developer=developer)
-        except Exception:
-            raise LLMToolError('OpenCode outcome is ambiguous and could not be persisted') from None
+        saved = _persist_opencode_adapter_failure(
+            store, task['task_id'], developer, exc, model=model,
+            expected_developer=expected_developer)
         _print(_task_view(saved))
         return 1
 
@@ -8172,6 +8190,41 @@ def _optional_agy_owner_ref(args):
 
 
 @_serialize_direct_dispatch
+def _persist_agy_route_refusal(store, task_id, developer, exc, *, model, result,
+                               owner_gate_denied, expected_developer):
+    """The AGY delegate's failure writer for a route refusal (RouteError).
+
+    #3347: moved unchanged out of run_task_agy_delegate, which calls only
+    this, so the writer itself can be tested with a real refusal. It updates
+    ``developer`` in place and writes it with one compare-and-update.
+    """
+    error_code = ('AGY_DISPATCH_DENIED' if owner_gate_denied else exc.code)
+    developer.update(state='BLOCKED', provider_type='agy-cli', model=model,
+                     error_code=error_code, artifact=None, artifact_sha256=None)
+    if result is not None:
+        _record_provider_model(developer, getattr(result, 'model', None))
+    # #2503: AGY's stderr (soft-deny notices, quota or auth errors) for the PM.
+    _attach_stderr_excerpt(developer, getattr(exc, 'stderr_excerpt', None) or
+                           getattr(result, 'stderr_excerpt', None))
+    if owner_gate_denied:
+        developer['blocked_reason'] = 'OWNER_DISPATCH_DENIED'
+    elif exc.blocked_reason is not None:
+        developer['blocked_reason'] = exc.blocked_reason
+    if exc.progress is not None:
+        developer['progress'] = exc.progress
+    if not (owner_gate_denied or developer.get('execution') is not None):
+        execution = _route_failure_execution(
+            exc, _condition_execution(getattr(exc, 'provider_evidence', None),
+                                      'agy', 'BLOCKED'))
+        if execution is not None:
+            developer['execution'] = execution
+    _attach_partial_work(developer, exc, error_code)
+    # #3347: the refusal's fixed snapshot facts, when it carries them.
+    _attach_snapshot_failure_cause(developer, exc)
+    store.compare_and_update(task_id, expected={'developer': expected_developer},
+                             developer=developer)
+
+
 def run_task_agy_delegate(args, *, store, route_runner=None,
                           expected_failed_developer=None, d6_unchanged=None):
     """Run the provider-neutral AGY adapter against its registered D6 task.
@@ -8514,31 +8567,9 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                     evidence['executor_native_session_id'] = registration.native_session_id
                     evidence['executor_native_session'] = 'VERIFIED'
     except RouteError as exc:
-        error_code = ('AGY_DISPATCH_DENIED' if owner_gate_denied else exc.code)
-        developer.update(state='BLOCKED', provider_type='agy-cli', model=model,
-                         error_code=error_code, artifact=None, artifact_sha256=None)
-        if result is not None:
-            _record_provider_model(developer, getattr(result, 'model', None))
-        # #2503: AGY's stderr (soft-deny notices, quota or auth errors) for the PM.
-        _attach_stderr_excerpt(developer, getattr(exc, 'stderr_excerpt', None) or
-                               getattr(result, 'stderr_excerpt', None))
-        if owner_gate_denied:
-            developer['blocked_reason'] = 'OWNER_DISPATCH_DENIED'
-        elif exc.blocked_reason is not None:
-            developer['blocked_reason'] = exc.blocked_reason
-        if exc.progress is not None:
-            developer['progress'] = exc.progress
-        if not (owner_gate_denied or developer.get('execution') is not None):
-            execution = _route_failure_execution(
-                exc, _condition_execution(getattr(exc, 'provider_evidence', None),
-                                          'agy', 'BLOCKED'))
-            if execution is not None:
-                developer['execution'] = execution
-        _attach_partial_work(developer, exc, error_code)
-        # #3347: the refusal's fixed snapshot facts, when it carries them.
-        _attach_snapshot_failure_cause(developer, exc)
-        store.compare_and_update(task['task_id'], expected={'developer': expected_developer},
-                                 developer=developer)
+        _persist_agy_route_refusal(store, task['task_id'], developer, exc, model=model,
+                                   result=result, owner_gate_denied=owner_gate_denied,
+                                   expected_developer=expected_developer)
         _print(_task_view(store.get(task['task_id'])))
         return 1
     except Exception:
@@ -9042,6 +9073,61 @@ def _claude_committed_carry(task, store, registration, snapshot, developer, comp
         return None
 
 
+def _persist_claude_route_refusal(store, task_id, developer, exc, *, model, result, route,
+                                  prompt, prompt_packet, owner_gate_denied):
+    """The Claude delegate's failure writer for a route refusal (RouteError).
+
+    #3347: moved unchanged out of run_task_claude_delegate, which calls only
+    this, so the writer itself can be tested with a real refusal. It updates
+    ``developer`` in place and writes it with one store update.
+    """
+    error_code = ('CLAUDE_DISPATCH_DENIED' if owner_gate_denied else exc.code)
+    developer.update(state='BLOCKED', provider_type='claude-cli', model=model,
+                     error_code=error_code, artifact=None, artifact_sha256=None)
+    # #2503: Claude's stderr (auth, quota or CLI errors) for the PM.
+    _attach_stderr_excerpt(developer, getattr(exc, 'stderr_excerpt', None) or
+                           getattr(result, 'stderr_excerpt', None))
+    _attach_outside_reads(developer, getattr(result, 'outside_reads', None))
+    if result is not None:
+        # #2275: a returned route result decides, not the error code.
+        execution, usage = _claude_post_result_execution(result)
+        developer.update(execution=execution, usage=usage)
+        _record_provider_model(developer, getattr(result, 'model', None))
+    elif not owner_gate_denied:
+        execution = _route_failure_execution(
+            exc, _condition_execution(getattr(exc, 'provider_evidence', None),
+                                      'claude', 'BLOCKED'))
+        if execution is not None:
+            developer['execution'] = execution
+    parsed_cli_result = getattr(route, 'parsed_cli_result', None)
+    if (result is not None and error_code == 'CLAUDE_NO_CHANGES' and
+            type(parsed_cli_result) is dict):
+        # #1824: bounded, screened diagnosis only from this run's parsed CLI result.
+        # v93: a reason that repeats the sent prompt or context is UNKNOWN.
+        developer['no_changes_diagnosis'] = _claude_no_changes_diagnosis(
+            parsed_cli_result, _claude_sent_texts(prompt, prompt_packet))
+        # #2324: the Developer's final reply (screened, bounded, unverified), so
+        # a SPEC_MISMATCH answer is not stored like a silent no-op.
+        _claude_attach_no_change_reply(developer, parsed_cli_result)
+    elif type(parsed_cli_result) is dict and not owner_gate_denied:
+        # #2503: any other failure keeps the run's final reply when the CLI
+        # produced one (output invalid, model or exit checks, scope, size ...).
+        _attach_developer_reply(developer, parsed_cli_result.get('result'))
+    if not owner_gate_denied:
+        # #2275: structured run evidence; kept only when the store accepts it.
+        _claude_attach_failure_evidence(developer, route, exc, result)
+    if owner_gate_denied:
+        developer['blocked_reason'] = 'OWNER_DISPATCH_DENIED'
+    elif exc.blocked_reason is not None:
+        developer['blocked_reason'] = exc.blocked_reason
+    if exc.progress is not None:
+        developer['progress'] = exc.progress
+    _attach_partial_work(developer, exc, error_code)
+    # #3347: the refusal's fixed snapshot facts, when it carries them.
+    _attach_snapshot_failure_cause(developer, exc)
+    store.update(task_id, developer=developer)
+
+
 def run_task_claude_delegate(args, *, store, route_runner=None,
                              expected_failed_developer=None, d6_unchanged=None):
     """Run Claude CLI in its Owner-assigned, registered D6 worktree.
@@ -9336,51 +9422,10 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     except _ClaudeCommittedCarry:
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     except RouteError as exc:
-        error_code = ('CLAUDE_DISPATCH_DENIED' if owner_gate_denied else exc.code)
-        developer.update(state='BLOCKED', provider_type='claude-cli', model=model,
-                         error_code=error_code, artifact=None, artifact_sha256=None)
-        # #2503: Claude's stderr (auth, quota or CLI errors) for the PM.
-        _attach_stderr_excerpt(developer, getattr(exc, 'stderr_excerpt', None) or
-                               getattr(result, 'stderr_excerpt', None))
-        _attach_outside_reads(developer, getattr(result, 'outside_reads', None))
-        if result is not None:
-            # #2275: a returned route result decides, not the error code.
-            execution, usage = _claude_post_result_execution(result)
-            developer.update(execution=execution, usage=usage)
-            _record_provider_model(developer, getattr(result, 'model', None))
-        elif not owner_gate_denied:
-            execution = _route_failure_execution(
-                exc, _condition_execution(getattr(exc, 'provider_evidence', None),
-                                          'claude', 'BLOCKED'))
-            if execution is not None:
-                developer['execution'] = execution
-        parsed_cli_result = getattr(route, 'parsed_cli_result', None)
-        if (result is not None and error_code == 'CLAUDE_NO_CHANGES' and
-                type(parsed_cli_result) is dict):
-            # #1824: bounded, screened diagnosis only from this run's parsed CLI result.
-            # v93: a reason that repeats the sent prompt or context is UNKNOWN.
-            developer['no_changes_diagnosis'] = _claude_no_changes_diagnosis(
-                parsed_cli_result, _claude_sent_texts(prompt, prompt_packet))
-            # #2324: the Developer's final reply (screened, bounded, unverified), so
-            # a SPEC_MISMATCH answer is not stored like a silent no-op.
-            _claude_attach_no_change_reply(developer, parsed_cli_result)
-        elif type(parsed_cli_result) is dict and not owner_gate_denied:
-            # #2503: any other failure keeps the run's final reply when the CLI
-            # produced one (output invalid, model or exit checks, scope, size ...).
-            _attach_developer_reply(developer, parsed_cli_result.get('result'))
-        if not owner_gate_denied:
-            # #2275: structured run evidence; kept only when the store accepts it.
-            _claude_attach_failure_evidence(developer, route, exc, result)
-        if owner_gate_denied:
-            developer['blocked_reason'] = 'OWNER_DISPATCH_DENIED'
-        elif exc.blocked_reason is not None:
-            developer['blocked_reason'] = exc.blocked_reason
-        if exc.progress is not None:
-            developer['progress'] = exc.progress
-        _attach_partial_work(developer, exc, error_code)
-        # #3347: the refusal's fixed snapshot facts, when it carries them.
-        _attach_snapshot_failure_cause(developer, exc)
-        store.update(task['task_id'], developer=developer)
+        _persist_claude_route_refusal(store, task['task_id'], developer, exc, model=model,
+                                      result=result, route=route, prompt=prompt,
+                                      prompt_packet=prompt_packet,
+                                      owner_gate_denied=owner_gate_denied)
         _print(_task_view(store.get(task['task_id'])))
         return 1
     except Exception as exc:
@@ -9607,6 +9652,151 @@ def _gw_agent_budget_execution(usage):
         'source_bytes': None, 'source_file_count': None,
         'source_manifest_sha256': None,
     }
+
+
+def _gw_agent_write_landed(store, task, record):
+    # A store write can fail after its rename, so read what is really saved.
+    try:
+        return store.get(task['task_id']).get('developer') == record
+    except Exception:
+        return False
+
+
+def _persist_gw_agent_failure(store, task, developer, expected_developer, error_code, *,
+                              state='DEVELOPER_UNAVAILABLE', provider_evidence=None,
+                              interrupted=False, stderr=None, error_cause=None,
+                              retry_after=None, usage=None, budget=False):
+    """The gw-agent delegate's failure writer (its ``persist_failure``).
+
+    #3347: moved unchanged out of run_task_gw_agent_delegate, whose local
+    persist_failure only forwards here with the last saved record
+    (``expected_developer``) read at call time, so the writer itself can be
+    tested. Returns 1 after one failure record is saved.
+    """
+    # #2367: file the failure class in the existing availability record
+    # before the Developer failure write, so a later admission sees the
+    # hold even when that write is what fails (S2). This never raises.
+    try:
+        worker_availability.record_gw_agent_failure(
+            store, error_code=error_code, now=None, retry_after=retry_after,
+            task_id=task.get('task_id'))
+    except Exception:
+        pass
+    # Start from the last saved record, never the in-flight one: the refused
+    # write may be what carries the fault, and the saved identity is the only
+    # one the store gate lets a failure state keep. A claim refused before
+    # DISPATCHING therefore stays unbound, with no provider type or model.
+    failed = {**expected_developer, 'state': state, 'error_code': error_code[:64]}
+    if type(error_cause) is str and _ERROR_CAUSE_CODE.fullmatch(error_cause):
+        # #2532 follow-up: the fixed code behind a refused result write
+        # (e.g. TASK_STORE_ARTIFACT_SENSITIVE); never the refused content.
+        failed['error_cause'] = error_cause
+    partial = False
+    if usage is not None:
+        # #2812: only a token pair the gateway reported is kept.
+        failed['usage'] = dict(usage)
+        partial = failed['usage'].pop('partial', False)
+        if partial:
+            # #1019: these counts are not a run total; the record says so.
+            failed['error_cause'] = _GW_AGENT_USAGE_PARTIAL
+        # #1019: a failure keeps the saved model. Replacing it (say the
+        # routing alias) reads as a reassignment, and the refused write
+        # would lose the usage. The served model goes to model_provenance;
+        # usage names it only when it is the saved model.
+        served_model = usage.get('served_model')
+        if type(served_model) is str and served_model:
+            _record_provider_model(failed, served_model)
+            if served_model != failed.get('model'):
+                del failed['usage']['served_model']
+    if budget:
+        # #2812: a budget result still names whether usage was reported;
+        # no usage keeps the source UNKNOWN and invents no value.
+        failed['execution'] = _gw_agent_budget_execution(usage)
+    records = [failed]
+    if type(developer.get('execution')) is dict:
+        # Keep what the run observed, cleanup_status above all, whenever the
+        # store accepts it; the bare record stays valid whatever it held.
+        observed = {**developer['execution'], 'status': 'UNKNOWN',
+                    'usage_source': ('CLI_REPORTED'
+                                     if budget and usage is not None else 'UNKNOWN')}
+        if interrupted:
+            # An interruption gives no provider evidence.
+            observed.pop('provider_evidence', None)
+        records.insert(0, {
+            **failed,
+            **{field: developer[field] for field in
+               ('audit_sha256', 'audit_copy_path_sha256', 'changed_files')},
+            'execution': observed})
+    elif not interrupted:
+        # A route quota refusal keeps its parsed condition and nothing else.
+        condition = _condition_execution(provider_evidence, 'gw-agent', 'UNKNOWN')
+        if condition is not None:
+            records.insert(0, {**failed, 'execution': condition})
+    # #2503: first try the record with the CLI's stderr excerpt; a refused
+    # write falls back to the records above, so it never blocks the failure.
+    excerpt = {}
+    _attach_stderr_excerpt(excerpt, stderr)
+    if excerpt:
+        records.insert(0, {**records[0], **excerpt})
+    if 'error_cause' in failed and not partial:
+        # The cause is diagnostic only: a store that refuses it must never
+        # block the failure record itself. The partial-usage mark is not:
+        # partial counts are never saved without it (#1019).
+        records.append({key: value for key, value in failed.items()
+                        if key != 'error_cause'})
+    if usage is not None:
+        # #2812 R6: a store that refuses the usage-carrying record must
+        # still keep the failure, without usage and with an UNKNOWN source.
+        # Rebuild from the stored assignment so the fallback never carries
+        # the served-model fields that were added only for the usage.
+        without_usage = {**expected_developer, 'state': state,
+                         'error_code': error_code[:64], 'usage': None}
+        if type(failed.get('execution')) is dict:
+            without_usage['execution'] = {
+                **failed['execution'], 'usage_source': 'UNKNOWN'}
+        records.append(without_usage)
+    for record in records:
+        try:
+            store.compare_and_update(
+                task['task_id'], expected={'developer': expected_developer},
+                developer=record)
+        except Exception:
+            if not _gw_agent_write_landed(store, task, record):
+                continue
+        _print(_task_view(store.get(task['task_id'])))
+        return 1
+    raise LLMToolError('gw-agent outcome could not be persisted')
+
+
+def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, exc, *,
+                                    owner_gate_denied, route):
+    """The gw-agent delegate's failure write for a route refusal (RouteError).
+
+    #3347: moved unchanged out of run_task_gw_agent_delegate, which calls only
+    this, so a real refusal can be tested through the real writer.
+    """
+    code = 'DEVELOPER_' + (exc.code if not owner_gate_denied else 'DISPATCH_DENIED')
+    gateway_code = exc.facts.get('gateway_code') if type(exc.facts) is dict else None
+    if (not owner_gate_denied and type(gateway_code) is str and
+            re.fullmatch(r'[A-Z0-9_]{1,48}', gateway_code) and
+            exc.code.startswith('GW_AGENT_')):
+        if not code.endswith('_' + gateway_code):
+            code = (code + '_' + gateway_code)[:64]
+    code = code[:64]
+    facts = exc.facts if type(getattr(exc, 'facts', None)) is dict else {}
+    budget = (not owner_gate_denied and
+              getattr(exc, 'code', None) == 'GW_AGENT_BUDGET_EXCEEDED')
+    return _persist_gw_agent_failure(
+        store, task, developer, expected_developer, code, provider_evidence=(
+            None if owner_gate_denied else getattr(exc, 'provider_evidence', None)),
+        stderr=getattr(exc, 'stderr_excerpt', None),
+        retry_after=(getattr(exc, 'retry_after', None) or
+                     facts.get('retry_after') or facts.get('retry_after_seconds')),
+        usage=_gw_agent_refusal_usage(exc, route) if budget else None,
+        budget=budget,
+        # #3347: the refusal's fixed snapshot facts, when it carries them.
+        # A partial-usage mark set by the writer still wins.
+        error_cause=_snapshot_failure_cause(exc))
 
 
 def run_task_gw_agent_delegate(args, *, store, route_runner=None,
@@ -9898,102 +10088,11 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                                'DEVELOPER_ALREADY_ASSIGNED') from None
     expected_developer = copy.deepcopy(claimed['developer'])
 
-    def persist_failure(error_code, *, state='DEVELOPER_UNAVAILABLE',
-                        provider_evidence=None, interrupted=False, stderr=None,
-                        error_cause=None, retry_after=None, usage=None, budget=False):
-        # #2367: file the failure class in the existing availability record
-        # before the Developer failure write, so a later admission sees the
-        # hold even when that write is what fails (S2). This never raises.
-        try:
-            worker_availability.record_gw_agent_failure(
-                store, error_code=error_code, now=None, retry_after=retry_after,
-                task_id=task.get('task_id'))
-        except Exception:
-            pass
-        # Start from the last saved record, never the in-flight one: the refused
-        # write may be what carries the fault, and the saved identity is the only
-        # one the store gate lets a failure state keep. A claim refused before
-        # DISPATCHING therefore stays unbound, with no provider type or model.
-        failed = {**expected_developer, 'state': state, 'error_code': error_code[:64]}
-        if type(error_cause) is str and _ERROR_CAUSE_CODE.fullmatch(error_cause):
-            # #2532 follow-up: the fixed code behind a refused result write
-            # (e.g. TASK_STORE_ARTIFACT_SENSITIVE); never the refused content.
-            failed['error_cause'] = error_cause
-        partial = False
-        if usage is not None:
-            # #2812: only a token pair the gateway reported is kept.
-            failed['usage'] = dict(usage)
-            partial = failed['usage'].pop('partial', False)
-            if partial:
-                # #1019: these counts are not a run total; the record says so.
-                failed['error_cause'] = _GW_AGENT_USAGE_PARTIAL
-            # #1019: a failure keeps the saved model. Replacing it (say the
-            # routing alias) reads as a reassignment, and the refused write
-            # would lose the usage. The served model goes to model_provenance;
-            # usage names it only when it is the saved model.
-            served_model = usage.get('served_model')
-            if type(served_model) is str and served_model:
-                _record_provider_model(failed, served_model)
-                if served_model != failed.get('model'):
-                    del failed['usage']['served_model']
-        if budget:
-            # #2812: a budget result still names whether usage was reported;
-            # no usage keeps the source UNKNOWN and invents no value.
-            failed['execution'] = _gw_agent_budget_execution(usage)
-        records = [failed]
-        if type(developer.get('execution')) is dict:
-            # Keep what the run observed, cleanup_status above all, whenever the
-            # store accepts it; the bare record stays valid whatever it held.
-            observed = {**developer['execution'], 'status': 'UNKNOWN',
-                        'usage_source': ('CLI_REPORTED'
-                                         if budget and usage is not None else 'UNKNOWN')}
-            if interrupted:
-                # An interruption gives no provider evidence.
-                observed.pop('provider_evidence', None)
-            records.insert(0, {
-                **failed,
-                **{field: developer[field] for field in
-                   ('audit_sha256', 'audit_copy_path_sha256', 'changed_files')},
-                'execution': observed})
-        elif not interrupted:
-            # A route quota refusal keeps its parsed condition and nothing else.
-            condition = _condition_execution(provider_evidence, 'gw-agent', 'UNKNOWN')
-            if condition is not None:
-                records.insert(0, {**failed, 'execution': condition})
-        # #2503: first try the record with the CLI's stderr excerpt; a refused
-        # write falls back to the records above, so it never blocks the failure.
-        excerpt = {}
-        _attach_stderr_excerpt(excerpt, stderr)
-        if excerpt:
-            records.insert(0, {**records[0], **excerpt})
-        if 'error_cause' in failed and not partial:
-            # The cause is diagnostic only: a store that refuses it must never
-            # block the failure record itself. The partial-usage mark is not:
-            # partial counts are never saved without it (#1019).
-            records.append({key: value for key, value in failed.items()
-                            if key != 'error_cause'})
-        if usage is not None:
-            # #2812 R6: a store that refuses the usage-carrying record must
-            # still keep the failure, without usage and with an UNKNOWN source.
-            # Rebuild from the stored assignment so the fallback never carries
-            # the served-model fields that were added only for the usage.
-            without_usage = {**expected_developer, 'state': state,
-                             'error_code': error_code[:64], 'usage': None}
-            if type(failed.get('execution')) is dict:
-                without_usage['execution'] = {
-                    **failed['execution'], 'usage_source': 'UNKNOWN'}
-            records.append(without_usage)
-        for record in records:
-            try:
-                store.compare_and_update(
-                    task['task_id'], expected={'developer': expected_developer},
-                    developer=record)
-            except Exception:
-                if not write_landed(record):
-                    continue
-            _print(_task_view(store.get(task['task_id'])))
-            return 1
-        raise LLMToolError('gw-agent outcome could not be persisted')
+    def persist_failure(error_code, **kwargs):
+        # #3347: the writer itself is _persist_gw_agent_failure; this reads the
+        # last saved record (expected_developer) at call time, as before.
+        return _persist_gw_agent_failure(store, task, developer, expected_developer,
+                                         error_code, **kwargs)
 
     def persist_interrupted():
         # Best effort: the interruption itself must still reach the caller.
@@ -10004,11 +10103,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
             pass
 
     def write_landed(record):
-        # A store write can fail after its rename, so read what is really saved.
-        try:
-            return store.get(task['task_id']).get('developer') == record
-        except Exception:
-            return False
+        return _gw_agent_write_landed(store, task, record)
 
     developer.update(state='DEVELOPER_DISPATCHING', provider_type='gw-agent-cli',
                      model=model, model_provenance=_model_provenance(gw_agent_profile, model))
@@ -10133,27 +10228,9 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     except gw_agent_wiring.WiringRefused as exc:
         return persist_failure(exc.code)
     except RouteError as exc:
-        code = 'DEVELOPER_' + (exc.code if not owner_gate_denied else 'DISPATCH_DENIED')
-        gateway_code = exc.facts.get('gateway_code') if type(exc.facts) is dict else None
-        if (not owner_gate_denied and type(gateway_code) is str and
-                re.fullmatch(r'[A-Z0-9_]{1,48}', gateway_code) and
-                exc.code.startswith('GW_AGENT_')):
-            if not code.endswith('_' + gateway_code):
-                code = (code + '_' + gateway_code)[:64]
-        code = code[:64]
-        facts = exc.facts if type(getattr(exc, 'facts', None)) is dict else {}
-        budget = (not owner_gate_denied and
-                  getattr(exc, 'code', None) == 'GW_AGENT_BUDGET_EXCEEDED')
-        return persist_failure(code, provider_evidence=(
-            None if owner_gate_denied else getattr(exc, 'provider_evidence', None)),
-            stderr=getattr(exc, 'stderr_excerpt', None),
-            retry_after=(getattr(exc, 'retry_after', None) or
-                         facts.get('retry_after') or facts.get('retry_after_seconds')),
-            usage=_gw_agent_refusal_usage(exc, route) if budget else None,
-            budget=budget,
-            # #3347: the refusal's fixed snapshot facts, when it carries them.
-            # A partial-usage mark set by persist_failure still wins.
-            error_cause=_snapshot_failure_cause(exc))
+        return _persist_gw_agent_route_refusal(
+            store, task, developer, expected_developer, exc,
+            owner_gate_denied=owner_gate_denied, route=route)
     except Exception:
         return persist_failure('DEVELOPER_RESULT_UNKNOWN',
                                state='DEVELOPER_OUTCOME_UNKNOWN')
