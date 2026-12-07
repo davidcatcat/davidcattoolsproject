@@ -11,7 +11,11 @@ from pathlib import Path
 import subprocess
 import sys
 
-from llmtool.github_identity import ai_github_env, ai_login
+from llmtool.github_identity import (
+    _GITHUB_LOGIN_PATTERN,
+    ai_github_env,
+    ai_login,
+)
 
 _verified_env = None
 
@@ -85,6 +89,9 @@ def verified_ai_env(base_env=None, home=None, runner=None):
             raise AiIdentityError("AI_GH_LOGIN_CHECK_FAILED")
     except (AttributeError, UnicodeDecodeError):
         raise AiIdentityError("AI_GH_LOGIN_CHECK_FAILED") from None
+
+    if _GITHUB_LOGIN_PATTERN.fullmatch(login) is None:
+        raise AiIdentityError("AI_GH_LOGIN_CHECK_FAILED")
 
     if login != ai_login():
         raise AiIdentityError("AI_GH_LOGIN_MISMATCH")

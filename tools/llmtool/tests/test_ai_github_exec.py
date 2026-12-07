@@ -167,10 +167,17 @@ class AiGithubExecTests(unittest.TestCase):
                 ),
             ),
             (
-                "empty answer is a different login",
-                "AI_GH_LOGIN_MISMATCH",
+                "empty answer",
+                "AI_GH_LOGIN_CHECK_FAILED",
                 lambda argv, **kwargs: subprocess.CompletedProcess(
                     argv, 0, b"", b"private diagnostic"
+                ),
+            ),
+            (
+                "malformed answer",
+                "AI_GH_LOGIN_CHECK_FAILED",
+                lambda argv, **kwargs: subprocess.CompletedProcess(
+                    argv, 0, b"not a login\n", b"private diagnostic"
                 ),
             ),
         )
