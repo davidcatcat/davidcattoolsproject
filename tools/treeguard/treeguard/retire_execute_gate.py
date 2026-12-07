@@ -131,9 +131,12 @@ def decide_execute_gate(approved_digest, recomputed_digest, fresh_reasons):
     fresh_count = len(fresh_reasons) if fresh_is_list else 0
     fresh_elements_ok = fresh_is_list and all(
         _is_uppercase_reason(item) for item in fresh_reasons)
-    passthrough = tuple(
-        item for item in fresh_reasons
-        if fresh_is_list and _is_uppercase_reason(item))
+    if fresh_is_list:
+        passthrough = tuple(
+            item for item in fresh_reasons
+            if _is_uppercase_reason(item))
+    else:
+        passthrough = ()
 
     reasons = []
     if approved_ok and recomputed_ok and approved_digest != recomputed_digest:
