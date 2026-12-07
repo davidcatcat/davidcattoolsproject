@@ -1,0 +1,826 @@
+"""#3718: one private run directory on another host, over SSH.
+
+Three operations, each one SSH call that sends one fixed host program on
+standard input:
+
+* ``prepare`` - the host asks its repository's ``origin`` which commit
+  ``ref`` names, fetches only the objects of that ref (no ``FETCH_HEAD``, no
+  ref, no reflog, no other metadata change; only objects may be added),
+  checks that the commit is exactly ``sha`` and writes the files of that
+  commit (from the commit's own tree, no Git metadata) into a fresh
+  directory that only the login user can enter. Supported committed paths
+  are UTF-8 and at most 1024 bytes long; a commit holding any other path is
+  refused with ``PATH_UNSUPPORTED`` before anything is created.
+* ``collect`` - the host reports every entry of that directory that differs
+  from the commit, and returns the bytes of added and changed regular files,
+  within the caller's bounds.
+* ``remove`` - the host deletes the directory.
+
+Layout. ``prepare`` creates ``<base>/llmtool-run-dir.<32 hex>`` (mode 0700)
+with exactly two entries: ``marker``, a file naming this module and one
+per-prepare nonce, and ``files``, the directory (mode 0700) that holds the
+commit's files and that the answer names. ``collect`` and ``remove`` only act
+on a directory whose parent carries a valid marker and nothing else besides
+``files``, and whose ``files`` entry (when present) is still a directory of
+the login user, so a same-owner directory that merely has a matching name,
+or a link or file put in place of ``files``, is refused. A host-side prepare failure removes only what that call itself
+created; the removal the Mac attempts after a failed prepare passes the
+nonce, so it deletes only a directory made by that same prepare.
+
+Concurrent prepares on one host repository are serialised by an advisory
+``flock`` on the repository directory (no file is created), held while the
+commit is looked up and fetched; waiting is bounded by the caller's time
+limit. The host program runs in Python's UTF-8 mode (``-X utf8``), so
+committed UTF-8 paths are written as the same bytes on any host locale.
+
+Safety pattern (as in the EC2 exact-head remote test, separate code):
+the host program is a constant; every dynamic value is validated on the Mac
+and again on the host and travels as one argv word made only of characters a
+shell gives no meaning to. The host program runs as the login user, never
+with sudo, su or root. The SSH process gets a minimal environment and no
+agent or X11 forwarding. The only time limit is the ``timeout`` the caller
+passes for each operation. Nothing in llmtool calls this module yet.
+
+Every operation returns a dict. ``ok`` is True on success; otherwise
+``code`` holds one fixed code. A failed prepare or collect also carries
+``removal``: the state or code of the removal attempted afterwards (None when
+no directory name was ever chosen).
+"""
+
+import base64
+import json
+import os
+import re
+import subprocess
+
+_SHA = re.compile(r'[0-9a-f]{40}\Z')
+_REF = re.compile(r'(?:refs/pull/[0-9]+/head|[A-Za-z0-9][A-Za-z0-9._/-]{0,99})\Z')
+_ABS = re.compile(r'/[A-Za-z0-9._/-]{1,512}\Z')
+_USER = re.compile(r'[A-Za-z_][A-Za-z0-9_-]{0,31}\Z')
+_HOST = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}\Z')
+_NAME_PREFIX = 'llmtool-run-dir.'
+_FILES = 'files'
+_NONCE = re.compile(r'[0-9a-f]{32}\Z')
+_DEFAULT_BASE = '/tmp'
+_INT_CEILING = 10 ** 18
+# Answer-size bounds (bytes). A prepare or remove answer is a short JSON
+# object; a collect answer adds at most this many bytes per entry besides
+# the base64 content.
+_SMALL_ANSWER_LIMIT = 4096
+_ENTRY_ANSWER_BYTES = 8192
+_PATH_LIMIT = 1024
+# Only these variables reach the local ssh process; ssh forwards nothing of
+# the Mac's environment that is not present.
+_SSH_ENV_KEEP = ('PATH', 'HOME', 'USER', 'LOGNAME', 'SSH_AUTH_SOCK')
+_SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ForwardAgent=no',
+                '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes',
+                '-o', 'PermitLocalCommand=no', '-T')
+# Isolated mode, UTF-8 mode (paths are written as their UTF-8 bytes on any
+# host locale), program on standard input.
+_HOST_PYTHON_FLAGS = ('-I', '-X', 'utf8', '-')
+
+STATUSES = frozenset(('added', 'changed', 'removed'))
+KINDS = frozenset(('file', 'symlink', 'directory', 'fifo', 'socket',
+                   'char_device', 'block_device', 'other'))
+_REMOVED_KINDS = frozenset(('file', 'symlink', 'directory'))
+
+# Mac-side codes.
+ARGUMENT_INVALID = 'ARGUMENT_INVALID'
+DIRECTORY_REFUSED = 'DIRECTORY_REFUSED'
+SSH_TIMEOUT = 'SSH_TIMEOUT'
+CONNECTION_FAILED = 'CONNECTION_FAILED'
+HOST_FAILED = 'HOST_FAILED'
+ANSWER_MALFORMED = 'ANSWER_MALFORMED'
+ANSWER_TOO_LARGE = 'ANSWER_TOO_LARGE'
+# Codes the host program may answer with.
+HOST_CODES = frozenset((
+    ARGUMENT_INVALID, DIRECTORY_REFUSED, HOST_FAILED, 'ROOT_REFUSED',
+    'COMMIT_UNAVAILABLE', 'COMMIT_MISMATCH', 'TREE_INVALID', 'PATH_INVALID',
+    'PATH_UNSUPPORTED',
+    'DIRECTORY_EXISTS', 'DIRECTORY_MISSING', 'ENTRY_LIMIT', 'FILE_LIMIT',
+    'TOTAL_LIMIT', 'HOST_TIMEOUT', 'PREPARE_FAILED', 'COLLECT_FAILED',
+    'REMOVE_FAILED'))
+
+# The fixed host program. Run as `python3 -I -X utf8 - <op> <seconds> <base>
+# <directory> ...`; it validates every word again, prints one JSON answer
+# and uses no shell, sudo, su or root.
+_HOST_SCRIPT = r'''import base64,fcntl,hashlib,json,os,re,shutil,signal,stat,subprocess,sys,time
+SHA=re.compile(r"[0-9a-f]{40}\Z")
+REF=re.compile(r"(?:refs/pull/[0-9]+/head|[A-Za-z0-9][A-Za-z0-9._/-]{0,99})\Z")
+ABS=re.compile(r"/[A-Za-z0-9._/-]{1,512}\Z")
+SECONDS=re.compile(r"[1-9][0-9]{0,17}\Z")
+COUNT=re.compile(r"[0-9]{1,18}\Z")
+NONCE=re.compile(r"[0-9a-f]{32}\Z")
+FILES="files"
+MARK="marker"
+MAGIC=b"llmtool-run-dir v1\n"
+NAME=re.compile(r"llmtool-run-dir\.[0-9a-f]{32}/"+FILES+r"\Z")
+CLOEXEC=getattr(os,"O_CLOEXEC",0)
+GIT=["git","-c","gc.auto=0","-c","maintenance.auto=false","-c","fetch.writeCommitGraph=false","-c","core.fsmonitor=false","-C"]
+DEADLINE=None
+
+
+class Fail(Exception):
+    def __init__(self,code):
+        Exception.__init__(self,code)
+        self.code=code
+
+
+def absolute(value):
+    return (ABS.fullmatch(value) is not None and not value.endswith("/") and
+            all(part not in ("",".","..") for part in value.split("/")[1:]))
+
+
+def relative(path,from_tree):
+    try:
+        size=len(path.encode("utf-8"))
+    except UnicodeError:
+        raise Fail("PATH_INVALID")
+    parts=path.split("/")
+    if (size<1 or size>1024 or "\x00" in path or any(part in ("",".","..") for part in parts) or
+            (from_tree and any(part.lower()==".git" for part in parts))):
+        raise Fail("PATH_INVALID")
+    return path
+
+
+def run(argv,data=None):
+    left=DEADLINE-time.monotonic()
+    if left<=0:
+        raise Fail("HOST_TIMEOUT")
+    env=dict(os.environ,GIT_TERMINAL_PROMPT="0")
+    feed={"input":data} if data is not None else {"stdin":subprocess.DEVNULL}
+    try:
+        return subprocess.run(argv,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                              timeout=left,check=False,env=env,**feed)
+    except subprocess.TimeoutExpired:
+        raise Fail("HOST_TIMEOUT")
+    except OSError:
+        raise Fail("HOST_FAILED")
+
+
+def in_time():
+    if DEADLINE<=time.monotonic():
+        raise Fail("HOST_TIMEOUT")
+
+
+def tree(repo,sha):
+    if run(GIT+[repo,"cat-file","-e",sha+"^{commit}"]).returncode:
+        raise Fail("COMMIT_UNAVAILABLE")
+    listed=run(GIT+[repo,"ls-tree","-r","-z","-l","--full-tree",sha])
+    if listed.returncode:
+        raise Fail("COMMIT_UNAVAILABLE")
+    records=[record for record in listed.stdout.split(b"\0") if record]
+    # Supported committed paths are UTF-8 and at most 1024 bytes long. Every
+    # path is checked before anything else, so a commit holding any other
+    # path always gets this one code.
+    for record in records:
+        raw=record.partition(b"\t")[2]
+        try:
+            raw.decode("utf-8")
+        except UnicodeError:
+            raise Fail("PATH_UNSUPPORTED")
+        if len(raw)>1024:
+            raise Fail("PATH_UNSUPPORTED")
+    items={}
+    for record in records:
+        meta,tab,raw=record.partition(b"\t")
+        parts=meta.split()
+        if not tab or len(parts)!=4:
+            raise Fail("TREE_INVALID")
+        mode,kind,oid,size=(part.decode("ascii","replace") for part in parts)
+        path=relative(raw.decode("utf-8"),True)
+        if kind=="blob" and mode in ("100644","100755","120000") and SHA.fullmatch(oid) and size.isdigit():
+            items[path]=("symlink" if mode=="120000" else "file",oid,int(size),mode=="100755")
+        elif kind=="commit" and mode=="160000":
+            items[path]=("directory",None,0,False)
+        else:
+            raise Fail("TREE_INVALID")
+    return items
+
+
+def blobs(repo,oids):
+    oids=sorted(set(oids))
+    if not oids:
+        return {}
+    out=run(GIT+[repo,"cat-file","--batch"],("\n".join(oids)+"\n").encode("ascii"))
+    if out.returncode:
+        raise Fail("COMMIT_UNAVAILABLE")
+    data=out.stdout
+    pos=0
+    found={}
+    for oid in oids:
+        end=data.find(b"\n",pos)
+        head=data[pos:end].split() if end>=0 else []
+        if len(head)!=3 or head[0]!=oid.encode("ascii") or head[1]!=b"blob" or not head[2].isdigit():
+            raise Fail("COMMIT_UNAVAILABLE")
+        start=end+1
+        stop=start+int(head[2])
+        if data[stop:stop+1]!=b"\n":
+            raise Fail("COMMIT_UNAVAILABLE")
+        found[oid]=data[start:stop]
+        pos=stop+1
+    return found
+
+
+def owned(path):
+    try:
+        info=os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid():
+        raise Fail("DIRECTORY_REFUSED")
+    return info
+
+
+def marked(top,nonce):
+    """True when top holds this module's marker (with nonce, when given)."""
+    try:
+        fd=os.open(top+"/"+MARK,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|CLOEXEC)
+    except OSError:
+        return False
+    try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_size>256:
+            return False
+        data=os.read(fd,257)
+    finally:
+        os.close(fd)
+    if not data.startswith(MAGIC) or not data.endswith(b"\n"):
+        return False
+    got=data[len(MAGIC):-1].decode("ascii","replace")
+    return NONCE.fullmatch(got) is not None and (nonce is None or got==nonce)
+
+
+def erase(top):
+    """Delete top; the files directory goes first so the marker outlives a partial erase.
+
+    A files entry that is not a directory owned by the login user is refused
+    before anything is changed."""
+    files=top+"/"+FILES
+    try:
+        info=owned(files)
+    except OSError:
+        raise Fail("REMOVE_FAILED")
+    try:
+        os.chmod(top,0o700)
+        if info is not None:
+            os.chmod(files,0o700)
+            for root,dirs,names in os.walk(files):
+                for name in dirs:
+                    child=os.path.join(root,name)
+                    if stat.S_ISDIR(os.lstat(child).st_mode):
+                        os.chmod(child,0o700)
+            shutil.rmtree(files)
+        shutil.rmtree(top)
+    except OSError:
+        raise Fail("REMOVE_FAILED")
+    if os.path.lexists(top):
+        raise Fail("REMOVE_FAILED")
+
+
+def expire(signum,frame):
+    raise Fail("HOST_TIMEOUT")
+
+
+def lock(fd):
+    """Exclusive advisory lock on fd, waiting no longer than the deadline."""
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return
+    except BlockingIOError:
+        pass
+    left=DEADLINE-time.monotonic()
+    if left<=0:
+        raise Fail("HOST_TIMEOUT")
+    previous=signal.signal(signal.SIGALRM,expire)
+    try:
+        signal.setitimer(signal.ITIMER_REAL,left)
+        fcntl.flock(fd,fcntl.LOCK_EX)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL,0)
+        signal.signal(signal.SIGALRM,previous)
+
+
+def fetch(repo,sha,ref):
+    # Only objects may be added to the host repository: ls-remote names the
+    # object the remote ref points at, the fetch of that exact remote ref
+    # writes no FETCH_HEAD (--no-write-fetch-head) and updates no ref (empty
+    # --refmap, no destination, no tags), and the fetched object is peeled
+    # to its commit locally. A lock on the repository directory (no file is
+    # created) serialises concurrent prepares.
+    try:
+        fd=os.open(repo,os.O_RDONLY|getattr(os,"O_DIRECTORY",0)|CLOEXEC)
+    except OSError:
+        raise Fail("COMMIT_UNAVAILABLE")
+    try:
+        lock(fd)
+        listed=run(GIT+[repo,"ls-remote","origin",ref])
+        if listed.returncode:
+            raise Fail("COMMIT_UNAVAILABLE")
+        remote={}
+        for line in listed.stdout.decode("utf-8","replace").splitlines():
+            oid,tab,name=line.partition("\t")
+            if tab and SHA.fullmatch(oid):
+                remote.setdefault(name,oid)
+        # The same order in which git fetch resolves a short ref name.
+        names=(ref,"refs/"+ref,"refs/tags/"+ref,"refs/heads/"+ref,"refs/remotes/"+ref,
+               "refs/remotes/"+ref+"/HEAD")
+        chosen=next((name for name in names if name in remote),None)
+        if chosen is None:
+            raise Fail("COMMIT_UNAVAILABLE")
+        oid=remote[chosen]
+        if run(GIT+[repo,"cat-file","-e",oid]).returncode:
+            fetched=run(GIT+[repo,"fetch","--quiet","--no-tags","--no-recurse-submodules",
+                             "--no-write-fetch-head","--refmap=","--end-of-options","origin",
+                             chosen])
+            if fetched.returncode:
+                raise Fail("COMMIT_UNAVAILABLE")
+        head=run(GIT+[repo,"rev-parse","--verify","--quiet",oid+"^{commit}"])
+    finally:
+        os.close(fd)
+    got=head.stdout.decode("ascii","replace").strip() if head.returncode==0 else ""
+    if not SHA.fullmatch(got):
+        raise Fail("COMMIT_UNAVAILABLE")
+    if got!=sha:
+        raise Fail("COMMIT_MISMATCH")
+
+
+def prepare(base,directory,repo,sha,ref,nonce):
+    if (not absolute(repo) or not SHA.fullmatch(sha) or not REF.fullmatch(ref) or
+            not NONCE.fullmatch(nonce)):
+        raise Fail("ARGUMENT_INVALID")
+    fetch(repo,sha,ref)
+    items=tree(repo,sha)
+    content=blobs(repo,[entry[1] for entry in items.values() if entry[1]])
+    if not stat.S_ISDIR(os.stat(base).st_mode):
+        raise Fail("DIRECTORY_REFUSED")
+    in_time()
+    top=os.path.dirname(directory)
+    try:
+        os.mkdir(top,0o700)
+    except FileExistsError:
+        # Not made by this call: refuse and leave it exactly as it is.
+        raise Fail("DIRECTORY_EXISTS")
+    # Everything under top from here on was created by this call, so a
+    # failure removes top and only top.
+    try:
+        os.chmod(top,0o700)
+        if owned(top) is None or stat.S_IMODE(os.lstat(top).st_mode)!=0o700:
+            raise Fail("DIRECTORY_REFUSED")
+        fd=os.open(top+"/"+MARK,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|CLOEXEC,0o600)
+        try:
+            view=memoryview(MAGIC+nonce.encode("ascii")+b"\n")
+            while view:
+                view=view[os.write(fd,view):]
+        finally:
+            os.close(fd)
+        os.mkdir(directory,0o700)
+        os.chmod(directory,0o700)
+        if owned(directory) is None or stat.S_IMODE(os.lstat(directory).st_mode)!=0o700:
+            raise Fail("DIRECTORY_REFUSED")
+        made=set()
+        for path in sorted(items):
+            in_time()
+            kind,oid,size,executable=items[path]
+            current=directory
+            for part in path.split("/")[:-1]:
+                current=current+"/"+part
+                if current not in made:
+                    os.mkdir(current,0o755)
+                    os.chmod(current,0o755)
+                    made.add(current)
+            target=directory+"/"+path
+            if kind=="directory":
+                os.mkdir(target,0o755)
+                os.chmod(target,0o755)
+                made.add(target)
+            elif kind=="symlink":
+                os.symlink(os.fsdecode(content[oid]),target)
+            else:
+                mode=0o755 if executable else 0o644
+                fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|getattr(os,"O_CLOEXEC",0),mode)
+                try:
+                    os.fchmod(fd,mode)
+                    view=memoryview(content[oid])
+                    while view:
+                        view=view[os.write(fd,view):]
+                finally:
+                    os.close(fd)
+    except Exception as exc:
+        try:
+            erase(top)
+        except Fail:
+            pass
+        if isinstance(exc,Fail):
+            raise
+        raise Fail("PREPARE_FAILED")
+    return {"ok":True,"directory":directory,"commit":sha}
+
+
+def kind_of(mode):
+    if stat.S_ISFIFO(mode):
+        return "fifo"
+    if stat.S_ISSOCK(mode):
+        return "socket"
+    if stat.S_ISCHR(mode):
+        return "char_device"
+    if stat.S_ISBLK(mode):
+        return "block_device"
+    return "other"
+
+
+def read(full,info,limit):
+    fd=os.open(full,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|getattr(os,"O_CLOEXEC",0))
+    try:
+        now=os.fstat(fd)
+        if not stat.S_ISREG(now.st_mode) or (now.st_dev,now.st_ino)!=(info.st_dev,info.st_ino):
+            raise Fail("COLLECT_FAILED")
+        digest=hashlib.sha1(b"blob %d\0"%now.st_size)
+        kept=[]
+        size=0
+        while True:
+            chunk=os.read(fd,1048576)
+            if not chunk:
+                break
+            digest.update(chunk)
+            size+=len(chunk)
+            if size<=limit:
+                kept.append(chunk)
+        if size!=now.st_size or size!=info.st_size:
+            raise Fail("COLLECT_FAILED")
+        return digest.hexdigest(),(b"".join(kept) if size<=limit else None)
+    finally:
+        os.close(fd)
+
+
+def collect(directory,repo,sha,max_file,max_total,max_entries):
+    if not absolute(repo) or not SHA.fullmatch(sha):
+        raise Fail("ARGUMENT_INVALID")
+    top=os.path.dirname(directory)
+    if owned(top) is None:
+        raise Fail("DIRECTORY_MISSING")
+    if not marked(top,None):
+        raise Fail("DIRECTORY_REFUSED")
+    if owned(directory) is None:
+        raise Fail("DIRECTORY_MISSING")
+    items=tree(repo,sha)
+    links=blobs(repo,[entry[1] for entry in items.values() if entry[0]=="symlink"])
+    implied=set()
+    for path in items:
+        parts=path.split("/")
+        for index in range(1,len(parts)):
+            implied.add("/".join(parts[:index]))
+    report=[]
+    seen=set()
+    used=[0]
+
+    def add(path,status,kind,data=None,executable=None,size=None):
+        if len(report)>=max_entries:
+            raise Fail("ENTRY_LIMIT")
+        entry={"path":path,"status":status,"kind":kind}
+        if size is not None:
+            entry.update(size=size)
+        if data is not None:
+            if len(data)>max_file:
+                raise Fail("FILE_LIMIT")
+            used[0]+=len(data)
+            if used[0]>max_total:
+                raise Fail("TOTAL_LIMIT")
+            entry.update(size=len(data),executable=executable,
+                         content_b64=base64.b64encode(data).decode("ascii"))
+        report.append(entry)
+
+    def walk(folder,prefix):
+        for name in sorted(os.listdir(folder)):
+            in_time()
+            path=relative(prefix+name,False)
+            full=folder+"/"+name
+            info=os.lstat(full)
+            mode=info.st_mode
+            expected=items.get(path)
+            seen.add(path)
+            # A path the commit has, as an entry or as a directory implied
+            # by its entries, is changed; only a path it lacks is added.
+            status="added" if expected is None and path not in implied else "changed"
+            if stat.S_ISDIR(mode):
+                if expected is not None and expected[0]!="directory":
+                    add(path,"changed","directory")
+                elif expected is None and path not in implied and not os.listdir(full):
+                    add(path,"added","directory")
+                    continue
+                walk(full,path+"/")
+            elif stat.S_ISREG(mode):
+                executable=bool(mode&0o100)
+                data=None
+                if expected is not None and expected[0]=="file" and expected[2]==info.st_size:
+                    oid,data=read(full,info,max_file)
+                    if oid==expected[1] and executable==expected[3]:
+                        continue
+                if info.st_size>max_file:
+                    raise Fail("FILE_LIMIT")
+                if data is None:
+                    data=read(full,info,max_file)[1]
+                if data is None:
+                    raise Fail("FILE_LIMIT")
+                add(path,status,"file",data,executable)
+            elif stat.S_ISLNK(mode):
+                if (expected is not None and expected[0]=="symlink" and
+                        os.fsencode(os.readlink(full))==links.get(expected[1])):
+                    continue
+                add(path,status,"symlink")
+            else:
+                add(path,status,kind_of(mode))
+
+    walk(directory,"")
+    for path in sorted(items):
+        if path not in seen:
+            kind=items[path][0]
+            add(path,"removed",kind,size=items[path][2] if kind=="file" else None)
+    return {"ok":True,"entries":report}
+
+
+def remove(directory,nonce):
+    # Only a directory a prepare made: owned by the login user, holding a
+    # valid marker (with this nonce, when given) and nothing but the files
+    # directory besides it. The files entry itself, when present, must still
+    # be a directory owned by the login user: a link, regular file or other
+    # entry in its place is refused before anything is changed. A missing
+    # files entry under a valid marker is a partial prepare or erase and is
+    # still removed.
+    top=os.path.dirname(directory)
+    if owned(top) is None:
+        return {"ok":True,"state":"ALREADY_GONE"}
+    if not set(os.listdir(top))<={MARK,FILES} or not marked(top,nonce):
+        raise Fail("DIRECTORY_REFUSED")
+    owned(directory)
+    erase(top)
+    return {"ok":True,"state":"REMOVED"}
+
+
+def main(args):
+    if hasattr(os,"geteuid") and os.geteuid()==0:
+        raise Fail("ROOT_REFUSED")
+    if len(args)<4 or not SECONDS.fullmatch(args[1]):
+        raise Fail("ARGUMENT_INVALID")
+    op,base,directory,rest=args[0],args[2],args[3],args[4:]
+    if (not absolute(base) or not directory.startswith(base+"/") or
+            NAME.fullmatch(directory[len(base)+1:]) is None):
+        raise Fail("DIRECTORY_REFUSED")
+    if op=="prepare" and len(rest)==4:
+        return prepare(base,directory,*rest)
+    if op=="collect" and len(rest)==5 and all(COUNT.fullmatch(word) for word in rest[2:]):
+        return collect(directory,rest[0],rest[1],*(int(word) for word in rest[2:]))
+    if op=="remove" and len(rest)<=1 and all(NONCE.fullmatch(word) for word in rest):
+        return remove(directory,rest[0] if rest else None)
+    raise Fail("ARGUMENT_INVALID")
+
+
+op=sys.argv[1] if len(sys.argv)>1 else ""
+try:
+    if len(sys.argv)>2 and SECONDS.fullmatch(sys.argv[2]):
+        DEADLINE=time.monotonic()+int(sys.argv[2])
+    reply=main(sys.argv[1:])
+except Fail as exc:
+    reply={"ok":False,"code":exc.code}
+except Exception:
+    reply={"ok":False,"code":{"prepare":"PREPARE_FAILED","collect":"COLLECT_FAILED",
+                              "remove":"REMOVE_FAILED"}.get(op,"HOST_FAILED")}
+sys.stdout.write(json.dumps(reply,separators=(",",":"),sort_keys=True))
+sys.stdout.flush()
+'''
+
+
+class _Refused(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _ssh_env():
+    return {key: os.environ[key] for key in _SSH_ENV_KEEP if key in os.environ}
+
+
+def _ssh_transport(argv, script, timeout):
+    """Run one SSH call; ``timeout`` is the caller's limit for the operation."""
+    return subprocess.run(argv, input=script.encode('utf-8'), stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+                          env=_ssh_env())
+
+
+def _absolute(value):
+    return (type(value) is str and _ABS.fullmatch(value) is not None and
+            not value.endswith('/') and
+            all(part not in ('', '.', '..') for part in value.split('/')[1:]))
+
+
+def _count(value, low=0):
+    return type(value) is int and low <= value < _INT_CEILING
+
+
+def _target(user, host):
+    if (type(user) is not str or _USER.fullmatch(user) is None or
+            type(host) is not str or _HOST.fullmatch(host) is None):
+        return None
+    return user + '@' + host
+
+
+def _token():
+    """A fresh random 32-hex word (directory name part or prepare nonce)."""
+    return os.urandom(16).hex()
+
+
+def _directory_ok(base, directory):
+    return (_absolute(base) and type(directory) is str and
+            re.fullmatch(re.escape(base) + r'/llmtool-run-dir\.[0-9a-f]{32}/' + _FILES,
+                         directory) is not None)
+
+
+def _relative_ok(path):
+    if type(path) is not str or '\x00' in path or path.startswith('/'):
+        return False
+    try:
+        size = len(path.encode('utf-8'))
+    except UnicodeError:
+        return False
+    return (1 <= size <= _PATH_LIMIT and
+            all(part not in ('', '.', '..') for part in path.split('/')))
+
+
+def _call(target, words, timeout, limit, transport):
+    argv = ['ssh', *_SSH_OPTIONS, '--', target, 'python3', *_HOST_PYTHON_FLAGS, *words]
+    try:
+        result = (transport or _ssh_transport)(argv, _HOST_SCRIPT, timeout)
+    except subprocess.TimeoutExpired:
+        raise _Refused(SSH_TIMEOUT) from None
+    except OSError:
+        raise _Refused(CONNECTION_FAILED) from None
+    stdout = getattr(result, 'stdout', None)
+    returncode = getattr(result, 'returncode', None)
+    if type(stdout) is not bytes or type(returncode) is not int:
+        raise _Refused(ANSWER_MALFORMED)
+    if len(stdout) > limit:
+        raise _Refused(ANSWER_TOO_LARGE)
+    if returncode != 0:
+        raise _Refused(CONNECTION_FAILED if returncode == 255 and not stdout else HOST_FAILED)
+    try:
+        value = json.loads(stdout.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        raise _Refused(ANSWER_MALFORMED) from None
+    if type(value) is not dict or type(value.get('ok')) is not bool:
+        raise _Refused(ANSWER_MALFORMED)
+    if not value['ok']:
+        code = value.get('code')
+        if set(value) != {'ok', 'code'} or type(code) is not str or code not in HOST_CODES:
+            raise _Refused(ANSWER_MALFORMED)
+        raise _Refused(value['code'])
+    return value
+
+
+def _remove_state(target, base, directory, timeout, transport, nonce=None):
+    words = ['remove', str(timeout), base, directory]
+    if nonce is not None:
+        words.append(nonce)
+    try:
+        value = _call(target, words, timeout, _SMALL_ANSWER_LIMIT, transport)
+    except _Refused as exc:
+        return {'ok': False, 'code': exc.code}
+    state = value.get('state')
+    if (set(value) != {'ok', 'state'} or type(state) is not str or
+            state not in ('REMOVED', 'ALREADY_GONE')):
+        return {'ok': False, 'code': ANSWER_MALFORMED}
+    return {'ok': True, 'state': value['state']}
+
+
+def _removal(target, base, directory, timeout, transport, nonce=None):
+    reply = _remove_state(target, base, directory, timeout, transport, nonce)
+    return reply['state'] if reply['ok'] else reply['code']
+
+
+def prepare(*, user, host, repo_path, sha, ref, timeout, base=_DEFAULT_BASE,
+            transport=None):
+    """Make a fresh private directory on the host holding commit ``sha``.
+
+    ``ref`` is fetched from the host repository's ``origin`` and must be
+    exactly ``sha``. Success: ``{'ok': True, 'directory': ..., 'commit': sha}``.
+    On failure the removal attempted afterwards carries this call's nonce, so
+    it deletes only a directory this same call created.
+    """
+    target = _target(user, host)
+    if (target is None or not _absolute(base) or not _absolute(repo_path) or
+            type(sha) is not str or _SHA.fullmatch(sha) is None or
+            type(ref) is not str or _REF.fullmatch(ref) is None or
+            not _count(timeout, 1)):
+        return {'ok': False, 'code': ARGUMENT_INVALID, 'removal': None}
+    directory = base + '/' + _NAME_PREFIX + _token() + '/' + _FILES
+    nonce = _token()
+    if not _directory_ok(base, directory) or _NONCE.fullmatch(nonce) is None:
+        return {'ok': False, 'code': ARGUMENT_INVALID, 'removal': None}
+    try:
+        value = _call(target, ['prepare', str(timeout), base, directory, repo_path, sha, ref,
+                               nonce],
+                      timeout, _SMALL_ANSWER_LIMIT, transport)
+        if (set(value) != {'ok', 'directory', 'commit'} or
+                value['directory'] != directory or value['commit'] != sha):
+            raise _Refused(ANSWER_MALFORMED)
+    except _Refused as exc:
+        return {'ok': False, 'code': exc.code,
+                'removal': _removal(target, base, directory, timeout, transport, nonce)}
+    return {'ok': True, 'directory': directory, 'commit': sha}
+
+
+def _parse_entries(value, max_file_bytes, max_total_bytes, max_entries):
+    entries = value.get('entries')
+    if set(value) != {'ok', 'entries'} or type(entries) is not list or len(entries) > max_entries:
+        raise _Refused(ANSWER_MALFORMED)
+    seen = set()
+    total = 0
+    parsed = []
+    for item in entries:
+        if type(item) is not dict:
+            raise _Refused(ANSWER_MALFORMED)
+        path, status, kind = item.get('path'), item.get('status'), item.get('kind')
+        if (not _relative_ok(path) or path in seen or
+                type(status) is not str or status not in STATUSES or
+                type(kind) is not str or kind not in KINDS or (status == 'removed' and kind not in _REMOVED_KINDS)):
+            raise _Refused(ANSWER_MALFORMED)
+        seen.add(path)
+        entry = {'path': path, 'status': status, 'kind': kind}
+        if kind == 'file' and status != 'removed':
+            size, executable, encoded = (item.get('size'), item.get('executable'),
+                                         item.get('content_b64'))
+            if (set(item) != {'path', 'status', 'kind', 'size', 'executable', 'content_b64'} or
+                    not _count(size) or size > max_file_bytes or
+                    type(executable) is not bool or type(encoded) is not str):
+                raise _Refused(ANSWER_MALFORMED)
+            try:
+                content = base64.b64decode(encoded.encode('ascii'), validate=True)
+            except (UnicodeError, ValueError):
+                raise _Refused(ANSWER_MALFORMED) from None
+            total += len(content)
+            if len(content) != size or total > max_total_bytes:
+                raise _Refused(ANSWER_MALFORMED)
+            entry.update(size=size, executable=executable, content=content)
+        elif kind == 'file':
+            # A removed regular file reports its committed size; no content.
+            size = item.get('size')
+            if set(item) != {'path', 'status', 'kind', 'size'} or not _count(size):
+                raise _Refused(ANSWER_MALFORMED)
+            entry.update(size=size)
+        elif set(item) != {'path', 'status', 'kind'}:
+            raise _Refused(ANSWER_MALFORMED)
+        parsed.append(entry)
+    return parsed
+
+
+def collect(*, user, host, repo_path, directory, sha, max_file_bytes, max_total_bytes,
+            max_entries, timeout, base=_DEFAULT_BASE, transport=None):
+    """Report every entry of ``directory`` that differs from commit ``sha``.
+
+    Success: ``{'ok': True, 'entries': [...]}``; each entry has ``path``
+    (relative, '/'-separated), ``status`` (added, changed, removed) and
+    ``kind``. An added or changed regular file also has ``size``,
+    ``executable`` and ``content`` (bytes); a removed regular file has
+    ``size`` (its size in the commit) and no content. Links, empty directories and
+    special files are reported by kind only. Any failure attempts removal
+    whenever the target, base, directory and time limit allow a remove call.
+    """
+    target = _target(user, host)
+    if target is None or not _absolute(base) or not _count(timeout, 1):
+        return {'ok': False, 'code': ARGUMENT_INVALID, 'removal': None}
+    if not _directory_ok(base, directory):
+        return {'ok': False, 'code': DIRECTORY_REFUSED, 'removal': None}
+    if (not _absolute(repo_path) or type(sha) is not str or _SHA.fullmatch(sha) is None or
+            not _count(max_file_bytes) or not _count(max_total_bytes) or
+            not _count(max_entries)):
+        return {'ok': False, 'code': ARGUMENT_INVALID,
+                'removal': _removal(target, base, directory, timeout, transport)}
+    limit = (_SMALL_ANSWER_LIMIT + max_entries * _ENTRY_ANSWER_BYTES +
+             4 * (max_total_bytes // 3 + max_entries + 1))
+    try:
+        value = _call(target, ['collect', str(timeout), base, directory, repo_path, sha,
+                               str(max_file_bytes), str(max_total_bytes), str(max_entries)],
+                      timeout, limit, transport)
+        entries = _parse_entries(value, max_file_bytes, max_total_bytes, max_entries)
+    except _Refused as exc:
+        return {'ok': False, 'code': exc.code,
+                'removal': _removal(target, base, directory, timeout, transport)}
+    return {'ok': True, 'entries': entries}
+
+
+def remove(*, user, host, directory, timeout, base=_DEFAULT_BASE, transport=None):
+    """Delete a directory ``prepare`` could have made, with its parent.
+
+    The host refuses (``DIRECTORY_REFUSED``) unless the parent is a directory
+    owned by the login user that holds this module's marker and nothing
+    besides the marker and ``directory``, and unless ``directory``, when
+    present, is itself a directory owned by the login user (not a link,
+    regular file or other entry). A refusal changes nothing. A missing
+    ``directory`` under a valid marker is still removed with its parent.
+    Success: ``{'ok': True, 'state': 'REMOVED' | 'ALREADY_GONE'}``.
+    """
+    target = _target(user, host)
+    if target is None or not _absolute(base) or not _count(timeout, 1):
+        return {'ok': False, 'code': ARGUMENT_INVALID}
+    if not _directory_ok(base, directory):
+        return {'ok': False, 'code': DIRECTORY_REFUSED}
+    return _remove_state(target, base, directory, timeout, transport)
