@@ -1,7 +1,7 @@
 """Tests for treeguard.lease (#2787 "L1 - Lease"). Standard library only."""
 
 import ast
-import atexit
+import importlib.util
 import json
 import os
 import shutil
@@ -13,49 +13,48 @@ import time
 import unittest
 from pathlib import Path
 
-# Discovery imports this module before its body runs, and importing the module
-# under test would otherwise write bytecode caches into the source tree.  Send
-# every cache to a temporary directory instead, and drop the entry discovery
-# wrote for this module before this body ran.
 _TEMP_DIR = '/private/tmp' if sys.platform == 'darwin' else None
-_PYCACHE_ROOT = tempfile.mkdtemp(prefix='treeguard-pycache-', dir=_TEMP_DIR)
-atexit.register(shutil.rmtree, _PYCACHE_ROOT, True)
-sys.pycache_prefix = _PYCACHE_ROOT
 _TESTS_DIR = Path(__file__).resolve().parent
-for _cached in (_TESTS_DIR / '__pycache__').glob('test_lease.*.pyc'):
-    try:
-        _cached.unlink()
-    except OSError:
-        pass
-try:
-    (_TESTS_DIR / '__pycache__').rmdir()
-except OSError:
-    pass
-
 ROOT = _TESTS_DIR.parent
-_SOURCE_CACHE = ROOT / 'treeguard' / '__pycache__'
-_SOURCE_CACHE_BEFORE = sorted(
-    entry.name for entry in _SOURCE_CACHE.glob('*.pyc')
-) if _SOURCE_CACHE.is_dir() else []
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+_SOURCE_PATH = ROOT / 'treeguard' / 'lease.py'
+_WORKSPACE = None
+lease = None
 
-from treeguard import lease
+
+def setUpModule():
+    # Import the module under test from a copy inside a temporary workspace so
+    # any bytecode cache the interpreter writes lands there, never in the
+    # source tree.  No interpreter bytecode switch is set.
+    global _WORKSPACE, lease
+    _WORKSPACE = tempfile.mkdtemp(prefix='treeguard-lease-test-', dir=_TEMP_DIR)
+    module_path = Path(_WORKSPACE) / 'lease.py'
+    shutil.copyfile(_SOURCE_PATH, module_path)
+    spec = importlib.util.spec_from_file_location('lease_under_test', module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    lease = module
+
+
+def tearDownModule():
+    if _WORKSPACE is not None:
+        shutil.rmtree(_WORKSPACE, ignore_errors=True)
+
 
 CHILD = r'''
+import importlib.util
 import json
 import sys
 import time
 
-sys.pycache_prefix = sys.argv[1]
-sys.path.insert(0, sys.argv[2])
-from treeguard import lease
+spec = importlib.util.spec_from_file_location('lease_under_test', sys.argv[1])
+lease = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lease)
 
-directory = sys.argv[3]
-name = sys.argv[4]
-holder = sys.argv[5]
-ttl = float(sys.argv[6])
-start = float(sys.argv[7])
+directory = sys.argv[2]
+name = sys.argv[3]
+holder = sys.argv[4]
+ttl = float(sys.argv[5])
+start = float(sys.argv[6])
 delay = start - time.time()
 if delay > 0:
     time.sleep(delay)
@@ -164,8 +163,8 @@ class LeaseTests(unittest.TestCase):
         start = time.time() + 0.75
         for holder in ('process-a', 'process-b'):
             process = subprocess.Popen(
-                [sys.executable, '-c', CHILD, _PYCACHE_ROOT, str(ROOT), str(self.directory),
-                 'race', holder, '60', repr(start)],
+                [sys.executable, '-c', CHILD, str(Path(_WORKSPACE) / 'lease.py'),
+                 str(self.directory), 'race', holder, '60', repr(start)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -310,7 +309,7 @@ class LeaseTests(unittest.TestCase):
                     self.assert_reason(lease.LEASE_CORRUPT, operation)
 
     def test_module_imports_only_the_standard_library(self):
-        source = (ROOT / 'treeguard' / 'lease.py').read_text(encoding='utf-8')
+        source = _SOURCE_PATH.read_text(encoding='utf-8')
         tree = ast.parse(source, filename='lease.py')
         roots = set()
         for node in ast.walk(tree):
@@ -327,25 +326,26 @@ class LeaseTests(unittest.TestCase):
         self.assertNotIn('treeguard', roots)
         self.assertNotIn('llmtool', roots)
 
-    def test_bytecode_caches_live_only_in_the_temporary_directory(self):
-        self.assertEqual(sys.pycache_prefix, _PYCACHE_ROOT)
-        prefix = Path(_PYCACHE_ROOT)
-        self.assertTrue(prefix.is_dir())
-        self.assertTrue(prefix.resolve().is_relative_to(
-            Path(_TEMP_DIR or tempfile.gettempdir()).resolve()))
-        self.assertTrue(Path(lease.__cached__).resolve().is_relative_to(prefix.resolve()))
-        self.assertEqual(list((_TESTS_DIR / '__pycache__').glob('test_lease.*.pyc')), [])
-        current = sorted(
-            entry.name for entry in _SOURCE_CACHE.glob('*.pyc')
-        ) if _SOURCE_CACHE.is_dir() else []
-        self.assertEqual(current, _SOURCE_CACHE_BEFORE)
-
     def test_modules_do_not_change_bytecode_writing(self):
-        needles = ('dont_write_' + 'bytecode', 'PYTHONDONT' + 'WRITEBYTECODE')
-        for target in (ROOT / 'treeguard' / 'lease.py', Path(__file__)):
+        needles = (
+            'dont_write_' + 'bytecode',
+            'PYTHONDONT' + 'WRITEBYTECODE',
+            'pycache_' + 'prefix',
+            'PYTHONPYCACHE' + 'PREFIX',
+        )
+        for target in (_SOURCE_PATH, Path(__file__)):
             source = target.read_text(encoding='utf-8')
             for needle in needles:
                 self.assertNotIn(needle, source)
+
+    def test_module_is_imported_from_a_temporary_directory(self):
+        workspace = Path(_WORKSPACE).resolve()
+        module_file = Path(lease.__file__).resolve()
+        self.assertTrue(module_file.is_relative_to(workspace))
+        self.assertFalse(module_file.is_relative_to(Path(ROOT).resolve()))
+        self.assertTrue(workspace.is_relative_to(
+            Path(_TEMP_DIR or tempfile.gettempdir()).resolve()))
+        self.assertNotEqual(workspace, Path.home())
 
     def test_test_directory_needs_no_package_marker(self):
         self.assertFalse((Path(__file__).resolve().parent / '__init__.py').exists())
