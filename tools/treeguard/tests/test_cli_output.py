@@ -19,6 +19,8 @@ import ast
 import json
 import sys
 import unittest
+from collections import UserDict
+from collections.abc import MappingProxyType
 from pathlib import Path
 
 _TREEGUARD_ROOT = Path(__file__).resolve().parent.parent
@@ -126,6 +128,21 @@ class JsonLineTest(unittest.TestCase):
             OutcomeKind.OK, "OK", {"one": 1, "two": 2, "three": 3})
         self.assertEqual(
             list(json.loads(line)), ["kind", "code", "one", "three", "two"])
+
+    def test_accepts_any_flat_mapping(self):
+        # The contract says "flat mapping": any Mapping implementation,
+        # not just dict -- UserDict and MappingProxyType are accepted
+        # and give the same line as the dict with the same contents.
+        expected = ('{"kind":"ok","code":"OK","a":1,"m":["x"],"n":null}',
+                    0)
+        for extra in (
+            {"a": 1, "m": ["x"], "n": None},
+            UserDict({"a": 1, "m": ["x"], "n": None}),
+            MappingProxyType({"a": 1, "m": ["x"], "n": None}),
+        ):
+            self.assertEqual(
+                render(OutcomeKind.OK, "OK", extra), expected,
+                type(extra).__name__)
 
 
 class InvalidInputTest(unittest.TestCase):
@@ -237,7 +254,8 @@ class PurityTest(unittest.TestCase):
                 imported.extend(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
                 imported.append(node.module or "")
-        self.assertEqual(sorted(imported), ["json", "re"])
+        self.assertEqual(sorted(imported),
+                         ["collections.abc", "json", "re"])
 
     def test_loaded_module_closes_over_no_treeguard(self):
         # The AST check above proves the module imports only json and

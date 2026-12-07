@@ -3,8 +3,8 @@
 The CLI prints exactly one JSON object per command, with a stable code
 and a fixed exit status for each kind of outcome.  This module is pure:
 it performs no file, process, network or environment access, and it
-imports only ``json`` and ``re`` from the standard library -- nothing
-from the other TreeGuard modules.
+imports only ``collections.abc``, ``json`` and ``re`` from the
+standard library -- nothing from the other TreeGuard modules.
 
 API
 ---
@@ -64,9 +64,11 @@ the exact fixed line for it.
 
 Field values
 ------------
-``extra`` must be a flat mapping from string keys to values that are a
-string, an integer, a boolean, ``None`` or a list of strings.  Anything
-else yields the invalid-input line.
+``extra`` may be any flat mapping -- ``dict``, ``UserDict``,
+``MappingProxyType`` or any other ``collections.abc.Mapping`` -- from
+string keys to values that are a string, an integer, a boolean,
+``None`` or a list of strings.  Anything else yields the
+invalid-input line.
 
 Output
 ------
@@ -78,6 +80,7 @@ bytes.
 
 import json
 import re
+from collections.abc import Mapping
 
 __all__ = (
     "OutcomeKind",
@@ -178,7 +181,7 @@ def render(outcome_kind, code, extra=None):
             return _invalid()
         if not isinstance(code, str) or CODE_RE.fullmatch(code) is None:
             return _invalid()
-        if not isinstance(extra, dict):
+        if not isinstance(extra, Mapping):
             return _invalid()
         for key, value in extra.items():
             if (not isinstance(key, str) or key in RESERVED_KEYS
