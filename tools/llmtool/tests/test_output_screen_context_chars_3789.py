@@ -168,7 +168,7 @@ class OutputScreenContextCharsTests(unittest.TestCase):
                 new_file, [self.TARGET], allow_new_files=False),
             'DEVELOPER_OUTPUT_NEW_FILE_UNSUPPORTED',
         )
-        with patch('llmtool.developer_diff_screen._emitted_sensitive', return_value=True):
+        with patch.object(submission_cli, 'developer_diff_sensitive', return_value=True):
             self.assertEqual(
                 submission_cli._strict_developer_output_rejection(valid, [self.TARGET]),
                 'DEVELOPER_OUTPUT_SENSITIVE',
