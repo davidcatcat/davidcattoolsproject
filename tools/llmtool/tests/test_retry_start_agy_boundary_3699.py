@@ -277,6 +277,7 @@ class AgyRetryBoundaryTaskStoreTests(unittest.TestCase):
             'evidence': {
                 'task_id': task['task_id'], 'run_id': task['run_id'],
                 'contract_digest': task['task_binding']['contract_digest'],
+                'executor_task_id': D6,
                 'executor_identity': 'opencode-developer',
                 'executor_session_ref': SESSION_REF,
                 'executor_native_session_id': None,
