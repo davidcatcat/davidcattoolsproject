@@ -40,7 +40,13 @@ class SigninProbeDecision:
     account: Optional[str]
 
 
-def decide_signin_probe(account_label, started, timed_out, exit_status, auth_error):
+def decide_signin_probe(
+    account_label=None,
+    started=None,
+    timed_out=None,
+    exit_status=None,
+    auth_error=None,
+):
     """Decide whether a Claude start may begin for the configured account.
 
     Takes the account label and the four plain facts of one finished
@@ -48,8 +54,9 @@ def decide_signin_probe(account_label, started, timed_out, exit_status, auth_err
     exit status, and whether the CLI reported an authentication error.
 
     Pure: depends only on its arguments and always returns a
-    SigninProbeDecision. It never raises. A missing or wrongly typed
-    fact, or a missing or wrongly typed account label, refuses with
+    SigninProbeDecision. It never raises. Omitted arguments are treated
+    as missing. A missing or wrongly typed fact, or a missing or
+    wrongly typed account label, refuses with
     CLAUDE_ACCOUNT_PROBE_UNKNOWN.
     """
     try:

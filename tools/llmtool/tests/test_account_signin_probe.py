@@ -114,6 +114,25 @@ class DecideSigninProbeTests(unittest.TestCase):
                 self.assertEqual(d.code, _CODE_PROBE_UNKNOWN)
                 self.assertEqual(d.account, _ACCOUNT)
 
+    def test_refused_probe_unknown_when_arguments_are_omitted(self):
+        omitted_calls = [
+            (),
+            (_ACCOUNT,),
+            (_ACCOUNT, True),
+            (_ACCOUNT, True, False),
+            (_ACCOUNT, True, False, 0),
+        ]
+        for index, args in enumerate(omitted_calls):
+            with self.subTest(omitted_args=index):
+                d = _f(*args)
+                self.assertEqual(d.status, _REFUSED)
+                self.assertEqual(d.code, _CODE_PROBE_UNKNOWN)
+                self.assertEqual(d.account, _ACCOUNT if args else None)
+        d = _f(started=True, timed_out=False, exit_status=0, auth_error=False)
+        self.assertEqual(d.status, _REFUSED)
+        self.assertEqual(d.code, _CODE_PROBE_UNKNOWN)
+        self.assertIsNone(d.account)
+
     def test_refused_probe_unknown_for_wrongly_typed_fact(self):
         facts = [(_ACCOUNT, "true", False, 0, False),
                  (_ACCOUNT, 1, False, 0, False),
