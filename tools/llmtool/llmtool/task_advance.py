@@ -6132,6 +6132,52 @@ def _pinned_test_modules_for_repo(root, base, head, *, profile=_PROFILE_UNSET):
             raise OSError('git read failed')
         return getattr(result, 'stdout', b'') or b''
 
+    def is_ancestor(older, newer):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        result = subprocess.run(
+            ['git', '-C', root, '--no-replace-objects', 'merge-base', '--is-ancestor',
+             older, newer], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, check=False,
+            timeout=min(remaining, read_scope_advice.PRECISE_CALL_TIMEOUT_SECONDS))
+        return getattr(result, 'returncode', 1) == 0
+
+    def merged_main():
+        """The newest main commit merged into the head, else None.
+
+        A PR brought up to date with main (``task update-branch``) gets a merge
+        commit whose second parent is main.  Compared with the registered base,
+        the head then also holds every main change since that base, so the
+        search pinned the tests of other people's merged work: 833 modules for
+        PR #3719, more than one exact-head run can hold.  The Task's own change
+        is the head compared with the main it merged, as a pull request shows
+        it: every commit the head holds that main does not is still compared,
+        including work a split child carries from its parent.  That parent is
+        used only when a local main ref already holds it; anything else keeps
+        the registered base.
+        """
+        raw = run(['--no-replace-objects', 'rev-list', '--first-parent', '--merges',
+                   f'{base}..{head}'])
+        merges = raw.decode('ascii', 'replace').split()
+        if not merges:
+            return None
+        parent = run(['--no-replace-objects', 'rev-parse', '--verify', '--quiet',
+                      f'{merges[0]}^2^{{commit}}']).decode('ascii', 'replace').strip()
+        if _HEX40.fullmatch(parent) is None or parent == base:
+            return None
+        for ref in ('refs/remotes/origin/main', 'refs/heads/main'):
+            if is_ancestor(parent, ref):
+                return parent
+        return None
+
+    try:
+        compared = merged_main()
+    except Exception:
+        compared = None
+    if compared is not None:
+        base = compared
+
     def changed_paths():
         raw = run(['--no-replace-objects', 'diff', '--name-only', '-z',
                    '--no-renames', base, head])
