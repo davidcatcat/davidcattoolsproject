@@ -391,7 +391,20 @@ class SecurityReviewRepairTests(unittest.TestCase):
 
     def _seed_task_with_security_fail(self, task_id, *, lineage=None):
         if lineage is not None:
-            self.store.create(_make_task_record(task_id=ROOT_TASK, profile='agy'))
+            self.store.create(_make_task_record(
+                task_id=ROOT_TASK,
+                profile='agy',
+                lineage={
+                    'lineage_id': ROOT_TASK,
+                    'kind': 'root',
+                    'parent': None,
+                    'replaces': [],
+                    'state': 'OPEN',
+                    'reason': None,
+                    'base_sha': HEAD,
+                    'recorded_at': STAMP,
+                },
+            ))
         task = self.store.create(_make_task_record(task_id=task_id, profile='agy', lineage=lineage))
         digest = task['task_binding']['contract_digest']
         fail_text = _verdict_text(

@@ -383,19 +383,20 @@ class ReviewDispatchTests(unittest.TestCase):
                 self.assertEqual(caught.exception.review_dispatch_code,
                                  'REVIEW_VERSION_RANGE_INVALID')
 
-            # Security kind accepts 91..9999
+            # Security kind accepts 91..9999 (requires non-Codex author for codex-reviewer)
+            sec_task = dict(task, developer={'provider_profile': 'claude'})
             for v in (91, 100, 9999):
                 with self.subTest(kind='security', version=v):
                     res = review_dispatch._preflight(
-                        self.store, TASK, 'executor-d6', 42, v, task=task, kind='security')
-                    self.assertEqual(res[4], 'claude-reviewer')
+                        self.store, TASK, 'executor-d6', 42, v, task=sec_task, kind='security')
+                    self.assertEqual(res[4], 'codex-reviewer')
 
             # Security kind refuses < 91 or > 9999
             for v in (0, 1, 90, 10000):
                 with self.subTest(kind='security', invalid_version=v), \
                         self.assertRaises(LLMToolError) as caught:
                     review_dispatch._preflight(
-                        self.store, TASK, 'executor-d6', 42, v, task=task, kind='security')
+                        self.store, TASK, 'executor-d6', 42, v, task=sec_task, kind='security')
                 self.assertEqual(caught.exception.review_dispatch_code,
                                  'REVIEW_VERSION_RANGE_INVALID')
 
@@ -429,8 +430,7 @@ class ReviewDispatchTests(unittest.TestCase):
                          'REVIEW_DISPATCH_CLAIM_MISMATCH')
 
         # 2. Existing claim has review_kind='formal', dispatch asks for 'security':
-        # PR 1 has no security writer, so the kind itself is refused and the
-        # stored claim is left exactly as it was.
+        # fails closed on the kind mismatch and leaves the stored claim intact.
         self.store.data['review_dispatch_claim'] = [{
             'executor_task': 'executor-d6', 'pr': 42, 'head_sha': HEAD,
             'version': 91, 'state': 'CLAIMED', 'reviewer_task': 'reviewer-f',
@@ -448,12 +448,11 @@ class ReviewDispatchTests(unittest.TestCase):
                 store=self.store, task_id=TASK, executor_task='executor-d6',
                 pr_number=42, version=91, kind='security')
         self.assertEqual(caught.exception.review_dispatch_code,
-                         'REVIEW_KIND_UNSUPPORTED')
+                         'REVIEW_DISPATCH_CLAIM_MISMATCH')
         self.assertEqual(self.store.data['review_dispatch_claim'], before)
 
-        # 3. Existing claim is legacy unkinded at version >= 91: a formal
-        # dispatch fails closed on the unknown prior kind; a security dispatch
-        # is refused on its kind before the claim is even looked at.
+        # 3. Existing claim is legacy unkinded at version >= 91: both formal
+        # and security dispatches fail closed on the unknown prior kind.
         self.store.data['review_dispatch_claim'] = [{
             'executor_task': 'executor-d6', 'pr': 42, 'head_sha': HEAD,
             'version': 91, 'state': 'CLAIMED', 'reviewer_task': 'reviewer-old',
@@ -461,7 +460,7 @@ class ReviewDispatchTests(unittest.TestCase):
             'claimed_at': '2026-10-27T00:00:00Z', 'updated_at': '2026-10-27T00:00:00Z',
         }]
         for kind, code in (('formal', 'REVIEW_DISPATCH_CLAIM_MISMATCH'),
-                           ('security', 'REVIEW_KIND_UNSUPPORTED')):
+                           ('security', 'REVIEW_DISPATCH_CLAIM_MISMATCH')):
             with self.subTest(kind=kind), \
                     patch.object(review_dispatch, '_preflight',
                                  return_value=(TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')), \
@@ -505,8 +504,7 @@ class ReviewDispatchTests(unittest.TestCase):
                          'REVIEW_DISPATCH_VERSION_USED')
         self.assertIn('use version 2.', str(caught.exception))
 
-        # A security dispatch is refused on its kind (PR 1 has no security
-        # writer); the stored claims are untouched.
+        # Re-dispatching version 91 for security: next version is max(security) + 1 = 92
         before = json.loads(json.dumps(self.store.data['review_dispatch_claim']))
         with patch.object(review_dispatch, '_preflight',
                           return_value=(TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')), \
@@ -516,7 +514,8 @@ class ReviewDispatchTests(unittest.TestCase):
                 store=self.store, task_id=TASK, executor_task='executor-d6',
                 pr_number=42, version=91, kind='security')
         self.assertEqual(caught.exception.review_dispatch_code,
-                         'REVIEW_KIND_UNSUPPORTED')
+                         'REVIEW_DISPATCH_VERSION_USED')
+        self.assertIn('use version 92.', str(caught.exception))
         self.assertEqual(self.store.data['review_dispatch_claim'], before)
 
     def test_non_formal_dispatch_is_refused_before_any_read_preflight_claim_d6_or_session(self):

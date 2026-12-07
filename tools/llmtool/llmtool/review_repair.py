@@ -534,7 +534,11 @@ def _record_repair_task(*, task, developer, packet, attempt, store, repair_task_
         packet_version = review_classify.classify_repair_packet_version(packet)
         if packet_version == review_classify.UNKNOWN:
             _refuse('REPAIR_PACKET_INVALID')
-        is_security = type(packet_version) is int and packet_version >= 91
+        is_security = (
+            review_classify.classify_version_space(
+                {'review_kind': review_classify.KIND_SECURITY,
+                 'version': packet_version}) == review_classify.KIND_SECURITY
+        )
         if is_security:
             bounded_acceptance = (
                 f"Repair attempt {attempt}/{MAX_REPAIR_ATTEMPTS} for security verdict comment id "
