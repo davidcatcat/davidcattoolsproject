@@ -64,8 +64,9 @@ _ENTRY_REQUIRED = _RECORD_REQUIRED + (('locked', bool),)
 class Finding:
     """One reason an item needs attention.
 
-    ``item`` names the offending worktree path when it is a usable string,
-    otherwise a positional label.  ``details`` is an optional tuple of
+    ``item`` is the worktree path for well-formed items; for invalid
+    records and malformed entries it is a positional label, since the path
+    itself may be unusable.  ``details`` is an optional tuple of
     human-readable ``(key, value)`` pairs.  A finding names a problem only;
     it never proposes a change.
     """
@@ -126,11 +127,12 @@ def _bad_fields(mapping: Mapping[str, Any], required) -> Tuple[Tuple[str, str], 
     return tuple(problems)
 
 
-def _item_label(mapping: Mapping[str, Any], position: int, kind: str) -> str:
-    """Label a finding: the path when usable, else a positional label."""
-    path = mapping.get('path') if isinstance(mapping, Mapping) else None
-    if isinstance(path, str) and path.strip():
-        return path
+def _item_label(position: int, kind: str) -> str:
+    """Positional label for an invalid record or malformed entry.
+
+    Invalid items may not carry a usable path, so the label always points
+    at the input position (``<record 0>``, ``<entry 1>``, ...).
+    """
     return '<%s %d>' % (kind, position)
 
 
@@ -159,11 +161,12 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
     # so it is neither silently gone nor compared.
     recorded_paths = set()
     for index, record in enumerate(records):
-        if not isinstance(record, Mapping) or _bad_fields(record, _RECORD_REQUIRED):
+        if isinstance(record, Mapping):
             details = _bad_fields(record, _RECORD_REQUIRED)
-            if not details:
-                details = (('type', type(record).__name__),)
-            findings.append(Finding(_item_label(record, index, 'record'), INVALID_RECORD, details))
+        else:
+            details = (('type', type(record).__name__),)
+        if details:
+            findings.append(Finding(_item_label(index, 'record'), INVALID_RECORD, details))
             continue
         recorded_paths.add(record['path'])
         observed = None
@@ -196,11 +199,12 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
     # Pass two: one finding per malformed entry, then one per well-formed
     # observed worktree no record names, both in input order.
     for index, entry in enumerate(entries):
-        if not isinstance(entry, Mapping) or _bad_fields(entry, _ENTRY_REQUIRED):
+        if isinstance(entry, Mapping):
             details = _bad_fields(entry, _ENTRY_REQUIRED)
-            if not details:
-                details = (('type', type(entry).__name__),)
-            findings.append(Finding(_item_label(entry, index, 'entry'), MALFORMED_ENTRY, details))
+        else:
+            details = (('type', type(entry).__name__),)
+        if details:
+            findings.append(Finding(_item_label(index, 'entry'), MALFORMED_ENTRY, details))
         elif entry['path'] not in recorded_paths:
             findings.append(
                 Finding(entry['path'], UNRECORDED_WORKTREE,
