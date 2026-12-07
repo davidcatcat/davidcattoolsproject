@@ -191,5 +191,82 @@ class NoDigestInReasonTest(unittest.TestCase):
         self.assertTrue(decision.allowed)
 
 
+class NewlineRegressionTest(unittest.TestCase):
+    """Regression (review F1): Python's "$" anchor matches before a final
+    newline, so the gate must use true full-string matching."""
+
+    def test_digest_with_trailing_newline_is_malformed_even_if_equal(self):
+        decision = geg.decide_execute_gate(
+            DIGEST_A + '\n', DIGEST_A + '\n', [])
+        self.assertFalse(decision.allowed)
+        self.assertEqual(
+            decision.reasons, (geg.REASON_MALFORMED_DIGEST,))
+
+    def test_digest_with_trailing_newline_is_malformed(self):
+        decision = geg.decide_execute_gate(DIGEST_A + '\n', DIGEST_A, [])
+        self.assertFalse(decision.allowed)
+        self.assertEqual(
+            decision.reasons, (geg.REASON_MALFORMED_DIGEST,))
+
+    def test_reason_with_trailing_newline_is_not_passed_through(self):
+        decision = geg.decide_execute_gate(
+            DIGEST_A, DIGEST_A, ['LEASE_EXPIRED\n'])
+        self.assertFalse(decision.allowed)
+        self.assertIn(geg.REASON_INVALID_INPUT, decision.reasons)
+        self.assertNotIn('LEASE_EXPIRED\n', decision.passthrough)
+        self.assertEqual(decision.fresh_count, 1)
+
+    def test_clean_digest_and_reason_still_accepted(self):
+        decision = geg.decide_execute_gate(
+            DIGEST_A, DIGEST_A, ['LEASE_EXPIRED'])
+        self.assertFalse(decision.allowed)
+        self.assertEqual(
+            decision.reasons, (geg.REASON_FRESH_REFUSALS_PRESENT,))
+        self.assertEqual(decision.passthrough, ('LEASE_EXPIRED',))
+
+
+class RaisingListRegressionTest(unittest.TestCase):
+    """Regression (review F2): a list subclass that raises from __len__ or
+    __iter__ must be a fixed INVALID_INPUT refusal, never an exception."""
+
+    def _check_refused(self, fresh):
+        decision = geg.decide_execute_gate(DIGEST_A, DIGEST_A, fresh)
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.reasons, (geg.REASON_INVALID_INPUT,))
+        self.assertEqual(decision.fresh_count, 0)
+        self.assertEqual(decision.passthrough, ())
+
+    def test_list_subclass_raising_from_len_is_refused(self):
+        class RaisingLenList(list):
+            def __len__(self):
+                raise RuntimeError('boom')
+
+        self._check_refused(RaisingLenList(['LEASE_EXPIRED']))
+
+    def test_list_subclass_raising_from_iter_is_refused(self):
+        class RaisingIterList(list):
+            def __iter__(self):
+                raise RuntimeError('boom')
+
+        self._check_refused(RaisingIterList(['LEASE_EXPIRED']))
+
+    def test_list_subclass_raising_from_both_is_refused(self):
+        class RaisingBothList(list):
+            def __len__(self):
+                raise RuntimeError('boom')
+
+            def __iter__(self):
+                raise RuntimeError('boom')
+
+        self._check_refused(RaisingBothList(['LEASE_EXPIRED']))
+
+    def test_empty_raising_list_subclass_is_refused(self):
+        class RaisingLenList(list):
+            def __len__(self):
+                raise RuntimeError('boom')
+
+        self._check_refused(RaisingLenList())
+
+
 if __name__ == '__main__':
     unittest.main()

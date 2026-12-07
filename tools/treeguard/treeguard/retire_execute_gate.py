@@ -36,11 +36,16 @@ is a refusal carrying every applicable fixed reason, in this order:
     reason.
 ``MALFORMED_DIGEST``
     ``approved_digest`` or ``recomputed_digest`` is not a well-formed
-    lowercase SHA-256 hex string (not a string, wrong length, non-hex or
-    upper-case characters).
+    lowercase SHA-256 hex string: not a string, not exactly 64
+    characters of ``0-9a-f`` (too short, too long, non-hex characters,
+    upper-case characters, or a trailing newline).
 ``INVALID_INPUT``
-    ``fresh_reasons`` is not a list, or an element of it is not an
-    upper-case reason string.
+    ``fresh_reasons`` is not a list, an element of it is not an
+    upper-case reason string (lower-case text, a space, a dash, a
+    trailing newline, digits only, the empty string, or a non-string
+    value), or the list is a subclass that raises from ``__len__`` or
+    iteration (reported with ``fresh_count == 0`` and empty
+    ``passthrough``).
 
 Guarantees: the module performs no file, process, network or environment
 access, never raises, puts no digest into a reason (reasons are the fixed
@@ -76,11 +81,13 @@ FIXED_REASONS = (
     REASON_INVALID_INPUT,
 )
 
-# Well-formed digest: exactly 64 lowercase hexadecimal characters.
-_DIGEST_RE = re.compile(r'^[0-9a-f]{64}$')
+# Well-formed digest: exactly 64 lowercase hexadecimal characters and
+# nothing else. re.fullmatch performs true full-string matching (unlike the
+# "$" anchor, which also matches just before a final newline).
+_DIGEST_RE = re.compile(r'[0-9a-f]{64}')
 # Upper-case reason string: uppercase ASCII letters, digits and underscores,
-# with at least one letter.
-_REASON_RE = re.compile(r'^[A-Z0-9_]+$', re.ASCII)
+# with at least one letter. fullmatch again rejects a trailing newline.
+_REASON_RE = re.compile(r'[A-Z0-9_]+', re.ASCII)
 _REASON_HAS_LETTER_RE = re.compile(r'[A-Z]', re.ASCII)
 
 
@@ -107,13 +114,13 @@ class GateDecision:
 
 
 def _is_wellformed_digest(value):
-    return isinstance(value, str) and _DIGEST_RE.match(value) is not None
+    return isinstance(value, str) and _DIGEST_RE.fullmatch(value) is not None
 
 
 def _is_uppercase_reason(value):
     if not isinstance(value, str):
         return False
-    if _REASON_RE.match(value) is None:
+    if _REASON_RE.fullmatch(value) is None:
         return False
     return _REASON_HAS_LETTER_RE.search(value) is not None
 
@@ -128,15 +135,26 @@ def decide_execute_gate(approved_digest, recomputed_digest, fresh_reasons):
     recomputed_ok = _is_wellformed_digest(recomputed_digest)
 
     fresh_is_list = isinstance(fresh_reasons, list)
-    fresh_count = len(fresh_reasons) if fresh_is_list else 0
-    fresh_elements_ok = fresh_is_list and all(
-        _is_uppercase_reason(item) for item in fresh_reasons)
+    fresh_count = 0
+    fresh_elements_ok = False
+    passthrough = ()
     if fresh_is_list:
-        passthrough = tuple(
-            item for item in fresh_reasons
-            if _is_uppercase_reason(item))
-    else:
-        passthrough = ()
+        # A list subclass may raise from __len__ or __iter__; the never-raises
+        # contract requires treating that as a fixed INVALID_INPUT refusal.
+        try:
+            fresh_count = len(fresh_reasons)
+            items = list(fresh_reasons)
+        except Exception:
+            fresh_count = 0
+            fresh_elements_ok = False
+            passthrough = ()
+            items = None
+        else:
+            fresh_elements_ok = all(
+                _is_uppercase_reason(item) for item in items)
+            passthrough = tuple(
+                item for item in items
+                if _is_uppercase_reason(item))
 
     reasons = []
     if approved_ok and recomputed_ok and approved_digest != recomputed_digest:
