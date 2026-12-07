@@ -370,7 +370,7 @@ def _mapped_reviewer(task, families, *, store=None):
     return reviewer_key
 
 
-def _select_reviewer(task, requested=None, *, store=None):
+def _select_reviewer(task, requested=None, *, store=None, kind='formal'):
     """Choose the implicit or explicit Reviewer and enforce family separation.
 
     #3678 HF-1b: separation is from every family that wrote the reviewed head
@@ -381,6 +381,21 @@ def _select_reviewer(task, requested=None, *, store=None):
         task if type(task) is dict else None, store)
     if families is None:
         _refuse('REVIEWER_FAMILY_UNSUPPORTED')
+    if kind == 'security':
+        if requested is not None:
+            if requested not in _FORMAL_REVIEWERS:
+                _refuse('REVIEWER_INVALID')
+            if requested != 'codex-reviewer':
+                _refuse('REVIEWER_NOT_ALLOWED')
+        reviewer_key = 'codex-reviewer'
+        from . import reviewer_families
+        if not reviewer_families.reviewer_allowed_for_families(families, reviewer_key):
+            _refuse('SECURITY_REVIEWER_SAME_FAMILY')
+        if not _policy(task, reviewer_key).allowed:
+            _refuse('REVIEWER_NOT_ALLOWED')
+        if store is not None and worker_availability.fresh_quota_fail(store, reviewer_key):
+            _refuse(worker_availability.REFUSAL_CODE)
+        return reviewer_key
     if requested is None:
         order = _formal_reviewer_order()
         mapped = _mapped_reviewer(task, families, store=store)
@@ -480,7 +495,9 @@ def _preflight(store, task_id, executor_task, pr_number, version, *, task=None,
         _refuse('CLAUDE_TASK_ABANDONED')
     # Reviewer family/dispatch refusals precede binding, D6, and PR checks;
     # dispatch-policy details are intentionally normalized to REVIEWER_NOT_ALLOWED.
-    reviewer_key = _select_reviewer(task, reviewer, store=store)
+    reviewer_key = (_select_reviewer(task, reviewer, store=store)
+                    if kind == 'formal'
+                    else _select_reviewer(task, reviewer, store=store, kind=kind))
     binding = task.get('task_binding')
     try:
         task_completion.validate_task_binding(
@@ -2942,7 +2959,7 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
     ``REVIEW_KIND_UNSUPPORTED`` before the store is read, before any preflight,
     claim, Reviewer D6 or session. The kind-aware readers below stay in place.
     """
-    if type(kind) is not str or kind != 'formal':
+    if type(kind) is not str or kind not in ('formal', 'security'):
         _refuse('REVIEW_KIND_UNSUPPORTED')
     clock = post_clock or time.time
     task = store.get(task_id)
@@ -3097,9 +3114,16 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
         if worker_availability.fresh_quota_fail(store, reviewer_key):
             _refuse(worker_availability.REFUSAL_CODE)
         github_login = _resolve_github_login()
-        create(task_id=reviewer_task, base_sha=head, repo_root=repo_root,
-               executor_task=executor_task, github_login=github_login,
-               reviewer_key=reviewer_key)
+        d6_kwargs = {
+            'task_id': reviewer_task, 'base_sha': head, 'repo_root': repo_root,
+            'executor_task': executor_task, 'github_login': github_login,
+            'reviewer_key': reviewer_key,
+        }
+        if create_d6 is None and kind == 'security':
+            d6_kwargs['lease_ref'] = (
+                f'read-only security review of executor task {executor_task} at {head}'
+            )
+        create(**d6_kwargs)
         try:
             if prompt_renderer is None:
                 from . import task_submission_cli

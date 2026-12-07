@@ -206,10 +206,13 @@ def blocking_findings(body):
                   key=lambda fid: int(fid[1:]))
 
 
-def verdict_event_id(task_id, run_id, head, version, outcome, comment_id):
+def verdict_event_id(task_id, run_id, head, version, outcome, comment_id, *,
+                     kind='formal'):
     """Hash the identity of one REVIEWER completion event."""
     identity = {'task': task_id, 'run': run_id, 'head': head,
                 'version': version, 'outcome': outcome, 'comment_id': comment_id}
+    if kind == review_classify.KIND_SECURITY:
+        identity['kind'] = 'security'
     return hashlib.sha256(json.dumps(
         identity, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()[:32]
 
@@ -556,8 +559,11 @@ def _completed_claim_result(task, claim, *, version):
             (word == review_classify.WORD_PASS) !=
             (outcome == review_classify.WORD_PASS)):
         _refuse('REVIEW_RESULT_INVALID')
+    claim_kind = review_classify.classify_item_kind(claim)
     identity = {'task': task_id, 'run': run_id, 'head': head,
                 'version': version, 'outcome': latest[2], 'comment_id': latest[1]}
+    if claim_kind == review_classify.KIND_SECURITY:
+        identity['kind'] = 'security'
     event_id = hashlib.sha256(json.dumps(
         identity, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()[:32]
     return latest, event_id
@@ -789,7 +795,8 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
     ``REVIEW_KIND_UNSUPPORTED`` before the store or GitHub is read and before
     any event is written.
     """
-    if type(kind) is not str or kind != review_classify.KIND_FORMAL:
+    if (type(kind) is not str or
+            kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)):
         _refuse('REVIEW_KIND_UNSUPPORTED')
     if (type(version) is not int or not 1 <= version <= 9999 or
             type(pr_number) is not int or not 1 <= pr_number <= 9999999 or
@@ -821,7 +828,7 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
         if len(ruling_claims) == 1:
             _refuse('REVIEW_RESULT_CLAIM_INVALID')
         raise
-    if review_classify.classify_item_kind(claim) != review_classify.KIND_FORMAL:
+    if review_classify.classify_item_kind(claim) != kind:
         _refuse('REVIEW_RESULT_CLAIM_INVALID')
     if (task.get('schema_version') != 2 or
             type(task.get('run_id')) is not str or _HEX32.fullmatch(task['run_id']) is None or
@@ -834,10 +841,11 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
     latest_body = None
     latest_comment = None
     event_id = None
+    comments = ()
     if claim.get('state') == 'COMPLETED':
         latest, event_id = _completed_claim_result(task, claim, version=version)
         latest_body = claim['review_result']['review_text']
-    else:
+    elif kind == review_classify.KIND_FORMAL:
         get = task_completion._github_get if github_get is None else github_get
         comments = get(f'issues/{pr_number}/comments?per_page=100')
         if type(comments) is not list or len(comments) >= 100:
@@ -860,21 +868,24 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
 
     payload = {'outcome': outcome, 'head': head, 'version': version,
                'comment_id': comment_id, 'findings_count': findings_count}
+    if kind == review_classify.KIND_SECURITY:
+        payload['kind'] = 'security'
     payload_bytes = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
     if len(payload_bytes) > 512:
         _refuse('REVIEW_RESULT_INVALID')
     payload_sha256 = hashlib.sha256(payload_bytes).hexdigest()
     if event_id is None:
         event_id = verdict_event_id(task_id, task['run_id'], head, version,
-                                    outcome, comment_id)
-    settle = (claim.get('state') == 'UNKNOWN' and
+                                    outcome, comment_id, kind=kind)
+    settle = (kind == review_classify.KIND_FORMAL and
+              claim.get('state') == 'UNKNOWN' and
               _settle_candidate(task, claim, comments, head=head, version=version))
     if settle and not _reviewer_session_bound(claim, common_dir):
         # #1909 item 2: completion could never verify an unbound Reviewer
         # session, so the claim stays UNKNOWN and no event is recorded.
         _refuse('REVIEW_REVIEWER_SESSION_UNBOUND')
     text_binding = {}
-    if claim.get('state') == 'DISPATCHED':
+    if kind == review_classify.KIND_FORMAL and claim.get('state') == 'DISPATCHED':
         # #2970: a held FAIL that this classification supersedes is dropped
         # before the screen runs: a screen refusal stops with no later write.
         held = claim.get('comment_result')
@@ -890,26 +901,30 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
             # can later hold that text and no other.
             text_binding['review_text_sha256'] = review_text_digest(
                 qualified['review_text'])
+    session_prefix = ('secreview-' if kind == review_classify.KIND_SECURITY
+                      else 'review-')
     result = store.record_completion_event(
         task_id, event_id=event_id, run_id=task['run_id'],
-        session_id='review-' + event_id, source='REVIEWER', source_sha=head,
+        session_id=session_prefix + event_id, source='REVIEWER', source_sha=head,
         sequence=0, payload_sha256=payload_sha256,
         review_kind=kind, **text_binding)
     if settle:
         _settle_unknown_claim(store, task, claim, comments, head=head, version=version)
     # Before the usage write, so a usage error never leaves a superseded FAIL.
-    if claim.get('state') == 'DISPATCHED':
-        _hold_claude_fail(
+    if kind == review_classify.KIND_FORMAL:
+        if claim.get('state') == 'DISPATCHED':
+            _hold_claude_fail(
+                store, task_id, executor_task=executor_task, pr_number=pr_number,
+                version=version, kind=kind, comment=latest_comment, event_id=event_id)
+        _record_claude_claim_usage(
             store, task_id, executor_task=executor_task, pr_number=pr_number,
-            version=version, kind=kind, comment=latest_comment, event_id=event_id)
-    _record_claude_claim_usage(
-        store, task_id, executor_task=executor_task, pr_number=pr_number,
-        version=version, kind=kind, config_dir=config_dir,
-        reviewer_session_done=reviewer_session_done)
+            version=version, kind=kind, config_dir=config_dir,
+            reviewer_session_done=reviewer_session_done)
     output = {'state': outcome, 'event_id': event_id,
               'created': result['created'], 'comment_id': comment_id,
               'head': head, 'version': version}
-    if result['created'] is True and latest is not None:
+    if (kind == review_classify.KIND_FORMAL and
+            result['created'] is True and latest is not None):
         counts = _inline_copies(pr_number, head, latest_body,
                                 inline_io=inline_io, github_get=github_get)
         if counts is not None:

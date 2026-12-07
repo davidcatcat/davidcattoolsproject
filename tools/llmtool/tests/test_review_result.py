@@ -754,7 +754,7 @@ class ReviewKindTests(unittest.TestCase):
                 calls.append('github_get')
                 return []
 
-            for kind in ('security', 'invalid', '', 'FORMAL', None, 1):
+            for kind in ('invalid', '', 'FORMAL', None, 1):
                 with self.subTest(kind=kind):
                     calls.clear()
                     with self.assertRaises(LLMToolError) as caught:
@@ -832,12 +832,12 @@ class ReviewKindTests(unittest.TestCase):
             self.assertEqual(after_task['review_dispatch_claim'], seeded_claims)
             self.assertEqual(after_task['completion_events'], seeded_events)
 
-            # PR 1 has no security writer: the kind is refused and nothing changes.
+            # #3628: a formal claim at version 1 is never returned for kind='security'.
             with self.assertRaises(LLMToolError) as caught:
                 review_result.record_review_result(
                     store=family_store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
                     version=1, kind='security')
             self.assertEqual(caught.exception.review_dispatch_code,
-                             'REVIEW_KIND_UNSUPPORTED')
+                             'REVIEW_RESULT_CLAIM_MISSING')
             self.assertEqual(store.get(TASK)['completion_events'], seeded_events)
             self.assertEqual(store.get(TASK)['review_dispatch_claim'], seeded_claims)

@@ -543,7 +543,7 @@ class ReviewDispatchTests(unittest.TestCase):
         def record(name):
             return lambda *args, **kwargs: calls.append(name)
 
-        for kind in ('security', 'invalid_kind', '', 'FORMAL', None, 1):
+        for kind in ('invalid_kind', '', 'FORMAL', None, 1):
             with self.subTest(kind=kind):
                 calls.clear()
                 with patch.object(review_dispatch, '_preflight',
@@ -579,16 +579,16 @@ class ReviewDispatchTests(unittest.TestCase):
         }
         self.store.data.update(task_data)
         self.store.path.write_text(json.dumps(self.store.data))
-        # A formal dispatch outside 1..90 is refused on its range; any other
-        # kind is refused on the kind itself (PR 1 has no security writer).
+        # A formal dispatch outside 1..90 is refused on its range; a security
+        # dispatch outside 91..9999 is refused on its range; any other kind is
+        # refused on the kind itself.
         cases = [
             ('formal', 91, 'REVIEW_VERSION_RANGE_INVALID'),
             ('formal', 0, 'REVIEW_VERSION_RANGE_INVALID'),
             ('formal', 92, 'REVIEW_VERSION_RANGE_INVALID'),
-            ('security', 1, 'REVIEW_KIND_UNSUPPORTED'),
-            ('security', 90, 'REVIEW_KIND_UNSUPPORTED'),
-            ('security', 91, 'REVIEW_KIND_UNSUPPORTED'),
-            ('security', 10000, 'REVIEW_KIND_UNSUPPORTED'),
+            ('security', 1, 'REVIEW_VERSION_RANGE_INVALID'),
+            ('security', 90, 'REVIEW_VERSION_RANGE_INVALID'),
+            ('security', 10000, 'REVIEW_VERSION_RANGE_INVALID'),
             ('invalid_kind', 1, 'REVIEW_KIND_UNSUPPORTED'),
         ]
         executor = SimpleNamespace(
