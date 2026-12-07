@@ -47,18 +47,20 @@ class ReasonOrderTest(unittest.TestCase):
                           'filter-attribute', 'submodules'))
 
     def test_reasons_are_stable_codes_and_never_carry_input_values(self):
-        reasons = evaluate([(['remote.origin.promisor', 'zzz-value-77'],)],
-                           [(['src', 'filter', 'zzz-driver-99'])],
-                           True)
+        config = [('remote.origin.promisor', 'zzz-value-77'),
+                  ('filter.zz.process', 'zzz-driver-99')]
+        attributes = [('zzz-path', 'filter', 'zzz-attr-value')]
+        reasons = evaluate(config, attributes, True)
         self.assertEqual(
             reasons,
-            [REASON_PARTIAL_CLONE, REASON_FILTER_ATTRIBUTE,
-             REASON_SUBMODULES])
+            [REASON_PARTIAL_CLONE, REASON_FILTER_DRIVER,
+             REASON_FILTER_ATTRIBUTE, REASON_SUBMODULES])
         for reason in reasons:
             self.assertIn(reason, REASONS_IN_ORDER)
-            self.assertNotIn('zzz-value-77', reason)
-            self.assertNotIn('zzz-driver-99', reason)
-            self.assertNotIn('src', reason)
+        for value in ('zzz-value-77', 'zzz-driver-99', 'zzz-attr-value',
+                      'zzz-path'):
+            for reason in reasons:
+                self.assertNotIn(value, reason)
 
 
 class SupportedTest(unittest.TestCase):
@@ -164,7 +166,9 @@ class AllReasonsTogetherTest(unittest.TestCase):
 
     def test_each_reason_is_reported_at_most_once(self):
         config = [('remote.a.promisor', 'true'),
-                  ('remote.b.partialclone', 'true')]
+                  ('remote.b.partialclone', 'true'),
+                  ('filter.lfs.process', 'some-driver'),
+                  ('filter.smudge.clean', 'other-driver')]
         attributes = [('p1', 'filter', 'x'), ('p2', 'filter', 'y')]
         self.assertEqual(evaluate(config, attributes, True),
                          list(REASONS_IN_ORDER))
