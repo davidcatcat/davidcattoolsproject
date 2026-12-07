@@ -539,7 +539,7 @@ class RouteHandoffRepair3678Tests(unittest.TestCase):
         )
         with mock.patch.object(task_completion, 'read_d6_registration', return_value=agy_reg):
             families = reviewer_families.head_writer_families(root, store)
-            self.assertEqual(families, frozenset({'claude', 'gemini'}))
+            self.assertEqual(families, frozenset({'claude', 'other'}))
             self.assertFalse(reviewer_families.reviewer_allowed_for_families(families, 'claude-reviewer'))
             self.assertFalse(reviewer_families.reviewer_allowed_for_families(families, 'agy-reviewer'))
             self.assertTrue(reviewer_families.reviewer_allowed_for_families(families, 'codex-reviewer'))

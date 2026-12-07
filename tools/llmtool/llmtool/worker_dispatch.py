@@ -998,10 +998,11 @@ def task_store_attempts(current, changes):
     stored_failures = current.get('start_failures')
     archive_full = (type(stored_failures) is list and
                     len(stored_failures) >= MAX_START_RETRIES_PER_TASK)
-    if (new_developer.get('state') == 'DEVELOPER_PENDING' and
-            new_developer.get('provider_profile') == old_profile and (
-            (old_profile == 'claude' and old_state == 'BLOCKED') or
-            (('start_failures' in changes or archive_full) and (
+    same_profile = new_developer.get('provider_profile') == old_profile
+    if (new_developer.get('state') == 'DEVELOPER_PENDING' and (
+            (old_profile == 'claude' and old_state == 'BLOCKED' and
+             (same_profile or 'start_failures' in changes)) or
+            (('start_failures' in changes or (archive_full and same_profile)) and (
                 (old_profile == 'agy' and old_state == 'BLOCKED') or
                 (old_profile == 'gw-agent' and old_state == 'DEVELOPER_UNAVAILABLE'))))):
         worker = worker_key_for(old_profile)
