@@ -956,6 +956,12 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         cont_id = 'd' * 32
         now = '2026-12-06T00:00:00Z'
 
+        root_lineage = {
+            'lineage_id': root_id, 'kind': 'root', 'parent': None,
+            'replaces': [], 'state': 'OPEN', 'reason': None,
+            'base_sha': HEAD, 'recorded_at': now,
+        }
+
         cases = (
             ('root', self._repair_source_record(task_id=root_id), []),
             ('split_child', self._repair_source_record(
@@ -965,7 +971,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
                     'replaces': [], 'state': 'OPEN', 'reason': 'split',
                     'base_sha': HEAD, 'recorded_at': now,
                 },
-            ), [self._valid_task_store_record(None, task_id=root_id)]),
+            ), [self._valid_task_store_record(None, task_id=root_id, lineage=root_lineage)]),
             ('replan', self._repair_source_record(
                 task_id=replan_id,
                 lineage={
@@ -974,7 +980,7 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
                     'base_sha': HEAD, 'recorded_at': now,
                 },
             ), [
-                self._valid_task_store_record(None, task_id=root_id),
+                self._valid_task_store_record(None, task_id=root_id, lineage=root_lineage),
                 self._valid_task_store_record(None, task_id=child_id),
             ]),
             ('continuation', self._repair_source_record(
@@ -987,20 +993,21 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             with self.subTest(kind=name):
                 store = self._new_store(target_rec, *extra_records)
                 dispatched = []
-                review_repair.repair_review(
-                    store=store,
-                    task_id=target_rec['task_id'],
-                    executor_task=EXECUTOR,
-                    pr_number=PR,
-                    github_get=_github_comments(target_rec),
-                    dispatch_adapter=lambda **req: dispatched.append(req) or {'status': 'DISPATCHED'},
-                    current_head=lambda _t, _e: HEAD,
-                    repair_task_recorder=lambda **req: {
-                        'task_id': req['repair_task_id'],
-                        'pm_assignment': {'acceptance': ['Repair the finding.']},
-                    },
-                    pm_guidance=GUIDANCE,
-                )
+                with patch.object(task_store, 'TaskStore', lambda *_a, **_k: store):
+                    review_repair.repair_review(
+                        store=store,
+                        task_id=target_rec['task_id'],
+                        executor_task=EXECUTOR,
+                        pr_number=PR,
+                        github_get=_github_comments(target_rec),
+                        dispatch_adapter=lambda **req: dispatched.append(req) or {'status': 'DISPATCHED'},
+                        current_head=lambda _t, _e: HEAD,
+                        repair_task_recorder=lambda **req: {
+                            'task_id': req['repair_task_id'],
+                            'pm_assignment': {'acceptance': ['Repair the finding.']},
+                        },
+                        pm_guidance=GUIDANCE,
+                    )
                 self.assertEqual(len(dispatched), 1)
                 self.assertEqual(dispatched[0]['packet']['pm_guidance'], GUIDANCE)
                 claim = store.get(target_rec['task_id'])['review_repair_claims'][0]
