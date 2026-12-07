@@ -26,7 +26,7 @@ REPO = 'example-owner/example-repo'
 OTHER_REPO = 'example-owner/other-repo'
 HEAD = 'a' * 40
 OTHER_HEAD = 'b' * 40
-APP = 4242
+APP = 15368
 PATH_A = '.github/workflows/synthetic-a.yml'
 PATH_B = '.github/workflows/synthetic-b.yml'
 OTHER_PATH = '.github/workflows/synthetic-other.yml'
@@ -187,8 +187,8 @@ class ConfiguredOrderTest(unittest.TestCase):
         self.assertEqual(answer.code, GITHUB_CHECK_FLOW_READY)
         self.assertTrue(answer.ready)
         self.assertEqual(answer.evidence, (
-            _expected(NAME_B, 'passed', 'PASS'),
-            _expected(NAME_A, 'passed', 'PASS'),
+            _expected(NAME_B, 'passed', 'passed'),
+            _expected(NAME_A, 'passed', 'passed'),
         ))
         self.assertEqual(answer.items, answer.evidence)
         self.assertEqual(answer.required_checks, answer.evidence)
@@ -242,7 +242,7 @@ class NonPassedCheckTest(unittest.TestCase):
                 self.assertEqual(answer.code, GITHUB_CHECK_FLOW_READY)
                 self.assertEqual(len(answer.evidence), 2)
                 self.assertEqual(answer.evidence[0], _expected(
-                    NAME_A, 'passed', 'PASS'))
+                    NAME_A, 'passed', 'passed'))
                 self.assertEqual(answer.evidence[1].state, expected_state)
                 self.assertNotEqual(answer.evidence[1].state, 'passed')
 
@@ -253,7 +253,7 @@ class ReadFailureTest(unittest.TestCase):
     def _assert_fail_closed(self, read, **kwargs):
         answer = _flow(read=read, **kwargs)
         self.assertEqual(answer.code, GITHUB_CHECK_FLOW_READY)
-        self.assertEqual(answer.evidence[0], _expected(NAME_A, 'passed', 'PASS'))
+        self.assertEqual(answer.evidence[0], _expected(NAME_A, 'passed', 'passed'))
         self.assertEqual(answer.evidence[1].state, 'unknown')
         self.assertNotIn(self.MARKER, repr(answer))
         return answer
@@ -275,8 +275,10 @@ class ReadFailureTest(unittest.TestCase):
 
     def test_read_that_answers_too_large_gives_unknown_without_its_text(self):
         read = Read()
-        read.raw_for[CHECK_B] = self.MARKER + ('x' * 200)
-        self._assert_fail_closed(read, max_bytes=32)
+        # The bound admits the other check's normal answers; only this text is
+        # over it.
+        read.raw_for[CHECK_B] = self.MARKER + ('x' * 4096)
+        self._assert_fail_closed(read, max_bytes=1024)
 
 
 class PlanRefusalTest(unittest.TestCase):
