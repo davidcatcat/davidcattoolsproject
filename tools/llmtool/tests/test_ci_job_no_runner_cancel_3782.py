@@ -208,6 +208,16 @@ class CompletionCancelledOutcomeTests(unittest.TestCase):
         self.assertEqual(result['check_outcomes'], {_CHECK_NAME: 'FAILED'})
         self.assertEqual(result['successful_checks'], [])
 
+    def test_trusted_cancelled_job_without_runner_metadata_is_failed(self):
+        # A job whose trusted-runner check passes keeps FAILED even when the
+        # runner metadata is absent (a github-hosted job shape); the
+        # never-assigned rule only replaces the trust refusal (#3782).
+        with mock.patch.object(task_completion, '_trusted_ci_runner',
+                               return_value=True):
+            result = _collect(jobs=[_make_job(runner_name=None, steps=[])])
+        self.assertEqual(result['check_outcomes'], {_CHECK_NAME: 'FAILED'})
+        self.assertEqual(result['successful_checks'], [])
+
 
 def _advance_run():
     return {

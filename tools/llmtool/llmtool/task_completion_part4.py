@@ -167,7 +167,8 @@ def _job_never_assigned(job, run):
     A required job that completed cancelled with no runner name and no steps
     was never assigned a runner, whether the run came from a pull_request
     event or the workflow_dispatch fallback used after a merge. A job with any
-    runner name or any step keeps the previous outcome.
+    runner name or any step keeps the previous outcome, as does a job whose
+    trusted-runner check passes (for example a github-hosted job).
     """
     if type(run) is not dict:
         return False
@@ -322,9 +323,12 @@ def _collect_one_ci_workflow(*, pr_number, result_sha, workflow_path,
     elif (run.get('status') != 'completed' or job.get('status') != 'completed' or
           check.get('status') != 'completed'):
         check_outcomes[check_name] = 'PENDING'
-    elif _job_never_assigned(job, run):
+    elif (_job_never_assigned(job, run) and
+          not _trusted_ci_runner(job, mode=mode, runner_names=runner_names,
+                                 runner_labels=runner_labels)):
         # #3782: only a cancelled job that never got a runner is a cancelled
-        # outcome. A cancelled job that did run keeps the FAILED outcome.
+        # outcome. A cancelled job that did run, or one whose trusted-runner
+        # check passes (for example a github-hosted job), keeps FAILED.
         check_outcomes[check_name] = 'CANCELLED'
     elif (run.get('conclusion') in ('success', 'failure', 'cancelled', 'timed_out',
                                      'action_required', 'startup_failure', 'stale',
