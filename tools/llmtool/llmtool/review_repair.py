@@ -1703,17 +1703,36 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                 task, executor_task=executor_task, pr_number=pr_number,
                 github_get=github_get, body_holder=body_holder)
         else:
+            sec_body = []
+            sec_result = None
             try:
-                packet, _event = _failed_security_event(
+                sec_result = _failed_security_event(
                     task, executor_task=executor_task, pr_number=pr_number,
-                    body_holder=body_holder)
-                packet_kind = 'security'
+                    body_holder=sec_body)
             except LLMToolError as exc:
                 if getattr(exc, 'review_repair_code', None) != 'REVIEW_FAIL_EVENT_MISSING':
                     raise
-                packet, _event = _failed_event(
+            formal_body = []
+            formal_result = None
+            try:
+                formal_result = _failed_event(
                     task, executor_task=executor_task, pr_number=pr_number,
-                    github_get=github_get, body_holder=body_holder)
+                    github_get=github_get, body_holder=formal_body)
+            except LLMToolError as exc:
+                if getattr(exc, 'review_repair_code', None) != 'REVIEW_FAIL_EVENT_MISSING':
+                    raise
+            if sec_result is None and formal_result is None:
+                _refuse('REVIEW_FAIL_EVENT_MISSING')
+            if formal_result is None or (
+                    sec_result is not None and
+                    sec_result[1].get('received_at', '') >=
+                    formal_result[1].get('received_at', '')):
+                packet, _event = sec_result
+                body_holder.extend(sec_body)
+                packet_kind = review_classify.KIND_SECURITY
+            else:
+                packet, _event = formal_result
+                body_holder.extend(formal_body)
     else:
         packet = _remote_test_failure(task, executor_task=executor_task,
                                       pr_number=pr_number, receipt=remote_test_receipt,
