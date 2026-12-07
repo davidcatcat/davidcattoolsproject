@@ -287,7 +287,7 @@ def _validate_schema(value) -> OwnerAnchors:
     if "issue" not in policy_keys or not (policy_keys <= _GW_AGENT_POLICY_ALLOWED):
         _fail("OWNER_ANCHORS_SCHEMA_INVALID")
     issue = policy["issue"]
-    if type(issue) is not int or not 1 <= issue <= 10**9:
+    if type(issue) is not int or issue != 120:
         _fail("OWNER_ANCHORS_SCHEMA_INVALID")
     comment_id = policy.get("comment_id")
     if comment_id is not None and (type(comment_id) is not int or not 1 <= comment_id <= 10**15):

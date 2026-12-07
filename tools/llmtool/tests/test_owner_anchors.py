@@ -285,7 +285,7 @@ class OwnerAnchorsTests(unittest.TestCase):
                 self._write_json(_valid_payload(retain_release_issues=bad_issues))
                 self._assert_error("OWNER_ANCHORS_SCHEMA_INVALID")
 
-        for bad_issue in (0, -1, True, "120", 10**9 + 1, None):
+        for bad_issue in (0, -1, 1, 119, 121, True, "120", 10**9 + 1, None):
             with self.subTest(issue=bad_issue):
                 self._write_json(_valid_payload(gw_agent_policy={"issue": bad_issue}))
                 self._assert_error("OWNER_ANCHORS_SCHEMA_INVALID")
