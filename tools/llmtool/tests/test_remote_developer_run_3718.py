@@ -756,6 +756,35 @@ class CleanupAndScreenRefusalTests(unittest.TestCase):
             self.assertFalse(res['removal_confirmed'])
             self.assertEqual(res['removal'], 'REMOVE_FAILED')
 
+    def test_remove_transport_exception_reports_unconfirmed_and_releases_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            dir_t = _ScriptedDirTransport(
+                remove_fail=RuntimeError('synthetic remove transport failure')
+            )
+            res = rdr.run_remote_developer(
+                host_entry=_host_entry(), d6_root=d6, head_sha=SHA, ref=REF,
+                write_paths=(), account_name='acct-alpha',
+                run_fn=lambda _r, _m: 'ok', dir_transport=dir_t,
+                process_transport=_framed_process_transport(),
+            )
+            self.assertFalse(res['ok'])
+            self.assertEqual(res['code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
+            self.assertFalse(res['removal_confirmed'])
+            self.assertEqual(res['removal'], rrd.HOST_FAILED)
+            self.assertEqual([c[0] for c in dir_t.calls], ['prepare', 'collect', 'remove'])
+
+            # Host lock must be released so a subsequent run is admitted.
+            dir_t_next = _ScriptedDirTransport()
+            next_res = rdr.run_remote_developer(
+                host_entry=_host_entry(), d6_root=d6, head_sha=SHA, ref=REF,
+                write_paths=(), account_name='acct-alpha',
+                run_fn=lambda _r, _m: 'ok-after', dir_transport=dir_t_next,
+                process_transport=_framed_process_transport(),
+            )
+            self.assertTrue(next_res['ok'], next_res)
+
     def test_unconfirmed_removal_after_prepare_or_collect_failure_reports_unconfirmed(self):
         with tempfile.TemporaryDirectory() as tmp:
             d6 = Path(tmp) / 'd6'

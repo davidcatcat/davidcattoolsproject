@@ -465,20 +465,25 @@ def run_remote_developer(
     finally:
         try:
             if remote_dir is not None and not removed_by_step:
-                rem = remote_run_dir.remove(
-                    user=entry['user'],
-                    host=entry['host'],
-                    directory=remote_dir,
-                    timeout=timeout,
-                    base=effective_base,
-                    transport=dir_transport,
-                )
-                if rem.get('ok') and rem.get('state') in ('REMOVED', 'ALREADY_GONE'):
-                    removal_state = rem['state']
-                    removal_confirmed = True
-                else:
-                    removal_state = rem.get('code', remote_run_dir.HOST_FAILED)
+                try:
+                    rem = remote_run_dir.remove(
+                        user=entry['user'],
+                        host=entry['host'],
+                        directory=remote_dir,
+                        timeout=timeout,
+                        base=effective_base,
+                        transport=dir_transport,
+                    )
+                except Exception:
+                    removal_state = remote_run_dir.HOST_FAILED
                     removal_confirmed = False
+                else:
+                    if rem.get('ok') and rem.get('state') in ('REMOVED', 'ALREADY_GONE'):
+                        removal_state = rem['state']
+                        removal_confirmed = True
+                    else:
+                        removal_state = rem.get('code', remote_run_dir.HOST_FAILED)
+                        removal_confirmed = False
         finally:
             _release_host_lock(host_key, lock_fd)
 
