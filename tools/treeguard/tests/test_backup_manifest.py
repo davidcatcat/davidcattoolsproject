@@ -1,15 +1,15 @@
 """Tests for the standalone SHA-256 backup manifest module (issue #2787).
 
 The tests use only the standard library.  Every file and directory they create
-lives under a temporary directory made in ``setUp`` and removed by ``cleanup``.
-Because the interpreter caches this module and the package before any test can
-make a temporary directory, discovery removes those import caches (only) so the
-source tree is left unchanged.
+lives under a temporary directory made in ``setUp`` and removed by ``cleanup``;
+they never write in the source tree or the home directory.  Import caches that
+the interpreter writes while discovering this module are left untouched: the
+tests neither create nor delete anything beside the source files, and no switch
+that changes interpreter bytecode writing is set.
 """
 
 import ast
 import hashlib
-import importlib.util
 import json
 import os
 import sys
@@ -21,50 +21,6 @@ from unittest import mock
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-
-_TESTS_DIR = Path(__file__).resolve().parent
-_PACKAGE_DIR = PROJECT_ROOT / 'treeguard'
-
-
-def _cache_path(source):
-    """The import-cache path for ``source``, or None when unsupported."""
-    try:
-        return Path(importlib.util.cache_from_source(str(Path(source).resolve())))
-    except (NotImplementedError, ValueError):
-        return None
-
-
-def _discard_import_caches():
-    """Remove caches written next to these modules during discovery.
-
-    The interpreter writes this module's cache before its first line runs and
-    the imports below add the package's caches.  Deleting them keeps discovery
-    from leaving anything in the source tree; how the interpreter writes caches
-    is not changed.
-    """
-    for directory in (_TESTS_DIR, _PACKAGE_DIR):
-        cache_dir = directory / '__pycache__'
-        try:
-            entries = list(cache_dir.iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            try:
-                entry.unlink()
-            except OSError:
-                pass
-        try:
-            cache_dir.rmdir()
-        except OSError:
-            pass
-
-
-_own_cache = _cache_path(__file__)
-if _own_cache is not None:
-    try:
-        _own_cache.unlink()
-    except OSError:
-        pass
 
 from treeguard import backup_manifest
 from treeguard.backup_manifest import (  # noqa: E402
@@ -86,7 +42,11 @@ from treeguard.backup_manifest import (  # noqa: E402
     verify_manifest,
 )
 
-_discard_import_caches()
+
+def _source_tree_entries():
+    """Every path below the source tree, relative to its root."""
+    return {path.relative_to(PROJECT_ROOT)
+            for path in PROJECT_ROOT.rglob('*')}
 
 
 class BackupManifestTests(unittest.TestCase):
@@ -350,12 +310,15 @@ class BackupManifestTests(unittest.TestCase):
         self.assertEqual(manifest.files['large.bin'].digest,
                          hashlib.sha256(data).hexdigest())
 
-    def test_discovery_leaves_no_import_cache_in_the_source_tree(self):
-        for source in (Path(__file__).resolve(),
-                       Path(backup_manifest.__file__).resolve()):
-            cache = _cache_path(source)
-            if cache is not None:
-                self.assertFalse(cache.exists(), str(cache))
+    def test_tests_write_only_under_their_temporary_directory(self):
+        # The temporary root is outside the source tree, and building and
+        # verifying must not add a file or directory beside the sources.
+        self.assertNotIn(PROJECT_ROOT, self.root.parents, self.root)
+        before = _source_tree_entries()
+        self.write('alpha.bin', b'alpha data')
+        manifest = build_manifest(self.backup, ['alpha.bin'])
+        self.assertTrue(verify_manifest(self.backup, manifest).verified)
+        self.assertEqual(_source_tree_entries(), before)
 
     def test_module_is_standalone_and_has_no_bytecode_switch(self):
         source = Path(
