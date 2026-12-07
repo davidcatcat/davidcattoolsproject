@@ -179,7 +179,7 @@ class DecideSigninProbeTests(unittest.TestCase):
                 Exploding(),
                 object(),
                 Ellipsis,
-                bytes("x"),
+                b"x",
                 (1, 2),
                 {"x": 1},
                 float("nan"),
@@ -199,7 +199,7 @@ class DecideSigninProbeTests(unittest.TestCase):
                     self.assertEqual(d.status, _REFUSED)
                     self.assertIn(d.code, (_CODE_SIGNIN_FAILED, _CODE_PROBE_UNKNOWN))
 
-        for index, label in enumerate((Exploding(), object(), bytes("x"))):
+        for index, label in enumerate((Exploding(), object(), b"x")):
             with self.subTest(label_slot=index):
                 try:
                     d = _f(label, True, False, 0, False)
