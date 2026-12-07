@@ -174,20 +174,34 @@ class Ec2TimeoutReportTest(unittest.TestCase):
                 ),
             ])
 
+            # Task with TIMEOUT and producer 'NO_FINAL' sentinel, band: 60s-299s.
+            task_t4 = '1' * 31 + 'a'
+            _write_task(state_dir, task_t4, [
+                _make_receipt(
+                    task_id=task_t4,
+                    result='TIMEOUT',
+                    started_at='2026-12-01T03:30:00Z',
+                    ended_at='2026-12-01T03:31:00Z',
+                    elapsed_s=60,
+                    modules=['test_hang_three'],
+                    final=['NO_FINAL'],
+                ),
+            ])
+
             output = self._run_main(state_dir)
 
-            self.assertIn('TIMEOUT receipts: 3', output)
+            self.assertIn('TIMEOUT receipts: 4', output)
             self.assertIn('Unreadable records: 0', output)
 
             # PASS/FAIL task must not be reported.
             self.assertNotIn(task_pass, output)
 
-            # Each TIMEOUT receipt's details must appear.
+            # Each TIMEOUT receipt's details must appear, excluding the running module from finished.
             self.assertIn(
                 f'- task_id={task_t1} started_at=2026-12-01T01:05:00Z '
                 'ended_at=2026-12-01T01:10:45Z elapsed_s=345 planned=3 '
                 'running_module=test_slow_two '
-                'finished=[test_one: OK (skipped=1), test_slow_two: TIMEOUT]',
+                'finished=[test_one: OK (skipped=1)]',
                 output,
             )
             self.assertIn(
@@ -200,15 +214,21 @@ class Ec2TimeoutReportTest(unittest.TestCase):
                 f'- task_id={task_t3} started_at=2026-12-01T03:00:00Z '
                 'ended_at=2026-12-01T03:00:45Z elapsed_s=45 planned=3 '
                 'running_module=test_hang_three '
-                'finished=[test_m1: OK, test_m2: OK (skipped=2), '
-                'test_hang_three: TIMEOUT]',
+                'finished=[test_m1: OK, test_m2: OK (skipped=2)]',
+                output,
+            )
+            self.assertIn(
+                f'- task_id={task_t4} started_at=2026-12-01T03:30:00Z '
+                'ended_at=2026-12-01T03:31:00Z elapsed_s=60 planned=1 '
+                'running_module=test_hang_three finished=[(none)]',
                 output,
             )
 
             # Grouped totals by running module and elapsed-time band.
             self.assertIn('- test_slow_two: 2', output)
-            self.assertIn('- test_hang_three: 1', output)
+            self.assertIn('- test_hang_three: 2', output)
             self.assertIn('- <60s: 1', output)
+            self.assertIn('- 60s-299s: 1', output)
             self.assertIn('- 300s-599s: 1', output)
             self.assertIn('- 600s-1199s: 1', output)
 
@@ -301,6 +321,17 @@ class Ec2TimeoutReportTest(unittest.TestCase):
                     final=['MALFORMED_FINAL_FREE_TEXT'],
                 ),
             ])
+            _write_task(state_dir, '8' * 32, [
+                _make_receipt(
+                    task_id='8' * 32,
+                    result='TIMEOUT',
+                    started_at='2026-12-01T05:00:00Z',
+                    ended_at='2026-12-01T05:02:00Z',
+                    elapsed_s=120,
+                    modules=['test_only'],
+                    final=['OK (arbitrary=1)'],
+                ),
+            ])
             # 6. Valid record with one valid TIMEOUT receipt
             _write_task(state_dir, good_id, [
                 _make_receipt(
@@ -317,12 +348,13 @@ class Ec2TimeoutReportTest(unittest.TestCase):
             output = self._run_main(state_dir)
 
             self.assertIn('TIMEOUT receipts: 1', output)
-            self.assertIn('Unreadable records: 7', output)
+            self.assertIn('Unreadable records: 8', output)
             self.assertIn(f'task_id={good_id}', output)
             self.assertIn('- 60s-299s: 1', output)
             self.assertNotIn('/var/log/malformed-task-id.log', output)
             self.assertNotIn('/var/log/malformed-module.log', output)
             self.assertNotIn('MALFORMED_FINAL_FREE_TEXT', output)
+            self.assertNotIn('OK (arbitrary=1)', output)
 
     def test_script_writes_nothing_to_state_dir_or_missing_dir(self):
         task_id = '0' * 32

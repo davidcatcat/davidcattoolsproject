@@ -13,7 +13,11 @@ _TASK_ID_RE = re.compile(r'[0-9a-f]{32}')
 _TIMESTAMP_RE = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ')
 _MODULE_NAME_RE = re.compile(r'test_[a-z0-9_]{1,80}')
 _FINAL_WORD_RE = re.compile(
-    r'OK|TIMEOUT|(?:OK|FAILED) \([a-z]+=[0-9]+(?:, [a-z]+=[0-9]+)*\)'
+    r'OK|TIMEOUT|NO_FINAL|'
+    r'OK \((?:skipped|expected failures)=[0-9]+'
+    r'(?:, (?:skipped|expected failures)=[0-9]+)*\)|'
+    r'FAILED \((?:failures|errors|unexpected successes)=[0-9]+'
+    r'(?:, (?:failures|errors|unexpected successes)=[0-9]+)*\)'
 )
 
 
@@ -46,7 +50,7 @@ def elapsed_band(elapsed_s):
 def _running_module(modules, final):
     """Return the module running when the timeout hit, or UNKNOWN."""
     for index, word in enumerate(final):
-        if word == 'TIMEOUT' and index < len(modules):
+        if word in ('TIMEOUT', 'NO_FINAL') and index < len(modules):
             return modules[index]
     if len(final) < len(modules):
         return modules[len(final)]
@@ -95,7 +99,11 @@ def _extract_timeout_receipt(record, receipt):
 
     modules = list(raw_modules)
     final = list(raw_final)
-    finished = list(zip(modules, final))
+    finished = []
+    for module, word in zip(modules, final):
+        if word in ('TIMEOUT', 'NO_FINAL'):
+            break
+        finished.append((module, word))
     running = _running_module(modules, final)
 
     return {
