@@ -1,6 +1,7 @@
 """Advance one durable Task by one step: publish, EC2 remote test, review, repair, completion, merge or closure."""
 
 import base64
+import fcntl
 import hashlib
 import contextlib
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from argparse import Namespace
@@ -8517,28 +8519,80 @@ _FF_REASONS = frozenset((
     'LOCAL_MAIN_UNKNOWN', 'UNKNOWN'))
 _FF_FINAL_REASONS = frozenset(('ROOT_INVALID', 'FETCH_FAILED', 'UNKNOWN'))
 INSTALLED_CHECKOUT_FAST_FORWARD_REASON = 'installed_checkout_fast_forward_reason'
+_FF_LOCK_NAME = 'llmtool-ff-lock'
+_FF_ACTIVE_LOCK = threading.Lock()
+_FF_ACTIVE_RUNS = set()
+
+
+@contextlib.contextmanager
+def _ff_writer_lock(root):
+    """Serialize concurrent fast-forward writers on the same checkout.
+
+    Separate processes (and separate threads) block on an flock under
+    .git/llmtool-ff-lock so one writer's in-progress read-tree cannot make
+    another writer observe a transient DIRTY tree and give up early. Calls
+    nested on the same thread (such as a synchronous overtaking test runner)
+    re-enter without blocking.
+    """
+    key = (os.getpid(), threading.get_ident(), os.path.realpath(root))
+    with _FF_ACTIVE_LOCK:
+        nested = key in _FF_ACTIVE_RUNS
+        if not nested:
+            _FF_ACTIVE_RUNS.add(key)
+    if nested:
+        yield
+        return
+    fd = None
+    try:
+        lock_path = os.path.join(root, '.git', _FF_LOCK_NAME)
+        if not os.path.islink(lock_path):
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+            try:
+                fd = os.open(lock_path, flags, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    fd = None
+        yield
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        with _FF_ACTIVE_LOCK:
+            _FF_ACTIVE_RUNS.discard(key)
 
 
 def _fast_forward_until_settled(root, run):
     if not _ff_root_ok(root):
         return 'ROOT_INVALID'
-    seen = {}
-    before = _ff_observe(run, root)
-    while True:
-        try:
-            _fast_forward_steps(root, run, seen)
-            return None
-        except _FastForwardRefused as refused:
-            reason = refused.reason if refused.reason in _FF_REASONS else 'UNKNOWN'
-        if reason == 'ROOT_INVALID':
-            return reason
-        after = _ff_observe(run, root)
-        on_main, main, _status = after
-        if on_main is True and _ff_is_ancestor(run, root, seen.get('merged'), main):
-            return None
-        if reason in _FF_FINAL_REASONS or not _ff_moved(run, root, before, after):
-            return reason
-        before = after
+    with _ff_writer_lock(root):
+        seen = {}
+        before = _ff_observe(run, root)
+        while True:
+            try:
+                _fast_forward_steps(root, run, seen)
+                return None
+            except _FastForwardRefused as refused:
+                reason = refused.reason if refused.reason in _FF_REASONS else 'UNKNOWN'
+            if reason == 'ROOT_INVALID':
+                return reason
+            after = _ff_observe(run, root)
+            on_main, main, _status = after
+            if on_main is True and _ff_is_ancestor(run, root, seen.get('merged'), main):
+                return None
+            if reason in _FF_FINAL_REASONS or not _ff_moved(run, root, before, after):
+                return reason
+            before = after
 
 
 def _fast_forward_after_merge(result, d6, git_runner):

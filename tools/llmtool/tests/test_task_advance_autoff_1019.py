@@ -7,9 +7,11 @@ The wiring tests patch the fast-forward itself and drive `advance`.
 """
 
 import contextlib
+import fcntl
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -456,6 +458,51 @@ class FastForwardOverlapTests(_Base):
         self.assertIsNone(repos.fast_forward())
         self.assertEqual(repos.heads(), before)
         self.assertEqual(repos.read(repos.canon, 'a.txt'), 'local edit\n')
+
+    def test_concurrent_writer_mid_read_tree_dirty_tree_still_succeeds(self):
+        """Review #3768 v2 F1: a second writer arriving mid-read-tree waits and succeeds."""
+        repos = self.repos()
+        self.merge(repos, 'm1', self.FIRST)
+        second = {'b.txt': 'b-m2\n', 'two.txt': 't2\n'}
+        m2 = self.merge(repos, 'm2', second)
+        a_mid_read_tree = threading.Event()
+        b_waiting_on_lock = threading.Event()
+        outcome = {}
+        orig_flock = fcntl.flock
+
+        def runner_a(root, args):
+            if args and args[0] == 'read-tree':
+                # Simulate read-tree having modified a working-tree file while
+                # .git/llmtool-ff-progress is active and read-tree has not finished.
+                repos.write(repos.canon, 'a.txt', 'partial-update\n')
+                a_mid_read_tree.set()
+                self.assertTrue(b_waiting_on_lock.wait(timeout=10),
+                                'writer B must reach the writer lock while A is mid-read-tree')
+                repos.write(repos.canon, 'a.txt', 'a0\n')
+            return repos.run(root, args)
+
+        b_thread = threading.Thread(
+            target=lambda: outcome.__setitem__('b', repos.fast_forward()))
+
+        def flock_hook(fd, op):
+            if threading.current_thread() is b_thread and op == fcntl.LOCK_EX:
+                b_waiting_on_lock.set()
+            return orig_flock(fd, op)
+
+        with patch.object(task_advance.fcntl, 'flock', side_effect=flock_hook):
+            a_thread = threading.Thread(
+                target=lambda: outcome.__setitem__('a', repos.fast_forward(runner_a)))
+            a_thread.start()
+            self.assertTrue(a_mid_read_tree.wait(timeout=10),
+                            'writer A must reach read-tree')
+            b_thread.start()
+            a_thread.join(timeout=10)
+            b_thread.join(timeout=10)
+        self.assertFalse(a_thread.is_alive())
+        self.assertFalse(b_thread.is_alive())
+        self.assertIsNone(outcome.get('a'))
+        self.assertIsNone(outcome.get('b'))
+        self.assert_at_origin_main(repos, m2, second, 'mid-read-tree overlap')
 
 
 class FastForwardAttemptsEndTests(_Base):
