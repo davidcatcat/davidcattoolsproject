@@ -90,7 +90,7 @@ class _Store:
 
 class DeriveTests(unittest.TestCase):
     def test_ended_nonzero_exit_is_blocked_and_retried(self):
-        record = _agy_exit_nonzero('1' * 32)
+        record = _agy_exit_nonzero('2' * 32)
         self.assertEqual(task_advance.derive_repair_state(record), 'BLOCKED')
         self.assertEqual(task_advance.derive_repair_state(
             record, d6=advance_fixture.d6()), 'BLOCKED')
