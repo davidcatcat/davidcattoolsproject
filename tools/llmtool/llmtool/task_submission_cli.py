@@ -9788,7 +9788,8 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
         )
     except Exception:
         dirty_after_failure = True
-    if dirty_after_failure:
+    if (dirty_after_failure and
+            (error_cause is None or error_code != 'DEVELOPER_RESULT_PERSISTENCE_REJECTED')):
         error_cause = gw_agent_partial_restore.D6_DIRTY_AFTER_FAILURE
     # Start from the last saved record, never the in-flight one: the refused
     # write may be what carries the fault, and the saved identity is the only
@@ -9867,7 +9868,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
         # the served-model fields that were added only for the usage.
         without_usage = {**expected_developer, 'state': state,
                          'error_code': error_code[:64], 'usage': None}
-        if dirty_after_failure:
+        if dirty_after_failure and error_cause == gw_agent_partial_restore.D6_DIRTY_AFTER_FAILURE:
             without_usage['error_cause'] = gw_agent_partial_restore.D6_DIRTY_AFTER_FAILURE
         if type(failed.get('execution')) is dict:
             without_usage['execution'] = {
