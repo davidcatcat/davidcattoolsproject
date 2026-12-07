@@ -345,6 +345,18 @@ def create_backup(
     target_dir = Path(os.fspath(backup_dir))
     if target_dir.exists() or target_dir.is_symlink():
         raise BackupError(REASON_BACKUP_DIR_EXISTS, os.fspath(target_dir))
+    target_real = os.path.realpath(os.fspath(target_dir))
+    try:
+        inside_worktree = (
+            os.path.commonpath([worktree_real, target_real]) == worktree_real
+        )
+    except ValueError:
+        inside_worktree = False
+    if inside_worktree:
+        raise BackupError(
+            REASON_INVALID_BACKUP_DIR,
+            f'{os.fspath(target_dir)} is inside source worktree',
+        )
 
     git_exe = find_git_executable()
     if git_exe is None:
@@ -439,19 +451,15 @@ def create_backup(
         _parse_nul_paths(tracked_index_raw) + _parse_nul_paths(tracked_head_raw)
     ))
 
-    tracked_excluded: list[str] = []
     tracked_refused: list[backup_scan.PathRefusal] = []
     for tracked_path in tracked_paths:
         if backup_scan.is_credential_path(tracked_path):
-            if _normalize_rel_str(tracked_path) in exclusion_set:
-                tracked_excluded.append(tracked_path)
-            else:
-                tracked_refused.append(
-                    backup_scan.PathRefusal(
-                        path=tracked_path,
-                        reason=backup_scan.REASON_CREDENTIAL_PATH,
-                    )
+            tracked_refused.append(
+                backup_scan.PathRefusal(
+                    path=tracked_path,
+                    reason=backup_scan.REASON_CREDENTIAL_PATH,
                 )
+            )
 
     scan_result = backup_scan.scan_backup_paths(
         worktree_real,
@@ -466,21 +474,27 @@ def create_backup(
             if len(distinct_reasons) == 1
             else backup_scan.REASON_MULTIPLE_REFUSALS
         )
-        detail = ', '.join(f'{r.path} ({r.reason})' for r in all_refused)
-        raise BackupError(top_reason, detail)
+        tracked_refused_set = set(tracked_refused)
+        detail_parts = []
+        for r in all_refused:
+            if r in tracked_refused_set and _normalize_rel_str(r.path) in exclusion_set:
+                detail_parts.append(
+                    f'{r.path} ({r.reason}: tracked credential path cannot be excluded)'
+                )
+            else:
+                detail_parts.append(f'{r.path} ({r.reason})')
+        raise BackupError(top_reason, ', '.join(detail_parts))
 
-    excluded_files = tuple(dict.fromkeys(
-        scan_result.excluded + tuple(tracked_excluded)
-    ))
+    excluded_files = scan_result.excluded
 
     diff_bytes = _require_git_ok(
         _run_git(
             git_exe,
-            ['diff', '--binary', 'HEAD'],
+            ['diff', '--no-ext-diff', '--binary', 'HEAD'],
             active_runner,
             worktree=worktree_real,
         ),
-        'diff --binary HEAD',
+        'diff --no-ext-diff --binary HEAD',
     )
 
     try:

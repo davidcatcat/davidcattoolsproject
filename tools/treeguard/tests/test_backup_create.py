@@ -236,6 +236,9 @@ class BackupCreateTests(unittest.TestCase):
 
         self.assertGreater(len(recorded), 0)
         expected_hook_cfg = f'core.hooksPath={os.devnull}'
+        diff_invocations = [argv for argv, _, _ in recorded if 'diff' in argv]
+        self.assertEqual(len(diff_invocations), 1)
+        self.assertIn('--no-ext-diff', diff_invocations[0])
         for argv, env, timeout in recorded:
             self.assertIn(argv[0], backup_create.GIT_PATHS)
             self.assertTrue(os.path.isabs(argv[0]))
@@ -272,16 +275,52 @@ class BackupCreateTests(unittest.TestCase):
         self.assertEqual(caught.exception.reason, backup_scan.REASON_CREDENTIAL_PATH)
         self.assertFalse(self.backup_dir.exists())
 
-    def test_tracked_credential_path_with_explicit_exclusion_succeeds(self) -> None:
+    def test_tracked_credential_path_with_explicit_exclusion_refuses_and_leaves_no_partial_dir(self) -> None:
         (self.repo / '.env').write_text('', encoding='utf-8')
         self._git(self.repo, 'add', '.env')
         self._git(self.repo, 'commit', '-m', 'Add tracked dotenv')
 
-        result = backup_create.create_backup(
-            self.repo, self.backup_dir, exclusions=['.env'],
+        with self.assertRaises(backup_create.BackupError) as caught:
+            backup_create.create_backup(
+                self.repo, self.backup_dir, exclusions=['.env'],
+            )
+
+        self.assertEqual(caught.exception.reason, backup_scan.REASON_CREDENTIAL_PATH)
+        self.assertFalse(self.backup_dir.exists())
+
+    def test_backup_dir_inside_source_worktree_refuses_without_modifying_worktree(self) -> None:
+        head_before = self._git(self.repo, 'rev-parse', 'HEAD').stdout
+        status_before = self._git(self.repo, 'status', '--porcelain').stdout
+
+        inside_backup = self.repo / 'nested' / 'backup_out'
+        with self.assertRaises(backup_create.BackupError) as caught:
+            backup_create.create_backup(self.repo, inside_backup)
+
+        self.assertEqual(caught.exception.reason, backup_create.REASON_INVALID_BACKUP_DIR)
+        self.assertFalse(inside_backup.exists())
+        self.assertFalse((self.repo / 'nested').exists())
+        self.assertEqual(self._git(self.repo, 'rev-parse', 'HEAD').stdout, head_before)
+        self.assertEqual(self._git(self.repo, 'status', '--porcelain').stdout, status_before)
+
+    def test_external_diff_helper_is_not_invoked_during_backup(self) -> None:
+        marker = self.tmp_path / 'ext_diff_ran'
+        helper_cmd = (
+            f'"{sys.executable}" -c '
+            f'"from pathlib import Path; Path({str(marker)!r}).write_text(\'ran\'); '
+            'raise SystemExit(1)"'
         )
-        self.assertIn('.env', result.excluded_files)
-        self.assertTrue(result.bundle_path.is_file())
+        self._git(self.repo, 'config', 'diff.external', helper_cmd)
+        (self.repo / 'tracked.txt').write_text('changed without ext diff\n', encoding='utf-8')
+
+        backup = backup_create.create_backup(self.repo, self.backup_dir)
+        self.assertFalse(marker.exists())
+
+        restored = backup_create.restore_backup(self.backup_dir, self.restore_dir)
+        self.assertEqual(restored.head_sha, backup.head_sha)
+        self.assertEqual(
+            (self.restore_dir / 'tracked.txt').read_text(encoding='utf-8'),
+            'changed without ext diff\n',
+        )
 
     def test_relative_backup_and_restore_destinations_succeed(self) -> None:
         (self.repo / 'tracked.txt').write_text('relative change\n', encoding='utf-8')
