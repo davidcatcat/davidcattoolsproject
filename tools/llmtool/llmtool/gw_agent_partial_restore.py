@@ -192,26 +192,55 @@ def _exists_in_commit(root: Path, git_runner, commit: str, path: str) -> bool | 
     return False
 
 
+_DIFF_MODE_HEADER = re.compile(r'(?:old|new|deleted file|new file) mode [0-7]{6}\Z')
+_DIFF_INDEX_HEADER = re.compile(r'index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?\Z')
+_DIFF_HUNK_HEADER = re.compile(r'(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)')
+
+
 def _sanitize_diff_text(text: str, root: Path) -> str:
-    """Redact recognizable credentials and strip D6 root and external absolute paths."""
-    cleaned = text
-    for pattern in _REDACT_PATTERNS:
-        cleaned = pattern.sub('[REDACTED]', cleaned)
+    """Suppress unverified diff body content and strip D6 root and external paths."""
+    if not text:
+        return ''
+    if _emitted_sensitive(text):
+        return '[REDACTED_SENSITIVE_DIFF]\n'
     root_variants = {str(root)}
     try:
         root_variants.add(str(root.resolve()))
     except OSError:
         pass
-    for variant in sorted(root_variants, key=len, reverse=True):
-        if variant:
+    sorted_variants = [v for v in sorted(root_variants, key=len, reverse=True) if v]
+
+    def clean_header(header_line: str) -> str:
+        cleaned = header_line
+        for variant in sorted_variants:
             cleaned = cleaned.replace(variant + '/', '').replace(variant, '[D6_ROOT]')
-    lines = []
-    for line in cleaned.splitlines(keepends=True):
+        if cleaned.rstrip('\r\n') in ('--- /dev/null', '+++ /dev/null'):
+            return cleaned
+        return _EXTERNAL_PATH.sub('[REDACTED_PATH]', cleaned)
+
+    lines: list[str] = []
+    in_hunk_body = False
+    for line in text.splitlines(keepends=True):
         stripped = line.rstrip('\r\n')
-        if stripped in ('--- /dev/null', '+++ /dev/null'):
-            lines.append(line)
-        else:
-            lines.append(_EXTERNAL_PATH.sub('[REDACTED_PATH]', line))
+        eol = line[len(stripped):] or '\n'
+        if (stripped.startswith('diff --git ') or
+                _DIFF_MODE_HEADER.fullmatch(stripped) is not None or
+                _DIFF_INDEX_HEADER.fullmatch(stripped) is not None or
+                stripped in ('--- /dev/null', '+++ /dev/null') or
+                stripped.startswith('--- a/') or
+                stripped.startswith('+++ b/')):
+            lines.append(clean_header(line))
+            in_hunk_body = False
+            continue
+        hunk_match = _DIFF_HUNK_HEADER.match(stripped)
+        if hunk_match is not None:
+            lines.append(hunk_match.group(1) + eol)
+            in_hunk_body = False
+            continue
+        if not in_hunk_body:
+            lines.append('[REDACTED_UNVERIFIED_CONTENT]\n')
+            in_hunk_body = True
+
     cleaned = ''.join(lines)
     if _emitted_sensitive(cleaned):
         return '[REDACTED_SENSITIVE_DIFF]\n'
@@ -280,6 +309,9 @@ def _collect_partial_diff(
     combined = '\n'.join(c.rstrip('\n') for c in chunks if c)
     if combined:
         combined += '\n'
+    if len(combined.encode('utf-8', 'replace')) > _MAX_PARTIAL_DIFF_BYTES:
+        # Retain writes when the complete diff cannot be saved within the cap.
+        return None
     sanitized = _sanitize_diff_text(combined, root)
     raw = sanitized.encode('utf-8', 'replace')
     if len(raw) > _MAX_PARTIAL_DIFF_BYTES:
@@ -344,6 +376,73 @@ def _save_partial_diff(store, task_id: str, assignment_id: str, diff_text: str) 
         return False
 
 
+def _capture_index_entry(root: Path, git_runner, rel: str) -> tuple[bool, str | None, str | None]:
+    """Return (ok, mode, oid) for rel in the git index; (True, None, None) if absent."""
+    try:
+        res = git_runner(root, ('ls-files', '--stage', '-z', '--', rel))
+    except Exception:
+        return False, None, None
+    if res.returncode != 0:
+        return False, None, None
+    if not res.stdout:
+        return True, None, None
+    records = [rec for rec in res.stdout.split(b'\0') if rec]
+    if len(records) != 1:
+        return False, None, None
+    try:
+        meta, _ = records[0].decode('utf-8', 'strict').split('\t', 1)
+        mode, oid, stage = meta.split(' ', 2)
+    except ValueError:
+        return False, None, None
+    if stage != '0':
+        return False, None, None
+    return True, mode, oid
+
+
+def _write_restored_file(target: Path, data: bytes, mode: int) -> None:
+    """Write backed-up file bytes back to target without following symlinks."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+    if hasattr(os, 'O_CLOEXEC'):
+        flags |= os.O_CLOEXEC
+    fd = os.open(target, flags, mode)
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
+def _rollback_write_paths(
+    root: Path,
+    git_runner,
+    unlink_fn,
+    backups: list[tuple[str, bytes | None, int | None, str | None, str | None]],
+) -> None:
+    """Best-effort rollback of working tree files and index entries on restore failure."""
+    for rel, data, mode, idx_mode, idx_oid in backups:
+        target = root / rel
+        try:
+            if data is None:
+                if os.path.lexists(target) and not target.is_symlink() and not target.is_dir():
+                    unlink_fn(target)
+            else:
+                if os.path.lexists(target) and (target.is_symlink() or target.is_dir()):
+                    continue
+                _write_restored_file(target, data, mode if mode is not None else 0o644)
+        except Exception:
+            pass
+        try:
+            if idx_mode is not None and idx_oid is not None:
+                git_runner(root, ('update-index', '--add', '--cacheinfo', f'{idx_mode},{idx_oid},{rel}'))
+            else:
+                git_runner(root, ('reset', '-q', 'HEAD', '--', rel))
+        except Exception:
+            pass
+
+
 def _restore_write_paths(
     root: Path,
     git_runner,
@@ -352,39 +451,64 @@ def _restore_write_paths(
     touched_paths: list[str],
     existed_map: dict[str, bool],
 ) -> bool:
-    """Restore each touched write path to source_sha. Stop on first failure."""
+    """Restore all touched write paths to source_sha as one recoverable step."""
+    backups: list[tuple[str, bytes | None, int | None, str | None, str | None]] = []
+    total_backup_bytes = 0
     for rel in touched_paths:
-        if existed_map[rel]:
+        target = root / rel
+        if os.path.lexists(target):
+            if target.is_symlink() or target.is_dir():
+                return False
             try:
-                res = git_runner(root, ('checkout', source_sha, '--', rel))
-            except Exception:
+                info = target.lstat()
+            except OSError:
                 return False
-            if res.returncode != 0:
+            if not stat.S_ISREG(info.st_mode):
                 return False
+            total_backup_bytes += info.st_size
+            if total_backup_bytes > _MAX_PARTIAL_DIFF_BYTES:
+                return False
+            try:
+                data = target.read_bytes()
+            except OSError:
+                return False
+            mode = stat.S_IMODE(info.st_mode)
         else:
-            target = root / rel
-            if os.path.lexists(target):
-                if target.is_symlink() or target.is_dir():
+            data = None
+            mode = None
+        ok, idx_mode, idx_oid = _capture_index_entry(root, git_runner, rel)
+        if not ok:
+            return False
+        backups.append((rel, data, mode, idx_mode, idx_oid))
+
+    try:
+        for rel in touched_paths:
+            if existed_map[rel]:
+                res = git_runner(root, ('checkout', source_sha, '--', rel))
+                if res.returncode != 0:
+                    _rollback_write_paths(root, git_runner, unlink_fn, backups)
                     return False
-                try:
+            else:
+                target = root / rel
+                if os.path.lexists(target):
                     unlink_fn(target)
-                except Exception:
-                    return False
-            # If the created path was staged in the index, unstage it.
-            try:
                 staged = git_runner(root, ('ls-files', '--error-unmatch', '--', rel))
                 if staged.returncode == 0:
                     reset_res = git_runner(root, ('reset', '-q', 'HEAD', '--', rel))
                     if reset_res.returncode != 0:
+                        _rollback_write_paths(root, git_runner, unlink_fn, backups)
                         return False
-            except Exception:
-                return False
-    remaining = _porcelain_status_paths(root, git_runner, tuple(touched_paths))
-    if remaining is None or len(remaining) != 0:
-        return False
-    for rel in touched_paths:
-        if not existed_map[rel] and os.path.lexists(root / rel):
+        remaining = _porcelain_status_paths(root, git_runner, tuple(touched_paths))
+        if remaining is None or len(remaining) != 0:
+            _rollback_write_paths(root, git_runner, unlink_fn, backups)
             return False
+        for rel in touched_paths:
+            if not existed_map[rel] and os.path.lexists(root / rel):
+                _rollback_write_paths(root, git_runner, unlink_fn, backups)
+                return False
+    except Exception:
+        _rollback_write_paths(root, git_runner, unlink_fn, backups)
+        return False
     return True
 
 
