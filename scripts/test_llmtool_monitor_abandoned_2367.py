@@ -575,6 +575,31 @@ class AbandonedRowsCase(unittest.TestCase):
                                         side_effect=AssertionError("unchanged file was read")):
             self.assertEqual([row.key for row in self.read()[0]], [f"final:{root}"])
 
+    def test_the_start_up_read_finishes_an_unfinished_pass_beside_the_screen(self):
+        """#3746: with the start-up read on, a pass that needs more calls is
+        finished by one worker; meanwhile the list says it is still being read."""
+        tasks = [tid(1), tid(2), tid(3)]
+        for task in tasks:
+            self.put(task, lineage=lineage("root", task, "FAILED_FINAL", "no way forward", T2))
+        size = os.path.getsize(os.path.join(self.tasks, f"{tasks[0]}.json"))
+        held = []
+        self.addCleanup(mon.task_catch_up_disable)
+        mon.task_catch_up_enable(held.append)
+        rows, problem = self.read(budget=size)
+        self.assertIsInstance(problem, mon.TaskReading)
+        self.assertEqual(problem, "task 檔還在讀取中（已讀 1/3 個，33%）")
+        self.assertEqual((len(rows), len(held)), (1, 1))
+        line = mon.abandon_lines(rows, problem)[-1]
+        self.assertEqual(line, (f"放棄紀錄清單：{problem}；已找到的先列出", ""))
+        self.assertNotIn("可能不完整", line[0])
+        held.pop()()   # the worker reads the rest; no further rebuild is needed
+        rows, problem = self.read(budget=size)
+        self.assertEqual((len(rows), problem, held), (3, "", []))
+        # off: the plain shortfall and one call a rebuild, as before
+        mon.task_catch_up_disable()
+        mon.abandon_scan_reset()
+        self.assertEqual(self.read(budget=size)[1], mon.ABANDON_PARTIAL)
+
     def test_a_complete_read_is_reused_within_the_reuse_window(self):
         root = tid(1)
         self.put(root, lineage=lineage("root", root, "OPEN"))
