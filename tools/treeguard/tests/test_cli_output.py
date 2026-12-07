@@ -18,6 +18,7 @@ this test file, never from the cwd.
 import ast
 import json
 import sys
+import typing
 import unittest
 from collections import UserDict
 from collections.abc import Mapping
@@ -259,6 +260,61 @@ class InvalidInputTest(unittest.TestCase):
             render(OutcomeKind.OK, "OK", **{"nope": 1})
 
 
+class TypeAnnotationTest(unittest.TestCase):
+    """Pin the typed public API (review finding F1).
+
+    The module defers annotation evaluation (PEP 563), so the stored
+    annotation strings are the contract: ``render`` takes the outcome
+    kind, the stable code and an optional flat mapping and returns
+    ``tuple[str, int]``; the :class:`OutcomeKind` constants are
+    declared ``str``.
+    """
+
+    def test_render_annotations_are_pinned(self):
+        self.assertEqual(
+            render.__annotations__,
+            {"outcome_kind": "str", "code": "str",
+             "extra": "Mapping[str, object] | None",
+             "return": "tuple[str, int]"})
+
+    def test_module_defers_annotations(self):
+        # Unevaluated (string) annotations prove PEP 563 deferral, so
+        # the public API stays typed on interpreters whose runtime
+        # generics syntax is newer than the annotation.
+        self.assertIsInstance(render.__annotations__["return"], str)
+        source = ((_TREEGUARD_ROOT / "treeguard" / "cli_output.py")
+                  .read_text(encoding="utf-8"))
+        self.assertIn("from __future__ import annotations", source)
+
+    def test_outcome_kind_constants_are_declared_str(self):
+        for name in ("OK", "REFUSED", "UNKNOWN", "INVALID_INPUT",
+                     "INTERNAL_ERROR"):
+            self.assertIs(OutcomeKind.__annotations__[name], "str", name)
+
+    def test_outcome_kind_all_return_type(self):
+        all_func = getattr(OutcomeKind.__dict__["all"],
+                           "__func__",
+                           OutcomeKind.__dict__["all"])
+        self.assertIs(all_func.__annotations__["return"],
+                      "tuple[str, ...]")
+
+    def test_outcome_kind_annotations_resolve(self):
+        hints = typing.get_type_hints(OutcomeKind)
+        for name in ("OK", "REFUSED", "UNKNOWN", "INVALID_INPUT",
+                     "INTERNAL_ERROR"):
+            self.assertIs(hints[name], str, name)
+
+    @unittest.skipUnless(sys.version_info >= (3, 10),
+                         "PEP 604 runtime unions need 3.10+")
+    def test_render_annotations_resolve(self):
+        hints = typing.get_type_hints(render)
+        self.assertIs(hints["outcome_kind"], str)
+        self.assertIs(hints["code"], str)
+        self.assertIs(hints["return"], tuple[str, int])
+        self.assertEqual(hints["extra"],
+                         typing.Optional[Mapping[str, object]])
+
+
 class PurityTest(unittest.TestCase):
     """The module stays pure: standard library imports only."""
 
@@ -276,11 +332,12 @@ class PurityTest(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 imported.append(node.module or "")
         self.assertEqual(sorted(imported),
-                         ["collections.abc", "json", "re"])
+                         ["__future__", "collections.abc", "json", "re"])
 
     def test_loaded_module_closes_over_no_treeguard(self):
-        # The AST check above proves the module imports only json and
-        # re, so its closure can contain no other TreeGuard module.
+        # The AST check above proves the module imports only __future__,
+        # json and re, so its closure can contain no other TreeGuard
+        # module.
         # Re-verify the loaded namespace at runtime.
         module = sys.modules["treeguard.cli_output"]
         stray = [name for name in vars(module)

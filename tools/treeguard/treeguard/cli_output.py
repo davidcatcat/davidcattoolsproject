@@ -3,17 +3,24 @@
 The CLI prints exactly one JSON object per command, with a stable code
 and a fixed exit status for each kind of outcome.  This module is pure:
 it performs no file, process, network or environment access, and it
-imports only ``collections.abc``, ``json`` and ``re`` from the
-standard library -- nothing from the other TreeGuard modules.
+imports only ``__future__`` (deferred annotations), ``collections.abc``,
+``json`` and ``re`` from the standard library -- nothing from the other
+TreeGuard modules.
 
 API
 ---
-``render(outcome_kind, code, extra=None)``
+``render(outcome_kind, code, extra=None) -> tuple[str, int]``
     Return the ``(line, exit_status)`` pair for one outcome: ``line`` is
     the single JSON line to print and ``exit_status`` is the fixed exit
     status for the outcome kind.  ``extra`` is an optional flat mapping
     of extra fields.  Any invalid input returns the invalid-input line
     and never raises.
+
+The public API is fully type-annotated (PEP 563, deferred via
+``from __future__ import annotations``): ``render`` takes ``str``,
+``str`` and an optional ``Mapping[str, object]`` and returns
+``tuple[str, int]``; the :class:`OutcomeKind` constants are declared
+``str``.
 
 Outcome kinds (fixed set)
 -------------------------
@@ -77,6 +84,8 @@ order, and contains no newline.  The same input always yields the same
 bytes.
 """
 
+from __future__ import annotations
+
 import json
 import re
 from collections.abc import Mapping
@@ -99,23 +108,24 @@ class OutcomeKind:
     ``refused``, ``unknown``, ``invalid_input``, ``internal_error``.
     """
 
-    OK = "ok"
-    REFUSED = "refused"
-    UNKNOWN = "unknown"
-    INVALID_INPUT = "invalid_input"
-    INTERNAL_ERROR = "internal_error"
+    OK: str = "ok"
+    REFUSED: str = "refused"
+    UNKNOWN: str = "unknown"
+    INVALID_INPUT: str = "invalid_input"
+    INTERNAL_ERROR: str = "internal_error"
 
-    _ALL = (OK, REFUSED, UNKNOWN, INVALID_INPUT, INTERNAL_ERROR)
+    _ALL: tuple[str, ...] = (OK, REFUSED, UNKNOWN, INVALID_INPUT,
+                             INTERNAL_ERROR)
 
     @classmethod
-    def all(cls):
+    def all(cls) -> tuple[str, ...]:
         """Return the fixed set of outcome kinds in documented order."""
         return cls._ALL
 
 
 #: Fixed exit status table: kind -> exit status.  ``ok`` is 0; every
 #: other kind is non-zero and distinct.
-EXIT_STATUSES = {
+EXIT_STATUSES: dict[str, int] = {
     OutcomeKind.OK: 0,
     OutcomeKind.REFUSED: 1,
     OutcomeKind.UNKNOWN: 2,
@@ -124,31 +134,31 @@ EXIT_STATUSES = {
 }
 
 #: Field names the caller may not use for extra fields.
-RESERVED_KEYS = ("kind", "code")
+RESERVED_KEYS: tuple[str, ...] = ("kind", "code")
 
 #: A stable code is one or more upper-case letters, digits or underscores.
-CODE_RE = re.compile(r"[A-Z0-9_]+")
+CODE_RE: re.Pattern[str] = re.compile(r"[A-Z0-9_]+")
 
 #: The fixed code printed for the invalid-input outcome.
-INVALID_INPUT_CODE = "INVALID_INPUT"
+INVALID_INPUT_CODE: str = "INVALID_INPUT"
 
 
-def _dumps(mapping):
+def _dumps(mapping: Mapping[str, object]) -> str:
     """Serialize one object deterministically: ASCII-escaped, compact."""
     return json.dumps(mapping, ensure_ascii=True, separators=(",", ":"))
 
 
 #: The exact fixed line for the invalid-input outcome.
-INVALID_INPUT_LINE = _dumps(
+INVALID_INPUT_LINE: str = _dumps(
     {"kind": OutcomeKind.INVALID_INPUT, "code": INVALID_INPUT_CODE})
 
 
-def _invalid():
+def _invalid() -> tuple[str, int]:
     """Return the invalid-input ``(line, exit_status)`` pair."""
     return INVALID_INPUT_LINE, EXIT_STATUSES[OutcomeKind.INVALID_INPUT]
 
 
-def _supported_value(value):
+def _supported_value(value: object) -> bool:
     """Return True for str, int, bool, None or a list of strings."""
     if value is None or isinstance(value, (bool, int, str)):
         return True
@@ -157,7 +167,11 @@ def _supported_value(value):
     return False
 
 
-def render(outcome_kind, code, extra=None):
+def render(
+        outcome_kind: str,
+        code: str,
+        extra: Mapping[str, object] | None = None,
+) -> tuple[str, int]:
     """Return the ``(line, exit_status)`` pair for one command outcome.
 
     ``line`` is the single JSON line to print -- no newline inside --
