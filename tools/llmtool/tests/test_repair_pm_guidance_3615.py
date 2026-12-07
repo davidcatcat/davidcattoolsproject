@@ -251,7 +251,27 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         store_dir.chmod(0o700)
         store = task_store.TaskStore(str(store_dir))
         for rec in records:
-            store.create(rec)
+            base = dict(rec)
+            events = base.pop('completion_events', None)
+            lineage = base.pop('lineage', None)
+            disputes = base.pop('review_disputes', None)
+            base['record_sha256'] = task_store._digest(base)
+            store.create(base)
+            if lineage is not None:
+                task_store.record_lineage(store, base['task_id'], lineage)
+            if disputes is not None:
+                store.update(base['task_id'], review_disputes=disputes)
+            for event in events or ():
+                store.record_completion_event(
+                    base['task_id'],
+                    event_id=event['event_id'],
+                    run_id=event['run_id'],
+                    session_id=event['session_id'],
+                    source=event['source'],
+                    source_sha=event['source_sha'],
+                    sequence=event['sequence'],
+                    payload_sha256=event['payload_sha256'],
+                )
         return store
 
     def _dispatch(self, record, *, pm_guidance=None):
