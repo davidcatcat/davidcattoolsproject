@@ -268,7 +268,8 @@ class AgyRetryBoundaryTaskStoreTests(unittest.TestCase):
         self._assert_boundary_forbidden(
             record, {'developer': replacement, 'start_failures': [entry]})
 
-    def _build_opencode_record(self, *, state='BLOCKED', error_code='OPENCODE_CONFIG_INVALID',
+    def _build_opencode_record(self, *, state='DEVELOPER_UNAVAILABLE',
+                               error_code='OPENCODE_CONFIG_INVALID',
                                dispatch_boundary='PREPARED'):
         task = self._create_task(route='opencode')
         completion = {
@@ -310,7 +311,10 @@ class AgyRetryBoundaryTaskStoreTests(unittest.TestCase):
             'direct_result_callback': {
                 'state': 'WAITING_EXECUTOR', 'executor_task_id': D6,
                 'evidence': dict(completion['evidence'], verification_state='NOT_STARTED',
-                                 test_policy='LOCAL')},
+                                 test_policy='LOCAL'),
+                'missing_gates': [], 'pm_dispatch': 'NOT_STARTED',
+                'pm_response': None, 'pm_recommendation': None,
+                'pm_usage': None, 'pm_error_code': None},
             'dispatch_boundary': dispatch_boundary,
         }
         stored = dict(task, developer=failed, completion=completion)
