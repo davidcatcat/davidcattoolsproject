@@ -193,6 +193,25 @@
     }
     d.appendChild(el("div", "v-glare")); d.appendChild(el("div", "v-mull")); winN++;
   }
+  // Owner 2026-12-06: the notices can be cleared from the page. The server
+  // saves only the time; until its next data arrives the page hides them itself.
+  // The cut is the newest notice this page is showing, never the click time:
+  // a notice raised after the last poll has not been seen and must stay.
+  var clearBtn = null, noticeCut = 0, noticeShown = 0;
+  function clearNotices() {
+    var upto = noticeShown;
+    if (!(upto > 0)) return;
+    clearBtn.disabled = true; clearBtn.textContent = "清掉中…";
+    fetch("notices-clear?upto=" + encodeURIComponent(upto.toFixed(6)), { method: "POST", cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      noticeCut = upto;
+      clearBtn.hidden = true;
+    }).catch(function () {
+      clearBtn.textContent = "這裡清不了";
+    }).then(function () {
+      setTimeout(function () { clearBtn.disabled = false; clearBtn.textContent = "清掉通知"; }, 4000);
+    });
+  }
   function build() {
     LEVELS.forEach(function (k) {
       var f = FLOORS[k];
@@ -211,8 +230,13 @@
       d.style.left = r.x + "px"; d.style.top = r.y + "px"; d.style.width = r.w + "px"; d.style.height = r.h + "px"; d.style.backgroundColor = r.bg;
       var sq = el("i"); sq.style.background = r.tag;
       r.cnt = el("span", "v-cnt", r.empty ? "還沒有資料" : "0");
-      d.appendChild(el("div", "v-head", null, el("span", "v-tag", null, sq, document.createTextNode(r.t)), r.cnt));
+      d.appendChild(el("div", "v-head", null, ask(el("span", "v-tag", null, sq, document.createTextNode(r.t)), "room:" + k), r.cnt));
       if (r.cap) d.appendChild(el("div", "v-cap", r.cap));
+      if (k === "owner") {
+        clearBtn = el("button", "v-clear", "清掉通知"); clearBtn.type = "button"; clearBtn.hidden = true;
+        clearBtn.addEventListener("click", clearNotices);
+        d.appendChild(clearBtn);
+      }
       r.el = d; bldg.appendChild(d);
       box("v-hatch", r.door - 4, r.y + r.h - 6, 26, 12);
     });
@@ -410,7 +434,8 @@
   function sortInto(d) {
     var m = { rooms: {}, at: {}, spot: {}, blocked: [], external: [], ec2: 0, ciRunning: {}, linuxRunning: 0, macRunning: 0,
       devs: DESKS.map(function () { return { dev: [], fix: [] }; }), rev: {}, asksKnown: !BoardCheck.unavailable(d.asks),
-      consult: d.consult || [], notices: d.notices || [], advisorKnown: !BoardCheck.unavailable(d.advisor),
+      consult: d.consult || [],
+      notices: (d.notices || []).filter(function (x) { return !(x.since <= noticeCut); }), advisorKnown: !BoardCheck.unavailable(d.advisor),
       advisor: (d.advisor || []).filter(function (x) { return x.state === "OPEN"; }),
       shipped: (d.advisor || []).filter(function (x) { return x.state !== "OPEN"; }) };
     Object.keys(R).forEach(function (k) { m.rooms[k] = []; });
@@ -776,6 +801,8 @@
     var asks = m.asksKnown ? d.asks.length : 0;
     R.owner.cnt.textContent = (m.asksKnown ? "等你 " + (asks + rooms.owner.length) : "等你 " + BoardCheck.shown(d.asks)) +
       (m.notices.length ? "・通知 " + m.notices.length : "");
+    noticeShown = m.notices.reduce(function (t, x) { return typeof x.since === "number" && x.since > t ? x.since : t; }, 0);
+    if (!clearBtn.disabled) clearBtn.hidden = !(noticeShown > 0);
     R.consult.cnt.textContent = "已拆單 " + m.consult.length;
     R.advisor.cnt.textContent = m.advisorKnown ? "開著 " + m.advisor.length : BoardCheck.shown(d.advisor);
     setMood(advFig, m.advisor.length > 0, !m.advisor.length, m.advisor.length ? "focus" : "sleep");
@@ -923,7 +950,38 @@
   var RUN_SAY = { developer: "開發程序在跑", drive: "drive 在跑", ec2: "EC2 測試在跑" };
   function doing(c) { return c.wait || c.step_text || "UNKNOWN"; }
   function line(c) { return label(c) + "　" + doing(c); }
+  // Owner 2026-12-07: a click on a room's name plate says what the room is for,
+  // which work comes in and how it leaves. The words follow sortInto above and
+  // the board's column rules; change them together.
+  var ROOMHELP = {
+    board: ["卡住、要有人處理的單。", "白板判定為「阻塞」的單，例如審查 PASS 但 CI 失敗、流程走不下去。等你決定的不在這裡，在 Owner 信箱。", "問題排除後，回到它原本該在的區。"],
+    inbox: ["GitHub 上開著、還沒有人在做的 Issue。", "Issue 開著，而且沒有任何進行中的任務在處理它。", "PM 替它建了任務，就到 PM 派工台。"],
+    pm: ["已經建好任務、等 PM 派給開發 AI 的單。", "任務建好了，但還沒派工。", "PM 派工後，到開發區。"],
+    consult: ["被拆成幾張子單的主單，在這裡等子單做完。", "主單已拆單，而且至少一張子單還沒結束、最近還有進度。子單各自有自己的卡片，照一般流程走。", "子單全部結束後，主單離開這裡收尾。"],
+    advisor: ["獨立開發線（顧問）自己開的 PR。", "owner/ 分支的 PR 開著。這條線自己開發、測試、審查、合併，不經過測試機房和審查區。", "PR 合併後直接上貨車。"],
+    owner: ["要給你看的東西：★ 等你決定、✉ 通知。", "★：PM 有事要你決定，或單子停在等 Owner。✉：有單子沒有成功結束（放棄、停止、最終失敗），只是通知，不用回覆。", "★：你在 PM 對話回覆後離開。✉：按「清掉通知」，或滿 24 小時自動消失。"],
+    dev: ["開發 AI 正在寫的單。單子放在負責的 AI 桌上。", "PM 已派工，開發還沒交回結果。", "開發交回結果後，去測試機房。"],
+    rest: ["這裡不放單子。沒有開發或修復程序在跑的開發 AI 在這裡休息。", "不會有單子過來。", "AI 一有程序在跑，就回開發區或修復區的位子。"],
+    test: ["測試階段的單：EC2 測試和 GitHub CI。", "開發完成、進入測試的單；還有已經送審、但 Linux CI 還在跑或排隊的 PR。只是單純在等 EC2 或 CI 的單，會放到「等外部」。", "測試通過後去審查區；沒過去修復區。"],
+    ext: ["只在等團隊以外的東西的單，不需要任何人動手。", "單子只差 CI 跑完、EC2 測試、或 AI 額度恢復。", "等到了就自動回到原本的流程。等超過 30 分鐘會標 …。"],
+    review: ["正式審查：由另一家 AI 的審查員看。", "測試通過、等審查或正在審查的單。正在審的那張放在審查員桌上。", "審查 PASS 去出貨口；沒過去修復區。"],
+    repair: ["審查或測試沒過，由原本的開發 AI 修。", "審查給了 FAIL，或測試沒過，要修。正在修的放在工作台，其餘在排隊。", "修好後重新測試、重新審查。"],
+    clinic: ["AI Debug 正在診斷的單。", "這張單開了 AI Debug，而且結果還沒記錄。不管它原本在哪一區，都先躺在這裡。", "Debug 結果記錄後，回到原本的區。"],
+    ship: ["審查 PASS、等合併的單。", "審查通過，等合併。CI 還沒全綠的會在「等外部」；CI 失敗的會到阻塞公告板。", "合併後上貨車，算已完成。"]
+  };
+  function showRoom(node, key) {
+    var h = ROOMHELP[key], r = R[key];
+    if (!h || !r) return;
+    tip.textContent = "";
+    tip.appendChild(el("b", "", r.t + "　" + FLOORS[r.f].name));
+    tip.appendChild(el("p", "", h[0]));
+    row("誰會來", h[1]);
+    row("怎麼離開", h[2]);
+    if (model && model.rooms[key] && key !== "rest") row("現在", r.cnt.textContent);
+    tipAt(node);
+  }
   function showInfo(node) {
+    if (node.getAttribute("data-info").indexOf("room:") === 0) { showRoom(node, node.getAttribute("data-info").slice(5)); return; }
     if (!data || !model) return;
     var key = node.getAttribute("data-info"), cut = key.indexOf(":");
     var kind = cut < 0 ? key : key.slice(0, cut), arg = cut < 0 ? "" : key.slice(cut + 1);
@@ -1017,6 +1075,34 @@
   var stamp = document.getElementById("stamp");
   var problems = document.getElementById("problems");
   var lastOk = 0;
+  function applyResponse(meaning, d) {
+    if (meaning === "unreachable") {
+      if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }
+      return;
+    }
+    if (meaning === "rejected") {
+      // Previous view stays as it was, but mark it stale and never update the time stamp.
+      pulse.classList.add("stale");
+      stamp.textContent = "白板資料格式不符";
+      return;
+    }
+    if (meaning === "loading") {
+      pulse.classList.remove("stale");
+      stamp.textContent = "第一次讀取任務紀錄中…";
+      return;
+    }
+    data = d;
+    lastOk = Date.now();
+    render(d);
+    var age = Math.max(0, Date.now() / 1000 - d.now);
+    var t = new Date(d.now * 1000);
+    stamp.textContent = "更新 " + two(t.getHours()) + ":" + two(t.getMinutes()) + ":" + two(t.getSeconds()) +
+      (age > 30 ? "（資料已 " + dur(age) + " 未更新）" : "");
+    pulse.classList.toggle("stale", age > 30);
+    pulse.classList.remove("tick"); void pulse.offsetWidth; pulse.classList.add("tick");
+    problems.hidden = !d.problems.length;
+    problems.textContent = d.problems.join("；");
+  }
   function poll() {
     var frame = window.frameElement;
     var away = document.hidden || (frame && frame.hidden);
@@ -1024,23 +1110,9 @@
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (d) {
-      // Every response, including the first, must match board_fields.json;
-      // on rejection the previous view stays as it was.
-      if (BoardCheck.check(d).length) return;
-      if (d.loading) { stamp.textContent = "第一次讀取任務紀錄中…"; return; }
-      data = d;
-      lastOk = Date.now();
-      render(d);
-      var age = Math.max(0, Date.now() / 1000 - d.now);
-      var t = new Date(d.now * 1000);
-      stamp.textContent = "更新 " + two(t.getHours()) + ":" + two(t.getMinutes()) + ":" + two(t.getSeconds()) +
-        (age > 30 ? "（資料已 " + dur(age) + " 未更新）" : "");
-      pulse.classList.toggle("stale", age > 30);
-      pulse.classList.remove("tick"); void pulse.offsetWidth; pulse.classList.add("tick");
-      problems.hidden = !d.problems.length;
-      problems.textContent = d.problems.join("；");
+      applyResponse(BoardCheck.outcome(d, false), d);
     }).catch(function () {
-      if (Date.now() - lastOk > 15000) { pulse.classList.add("stale"); stamp.textContent = "連不到白板服務"; }
+      applyResponse(BoardCheck.outcome(null, true), null);
     }).then(function () { setTimeout(poll, away ? POLL_MS * 4 : POLL_MS); });
   }
   // for checks: the route rule can be tried without a browser window

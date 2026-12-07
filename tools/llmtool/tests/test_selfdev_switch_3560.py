@@ -1,4 +1,8 @@
-"""Issue #3560 slice S1 (R1, R3): EC2 unreachable/busy stop and explicit switch instruction."""
+"""Issue #3560 slice S1 (R1, R3): EC2 unreachable stop and explicit switch instruction.
+
+Issue #3657: EC2 busy outcomes no longer stop a head; they are handled like a
+head with no exact-head result, so the next advance runs the test again.
+"""
 
 import contextlib
 import copy
@@ -304,75 +308,166 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
             self.assertEqual(res_mismatch['codes'], ['REMOTE_TEST_SHA_MISMATCH'])
             _assert_no_switch_instruction(self, res_mismatch)
 
-    def test_ec2_busy_below_bound_retries_as_before_without_instruction(self):
+    def test_ec2_busy_run_records_outcome_and_reports_it_without_a_stop(self):
+        # #3657: a busy outcome is recorded and reported as before; the run
+        # that just found EC2 busy never stops the head, whatever the count.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / 'selfdev-test-backend.json'
+            for prior in (0, 1, 2, 9):
+                with self.subTest(prior_busy=prior):
+                    store = _FakeStore(_base_record(remote_test_outcomes=[
+                        _outcome('REMOTE_BUSY') for _ in range(prior)]))
+                    calls = []
+
+                    def fake_busy(args, *, store):
+                        calls.append(args.sha)
+                        store.append_remote_test_outcome(
+                            args.task_id, _outcome('REMOTE_BUSY', sha=args.sha))
+                        return {'result': 'UNAVAILABLE', 'code': 'REMOTE_BUSY'}
+
+                    with patch.object(task_submission_cli, 'run_task_remote_test',
+                                      side_effect=fake_busy):
+                        res = _run_advance(store, config_path=cfg_path)
+
+                    self.assertEqual(calls, [HEAD])
+                    self.assertEqual(res['step'], 'RUN_REMOTE_TEST')
+                    self.assertEqual(res['codes'], ['REMOTE_BUSY'])
+                    self.assertEqual(res['result'], {
+                        'task_id': TASK, 'executor_task': EXECUTOR_TASK, 'head': HEAD})
+                    self.assertEqual(res['next'], 'RUN_REMOTE_TEST')
+                    self.assertEqual(len(store.record['remote_test_outcomes']), prior + 1)
+                    self.assertEqual(store.record['remote_test_outcomes'][-1],
+                                     _outcome('REMOTE_BUSY'))
+                    _assert_no_switch_instruction(self, res)
+
+    def test_trailing_ec2_busy_outcomes_get_the_same_test_step_as_no_outcome(self):
+        # #3657: one, three or ten trailing busy outcomes on the head, with
+        # the EC2 backend selected (absent or explicit setting), give the
+        # exact-head test step; the test runs, and its PASS or FAIL is handled
+        # exactly as for a head with no outcome.
+        with tempfile.TemporaryDirectory() as tmp:
+            absent = Path(tmp) / 'absent.json'
+            explicit = Path(tmp) / 'ec2.json'
+            explicit.write_text(json.dumps({'backend': 'ec2'}), encoding='utf-8')
+
+            def run_with(result_value):
+                calls = []
+
+                def fake(args, *, store):
+                    calls.append((args.sha, bool(getattr(args, 'hosted', False))))
+                    changes = ({'failure_excerpt': 'AssertionError'}
+                               if result_value == 'FAIL' else {})
+                    store.append_remote_test_receipt(
+                        args.task_id, _receipt(result_value, sha=args.sha, **changes))
+                    return {'result': result_value,
+                            'code': 0 if result_value == 'PASS' else 1}
+                return calls, fake
+
+            pr = {'number': PR_NUMBER, 'head': {'sha': HEAD}, 'state': 'open',
+                  'merged': False}
+
+            def decide(record, cfg_path):
+                with patch.object(selfdev_test_backend, 'default_config_path',
+                                  return_value=cfg_path):
+                    return task_advance.decide(record, _d6(), pr, {})
+
+            for cfg_path in (absent, explicit):
+                for result_value in ('PASS', 'FAIL'):
+                    clean_calls, clean_fake = run_with(result_value)
+                    clean = _FakeStore(_base_record())
+                    self.assertEqual(decide(clean.record, cfg_path), 'RUN_REMOTE_TEST')
+                    with patch.object(task_submission_cli, 'run_task_remote_test',
+                                      side_effect=clean_fake):
+                        clean_res = _run_advance(clean, config_path=cfg_path)
+                    self.assertEqual(clean_calls, [(HEAD, False)])
+                    self.assertEqual(clean_res['step'], 'RUN_REMOTE_TEST')
+                    clean_next = decide(clean.record, cfg_path)
+                    if result_value == 'FAIL':
+                        # A FAIL receipt moves the head on to the failure handling.
+                        self.assertNotEqual(clean_next, 'RUN_REMOTE_TEST')
+                    for busy in (1, 3, 10):
+                        with self.subTest(config=cfg_path.name, result=result_value,
+                                          busy=busy):
+                            outcomes = [_outcome('REMOTE_BUSY') for _ in range(busy)]
+                            store = _FakeStore(_base_record(
+                                remote_test_outcomes=copy.deepcopy(outcomes)))
+                            self.assertEqual(decide(store.record, cfg_path),
+                                             'RUN_REMOTE_TEST')
+                            calls, fake = run_with(result_value)
+                            with patch.object(task_submission_cli, 'run_task_remote_test',
+                                              side_effect=fake):
+                                res = _run_advance(store, config_path=cfg_path)
+                            self.assertEqual(calls, [(HEAD, False)])
+                            self.assertEqual(res, clean_res)
+                            self.assertNotIn('REMOTE_TEST_BUSY_LIMIT', res['codes'])
+                            _assert_no_switch_instruction(self, res)
+                            # The busy outcomes stay recorded; the receipt is added.
+                            self.assertEqual(store.record['remote_test_outcomes'], outcomes)
+                            self.assertEqual(store.record['remote_test_receipts'],
+                                             clean.record['remote_test_receipts'])
+                            # The test result is then handled as before.
+                            self.assertEqual(decide(store.record, cfg_path), clean_next)
+
+    def test_plan_gives_the_test_step_for_trailing_ec2_busy_outcomes(self):
+        # #3657: the planning step never plans a busy stop either.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / 'selfdev-test-backend.json'
+            cfg_path.write_text(json.dumps({'backend': 'ec2', 'ec2_busy_limit': 1}),
+                                encoding='utf-8')
+            runner = lambda _root, _args: SimpleNamespace(returncode=0, stdout=b'')
+
+            def plan(record):
+                with patch.object(selfdev_test_backend, 'default_config_path',
+                                  return_value=cfg_path), \
+                     patch.object(task_advance, '_d6_snapshot', return_value=_d6()), \
+                     patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                     patch.object(merge_train_store, 'find_by_pr', return_value=None), \
+                     patch.object(task_submission_cli, 'run_task_remote_test',
+                                  side_effect=AssertionError('a plan runs no test')), \
+                     redirect_stdout(io.StringIO()):
+                    return task_advance.plan_advance(
+                        task_id=TASK, store=_FakeStore(record), pr_number=PR_NUMBER,
+                        cwd='/repo/task', github_get=_github(),
+                        publish_git_runner=runner, publish_gh_runner=runner,
+                        merge_gh_runner=runner)
+
+            clean = plan(_base_record())
+            self.assertEqual(clean['step'], 'RUN_REMOTE_TEST')
+            for busy in (1, 3, 10):
+                with self.subTest(busy=busy):
+                    planned = plan(_base_record(remote_test_outcomes=[
+                        _outcome('REMOTE_BUSY') for _ in range(busy)]))
+                    self.assertEqual(planned, clean)
+                    self.assertNotIn('REMOTE_TEST_BUSY_LIMIT', planned['codes'])
+                    self.assertNotIn('next', planned)
+
+    def test_task_stopped_at_the_former_busy_limit_advances_to_the_test(self):
+        # #3657: a record stopped with REMOTE_TEST_BUSY_LIMIT before this change
+        # (three trailing busy outcomes, the former default limit, and a settings
+        # file with the former key) runs the test on its next advance, with no
+        # manual command in between.
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / 'selfdev-test-backend.json'
             cfg_path.write_text(json.dumps({'backend': 'ec2', 'ec2_busy_limit': 3}),
                                 encoding='utf-8')
-            record = _base_record(remote_test_outcomes=[
-                _outcome('REMOTE_BUSY'),
-            ])
-            store = _FakeStore(record)
+            store = _FakeStore(_base_record(remote_test_outcomes=[
+                _outcome('REMOTE_BUSY'), _outcome('REMOTE_BUSY'), _outcome('REMOTE_BUSY')]))
             calls = []
 
-            def fake_busy(args, *, store):
+            def fake_pass(args, *, store):
                 calls.append(args.sha)
-                store.append_remote_test_outcome(
-                    args.task_id, _outcome('REMOTE_BUSY', sha=args.sha))
-                return {'result': 'UNAVAILABLE', 'code': 'REMOTE_BUSY'}
+                return {'result': 'PASS', 'code': 0}
 
             with patch.object(task_submission_cli, 'run_task_remote_test',
-                              side_effect=fake_busy):
+                              side_effect=fake_pass):
                 res = _run_advance(store, config_path=cfg_path)
 
             self.assertEqual(calls, [HEAD])
             self.assertEqual(res['step'], 'RUN_REMOTE_TEST')
-            self.assertEqual(res['codes'], ['REMOTE_BUSY'])
+            self.assertNotIn('REMOTE_TEST_BUSY_LIMIT', res['codes'])
             _assert_no_switch_instruction(self, res)
 
-    def test_ec2_busy_reaching_bound_stops_with_fixed_code_and_instruction(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / 'selfdev-test-backend.json'
-            cfg_path.write_text(json.dumps({'backend': 'ec2', 'ec2_busy_limit': 2}),
-                                encoding='utf-8')
-
-            # Already at bound: stops without calling run_task_remote_test
-            store_at_bound = _FakeStore(_base_record(remote_test_outcomes=[
-                _outcome('REMOTE_BUSY'),
-                _outcome('REMOTE_BUSY'),
-            ]))
-            with patch.object(
-                task_submission_cli,
-                'run_task_remote_test',
-                side_effect=AssertionError('must not retry once busy bound is reached'),
-            ):
-                res = _run_advance(store_at_bound, config_path=cfg_path)
-
-            self.assertEqual(res['step'], 'STOPPED')
-            self.assertEqual(res['codes'], [task_advance.REMOTE_TEST_BUSY_LIMIT])
-            self.assertEqual(res['result']['busy_count'], 2)
-            self.assertEqual(res['result']['busy_limit'], 2)
-            _assert_has_switch_instruction(self, res, cfg_path)
-
-            # Reaching the bound on the 2nd attempt during RUN_REMOTE_TEST
-            store_hitting = _FakeStore(_base_record(remote_test_outcomes=[
-                _outcome('REMOTE_BUSY'),
-            ]))
-
-            def fake_busy(args, *, store):
-                store.append_remote_test_outcome(
-                    args.task_id, _outcome('REMOTE_BUSY', sha=args.sha))
-                return {'result': 'UNAVAILABLE', 'code': 'REMOTE_BUSY'}
-
-            with patch.object(task_submission_cli, 'run_task_remote_test',
-                              side_effect=fake_busy):
-                res2 = _run_advance(store_hitting, config_path=cfg_path)
-
-            self.assertEqual(res2['step'], 'STOPPED')
-            self.assertEqual(res2['codes'], [task_advance.REMOTE_TEST_BUSY_LIMIT])
-            _assert_has_switch_instruction(self, res2, cfg_path)
-
-    def test_head_change_and_non_consecutive_outcomes_reset_busy_count(self):
+    def test_head_change_and_mixed_outcomes_run_the_test(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / 'selfdev-test-backend.json'
             cfg_path.write_text(json.dumps({'backend': 'ec2', 'ec2_busy_limit': 2}),
@@ -401,7 +496,7 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
             self.assertEqual(res['step'], 'RUN_REMOTE_TEST')
             _assert_no_switch_instruction(self, res)
 
-            # Non-consecutive: [REMOTE_BUSY, TIMEOUT, REMOTE_BUSY] -> consecutive count is 1 < 2
+            # Mixed: [REMOTE_BUSY, TIMEOUT, REMOTE_BUSY] -> the test runs on HEAD
             store_non_consec = _FakeStore(_base_record(remote_test_outcomes=[
                 _outcome('REMOTE_BUSY'),
                 _outcome('SSH_TIMEOUT', result='TIMEOUT'),
@@ -423,7 +518,7 @@ class SelfdevSwitch3560Tests(unittest.TestCase):
                 encoding='utf-8',
             )
 
-            # Even with prior busy outcomes, hosted backend runs hosted without busy stop
+            # Even with prior busy outcomes, hosted backend runs hosted with no stop
             store = _FakeStore(_base_record(remote_test_outcomes=[
                 _outcome('REMOTE_BUSY'),
                 _outcome('REMOTE_BUSY'),

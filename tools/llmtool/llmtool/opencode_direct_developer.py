@@ -495,7 +495,13 @@ def _read_scoped_file(root, name):
     current_fd = root_fd
     try:
         for part in parts[:-1]:
-            next_fd = os.open(part, directory_flags, dir_fd=current_fd)
+            # #3680: a missing parent directory (ENOENT only) means the file
+            # is absent, the same as a missing final file. A link or a
+            # non-directory here fails with another OSError and still refuses.
+            try:
+                next_fd = os.open(part, directory_flags, dir_fd=current_fd)
+            except FileNotFoundError:
+                return None
             if current_fd != root_fd:
                 os.close(current_fd)
             current_fd = next_fd
@@ -707,25 +713,29 @@ def parse_json_events(raw, *, step_limit=DEFAULT_AGENT_STEPS):
     input_tokens = output_tokens = 0
     usage_known = True
     step_finishes = 0
+    pending_retry = False
     recovered = _recovered_transport_indices(events)
     for index, event in enumerate(events):
         if _tool_denied(event):
             _reject('TOOL_DENIED')
         event_type = event.get('type')
         event_sid = event.get('sessionID')
-        allowed_type = (event_type in ('step_start', 'step_finish', 'text', 'tool_use') or
+        allowed_type = (event_type in ('step_start', 'step_finish', 'text', 'tool_use', 'retry') or
                         (event_type == 'error' and index in recovered))
         if (not allowed_type or
                 type(event_sid) is not str or _SESSION.fullmatch(event_sid) is None or
                 (sid is not None and sid != event_sid)):
             _reject('OPENCODE_OUTPUT_INVALID')
         sid = event_sid
+        if event_type == 'retry':
+            pending_retry = True
         if event_type == 'text':
             part = event.get('part')
             value = part.get('text') if type(part) is dict else event.get('text')
             if type(value) is str:
                 text.append(value)
         if event_type == 'step_finish':
+            pending_retry = False
             step_finishes += 1
             part = event.get('part')
             tokens = part.get('tokens') if type(part) is dict else event.get('tokens')
@@ -740,7 +750,7 @@ def parse_json_events(raw, *, step_limit=DEFAULT_AGENT_STEPS):
                     usage_known = False
             else:
                 usage_known = False
-    if sid is None:
+    if sid is None or pending_retry:
         _reject('OPENCODE_OUTPUT_INCOMPLETE')
     output_text = ''.join(text)
     usage = (None if not usage_known or step_finishes == 0 else {
@@ -797,6 +807,8 @@ def summarize_events(raw, *, step_limit=DEFAULT_AGENT_STEPS):
                     edited_files.add(file_path)
         elif event_type == 'error':
             event_counts['error'] = event_counts.get('error', 0) + 1
+        elif event_type == 'retry':
+            event_counts['retry'] = event_counts.get('retry', 0) + 1
         else:
             event_counts['other'] = event_counts.get('other', 0) + 1
     return {

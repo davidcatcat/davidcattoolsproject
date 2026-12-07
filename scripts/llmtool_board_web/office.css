@@ -238,6 +238,8 @@ body.office-page { display: flex; flex-direction: column; overflow: hidden; --in
 @keyframes v-ring { 50% { border-color: #d64545; } }
 .v-head { position: absolute; left: 8px; top: 6px; display: flex; gap: 6px; align-items: center; white-space: nowrap; z-index: 2; }
 .v-room.stack .v-head { flex-direction: column; align-items: flex-start; gap: 2px; }
+.v-bldg .v-clear { position: absolute; right: 6px; top: 6px; z-index: 3; min-height: 0; padding: 0 6px; font-size: 10px; line-height: 16px; border: 2px solid var(--ink); background: #fff; color: var(--ink); cursor: pointer; }
+.v-bldg .v-clear:disabled { opacity: .7; cursor: default; }
 .v-tag { background: #fff; border: 3px solid var(--ink); padding: 0 6px; font-weight: 700; font-size: 12px; }
 .v-tag i { display: inline-block; width: 8px; height: 8px; margin-right: 5px; }
 .v-cnt { background: var(--ink); color: #fff; font-size: 11px; padding: 1px 6px; }

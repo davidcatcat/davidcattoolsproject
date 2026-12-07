@@ -164,6 +164,60 @@ which called the "GitHub pre-PR" selection decided and closed) is withdrawn for
 this design, while historical evidence stays as recorded. This note assumes no
 workflow file, no hosted CI configuration, and no external repository operation.
 
+## EC2 test line (#3657)
+
+Owner decision on
+[Issue #3657](https://github.com/davidcatcat/davidcattoolsproject/issues/3657):
+a test that finds EC2 busy waits its turn instead of failing, and the next
+waiting test starts by itself when EC2 is free. Every EC2 exact-head test call
+(`remote_test.run_remote_test`) and every EC2 incident test call
+(`remote_test.run_incident_remote_test`) made from this machine passes through
+one first-come-first-served line (`llmtool/ec2_test_line.py`). The `local` and
+`github` (hosted) backends do not use it. The EC2 host lock is unchanged.
+
+- **Where.** `ec2-test-line` under the per-user llmtool state directory, shared
+  by all of this user's processes. The directory is 0700 and its files are
+  0600. A symlinked, foreign-owned or group/other-accessible directory is
+  refused with `EC2_TEST_LINE_UNSAFE` (an admission denial) before any EC2 call.
+- **Places.** A call takes a ticket in arrival order under `arrival.lock` and
+  creates `place-<ticket>.json` holding the Task (or incident), head, process
+  ID and arrival time, nothing else. It keeps an exclusive `flock` on that file
+  while it is in the line, so who holds and who waits can be read
+  (`ec2_test_line.places`). A waiting call blocks in its own process and goes
+  ahead by itself; there is no waker process, daemon or PM action.
+- **Invariants.** (1) At most one call from this machine is past the line at a
+  time: a call goes ahead only when no place with a lower ticket is held, and
+  each waiting call runs exactly once. (2) A place held by a process that died
+  stops counting at once, without a cleanup command: the kernel drops its lock,
+  and the next waiter removes the unlocked file. (3) No call waits on a place
+  that arrived after it: a call waits only on lower tickets. (4) Leaving the
+  line, normally or by any error or interrupt, releases the place.
+- **At the turn.** The existing checks run again. A Task call whose D6 result
+  head moved is denied (`RECEIPT_HEAD_MISMATCH` or `RECEIPT_HEAD_UNRECORDED`).
+  A Task call for a PR that had to wait behind an earlier place also reads the
+  PR head on GitHub again, even when the D6 result head has not moved: a PR
+  head that is no longer the tested SHA is denied `RECEIPT_HEAD_MISMATCH`, and
+  an unreadable one gets admission's code for it. A call that did not wait
+  reads the PR head only at admission, as on main. A Task call whose head
+  and module list now have a usable receipt returns that
+  receipt, all without an EC2 call. An incident call whose incident is no
+  longer open or whose SHA is no longer recorded is denied the same way. The
+  checks fail closed: a Task or incident that can no longer be read gets the
+  same refusal as at admission (`TASK_UNREADABLE`, `INCIDENT_UNKNOWN` or
+  `INCIDENT_UNREADABLE`), without an EC2 call.
+- **Bounds.** When the first call gets a busy answer from EC2 (exit 75, no
+  output) it keeps its place and retries every 30 seconds for no longer than
+  the SSH timeout of one remote test (the existing timeout value), measured
+  from its first send and counting the time the busy answers took. Every
+  retry starts strictly before that time ends: a retry whose 30-second wait
+  would reach it is not made, and a wait that wakes at or after it sends
+  nothing more. Each send keeps its own unchanged SSH timeout. After that
+  the busy outcome is recorded exactly as before. Timeout, unreachable and
+  unsafe-lock outcomes are never retried by the line. Receipt and outcome
+  shapes, the command digest and the remote script are unchanged.
+- **Later.** The per-head busy limit in `task advance` stays until a later
+  package removes it.
+
 ## Gates for this note
 
 - Exact-head hosted docs check: this file is verified against the exact

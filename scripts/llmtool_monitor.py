@@ -177,6 +177,10 @@ class Process:
     # #2311: an llmtool CLI's (subcommand, 32-hex Task id or "") when it runs a
     # Task command that can start a Developer; checked tokens only.
     llmtool_run: tuple = ()
+    # The 32-hex Task id of a running `llmtool task high-debug <Task>` ("" for
+    # any other command); checked token only. An AI Debug shows here from its
+    # first second, before its Debug worktree is registered (#3650).
+    debug_task: str = ""
 
 
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._+-]")
@@ -295,9 +299,11 @@ def _llmtool_role(command: str) -> str:
 
 # #2311: `llmtool task <command>` runs that can start a Developer.
 LLMTOOL_DEVELOPER_RUNS = ("delegate", "repair")
+# #3650: `llmtool task high-debug <Task>` runs an AI Debug for that Task.
+LLMTOOL_DEBUG_RUNS = ("high-debug",)
 
 
-def _llmtool_run(command: str) -> tuple:
+def _llmtool_run(command: str, runs: tuple = LLMTOOL_DEVELOPER_RUNS) -> tuple:
     """(subcommand, 32-hex Task id or "") of `llmtool task <run>`, else ().
     Only the allowlisted subcommand word and a strict 32-hex token are kept,
     never any other argv text (see _row_facts)."""
@@ -305,7 +311,7 @@ def _llmtool_run(command: str) -> tuple:
         command = command[1:-1]
     parts = command.split()
     for i in range(len(parts) - 1):
-        if parts[i] == "task" and parts[i + 1] in LLMTOOL_DEVELOPER_RUNS:
+        if parts[i] == "task" and parts[i + 1] in runs:
             task = next((part.lower() for part in parts[i + 2:] if HEX_TASK_ID.fullmatch(part)), "")
             return (parts[i + 1], task)
     return ()
@@ -454,15 +460,18 @@ def _argv_digest(command: str) -> bytes:
 
 def _row_facts(command: str) -> tuple:
     """(role, safe name, remote-test job, codex exec, gw run, drive task, llmtool
-    run) of a command line; only these sanitized results are ever stored."""
+    run, AI Debug task) of a command line; only these sanitized results are
+    ever stored."""
     role = classify(command)
     job = _remote_test_job(command)
     drive_task = _llmtool_drive_task(command) if role == "llmtool drive" else ""
+    llmtool = role in ("llmtool CLI", "llmtool drive")
     return (role, safe_name(command), job,
             role is not None and role.startswith("Codex CLI") and _codex_exec_command(command),
             _gw_run_job(command, role),
             drive_task,
-            _llmtool_run(command) if role in ("llmtool CLI", "llmtool drive") else ())
+            _llmtool_run(command) if llmtool else (),
+            (_llmtool_run(command, LLMTOOL_DEBUG_RUNS) or ("", ""))[1] if llmtool else "")
 
 
 def parse_processes(output: str, self_pid: int, remembered: dict | None = None) -> Snapshot:
@@ -553,7 +562,8 @@ def snapshot_from(entries, self_pid: int, remembered: dict | None = None) -> Sna
             role += " (zombie)"
         result.append(Process(pid, ppid, pgid, elapsed, stat, role, facts[1], owner, facts[2],
                               facts[3], facts[4], facts[5] if len(facts) > 5 else "",
-                              facts[6] if len(facts) > 6 else ()))
+                              facts[6] if len(facts) > 6 else (),
+                              facts[7] if len(facts) > 7 else ""))
     watched = {g: {pid for pid, row in rows.items() if row[1] == g} for g in groups}
     watched.update(orphans)
     lingering = sorted(
@@ -7559,6 +7569,7 @@ class _WaitingScan:
         self.deferred = None       # at most one name that did not fit the byte budget
         self.covered = False       # one whole pass and its cleanup are done
         self.stepped = -math.inf   # monotonic time of the last step
+        self.total = None          # Task files counted by the start-up read (#3746), if any
 
     def close(self) -> None:
         it, self.it = self.it, None
@@ -7741,6 +7752,122 @@ def waiting_scan_reset() -> None:
         _waiting_close_all()
 
 
+# ------------------------------------------------ start-up read (#3746)
+# The bounded steps cover a large Task folder only after many rebuilds
+# (measured 2026-12-07: 6,757 files, 233 MB, 13-14 rebuilds at 16 MB each),
+# and the monitor is started often. So the screen monitor (main turns this
+# on; direct callers and --once step as before) lets one background thread
+# take the same bounded steps one after another until the first whole pass is
+# done: the time it takes no longer depends on how often the screen is
+# rebuilt. A rebuild never waits for more than the one step in progress.
+# Until the pass is done the readers return the rows found so far with a
+# TaskReading note (how far the read is), not a shortfall. Nothing is written.
+_catch_up_runner = None          # None: off; else a callable that runs work(), usually in a thread
+_catch_up_lock = threading.Lock()   # guards the three names here; never held around a scan lock
+_catch_up_running: set = set()   # (part, root) with a worker going
+CATCH_UP_STEPS = 100000          # a worker never loops for ever
+
+
+class TaskReading(str):
+    """A note that the first read of the Task folder is still going on.
+
+    Not a shortfall: the screen says the folder is still being read and how
+    far, never that rows may be missing (#3746)."""
+
+
+def _reading_note(read: int, total) -> TaskReading:
+    if type(total) is not int or total <= 0:
+        return TaskReading(f"task 檔還在讀取中（已讀 {read} 個）")
+    read = min(read, total)
+    return TaskReading(f"task 檔還在讀取中（已讀 {read}/{total} 個，{read * 100 // total}%）")
+
+
+def _thread_runner(work) -> None:
+    threading.Thread(target=work, name="llmtool-monitor-task-read", daemon=True).start()
+
+
+def task_catch_up_enable(runner=None) -> None:
+    """Turn the start-up read on: runner(work) runs work(), by default in a
+    daemon thread. Tests may pass a runner that runs it at once or keeps it."""
+    global _catch_up_runner
+    with _catch_up_lock:
+        _catch_up_runner = _thread_runner if runner is None else runner
+
+
+def task_catch_up_disable() -> None:
+    """Turn the start-up read off; a worker still going stops at its next step."""
+    global _catch_up_runner
+    with _catch_up_lock:
+        _catch_up_runner = None
+        _catch_up_running.clear()   # a later enable starts workers afresh
+
+
+def _catch_up_on() -> bool:
+    with _catch_up_lock:
+        return _catch_up_runner is not None
+
+
+def _catch_up_start(part: str, root: str, work) -> None:
+    """Run work() for (part, root) unless one already runs or the read is off."""
+    with _catch_up_lock:
+        runner = _catch_up_runner
+        if runner is None or (part, root) in _catch_up_running:
+            return
+        _catch_up_running.add((part, root))
+
+    def run():
+        try:
+            work()
+        except Exception:   # the rebuilds go on stepping; never a broken screen
+            pass
+        finally:
+            with _catch_up_lock:
+                _catch_up_running.discard((part, root))
+
+    try:
+        runner(run)
+    except Exception:   # no thread could be started: the rebuilds step as before
+        with _catch_up_lock:
+            _catch_up_running.discard((part, root))
+
+
+def _count_task_files(root: str):
+    """How many *.json names root holds now, or None when it cannot be listed."""
+    try:
+        with os.scandir(root) as listing:
+            return sum(1 for entry in listing if entry.name.endswith(".json"))
+    except OSError:
+        return None
+
+
+def _waiting_catch_up(root: str, scan) -> None:
+    """Step one retained scan until its first whole pass is done, it is
+    replaced, or the read is turned off. Each step holds _waiting_lock alone."""
+    scan.total = _count_task_files(root)
+    for _ in range(CATCH_UP_STEPS):
+        if not _catch_up_on():
+            return
+        with _waiting_lock:
+            if _waiting_scans.get(root) is not scan or scan.covered:
+                return
+            try:
+                scan.step(root)
+            except BaseException:
+                _waiting_drop(root)   # as _task_folder_scan does; the next call starts afresh
+                return
+        time.sleep(0)   # let the screen thread in between steps
+
+
+def _abandon_catch_up(root: str) -> None:
+    """Call the abandonment read until a whole pass is done or it cannot go on."""
+    for _ in range(CATCH_UP_STEPS):
+        if not _catch_up_on():
+            return
+        if _abandon_step(root, 0.0, ABANDON_BUDGET, False)[3]:
+            return
+        time.sleep(0)
+
+
 def waiting_records(root: str | None = None) -> tuple[list[WaitingRecord], str]:
     """Every WAITING Task in root; the second value names any shortfall.
 
@@ -7795,7 +7922,14 @@ def _task_folder_scan(root: str, kind, unseen: str, unreadable: str,
             except BaseException:
                 _waiting_drop(root)   # never leave a half-advanced scan or an open folder
                 raise
-        return scan.result(kind, unseen)
+        found, problem = scan.result(kind, unseen)
+        reading = not scan.covered and _catch_up_on()
+        if reading:
+            # #3746: the first pass goes on beside the screen; say how far it is.
+            problem = _reading_note(len(scan.current), scan.total)
+    if reading:
+        _catch_up_start("waiting", root, lambda: _waiting_catch_up(root, scan))
+    return found, problem
 
 
 def waiting_notice_due(reason, since, now, hours=WAITING_NOTIFY_HOURS) -> bool:
@@ -8021,12 +8155,26 @@ def _abandon_facts(root: str, reuse: float = ABANDON_REUSE,
     complete only when a pass has reached the last name with nothing deferred.
     `everything` looks at every name in this one call, from the start (the
     clear command needs a complete read). A missing folder is no work and no
-    shortfall; an unreadable one is a shortfall."""
+    shortfall; an unreadable one is a shortfall. With the start-up read on
+    (#3746) a pass that is not complete yet is finished beside the screen; with
+    no other shortfall it is named by a TaskReading note meanwhile."""
+    facts, problem, progress, ended = _abandon_step(root, reuse, budget, everything)
+    if not ended and _catch_up_on():
+        _catch_up_start("abandon", root, lambda: _abandon_catch_up(root))
+        if problem == ABANDON_PARTIAL:
+            problem = _reading_note(*progress)
+    return facts, problem
+
+
+def _abandon_step(root: str, reuse: float, budget: int, everything: bool) -> tuple:
+    """One call of _abandon_facts: (facts, shortfall, (files read, files listed),
+    ended). ended is False only while a pass still has files left for later calls."""
     with _abandon_lock:
         held = _abandon_cache.get(root)
         now = time.monotonic()
         if held is not None and held[1] and now - held[0] < reuse:
-            return [fact for _, fact in held[2].values() if fact is not None], held[3]
+            return ([fact for _, fact in held[2].values() if fact is not None], held[3],
+                    (len(held[2]), len(held[2])), True)
         old = held[2] if held is not None else {}
         start, carried = "", ""   # where the pass in progress carries on, and its unread shortfall
         if held is not None and not held[1] and not everything:
@@ -8039,10 +8187,10 @@ def _abandon_facts(root: str, reuse: float = ABANDON_REUSE,
                         names.append(entry.name)
         except FileNotFoundError:
             _abandon_cache.pop(root, None)
-            return [], ""
+            return [], "", (0, 0), True
         except OSError:
             _abandon_cache.pop(root, None)
-            return [], ABANDON_UNREADABLE
+            return [], ABANDON_UNREADABLE, (0, 0), True
         ordered = sorted(names)
         rest = [name for name in ordered if name > start]
         window = rest if everything else rest[:ABANDON_NAMES]
@@ -8111,7 +8259,8 @@ def _abandon_facts(root: str, reuse: float = ABANDON_REUSE,
         if len(_abandon_cache) >= 8 and root not in _abandon_cache:
             _abandon_cache.clear()   # one root in use; tests pass many
         _abandon_cache[root] = (now, complete, fresh, problem, cursor, kept)
-        return [fact for _, fact in fresh.values() if fact is not None], problem
+        return ([fact for _, fact in fresh.values() if fact is not None], problem,
+                (len(fresh), len(ordered)), complete)
 
 
 def abandon_scan_reset() -> None:
@@ -8268,7 +8417,9 @@ def abandon_lines(records, problem: str = "") -> list[tuple[str, str]]:
         else:
             text = f"舊 Task 已標示無法復原：task {row.task}，由 {row.other} 接手（{reason}，{when}）"
         out.append((f"{text}；PM 依 Owner 要求清除：{clear_id}", "!"))
-    if problem:
+    if isinstance(problem, TaskReading):   # #3746: still reading, not a shortfall
+        out.append((f"放棄紀錄清單：{problem}；已找到的先列出", ""))
+    elif problem:
         out.append((f"放棄紀錄清單可能不完整：{problem}", ""))
     return out
 
@@ -8364,8 +8515,11 @@ def waiting_lines(records, now, hours=WAITING_NOTIFY_HOURS,
     may scroll or cut rows to fit, but this list never drops a Task (Codex v1 F1).
     A shortfall is shown even when no WAITING Task was found (Codex v1 F1, PR #1751)."""
     found = [record for record in records or [] if isinstance(record, WaitingRecord)]
+    # #3746: the start-up read still going on is said as such, never as a shortfall.
+    note = (f"WAITING 清單：{problem}；已找到的先列出" if isinstance(problem, TaskReading)
+            else f"WAITING 清單可能不完整：{problem}")
     if not found:
-        return [(f"WAITING 清單可能不完整：{problem}", "")] if problem else []
+        return [(note, "")] if problem else []
     ordered = sorted(((not waiting_notice_due(record.reason, record.since, now, hours),
                        record.since, record.task, record) for record in found),
                      key=lambda item: item[:3])
@@ -8375,7 +8529,7 @@ def waiting_lines(records, now, hours=WAITING_NOTIFY_HOURS,
                 f"{_waited(now - record.since)}）恢復條件：{record.resume}")
         out.append((text if quiet else text + "；★ 該通知 Owner", "" if quiet else "!"))
     if problem:
-        out.append((f"WAITING 清單可能不完整：{problem}", ""))
+        out.append((note, ""))
     return out
 
 
@@ -9809,7 +9963,11 @@ def route_rows(office, switches: dict, problem: str, reasons: dict, tasks, board
         else:
             word = "暫停派工" if switch[0] == "PAUSED" else "僅 Owner 指定時派工"
             note = f"{switch[1]} {switch[2]} {word}" + (f"：{reasons[key]}" if reasons.get(key) else "")
-        if not state and task_problem:
+        if not state and isinstance(task_problem, TaskReading):
+            # #3746: the start-up read is still going on; said as such, not as a shortfall.
+            state = UNCHECKED
+            parts.append(f"{task_problem}，讀完才能確認有沒有工作")
+        elif not state and task_problem:
             state = UNCHECKED
             parts.append(f"Task 紀錄未讀全，無法確認有沒有工作（{task_problem}）")
         if not state:
@@ -10977,7 +11135,7 @@ def abandoned_task_lines(mon) -> list[tuple[str, str]]:
         found = getattr(mon, "abandoned_records", None)
         if type(found) not in (tuple, list) or len(found) != 2 or type(found[0]) is not list:
             return []
-        return abandon_lines(found[0], found[1] if type(found[1]) is str else "")
+        return abandon_lines(found[0], found[1] if isinstance(found[1], str) else "")
     except Exception:
         return []
 
@@ -11981,6 +12139,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.once:
             return run_once(github)
         mon = Monitor(min_age=max(0.0, args.min_age), show_all=args.all)
+        task_catch_up_enable()   # #3746: the first Task-folder pass runs beside the screen
         mon.agents = ClaudeAgents()
         mon.github = github
         interactive = (sys.stdin.isatty() and sys.stdout.isatty()
@@ -11996,6 +12155,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Monitor stopped; no worker was signalled or modified.")
         return 0
     finally:
+        task_catch_up_disable()
         waiting_scan_reset()   # close the retained WAITING folder scan
 
 

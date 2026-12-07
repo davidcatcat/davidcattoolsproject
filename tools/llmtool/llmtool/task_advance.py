@@ -21,6 +21,7 @@ from . import active_pm_inbox, ci_failure_overlap, ci_profile, github_events, re
 from . import github_identity, review_result, sensitive_paths, task_completion
 from . import lineage_counts, mac_full_due, mac_full_suite, repair_policy, review_transcript
 from . import remote_test, selfdev_test_backend, start_failure, task_submission_cli
+from . import pinned_tests, read_scope_advice
 from . import review_classify
 from . import guidance_refresh
 from . import main_incident_graph
@@ -5459,52 +5460,10 @@ def _remote_test_status(record, d6, extra_modules=()):
 # #2602 item k: an EC2 run that could not reach the runner is retried once on
 # the same commit, then waited on with an Owner notice, never counted as a repair.
 _UNREACHABLE_OUTCOME_CODES = frozenset(('SSH_UNAVAILABLE', 'SSH_FAILED'))
-# #3560 slice S1: consecutive EC2 REMOTE_BUSY outcomes on the same head stop
-# at the configured bound instead of retrying without limit.
-REMOTE_TEST_BUSY_LIMIT = 'REMOTE_TEST_BUSY_LIMIT'
-
-
-def _remote_test_busy_count(record, d6):
-    """Count trailing consecutive exact-head EC2 REMOTE_BUSY outcomes."""
-    head = d6.get('result_head') if type(d6) is dict else None
-    completion = record.get('completion') if type(record) is dict else None
-    executor_task = completion.get('executor_task_id') if type(completion) is dict else None
-    if type(head) is not str or type(executor_task) is not str:
-        return 0
-    outcomes = record.get('remote_test_outcomes', [])
-    if type(outcomes) is not list:
-        return 0
-    count = 0
-    for outcome in reversed(outcomes):
-        if (type(outcome) is not dict or
-                outcome.get('executor_task') != executor_task or
-                outcome.get('sha') != head):
-            continue
-        if (outcome.get('result') == 'UNAVAILABLE' and
-                outcome.get('code') == 'REMOTE_BUSY'):
-            count += 1
-            continue
-        break
-    return count
-
-
-def _remote_test_busy_stop_result(task_id, number, head, busy_count, busy_limit):
-    """Build (codes, result, instruction) for a REMOTE_TEST_BUSY_LIMIT stop."""
-    instruction = selfdev_test_backend.switch_to_hosted_instruction()
-    return (
-        [REMOTE_TEST_BUSY_LIMIT],
-        {
-            'task_id': task_id,
-            'pr': number,
-            'head': head,
-            'busy_count': busy_count,
-            'busy_limit': busy_limit,
-            # #3560 slice S1 (R3): a busy stop counts only EC2 attempts.
-            'backend': selfdev_test_backend.BACKEND_EC2,
-            'instruction': instruction,
-        },
-        instruction,
-    )
+# #3657: an EC2 REMOTE_BUSY outcome never stops a head. Since #3657 package 1 an
+# EC2 test that finds EC2 busy waits its turn, so a head whose latest outcomes
+# are busy is handled like a head with no exact-head result: the next advance
+# runs the test again.
 
 
 # #3560 slice S1 (R3): the GitHub-hosted run could not be confirmed as started or
@@ -5809,6 +5768,14 @@ def _start_failed_repair(related, head):
     return {'repair_task_id': repair_task}
 
 
+def _start_failed_next(result):
+    """#3495 B3: name the next PM command for a DEVELOPER_START_FAILED stop."""
+    repair_task = result.get('repair_task_id') if type(result) is dict else None
+    if type(repair_task) is str and re.fullmatch(r'[0-9a-f]{32}', repair_task):
+        return f'llmtool task retry-start {repair_task}'
+    return 'llmtool task retry-start'
+
+
 def _agy_blocked_run_ended(developer):
     """#3190: True only for an AGY BLOCKED answer whose run ended and cleaned up.
 
@@ -5838,12 +5805,21 @@ def _empty_direct_diff(developer):
             developer.get('artifact') == '')
 
 
+_START_FAILURE_ROUTE_CHECKS = {
+    'claude': ('BLOCKED', start_failure.record_checks),
+    'agy': ('BLOCKED', start_failure.agy_record_checks),
+    'gw-agent': ('DEVELOPER_UNAVAILABLE', start_failure.gw_agent_record_checks),
+}
+
+
 def derive_repair_state(repair_record):
     """Normalize a repair Task record into the state used by the advance loop.
 
-    START_FAILED (#2188 section 2 checks 1-5, record only): the Claude delegate
-    stopped before its provider process started. The PM decides whether to run
-    `task retry-start`; advance never retries it and never spends a repair on it.
+    START_FAILED (#2188 section 2 checks 1-5, record only; #3495 B3): the
+    Claude, AGY or gw-agent delegate stopped before its provider process
+    started under that route's own classification. The PM decides whether to
+    run `task retry-start`; advance never retries it and never spends a repair
+    on it.
     """
     if type(repair_record) is not dict:
         return 'UNKNOWN'
@@ -5855,8 +5831,12 @@ def derive_repair_state(repair_record):
         return 'BLOCKED'
     if _agy_blocked_run_ended(developer):
         return 'BLOCKED'
-    if state == 'BLOCKED' and start_failure.record_checks(repair_record).start_failure:
-        return 'START_FAILED'
+    profile = developer.get('provider_profile') if type(developer) is dict else None
+    route_check = _START_FAILURE_ROUTE_CHECKS.get(profile)
+    if route_check is not None:
+        expected_state, checks_fn = route_check
+        if state == expected_state and checks_fn(repair_record).start_failure:
+            return 'START_FAILED'
     from . import direct_reassignment
     if direct_reassignment.replacement_candidate(developer):
         return 'RECOVERABLE_DIRECT'
@@ -6014,6 +5994,186 @@ def _admission_test_module_stem(profile, path):
     return stem if profile.kind_for(path) == 'unittest' else None
 
 
+# #3662: a pinned set that could not be computed completely.  Advance stops
+# with this fixed code and neither runs a partial list nor dispatches review.
+PINNED_TESTS_INCOMPLETE = pinned_tests.INCOMPLETE
+# The whole pinned search for one head.  It reads local Git objects only, so
+# the bound exists to end a hung process, not to judge a busy machine.  Measured
+# on this repository (862 test modules, load 7): about 6 s after the batch read;
+# the 15 s read-scope bound it used before was reached on every such Task.
+PINNED_SEARCH_MAX_SECONDS = 300.0
+
+
+def _pinned_test_modules_for_repo(root, base, head, *, profile=_PROFILE_UNSET):
+    """Return (pinned test module stems, None) or (None, PINNED_TESTS_INCOMPLETE).
+
+    The reader is the local repository at root.  It reads the changed paths and
+    both revisions with read-only git commands under one deadline
+    (PINNED_SEARCH_MAX_SECONDS).  A named revision whose commit is unavailable,
+    a production module that cannot be parsed or an unfinished search is
+    incomplete, never a shortened list.  No comparison is possible when the
+    base is absent or equals the head, or when root names no repository content:
+    that set is complete and empty.
+    """
+    if (type(base) is not str or _HEX40.fullmatch(base) is None or
+            type(head) is not str or _HEX40.fullmatch(head) is None or base == head):
+        return (), None
+    if (type(root) is not str or not root or not os.path.isdir(root) or
+            not os.path.exists(os.path.join(root, '.git'))):
+        # No repository content is available, so there is no revision pair to
+        # compare.  A real D6 always has its repository root; a stub without one
+        # is the historical "nothing to compare" case.
+        return (), None
+    resolved = _admission_test_profile(profile)
+    if resolved is None:
+        return None, PINNED_TESTS_INCOMPLETE
+    deadline = time.monotonic() + PINNED_SEARCH_MAX_SECONDS
+
+    def commit_present(revision):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        result = subprocess.run(
+            ['git', '-C', root, 'cat-file', '-e', f'{revision}^{{commit}}'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, check=False,
+            timeout=min(remaining, read_scope_advice.PRECISE_CALL_TIMEOUT_SECONDS))
+        return getattr(result, 'returncode', 1) == 0
+
+    try:
+        for revision in (base, head):
+            if not commit_present(revision):
+                # A named revision that is not readable here cannot be compared;
+                # the pinned set is unknown, never a complete empty list.
+                return None, PINNED_TESTS_INCOMPLETE
+    except Exception:
+        return None, PINNED_TESTS_INCOMPLETE
+
+    def run(args):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        result = subprocess.run(
+            ['git', '-C', root, *args], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+            timeout=min(remaining, read_scope_advice.PRECISE_CALL_TIMEOUT_SECONDS))
+        if getattr(result, 'returncode', 1) != 0:
+            raise OSError('git read failed')
+        return getattr(result, 'stdout', b'') or b''
+
+    def changed_paths():
+        raw = run(['--no-replace-objects', 'diff', '--name-only', '-z',
+                   '--no-renames', base, head])
+        return [path for path in raw.decode('utf-8', 'surrogateescape').split('\0')
+                if path]
+
+    def list_files(revision):
+        raw = run(['--no-replace-objects', 'ls-tree', '-r', '-z', '--name-only',
+                   revision])
+        return [path for path in raw.decode('utf-8', 'surrogateescape').split('\0')
+                if path]
+
+    head_tests = {}
+    batch = {'tried': False}
+
+    def load_head_tests():
+        # One git process reads every Python file of the head.  One process per
+        # file took longer than the whole deadline on a large repository, so
+        # every Task that changed a production definition stopped here.  Any
+        # doubt about the batch answer leaves the per-file read in charge.
+        batch['tried'] = True
+        paths = [path for path in list_files(head)
+                 if '\n' not in path and path.endswith('.py')]
+        remaining = deadline - time.monotonic()
+        if not paths or remaining <= 0:
+            return
+        request = ''.join(f'{head}:{path}\n' for path in paths)
+        result = subprocess.run(
+            ['git', '-C', root, '--no-replace-objects', 'cat-file', '--batch'],
+            input=request.encode('utf-8', 'surrogateescape'),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+            timeout=remaining)
+        data = getattr(result, 'stdout', None)
+        if getattr(result, 'returncode', 1) != 0 or type(data) is not bytes:
+            return
+        loaded, position = {}, 0
+        for path in paths:
+            end = data.find(b'\n', position)
+            if end < 0:
+                return
+            header = data[position:end].split(b' ')
+            if len(header) != 3 or header[1] != b'blob' or not header[2].isdigit():
+                return
+            start, size = end + 1, int(header[2])
+            if data[start + size:start + size + 1] != b'\n':
+                return
+            loaded[path] = data[start:start + size]
+            position = start + size + 1
+        if position == len(data):
+            head_tests.update(loaded)
+
+    def read(revision, path):
+        if revision == head and not batch['tried'] and path.endswith('.py'):
+            try:
+                load_head_tests()
+            except Exception:
+                pass
+        if revision == head and path in head_tests:
+            try:
+                return head_tests[path].decode('utf-8')
+            except UnicodeDecodeError:
+                raise OSError('source is not UTF-8') from None
+        spec = f'{revision}:{path}'
+        try:
+            raw = run(['--no-replace-objects', 'show', spec])
+        except Exception:
+            if time.monotonic() >= deadline:
+                raise
+            present = subprocess.run(
+                ['git', '-C', root, 'cat-file', '-e', spec],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, check=False, timeout=10)
+            if getattr(present, 'returncode', 1) != 0:
+                return None
+            raise
+        try:
+            return raw.decode('utf-8')
+        except UnicodeDecodeError:
+            raise OSError('source is not UTF-8') from None
+
+    def is_test_path(path):
+        return resolved.kind_for(path) is not None
+
+    def test_module(path):
+        return _admission_test_module_stem(resolved, path)
+
+    try:
+        changed = changed_paths()
+    except Exception:
+        return None, PINNED_TESTS_INCOMPLETE
+    return pinned_tests.pinned_test_modules(
+        base=base, head=head, changed_paths=changed, list_files=list_files,
+        read=read, test_module=test_module, is_test_path=is_test_path,
+        deadline=deadline)
+
+
+def _pinned_test_modules(d6, *, profile=_PROFILE_UNSET):
+    """Return (pinned stems, None) or (None, PINNED_TESTS_INCOMPLETE) for a D6."""
+    if type(d6) is not dict:
+        return (), None
+    base, head = d6.get('base_sha'), d6.get('result_head')
+    if (type(base) is not str or _HEX40.fullmatch(base) is None or
+            type(head) is not str or _HEX40.fullmatch(head) is None or base == head):
+        # No revision pair to compare: the pinned set is complete and empty.
+        return (), None
+    return _pinned_test_modules_for_repo(d6.get('root'), base, head, profile=profile)
+
+
+def _extra_test_modules(pr_changed, pinned):
+    """#3662: the PR-changed and pinned test modules as one sorted extra set."""
+    return tuple(sorted(set(pr_changed or ()) | set(pinned or ())))
+
+
 def _pr_changed_test_modules(number, head, github_get, pr, profile=_PROFILE_UNSET):
     """Return (test module stems, None) the PR adds or changes at this exact head.
 
@@ -6124,8 +6284,7 @@ def _pr_docs_only(number, head, github_get):
 _EC2_DERIVED_STEPS = frozenset((
     'RUN_REMOTE_TEST', 'REPAIR_REVIEW', 'NEEDS_ATTENTION', 'WAITING_OWNER',
     'WAITING_REPAIR', 'REPAIR_RETRY', 'DEVELOPER_START_FAILED',
-    'REPAIR_OUTCOME_UNKNOWN', TEST_REPAIR_NO_CHANGE_STOP,
-    REMOTE_TEST_BUSY_LIMIT))
+    'REPAIR_OUTCOME_UNKNOWN', TEST_REPAIR_NO_CHANGE_STOP))
 
 
 def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=None,
@@ -6211,11 +6370,8 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
         return 'PR_MERGED_NO_REVIEW'
     if not docs_only and remote_status is None:
         setting = selfdev_test_backend.read_setting()
-        # #3560 slice S2 (R5): the EC2 busy stop applies to the EC2 selection
-        # only, so a local selection never gets its switch instruction.
-        if (setting['backend'] == selfdev_test_backend.BACKEND_EC2 and
-                _remote_test_busy_count(record, d6) >= setting['ec2_busy_limit']):
-            return REMOTE_TEST_BUSY_LIMIT
+        # #3657: trailing EC2 busy outcomes no longer stop the head; it is run
+        # again below like a head with no exact-head result.
         # #3560 slice S1 (R3): the hosted wait with no older attempt on the head.
         if _hosted_unavailable_wait(record, d6, setting['backend'], remote_status,
                                     status_receipt):
@@ -8783,11 +8939,15 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             # #3273: the wait names its detail and next step, as the real advance does.
             planned['next'] = result['next']
             planned['result'] = result.get('result')
-        if ((REMOTE_TEST_BUSY_LIMIT in planned['codes'] or
-                'REMOTE_TEST_UNREACHABLE' in planned['codes'] or
+        if (('REMOTE_TEST_UNREACHABLE' in planned['codes'] or
                 REMOTE_TEST_HOSTED_UNAVAILABLE in planned['codes']) and
                 type(result.get('next')) is str):
             # #3560 slice S1: the stop/wait names the explicit switch instruction.
+            planned['next'] = result['next']
+            planned['result'] = result.get('result')
+        if ('DEVELOPER_START_FAILED' in planned['codes'] and
+                type(result.get('next')) is str):
+            # #3495 B3: the stop names its repair Task and task retry-start command.
             planned['next'] = result['next']
             planned['result'] = result.get('result')
         return planned
@@ -9137,6 +9297,17 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         except selfdev_test_backend.SelfdevTestBackendError as exc:
             ack_context['failed'] = True
             return _advance_refused(task_id, exc.code)
+    # #3662: the pinned set of this head is needed before any test run or
+    # review.  A real base and result head are compared; when there is nothing
+    # to compare the set is complete and empty.  A partial result never runs.
+    pinned_modules = ()
+    if (not plan and ci is not None and
+            step not in ('PUBLISH', 'DEVELOPER_ATTENTION') and type(d6) is dict):
+        pinned_modules, pinned_code = _pinned_test_modules(d6)
+        if pinned_code is not None:
+            ack_context['failed'] = True
+            return {'task_id': task_id, 'step': 'STOPPED', 'result': None,
+                    'next': pinned_code, 'codes': [pinned_code]}
     if step == 'REVIEW_OUTCOME_UNKNOWN':
         # #3572 part (ii): a usage-limit UNKNOWN claim on this exact head either
         # waits for its Reviewer's availability record or, once clear, takes the
@@ -9248,10 +9419,14 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 if ci_code is not None and ci_code in codes:
                     codes.remove(ci_code)
                 codes.append(pr_test_modules_code)
-            elif pr_test_modules:
+            elif pr_test_modules or pinned_modules:
+                # #3662: the PR-changed test modules and the pinned modules are
+                # one extra set, so the run request, the admission and the
+                # receipt coverage all use it.
+                extra_modules = _extra_test_modules(pr_test_modules, pinned_modules)
                 try:
                     action = _pre_review_action(record, d6, pr, related, d6['result_head'],
-                                                extra_modules=pr_test_modules)
+                                                extra_modules=extra_modules)
                 except selfdev_test_backend.SelfdevTestBackendError as exc:
                     ack_context['failed'] = True
                     return _advance_refused(task_id, exc.code)
@@ -9385,13 +9560,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         instruction = selfdev_test_backend.switch_to_hosted_instruction()
                         result['instruction'] = instruction
                         review_unknown_next = instruction
-                    elif code == 'REMOTE_BUSY':
-                        busy_count = _remote_test_busy_count(fresh_record, d6)
-                        if busy_count >= setting['ec2_busy_limit']:
-                            step = 'STOPPED'
-                            codes, result, review_unknown_next = _remote_test_busy_stop_result(
-                                task_id, number, d6['result_head'],
-                                busy_count, setting['ec2_busy_limit'])
+                    # #3657: a REMOTE_BUSY outcome is recorded and reported
+                    # with no stop; the next advance runs the test again.
                 elif (hosted_unavailable and
                         _remote_test_hosted_unavailable_count(fresh_record, d6) >=
                         selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT):
@@ -9907,17 +10077,6 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # #3268: stop for the PM. A no-change answer to a test repair is not
         # retried automatically, so no new counted claim is made.
         codes.append(step)
-    elif step == REMOTE_TEST_BUSY_LIMIT:
-        try:
-            setting = selfdev_test_backend.read_setting()
-        except selfdev_test_backend.SelfdevTestBackendError as exc:
-            ack_context['failed'] = True
-            return _advance_refused(task_id, exc.code)
-        step = 'STOPPED'
-        busy_codes, result, review_unknown_next = _remote_test_busy_stop_result(
-            task_id, number, d6.get('result_head') if type(d6) is dict else None,
-            _remote_test_busy_count(record, d6), setting['ec2_busy_limit'])
-        codes.extend(busy_codes)
     elif step == 'WAITING_OWNER':
         try:
             backend = selfdev_test_backend.read_setting()['backend']
@@ -9980,6 +10139,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                        else 'resume the reviewer to post its verdict')
     elif step == VERDICT_POST_WAIT_STEP:
         next_action = _verdict_post_wait_next(result)
+    elif step == 'DEVELOPER_START_FAILED':
+        next_action = _start_failed_next(result)
     elif (step == 'STOPPED' and
             codes in ([SAME_OUT_OF_WRITE_FAILURE], [SAME_OUT_OF_READ_FAILURE]) and
             type(result) is dict and type(result.get('next_step')) is str):

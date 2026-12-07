@@ -166,7 +166,10 @@ class FetchNoAutoGcTests(unittest.TestCase):
              ['fetch', '--no-auto-gc', 'origin', 'main']),
             ('source_freshness._fetch_origin_main',
              self._collect_source_freshness_fetch,
-             ['git', 'fetch', '--no-auto-gc', '--quiet', '--no-tags', 'origin', 'main']),
+             ['git',
+              '-c', f'http.lowSpeedLimit={source_freshness._FETCH_STALL_BYTES_PER_SECOND}',
+              '-c', f'http.lowSpeedTime={source_freshness._FETCH_STALL_SECONDS}',
+              'fetch', '--no-auto-gc', '--quiet', '--no-tags', 'origin', 'main']),
             ('task_advance._adopt_remote_main_merge',
              self._collect_adopt_remote_main_merge_fetch,
              ['fetch', '--no-auto-gc', '--no-tags', 'origin', HEAD_SHA]),
@@ -188,6 +191,35 @@ class FetchNoAutoGcTests(unittest.TestCase):
                 self.assertIn('--no-auto-gc', fetches[0])
                 self.assertEqual(fetches[0], expected_fetch)
                 self.assertFalse(any('config' in argv for argv in calls), calls)
+
+    def test_origin_main_fetch_carries_stall_setting_and_every_main_argument(self):
+        # #3715: Git's low-speed setting bounds a stalled transfer for this one
+        # command; every argument the fetch had on main is still present.
+        main_argv = ['git', 'fetch', '--no-auto-gc', '--quiet', '--no-tags',
+                     'origin', 'main']
+        stall_limit = source_freshness._FETCH_STALL_BYTES_PER_SECOND
+        stall_time = source_freshness._FETCH_STALL_SECONDS
+        self.assertIs(type(stall_limit), int)
+        self.assertIs(type(stall_time), int)
+        self.assertGreater(stall_limit, 0)
+        self.assertGreater(stall_time, 0)
+
+        calls = self._collect_source_freshness_fetch()
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]
+        self.assertEqual(argv[0], 'git')
+        fetch_at = argv.index('fetch')
+        options = argv[1:fetch_at]
+        self.assertEqual(options, [
+            '-c', f'http.lowSpeedLimit={stall_limit}',
+            '-c', f'http.lowSpeedTime={stall_time}',
+        ])
+        # The fetch and its own arguments are unchanged, in main's order.
+        self.assertEqual(['git'] + argv[fetch_at:], main_argv)
+        # Passed on the command line only: no config subcommand or file option.
+        self.assertNotIn('config', argv)
+        self.assertFalse(any(item.startswith('--file') or item == '--global'
+                             for item in argv))
 
     def test_plan_runner_still_recognizes_fetch_with_no_auto_gc(self):
         wrapped = task_advance._plan_runner(lambda *_a: _Proc(0), gh=False)

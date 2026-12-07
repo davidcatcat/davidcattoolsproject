@@ -900,7 +900,7 @@ class TaskAdvanceTests(unittest.TestCase):
                 repair_review_call=lambda **_kwargs: self.fail('no automatic retry'),
                 dispatch_review_call=lambda **_kwargs: self.fail('no review may start'))
         self.assertEqual(result['step'], 'DEVELOPER_START_FAILED')
-        self.assertEqual(result['next'], 'DEVELOPER_START_FAILED')
+        self.assertEqual(result['next'], f"llmtool task retry-start {'3' * 32}")
         self.assertEqual(result['codes'], ['DEVELOPER_START_FAILED'])
         self.assertEqual(result['result'], {'repair_task_id': '3' * 32})
         self.assertEqual(store.writes, 0)
