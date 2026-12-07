@@ -13,6 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import llmtool.direct_reassignment as dr
+from llmtool.developer_routes.base import RouteResult
 from llmtool.errors import LLMToolError
 import llmtool.lineage_counts as lineage_counts
 import llmtool.opencode_direct_developer as opencode_direct_developer
@@ -677,10 +678,22 @@ class RouteHandoffRepair3678Tests(unittest.TestCase):
         def fake_agy_runner(_route, request, *, on_launch, **_kwargs):
             captured_agy['timeout'] = request['timeout']
             on_launch()
-            return Namespace(
-                model='gemini-3-pro', session_id='agy-conv-3678', exit_code=0,
-                stdout_sha256='0' * 64, elapsed_ms=10, cleanup_status='CONFIRMED',
-                usage=None, summary='fixed', stderr_excerpt=None, provider_evidence=None,
+            return RouteResult(
+                route='agy',
+                status='DONE',
+                summary='fixed',
+                session_id='agy-conv-3678',
+                model='gemini-3-pro',
+                effort='medium',
+                usage=None,
+                changed_files=('tools/llmtool/llmtool/direct_reassignment.py',),
+                exit_code=0,
+                stdout_sha256='0' * 64,
+                elapsed_ms=10,
+                cleanup_status='CONFIRMED',
+                boundary={},
+                provider_evidence=None,
+                stderr_excerpt=None,
             )
 
         bind_calls = []
@@ -730,8 +743,11 @@ class RouteHandoffRepair3678Tests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(captured_agy['timeout'], 1800)
         saved_agy = store.get(REPAIR_ID)
+        self.assertEqual(saved_agy['developer']['state'], 'DEVELOPER_RESPONDED')
         self.assertEqual(saved_agy['developer']['timeout_seconds'], 1800)
         self.assertEqual(saved_agy['developer']['execution']['native_session_id'], 'agy-conv-3678')
+        self.assertEqual(saved_agy['developer']['execution']['usage_source'], 'UNKNOWN')
+        self.assertIsNone(saved_agy['developer']['usage'])
         self.assertEqual(saved_agy['completion']['evidence']['executor_native_session_id'], 'agy-conv-3678')
         self.assertTrue(saved_agy['completion']['evidence']['executor_session_ref'].startswith('handoff-'))
         self.assertNotEqual(saved_agy['completion']['evidence']['executor_session_ref'], 'sess-root-ref')
@@ -745,11 +761,20 @@ class RouteHandoffRepair3678Tests(unittest.TestCase):
         def fake_opencode_run(**kwargs):
             captured_oc['timeout_seconds'] = kwargs['timeout_seconds']
             kwargs['spawn_authorization']()
-            return Namespace(
-                session_id='ses_3678', exit_code=0, stdout_sha256='0' * 64,
-                elapsed_ms=10, cleanup_status='CONFIRMED', usage=None,
-                source_bytes=128, source_file_count=1, source_manifest_sha256='1' * 64,
-                text='fixed', stderr_excerpt=None,
+            return opencode_direct_developer.DirectResult(
+                exit_code=0,
+                session_id='ses_3678',
+                text='fixed',
+                usage=None,
+                usage_source='UNKNOWN',
+                stdout_sha256='0' * 64,
+                elapsed_ms=10,
+                cleanup_status='CONFIRMED',
+                cli_version='opencode v0.0.0',
+                source_bytes=128,
+                source_file_count=1,
+                source_manifest_sha256='1' * 64,
+                stderr_excerpt=None,
             )
 
         bind_calls2 = []
@@ -798,8 +823,11 @@ class RouteHandoffRepair3678Tests(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertEqual(captured_oc['timeout_seconds'], 2400)
         saved_oc = store2.get(REPAIR_ID)
+        self.assertEqual(saved_oc['developer']['state'], 'DEVELOPER_RESPONDED')
         self.assertEqual(saved_oc['developer']['timeout_seconds'], 2400)
         self.assertEqual(saved_oc['developer']['execution']['native_session_id'], 'ses_3678')
+        self.assertEqual(saved_oc['developer']['execution']['usage_source'], 'UNKNOWN')
+        self.assertIsNone(saved_oc['developer']['usage'])
         self.assertEqual(saved_oc['completion']['evidence']['executor_native_session_id'], 'ses_3678')
         self.assertTrue(saved_oc['completion']['evidence']['executor_session_ref'].startswith('handoff-'))
         self.assertNotEqual(saved_oc['completion']['evidence']['executor_session_ref'], 'sess-root-ref')
