@@ -2110,14 +2110,25 @@ def _listed_path(raw):
     return path
 
 
-def _listed_module_files(module, listed_paths):
+_TEST_DIRECTORY_NAMES = frozenset({'tests', 'test'})
+
+
+def _in_test_directory(path):
+    """True when a repository path lies under a directory named tests or test."""
+    return any(part in _TEST_DIRECTORY_NAMES for part in path.split('/')[:-1])
+
+
+def _listed_module_files(module, listed_paths, *, any_directory=False):
     """The Task's listed files whose file name is a bare failing module's file.
 
     A failure log names a module by bare name, which says nothing about its
-    directory. A file the Task itself lists (write or read) whose file name is
-    ``<module>.py`` is that module's file, wherever it lives (for example under
-    tools/treeguard/tests). A known path, a directory, a glob or an unclear name
-    gives no file.
+    directory. A test file the Task itself lists (write or read) whose file
+    name is ``<module>.py`` and that lies in a test directory (a directory
+    named tests or test, for example tools/treeguard/tests) is that module's
+    file. A same-named file outside any test directory (for example
+    tools/llmtool/llmtool/test_x.py) is a different file, as before #3610;
+    any_directory=True lists it as well. A known path, a directory, a glob or
+    an unclear name gives no file.
     """
     if type(module) is not str or '/' in module or type(listed_paths) not in (list, tuple):
         return []
@@ -2130,9 +2141,28 @@ def _listed_module_files(module, listed_paths):
         if (not path or path.endswith('/') or
                 any(mark in path for mark in '*?[')):
             continue
+        if not any_directory and not _in_test_directory(path):
+            continue
         if path.rsplit('/', 1)[-1] == f'{stem}.py':
             found.add(path)
     return sorted(found)
+
+
+def _bare_module_unnameable(module, listed_paths, d6_root):
+    """True when a read stop could only name files the D6 shows do not exist.
+
+    A bare name stays a set of fixed-directory candidates when the D6 holds
+    none of them. When the Task's own lists also hold a file of that file
+    name, naming those absent candidates would ask for a correction that
+    cannot be made, so the read side treats the name as doubt.
+    """
+    if (type(module) is not str or '/' in module or
+            type(d6_root) is not str or not os.path.isdir(d6_root)):
+        return False
+    if not _listed_module_files(module, listed_paths, any_directory=True):
+        return False
+    candidates = _module_candidate_paths(module)
+    return bool(candidates) and not any(_d6_holds_file(path, d6_root) for path in candidates)
 
 
 def _module_in_write(module, write_paths, listed_paths=None):
@@ -2142,7 +2172,8 @@ def _module_in_write(module, write_paths, listed_paths=None):
     (or one of its candidate paths); the same base name in another directory is
     a different file. When listed_paths (the Task's own write and read files)
     is given, a bare module name is also that write file when listed_paths
-    hold exactly one file of that file name and it is in write_paths; two such
+    hold exactly one test-directory file of that file name
+    (_listed_module_files) and it is in write_paths; two such
     listed files in different directories are doubt, so True. Without
     listed_paths the judgement is the fixed test directories only.
     """
@@ -2259,7 +2290,10 @@ def _outside_read_stems(record, modules, d6_root=None):
     visible = list(read_paths) + list(write_paths)
     # A bare name is also matched to the Task's own listed files by file name,
     # so a visible test file outside the fixed test directories counts as seen.
-    if any(_module_in_scope(module, visible, visible, d6_root)
+    # A bare name whose only nameable files the D6 shows absent, while the
+    # Task lists a file of that name, is doubt: the stop must not name them.
+    if any(_module_in_scope(module, visible, visible, d6_root) or
+           _bare_module_unnameable(module, visible, d6_root)
            for module in _distinct_modules(modules)):
         return None
     return stems

@@ -413,6 +413,39 @@ class BareNameInOtherTestDirectoryTests(unittest.TestCase):
             record, [self.MODULE], d6_root))
         self.assertIsNone(self._gate(record, d6_root=d6_root))
 
+    def test_same_named_file_outside_any_test_directory_is_a_different_file(self):
+        # As in #3319: tools/llmtool/llmtool/<module>.py shares only the file
+        # name with the failing test module, so it does not take it into scope.
+        source_named = f'tools/llmtool/llmtool/{self.MODULE}.py'
+        record = self._record([self.SOURCE_PATH, source_named], READ_OUTSIDE)
+        self.assertEqual(task_advance._listed_module_files(self.MODULE, [source_named]), [])
+        self.assertEqual(task_advance._outside_write_stems(record, [self.MODULE]),
+                         [self.MODULE])
+        # Without a D6 the read stop names every fixed directory, as before.
+        result = self._gate(record)
+        self.assertEqual(task_advance._same_failure_code(result), READ_STOP)
+        self.assertEqual(result['outside_read_files'],
+                         sorted([self.LLMTOOL_PATH, self.SCRIPTS_PATH]))
+
+    def test_stop_never_names_absent_files_when_the_task_lists_that_name(self):
+        # The D6 holds neither fixed-directory candidate and the Task lists a
+        # file of the module's name: the read stop would name absent files, so
+        # the read side is doubt and the write stop (naming no path) is given.
+        source_named = f'tools/llmtool/llmtool/{self.MODULE}.py'
+        record = self._record([self.SOURCE_PATH], READ_OUTSIDE + [source_named])
+        d6_root = self._d6_with(source_named)
+        self.assertIsNone(task_advance._outside_read_stems(record, [self.MODULE], d6_root))
+        result = self._gate(record, d6_root=d6_root)
+        self.assertEqual(task_advance._same_failure_code(result), WRITE_STOP)
+        self.assertNotIn('outside_read_files', result)
+        self.assertNotIn(self.LLMTOOL_PATH, result['message'])
+        self.assertNotIn(self.SCRIPTS_PATH, result['message'])
+        # When the D6 does hold the fixed-directory file, the read stop names it.
+        d6_with_test = self._d6_with(source_named, self.LLMTOOL_PATH)
+        result = self._gate(record, d6_root=d6_with_test)
+        self.assertEqual(task_advance._same_failure_code(result), READ_STOP)
+        self.assertEqual(result['outside_read_files'], [self.LLMTOOL_PATH])
+
     def test_changed_set_still_gives_no_stop(self):
         record = self._record([self.SOURCE_PATH], READ_OUTSIDE + [self.TREEGUARD_PATH])
         self.assertIsNone(self._gate(record, previous=['test_scope_gate_other']))
