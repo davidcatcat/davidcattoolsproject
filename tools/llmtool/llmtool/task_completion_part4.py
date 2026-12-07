@@ -161,6 +161,25 @@ def verify_artifact_applied(root, artifact, artifact_sha256, source_sha, result_
         _stop('DEVELOPER_ARTIFACT_CHECK_UNKNOWN')
 
 
+def _job_never_assigned(job, run):
+    """True for a required job cancelled before a runner took it (#3782).
+
+    A required job that completed cancelled with no runner name and no steps
+    was never assigned a runner, whether the run came from a pull_request
+    event or the workflow_dispatch fallback used after a merge. A job with any
+    runner name or any step keeps the previous outcome, as does a job whose
+    trusted-runner check passes (for example a github-hosted job).
+    """
+    if type(run) is not dict:
+        return False
+    # GitHub reports a job no runner took with a null or empty runner name and
+    # a missing or empty steps list; any other shape keeps the trust check.
+    return (job.get('status') == 'completed' and
+            job.get('conclusion') == 'cancelled' and
+            job.get('runner_name') in (None, '') and
+            job.get('steps') in (None, []))
+
+
 def _collect_one_ci_workflow(*, pr_number, result_sha, workflow_path,
                              workflow_name, check_name, runner_names,
                              runner_labels=None, mode='self-hosted',
@@ -252,8 +271,13 @@ def _collect_one_ci_workflow(*, pr_number, result_sha, workflow_path,
         check_id_match = (None if type(check_url) is not str else re.fullmatch(
             r'https://api\.github\.com/repos/' + re.escape(slug) + r'/'
             r'check-runs/([1-9][0-9]{0,18})', check_url))
+        # #3782: a completed cancelled job with no runner name and no steps was
+        # never assigned a runner (arm64 capacity), so it is cancelled evidence,
+        # not an untrusted-runner refusal. Any runner name or any step keeps the
+        # existing trusted-runner check.
+        never_assigned = _job_never_assigned(job, run)
         if (check_name in required_jobs or job.get('run_id') != run_id or
-                (job.get('status') == 'completed' and
+                (job.get('status') == 'completed' and not never_assigned and
                  not _trusted_ci_runner(job, mode=mode, runner_names=runner_names,
                                         runner_labels=runner_labels)) or
                 type(job.get('id')) is not int or job['id'] <= 0 or
@@ -299,6 +323,13 @@ def _collect_one_ci_workflow(*, pr_number, result_sha, workflow_path,
     elif (run.get('status') != 'completed' or job.get('status') != 'completed' or
           check.get('status') != 'completed'):
         check_outcomes[check_name] = 'PENDING'
+    elif (_job_never_assigned(job, run) and
+          not _trusted_ci_runner(job, mode=mode, runner_names=runner_names,
+                                 runner_labels=runner_labels)):
+        # #3782: only a cancelled job that never got a runner is a cancelled
+        # outcome. A cancelled job that did run, or one whose trusted-runner
+        # check passes (for example a github-hosted job), keeps FAILED.
+        check_outcomes[check_name] = 'CANCELLED'
     elif (run.get('conclusion') in ('success', 'failure', 'cancelled', 'timed_out',
                                      'action_required', 'startup_failure', 'stale',
                                      'neutral') and

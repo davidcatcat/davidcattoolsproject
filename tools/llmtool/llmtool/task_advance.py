@@ -1393,6 +1393,24 @@ def _mac_capacity_cancel(run, head, github_get, number=None, *, profile=_UNSET):
     mac_job_id = mac_job.get('id')
     if type(mac_job_id) is not int or mac_job_id != job_id:
         return None
+    # #3782: the required Mac job completed cancelled with no runner name and no
+    # steps, so no runner ever took it (arm64 capacity). select succeeded and
+    # chose the subset; this is the completed-but-never-assigned capacity case.
+    if (mac_job.get('status') == 'completed' and
+            mac_job.get('conclusion') == 'cancelled' and
+            not mac_job.get('runner_name') and not mac_job.get('steps')):
+        if (select_job.get('conclusion') != 'success' or
+                any(job.get('conclusion') in ('failure', 'timed_out') for job in jobs)):
+            return None
+        jobs_summary = {job['name'][:100]: job['conclusion'] for job in jobs[:100]}
+        evidence = {
+            'check': run['name'],
+            'check_run_id': run['id'],
+            'head': head,
+            'workflow_run_id': run_id,
+            'jobs': jobs_summary,
+        }
+        return ('WAITING_ENV', ['CI_ENV_MAC_CAPACITY_CANCELLED'], evidence)
     if mac_job.get('conclusion') != 'failure':
         return None
 
@@ -2716,6 +2734,12 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         mac_check, linux_check = profile.macos_check, profile.linux_code_check
     head = d6['result_head']
     conclusion = run['conclusion']
+    # #3782: a cancelled required Mac job that no runner ever took is routed
+    # through the existing Mac capacity classification, not a bare CI_ENV_CANCELLED.
+    if conclusion == 'cancelled' and run.get('name') == mac_check:
+        mac_capacity = _mac_capacity_cancel(run, head, github_get, number, profile=profile)
+        if mac_capacity is not None:
+            return mac_capacity
     if conclusion in _CI_ENV_CONCLUSIONS:
         return ('WAITING_ENV', ['CI_ENV_' + conclusion.upper()],
                 {'check': run['name'], 'check_run_id': run['id'], 'head': head})
@@ -10523,6 +10547,23 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     ack_context['failed'] = True
                 step, codes, result = (completion_routed[0], list(completion_routed[1]),
                                        completion_routed[2])
+        if (step == 'WAITING_CI' and ci is not None and
+                'REQUIRED_CI_MISSING' in codes):
+            # #3782: completion reads the cancelled never-assigned job as a
+            # cancelled outcome (REQUIRED_CI_MISSING). Route the cancelled Mac
+            # check through the existing capacity classification so the PM can
+            # rerun it or fall back to Intel instead of polling without end.
+            mac_run = _newest_check_run(d6['result_head'], ci.macos_check, get)
+            if type(mac_run) is dict and mac_run.get('conclusion') == 'cancelled':
+                routed = _route_ci_failure(
+                    store=store, record=record, task_id=task_id,
+                    executor_task=executor_task, number=number, d6=d6, related=related,
+                    run=mac_run, fail_code='MAC_CI_FAILED', github_get=get,
+                    repair_review_call=repair_review_call,
+                    job_log_fetch=ci_job_log_fetch, profile=ci)
+                if (routed is not None and
+                        routed[1] == ['CI_ENV_MAC_CAPACITY_CANCELLED']):
+                    step, codes, result = routed[0], list(routed[1]), routed[2]
         if step == 'CI_FAILED' and ci is None:
             # #2793 A13.0 slice 6: never route under the default names.
             step = 'REFUSED'
