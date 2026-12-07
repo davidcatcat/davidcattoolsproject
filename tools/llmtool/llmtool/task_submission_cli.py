@@ -9788,8 +9788,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
         )
     except Exception:
         dirty_after_failure = True
-    if (dirty_after_failure and
-            (error_cause is None or error_code != 'DEVELOPER_RESULT_PERSISTENCE_REJECTED')):
+    if dirty_after_failure:
         error_cause = gw_agent_partial_restore.D6_DIRTY_AFTER_FAILURE
     # Start from the last saved record, never the in-flight one: the refused
     # write may be what carries the fault, and the saved identity is the only
@@ -10352,6 +10351,35 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     except gw_agent_wiring.WiringRefused as exc:
         return persist_failure(exc.code)
     except RouteError as exc:
+        if (not owner_gate_denied and
+                exc.code not in (
+                    'GW_AGENT_WRITE_SCOPE_VIOLATION',
+                    'GW_AGENT_D6_BINDING_CHANGED',
+                    'GW_AGENT_D6_BINDING_INVALID',
+                    'BLOCKED_WRITE_ISOLATION',
+                ) and
+                not exc.code.startswith('GW_AGENT_GIT_STATE_CHANGED')):
+            try:
+                changed_paths, _ = task_completion._worktree_diff(
+                    registration.root, snapshot.head)
+            except Exception:
+                changed_paths = ()
+            status_paths = gw_agent_partial_restore._porcelain_status_paths(
+                Path(registration.root),
+                gw_agent_partial_restore._default_git_runner,
+            )
+            outside_paths = [
+                p for p in dict.fromkeys((*changed_paths, *(status_paths or ())))
+                if p not in write_paths
+            ]
+            if outside_paths:
+                scope_exc = RouteError(
+                    'GW_AGENT_WRITE_SCOPE_VIOLATION',
+                    facts={'changed_files': outside_paths[:200]},
+                    provider_evidence=getattr(exc, 'provider_evidence', None),
+                )
+                scope_exc.stderr_excerpt = getattr(exc, 'stderr_excerpt', None)
+                exc = scope_exc
         return _persist_gw_agent_route_refusal(
             store, task, developer, expected_developer, exc,
             owner_gate_denied=owner_gate_denied, route=route,

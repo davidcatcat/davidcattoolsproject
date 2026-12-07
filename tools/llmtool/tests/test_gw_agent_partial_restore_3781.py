@@ -490,6 +490,10 @@ class GwAgentPartialRestoreTests(unittest.TestCase):
         self.assertNotIn('outside.py', diff_text)
         self.assertNotIn('outside_new.py', diff_text)
 
+        saved = self.store.get(task['task_id'])['developer']
+        self.assertEqual(saved['state'], 'DEVELOPER_UNAVAILABLE')
+        self.assertEqual(saved['error_code'], 'DEVELOPER_GW_AGENT_WRITE_SCOPE_VIOLATION')
+
     def test_saved_diff_redacts_sensitive_content_and_is_not_printed(self):
         task = self._create_task()
         sentinel = 'SENSITIVE_SENTINEL_MARKER_3781'
@@ -659,7 +663,7 @@ class GwAgentPartialRestoreTests(unittest.TestCase):
         saved = self.store.get(task['task_id'])['developer']
         self.assertNotEqual(saved.get('error_cause'), partial_restore.D6_DIRTY_AFTER_FAILURE)
 
-    def test_persistence_rejected_keeps_store_error_cause_when_d6_dirty(self):
+    def test_persistence_rejected_sets_dirty_cause_when_d6_dirty(self):
         task = self._create_task()
         expected_developer = {
             'assignment_id': task_store.new_id(),
@@ -706,6 +710,54 @@ class GwAgentPartialRestoreTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual((self.d6_root / 'changed.py').read_text(encoding='utf-8'), 'value = 7\n')
         self.assertTrue((self.d6_root / 'created.py').exists())
+        saved = self.store.get(task['task_id'])['developer']
+        self.assertEqual(saved['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(saved['error_code'], 'DEVELOPER_RESULT_PERSISTENCE_REJECTED')
+        self.assertEqual(saved.get('error_cause'), partial_restore.D6_DIRTY_AFTER_FAILURE)
+
+    def test_persistence_rejected_keeps_store_error_cause_when_d6_clean(self):
+        task = self._create_task()
+        expected_developer = {
+            'assignment_id': task_store.new_id(),
+            'selection_source': 'PM',
+            'state': 'DEVELOPER_DISPATCHING',
+            'provider_profile': 'gw-agent',
+            'provider_type': 'gw-agent-cli',
+            'model': MODEL,
+            'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
+            'session_id': 'dev-' + task_store.new_id(),
+            'source_sha': self.start_head,
+            'source_sha_binding': 'D6_REGISTRY_OBSERVED',
+            'read_paths': list(self.read_paths),
+            'write_paths': list(self.write_paths),
+            'acceptance': list(ACCEPTANCE),
+            'context_sha256': 'a' * 64,
+            'egress_basis': EGRESS,
+            'input_bytes': 10,
+            'max_tokens': None,
+            'artifact_format': 'unified_diff',
+            'artifact': None,
+            'artifact_sha256': None,
+            'usage': None,
+            'error_code': None,
+            'execution': None,
+            'created_at': '2026-12-07T00:00:00Z',
+        }
+        task = self.store.update(task['task_id'], developer=expected_developer)
+
+        with redirect_stdout(io.StringIO()):
+            rc = cli._persist_gw_agent_failure(
+                self.store,
+                task,
+                copy.deepcopy(expected_developer),
+                copy.deepcopy(expected_developer),
+                'DEVELOPER_RESULT_PERSISTENCE_REJECTED',
+                state='DEVELOPER_OUTCOME_UNKNOWN',
+                error_cause='TASK_STORE_CONFLICT',
+                d6_root=str(self.d6_root),
+            )
+
+        self.assertEqual(rc, 1)
         saved = self.store.get(task['task_id'])['developer']
         self.assertEqual(saved['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
         self.assertEqual(saved['error_code'], 'DEVELOPER_RESULT_PERSISTENCE_REJECTED')
