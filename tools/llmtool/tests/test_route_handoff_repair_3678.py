@@ -240,6 +240,7 @@ def _make_tasks(*, source_profile='claude', source_state='BLOCKED', source_execu
             'model': root_model,
             'state': 'DEVELOPER_RESPONDED',
             'source_sha': '0' * 40,
+            'created_at': '2026-12-07T10:00:00Z',
             'execution': {'native_session_id': 'sess-root-1', 'cleanup_status': 'CONFIRMED'},
         },
         'completion': {
