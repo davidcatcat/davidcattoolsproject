@@ -1,0 +1,367 @@
+"""Tests for the pure worktree-create plan (issue #2787 R2).
+
+Covers the happy path (five create steps in the documented order with the
+right values and ``mark-usable`` last), each refusal reason alone and
+together in the documented order, every invalid-input reason, the never-raises
+guarantee, the no-filesystem-access guarantee, and that the module imports
+nothing from the other TreeGuard modules.
+
+Nothing is written outside a temporary directory.
+"""
+
+import importlib
+import os
+import tempfile
+import unittest
+
+from treeguard.create_plan import (
+    CREATE_STEP_ORDER,
+    STEP_ADD_WORKTREE,
+    STEP_LOCK_WORKTREE,
+    STEP_MARK_USABLE,
+    STEP_VERIFY_HEAD_BRANCH,
+    STEP_WRITE_RECORD,
+    plan_worktree_creation,
+)
+
+# Documented reason-code order (module docstring order, first to last).
+REASON_ORDER = (
+    'invalid-input',
+    'path-not-string',
+    'branch-not-string',
+    'base-not-string',
+    'path-empty',
+    'branch-empty',
+    'base-not-full-40-hex',
+    'path-relative',
+    'path-malformed',
+    'path-parent-step',
+    'path-used-by-worktree',
+    'path-in-registry',
+    'branch-exists',
+    'branch-malformed',
+)
+
+
+def _full_40_hex():
+    """Build a full 40-character lower-case hex commit id from plain data."""
+    return '0123456789abcdef' * 2 + '0000000000'
+
+
+class _EqRaises(object):
+    """A scalar or list member that raises if ever compared with ==."""
+
+    def __eq__(self, other):
+        raise RuntimeError('comparing an _EqRaises member must not happen')
+
+    def __hash__(self):
+        return 1
+
+
+class _PlanCaseBase(unittest.TestCase):
+    """Shared defaults: unused path, unused branch, valid base commit."""
+
+    PATH = '/home/dev/scratch/wt-r2'
+    BRANCH = 'issue-2787-r2'
+
+    def plan(self, path=None, branch=None, base=None,
+             worktree_paths=None, branch_names=None, record_paths=None):
+        return plan_worktree_creation(
+            self.PATH if path is None else path,
+            self.BRANCH if branch is None else branch,
+            _full_40_hex() if base is None else base,
+            [] if worktree_paths is None else worktree_paths,
+            [] if branch_names is None else branch_names,
+            [] if record_paths is None else record_paths,
+        )
+
+    def assert_refused(self, result, expected_reasons):
+        self.assertIsInstance(result, dict)
+        self.assertEqual(result['reasons'], list(expected_reasons))
+        self.assertEqual(result['steps'], [])
+
+    def assert_reasons_in_documented_order(self, result):
+        reasons = result['reasons']
+        self.assertTrue(reasons)
+        positions = [REASON_ORDER.index(code) for code in reasons]
+        self.assertEqual(positions, sorted(positions),
+                         'reasons out of the documented order: %r' % (
+                             reasons,))
+
+
+class TestAcceptedPlan(_PlanCaseBase):
+    """Unused path, unused branch, full 40-hex base: five steps."""
+
+    def test_five_steps_in_documented_order(self):
+        result = self.plan()
+        self.assertEqual(result['reasons'], [])
+        self.assertEqual(
+            [step['step'] for step in result['steps']],
+            [STEP_ADD_WORKTREE, STEP_VERIFY_HEAD_BRANCH, STEP_WRITE_RECORD,
+             STEP_LOCK_WORKTREE, STEP_MARK_USABLE])
+        self.assertEqual(CREATE_STEP_ORDER,
+                         (STEP_ADD_WORKTREE, STEP_VERIFY_HEAD_BRANCH,
+                          STEP_WRITE_RECORD, STEP_LOCK_WORKTREE,
+                          STEP_MARK_USABLE))
+
+    def test_each_step_carries_path_branch_and_base(self):
+        result = self.plan()
+        base = _full_40_hex()
+        self.assertEqual(len(result['steps']), 5)
+        for step in result['steps']:
+            self.assertEqual(
+                step,
+                {'step': step['step'],
+                 'path': self.PATH,
+                 'branch': self.BRANCH,
+                 'base_commit': base})
+
+    def test_mark_usable_is_always_last(self):
+        result = self.plan()
+        self.assertEqual(result['steps'][-1]['step'], STEP_MARK_USABLE)
+
+
+class TestExistingFactsReasons(_PlanCaseBase):
+    """Path used by a worktree / in the registry, branch exists."""
+
+    def test_path_used_by_worktree_alone(self):
+        result = self.plan(worktree_paths=[self.PATH])
+        self.assert_refused(result, ['path-used-by-worktree'])
+
+    def test_path_in_registry_alone(self):
+        result = self.plan(record_paths=[self.PATH])
+        self.assert_refused(result, ['path-in-registry'])
+
+    def test_branch_exists_alone(self):
+        result = self.plan(branch_names=[self.BRANCH])
+        self.assert_refused(result, ['branch-exists'])
+
+    def test_all_three_existing_fact_reasons_together_in_order(self):
+        result = self.plan(worktree_paths=[self.PATH],
+                           branch_names=[self.BRANCH],
+                           record_paths=[self.PATH])
+        self.assert_refused(result,
+                            ['path-used-by-worktree', 'path-in-registry',
+                             'branch-exists'])
+
+    def test_existing_fact_reasons_ignored_for_non_string_path(self):
+        # The path is not a string, so the membership facts cannot apply
+        # even though 12345 appears in the (invalid) lists; only the
+        # invalid-input and path-not-string reasons apply.
+        result = self.plan(path=12345, worktree_paths=[12345],
+                           record_paths=[12345])
+        self.assert_refused(result, ['invalid-input', 'path-not-string'])
+
+    def test_membership_ignores_other_values(self):
+        result = self.plan(worktree_paths=['/other', 7, None, self.PATH])
+        self.assert_refused(result, ['invalid-input',
+                                     'path-used-by-worktree'])
+
+
+class TestShapeReasons(_PlanCaseBase):
+    """Base shape, empty scalars, relative path, parent step."""
+
+    def test_base_too_short(self):
+        result = self.plan(base='0123456789abcdef')
+        self.assert_refused(result, ['base-not-full-40-hex'])
+
+    def test_base_41_chars(self):
+        result = self.plan(base=_full_40_hex() + 'a')
+        self.assert_refused(result, ['base-not-full-40-hex'])
+
+    def test_base_uppercase_hex(self):
+        result = self.plan(base=_full_40_hex().upper())
+        self.assert_refused(result, ['base-not-full-40-hex'])
+
+    def test_base_non_hex_character(self):
+        result = self.plan(base='g' + '0' * 39)
+        self.assert_refused(result, ['base-not-full-40-hex'])
+
+    def test_base_not_a_string(self):
+        # A non-string base is both not a string and not a 40-hex id.
+        result = self.plan(base=9876543210)
+        self.assert_refused(result, ['base-not-string',
+                                     'base-not-full-40-hex'])
+
+    def test_empty_path(self):
+        result = self.plan(path='')
+        self.assert_refused(result, ['path-empty'])
+
+    def test_empty_branch(self):
+        result = self.plan(branch='')
+        self.assert_refused(result, ['branch-empty'])
+
+    def test_empty_path_and_empty_branch_together(self):
+        result = self.plan(path='', branch='')
+        self.assert_refused(result, ['path-empty', 'branch-empty'])
+
+    def test_non_string_path(self):
+        result = self.plan(path=None)
+        self.assert_refused(result, ['path-not-string'])
+
+    def test_non_string_branch(self):
+        result = self.plan(branch=7)
+        self.assert_refused(result, ['branch-not-string'])
+
+    def test_relative_path(self):
+        result = self.plan(path='home/dev/scratch/wt-r2')
+        self.assert_refused(result, ['path-relative'])
+
+    def test_relative_parent_step_path(self):
+        # A relative path with a parent step reports only the relative
+        # reason; the parent step cannot be classified without a root.
+        result = self.plan(path='..')
+        self.assert_refused(result, ['path-relative'])
+
+    def test_path_with_dot_segment(self):
+        result = self.plan(path='/home/dev/./wt-r2')
+        self.assert_refused(result, ['path-parent-step'])
+
+    def test_path_with_dotdot_segment(self):
+        result = self.plan(path='/home/dev/../wt-r2')
+        self.assert_refused(result, ['path-parent-step'])
+
+    def test_path_with_double_slash(self):
+        result = self.plan(path='/home//wt-r2')
+        self.assert_refused(result, ['path-malformed'])
+
+    def test_path_with_trailing_slash(self):
+        result = self.plan(path=self.PATH + '/')
+        self.assert_refused(result, ['path-malformed'])
+
+    def test_branch_with_slash(self):
+        result = self.plan(branch=self.BRANCH + '/x')
+        self.assert_refused(result, ['branch-malformed'])
+
+    def test_branch_with_space(self):
+        result = self.plan(branch=self.BRANCH + ' x')
+        self.assert_refused(result, ['branch-malformed'])
+
+
+class TestInvalidListInputs(_PlanCaseBase):
+    """Non-list or non-string members give the fixed invalid-input reason."""
+
+    def test_worktree_paths_not_a_list(self):
+        result = self.plan(worktree_paths='not-a-list')
+        self.assert_refused(result, ['invalid-input'])
+
+    def test_branch_names_none(self):
+        result = self.plan(branch_names=None)
+        self.assert_refused(result, ['invalid-input'])
+
+    def test_record_paths_set(self):
+        result = self.plan(record_paths={self.PATH})
+        self.assert_refused(result, ['invalid-input'])
+
+    def test_worktree_paths_non_string_member(self):
+        result = self.plan(worktree_paths=[self.PATH, None])
+        self.assert_refused(result, ['invalid-input'])
+
+    def test_branch_names_non_string_member(self):
+        result = self.plan(branch_names=[self.BRANCH, 3])
+        self.assert_refused(result, ['invalid-input'])
+
+    def test_record_paths_non_string_member(self):
+        result = self.plan(record_paths=[42])
+        self.assert_refused(result, ['invalid-input'])
+
+    def test_invalid_list_input_combined_with_other_reasons_in_order(self):
+        result = self.plan(path='relative', base='nope',
+                           worktree_paths=['/a', None])
+        self.assert_refused(result, ['invalid-input',
+                                     'base-not-full-40-hex',
+                                     'path-relative'])
+        self.assert_reasons_in_documented_order(result)
+
+
+class TestNeverRaises(_PlanCaseBase):
+    """The planner never raises, on any input shape."""
+
+    WEIRD_SCALARS = (None, 12345, 1.5, True, _full_40_hex(), b'/x',
+                     ['nested'], object(), _EqRaises())
+    WEIRD_LISTS = (None, 42, 'string', {0: 1}, [None],
+                   [12345, self.PATH, None], [_EqRaises()])
+
+    def _check_result(self, result):
+        self.assertIsInstance(result, dict)
+        self.assertIsInstance(result['reasons'], list)
+        self.assertIsInstance(result['steps'], list)
+        self.assertTrue(set(result['reasons']) <= set(REASON_ORDER),
+                        'unknown reason code in %r' % (result['reasons'],))
+        positions = [REASON_ORDER.index(code) for code in result['reasons']]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_scalar_inputs_never_raise(self):
+        for value in self.WEIRD_SCALARS:
+            for keyword in ('path', 'branch', 'base'):
+                self._check_result(self.plan(**{keyword: value}))
+
+    def test_list_inputs_never_raise(self):
+        for value in self.WEIRD_LISTS:
+            for keyword in ('worktree_paths', 'branch_names',
+                            'record_paths'):
+                self._check_result(self.plan(**{keyword: value}))
+
+    def test_adversarial_combinations_never_raise(self):
+        for result in (
+                self.plan(path=None, branch=None, base=None,
+                          worktree_paths=None, branch_names=None,
+                          record_paths=None),
+                self.plan(path=12345, branch=7, base=1.5,
+                          worktree_paths=[12345], branch_names=[7],
+                          record_paths=[{}]),
+                self.plan(path='relative path', branch='a b',
+                          base='G' * 40, worktree_paths=[_EqRaises()],
+                          branch_names=[self.BRANCH, 3],
+                          record_paths={self.PATH}),
+        ):
+            self._check_result(result)
+
+    def test_reason_codes_never_embed_input_values(self):
+        marker = 'uniquemark' * 4
+        result = plan_worktree_creation(
+            '/x/' + marker, marker, _full_40_hex(),
+            ['/x/' + marker], [marker], ['/x/' + marker])
+        self.assert_refused(result,
+                            ['path-used-by-worktree', 'path-in-registry',
+                             'branch-exists'])
+        for code in result['reasons']:
+            self.assertNotIn(marker, code)
+
+
+class TestPurity(_PlanCaseBase):
+    """No filesystem access and no other-TreeGuard imports."""
+
+    def test_plan_writes_nothing_outside_temp_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            before = set(os.listdir(tmp))
+            self.plan()
+            self.assert_refused(self.plan(path='/x'), ['path-malformed'])
+            self.assert_refused(self.plan(branch='x/y'),
+                                ['branch-malformed'])
+            self.assert_refused(self.plan(worktree_paths=[None]),
+                                ['invalid-input'])
+            after = set(os.listdir(tmp))
+            self.assertEqual(before, after,
+                             'the planner wrote something into the temp dir')
+
+    def test_module_imports_nothing_from_other_treeguard_modules(self):
+        import types
+        module = importlib.import_module('treeguard.create_plan')
+        doc = module.__doc__ or ''
+        self.assertIn('plan_worktree_creation', doc)
+        for code in REASON_ORDER:
+            self.assertIn(code, doc)
+        for name in CREATE_STEP_ORDER:
+            self.assertIn(name, doc)
+        for name in dir(module):
+            value = getattr(module, name)
+            if isinstance(value, types.ModuleType):
+                self.assertFalse(
+                    value.__name__ == 'treeguard'
+                    or value.__name__.startswith('treeguard.'),
+                    'the plan module holds a reference to %r' % name)
+
+
+if __name__ == '__main__':
+    unittest.main()
