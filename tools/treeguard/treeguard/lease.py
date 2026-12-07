@@ -237,7 +237,7 @@ def _read_record(path):
         os.close(descriptor)
     try:
         record = json.loads(b''.join(chunks).decode('utf-8'))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise LeaseError(LEASE_CORRUPT) from exc
     return _validated_record(record)
 

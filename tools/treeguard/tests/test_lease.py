@@ -291,6 +291,14 @@ class LeaseTests(unittest.TestCase):
             lease.LEASE_CORRUPT,
             lambda: lease.acquire(self.directory, 'unsafe', holder='first', ttl_seconds=30),
         )
+        # Deeply nested JSON exhausts the decoder recursion limit rather than
+        # raising the usual JSONDecodeError, and must still be refused as corrupt.
+        nesting = '[' * (sys.getrecursionlimit() + 100)
+        path.write_text(nesting, encoding='utf-8')
+        self.assert_reason(
+            lease.LEASE_CORRUPT,
+            lambda: lease.acquire(self.directory, 'unsafe', holder='first', ttl_seconds=30),
+        )
 
     def test_unrepresentable_numeric_fields_are_corrupt(self):
         for field in ('acquired_at', 'expires_at'):
