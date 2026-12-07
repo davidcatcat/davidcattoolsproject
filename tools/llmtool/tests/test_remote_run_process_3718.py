@@ -906,7 +906,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 'prompt': 'hello',
                 'timeout': 15,
             }
-            boundary = SandboxExecBoundary(executable=sys.executable, tmpdir=tmp)
+            boundary = SandboxExecBoundary(executable=sys.executable)
             git_snap = mock.Mock(branch='task/test', head='a' * 40, clean=True)
             tree_snap = {'files': {'target.txt': (0o644, 'h1')}, 'git_state': {'head': 'a' * 40}}
             with mock.patch.object(routes_base.task_completion, 'collect_git_snapshot', return_value=git_snap), \
@@ -922,7 +922,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                         snapshot=lambda _root: tree_snap,
                     )
                 self.assertEqual(ctx.exception.code, 'BLOCKED_WRITE_ISOLATION')
-                self.assertEqual(ctx.exception.blocked_reason, 'BOUNDARY_PREPARATION_FAILED')
+                self.assertEqual(ctx.exception.blocked_reason, 'BOUNDARY_UNVERIFIED')
                 self.assertEqual(transport_calls, 0)
 
                 def ok_verify(_root, _write_paths, _state_dirs=(), *, runner=None):
