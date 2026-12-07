@@ -190,12 +190,12 @@ class OwnerAnchorsTests(unittest.TestCase):
         self.llmtool_dir.symlink_to(real_dir)
         self._assert_error("OWNER_ANCHORS_ANCESTOR_INVALID")
 
-        symlink_home = self.home + "-symlink"
-        os.symlink(self.home, symlink_home)
+        symlink_home = Path(self.home) / "symlink-home"
+        symlink_home.symlink_to(self.home)
         try:
-            self._assert_error("OWNER_ANCHORS_HOME_INVALID", home=symlink_home)
+            self._assert_error("OWNER_ANCHORS_HOME_INVALID", home=str(symlink_home))
         finally:
-            os.unlink(symlink_home)
+            symlink_home.unlink()
 
     def test_missing_file_and_directory(self):
         self._assert_error("OWNER_ANCHORS_MISSING")
