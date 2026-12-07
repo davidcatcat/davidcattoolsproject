@@ -171,8 +171,8 @@ def is_lost_security_attempt(claims, claim):
 
     The claim is a security claim in state UNKNOWN that never bound a
     Reviewer session (``native_session_id`` None) and holds no failure or
-    result field, and an earlier-version security claim at the same PR and
-    head is COMPLETED with a stored PASS. Such an attempt recorded nothing:
+    result field, and another security claim at the same PR and head (of any
+    version) is COMPLETED with a stored PASS. Such an attempt recorded nothing:
     a dispatch that lost its process before the reviewer returned. It is not a
     verdict, so it neither refuses nor passes. A CLAIMED claim may still be
     running and is never lost; the same-version review dispatch turns a
@@ -196,7 +196,7 @@ def is_lost_security_attempt(claims, claim):
                     review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY and
                     item.get('state') == 'COMPLETED'):
                 item_version = review_classify.classify_item_version(item)
-                if (item_version != review_classify.UNKNOWN and item_version < version and
+                if (item_version != review_classify.UNKNOWN and item_version != version and
                         review_classify.eligible_to_pass(
                             review_classify.classify_stored_verdict(item))):
                     return True

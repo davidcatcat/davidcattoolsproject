@@ -56,6 +56,12 @@ class LostAttemptRuleTests(unittest.TestCase):
         claims = [security_claim(), lost_claim()]
         self.assertTrue(review_result.is_lost_security_attempt(claims, claims[1]))
 
+    def test_a_later_pass_at_the_same_head_also_makes_it_lost(self):
+        # 0ac29ff4: v92 stopped UNKNOWN on a quota limit, v93 then passes.
+        claims = [lost_claim(version=92), security_claim(version=93)]
+        self.assertTrue(review_result.is_lost_security_attempt(claims, claims[0]))
+        self.assertIsNone(gate(claims))
+
     def test_claimed_attempt_may_still_run_and_is_never_lost(self):
         claims = [security_claim(), lost_claim(state='CLAIMED')]
         self.assertFalse(review_result.is_lost_security_attempt(claims, claims[1]))
@@ -70,11 +76,10 @@ class LostAttemptRuleTests(unittest.TestCase):
                 claims = [security_claim(), lost_claim(**changes)]
                 self.assertFalse(review_result.is_lost_security_attempt(claims, claims[1]))
 
-    def test_needs_an_earlier_pass_at_the_same_head(self):
+    def test_needs_a_pass_at_the_same_head(self):
         cases = (
             [security_claim('FIX'), lost_claim()],
             [security_claim(head='b' * 40), lost_claim()],
-            [security_claim(version=93), lost_claim(version=92)],
             [security_claim(state='DISPATCHED'), lost_claim()],
             [lost_claim()],
         )

@@ -5495,29 +5495,36 @@ def _review_refusal_rerun(record, claim, d6, pr, store, github_get):
     versions = [item.get('version') for item in _claims(record)
                 if type(item) is dict and type(item.get('version')) is int and
                 not isinstance(item.get('version'), bool)]
-    return _next_version(versions, _security_claim_at_head(record, head)), None
+    return _next_version(versions, _security_pass_at_head(record, head)), None
 
 
 # #3253: a formal review version runs 1 to 90; 91 and up belong to security and ruling claims.
 FORMAL_REVIEW_MAX_VERSION = 90
 
 
-def _security_claim_at_head(record, head):
-    """#3795: True when a security review claim exists for this head."""
+def _security_pass_at_head(record, head):
+    """#3795: True when a security review claim at this head is COMPLETED with PASS.
+
+    An unsettled security claim (UNKNOWN after a quota stop, say) does not
+    count: the head still needs its security review, so the next dispatch
+    stays in the security range.
+    """
     return any(type(item) is dict and item.get('head_sha') == head and
-               _is_security_claim(item) for item in _claims(record))
+               _is_security_claim(item) and item.get('state') == 'COMPLETED' and
+               review_classify.eligible_to_pass(review_classify.classify_stored_verdict(item))
+               for item in _claims(record))
 
 
-def _next_version(versions, security_at_head):
+def _next_version(versions, security_pass_at_head):
     """The version of the next review dispatch at a head.
 
     #3795: dispatch_review derives the review kind from the version. Once the
-    head has a security claim, its security review is settled by its own path,
+    head has a security PASS, its security review is settled,
     so the next dispatch is the formal review: one above the highest formal
     version (1..90), never above a security version. Without a security claim
     at the head the rule is unchanged (one above every version).
     """
-    if security_at_head:
+    if security_pass_at_head:
         # The same version-space rule dispatch_review uses to derive the kind.
         versions = [v for v in versions
                     if review_classify.classify_version_space(
@@ -5591,7 +5598,7 @@ def _named_next_review_dispatch(record, claim):
         if (item is not claim and item.get('head_sha') == head and
                 _older_attempt_may_be_live(item)):
             return None
-    next_version = _next_version(versions, _security_claim_at_head(record, head))
+    next_version = _next_version(versions, _security_pass_at_head(record, head))
     if next_version > FORMAL_REVIEW_MAX_VERSION:
         return {'range_stop': True, 'version': next_version}
     return {'version': next_version}
@@ -9618,7 +9625,7 @@ def _next_review_version(record, rerun_version, head=None):
         return rerun_version
     versions = [_claim_version(c) for c in _claims(record)]
     return _next_version([v for v in versions if v is not None],
-                         head is not None and _security_claim_at_head(record, head))
+                         head is not None and _security_pass_at_head(record, head))
 
 
 def _redispatch_attribution(from_version, reason, to_version, to_codes=None):
@@ -10342,7 +10349,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         type(c.get('version')) is int]
             version = (rerun_version if rerun_version is not None
                        else _next_version(
-                           versions, _security_claim_at_head(record, d6['result_head'])))
+                           versions, _security_pass_at_head(record, d6['result_head'])))
             invoke = dispatch_review_call or review_dispatch.dispatch_review
             redispatch_codes_start = None
             if redispatch_reason is not None:
