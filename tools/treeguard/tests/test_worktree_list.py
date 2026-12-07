@@ -271,6 +271,9 @@ class ParseWorktreeListTests(unittest.TestCase):
             UnknownAttribute, 'UNKNOWN_ATTRIBUTE')
 
     def test_duplicated_attribute(self):
+        # A duplicated attribute is the *same* attribute appearing
+        # twice within one entry (the contract's DUPLICATED_ATTRIBUTE
+        # case); two different attributes are not a duplicate.
         expect_refusal(
             self,
             nul('worktree /w/main', 'HEAD %s' % SHA, 'HEAD %s' % SHA,
@@ -284,7 +287,7 @@ class ParseWorktreeListTests(unittest.TestCase):
         expect_refusal(
             self,
             nul('worktree /w/main', 'HEAD %s' % SHA,
-                'branch refs/heads/m', 'detached'),
+                'branch refs/heads/m', 'branch refs/heads/other'),
             DuplicatedAttribute, 'DUPLICATED_ATTRIBUTE')
 
     def test_worktree_field_starts_a_new_entry(self):
