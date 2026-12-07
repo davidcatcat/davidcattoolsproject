@@ -380,6 +380,19 @@ class ParseWorktreeListTests(unittest.TestCase):
                 'branch refs/heads/m', 'not-a-line'),
             MalformedPorcelain, 'MALFORMED_PORCELAIN')
 
+    def test_boolean_attributes_refuse_values(self):
+        for line in ('detached junk', 'detached '):
+            expect_refusal(
+                self,
+                nul('worktree /w/main', 'HEAD %s' % SHA, line),
+                MalformedPorcelain, 'MALFORMED_PORCELAIN')
+        for line in ('bare junk', 'bare '):
+            expect_refusal(
+                self,
+                nul('worktree /w/main', 'HEAD %s' % SHA,
+                    'branch refs/heads/m', line),
+                MalformedPorcelain, 'MALFORMED_PORCELAIN')
+
     def test_refusals_leave_no_partial_entries(self):
         for text in (
                 nul('HEAD %s' % SHA, 'worktree /w/main'),

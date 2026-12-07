@@ -161,6 +161,9 @@ class WorktreeEntry(object):
 def _parse_line(line):
     """Split one porcelain field into (attribute, value).
 
+    ``value`` is ``None`` when the field has no space separator
+    (label-only attributes such as ``detached`` or ``bare``).
+
     Raises:
         MalformedPorcelain: the field is not ``attribute`` or
             ``attribute value``.
@@ -169,9 +172,7 @@ def _parse_line(line):
     if match is None:
         raise MalformedPorcelain(
             'malformed porcelain: %s' % MalformedPorcelain.REASON)
-    if match.group(2) is not None:
-        return match.group(1), match.group(2)
-    return match.group(1), ''
+    return match.group(1), match.group(2)
 
 
 def _fail(cls):
@@ -226,7 +227,7 @@ def parse_worktree_list(text):
         if entry is None:
             if attribute != _WORKTREE_ATTR:
                 _fail(AttributeBeforeWorktree)
-            if value == '':
+            if not value:
                 _fail(EmptyPath)
             entry = WorktreeEntry(path=value)
             seen = {attribute}
@@ -235,16 +236,20 @@ def parse_worktree_list(text):
             _fail(DuplicatedAttribute)
         seen.add(attribute)
         if attribute == _HEAD_ATTR:
-            if not _SHA_RE.match(value):
+            if value is None or not _SHA_RE.match(value):
                 _fail(InvalidHEAD)
             entry.head = value
         elif attribute == _BRANCH_ATTR:
-            if value == '':
+            if not value:
                 _fail(EmptyPath)
             entry.branch = value
         elif attribute == _DETACHED_ATTR:
+            if value is not None:
+                _fail(MalformedPorcelain)
             entry.detached = True
         elif attribute == _BARE_ATTR:
+            if value is not None:
+                _fail(MalformedPorcelain)
             entry.bare = True
         elif attribute == _LOCK_ATTR:
             entry.locked = True
