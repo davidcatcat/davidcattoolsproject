@@ -65,6 +65,14 @@ BLOCKED = "blocked"
 # nobody needs to act. ``stage`` keeps the column it would have had.
 EXTERNAL = "external"
 UNKNOWN = "UNKNOWN"
+# The next step of a card was not worked out within this rebuild's time
+# (TaskScan.deadline): the card waits for a later rebuild, it is not guessed.
+STEP_PENDING = "STEP_PENDING"
+# Seconds of next-step work a page rebuild may start. On 2026-12-07 one
+# step took 5 to 30 s for a card before its review (the step reader searches
+# the tests that pin the change), and a first rebuild 97 s; the other cards
+# took under 0.1 s each.
+STEP_BUDGET = 4.0
 # A card in one column longer than this is marked (PM 2026-12-04).
 STUCK_SECONDS = 30 * 60
 # A Task created this long ago and never dispatched is left over, not queued
@@ -516,6 +524,11 @@ class TaskScan:
         self.stamp_at = 0.0
         self.seen: dict[str, dict] = {}
         self.full_every = 60.0
+        # time.monotonic() after which step() starts no new next-step work in
+        # this rebuild (None: no limit), and how many steps it put off since.
+        self.deadline = None
+        self.deferred = 0
+        self.clock = time.monotonic
 
     @staticmethod
     def _key(st) -> tuple:
@@ -628,6 +641,11 @@ class TaskScan:
         cached = self.steps.get(task_id)
         if cached is not None and cached[0] == key and self._children_same(cached[1]):
             return cached[2]
+        if self.deadline is not None and self.clock() >= self.deadline:
+            # Out of time for this rebuild: the step read before the record
+            # changed stands in until a later rebuild works the new one out.
+            self.deferred += 1
+            return cached[2] if cached is not None else STEP_PENDING
         child_keys: dict = {}
         try:
             record = self._read(task_id)
@@ -750,6 +768,8 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
                 hidden_old += 1
                 continue
             step = step_of(lead["id"])
+            if step == STEP_PENDING:
+                continue    # shown once a later rebuild works its next step out
             if step == "QUEUED" and live_of(lead["id"]) == "developer":
                 # The Developer process is running before its record is written.
                 column, step = "developing", "DEVELOPER_RUNNING"
@@ -1604,8 +1624,14 @@ class Board:
     def __init__(self, scan: TaskScan, interval: float = 3.0, active_hours: float = 12.0,
                  done_hours: float = 24.0, process_source=None, ci: CiSource | None = None,
                  snapshot_path: str | None = None, cli_source=None, host_source=None,
-                 debug_source=None, notice_seen_path: str | None = None):
+                 debug_source=None, notice_seen_path: str | None = None,
+                 step_budget: float | None = None):
         self.scan = scan
+        # Seconds of next-step work one rebuild may start (None: no limit, as
+        # --once and --text need a whole answer), and whether the last rebuild
+        # put some off, so the next one goes on even when nothing else changed.
+        self.step_budget = step_budget
+        self.steps_deferred = False
         # When the Owner last cleared the notices (page button, Owner
         # 2026-12-06 「通知可以清掉了」). One local time; no Task record changes.
         self.notice_seen_path = notice_seen_path
@@ -1676,7 +1702,7 @@ class Board:
                   json.dumps([badges, sorted(closed_prs or ()), issues, issue_total, asks, advisor],
                              sort_keys=True, default=str))
         if (not store_changed and inputs == self.inputs and now - self.built_at < 30
-                and self.built_at):
+                and self.built_at and not self.steps_deferred):
             return self.get_bytes()
         summaries = self.scan.scan(now)
         self.inputs, self.built_at = inputs, now
@@ -1684,6 +1710,9 @@ class Board:
             problems.append(self.scan.problem)
         if self.scan.step_reader is None:
             problems.append("STEP_READER_UNAVAILABLE: every column is UNKNOWN")
+        self.scan.deferred = 0
+        self.scan.deadline = (None if self.step_budget is None
+                              else self.scan.clock() + self.step_budget)
         cards, counts = build_cards(summaries, live, now, active_hours=self.active_hours,
                                     done_hours=self.done_hours, step_of=self.scan.step,
                                     closed_prs=closed_prs,
@@ -1692,6 +1721,10 @@ class Board:
                                         {name for s in summaries.values()
                                          for name in s.get("debug_d6", ())}, now),
                                     debug_live=debug_live)
+        self.steps_deferred = self.scan.deferred > 0
+        if self.steps_deferred:
+            problems.append(f"STEPS_PENDING：{self.scan.deferred} 張卡的下一步還在計算，"
+                            "算好前先不顯示或顯示上一次的結果")
         attach_ci(cards, badges)
         umbrellas, umbrella_problem = read_umbrellas()
         if umbrella_problem:
@@ -2344,7 +2377,8 @@ def main(argv: list[str] | None = None) -> int:
                   interval=args.interval, active_hours=args.active_hours,
                   done_hours=args.done_hours, ci=ci,
                   snapshot_path=None if (args.no_snapshot or args.once or args.text) else SNAPSHOT_FILE,
-                  notice_seen_path=NOTICE_SEEN_FILE)
+                  notice_seen_path=NOTICE_SEEN_FILE,
+                  step_budget=None if (args.once or args.text) else STEP_BUDGET)
     if ci is not None and (args.once or args.text):
         ci.refresh()
     if args.once:
