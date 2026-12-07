@@ -92,6 +92,22 @@ class PartialCloneReasonTest(unittest.TestCase):
                      [], False),
             [REASON_PARTIAL_CLONE])
 
+    def test_extensions_partialclone_key_gives_the_reason(self):
+        self.assertEqual(
+            evaluate([('extensions.partialclone', 'origin')], [], False),
+            [REASON_PARTIAL_CLONE])
+
+    def test_extensions_partialclone_is_a_reason_regardless_of_value(self):
+        for value in ('origin', 'upstream', ''):
+            self.assertEqual(
+                evaluate([('extensions.partialclone', value)], [], False),
+                [REASON_PARTIAL_CLONE], value)
+
+    def test_other_extensions_key_is_not_a_reason(self):
+        self.assertEqual(
+            evaluate([('extensions.worktreeconfig', 'true')], [], False),
+            _supported())
+
     def test_plain_remote_key_is_not_a_reason(self):
         self.assertEqual(
             evaluate([('remote.origin.url', 'https://example.invalid/a/b')],
@@ -176,6 +192,7 @@ class AllReasonsTogetherTest(unittest.TestCase):
     def test_each_reason_is_reported_at_most_once(self):
         config = [('remote.a.promisor', 'true'),
                   ('remote.b.partialclone', 'true'),
+                  ('extensions.partialclone', 'a'),
                   ('filter.lfs.process', 'some-driver'),
                   ('filter.smudge.clean', 'other-driver')]
         attributes = [('p1', 'filter', 'x'), ('p2', 'filter', 'y')]
