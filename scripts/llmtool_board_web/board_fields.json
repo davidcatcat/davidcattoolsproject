@@ -110,6 +110,14 @@
         "optional": true,
         "required_when_loaded": true
       },
+      "ci_runs": {
+        "shapes": ["array"],
+        "section": "ci_run",
+        "nullable": true,
+        "unknown": false,
+        "optional": true,
+        "required_when_loaded": true
+      },
       "consult": {
         "shapes": ["array"],
         "section": "office_item",
@@ -668,6 +676,48 @@
       "ungated": {
         "shapes": ["boolean"],
         "nullable": false,
+        "unknown": false
+      }
+    },
+    "ci_run": {
+      "ref": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "pr": {
+        "shapes": ["integer"],
+        "nullable": true,
+        "unknown": false
+      },
+      "sha": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "workflow": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "jobs": {
+        "shapes": ["string"],
+        "nullable": false,
+        "unknown": false
+      },
+      "running": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "queued": {
+        "shapes": ["integer"],
+        "nullable": false,
+        "unknown": false
+      },
+      "since": {
+        "shapes": ["number"],
+        "nullable": true,
         "unknown": false
       }
     }

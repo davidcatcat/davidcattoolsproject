@@ -294,6 +294,14 @@ def _build_real_payload(tmp_dir: str, process_source=None) -> dict:
     ci = board.CiSource(read=read_checks, read_extra=read_extra, read_stats=read_stats, read_asks=read_asks,
                         read_advisor=read_advisor)
     ci.refresh()
+    # The CI list comes with the default checks read; the synthetic read above
+    # replaces that, so the list is set here.
+    ci.ci_runs = [
+        {"ref": "PR #77", "pr": 77, "sha": SHA[:7], "workflow": "Mac CI",
+         "jobs": "shards (1/3)", "running": 1, "queued": 0, "since": NOW - 300},
+        {"ref": "main", "pr": None, "sha": SHA[:7], "workflow": "Linux CI",
+         "jobs": "linux shard 1/3 (3.14)", "running": 0, "queued": 1, "since": None},
+    ]
     b = board.Board(
         scan,
         process_source=process_source or (lambda: []),
@@ -407,6 +415,8 @@ class BoardFieldsTests(unittest.TestCase):
             lambda p: p["stats"].__setitem__("extra_stats", 1),
             lambda p: p["stats"]["days"][0].__setitem__("extra_day", 1),
             lambda p: p["asks"][0].__setitem__("extra_ask", 1),
+            lambda p: p["ci_runs"][0].__setitem__("extra_run", 1),
+            lambda p: p["ci_runs"][0].__setitem__("jobs", None),
             lambda p: p["advisor"][0].__setitem__("extra_item", 1),
             lambda p: p["consult"].append({"room": "consult"}),
             lambda p: p.__setitem__("notices", None),
@@ -425,6 +435,7 @@ class BoardFieldsTests(unittest.TestCase):
             ("top_level", "host"),
             ("top_level", "stats"),
             ("top_level", "asks"),
+            ("top_level", "ci_runs"),
             ("top_level", "advisor"),
             ("top_level", "problems"),
             ("stats", "days"),

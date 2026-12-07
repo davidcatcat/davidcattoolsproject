@@ -1151,6 +1151,105 @@ def ci_badges(checks) -> dict:
     return out
 
 
+# The office's CI list (Owner 2026-12-07: the same content as the TUI's hosted
+# CI rows, PRs without a Task included). The monitor's PR checks query, with
+# each check run's start time and the main branch's head added, so one GitHub
+# read serves the chips and the list. When the monitor's query no longer has
+# the text these additions hang on, the plain query is sent and the list is
+# unknown.
+_RUN_FIELDS = "name status conclusion databaseId"
+_REPO_OPEN = "repository(owner: $owner, name: $name) {"
+CI_RUNS_QUERY = monitor.PR_CHECKS_QUERY.replace(
+    _RUN_FIELDS, _RUN_FIELDS + " startedAt").replace(
+    _REPO_OPEN, _REPO_OPEN + """
+    defaultBranchRef { target { ... on Commit { oid statusCheckRollup {
+      contexts(first: 100) { nodes { __typename ... on CheckRun {
+        name status conclusion databaseId startedAt } } } } } } }""", 1)
+CI_RUNS_READABLE = ("startedAt" in CI_RUNS_QUERY and "defaultBranchRef" in CI_RUNS_QUERY)
+# Which workflow a job belongs to, by the start of its name (the two CI
+# workflows' job names); any other job is listed under plain "CI".
+CI_WORKFLOW_JOBS = (("shards (", "Mac CI"), ("check (macOS", "Mac CI"), ("select", "Mac CI"),
+                    ("linux shard", "Linux CI"), ("check (Linux", "Linux CI"),
+                    ("check (docs)", "Linux CI"), ("classify changed paths", "Linux CI"),
+                    ("gateway tests", "Linux CI"), ("ai-loop helper tests", "Linux CI"))
+CI_JOB_NAME = re.compile(r"[A-Za-z0-9 ()./_${}:,-]{1,80}")
+
+
+def _open_jobs(commit, sha: str) -> dict:
+    """{workflow: {job name: (database id, status, start or None)}} of the check
+    runs on one commit that are not completed; the newest run of a name wins."""
+    found: dict = {}
+    oid = commit.get("oid") if type(commit) is dict else None
+    if type(oid) is not str or oid.lower() != sha:
+        return found
+    rollup = commit.get("statusCheckRollup")
+    contexts = rollup.get("contexts") if type(rollup) is dict else None
+    runs = contexts.get("nodes") if type(contexts) is dict else None
+    newest: dict = {}
+    for run in runs if type(runs) is list else ():
+        if type(run) is not dict:
+            continue
+        name, run_id, status = run.get("name"), run.get("databaseId"), run.get("status")
+        if (type(name) is not str or not CI_JOB_NAME.fullmatch(name) or type(run_id) is not int
+                or type(status) is not str):
+            continue
+        if name not in newest or run_id > newest[name][0]:
+            try:
+                started = monitor._github_time(run.get("startedAt")) or None
+            except (OverflowError, OSError, ValueError, TypeError):
+                started = None
+            newest[name] = (run_id, status.lower(), started)
+    for name, entry in newest.items():
+        if entry[1] == "completed":
+            continue
+        workflow = next((flow for start, flow in CI_WORKFLOW_JOBS if name.startswith(start)), "CI")
+        found.setdefault(workflow, {})[name] = entry
+    return found
+
+
+def ci_runs(payload) -> list:
+    """The CI runs that are queued or in progress, from one CI_RUNS_QUERY
+    answer: one entry per (PR or main, workflow) with the jobs not finished,
+    how many of them run, how many wait, and the earliest start. Every open
+    PR counts, with a Task or not; forks are left out as on the board. Raises
+    ValueError on an answer without the pull request list."""
+    data = payload.get("data") if type(payload) is dict else None
+    repository = data.get("repository") if type(data) is dict else None
+    pulls = repository.get("pullRequests") if type(repository) is dict else None
+    nodes = pulls.get("nodes") if type(pulls) is dict else None
+    if type(nodes) is not list:
+        raise ValueError("GraphQL pull requests")
+    heads = []
+    branch = repository.get("defaultBranchRef")
+    target = branch.get("target") if type(branch) is dict else None
+    oid = target.get("oid") if type(target) is dict else None
+    if type(oid) is str and monitor.HEX_SHA.fullmatch(oid.lower()):
+        heads.append(("main", None, oid.lower(), target))
+    for node in nodes:
+        number = node.get("number") if type(node) is dict else None
+        sha = node.get("headRefOid") if type(node) is dict else None
+        sha = sha.lower() if type(sha) is str else ""
+        if (type(number) is not int or number < 1 or not monitor.HEX_SHA.fullmatch(sha)
+                or node.get("isCrossRepository") is not False):
+            continue
+        commits = node.get("commits")
+        entries = commits.get("nodes") if type(commits) is dict else None
+        for entry in entries if type(entries) is list else ():
+            heads.append((f"PR #{number}", number, sha,
+                          entry.get("commit") if type(entry) is dict else None))
+    out = []
+    for ref, number, sha, commit in heads:
+        for workflow, jobs in sorted(_open_jobs(commit, sha).items()):
+            running = sorted(name for name, entry in jobs.items() if entry[1] == "in_progress")
+            waiting = sorted(name for name in jobs if name not in running)
+            starts = [entry[2] for entry in jobs.values() if entry[2]]
+            out.append({"ref": ref, "pr": number, "sha": sha[:7], "workflow": workflow,
+                        "jobs": "、".join(running + waiting), "running": len(running),
+                        "queued": len(waiting), "since": min(starts) if starts else None})
+    out.sort(key=lambda run: (run["since"] is None, run["since"] or 0, run["ref"], run["workflow"]))
+    return out
+
+
 # Issue #3517: the monitor owns the sub-PM lease file. Its
 # GitHubSource.refresh recomputes the leases and saves them through the module
 # function ``_save_subpm_leases``; the board's asks read must never do that, so
@@ -1231,6 +1330,7 @@ class CiSource:
         self.interval = interval
         self.github = None
         self.badges: dict | None = None
+        self.ci_runs: list | None = None     # None: not read, or the read failed
         self.closed_prs: set | None = None   # closed, not merged
         self.issues: list | None = None
         self.issue_total = 0
@@ -1246,7 +1346,15 @@ class CiSource:
         return github_extra(self._graphql(GITHUB_EXTRA_QUERY))
 
     def _read(self):
-        return monitor.pr_head_checks(self._graphql(monitor.PR_CHECKS_QUERY))
+        self.ci_runs = None
+        answer = self._graphql(CI_RUNS_QUERY)
+        checks = monitor.pr_head_checks(answer)
+        if CI_RUNS_READABLE:
+            try:
+                self.ci_runs = ci_runs(answer)
+            except Exception:
+                self.ci_runs = None    # the office then says the list is unknown; chips are unaffected
+        return checks
 
     def _read_asks(self):
         if self.github is None:
@@ -1269,6 +1377,7 @@ class CiSource:
             self.badges = ci_badges(self.read())
         except Exception as exc:
             self.badges = None
+            self.ci_runs = None
             problems.append(f"GITHUB_CI_UNAVAILABLE ({type(exc).__name__})：CI 標記暫不顯示")
         try:
             self.closed_prs, self.issues, self.issue_total = self.read_extra()
@@ -1758,6 +1867,9 @@ class Board:
             "host": self.host_source(),
             "stats": getattr(self.ci, "stats", None),
             "asks": asks,
+            # Every CI run queued or in progress, PRs without a Task included
+            # (None: not read).
+            "ci_runs": getattr(self.ci, "ci_runs", None),
             # The office's rooms that are not board columns (#3617 batch 3).
             "consult": consult,
             "notices": notices,
