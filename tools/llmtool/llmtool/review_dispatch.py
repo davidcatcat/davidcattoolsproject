@@ -370,7 +370,7 @@ def _mapped_reviewer(task, families, *, store=None):
     return reviewer_key
 
 
-def _select_reviewer(task, requested=None, *, store=None):
+def _select_reviewer(task, requested=None, *, store=None, kind='formal'):
     """Choose the implicit or explicit Reviewer and enforce family separation.
 
     #3678 HF-1b: separation is from every family that wrote the reviewed head
@@ -381,6 +381,21 @@ def _select_reviewer(task, requested=None, *, store=None):
         task if type(task) is dict else None, store)
     if families is None:
         _refuse('REVIEWER_FAMILY_UNSUPPORTED')
+    if kind == review_classify.KIND_SECURITY:
+        if requested is not None:
+            if requested not in _FORMAL_REVIEWERS:
+                _refuse('REVIEWER_INVALID')
+            if requested != 'codex-reviewer':
+                _refuse('REVIEWER_NOT_ALLOWED')
+        reviewer_key = 'codex-reviewer'
+        from . import reviewer_families
+        if not reviewer_families.reviewer_allowed_for_families(families, reviewer_key):
+            _refuse('SECURITY_REVIEWER_SAME_FAMILY')
+        if not _policy(task, reviewer_key).allowed:
+            _refuse('REVIEWER_NOT_ALLOWED')
+        if store is not None and worker_availability.fresh_quota_fail(store, reviewer_key):
+            _refuse(worker_availability.REFUSAL_CODE)
+        return reviewer_key
     if requested is None:
         order = _formal_reviewer_order()
         mapped = _mapped_reviewer(task, families, store=store)
@@ -480,7 +495,9 @@ def _preflight(store, task_id, executor_task, pr_number, version, *, task=None,
         _refuse('CLAUDE_TASK_ABANDONED')
     # Reviewer family/dispatch refusals precede binding, D6, and PR checks;
     # dispatch-policy details are intentionally normalized to REVIEWER_NOT_ALLOWED.
-    reviewer_key = _select_reviewer(task, reviewer, store=store)
+    reviewer_key = (_select_reviewer(task, reviewer, store=store)
+                    if kind == 'formal'
+                    else _select_reviewer(task, reviewer, store=store, kind=kind))
     binding = task.get('task_binding')
     try:
         task_completion.validate_task_binding(
@@ -685,7 +702,8 @@ def _codex_stream_without_skipped_events(raw):
     return ('\n'.join(kept) + ('\n' if kept else '')).encode('utf-8')
 
 
-def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, version=1):
+def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, version=1,
+                              kind=review_classify.KIND_FORMAL):
     """Accept one exact, binding-complete Codex review object from JSONL."""
     if type(raw) is not bytes or len(raw) > _CODEX_REVIEW_STREAM_CEILING:
         _refuse('REVIEW_NOT_POSTED', reason='OUTPUT_UNREADABLE')
@@ -754,10 +772,14 @@ def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, ve
     status = verdict['verdict']
     displayed_status = 'PASS' if status == 'PASS' else 'FAIL'
     marker_status = 'PASS' if status == 'PASS' else 'FIX'
-    expected_marker = (f'<!-- activity: type=review_verdict actor=Codex target=PM '
+    is_security = (kind == review_classify.KIND_SECURITY)
+    marker_type = 'security_review_verdict' if is_security else 'review_verdict'
+    binding_prefix = ('LLMTOOL-SECURITY-REVIEW-BINDING v1' if is_security
+                      else 'LLMTOOL-REVIEW-BINDING v1')
+    expected_marker = (f'<!-- activity: type={marker_type} actor=Codex target=PM '
                        f'status={marker_status} -->')
     expected_status = (f'Verdict: {displayed_status} | Version: v{version} | HEAD: {head}')
-    binding_line = (f'LLMTOOL-REVIEW-BINDING v1 task={task_id} run={run_id} '
+    binding_line = (f'{binding_prefix} task={task_id} run={run_id} '
                     f'contract={contract_digest} head={head}')
     if len(lines) < 3 or lines[0] != expected_marker or lines[1] != expected_status:
         _refuse('REVIEW_NOT_POSTED', reason='REVIEW_HEADER_MISMATCH')
@@ -769,14 +791,18 @@ def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, ve
     # Use the persisted-result classifier as the authority for the body shape.
     # This keeps direct Codex results and later comment classification in parity.
     from . import review_result
-    classified = review_result._comment_verdict(
-        {'id': 0, 'body': verdict['review'],
-         'created_at': '2000-01-01T00:00:00Z',
-         'updated_at': '2000-01-01T00:00:00Z'},
-        head=head, version=version,
-        task={'task_id': task_id, 'run_id': run_id,
-              'task_binding': {'contract_digest': contract_digest},
-              'developer': {'provider_profile': 'claude'}})
+    synthetic_task = {'task_id': task_id, 'run_id': run_id,
+                      'task_binding': {'contract_digest': contract_digest},
+                      'developer': {'provider_profile': 'claude'}}
+    if is_security:
+        classified = review_result._security_verdict(
+            verdict['review'], head=head, version=version, task=synthetic_task)
+    else:
+        classified = review_result._comment_verdict(
+            {'id': 0, 'body': verdict['review'],
+             'created_at': '2000-01-01T00:00:00Z',
+             'updated_at': '2000-01-01T00:00:00Z'},
+            head=head, version=version, task=synthetic_task)
     expected_outcome = 'REVIEW_PASS' if status == 'PASS' else 'REVIEW_FAIL'
     if classified is None or classified[2] != expected_outcome:
         _refuse('REVIEW_NOT_POSTED', reason='REVIEW_CLASSIFIER_REJECTED')
@@ -1186,12 +1212,14 @@ def _codex_stream_diagnostic(raw):
     return None
 
 
-def _parse_codex_review(raw, *, task_id, run_id, contract_digest, head, version=1):
+def _parse_codex_review(raw, *, task_id, run_id, contract_digest, head, version=1,
+                        kind=review_classify.KIND_FORMAL):
     """Parse a bound review; refusals carry a shape and a content-free diagnostic."""
     try:
         return _parse_codex_review_inner(
             raw, task_id=task_id, run_id=run_id,
-            contract_digest=contract_digest, head=head, version=version)
+            contract_digest=contract_digest, head=head, version=version,
+            kind=kind)
     except LLMToolError as exc:
         if getattr(exc, 'review_dispatch_code', None) != 'REVIEW_NOT_POSTED':
             raise
@@ -1558,7 +1586,8 @@ def _codex_stream_usage(raw):
 def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
                     model=None, effort=_CODEX_REVIEW_EFFORT,
                     config_dir=None, parser=_parse_codex_review,
-                    usage_out=None, session_out=None):
+                    usage_out=None, session_out=None,
+                    kind=review_classify.KIND_FORMAL):
     model = _review_model('codex-reviewer', model)
     try:
         timeout = developer_routes.role_timeout('codex-reviewer')
@@ -1611,10 +1640,14 @@ def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
     if type(binding) is not dict:
         _refuse('REVIEW_PROMPT_BINDING_MISSING')
     _record_codex_quota(result.stdout)
-    return parser(
-        result.stdout, task_id=task.get('task_id'), run_id=task.get('run_id'),
-        contract_digest=binding.get('contract_digest'),
-        head=head, version=version)
+    parser_kwargs = {
+        'task_id': task.get('task_id'), 'run_id': task.get('run_id'),
+        'contract_digest': binding.get('contract_digest'),
+        'head': head, 'version': version,
+    }
+    if parser is _parse_codex_review or kind == review_classify.KIND_SECURITY:
+        parser_kwargs['kind'] = kind
+    return parser(result.stdout, **parser_kwargs)
 
 
 def _agy_review_argv(executable, *, prompt, model, effort, log_path):
@@ -2453,17 +2486,24 @@ def _verdict_binding_line(task, task_id, claim, text):
             result.get('contract_digest') != binding.get('contract_digest') or
             result.get('review_text') != text):
         raise _PostError('VERDICT_POST_BINDING_INVALID')
-    line = (f"LLMTOOL-REVIEW-BINDING v1 task={task_id} run={result['run_id']} "
+    is_security = (review_classify.classify_item_kind(claim) == review_classify.KIND_SECURITY)
+    prefix = ('LLMTOOL-SECURITY-REVIEW-BINDING v1' if is_security
+              else 'LLMTOOL-REVIEW-BINDING v1')
+    line = (f"{prefix} task={task_id} run={result['run_id']} "
             f"contract={result['contract_digest']} head={result['head']}")
     if line not in text.splitlines():
         raise _PostError('VERDICT_POST_BINDING_INVALID')
     return line
 
 
-def _comment_verdict_version(body, binding_line, *, head=None):
+def _comment_verdict_version(body, binding_line, *, head=None,
+                             kind=review_classify.KIND_FORMAL):
     """Return the verdict version of a bound review_verdict comment, or None."""
     lines = [line for line in body.splitlines() if line.strip()]
-    if len(lines) < 3 or _VERDICT_MARKER_LINE.match(lines[0]) is None:
+    marker_pattern = (_SECURITY_VERDICT_MARKER_LINE
+                      if kind == review_classify.KIND_SECURITY
+                      else _VERDICT_MARKER_LINE)
+    if len(lines) < 3 or marker_pattern.match(lines[0]) is None:
         return None
     if binding_line not in lines[2:]:
         return None
@@ -2477,7 +2517,8 @@ def _comment_verdict_version(body, binding_line, *, head=None):
     return int(raw_version)
 
 
-def _find_posted_verdict(comments, login, text, binding_line, *, version=None, head=None):
+def _find_posted_verdict(comments, login, text, binding_line, *, version=None, head=None,
+                         kind=review_classify.KIND_FORMAL):
     """Return (exact comment, conflict, duplicate) from the expected login's comments.
 
     A body alone never counts: the author must be the posting login and the
@@ -2503,7 +2544,8 @@ def _find_posted_verdict(comments, login, text, binding_line, *, version=None, h
             else:
                 duplicate = True
         else:
-            comment_version = _comment_verdict_version(body, binding_line, head=head)
+            comment_version = _comment_verdict_version(
+                body, binding_line, head=head, kind=kind)
             if (target_version is not None and comment_version is not None and
                     comment_version != target_version):
                 continue
@@ -2513,6 +2555,8 @@ def _find_posted_verdict(comments, login, text, binding_line, *, version=None, h
 
 _RULING_MARKER_LINE = re.compile(r'^<!--\s*activity:\s*type=dispute_ruling\b')
 _VERDICT_MARKER_LINE = re.compile(r'^<!--\s*activity:\s*type=review_verdict\b')
+_SECURITY_VERDICT_MARKER_LINE = re.compile(
+    r'^<!--\s*activity:\s*type=security_review_verdict\b')
 
 
 def _find_posted_ruling(comments, login, text, binding_line, *,
@@ -2596,7 +2640,7 @@ def _match_posted(comments, login, text, binding_line, claim):
         return None, True, False
     return _find_posted_verdict(
         comments, login, text, binding_line, version=version,
-        head=claim.get('head_sha'))
+        head=claim.get('head_sha'), kind=kind)
 
 
 def _comment_id(comment):
@@ -2925,12 +2969,43 @@ def _head_passes_test_gate(store, record, pr_number, head):
         record, d6, pr, related, head, extra_modules=modules) == 'DISPATCH_REVIEW'
 
 
+def _render_review_prompt(store, *, task_id, executor_task, reviewer_task,
+                          pr_number, version, kind):
+    """Render the formal or security review prompt using the CLI prompt builder."""
+    from . import task_submission_cli
+    args = type('ReviewArgs', (), {
+        'task_id': task_id, 'executor_task': executor_task,
+        'reviewer_task': reviewer_task, 'pr': pr_number, 'version': version,
+    })()
+    output = io.StringIO()
+    with redirect_stdout(output):
+        task_submission_cli.run_task_review_prompt(args, store=store)
+    prompt = output.getvalue()
+    if kind != review_classify.KIND_SECURITY:
+        return prompt
+    prompt = prompt.replace('type=review_verdict', 'type=security_review_verdict')
+    prompt = prompt.replace('FORMAL SECURITY/FUNCTIONAL/QA ACCEPT', 'SECURITY ACCEPT')
+    prompt = prompt.replace('LLMTOOL-REVIEW-BINDING', 'LLMTOOL-SECURITY-REVIEW-BINDING')
+    if prompt.startswith('Review PR #'):
+        prompt = 'Security review of PR #' + prompt[len('Review PR #'):]
+    security_focus = (
+        'Security review focus: inspect auth/authz, credential/secret handling, '
+        'path/symlink/command injection, fail-closed gates, and rule/policy boundaries.'
+    )
+    lines = prompt.splitlines()
+    if len(lines) >= 2 and lines[1].startswith('Scope: '):
+        lines.insert(2, security_focus)
+    else:
+        lines.insert(0, security_focus)
+    return '\n'.join(lines) + ('\n' if prompt.endswith('\n') else '')
+
+
 def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                     create_d6=None, dispatch_session=None, bind_session=None,
                     prompt_renderer=None, codex_runner=None, agy_runner=None,
                     reviewer=None,
                     comment_lister=None, comment_poster=None, post_clock=None,
-                    kind='formal', refusal_rerun=False):
+                    kind=None, refusal_rerun=False, github_get=None):
     """Claim once, create a read-only Reviewer D6 and bind its dispatched session.
 
     #1705: a fresh COMPLETED Codex verdict is handed to the caller to post under
@@ -2942,7 +3017,13 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
     ``REVIEW_KIND_UNSUPPORTED`` before the store is read, before any preflight,
     claim, Reviewer D6 or session. The kind-aware readers below stay in place.
     """
-    if type(kind) is not str or kind != 'formal':
+    if kind is None:
+        space = review_classify.classify_version_space(
+            {'review_kind': review_classify.KIND_FORMAL, 'version': version})
+        kind = (space if space != review_classify.UNKNOWN
+                else review_classify.KIND_FORMAL)
+    if (type(kind) is not str or
+            kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)):
         _refuse('REVIEW_KIND_UNSUPPORTED')
     clock = post_clock or time.time
     task = store.get(task_id)
@@ -3020,6 +3101,53 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             version=version, kind=kind,
             message=f'Review version {version} is already used for PR {pr_number} '
                     'on another head; use version {next_version}.')
+    if kind == review_classify.KIND_SECURITY:
+        if any(type(item) is dict and
+               item.get('pr') == pr_number and
+               item.get('head_sha') == head and
+               review_classify.classify_item_kind(item) == review_classify.KIND_FORMAL
+               for item in claims):
+            _refuse('SECURITY_REVIEW_AFTER_FORMAL')
+        from . import review_result
+        required = review_result.security_required(
+            task, pr_number, head, github_get=github_get)
+        if required is False:
+            _refuse('SECURITY_REVIEW_NOT_REQUIRED')
+        if required is not True:
+            _refuse('SECURITY_REVIEW_REQUIRED_UNKNOWN')
+    else:
+        from . import review_result
+        required = review_result.security_required(
+            task, pr_number, head, github_get=github_get)
+        if required is None:
+            _refuse('SECURITY_REVIEW_REQUIRED_UNKNOWN')
+        if required:
+            security_claims = [
+                item for item in claims
+                if type(item) is dict and
+                item.get('pr') == pr_number and
+                item.get('head_sha') == head and
+                review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY
+            ]
+            has_security_pass = False
+            if security_claims:
+                latest_sec = security_claims[-1]
+                sec_version = review_classify.classify_item_version(latest_sec)
+                if (latest_sec.get('state') == 'COMPLETED' and
+                        sec_version != review_classify.UNKNOWN and
+                        review_classify.eligible_to_pass(
+                            review_classify.classify_stored_verdict(latest_sec))):
+                    try:
+                        latest_res, _event_id = review_result._completed_claim_result(
+                            task, latest_sec, version=sec_version)
+                    except LLMToolError:
+                        latest_res = None
+                    if latest_res is not None:
+                        outcome_word = review_classify.classify_verdict_word(
+                            latest_res[2], review_classify.PLACE_EVENT_OUTCOME)
+                        has_security_pass = (outcome_word == review_classify.WORD_PASS)
+            if not has_security_pass:
+                _refuse('SECURITY_REVIEW_REQUIRED')
     reviewer_role = _resolve_reviewer_role(reviewer_key)
     config_dir = reviewer_role['config_dir'] if reviewer_role is not None else None
     # #1777 (CWE-863): the Claude Reviewer never runs under another provider's
@@ -3097,18 +3225,22 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
         if worker_availability.fresh_quota_fail(store, reviewer_key):
             _refuse(worker_availability.REFUSAL_CODE)
         github_login = _resolve_github_login()
-        create(task_id=reviewer_task, base_sha=head, repo_root=repo_root,
-               executor_task=executor_task, github_login=github_login,
-               reviewer_key=reviewer_key)
+        d6_kwargs = {
+            'task_id': reviewer_task, 'base_sha': head, 'repo_root': repo_root,
+            'executor_task': executor_task, 'github_login': github_login,
+            'reviewer_key': reviewer_key,
+        }
+        if create_d6 is None and kind == 'security':
+            d6_kwargs['lease_ref'] = (
+                f'read-only security review of executor task {executor_task} at {head}'
+            )
+        create(**d6_kwargs)
         try:
             if prompt_renderer is None:
-                from . import task_submission_cli
-                args = type('ReviewArgs', (), {'task_id': task_id, 'executor_task': executor_task,
-                        'reviewer_task': reviewer_task, 'pr': pr_number, 'version': version})()
-                output = io.StringIO()
-                with redirect_stdout(output):
-                    task_submission_cli.run_task_review_prompt(args, store=store)
-                prompt = output.getvalue()
+                prompt = _render_review_prompt(
+                    store, task_id=task_id, executor_task=executor_task,
+                    reviewer_task=reviewer_task, pr_number=pr_number,
+                    version=version, kind=kind)
             else:
                 prompt = prompt_renderer(task_id, executor_task, reviewer_task, pr_number,
                                          version)
@@ -3153,7 +3285,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                     reviewer_root=reviewer.root, prompt=prompt,
                     task=task, head=head, version=version,
                     model=codex_model, effort=codex_effort,
-                    config_dir=config_dir, usage_out=codex_usage)
+                    config_dir=config_dir, usage_out=codex_usage,
+                    kind=kind)
             else:
                 codex_result = codex_runner(
                     reviewer_root=reviewer.root, prompt=prompt,

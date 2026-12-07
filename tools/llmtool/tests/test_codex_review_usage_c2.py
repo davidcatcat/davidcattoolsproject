@@ -106,6 +106,16 @@ def _install_worker_policy(testcase):
     testcase.addCleanup(repository.stop)
 
 
+def _no_rule_files_github_get(*, pr_number=PR, head=HEAD):
+    def _get(path):
+        if path == f'pulls/{pr_number}':
+            return {'number': pr_number, 'head': {'sha': head}, 'base': {'sha': 'd' * 40}}
+        if path == f'pulls/{pr_number}/files?per_page=100':
+            return [{'filename': 'README.md'}]
+        raise AssertionError(f'unexpected github_get path: {path}')
+    return _get
+
+
 class CodexReviewUsageDispatchTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -139,7 +149,8 @@ class CodexReviewUsageDispatchTests(unittest.TestCase):
                 patch.object(review_dispatch.subprocess, 'run', return_value=proc_result):
             return review_dispatch.dispatch_review(
                 store=self.store, task_id=TASK, executor_task=EXECUTOR,
-                pr_number=PR, version=1, create_d6=lambda **_: None,
+                pr_number=PR, version=1, github_get=_no_rule_files_github_get(),
+                create_d6=lambda **_: None,
                 bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt')
 
     def test_codex_stream_with_usage_stores_usage_on_completed_claim(self):

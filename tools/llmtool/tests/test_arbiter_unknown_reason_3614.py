@@ -38,6 +38,16 @@ def tearDownModule():
     tdal.review_trust_fixture.stop_module()
 
 
+def _no_rule_files_github_get(*, pr_number=PR, head=HEAD):
+    def _get(path):
+        if path == f'pulls/{pr_number}':
+            return {'number': pr_number, 'head': {'sha': head}, 'base': {'sha': '0' * 40}}
+        if path == f'pulls/{pr_number}/files?per_page=100':
+            return [{'filename': 'README.md'}]
+        raise AssertionError(f'unexpected github_get path: {path}')
+    return _get
+
+
 class ArbiterUnknownReasonDispatchTests(tdal._ArbitrateLaunchCase):
     def _arbiter_claim_from_store(self):
         stored = self.store.get(TASK)
@@ -275,7 +285,8 @@ class ArbiterUnknownReasonDispatchTests(tdal._ArbitrateLaunchCase):
             with self.assertRaises(LLMToolError) as caught:
                 review_dispatch.dispatch_review(
                     store=self.store, task_id=TASK, executor_task=tdal.EXECUTOR,
-                    pr_number=PR, version=1, create_d6=self.fake_create_d6,
+                    pr_number=PR, version=1, github_get=_no_rule_files_github_get(),
+                    create_d6=self.fake_create_d6,
                     bind_session=self.fake_bind, prompt_renderer=lambda *_args: 'PROMPT',
                     reviewer='codex-reviewer',
                 )
@@ -303,7 +314,8 @@ class ArbiterUnknownReasonDispatchTests(tdal._ArbitrateLaunchCase):
             with self.assertRaises(LLMToolError) as caught:
                 review_dispatch.dispatch_review(
                     store=self.store, task_id=TASK, executor_task=tdal.EXECUTOR,
-                    pr_number=PR, version=1, create_d6=self.fake_create_d6,
+                    pr_number=PR, version=1, github_get=_no_rule_files_github_get(),
+                    create_d6=self.fake_create_d6,
                     bind_session=self.fake_bind, prompt_renderer=lambda *_args: 'PROMPT',
                     reviewer='claude-reviewer',
                 )

@@ -24,6 +24,16 @@ RULES_PREFIX = 'RULES stub for session AI identity tests\nRULES_END\n\n'
 RULES_SHA256 = hashlib.sha256(RULES_PREFIX.encode('utf-8')).hexdigest()
 
 
+def _no_rule_files_github_get(*, pr_number=1, head='head-1'):
+    def _get(path):
+        if path == f'pulls/{pr_number}':
+            return {'number': pr_number, 'head': {'sha': head}, 'base': {'sha': 'base-1'}}
+        if path == f'pulls/{pr_number}/files?per_page=100':
+            return [{'filename': 'README.md'}]
+        raise AssertionError(f'unexpected github_get path: {path}')
+    return _get
+
+
 class SessionAIIdentityTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -117,6 +127,7 @@ class SessionAIIdentityTests(unittest.TestCase):
                 executor_task='exec-1',
                 pr_number=1,
                 version=1,
+                github_get=_no_rule_files_github_get(pr_number=1, head='head-1'),
                 create_d6=lambda **kw: None,
                 dispatch_session=fake_dispatch_session,
                 bind_session=lambda **kw: None,

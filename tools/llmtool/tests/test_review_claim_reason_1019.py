@@ -110,6 +110,16 @@ def _assistant_entry(msg_id, *, usage=None, stop_reason='end_turn', content=None
     return {'type': 'assistant', 'message': message}
 
 
+def _no_rule_files_github_get(*, pr_number=PR, head=HEAD):
+    def _get(path):
+        if path == f'pulls/{pr_number}':
+            return {'number': pr_number, 'head': {'sha': head}, 'base': {'sha': 'd' * 40}}
+        if path == f'pulls/{pr_number}/files?per_page=100':
+            return [{'filename': 'README.md'}]
+        raise AssertionError(f'unexpected github_get path: {path}')
+    return _get
+
+
 class DispatchUnknownClaimReasonTests(unittest.TestCase):
     """R1, R3, R4: formal review dispatches ending UNKNOWN record a closed-list reason."""
 
@@ -159,6 +169,7 @@ class DispatchUnknownClaimReasonTests(unittest.TestCase):
                 review_dispatch.dispatch_review(
                     store=store, task_id=TASK, executor_task=EXECUTOR,
                     pr_number=PR, version=1, reviewer='agy-reviewer',
+                    github_get=_no_rule_files_github_get(),
                     create_d6=lambda **_: None,
                     bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt')
         return raised.exception, store.get(TASK)['review_dispatch_claim'][0]
@@ -188,7 +199,8 @@ class DispatchUnknownClaimReasonTests(unittest.TestCase):
             with self.assertRaises(LLMToolError) as raised:
                 review_dispatch.dispatch_review(
                     store=store, task_id=TASK, executor_task=EXECUTOR,
-                    pr_number=PR, version=1, create_d6=lambda **_: None,
+                    pr_number=PR, version=1, github_get=_no_rule_files_github_get(),
+                    create_d6=lambda **_: None,
                     bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt')
         return raised.exception, store.get(TASK)['review_dispatch_claim'][0]
 
@@ -313,7 +325,8 @@ class DispatchUnknownClaimReasonTests(unittest.TestCase):
                     with self.assertRaises(LLMToolError):
                         review_dispatch.dispatch_review(
                             store=store, task_id=TASK, executor_task=EXECUTOR,
-                            pr_number=PR, version=1, create_d6=lambda **_: None,
+                            pr_number=PR, version=1, github_get=_no_rule_files_github_get(),
+                            create_d6=lambda **_: None,
                             bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt')
                 claim = store.get(TASK)['review_dispatch_claim'][0]
                 self.assertEqual(claim['state'], 'UNKNOWN')

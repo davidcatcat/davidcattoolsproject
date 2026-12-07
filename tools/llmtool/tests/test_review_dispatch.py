@@ -34,6 +34,16 @@ def _runtime_parts(*pieces):
     return ''.join(pieces)
 
 
+def _no_rule_files_github_get(*, pr_number=42, head=HEAD):
+    def _get(path):
+        if path == f'pulls/{pr_number}':
+            return {'number': pr_number, 'head': {'sha': head}, 'base': {'sha': 'd' * 40}}
+        if path == f'pulls/{pr_number}/files?per_page=100':
+            return [{'filename': 'README.md'}]
+        raise AssertionError(f'unexpected github_get path: {path}')
+    return _get
+
+
 import review_trust_fixture
 import worker_policy_fixture
 
@@ -277,7 +287,8 @@ class ReviewDispatchTests(unittest.TestCase):
                              side_effect=resolve_test_role) as resolve_role:
             result = review_dispatch.dispatch_review(
                 store=self.store, task_id=TASK, executor_task='executor-d6',
-                pr_number=42, version=1, create_d6=create, dispatch_session=send,
+                pr_number=42, version=1, github_get=_no_rule_files_github_get(head=selected[2]),
+                create_d6=create, dispatch_session=send,
                 bind_session=bind, prompt_renderer=lambda *_: 'bound prompt',
                 codex_runner=codex_runner, agy_runner=agy_runner)
             if creates_claim:
@@ -383,19 +394,20 @@ class ReviewDispatchTests(unittest.TestCase):
                 self.assertEqual(caught.exception.review_dispatch_code,
                                  'REVIEW_VERSION_RANGE_INVALID')
 
-            # Security kind accepts 91..9999
+            # Security kind accepts 91..9999 (requires non-Codex author for codex-reviewer)
+            sec_task = dict(task, developer={'provider_profile': 'claude'})
             for v in (91, 100, 9999):
                 with self.subTest(kind='security', version=v):
                     res = review_dispatch._preflight(
-                        self.store, TASK, 'executor-d6', 42, v, task=task, kind='security')
-                    self.assertEqual(res[4], 'claude-reviewer')
+                        self.store, TASK, 'executor-d6', 42, v, task=sec_task, kind='security')
+                    self.assertEqual(res[4], 'codex-reviewer')
 
             # Security kind refuses < 91 or > 9999
             for v in (0, 1, 90, 10000):
                 with self.subTest(kind='security', invalid_version=v), \
                         self.assertRaises(LLMToolError) as caught:
                     review_dispatch._preflight(
-                        self.store, TASK, 'executor-d6', 42, v, task=task, kind='security')
+                        self.store, TASK, 'executor-d6', 42, v, task=sec_task, kind='security')
                 self.assertEqual(caught.exception.review_dispatch_code,
                                  'REVIEW_VERSION_RANGE_INVALID')
 
@@ -429,8 +441,7 @@ class ReviewDispatchTests(unittest.TestCase):
                          'REVIEW_DISPATCH_CLAIM_MISMATCH')
 
         # 2. Existing claim has review_kind='formal', dispatch asks for 'security':
-        # PR 1 has no security writer, so the kind itself is refused and the
-        # stored claim is left exactly as it was.
+        # fails closed on the kind mismatch and leaves the stored claim intact.
         self.store.data['review_dispatch_claim'] = [{
             'executor_task': 'executor-d6', 'pr': 42, 'head_sha': HEAD,
             'version': 91, 'state': 'CLAIMED', 'reviewer_task': 'reviewer-f',
@@ -448,12 +459,11 @@ class ReviewDispatchTests(unittest.TestCase):
                 store=self.store, task_id=TASK, executor_task='executor-d6',
                 pr_number=42, version=91, kind='security')
         self.assertEqual(caught.exception.review_dispatch_code,
-                         'REVIEW_KIND_UNSUPPORTED')
+                         'REVIEW_DISPATCH_CLAIM_MISMATCH')
         self.assertEqual(self.store.data['review_dispatch_claim'], before)
 
-        # 3. Existing claim is legacy unkinded at version >= 91: a formal
-        # dispatch fails closed on the unknown prior kind; a security dispatch
-        # is refused on its kind before the claim is even looked at.
+        # 3. Existing claim is legacy unkinded at version >= 91: both formal
+        # and security dispatches fail closed on the unknown prior kind.
         self.store.data['review_dispatch_claim'] = [{
             'executor_task': 'executor-d6', 'pr': 42, 'head_sha': HEAD,
             'version': 91, 'state': 'CLAIMED', 'reviewer_task': 'reviewer-old',
@@ -461,7 +471,7 @@ class ReviewDispatchTests(unittest.TestCase):
             'claimed_at': '2026-10-27T00:00:00Z', 'updated_at': '2026-10-27T00:00:00Z',
         }]
         for kind, code in (('formal', 'REVIEW_DISPATCH_CLAIM_MISMATCH'),
-                           ('security', 'REVIEW_KIND_UNSUPPORTED')):
+                           ('security', 'REVIEW_DISPATCH_CLAIM_MISMATCH')):
             with self.subTest(kind=kind), \
                     patch.object(review_dispatch, '_preflight',
                                  return_value=(TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')), \
@@ -505,8 +515,7 @@ class ReviewDispatchTests(unittest.TestCase):
                          'REVIEW_DISPATCH_VERSION_USED')
         self.assertIn('use version 2.', str(caught.exception))
 
-        # A security dispatch is refused on its kind (PR 1 has no security
-        # writer); the stored claims are untouched.
+        # Re-dispatching version 91 for security: next version is max(security) + 1 = 92
         before = json.loads(json.dumps(self.store.data['review_dispatch_claim']))
         with patch.object(review_dispatch, '_preflight',
                           return_value=(TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')), \
@@ -516,13 +525,15 @@ class ReviewDispatchTests(unittest.TestCase):
                 store=self.store, task_id=TASK, executor_task='executor-d6',
                 pr_number=42, version=91, kind='security')
         self.assertEqual(caught.exception.review_dispatch_code,
-                         'REVIEW_KIND_UNSUPPORTED')
+                         'REVIEW_DISPATCH_VERSION_USED')
+        self.assertIn('use version 92.', str(caught.exception))
         self.assertEqual(self.store.data['review_dispatch_claim'], before)
 
-    def test_non_formal_dispatch_is_refused_before_any_read_preflight_claim_d6_or_session(self):
-        # #2199 PR 1 (security v91 F1, CWE-841): dispatch_review has no
-        # security writer path. Every kind but 'formal' is refused with one
-        # stable code before the store is read and before any side effect.
+    def test_unsupported_kind_dispatch_is_refused_before_any_read_preflight_claim_d6_or_session(self):
+        # #3628: dispatch_review accepts only 'formal', 'security', or None
+        # (which selects from the version). Any other explicit kind is refused
+        # with one stable code before the store is read and before any side
+        # effect.
         self.store.data.update({
             'developer': {'provider_profile': 'claude'},
             'run_id': 'c' * 32,
@@ -543,7 +554,7 @@ class ReviewDispatchTests(unittest.TestCase):
         def record(name):
             return lambda *args, **kwargs: calls.append(name)
 
-        for kind in ('security', 'invalid_kind', '', 'FORMAL', None, 1):
+        for kind in ('invalid_kind', '', 'FORMAL', 'SECURITY', 1):
             with self.subTest(kind=kind):
                 calls.clear()
                 with patch.object(review_dispatch, '_preflight',
@@ -579,16 +590,16 @@ class ReviewDispatchTests(unittest.TestCase):
         }
         self.store.data.update(task_data)
         self.store.path.write_text(json.dumps(self.store.data))
-        # A formal dispatch outside 1..90 is refused on its range; any other
-        # kind is refused on the kind itself (PR 1 has no security writer).
+        # A formal dispatch outside 1..90 is refused on its range; a security
+        # dispatch outside 91..9999 is refused on its range; any other kind is
+        # refused on the kind itself.
         cases = [
             ('formal', 91, 'REVIEW_VERSION_RANGE_INVALID'),
             ('formal', 0, 'REVIEW_VERSION_RANGE_INVALID'),
             ('formal', 92, 'REVIEW_VERSION_RANGE_INVALID'),
-            ('security', 1, 'REVIEW_KIND_UNSUPPORTED'),
-            ('security', 90, 'REVIEW_KIND_UNSUPPORTED'),
-            ('security', 91, 'REVIEW_KIND_UNSUPPORTED'),
-            ('security', 10000, 'REVIEW_KIND_UNSUPPORTED'),
+            ('security', 1, 'REVIEW_VERSION_RANGE_INVALID'),
+            ('security', 90, 'REVIEW_VERSION_RANGE_INVALID'),
+            ('security', 10000, 'REVIEW_VERSION_RANGE_INVALID'),
             ('invalid_kind', 1, 'REVIEW_KIND_UNSUPPORTED'),
         ]
         executor = SimpleNamespace(
@@ -645,7 +656,7 @@ class ReviewDispatchTests(unittest.TestCase):
             with self.assertRaises(LLMToolError) as raised:
                 review_dispatch.dispatch_review(
                     store=self.store, task_id=TASK, executor_task='executor-d6',
-                    pr_number=42, version=1,
+                    pr_number=42, version=1, github_get=_no_rule_files_github_get(),
                     create_d6=lambda **kw: self.created.append(kw),
                     dispatch_session=lambda **kw: (self.sent.append(kw) or 'native-session'),
                     bind_session=lambda **kw: self.bound.append(kw),
@@ -721,7 +732,7 @@ class ReviewDispatchTests(unittest.TestCase):
                     with self.assertRaises(LLMToolError) as raised:
                         review_dispatch.dispatch_review(
                             store=self.store, task_id=TASK, executor_task='executor-d6',
-                            pr_number=42, version=1,
+                            pr_number=42, version=1, github_get=_no_rule_files_github_get(),
                             create_d6=lambda **kw: self.created.append(kw),
                             dispatch_session=lambda **kw: (
                                 self.sent.append(kw) or 'native-session'),
@@ -797,6 +808,7 @@ class ReviewDispatchTests(unittest.TestCase):
                 return review_dispatch.dispatch_review(
                     store=self.store, task_id=TASK, executor_task='executor-d6',
                     pr_number=42, version=version,
+                    github_get=_no_rule_files_github_get(head=head),
                     create_d6=lambda **_: None,
                     dispatch_session=lambda **_: 'native-' + str(version),
                     bind_session=lambda **_: None,
@@ -822,6 +834,7 @@ class ReviewDispatchTests(unittest.TestCase):
                 return review_dispatch.dispatch_review(
                     store=self.store, task_id=TASK, executor_task=executor_task,
                     pr_number=pr_number, version=version,
+                    github_get=_no_rule_files_github_get(pr_number=pr_number, head=head),
                     create_d6=lambda **kw: self.created.append(kw),
                     dispatch_session=lambda **kw: (self.sent.append(kw) or ('native-' + str(version))),
                     bind_session=lambda **kw: self.bound.append(kw),
@@ -898,7 +911,8 @@ class ReviewDispatchTests(unittest.TestCase):
             with self.assertRaises(LLMToolError):
                 review_dispatch.dispatch_review(
                     store=self.store, task_id=TASK, executor_task='executor-d6',
-                    pr_number=42, create_d6=lambda **kw: self.created.append(kw),
+                    pr_number=42, github_get=_no_rule_files_github_get(),
+                    create_d6=lambda **kw: self.created.append(kw),
                     dispatch_session=lambda **kw: self.sent.append(kw),
                     prompt_renderer=lambda *_: 'bound prompt')
         self.assertEqual(self.created, [])
@@ -1783,7 +1797,8 @@ class RealTaskStoreReviewClaimTests(unittest.TestCase):
                                  return_value=reviewer):
                 return review_dispatch.dispatch_review(
                     store=store, task_id=self.task_id, executor_task='executor-d6',
-                    pr_number=42, create_d6=lambda **_: None,
+                    pr_number=42, github_get=_no_rule_files_github_get(),
+                    create_d6=lambda **_: None,
                     bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt',
                     codex_runner=lambda **_: (calls.append('called') or {
                         'thread_id': '0123456789abcdef', 'review_text': review_text,
@@ -1820,7 +1835,8 @@ class RealTaskStoreReviewClaimTests(unittest.TestCase):
                                  return_value=reviewer):
                 return review_dispatch.dispatch_review(
                     store=store, task_id=self.task_id, executor_task='executor-d6',
-                    pr_number=42, create_d6=lambda **_: None,
+                    pr_number=42, github_get=_no_rule_files_github_get(),
+                    create_d6=lambda **_: None,
                     bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt',
                     codex_runner=lambda **_: (calls.append('called') or {
                         'thread_id': '0123456789abcdef', 'review_text': review_text,
@@ -1868,7 +1884,8 @@ class RealTaskStoreReviewClaimTests(unittest.TestCase):
                 self.assertRaises(LLMToolError) as raised:
             review_dispatch.dispatch_review(
                 store=self.store, task_id=self.task_id, executor_task='executor-d6',
-                pr_number=42, create_d6=lambda **_: None,
+                pr_number=42, github_get=_no_rule_files_github_get(),
+                create_d6=lambda **_: None,
                 bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt',
                 codex_runner=run_codex)
         self.assertEqual(raised.exception.review_failure_reason, 'VERDICT_BINDING_MISMATCH')
@@ -2147,7 +2164,9 @@ class ReviewRefusalReceiptTests(unittest.TestCase):
                              return_value=self.reviewer):
             return review_dispatch.dispatch_review(
                 store=store, task_id=self.task_id, executor_task='executor-d6',
-                pr_number=42, version=version, create_d6=lambda **_: None,
+                pr_number=42, version=version,
+                github_get=_no_rule_files_github_get(head=head),
+                create_d6=lambda **_: None,
                 bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt',
                 codex_runner=runner)
 
@@ -2445,7 +2464,8 @@ class ReviewRefusalReceiptTests(unittest.TestCase):
                 self.assertRaises(LLMToolError) as raised:
             review_dispatch.dispatch_review(
                 store=self.store, task_id=self.task_id, executor_task='executor-d6',
-                pr_number=42, version=1, create_d6=lambda **_: None,
+                pr_number=42, version=1, github_get=_no_rule_files_github_get(),
+                create_d6=lambda **_: None,
                 bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt')
 
         exc = raised.exception
@@ -2928,7 +2948,8 @@ class AgyReviewerTests(unittest.TestCase):
                              return_value=reviewer):
             result = review_dispatch.dispatch_review(
                 store=store, task_id=TASK, executor_task='executor-d6',
-                pr_number=42, version=1, create_d6=lambda **kw: created.append(kw),
+                pr_number=42, version=1, github_get=_no_rule_files_github_get(),
+                create_d6=lambda **kw: created.append(kw),
                 dispatch_session=lambda **kw: self.fail('Claude bridge used'),
                 bind_session=lambda **kw: bound.append(kw),
                 prompt_renderer=lambda *_: 'bound prompt', agy_runner=run_agy)

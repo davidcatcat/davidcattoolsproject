@@ -68,6 +68,7 @@ class ReviewBindFailureReasonDispatchTests(unittest.TestCase):
                     executor_task='executor-d6',
                     pr_number=42,
                     version=1,
+                    github_get=trd._no_rule_files_github_get(),
                     create_d6=lambda **_kw: None,
                     dispatch_session=lambda **_kw: 'native-1',
                     bind_session=_bind,

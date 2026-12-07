@@ -514,16 +514,21 @@ class MatchPostedTests(unittest.TestCase):
                     (None, False, False))
 
     def test_verdict_path_gets_the_classified_version_and_head(self):
-        finder = Mock(return_value=('found', False, False))
-        ruling = Mock(side_effect=AssertionError('ruling path'))
-        with patch.object(review_dispatch, '_find_posted_verdict', finder), \
-                patch.object(review_dispatch, '_find_posted_ruling', ruling):
-            result = review_dispatch._match_posted(
-                ['c'], LOGIN, TEXT, BINDING,
-                _claim(review_kind='security', version=91))
-        self.assertEqual(result, ('found', False, False))
-        finder.assert_called_once_with(
-            ['c'], LOGIN, TEXT, BINDING, version=91, head=HEAD)
+        for kind, claim, expected_version in (
+                ('security', _claim(review_kind='security', version=91), 91),
+                ('formal', _claim(review_kind='formal', version=1), 1),
+                ('formal', _claim(version=2), 2)):
+            with self.subTest(kind=kind, version=expected_version):
+                finder = Mock(return_value=('found', False, False))
+                ruling = Mock(side_effect=AssertionError('ruling path'))
+                with patch.object(review_dispatch, '_find_posted_verdict', finder), \
+                        patch.object(review_dispatch, '_find_posted_ruling', ruling):
+                    result = review_dispatch._match_posted(
+                        ['c'], LOGIN, TEXT, BINDING, claim)
+                self.assertEqual(result, ('found', False, False))
+                finder.assert_called_once_with(
+                    ['c'], LOGIN, TEXT, BINDING,
+                    version=expected_version, head=HEAD, kind=kind)
 
     def test_ruling_claim_takes_the_ruling_path(self):
         finder = Mock(return_value=('ruling', False, False))

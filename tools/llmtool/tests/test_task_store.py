@@ -5604,12 +5604,20 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(saved2['review_dispatch_claim'][1]['review_kind'], 'formal')
         task_store_module._validate(saved2)
 
-        # TaskStore refuses a new security-kind review_dispatch_claim at the mutation boundary
-        sec_claim = dict(base_claim, version=3, review_kind='security')
+        # #3628: TaskStore accepts a new security-kind review_dispatch_claim without purpose
+        sec_claim = dict(base_claim, version=91, review_kind='security')
+        saved3 = self.store.compare_and_update(
+            task['task_id'], expected={'record_sha256': saved2['record_sha256']},
+            review_dispatch_claim=[base_claim, formal_claim, sec_claim])
+        self.assertEqual(saved3['review_dispatch_claim'][2]['review_kind'], 'security')
+        task_store_module._validate(saved3)
+
+        # TaskStore still refuses a security-kind claim with purpose at the mutation boundary
+        sec_ruling = dict(base_claim, version=92, review_kind='security', purpose='dispute_ruling')
         with self.assertRaises(LLMToolError) as caught:
             self.store.compare_and_update(
-                task['task_id'], expected={'record_sha256': saved2['record_sha256']},
-                review_dispatch_claim=[base_claim, formal_claim, sec_claim])
+                task['task_id'], expected={'record_sha256': saved3['record_sha256']},
+                review_dispatch_claim=[base_claim, formal_claim, sec_claim, sec_ruling])
         self.assertEqual(caught.exception.task_store_error_code,
                          'REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID')
 
@@ -5682,15 +5690,16 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(first['event']['review_kind'], 'formal')
         task_store_module._validate(self.store.get(task['task_id']))
 
-        # Fresh write of review_kind='security' on REVIEWER event is refused
+        # #3628: Fresh write of review_kind='security' on REVIEWER event is accepted
         event_args_sec = dict(
             event_id='2' * 32, run_id=task['run_id'],
-            session_id='review-' + '2' * 32, source='REVIEWER',
+            session_id='secreview-' + '2' * 32, source='REVIEWER',
             source_sha='a' * 40, sequence=1, payload_sha256='f' * 64)
-        with self.assertRaises(LLMToolError) as sec_fresh:
-            self.store.record_completion_event(
-                task['task_id'], review_kind='security', **event_args_sec)
-        self.assertEqual(sec_fresh.exception.task_store_error_code, 'COMPLETION_EVENT_INVALID')
+        sec_res = self.store.record_completion_event(
+            task['task_id'], review_kind='security', **event_args_sec)
+        self.assertTrue(sec_res['created'])
+        self.assertEqual(sec_res['event']['review_kind'], 'security')
+        task_store_module._validate(self.store.get(task['task_id']))
 
         # Event without review_kind loads and validates
         task2 = self._codex_dispatch_task()
@@ -5716,11 +5725,11 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(len(loaded_task2['completion_events']), 1)
         self.assertNotIn('review_kind', loaded_task2['completion_events'][0])
 
-        # Calling record_completion_event with review_kind='security' is refused at mutation boundary
+        # Calling record_completion_event with review_kind='security' on an existing formal event conflicts
         with self.assertRaises(LLMToolError) as sec_call:
             self.store.record_completion_event(
                 task2['task_id'], review_kind='security', **event_args2)
-        self.assertEqual(sec_call.exception.task_store_error_code, 'COMPLETION_EVENT_INVALID')
+        self.assertEqual(sec_call.exception.task_store_error_code, 'COMPLETION_EVENT_CONFLICT')
 
         # Invalid review_kind on REVIEWER event
         task3 = self._codex_dispatch_task()

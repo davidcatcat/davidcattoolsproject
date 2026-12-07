@@ -71,6 +71,16 @@ def _real_store(tmp_path):
     return store
 
 
+def _no_rule_files_github_get(*, pr_number=42, head=HEAD):
+    def _get(path):
+        if path == f'pulls/{pr_number}':
+            return {'number': pr_number, 'head': {'sha': head}, 'base': {'sha': BASE}}
+        if path == f'pulls/{pr_number}/files?per_page=100':
+            return [{'filename': 'README.md'}]
+        raise AssertionError(f'unexpected github_get path: {path}')
+    return _get
+
+
 class ReviewClaimCauseTests(unittest.TestCase):
     """Pin unknown_reason classification for Reviewer endings without a verdict."""
 
@@ -124,6 +134,7 @@ class ReviewClaimCauseTests(unittest.TestCase):
                         executor_task='executor-d6',
                         pr_number=42,
                         version=version,
+                        github_get=_no_rule_files_github_get(),
                         create_d6=lambda **_: None,
                         bind_session=lambda **_: None,
                         prompt_renderer=lambda *_: 'bound prompt',

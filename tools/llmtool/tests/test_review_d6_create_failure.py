@@ -128,6 +128,16 @@ class CreateD6RefusalTests(unittest.TestCase):
         self.assertIn('REVIEW_CLASSIFIER_REJECTED', review_dispatch.REVIEW_FAILURE_REASONS)
 
 
+def _no_rule_files_github_get(*, pr_number=PR, head=HEAD):
+    def _get(path):
+        if path == f'pulls/{pr_number}':
+            return {'number': pr_number, 'head': {'sha': head}, 'base': {'sha': 'e' * 40}}
+        if path == f'pulls/{pr_number}/files?per_page=100':
+            return [{'filename': 'README.md'}]
+        raise AssertionError(f'unexpected github_get path: {path}')
+    return _get
+
+
 class ReviewD6CreateFailureClaimTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -178,7 +188,8 @@ class ReviewD6CreateFailureClaimTests(unittest.TestCase):
             with self.assertRaises(LLMToolError) as raised:
                 review_dispatch.dispatch_review(
                     store=self.store, task_id=self.task_id, executor_task=EXECUTOR,
-                    pr_number=PR, version=version, create_d6=create_d6,
+                    pr_number=PR, version=version, github_get=_no_rule_files_github_get(),
+                    create_d6=create_d6,
                     dispatch_session=lambda **_: self.fail('Claude dispatch called'),
                     bind_session=lambda **kw: self.bind_calls.append(kw),
                     prompt_renderer=lambda *_: 'prompt',

@@ -5059,7 +5059,8 @@ class CodexReviewFailureReasonTests(unittest.TestCase):
             with self.assertRaises(LLMToolError) as caught:
                 review_dispatch.dispatch_review(
                     store=store, task_id=TASK, executor_task='executor-1', pr_number=17,
-                    version=1, create_d6=lambda **_kwargs: None,
+                    version=1, github_get=green_linux_ci,
+                    create_d6=lambda **_kwargs: None,
                     prompt_renderer=lambda *_args: 'prompt', codex_runner=runner,
                     bind_session=lambda **_kwargs: self.fail('an unusable run was bound'))
         return store.record['review_dispatch_claim'], caught.exception
@@ -5156,7 +5157,8 @@ class TaskAdvanceRepeatedVerdictPostTests(unittest.TestCase):
             # A concurrent advance chose the same version before the claim
             # existed, so every later call replays the one COMPLETED claim.
             return review_dispatch.dispatch_review(
-                **dict(kwargs, version=1), create_d6=lambda **_kwargs: None,
+                **dict(kwargs, version=1), github_get=green_linux_ci,
+                create_d6=lambda **_kwargs: None,
                 prompt_renderer=lambda *_args: 'prompt', codex_runner=run_codex,
                 bind_session=lambda **_kwargs: None,
                 comment_lister=lambda _pr: list(pr_comments),
