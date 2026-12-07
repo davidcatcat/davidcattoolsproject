@@ -103,7 +103,7 @@ class ReconcileReport:
         contains no instruction to take anything away.
         """
         if self.consistent:
-            return ('registry consistent: no findings')
+            return ('registry consistent: no findings',)
         return tuple(
             '- %s: %s (%s)' % (f.item, f.reason, '; '.join('%s=%s' % kv for kv in f.details))
             for f in self.findings
@@ -152,20 +152,11 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
 
     findings: list = []
 
-    # First pass over the observed entries: keep, per path, the first
-    # well-formed entry so records can be compared against it.
-    first_by_path: Dict[str, Mapping[str, Any]] = {}
-    for index, entry in enumerate(entries):
-        if not isinstance(entry, Mapping) or _bad_fields(entry, _ENTRY_REQUIRED):
-            details = _bad_fields(entry, _ENTRY_REQUIRED)
-            if not details:
-                details = (('type', type(entry).__name__),)
-            findings.append(Finding(_item_label(entry, index, 'entry'), MALFORMED_ENTRY, details))
-            continue
-        first_by_path.setdefault(entry['path'], entry)
-
-    # Second pass: one finding per record that needs attention, all reasons
-    # that apply to a record listed together.
+    # Pass one: per record, every reason that applies, in input order.  A
+    # well-formed entry is the only one a record can be compared against;
+    # if a malformed entry is the only entry for the record's path, the
+    # record cannot be compared at all (the entry's own finding covers it),
+    # so it is neither silently gone nor compared.
     recorded_paths = set()
     for index, record in enumerate(records):
         if not isinstance(record, Mapping) or _bad_fields(record, _RECORD_REQUIRED):
@@ -175,30 +166,44 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
             findings.append(Finding(_item_label(record, index, 'record'), INVALID_RECORD, details))
             continue
         recorded_paths.add(record['path'])
-        observed = first_by_path.get(record['path'])
+        observed = None
+        for entry in entries:
+            if isinstance(entry, Mapping) and not _bad_fields(entry, _ENTRY_REQUIRED):
+                if entry['path'] == record['path']:
+                    observed = entry
+                    break
         if observed is None:
-            findings.append(
-                Finding(record['path'], GONE, (('observed', 'path absent from the worktree list'),)))
+            path_anywhere = any(
+                isinstance(entry, Mapping) and entry.get('path') == record['path']
+                for entry in entries
+            )
+            if not path_anywhere:
+                findings.append(
+                    Finding(record['path'], GONE, (('observed', 'path absent from the worktree list'),)))
             continue
-        reasons = []
         if observed['locked'] is not True:
-            reasons.append((UNLOCKED, ('locked', observed['locked'])))
+            findings.append(
+                Finding(record['path'], UNLOCKED, (('locked', observed['locked']),)))
         if observed['branch'] != record['branch']:
-            reasons.append(
-                (BRANCH_MISMATCH, (('recorded', record['branch']), ('observed', observed['branch']))))
+            findings.append(
+                Finding(record['path'], BRANCH_MISMATCH,
+                        (('recorded', record['branch']), ('observed', observed['branch']))))
         if observed['head'] != record['head']:
-            reasons.append(
-                (HEAD_MISMATCH, (('recorded', record['head']), ('observed', observed['head']))))
-        for reason, details in reasons:
-            findings.append(Finding(record['path'], reason, details))
+            findings.append(
+                Finding(record['path'], HEAD_MISMATCH,
+                        (('recorded', record['head']), ('observed', observed['head']))))
 
-    # Third pass: one finding per well-formed observed worktree that no
-    # record names.
+    # Pass two: one finding per malformed entry, then one per well-formed
+    # observed worktree no record names, both in input order.
     for index, entry in enumerate(entries):
         if not isinstance(entry, Mapping) or _bad_fields(entry, _ENTRY_REQUIRED):
-            continue
-        if entry['path'] not in recorded_paths:
+            details = _bad_fields(entry, _ENTRY_REQUIRED)
+            if not details:
+                details = (('type', type(entry).__name__),)
+            findings.append(Finding(_item_label(entry, index, 'entry'), MALFORMED_ENTRY, details))
+        elif entry['path'] not in recorded_paths:
             findings.append(
-                Finding(entry['path'], UNRECORDED_WORKTREE, (('observed', 'no registry record names this path'),)))
+                Finding(entry['path'], UNRECORDED_WORKTREE,
+                        (('observed', 'no registry record names this path'),)))
 
     return ReconcileReport(findings=tuple(findings), consistent=not findings)
