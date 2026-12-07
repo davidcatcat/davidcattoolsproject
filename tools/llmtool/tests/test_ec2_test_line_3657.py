@@ -739,9 +739,19 @@ class RemoteTestThroughLineTests(LineCase):
         holder = self.hold()
         transport = self.counting()
         results = {}
-        with patch.object(remote_test, '_github_get', side_effect=github_get):
+        waiting = threading.Event()
+        real_wait = line._wait
+
+        def wait_behind_holder(seconds):
+            waiting.set()
+            real_wait(seconds)
+
+        with patch.object(remote_test, '_github_get', side_effect=github_get), \
+                patch.object(line, '_wait', side_effect=wait_behind_holder):
             worker = self.thread(lambda: self.run_task(store, transport, results, 'pr', pr=425))
-            self.wait_for_places(2)  # admitted and waiting behind the holder
+            # Wait until wait_turn() has observed the holder and set waited=True;
+            # wait_for_places(2) alone can return right after _enter() before wait_turn().
+            self.assertTrue(waiting.wait(WAIT), 'PR call never waited behind holder')
             admission_calls = list(github_calls)
             state['pr_head'] = pr_head_at_turn
             holder.leave()
