@@ -129,21 +129,34 @@ def _read_process_table():
             start_token = fields[19]
             entries.append((pid, ppid, pgid, state, start_token))
         return entries
-    try:
-        res = subprocess.run(
-            ['ps', '-axo', 'pid=,ppid=,pgid=,state=,lstart='],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            shell=False,
-            check=False,
-            timeout=2.0,
-        )
-    except Exception:
+    ps_proc = None
+    out = None
+    for ps_bin in ('ps', '/bin/ps', '/usr/bin/ps'):
+        try:
+            ps_proc = subprocess.Popen(
+                [ps_bin, '-axo', 'pid=,ppid=,pgid=,state=,lstart='],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                shell=False,
+            )
+            out, _ = ps_proc.communicate(timeout=2.0)
+            break
+        except FileNotFoundError:
+            ps_proc = None
+            continue
+        except Exception:
+            if ps_proc is not None and ps_proc.poll() is None:
+                ps_proc.kill()
+                try:
+                    ps_proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            return None
+    if ps_proc is None or ps_proc.returncode != 0 or out is None:
         return None
-    if res.returncode != 0:
-        return None
-    for line in res.stdout.splitlines():
+    ps_pid = ps_proc.pid
+    for line in out.splitlines():
         parts = line.split(None, 4)
         if len(parts) < 5:
             continue
@@ -152,6 +165,8 @@ def _read_process_table():
             ppid = int(parts[1])
             pgid = int(parts[2])
         except ValueError:
+            continue
+        if pid == ps_pid:
             continue
         entries.append((pid, ppid, pgid, parts[3], parts[4].strip()))
     return entries
@@ -309,7 +324,7 @@ def _main():
     poller = None
     if hasattr(select, 'poll'):
         poller = select.poll()
-        poller.register(sys.stdout.fileno(), 0)
+        poller.register(sys.stdout.fileno(), getattr(select, 'POLLOUT', 0))
     cleanup_done = False
     try:
         for stream, tag in ((proc.stdout, b'O'), (proc.stderr, b'E')):

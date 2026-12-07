@@ -1129,12 +1129,19 @@ class RemoteRunProcessTests(unittest.TestCase):
                         '        raise PermissionError("proc unavailable")\n'
                         '    return _orig_listdir(path)\n'
                         'os.listdir = _failing_listdir\n'
-                        '_orig_run = subprocess.run\n'
-                        'def _failing_run(cmd, *args, **kwargs):\n'
-                        '    if cmd and cmd[0] == "ps":\n'
-                        '        return subprocess.CompletedProcess(cmd, 1, "", "")\n'
-                        '    return _orig_run(cmd, *args, **kwargs)\n'
-                        'subprocess.run = _failing_run\n',
+                        '_orig_popen = subprocess.Popen\n'
+                        'class _FailingPsProc:\n'
+                        '    pid = -1\n'
+                        '    returncode = 1\n'
+                        '    def communicate(self, *args, **kwargs):\n'
+                        '        return ("", "")\n'
+                        '    def poll(self):\n'
+                        '        return 1\n'
+                        'def _failing_popen(cmd, *args, **kwargs):\n'
+                        '    if cmd and os.path.basename(cmd[0]) == "ps":\n'
+                        '        return _FailingPsProc()\n'
+                        '    return _orig_popen(cmd, *args, **kwargs)\n'
+                        'subprocess.Popen = _failing_popen\n',
                         encoding='utf-8',
                     )
                     existing_pp = env.get('PYTHONPATH', '')
