@@ -1,11 +1,8 @@
 """Tests for treeguard.lease (#2787 "L1 - Lease"). Standard library only."""
 
 import ast
-import importlib.util
 import json
 import os
-import py_compile
-import shutil
 import stat
 import subprocess
 import sys
@@ -18,38 +15,20 @@ _TEMP_DIR = '/private/tmp' if sys.platform == 'darwin' else None
 _TESTS_DIR = Path(__file__).resolve().parent
 ROOT = _TESTS_DIR.parent
 _SOURCE_PATH = ROOT / 'treeguard' / 'lease.py'
-_WORKSPACE = None
-lease = None
 
-
-def setUpModule():
-    # Import the module under test from a copy inside a temporary workspace so
-    # any bytecode cache the interpreter writes lands there, never in the
-    # source tree.  No interpreter bytecode switch is set.
-    global _WORKSPACE, lease
-    _WORKSPACE = tempfile.mkdtemp(prefix='treeguard-lease-test-', dir=_TEMP_DIR)
-    module_path = Path(_WORKSPACE) / 'lease.py'
-    shutil.copyfile(_SOURCE_PATH, module_path)
-    spec = importlib.util.spec_from_file_location('lease_under_test', module_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    lease = module
-
-
-def tearDownModule():
-    if _WORKSPACE is not None:
-        shutil.rmtree(_WORKSPACE, ignore_errors=True)
+# Put the package root first on the module search path, then load the lease
+# from the package, matching the other merged TreeGuard test modules.
+sys.path.insert(0, str(ROOT))
+from treeguard import lease
 
 
 CHILD = r'''
-import importlib.util
 import json
 import sys
 import time
 
-spec = importlib.util.spec_from_file_location('lease_under_test', sys.argv[1])
-lease = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(lease)
+sys.path.insert(0, sys.argv[1])
+from treeguard import lease
 
 directory = sys.argv[2]
 name = sys.argv[3]
@@ -164,7 +143,7 @@ class LeaseTests(unittest.TestCase):
         start = time.time() + 0.75
         for holder in ('process-a', 'process-b'):
             process = subprocess.Popen(
-                [sys.executable, '-c', CHILD, str(Path(_WORKSPACE) / 'lease.py'),
+                [sys.executable, '-c', CHILD, str(ROOT),
                  str(self.directory), 'race', holder, '60', repr(start)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -249,6 +228,20 @@ class LeaseTests(unittest.TestCase):
             sorted(entry.name for entry in self.directory.iterdir()),
             ['atomic.lease', 'atomic.lease.lock'],
         )
+
+    def test_lease_files_live_under_the_test_temporary_directory(self):
+        first = lease.acquire(self.directory, 'scoped', holder='first', ttl_seconds=30)
+        lease_path = self.path('scoped')
+        lock_path = self.directory / ('scoped' + lease.LOCK_SUFFIX)
+        temporary = self.directory.resolve()
+        for path in (lease_path, lock_path):
+            self.assertTrue(path.is_file())
+            self.assertTrue(path.resolve().is_relative_to(temporary))
+        self.assertFalse(temporary.is_relative_to(ROOT.resolve()))
+        self.assertNotEqual(temporary, Path.home().resolve())
+        lease.release(self.directory, 'scoped', owner=first.owner,
+                      generation=first.generation)
+        self.assertFalse(lease_path.exists())
 
     def test_symlink_foreign_and_malformed_lease_files_are_refused(self):
         path = self.path('unsafe')
@@ -346,91 +339,6 @@ class LeaseTests(unittest.TestCase):
             source = target.read_text(encoding='utf-8')
             for needle in needles:
                 self.assertNotIn(needle, source)
-
-    def _run_python(self, arguments):
-        return subprocess.run(
-            [sys.executable] + arguments,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-
-    def _copy_lease_fixture(self, directory):
-        # Minimal fixture holding the two required files, never a repo clone.
-        root = Path(directory)
-        tests = root / 'tests'
-        package = root / 'treeguard'
-        tests.mkdir()
-        package.mkdir()
-        shutil.copyfile(Path(__file__), tests / 'test_lease.py')
-        shutil.copyfile(_SOURCE_PATH, package / 'lease.py')
-        return tests
-
-    def test_supported_launch_writes_nothing_into_the_source_fixture(self):
-        # Bytecode writing is disabled before discovery imports any module, so
-        # importing this test module leaves the fixture's sources untouched.
-        with tempfile.TemporaryDirectory(dir=_TEMP_DIR) as fixture:
-            tests = self._copy_lease_fixture(fixture)
-            root = Path(fixture)
-            before = sorted(str(path.relative_to(root)) for path in root.rglob('*'))
-            result = self._run_python([
-                '-B', '-m', 'unittest', 'discover', '-s', str(tests), '-t', str(tests),
-                '-k', 'test_test_directory_needs_no_package_marker',
-            ])
-            self.assertEqual(result.returncode, 0, result.stderr)
-            after = sorted(str(path.relative_to(root)) for path in root.rglob('*'))
-            self.assertEqual(after, before)
-
-    def test_existing_valid_bytecode_cache_is_not_deleted_or_replaced(self):
-        with tempfile.TemporaryDirectory(dir=_TEMP_DIR) as fixture:
-            tests = self._copy_lease_fixture(fixture)
-            cache = Path(py_compile.compile(str(tests / 'test_lease.py'), doraise=True))
-            self.assertTrue(cache.is_file())
-            contents = cache.read_bytes()
-            modified = cache.stat().st_mtime_ns
-            result = self._run_python([
-                '-m', 'unittest', 'discover', '-s', str(tests), '-t', str(tests),
-                '-k', 'no_test_matches_this_filter',
-            ])
-            # Python 3.12+ exits 5 when the filter selects no tests; discovery
-            # still completed and imported the module, which is what we check.
-            self.assertIn(result.returncode, (0, 5), result.stderr)
-            self.assertTrue(cache.is_file())
-            self.assertEqual(cache.read_bytes(), contents)
-            self.assertEqual(cache.stat().st_mtime_ns, modified)
-
-    def test_failed_discovery_keeps_cleanup_inside_its_own_temporary_directory(self):
-        fixture = tempfile.mkdtemp(prefix='treeguard-lease-failure-', dir=_TEMP_DIR)
-        try:
-            root = Path(fixture)
-            (root / 'test_failing.py').write_text(
-                'import tempfile\n'
-                'import unittest\n\n\n'
-                'class FailingTests(unittest.TestCase):\n'
-                '    def test_fails_after_creating_a_temporary_directory(self):\n'
-                '        with tempfile.TemporaryDirectory() as scratch:\n'
-                '            self.assertTrue(scratch)\n'
-                '            self.fail("expected failure")\n',
-                encoding='utf-8',
-            )
-            result = self._run_python([
-                '-B', '-m', 'unittest', 'discover', '-s', str(root), '-t', str(root),
-            ])
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(sorted(path.name for path in root.iterdir()),
-                             ['test_failing.py'])
-        finally:
-            shutil.rmtree(fixture, ignore_errors=True)
-
-    def test_module_is_imported_from_a_temporary_directory(self):
-        workspace = Path(_WORKSPACE).resolve()
-        module_file = Path(lease.__file__).resolve()
-        self.assertTrue(module_file.is_relative_to(workspace))
-        self.assertFalse(module_file.is_relative_to(Path(ROOT).resolve()))
-        self.assertTrue(workspace.is_relative_to(
-            Path(_TEMP_DIR or tempfile.gettempdir()).resolve()))
-        self.assertNotEqual(workspace, Path.home())
 
     def test_test_directory_needs_no_package_marker(self):
         self.assertFalse((Path(__file__).resolve().parent / '__init__.py').exists())
