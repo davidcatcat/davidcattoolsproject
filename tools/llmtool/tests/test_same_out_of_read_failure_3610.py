@@ -334,6 +334,59 @@ class BareNameInOtherTestDirectoryTests(unittest.TestCase):
                 self.assertNotIn(self.LLMTOOL_PATH, result['message'])
                 self.assertNotIn(self.SCRIPTS_PATH, result['message'])
                 self.assertIn('write', result['next_step'])
+                # The stop names the real path of the Task's read-only file.
+                self.assertIn(self.TREEGUARD_PATH, result['message'])
+                self.assertIn(self.MODULE, result['message'])
+
+    def test_write_stop_never_names_a_listed_file_the_d6_shows_absent(self):
+        record = self._record([self.SOURCE_PATH], READ_OUTSIDE + [self.TREEGUARD_PATH])
+        d6_root = self._d6_with(self.SOURCE_PATH)
+        result = self._gate(record, d6_root=d6_root)
+        self.assertEqual(task_advance._same_failure_code(result), WRITE_STOP)
+        self.assertNotIn(self.TREEGUARD_PATH, result['message'])
+        self.assertNotIn(self.LLMTOOL_PATH, result['message'])
+        self.assertNotIn(self.SCRIPTS_PATH, result['message'])
+        self.assertIn(self.MODULE, result['message'])
+
+    def test_write_file_in_a_directory_not_named_tests_gets_no_stop(self):
+        # The file name decides, not the directory name: a Task-owned test
+        # file under tools/custom/specs is that module's file.
+        specs_path = f'tools/custom/specs/{self.MODULE}.py'
+        for root in (None, self._d6_with(specs_path)):
+            with self.subTest(d6_root=root):
+                record = self._record([specs_path], READ_OUTSIDE)
+                self.assertIsNone(self._gate(record, d6_root=root))
+                self.assertIsNone(task_advance._outside_write_stems(
+                    record, [self.MODULE], root))
+                self.assertIsNone(task_advance._outside_read_stems(
+                    record, [self.MODULE], root))
+
+    def test_read_only_file_in_a_directory_not_named_tests_names_its_path(self):
+        specs_path = f'tools/custom/specs/{self.MODULE}.py'
+        record = self._record([self.SOURCE_PATH], READ_OUTSIDE + [specs_path])
+        self.assertIsNone(task_advance._outside_read_stems(record, [self.MODULE]))
+        result = self._gate(record)
+        self.assertEqual(task_advance._same_failure_code(result), WRITE_STOP)
+        self.assertNotIn('outside_read_files', result)
+        self.assertIn(specs_path, result['message'])
+        self.assertNotIn(self.LLMTOOL_PATH, result['message'])
+        self.assertNotIn(self.SCRIPTS_PATH, result['message'])
+
+    def test_two_listed_files_outside_test_directories_are_doubt_so_no_stop(self):
+        first = f'tools/custom/specs/{self.MODULE}.py'
+        second = f'tools/other/specs/{self.MODULE}.py'
+        d6_root = self._d6_with(first, second)
+        cases = (
+            ([first], READ_OUTSIDE + [second]),
+            ([self.SOURCE_PATH], READ_OUTSIDE + [first, second]),
+        )
+        for write_paths, read_paths in cases:
+            with self.subTest(write_paths=write_paths, read_paths=read_paths):
+                record = self._record(write_paths, read_paths)
+                self.assertIsNone(task_advance._outside_write_stems(record, [self.MODULE]))
+                self.assertIsNone(task_advance._outside_read_stems(record, [self.MODULE]))
+                self.assertIsNone(self._gate(record))
+                self.assertIsNone(self._gate(record, d6_root=d6_root))
 
     def test_read_only_file_in_fixed_directory_keeps_the_write_stop(self):
         # The same judgement as before this change for a file in tools/llmtool/tests.
