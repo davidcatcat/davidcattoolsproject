@@ -23,6 +23,8 @@ LOGIN = 'reviewer-user'
 PR = 42
 CREATED = '2026-12-08T10:00:00Z'
 EDITED = '2026-12-08T10:05:00Z'
+SECURITY_MARKER = (
+    '<!-- activity: type=security_review_verdict actor=Codex target=PM status=FIX -->')
 
 
 def setUpModule():
@@ -192,12 +194,37 @@ class VerdictPostAfterRulingTests(unittest.TestCase):
             ('ruling_with_verdict_line', self._comment(24, good + '\n'
                                                        f'Verdict: PASS | Version: v3 | HEAD: {HEAD}')),
             ('no_timestamps', {'id': 25, 'user': {'login': LOGIN}, 'body': good}),
+            ('ruling_with_security_verdict_marker', self._comment(26, good + '\n'
+                                                                  + SECURITY_MARKER)),
         )
         for label, comment in cases:
             with self.subTest(case=label):
                 claim = self._claim(version=3, reviewer_task=f'reviewer-{label}', text=v3_text)
                 self.comments = [comment]
                 self._assert_conflict(claim, v3_text)
+
+    def test_mixed_ruling_and_security_verdict_marker_conflicts(self):
+        # Security v92 F1: a valid ruling marker, header and binding line followed
+        # by a security_review_verdict marker is a malformed mixed comment.
+        from llmtool import task_advance
+
+        mixed = self._comment(40, _ruling_text() + '\n' + SECURITY_MARKER)
+        # The task_advance ruling reader alone accepts it; the verdict matcher must not.
+        self.assertTrue(task_advance._is_ruling_comment(mixed, mixed['body']))
+        self.assertFalse(review_dispatch._is_pure_ruling_comment(
+            task_advance, mixed, mixed['body']))
+        v3_text = _verdict_text(version=3)
+        for version in (3, None):
+            with self.subTest(version=version):
+                self.assertEqual(
+                    review_dispatch._find_posted_verdict(
+                        [mixed], LOGIN, v3_text, _binding_line(), version=version,
+                        head=HEAD if version is not None else None),
+                    (None, True, False))
+        # A well-formed ruling is still recognised as pure.
+        good = self._comment(41, _ruling_text())
+        self.assertTrue(review_dispatch._is_pure_ruling_comment(
+            task_advance, good, good['body']))
 
     def test_ruling_by_other_login_is_ignored_as_before(self):
         v3_text = _verdict_text(version=3)
