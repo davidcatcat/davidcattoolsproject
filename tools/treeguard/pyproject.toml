@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "treeguard"
+version = "0.1.0"
+description = "Standalone worktree safety and outcome guard"
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["treeguard*"]
+namespaces = false
+
+# Supported test command with interpreter bytecode writing disabled
+# (matches the Linux workflow on main):
+#   PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tools/treeguard/tests
