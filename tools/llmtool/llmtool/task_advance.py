@@ -3923,6 +3923,9 @@ def _merge_security_claim(record, number, head, events, github_get=None):
                 continue
             if claim.get('pr') != number or claim.get('head_sha') != head:
                 continue
+            if review_result.is_lost_security_attempt(claims, claim):
+                # A lost duplicate attempt after a bound PASS recorded nothing.
+                continue
             kind = review_result.review_kind(claim)
             if kind is None:
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'

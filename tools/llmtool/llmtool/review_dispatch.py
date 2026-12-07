@@ -3127,7 +3127,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                 if type(item) is dict and
                 item.get('pr') == pr_number and
                 item.get('head_sha') == head and
-                review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY
+                review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY and
+                not review_result.is_lost_security_attempt(claims, item)
             ]
             has_security_pass = False
             if security_claims:
