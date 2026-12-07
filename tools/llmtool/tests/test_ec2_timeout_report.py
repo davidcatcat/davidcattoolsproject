@@ -356,6 +356,110 @@ class Ec2TimeoutReportTest(unittest.TestCase):
             self.assertNotIn('MALFORMED_FINAL_FREE_TEXT', output)
             self.assertNotIn('OK (arbitrary=1)', output)
 
+    def test_prior_no_final_and_error_or_failed_lines_are_reported_safely(self):
+        task_no_final = 'a' * 31 + '1'
+        task_error_failed = 'a' * 31 + '2'
+        error_free_text = 'SECRET_ERROR_EXCERPT_TEXT'
+        failed_prefix_text = 'SECRET_FAILED_PREFIX_TEXT'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            _write_task(state_dir, task_no_final, [
+                _make_receipt(
+                    task_id=task_no_final,
+                    result='TIMEOUT',
+                    started_at='2026-12-01T07:00:00Z',
+                    ended_at='2026-12-01T07:02:00Z',
+                    elapsed_s=120,
+                    modules=['test_first', 'test_second'],
+                    final=['NO_FINAL', 'NO_FINAL'],
+                ),
+            ])
+            _write_task(state_dir, task_error_failed, [
+                _make_receipt(
+                    task_id=task_error_failed,
+                    result='TIMEOUT',
+                    started_at='2026-12-01T08:00:00Z',
+                    ended_at='2026-12-01T08:02:00Z',
+                    elapsed_s=120,
+                    modules=['test_err', 'test_fail_line', 'test_fail_counts', 'test_hung'],
+                    final=[
+                        f'ERROR: {error_free_text}',
+                        f'{failed_prefix_text} FAILED',
+                        'FAILED (failures=1, skipped=2)',
+                        'TIMEOUT',
+                    ],
+                ),
+            ])
+
+            output = self._run_main(state_dir)
+
+            self.assertIn('TIMEOUT receipts: 2', output)
+            self.assertIn('Unreadable records: 0', output)
+            self.assertIn(
+                f'- task_id={task_no_final} started_at=2026-12-01T07:00:00Z '
+                'ended_at=2026-12-01T07:02:00Z elapsed_s=120 planned=2 '
+                'running_module=test_second finished=[test_first: NO_FINAL]',
+                output,
+            )
+            self.assertIn(
+                f'- task_id={task_error_failed} started_at=2026-12-01T08:00:00Z '
+                'ended_at=2026-12-01T08:02:00Z elapsed_s=120 planned=4 '
+                'running_module=test_hung '
+                'finished=[test_err: ERROR, test_fail_line: FAILED, '
+                'test_fail_counts: FAILED (failures=1, skipped=2)]',
+                output,
+            )
+            self.assertNotIn(error_free_text, output)
+            self.assertNotIn(failed_prefix_text, output)
+            self.assertIn('- test_second: 1', output)
+            self.assertIn('- test_hung: 1', output)
+
+    def test_mixed_valid_and_malformed_record_contributes_no_receipt(self):
+        mixed_id = 'b' * 31 + '1'
+        missing_task_id = 'b' * 31 + '2'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            _write_task(state_dir, mixed_id, [
+                _make_receipt(
+                    task_id=mixed_id,
+                    result='TIMEOUT',
+                    started_at='2026-12-01T09:00:00Z',
+                    ended_at='2026-12-01T09:02:00Z',
+                    elapsed_s=120,
+                    modules=['test_should_not_appear'],
+                    final=['TIMEOUT'],
+                ),
+                'not-a-dict',
+            ])
+            (state_dir / f'{missing_task_id}.json').write_text(
+                json.dumps({
+                    'schema_version': 2,
+                    'remote_test_receipts': [
+                        _make_receipt(
+                            task_id=missing_task_id,
+                            result='TIMEOUT',
+                            started_at='2026-12-01T09:00:00Z',
+                            ended_at='2026-12-01T09:02:00Z',
+                            elapsed_s=120,
+                            modules=['test_missing_record_task_id'],
+                            final=['TIMEOUT'],
+                        ),
+                    ],
+                }),
+                encoding='utf-8',
+            )
+
+            output = self._run_main(state_dir)
+
+            self.assertIn('TIMEOUT receipts: 0', output)
+            self.assertIn('Unreadable records: 2', output)
+            self.assertNotIn(mixed_id, output)
+            self.assertNotIn(missing_task_id, output)
+            self.assertNotIn('test_should_not_appear', output)
+            self.assertNotIn('test_missing_record_task_id', output)
+
     def test_script_writes_nothing_to_state_dir_or_missing_dir(self):
         task_id = '0' * 32
         with tempfile.TemporaryDirectory() as tmp:

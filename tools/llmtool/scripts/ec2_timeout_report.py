@@ -13,11 +13,11 @@ _TASK_ID_RE = re.compile(r'[0-9a-f]{32}')
 _TIMESTAMP_RE = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ')
 _MODULE_NAME_RE = re.compile(r'test_[a-z0-9_]{1,80}')
 _FINAL_WORD_RE = re.compile(
-    r'OK|TIMEOUT|NO_FINAL|'
+    r'OK|TIMEOUT|NO_FINAL|FAILED|ERROR|'
     r'OK \((?:skipped|expected failures)=[0-9]+'
     r'(?:, (?:skipped|expected failures)=[0-9]+)*\)|'
-    r'FAILED \((?:failures|errors|unexpected successes)=[0-9]+'
-    r'(?:, (?:failures|errors|unexpected successes)=[0-9]+)*\)'
+    r'FAILED \((?:failures|errors|skipped|expected failures|unexpected successes)=[0-9]+'
+    r'(?:, (?:failures|errors|skipped|expected failures|unexpected successes)=[0-9]+)*\)'
 )
 
 
@@ -47,14 +47,31 @@ def elapsed_band(elapsed_s):
     return 'unknown'
 
 
-def _running_module(modules, final):
-    """Return the module running when the timeout hit, or UNKNOWN."""
+def _normalize_final_word(word):
+    """Return a safe, structured final word or None when malformed."""
+    if type(word) is not str or not word or len(word) > 512:
+        return None
+    if _FINAL_WORD_RE.fullmatch(word) is not None:
+        return word
+    if word.startswith('ERROR'):
+        return 'ERROR'
+    if word.endswith('FAILED'):
+        return 'FAILED'
+    return None
+
+
+def _split_finished_and_running(modules, final):
+    """Return ``(finished, running_module)`` for a TIMEOUT receipt."""
     for index, word in enumerate(final):
-        if word in ('TIMEOUT', 'NO_FINAL') and index < len(modules):
-            return modules[index]
+        if word == 'TIMEOUT' and index < len(modules):
+            return list(zip(modules[:index], final[:index])), modules[index]
+    if final and final[-1] == 'NO_FINAL' and len(final) <= len(modules):
+        running_index = len(final) - 1
+        return list(zip(modules[:running_index], final[:running_index])), modules[running_index]
+    finished = list(zip(modules, final))
     if len(final) < len(modules):
-        return modules[len(final)]
-    return 'UNKNOWN'
+        return finished, modules[len(final)]
+    return finished, 'UNKNOWN'
 
 
 def _extract_timeout_receipt(record, receipt):
@@ -66,7 +83,9 @@ def _extract_timeout_receipt(record, receipt):
     record_task_id = record.get('task_id')
     if (type(task_id) is not str or
             _TASK_ID_RE.fullmatch(task_id) is None or
-            (record_task_id is not None and task_id != record_task_id)):
+            type(record_task_id) is not str or
+            _TASK_ID_RE.fullmatch(record_task_id) is None or
+            task_id != record_task_id):
         return None
 
     started_at = receipt.get('started_at')
@@ -91,20 +110,17 @@ def _extract_timeout_receipt(record, receipt):
         return None
 
     raw_final = receipt.get('final')
-    if (type(raw_final) is not list or len(raw_final) > len(raw_modules) or
-            any(type(item) is not str or
-                _FINAL_WORD_RE.fullmatch(item) is None
-                for item in raw_final)):
+    if type(raw_final) is not list or len(raw_final) > len(raw_modules):
         return None
+    final = []
+    for item in raw_final:
+        normalized = _normalize_final_word(item)
+        if normalized is None:
+            return None
+        final.append(normalized)
 
     modules = list(raw_modules)
-    final = list(raw_final)
-    finished = []
-    for module, word in zip(modules, final):
-        if word in ('TIMEOUT', 'NO_FINAL'):
-            break
-        finished.append((module, word))
-    running = _running_module(modules, final)
+    finished, running = _split_finished_and_running(modules, final)
 
     return {
         'task_id': task_id,
@@ -163,6 +179,11 @@ def collect_timeout_receipts(state_dir):
             unreadable_count += 1
             continue
 
+        record_task_id = record.get('task_id')
+        if type(record_task_id) is not str or _TASK_ID_RE.fullmatch(record_task_id) is None:
+            unreadable_count += 1
+            continue
+
         remote_receipts = record.get('remote_test_receipts')
         if remote_receipts is None:
             continue
@@ -171,6 +192,7 @@ def collect_timeout_receipts(state_dir):
             continue
 
         record_malformed = False
+        record_receipts = []
         for item in remote_receipts:
             if not isinstance(item, dict):
                 record_malformed = True
@@ -181,11 +203,14 @@ def collect_timeout_receipts(state_dir):
             if extracted is None:
                 record_malformed = True
                 continue
+            record_receipts.append(extracted)
+        if record_malformed:
+            unreadable_count += 1
+            continue
+        for extracted in record_receipts:
             receipts.append(extracted)
             by_running_module[extracted['running_module']] += 1
             by_elapsed_band[extracted['elapsed_band']] += 1
-        if record_malformed:
-            unreadable_count += 1
 
     return {
         'receipts': receipts,
