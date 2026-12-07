@@ -305,7 +305,8 @@ class AgyRetryBoundaryTaskStoreTests(unittest.TestCase):
                 'source_manifest_sha256': None},
             'created_at': '2026-12-08T00:00:00Z',
             'timeout_seconds': 600,
-            'quota_basis': cli._unknown_quota_basis('opencode'),
+            'quota_basis': cli._unknown_quota_basis(
+                worker_dispatch.worker_key_for('opencode')),
             'direct_result_callback': {
                 'state': 'WAITING_EXECUTOR', 'executor_task_id': D6,
                 'evidence': dict(completion['evidence'], verification_state='NOT_STARTED',
