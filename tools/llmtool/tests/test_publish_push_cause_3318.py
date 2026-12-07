@@ -7,11 +7,13 @@ git messages: none holds a credential-shaped string, and none may reach the resu
 
 import contextlib
 import io
+import json
 import subprocess
+import types
 import unittest
 from unittest import mock
 
-from llmtool import task_advance, task_submission_cli
+from llmtool import pm_caller, task_advance, task_submission_cli
 import test_task_advance
 
 CAUSES = ('NON_FAST_FORWARD', 'REMOTE_REJECTED', 'AUTHENTICATION',
@@ -27,6 +29,66 @@ LEAK = 'LEAKMARK-stderr-body'
 
 def _stderr(first_line):
     return f'{first_line}\n{LEAK}\n'.encode('utf-8')
+
+
+def _remote_text_sample():
+    """Return (markers, stderr bytes) for one remote refusal full of stated text.
+
+    The token-like text is a plain identifier-shaped word, not a credential
+    shape (#763 A); the path and the long unusual message are plain text too.
+    """
+    token_like = 'QZXV_OPAQUE_WORD_7731'
+    path = '/srv/remote-hooks/unusual-check.d/rule-file.txt'
+    long_message = ('zyzzyva-unusual ' * 500) + LEAK
+    text = (f'remote: {token_like} refused by {path}\n'
+            f'remote: {long_message}\n'
+            f' ! [remote rejected] HEAD -> feat ({long_message} {token_like})\n')
+    return (token_like, path, 'zyzzyva', LEAK), text.encode('utf-8')
+
+
+class _TaskRecordStore:
+    """A Task store double that keeps one Task record as saved JSON text.
+
+    Like TaskStore (one JSON file per Task), every write is saved into the
+    record text, so a test can read exactly what the Task record would hold.
+    Only the methods the advance path uses exist; any other call fails loudly.
+    """
+
+    def __init__(self, task_id):
+        self.task_id = task_id
+        self.saved = json.dumps({'task_id': task_id, 'publish_operations': [],
+                                 'published_pr': None, 'writes': []}, sort_keys=True)
+        self.writes = []
+
+    def get(self, task_id):
+        if task_id != self.task_id:
+            raise KeyError('task not found')
+        return json.loads(self.saved)
+
+    def _save(self, name, change):
+        record = json.loads(self.saved)
+        record.update(change)
+        record['writes'].append(name)
+        self.saved = json.dumps(record, sort_keys=True, default=repr)
+        self.writes.append(name)
+
+    def record_publish_operation(self, task_id, operation):
+        record = self.get(task_id)
+        self._save('record_publish_operation',
+                   {'publish_operations': record['publish_operations'] + [operation]})
+
+    def record_published_pr(self, task_id, pr, head):
+        self.get(task_id)
+        self._save('record_published_pr', {'published_pr': [pr, head]})
+
+    def advance_lease(self, task_id):
+        return contextlib.nullcontext()
+
+    def driver_lock(self, task_id):
+        return contextlib.nullcontext()
+
+    def check_external_action(self, task_id):
+        self.get(task_id)
 
 
 class PublishPushCauseTests(unittest.TestCase):
@@ -353,14 +415,7 @@ class PublishPushCauseTests(unittest.TestCase):
         self.assertNotIn(LEAK, repr(vars(refusal)))
 
     def test_remote_text_never_reaches_refusal_result_record_or_stdout(self):
-        # Markers for each kind of stated text. The token-like text is a plain
-        # identifier-shaped word, not a credential shape (#763 A).
-        token_like = 'QZXV_OPAQUE_WORD_7731'
-        path = '/srv/remote-hooks/unusual-check.d/rule-file.txt'
-        long_message = ('zyzzyva-unusual ' * 500) + LEAK
-        text = (f'remote: {token_like} refused by {path}\n'
-                f'remote: {long_message}\n'
-                f' ! [remote rejected] HEAD -> feat ({long_message} {token_like})\n')
+        markers, stderr = _remote_text_sample()
 
         class RecordingStore:
             def __init__(self):
@@ -374,14 +429,63 @@ class PublishPushCauseTests(unittest.TestCase):
         store = RecordingStore()
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            refusal, plain = self.refusal(self.push_runner(stderr=text.encode('utf-8')))
+            refusal, plain = self.refusal(self.push_runner(stderr=stderr))
             result = task_advance._publish_refusal_result(store, self.TASK_ID, refusal)
         self.assertEqual(result['push_cause'], 'REMOTE_REJECTED')
         self.assertIn(result['push_reason'], REASONS)
         self.assertEqual(result, plain)
         for seen in (repr(vars(refusal)), str(refusal), repr(result), repr(store.calls),
                      out.getvalue(), err.getvalue()):
-            for marker in (token_like, path, 'zyzzyva', LEAK):
+            for marker in markers:
+                self.assertNotIn(marker, seen)
+
+    def test_remote_text_stays_out_of_the_task_record_and_cli_stdout(self):
+        # Review F1: the same remote-text sample through the command-line path.
+        # run_task_advance (the `task advance` adapter and its stdout printer)
+        # calls the real advance(), which takes the lease, guards the runner and
+        # runs the ack steps against a store holding a saved Task record. Only
+        # the step choice is replaced: the stand-in does what the PUBLISH branch
+        # of _advance_step does with a publish refusal.
+        markers, stderr = _remote_text_sample()
+        runner = self.push_runner(stderr=stderr)
+        store = _TaskRecordStore(self.TASK_ID)
+        saved_before = store.saved
+        self.change_file()
+
+        def publish_step(*, task_id, store, publish_git_runner, **_options):
+            try:
+                self.publish(git_runner=publish_git_runner)
+            except task_advance._PublishRefusal as exc:
+                return task_advance._publish_refusal_result(store, task_id, exc)
+            self.fail('the push was not refused')
+
+        args = types.SimpleNamespace(
+            task_id=self.TASK_ID, pm_session='pm-session-3318', plan=False,
+            merge=False, pr=None, integration_pr=None, reviewer_session_done=False,
+            owner_acceptance=None, owner_exception=None, executor_task=None)
+        out, err = io.StringIO(), io.StringIO()
+        # The caller-ownership check has its own tests; this test is about the
+        # remote text, so the check is replaced in the test only.
+        with mock.patch.object(pm_caller, 'check_caller', lambda *_a, **_k: None), \
+                mock.patch.object(task_advance, '_advance_step', publish_step), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = task_submission_cli.run_task_advance(
+                args, store=store, publish_git_runner=runner)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(runner.pushes), 1)
+        printed = json.loads(out.getvalue())
+        self.assertEqual(printed['codes'], ['PUBLISH_PUSH_FAILED'])
+        self.assertEqual(printed['push_cause'], 'REMOTE_REJECTED')
+        self.assertIn(printed['push_reason'], REASONS)
+        self.assertIn(f"reason {printed['push_reason']}", printed['message'])
+        self.assertEqual(set(printed),
+                         {'task_id', 'codes', 'message', 'push_cause', 'push_reason'})
+        # A push refusal carries no publish operation, so the Task record gets no
+        # write: it is the saved text from before the advance, byte for byte.
+        self.assertEqual(store.writes, [])
+        self.assertEqual(store.saved, saved_before)
+        for seen in (out.getvalue(), err.getvalue(), store.saved):
+            for marker in markers:
                 self.assertNotIn(marker, seen)
 
     def test_passing_reasons_say_run_advance_again_and_others_keep_the_hint(self):
