@@ -214,6 +214,12 @@ def _parse_nul_paths(raw: bytes) -> Tuple[str, ...]:
     return tuple(os.fsdecode(item) for item in parts)
 
 
+def _parse_line_paths(raw: bytes) -> Tuple[str, ...]:
+    if not raw:
+        return ()
+    return tuple(os.fsdecode(line) for line in raw.splitlines() if line)
+
+
 def _find_special_entries(worktree_real: str) -> Tuple[str, ...]:
     """Return relative POSIX paths of non-regular, non-symlink, non-dir entries."""
     special: list[str] = []
@@ -376,7 +382,7 @@ def create_backup(
     if special_paths:
         check_res = _run_git(
             git_exe,
-            ['check-ignore', '-z', '--', *special_paths],
+            ['-c', 'core.quotePath=false', 'check-ignore', '--', *special_paths],
             active_runner,
             worktree=worktree_real,
         )
@@ -385,7 +391,7 @@ def create_backup(
         raw_ignored = check_res.stdout or b''
         if isinstance(raw_ignored, str):
             raw_ignored = raw_ignored.encode('utf-8')
-        ignored_special = set(_parse_nul_paths(raw_ignored))
+        ignored_special = set(_parse_line_paths(raw_ignored))
         special_paths = tuple(p for p in special_paths if p not in ignored_special)
 
     untracked_set = set(untracked_paths)

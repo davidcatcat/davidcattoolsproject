@@ -157,6 +157,17 @@ class BackupCreateTests(unittest.TestCase):
         self.assertEqual(caught.exception.reason, backup_scan.REASON_FIFO_OR_SOCKET)
         self.assertFalse(self.backup_dir.exists())
 
+    def test_ignored_fifo_is_excluded_and_not_refused(self) -> None:
+        (self.repo / '.gitignore').write_text('*.fifo\n', encoding='utf-8')
+        self._git(self.repo, 'add', '.gitignore')
+        self._git(self.repo, 'commit', '-m', 'Ignore fifos')
+
+        os.mkfifo(self.repo / 'ignored.fifo')
+        (self.repo / 'keep.txt').write_text('archived\n', encoding='utf-8')
+
+        result = backup_create.create_backup(self.repo, self.backup_dir)
+        self.assertEqual(result.archivable_files, ('keep.txt',))
+
     def test_ignored_files_are_not_archived_and_report_states_count_and_exclusion(self) -> None:
         (self.repo / '.gitignore').write_text('*.log\nbuild/\n', encoding='utf-8')
         self._git(self.repo, 'add', '.gitignore')
