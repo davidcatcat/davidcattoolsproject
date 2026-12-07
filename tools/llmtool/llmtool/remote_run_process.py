@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 import re
 import subprocess
 import time
@@ -17,6 +18,8 @@ REMOTE_RUN_INVALID = 'REMOTE_RUN_INVALID'
 REMOTE_CONNECTION_FAILED = 'REMOTE_CONNECTION_FAILED'
 REMOTE_CONNECTION_LOST = 'REMOTE_CONNECTION_LOST'
 REMOTE_OUTPUT_TOO_LARGE = 'REMOTE_OUTPUT_TOO_LARGE'
+REMOTE_HOST_UNSUPPORTED = 'REMOTE_HOST_UNSUPPORTED'
+REMOTE_SUBREAPER_FAILED = 'REMOTE_SUBREAPER_FAILED'
 
 FIXED_HOST_ENV_NAMES = (
     'PATH',
@@ -64,13 +67,23 @@ def _handle_term_signal(signum, _frame):
 
 
 def _enable_subreaper():
-    if not sys.platform.startswith('linux'):
-        return
     try:
         libc = ctypes.CDLL(None, use_errno=True)
-        libc.prctl(36, 1, 0, 0, 0)
+        prctl = libc.prctl
+        try:
+            prctl.argtypes = [
+                ctypes.c_int,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+            ]
+            prctl.restype = ctypes.c_int
+        except (AttributeError, TypeError):
+            pass
+        return prctl(36, 1, 0, 0, 0) == 0
     except Exception:
-        pass
+        return False
 
 
 def _reap_children():
@@ -110,14 +123,15 @@ def _read_process_table():
             state = fields[0]
             try:
                 ppid = int(fields[1])
+                pgid = int(fields[2])
             except ValueError:
                 continue
             start_token = fields[19]
-            entries.append((pid, ppid, state, start_token))
+            entries.append((pid, ppid, pgid, state, start_token))
         return entries
     try:
         res = subprocess.run(
-            ['ps', '-axo', 'pid=,ppid=,state=,lstart='],
+            ['ps', '-axo', 'pid=,ppid=,pgid=,state=,lstart='],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -128,27 +142,36 @@ def _read_process_table():
     except Exception:
         return entries
     for line in res.stdout.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) < 4:
+        parts = line.split(None, 4)
+        if len(parts) < 5:
             continue
         try:
             pid = int(parts[0])
             ppid = int(parts[1])
+            pgid = int(parts[2])
         except ValueError:
             continue
-        entries.append((pid, ppid, parts[2], parts[3].strip()))
+        entries.append((pid, ppid, pgid, parts[3], parts[4].strip()))
     return entries
 
 
-def _list_descendants(owner_pid):
+def _list_descendants(owner_pid, child_pgid=None):
     children_by_ppid = {}
-    for pid, ppid, state, start_token in _read_process_table():
+    pgid_matches = []
+    for pid, ppid, pgid, state, start_token in _read_process_table():
         if state.startswith('Z'):
             continue
         children_by_ppid.setdefault(ppid, []).append((pid, start_token))
+        if child_pgid is not None and pgid == child_pgid and pid != owner_pid:
+            pgid_matches.append((pid, start_token))
     descendants = []
     seen = {owner_pid}
     queue = [owner_pid]
+    for pid, start_token in pgid_matches:
+        if pid not in seen:
+            seen.add(pid)
+            descendants.append((pid, start_token))
+            queue.append(pid)
     while queue:
         current = queue.pop(0)
         for child_pid, start_token in children_by_ppid.get(current, ()):
@@ -180,7 +203,7 @@ def _kill_process_tree(proc, timeout):
     term_deadline = time.monotonic() + term_wait
     while True:
         _reap_children()
-        descendants = _list_descendants(owner_pid)
+        descendants = _list_descendants(owner_pid, proc.pid)
         if not descendants and proc.poll() is not None:
             return True
         _signal_descendants(descendants, signal.SIGTERM, known_tokens)
@@ -191,7 +214,7 @@ def _kill_process_tree(proc, timeout):
     kill_deadline = time.monotonic() + kill_wait
     while True:
         _reap_children()
-        descendants = _list_descendants(owner_pid)
+        descendants = _list_descendants(owner_pid, proc.pid)
         if not descendants and proc.poll() is not None:
             return True
         _signal_descendants(descendants, signal.SIGKILL, known_tokens)
@@ -200,7 +223,7 @@ def _kill_process_tree(proc, timeout):
         time.sleep(min(0.01, max(0.0, kill_deadline - time.monotonic())))
 
     _reap_children()
-    return proc.poll() is not None and not _list_descendants(owner_pid)
+    return proc.poll() is not None and not _list_descendants(owner_pid, proc.pid)
 
 
 def _main():
@@ -215,13 +238,19 @@ def _main():
     deadline = time.monotonic() + timeout
     _write_frame(b'LLMTOOL_RUN_V1:STARTED\n')
 
+    if not sys.platform.startswith('linux'):
+        _write_frame(b'R HOST_UNSUPPORTED\n')
+        return 0
+
     if os.geteuid() == 0 or os.getuid() == 0:
         msg = b'refusing to run as uid 0\n'[:max_stderr]
         _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
         _write_frame(b'X 126\n')
         return 0
 
-    _enable_subreaper()
+    if not _enable_subreaper():
+        _write_frame(b'R SUBREAPER_FAILED\n')
+        return 0
     for sig_name in ('SIGTERM', 'SIGHUP'):
         sig = getattr(signal, sig_name, None)
         if sig is not None:
@@ -356,6 +385,14 @@ def _validate_remote_path(path: Any, *, allow_slash_only: bool) -> str:
     return path
 
 
+def _validate_expected_executable(executable: Any) -> str:
+    if (type(executable) is not str or not executable or
+            not os.path.isabs(executable) or
+            any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in executable)):
+        raise RouteError(REMOTE_TARGET_INVALID)
+    return executable
+
+
 def _validate_port(port: Any) -> int | None:
     if port is None:
         return None
@@ -400,6 +437,11 @@ class _RemoteOutputTooLarge(RouteError):
         self.cleanup_confirmed = cleanup_confirmed
 
 
+class _RemoteHostRefusal(RouteError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code, facts={'cli_started': False})
+
+
 def _parse_framed_output(
     raw: bytes,
     *,
@@ -429,6 +471,10 @@ def _parse_framed_output(
             raise _RemoteOutputTooLarge(True)
         if header in (b'L stdout 0', b'L stderr 0'):
             raise _RemoteOutputTooLarge(False)
+        if header == b'R HOST_UNSUPPORTED':
+            raise _RemoteHostRefusal(REMOTE_HOST_UNSUPPORTED)
+        if header == b'R SUBREAPER_FAILED':
+            raise _RemoteHostRefusal(REMOTE_SUBREAPER_FAILED)
         if header.startswith(b'X '):
             if pos != total_len:
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
@@ -469,6 +515,7 @@ def build_remote_runner(
     user: str,
     remote_executable: str,
     remote_dir: str,
+    expected_executable: str,
     port: int | None = None,
     max_stdout_bytes: int = MAX_STDOUT_BYTES,
     max_stderr_bytes: int = MAX_STDERR_BYTES,
@@ -479,6 +526,7 @@ def build_remote_runner(
     valid_user = _validate_user(user)
     valid_executable = _validate_remote_path(remote_executable, allow_slash_only=False)
     valid_dir = _validate_remote_path(remote_dir, allow_slash_only=True)
+    valid_expected_executable = _validate_expected_executable(expected_executable)
     valid_port = _validate_port(port)
     valid_max_stdout = _validate_byte_bound(max_stdout_bytes)
     valid_max_stderr = _validate_byte_bound(max_stderr_bytes)
@@ -508,7 +556,9 @@ def build_remote_runner(
     ) -> tuple[int, bytes, bytes]:
         del cwd, env
         runner.last_cleanup_status = 'UNKNOWN'
-        if type(argv) not in (list, tuple) or not argv or any(type(item) is not str for item in argv):
+        if (type(argv) not in (list, tuple) or not argv or
+                any(type(item) is not str for item in argv) or
+                argv[0] != valid_expected_executable):
             raise RouteError(REMOTE_RUN_INVALID)
         valid_timeout = _validate_timeout(timeout)
         caller_deadline = time.monotonic() + valid_timeout
@@ -546,6 +596,9 @@ def build_remote_runner(
                 except _RemoteOutputTooLarge as rotl:
                     runner.last_cleanup_status = 'CONFIRMED' if rotl.cleanup_confirmed else 'UNKNOWN'
                     raise
+                except _RemoteHostRefusal:
+                    runner.last_cleanup_status = 'CONFIRMED'
+                    raise
                 except RouteError:
                     pass
                 if time.monotonic() >= caller_deadline:
@@ -572,6 +625,9 @@ def build_remote_runner(
             raise TimeoutError('remote runner timed out') from None
         except _RemoteOutputTooLarge as rotl:
             runner.last_cleanup_status = 'CONFIRMED' if rotl.cleanup_confirmed else 'UNKNOWN'
+            raise
+        except _RemoteHostRefusal:
+            runner.last_cleanup_status = 'CONFIRMED'
             raise
         runner.last_cleanup_status = 'CONFIRMED'
         return exit_code, stdout_bytes, stderr_bytes

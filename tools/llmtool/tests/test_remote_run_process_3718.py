@@ -18,6 +18,7 @@ from unittest import mock
 from llmtool import remote_run_process as rrp
 from llmtool.developer_routes import base as routes_base
 from llmtool.developer_routes.claude import ClaudeRoute
+from llmtool.developer_routes.write_boundary import SandboxExecBoundary
 
 
 def _make_standin_executable(directory: Path, name: str, body: str) -> Path:
@@ -27,9 +28,70 @@ def _make_standin_executable(directory: Path, name: str, body: str) -> Path:
     return path
 
 
+def _write_sitecustomize(
+    directory: Path,
+    *,
+    platform_value: str | None,
+    prctl_rc: int | None,
+) -> None:
+    lines = []
+    if platform_value is not None:
+        lines.extend([
+            'import sys',
+            f'sys.platform = {platform_value!r}',
+        ])
+    if prctl_rc is not None:
+        lines.extend([
+            'import ctypes',
+            '_orig_cdll = ctypes.CDLL',
+            'class _FakeLibc:',
+            '    def __init__(self, real):',
+            '        self._real = real',
+            '    def __getattr__(self, name):',
+            '        return getattr(self._real, name)',
+            '    def prctl(self, *_args):',
+            f'        return {prctl_rc!r}',
+            'def _patched_cdll(name, *args, **kwargs):',
+            '    if name is None:',
+            '        return _FakeLibc(_orig_cdll(name, *args, **kwargs))',
+            '    return _orig_cdll(name, *args, **kwargs)',
+            'ctypes.CDLL = _patched_cdll',
+        ])
+    (directory / 'sitecustomize.py').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def _prepare_standin_env(
+    base_env: dict[str, str] | None,
+    site_dir: Path,
+    *,
+    platform_standin: str | None = 'linux',
+    subreaper_rc: int | None = 0,
+) -> dict[str, str]:
+    env = dict(os.environ) if base_env is None else dict(base_env)
+    need_platform = platform_standin is not None and (
+        platform_standin != 'linux' or not sys.platform.startswith('linux')
+    )
+    need_prctl = subreaper_rc is not None and (
+        subreaper_rc != 0 or not sys.platform.startswith('linux')
+    )
+    if need_platform or need_prctl:
+        _write_sitecustomize(
+            site_dir,
+            platform_value=platform_standin if need_platform else None,
+            prctl_rc=subreaper_rc if need_prctl else None,
+        )
+        existing_pp = env.get('PYTHONPATH', '')
+        env['PYTHONPATH'] = (
+            f'{site_dir}{os.pathsep}{existing_pp}' if existing_pp else str(site_dir)
+        )
+    return env
+
+
 def _local_script_transport(*, env_override: dict[str, str] | None = None,
                             observed_calls: list[tuple[tuple[str, ...], str, int | float]] | None = None,
-                            setup_delay: float = 0.0):
+                            setup_delay: float = 0.0,
+                            platform_standin: str | None = 'linux',
+                            subreaper_rc: int | None = 0):
     def transport(argv, script, timeout):
         if observed_calls is not None:
             observed_calls.append((tuple(argv), script, timeout))
@@ -40,36 +102,42 @@ def _local_script_transport(*, env_override: dict[str, str] | None = None,
                 raise subprocess.TimeoutExpired(cmd=list(argv), timeout=timeout, output=b'')
         else:
             remaining = timeout
-        env = dict(os.environ) if env_override is None else dict(env_override)
-        proc = subprocess.Popen(
-            [sys.executable, '-'],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            shell=False,
-        )
-        try:
-            out, err = proc.communicate(input=script.encode('utf-8'), timeout=remaining)
-            return subprocess.CompletedProcess(
-                args=list(argv),
-                returncode=proc.returncode,
-                stdout=out,
-                stderr=err,
+        with tempfile.TemporaryDirectory() as site_tmp:
+            env = _prepare_standin_env(
+                env_override,
+                Path(site_tmp),
+                platform_standin=platform_standin,
+                subreaper_rc=subreaper_rc,
             )
-        except subprocess.TimeoutExpired as exc:
-            proc.terminate()
+            proc = subprocess.Popen(
+                [sys.executable, '-'],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                shell=False,
+            )
             try:
-                out, err = proc.communicate(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                out, err = proc.communicate()
-            raise subprocess.TimeoutExpired(
-                cmd=list(argv),
-                timeout=timeout,
-                output=out or exc.output,
-                stderr=err,
-            ) from None
+                out, err = proc.communicate(input=script.encode('utf-8'), timeout=remaining)
+                return subprocess.CompletedProcess(
+                    args=list(argv),
+                    returncode=proc.returncode,
+                    stdout=out,
+                    stderr=err,
+                )
+            except subprocess.TimeoutExpired as exc:
+                proc.terminate()
+                try:
+                    out, err = proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    out, err = proc.communicate()
+                raise subprocess.TimeoutExpired(
+                    cmd=list(argv),
+                    timeout=timeout,
+                    output=out or exc.output,
+                    stderr=err,
+                ) from None
 
     return transport
 
@@ -100,10 +168,12 @@ class RemoteRunProcessTests(unittest.TestCase):
                 'modelUsage': {model_id: {'outputTokens': 4}},
             }
             payload_line = json.dumps(result_obj, separators=(',', ':')).encode('utf-8') + b'\n'
+            args_file = tmp_path / 'received_args.json'
             standin = _make_standin_executable(
                 tmp_path,
                 'fake_claude.py',
-                'import sys\n'
+                'import json, sys\n'
+                f'open({str(args_file)!r}, "w", encoding="utf-8").write(json.dumps(sys.argv[1:]))\n'
                 f'sys.stdout.buffer.write({payload_line!r})\n'
                 'sys.stdout.buffer.flush()\n'
                 'sys.stderr.buffer.write(b"diag-line\\n")\n'
@@ -114,6 +184,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='worker',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
+                expected_executable='/local/bin/claude',
                 transport=_local_script_transport(),
             )
 
@@ -121,6 +192,7 @@ class RemoteRunProcessTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(out, payload_line)
             self.assertEqual(err, b'diag-line\n')
+            self.assertEqual(json.loads(args_file.read_text(encoding='utf-8')), ['-p', '--', 'hello'])
 
             local_repo = tmp_path / 'local_d6'
             local_repo.mkdir()
@@ -155,6 +227,10 @@ class RemoteRunProcessTests(unittest.TestCase):
             self.assertEqual(result.summary, 'remote ok')
             self.assertEqual(result.session_id, session_id)
             self.assertEqual(result.model, model_id)
+            self.assertEqual(
+                json.loads(args_file.read_text(encoding='utf-8')),
+                route.build_argv('/local/bin/claude', request)[1:],
+            )
 
     def test_arguments_and_tricky_prompt_reach_remote_process_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -173,6 +249,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
                 transport=_local_script_transport(observed_calls=calls),
             )
             tricky_prompt = (
@@ -208,15 +285,16 @@ class RemoteRunProcessTests(unittest.TestCase):
                 'LANG': 'C.UTF-8',
                 'UNALLOWLISTED_HOST_VAR': 'should_not_pass',
             }
+            local_cwd = '/local/mac/d6/worktree'
+            local_exe = '/local/mac/bin/claude'
             runner = rrp.build_remote_runner(
                 host='host.example',
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
+                expected_executable=local_exe,
                 transport=_local_script_transport(env_override=host_env, observed_calls=calls),
             )
-            local_cwd = '/local/mac/d6/worktree'
-            local_exe = '/local/mac/bin/claude'
             mac_env = {
                 'HOME': '/local/mac/home',
                 'CLAUDE_CONFIG_DIR': '/local/mac/claude-cfg',
@@ -252,6 +330,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
                 transport=_local_script_transport(),
             )
             code, out, err = runner(['/local/claude'], '/local/d6', {}, 10)
@@ -268,6 +347,7 @@ class RemoteRunProcessTests(unittest.TestCase):
             user='runner',
             remote_executable='/usr/bin/claude',
             remote_dir='/srv/work',
+            expected_executable='/local/claude',
             transport=failing_transport,
         )
         with self.assertRaises(routes_base.RouteError) as ctx:
@@ -288,6 +368,7 @@ class RemoteRunProcessTests(unittest.TestCase):
             user='runner',
             remote_executable='/usr/bin/claude',
             remote_dir='/srv/work',
+            expected_executable='/local/claude',
             transport=lost_transport,
         )
         with self.assertRaises(routes_base.RouteError) as ctx:
@@ -310,6 +391,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
                 max_stdout_bytes=64,
                 transport=_local_script_transport(),
             )
@@ -344,6 +426,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
                 transport=_local_script_transport(observed_calls=calls),
             )
             caller_timeout = 0.4
@@ -379,6 +462,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
                 transport=_local_script_transport(setup_delay=0.3),
             )
             with self.assertRaises(TimeoutError):
@@ -401,6 +485,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
                 transport=_local_script_transport(
                     env_override={'PATH': '/usr/bin', 'LC_CTYPE': 'C.UTF-8'},
                     observed_calls=calls,
@@ -447,6 +532,7 @@ class RemoteRunProcessTests(unittest.TestCase):
             user='runner',
             remote_executable='/usr/bin/claude',
             remote_dir='/srv/work',
+            expected_executable='/local/claude',
             transport=timeout_unconfirmed,
         )
         with self.assertRaises(TimeoutError):
@@ -466,6 +552,7 @@ class RemoteRunProcessTests(unittest.TestCase):
             user='runner',
             remote_executable='/usr/bin/claude',
             remote_dir='/srv/work',
+            expected_executable='/local/claude',
             transport=limit_unconfirmed,
         )
         with self.assertRaises(routes_base.RouteError) as ctx:
@@ -498,30 +585,34 @@ class RemoteRunProcessTests(unittest.TestCase):
             def fake_ssh_run(argv, *, input, stdout, stderr, timeout, shell, check):
                 del stdout, stderr, shell, check
                 observed_runs.append((list(argv), timeout))
-                proc = subprocess.Popen(
-                    [sys.executable, '-'],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    shell=False,
-                )
-                try:
-                    out, err = proc.communicate(input=input, timeout=timeout)
-                    return subprocess.CompletedProcess(args=list(argv), returncode=proc.returncode, stdout=out, stderr=err)
-                except subprocess.TimeoutExpired:
-                    proc.terminate()
+                with tempfile.TemporaryDirectory() as site_tmp:
+                    env = _prepare_standin_env(None, Path(site_tmp))
+                    proc = subprocess.Popen(
+                        [sys.executable, '-'],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=env,
+                        shell=False,
+                    )
                     try:
-                        out, err = proc.communicate(timeout=2.0)
+                        out, err = proc.communicate(input=input, timeout=timeout)
+                        return subprocess.CompletedProcess(args=list(argv), returncode=proc.returncode, stdout=out, stderr=err)
                     except subprocess.TimeoutExpired:
-                        proc.kill()
-                        out, err = proc.communicate()
-                    raise subprocess.TimeoutExpired(cmd=list(argv), timeout=timeout, output=out, stderr=err) from None
+                        proc.terminate()
+                        try:
+                            out, err = proc.communicate(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            out, err = proc.communicate()
+                        raise subprocess.TimeoutExpired(cmd=list(argv), timeout=timeout, output=out, stderr=err) from None
 
             runner = rrp.build_remote_runner(
                 host='host.example',
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
             )
             caller_timeout = 0.4
             with mock.patch.object(rrp.subprocess, 'run', side_effect=fake_ssh_run):
@@ -570,6 +661,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
                 transport=_local_script_transport(),
             )
             code, out, err = runner(['/local/claude'], '/local/d6', {}, 0.5)
@@ -605,30 +697,34 @@ class RemoteRunProcessTests(unittest.TestCase):
                 host_proc_holder = []
 
                 def dropping_transport(argv, script, timeout):
-                    proc = subprocess.Popen(
-                        [sys.executable, '-'],
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        shell=False,
-                    )
-                    host_proc_holder.append(proc)
-                    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-                    proc.stdin.write(script.encode('utf-8'))
-                    proc.stdin.close()
-                    header = proc.stdout.readline()
-                    deadline = time.monotonic() + 2.0
-                    while (not pid_file.exists() or pid_file.stat().st_size == 0) and time.monotonic() < deadline:
-                        time.sleep(0.02)
-                    proc.stdout.close()
-                    proc.stderr.close()
-                    raise subprocess.TimeoutExpired(cmd=list(argv), timeout=timeout, output=header)
+                    with tempfile.TemporaryDirectory() as site_tmp:
+                        env = _prepare_standin_env(None, Path(site_tmp))
+                        proc = subprocess.Popen(
+                            [sys.executable, '-'],
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            env=env,
+                            shell=False,
+                        )
+                        host_proc_holder.append(proc)
+                        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+                        proc.stdin.write(script.encode('utf-8'))
+                        proc.stdin.close()
+                        header = proc.stdout.readline()
+                        deadline = time.monotonic() + 2.0
+                        while (not pid_file.exists() or pid_file.stat().st_size == 0) and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        proc.stdout.close()
+                        proc.stderr.close()
+                        raise subprocess.TimeoutExpired(cmd=list(argv), timeout=timeout, output=header)
 
                 runner = rrp.build_remote_runner(
                     host='host.example',
                     user='runner',
                     remote_executable=str(standin),
                     remote_dir=str(remote_dir),
+                    expected_executable='/local/claude',
                     transport=dropping_transport,
                 )
                 try:
@@ -669,6 +765,7 @@ class RemoteRunProcessTests(unittest.TestCase):
             user='runner',
             remote_executable='/usr/bin/claude',
             remote_dir='/srv/work',
+            expected_executable='/local/claude',
             transport=timeout_after_start,
         )
         with self.assertRaises(routes_base.RouteError) as ctx:
@@ -685,6 +782,7 @@ class RemoteRunProcessTests(unittest.TestCase):
             user='runner',
             remote_executable='/usr/bin/claude',
             remote_dir='/srv/work',
+            expected_executable='/local/claude',
             transport=timeout_before_start,
         )
         with self.assertRaises(routes_base.RouteError) as ctx:
@@ -702,22 +800,25 @@ class RemoteRunProcessTests(unittest.TestCase):
             raise AssertionError('transport should not be called')
 
         bad_cases = [
-            {'host': 'bad host', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
-            {'host': '-oProxyCommand=x', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
-            {'host': 'host;id', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
-            {'host': 'host\nname', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
-            {'host': 'a..b', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
-            {'host': 'host.ok', 'user': 'bad user', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
-            {'host': 'host.ok', 'user': 'u$1', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
-            {'host': 'host.ok', 'user': 'root', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
-            {'host': 'host.ok', 'user': 'ROOT', 'remote_executable': '/bin/c', 'remote_dir': '/work'},
-            {'host': 'host.ok', 'user': 'u', 'remote_executable': 'bin/c', 'remote_dir': '/work'},
-            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/../c', 'remote_dir': '/work'},
-            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c;id', 'remote_dir': '/work'},
-            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': 'work/dir'},
-            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work/../x'},
-            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work dir'},
-            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work\x00'},
+            {'host': 'bad host', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work', 'expected_executable': '/local/c'},
+            {'host': '-oProxyCommand=x', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work', 'expected_executable': '/local/c'},
+            {'host': 'host;id', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work', 'expected_executable': '/local/c'},
+            {'host': 'host\nname', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work', 'expected_executable': '/local/c'},
+            {'host': 'a..b', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work', 'expected_executable': '/local/c'},
+            {'host': 'host.ok', 'user': 'bad user', 'remote_executable': '/bin/c', 'remote_dir': '/work', 'expected_executable': '/local/c'},
+            {'host': 'host.ok', 'user': 'u$1', 'remote_executable': '/bin/c', 'remote_dir': '/work', 'expected_executable': '/local/c'},
+            {'host': 'host.ok', 'user': 'root', 'remote_executable': '/bin/c', 'remote_dir': '/work', 'expected_executable': '/local/c'},
+            {'host': 'host.ok', 'user': 'ROOT', 'remote_executable': '/bin/c', 'remote_dir': '/work', 'expected_executable': '/local/c'},
+            {'host': 'host.ok', 'user': 'u', 'remote_executable': 'bin/c', 'remote_dir': '/work', 'expected_executable': '/local/c'},
+            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/../c', 'remote_dir': '/work', 'expected_executable': '/local/c'},
+            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c;id', 'remote_dir': '/work', 'expected_executable': '/local/c'},
+            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': 'work/dir', 'expected_executable': '/local/c'},
+            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work/../x', 'expected_executable': '/local/c'},
+            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work dir', 'expected_executable': '/local/c'},
+            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work\x00', 'expected_executable': '/local/c'},
+            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work', 'expected_executable': 'local/c'},
+            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work', 'expected_executable': ''},
+            {'host': 'host.ok', 'user': 'u', 'remote_executable': '/bin/c', 'remote_dir': '/work', 'expected_executable': '/local/c\x00'},
         ]
         for kwargs in bad_cases:
             with self.subTest(kwargs=kwargs):
@@ -739,6 +840,189 @@ class RemoteRunProcessTests(unittest.TestCase):
                 continue
             text = py_file.read_text(encoding='utf-8')
             self.assertNotIn('remote_run_process', text, f'unexpected import in {py_file}')
+
+    def test_refuses_wrapped_boundary_probe_and_unrelated_executable_with_zero_transport_calls(self):
+        transport_calls = 0
+
+        def never_transport(_argv, _script, _timeout):
+            nonlocal transport_calls
+            transport_calls += 1
+            raise AssertionError('transport should not be called')
+
+        runner = rrp.build_remote_runner(
+            host='host.example',
+            user='runner',
+            remote_executable='/usr/bin/claude',
+            remote_dir='/srv/work',
+            expected_executable='/local/claude',
+            transport=never_transport,
+        )
+        bad_argvs = [
+            ['/usr/bin/sandbox-exec', '-p', '(version 1)', '/local/claude', '-p', '--', 'hi'],
+            ['/usr/bin/sandbox-exec', '-p', '(version 1)', '/usr/bin/python3', '-c', 'print(1)'],
+            ['/bin/sh', '-c', 'echo hi'],
+            ['/other/bin/claude', '-p', '--', 'hi'],
+            [],
+        ]
+        for bad_argv in bad_argvs:
+            with self.subTest(bad_argv=bad_argv):
+                with self.assertRaises(routes_base.RouteError) as ctx:
+                    runner(bad_argv, '/local/d6', {}, 10)
+                self.assertEqual(ctx.exception.code, rrp.REMOTE_RUN_INVALID)
+        self.assertEqual(transport_calls, 0)
+
+    def test_run_route_with_real_local_write_boundary_refused_before_transport(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            local_repo = tmp_path / 'local_d6'
+            local_repo.mkdir()
+            (local_repo / '.git').mkdir()
+            (local_repo / 'target.txt').write_text('before', encoding='utf-8')
+            transport_calls = 0
+
+            def never_transport(_argv, _script, _timeout):
+                nonlocal transport_calls
+                transport_calls += 1
+                raise AssertionError('transport should not be called')
+
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable='/usr/bin/claude',
+                remote_dir='/srv/work',
+                expected_executable='/local/bin/claude',
+                transport=never_transport,
+            )
+            route = ClaudeRoute({'executable': '/local/bin/claude'})
+            request = {
+                'root': str(local_repo),
+                'model': 'claude-test-model',
+                'effort': 'medium',
+                'expected_branch': 'task/test',
+                'expected_head': 'a' * 40,
+                'read_paths': ('target.txt',),
+                'write_paths': ('target.txt',),
+                'executable': '/local/bin/claude',
+                'prompt': 'hello',
+                'timeout': 15,
+            }
+            boundary = SandboxExecBoundary(executable=sys.executable, tmpdir=tmp)
+            git_snap = mock.Mock(branch='task/test', head='a' * 40, clean=True)
+            tree_snap = {'files': {'target.txt': (0o644, 'h1')}, 'git_state': {'head': 'a' * 40}}
+            with mock.patch.object(routes_base.task_completion, 'collect_git_snapshot', return_value=git_snap), \
+                 mock.patch.object(routes_base, '_git_status_paths', return_value=()), \
+                 mock.patch('subprocess.check_output', return_value=str(local_repo / '.git').encode()):
+                with self.assertRaises(routes_base.RouteError) as ctx:
+                    routes_base.run_route(
+                        route,
+                        request,
+                        gate=lambda: True,
+                        runner=runner,
+                        boundary=boundary,
+                        snapshot=lambda _root: tree_snap,
+                    )
+                self.assertEqual(ctx.exception.code, 'BLOCKED_WRITE_ISOLATION')
+                self.assertEqual(ctx.exception.blocked_reason, 'BOUNDARY_PREPARATION_FAILED')
+                self.assertEqual(transport_calls, 0)
+
+                def ok_verify(_root, _write_paths, _state_dirs=(), *, runner=None):
+                    del runner
+                    assert boundary._prepared is not None
+                    return {'verified': True, 'policy_sha256': boundary._prepared[6]}
+
+                with mock.patch.object(boundary, 'verify', side_effect=ok_verify):
+                    with self.assertRaises(routes_base.RouteError) as ctx2:
+                        routes_base.run_route(
+                            route,
+                            request,
+                            gate=lambda: True,
+                            runner=runner,
+                            boundary=boundary,
+                            snapshot=lambda _root: tree_snap,
+                        )
+                    self.assertEqual(ctx2.exception.code, rrp.REMOTE_RUN_INVALID)
+                    self.assertEqual(transport_calls, 0)
+
+    def test_non_linux_platform_refused_before_cli_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            marker = tmp_path / 'cli_started'
+            standin = _make_standin_executable(
+                tmp_path,
+                'should_not_run.py',
+                f'open({str(marker)!r}, "w", encoding="utf-8").write("started")\n',
+            )
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
+                transport=_local_script_transport(platform_standin='darwin'),
+            )
+            with self.assertRaises(routes_base.RouteError) as ctx:
+                runner(['/local/claude'], '/local/d6', {}, 10)
+            self.assertEqual(ctx.exception.code, rrp.REMOTE_HOST_UNSUPPORTED)
+            self.assertFalse(marker.exists())
+
+    def test_failed_subreaper_activation_refused_before_cli_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            marker = tmp_path / 'cli_started'
+            standin = _make_standin_executable(
+                tmp_path,
+                'should_not_run.py',
+                f'open({str(marker)!r}, "w", encoding="utf-8").write("started")\n',
+            )
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
+                transport=_local_script_transport(platform_standin='linux', subreaper_rc=-1),
+            )
+            with self.assertRaises(routes_base.RouteError) as ctx:
+                runner(['/local/claude'], '/local/d6', {}, 10)
+            self.assertEqual(ctx.exception.code, rrp.REMOTE_SUBREAPER_FAILED)
+            self.assertFalse(marker.exists())
+
+    def test_timeout_kills_orphaned_grandchild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            pid_file = tmp_path / 'orphan_pids.json'
+            standin = _make_standin_executable(
+                tmp_path,
+                'orphan_grandchild.py',
+                'import json, os, subprocess, sys, time\n'
+                'grandchild = subprocess.Popen(\n'
+                '    [sys.executable, "-c", "import time; time.sleep(30)"],\n'
+                '    stdin=subprocess.DEVNULL,\n'
+                ')\n'
+                f'open({str(pid_file)!r}, "w", encoding="utf-8").write(json.dumps([os.getpid(), grandchild.pid]))\n'
+                'sys.exit(0)\n',
+            )
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
+                transport=_local_script_transport(),
+            )
+            with self.assertRaises(TimeoutError):
+                runner(['/local/claude'], '/local/d6', {}, 0.4)
+            time.sleep(0.05)
+            pids = json.loads(pid_file.read_text(encoding='utf-8'))
+            for pid in pids:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
 
 
 if __name__ == '__main__':
