@@ -137,10 +137,10 @@ class ShapeAndCatalogTests(unittest.TestCase):
     def test_fixed_documented_order_of_the_reason_catalog(self):
         self.assertEqual(
             list(MISSING_FACT_REASONS),
-            ['FACT_MISSING_' + name for name in FACT_NAMES])
+            ['FACT_MISSING_' + name.upper() for name in FACT_NAMES])
         self.assertEqual(
             list(WRONG_TYPE_REASONS),
-            ['FACT_WRONG_TYPE_' + name for name in FACT_NAMES])
+            ['FACT_WRONG_TYPE_' + name.upper() for name in FACT_NAMES])
         self.assertEqual(
             list(ALL_REASONS),
             list(MISSING_FACT_REASONS) + list(WRONG_TYPE_REASONS)
@@ -165,6 +165,7 @@ class ValueReasonTests(unittest.TestCase):
             with self.subTest(condition=label):
                 facts = clean_facts()
                 if label == 'lease_state':
+                    facts['lease_state'] = value
                     facts['lease_holder_is_self'] = False
                 elif label == 'process_holder_result_unknown':
                     facts['process_holder_result'] = UNKNOWN
@@ -248,7 +249,7 @@ class MissingAndWrongTypeTests(unittest.TestCase):
                 del facts[name]
                 result = evaluate_retire_plan(facts)
                 self.assertEqual(
-                    result.refusal_reasons, ['FACT_MISSING_' + name])
+                    result.refusal_reasons, ['FACT_MISSING_' + name.upper()])
                 self.assertFalse(result.may_proceed)
 
     def test_empty_mapping_refuses_every_missing_fact_in_order(self):
@@ -271,14 +272,15 @@ class MissingAndWrongTypeTests(unittest.TestCase):
             with self.subTest(fact=name):
                 result = evaluate_retire_plan(one_wrong_type(name, value))
                 self.assertEqual(
-                    result.refusal_reasons, ['FACT_WRONG_TYPE_' + name])
+                    result.refusal_reasons,
+                    ['FACT_WRONG_TYPE_' + name.upper()])
                 self.assertFalse(result.may_proceed)
         for value in (3, [1], {}):
             with self.subTest(fact='process_holder_result', value=repr(value)):
                 result = evaluate_retire_plan(
                     one_wrong_type('process_holder_result', value))
                 self.assertEqual(result.refusal_reasons,
-                                 ['FACT_WRONG_TYPE_process_holder_result'])
+                                 ['FACT_WRONG_TYPE_PROCESS_HOLDER_RESULT'])
                 self.assertFalse(result.may_proceed)
 
     def test_wrong_type_is_never_a_pass_and_never_a_value_reason(self):
@@ -287,15 +289,15 @@ class MissingAndWrongTypeTests(unittest.TestCase):
         self.assertEqual(
             evaluate_retire_plan(
                 one_wrong_type('identity_match', 0)).refusal_reasons,
-            ['FACT_WRONG_TYPE_identity_match'])
+            ['FACT_WRONG_TYPE_IDENTITY_MATCH'])
         self.assertEqual(
             evaluate_retire_plan(
                 one_wrong_type('lease_state', 'expired')).refusal_reasons,
-            ['FACT_WRONG_TYPE_lease_state'])
+            ['FACT_WRONG_TYPE_LEASE_STATE'])
         self.assertEqual(
             evaluate_retire_plan(
                 one_wrong_type('worktree_clean', '')).refusal_reasons,
-            ['FACT_WRONG_TYPE_worktree_clean'])
+            ['FACT_WRONG_TYPE_WORKTREE_CLEAN'])
 
     def test_missing_and_wrong_type_together_in_documented_order(self):
         facts = clean_facts()
@@ -304,9 +306,9 @@ class MissingAndWrongTypeTests(unittest.TestCase):
         facts['commits_integrated'] = 'maybe'
         self.assertEqual(
             evaluate_retire_plan(facts).refusal_reasons,
-            ['FACT_MISSING_identity_match',
-             'FACT_WRONG_TYPE_worktree_clean',
-             'FACT_WRONG_TYPE_commits_integrated'])
+            ['FACT_MISSING_IDENTITY_MATCH',
+             'FACT_WRONG_TYPE_WORKTREE_CLEAN',
+             'FACT_WRONG_TYPE_COMMITS_INTEGRATED'])
 
     def test_non_mapping_facts_raises_type_error(self):
         for bad in (None, [], 'facts', 7):
@@ -373,38 +375,43 @@ class DigestTests(unittest.TestCase):
 class PurityTests(unittest.TestCase):
     """No processes, no file access, no environment, no writes anywhere."""
 
-    @staticmethod
-    def _boom(*args, **kwargs):
-        raise AssertionError(
-            'evaluator attempted I/O, process or environment access: '
-            + repr(args))
-
     def _blocked_io(self):
-        import subprocess
+        def boom(*args, **kwargs):
+            raise AssertionError(
+                'evaluator attempted I/O, process or environment access: '
+                + repr(args))
+
+        env = mock.MagicMock(name='os.environ')
+        env.get.side_effect = boom
+        env.__getitem__.side_effect = boom
+        env.__contains__.side_effect = boom
+
         return (
-            mock.patch.multiple(
-                subprocess,
-                Popen=_boom, run=_boom, call=_boom,
-                check_call=_boom, check_output=_boom,
-                getoutput=_boom, getstatusoutput=_boom),
-            mock.patch('os.system', side_effect=_boom),
-            mock.patch('os.open', side_effect=_boom),
-            mock.patch('os.mkdir', side_effect=_boom),
-            mock.patch('os.makedirs', side_effect=_boom),
-            mock.patch('os.remove', side_effect=_boom),
-            mock.patch('os.unlink', side_effect=_boom),
-            mock.patch('os.rename', side_effect=_boom),
-            mock.patch('os.rmdir', side_effect=_boom),
-            mock.patch('builtins.open', side_effect=_boom),
-            mock.patch('os.getenv', side_effect=_boom),
-            mock.patch('os.environ.get', side_effect=_boom),
+            mock.patch('subprocess.Popen', side_effect=boom),
+            mock.patch('subprocess.run', side_effect=boom),
+            mock.patch('subprocess.call', side_effect=boom),
+            mock.patch('subprocess.check_call', side_effect=boom),
+            mock.patch('subprocess.check_output', side_effect=boom),
+            mock.patch('subprocess.getoutput', side_effect=boom),
+            mock.patch('subprocess.getstatusoutput', side_effect=boom),
+            mock.patch('os.system', side_effect=boom),
+            mock.patch('os.open', side_effect=boom),
+            mock.patch('os.mkdir', side_effect=boom),
+            mock.patch('os.makedirs', side_effect=boom),
+            mock.patch('os.remove', side_effect=boom),
+            mock.patch('os.unlink', side_effect=boom),
+            mock.patch('os.rename', side_effect=boom),
+            mock.patch('os.rmdir', side_effect=boom),
+            mock.patch('builtins.open', side_effect=boom),
+            mock.patch('os.getenv', side_effect=boom),
+            mock.patch('os.environ', env),
         )
 
     def test_refusal_evaluation_touches_no_process_file_or_env(self):
-        contexts = self._blocked_io()
-        with contexts[0], contexts[1], contexts[2], contexts[3], contexts[4], \
-                contexts[5], contexts[6], contexts[7], contexts[8], \
-                contexts[9], contexts[10], contexts[11], contexts[12]:
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for ctx in self._blocked_io():
+                stack.enter_context(ctx)
             self.assertEqual(
                 evaluate_retire_plan(clean_facts()).refusal_reasons, [])
             self.assertEqual(

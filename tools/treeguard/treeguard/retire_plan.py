@@ -36,11 +36,13 @@ Refusal reasons
 ---------------
 Missing facts first, in the fact order above:
 
-* ``FACT_MISSING_<FACT>`` -- one per missing fact
+* ``FACT_MISSING_<FACT_NAME>`` -- one per missing fact, where
+  ``<FACT_NAME>`` is the upper-case fact name
 
 Wrong-type facts next, in the fact order above:
 
-* ``FACT_WRONG_TYPE_<FACT>`` -- one per fact with the wrong type
+* ``FACT_WRONG_TYPE_<FACT_NAME>`` -- one per fact with the wrong type,
+  where ``<FACT_NAME>`` is the upper-case fact name
 
 Value-based reasons then, in this fixed documented order:
 
@@ -86,29 +88,14 @@ FACT_NAMES = (
 )
 
 #: Refusal reasons for missing facts, one per fact, in the fact order above.
-MISSING_FACT_REASONS = (
-    'FACT_MISSING_identity_match',
-    'FACT_MISSING_head_matches_record',
-    'FACT_MISSING_lease_state',
-    'FACT_MISSING_lease_holder_is_self',
-    'FACT_MISSING_worktree_clean',
-    'FACT_MISSING_commits_published',
-    'FACT_MISSING_commits_integrated',
-    'FACT_MISSING_process_holder_result',
-)
+#: Each reason is fully upper-case (the fact name is upper-cased).
+MISSING_FACT_REASONS = tuple(
+    'FACT_MISSING_' + name.upper() for name in FACT_NAMES)
 
 #: Refusal reasons for wrong-type facts, one per fact, in the fact order
-#: above.
-WRONG_TYPE_REASONS = (
-    'FACT_WRONG_TYPE_identity_match',
-    'FACT_WRONG_TYPE_head_matches_record',
-    'FACT_WRONG_TYPE_lease_state',
-    'FACT_WRONG_TYPE_lease_holder_is_self',
-    'FACT_WRONG_TYPE_worktree_clean',
-    'FACT_WRONG_TYPE_commits_published',
-    'FACT_WRONG_TYPE_commits_integrated',
-    'FACT_WRONG_TYPE_process_holder_result',
-)
+#: above.  Each reason is fully upper-case (the fact name is upper-cased).
+WRONG_TYPE_REASONS = tuple(
+    'FACT_WRONG_TYPE_' + name.upper() for name in FACT_NAMES)
 
 #: Stable upper-case value-based refusal reasons (fixed documented order).
 VALUE_REASONS = (
@@ -193,7 +180,7 @@ def evaluate_retire_plan(facts):
     reasons = []
 
     missing = [name for name in FACT_NAMES if name not in facts]
-    reasons.extend('FACT_MISSING_' + name for name in missing)
+    reasons.extend('FACT_MISSING_' + name.upper() for name in missing)
 
     typed = [name for name in FACT_NAMES if name not in missing]
     for name in typed:
@@ -209,7 +196,7 @@ def evaluate_retire_plan(facts):
         else:
             ok = isinstance(value, bool)
         if not ok:
-            reasons.append('FACT_WRONG_TYPE_' + name)
+            reasons.append('FACT_WRONG_TYPE_' + name.upper())
 
     # Value-based reasons are only judged when every fact is present and of
     # the right type; otherwise the fact-level refusals above stand alone.
