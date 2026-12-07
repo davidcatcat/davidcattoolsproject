@@ -713,11 +713,12 @@ class ReviewKindTests(unittest.TestCase):
             self.assertEqual(caught.exception.review_dispatch_code,
                              'REVIEW_KIND_UNSUPPORTED')
 
-    def test_record_review_result_refuses_non_formal_kind_before_any_read_or_write(self):
-        # #2199 PR 1 (security v91 F1, CWE-841): record_review_result has no
-        # security writer path. Even with a hand-built COMPLETED security PASS
-        # claim present, every kind but 'formal' is refused with one stable
-        # code before the store or GitHub is read and before any event.
+    def test_record_review_result_refuses_unsupported_kind_before_any_read_or_write(self):
+        # #3628: record_review_result accepts only 'formal', 'security', or None
+        # (which selects from the version). Even with a hand-built COMPLETED
+        # security PASS claim present, any other explicit kind is refused with
+        # one stable code before the store or GitHub is read and before any
+        # event.
         security_claim = {
             'executor_task': EXECUTOR, 'pr': PR, 'head_sha': HEAD, 'version': 91,
             'state': 'COMPLETED', 'reviewer_task': 'reviewer-sec',
@@ -754,7 +755,7 @@ class ReviewKindTests(unittest.TestCase):
                 calls.append('github_get')
                 return []
 
-            for kind in ('invalid', '', 'FORMAL', None, 1):
+            for kind in ('invalid', '', 'FORMAL', 'SECURITY', 1):
                 with self.subTest(kind=kind):
                     calls.clear()
                     with self.assertRaises(LLMToolError) as caught:

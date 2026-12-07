@@ -518,10 +518,11 @@ class ReviewDispatchTests(unittest.TestCase):
         self.assertIn('use version 92.', str(caught.exception))
         self.assertEqual(self.store.data['review_dispatch_claim'], before)
 
-    def test_non_formal_dispatch_is_refused_before_any_read_preflight_claim_d6_or_session(self):
-        # #2199 PR 1 (security v91 F1, CWE-841): dispatch_review has no
-        # security writer path. Every kind but 'formal' is refused with one
-        # stable code before the store is read and before any side effect.
+    def test_unsupported_kind_dispatch_is_refused_before_any_read_preflight_claim_d6_or_session(self):
+        # #3628: dispatch_review accepts only 'formal', 'security', or None
+        # (which selects from the version). Any other explicit kind is refused
+        # with one stable code before the store is read and before any side
+        # effect.
         self.store.data.update({
             'developer': {'provider_profile': 'claude'},
             'run_id': 'c' * 32,
@@ -542,7 +543,7 @@ class ReviewDispatchTests(unittest.TestCase):
         def record(name):
             return lambda *args, **kwargs: calls.append(name)
 
-        for kind in ('invalid_kind', '', 'FORMAL', None, 1):
+        for kind in ('invalid_kind', '', 'FORMAL', 'SECURITY', 1):
             with self.subTest(kind=kind):
                 calls.clear()
                 with patch.object(review_dispatch, '_preflight',
