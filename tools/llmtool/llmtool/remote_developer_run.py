@@ -36,7 +36,7 @@ _HOST_CHECK_TIMEOUT_SECONDS = 30
 _HOST_CHECK_ANSWER_LIMIT = 4096
 _RUN_DIR_NAME_RE = re.compile(r'/llmtool-run-dir\.([0-9a-f]{32})/files\Z')
 
-_HOST_HOLD_CHECK_SCRIPT = r'''import json, os, stat, sys
+_HOST_HOLD_CHECK_SCRIPT = r'''import json, os, stat, sys, tempfile
 
 def _valid_boot_id(value):
     return (
@@ -53,48 +53,97 @@ def _read_boot_id():
         return None
     return value if _valid_boot_id(value) else None
 
+def _read_json_file(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None, 'LAUNCH_RECORD_UNREADABLE'
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 4096:
+            return None, 'LAUNCH_RECORD_INVALID'
+        raw = os.read(fd, 4097)
+    except OSError:
+        return None, 'LAUNCH_RECORD_UNREADABLE'
+    finally:
+        os.close(fd)
+    if len(raw) > 4096:
+        return None, 'LAUNCH_RECORD_INVALID'
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        return None, 'LAUNCH_RECORD_INVALID'
+    if type(data) is not dict:
+        return None, 'LAUNCH_RECORD_INVALID'
+    return data, None
+
+def _has_confirmed_termination(record_path, recorded_boot_id):
+    term_data, err = _read_json_file(record_path + '.terminated')
+    if err is not None or term_data is None:
+        return False
+    return (
+        set(term_data) == {'terminated', 'boot_id'} and
+        term_data.get('terminated') is True and
+        term_data.get('boot_id') == recorded_boot_id
+    )
+
+def _exclusive_create_cancel(record_path):
+    parent = os.path.dirname(record_path) or '/'
+    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix='.llmtool-cancel-')
+    try:
+        try:
+            handle = os.fdopen(fd, 'w', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            json.dump({'decision': 'cancel'}, handle, separators=(',', ':'), sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        try:
+            os.link(tmp_path, record_path)
+            return True
+        except FileExistsError:
+            return False
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
 def main():
     if hasattr(os, 'geteuid') and os.geteuid() == 0:
         return {'ok': False, 'code': 'ROOT_REFUSED'}
     if len(sys.argv) != 2 or not sys.argv[1]:
         return {'ok': False, 'code': 'ARGUMENT_INVALID'}
     record_path = sys.argv[1]
-    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
     try:
-        fd = os.open(record_path, flags)
-    except FileNotFoundError:
-        return {'ok': True, 'state': 'RECORD_ABSENT'}
+        created_cancel = _exclusive_create_cancel(record_path)
     except OSError:
-        return {'ok': False, 'code': 'LAUNCH_RECORD_UNREADABLE'}
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 4096:
-            return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
-        raw = os.read(fd, 4097)
-    except OSError:
-        return {'ok': False, 'code': 'LAUNCH_RECORD_UNREADABLE'}
-    finally:
-        os.close(fd)
-    if len(raw) > 4096:
-        return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
-    try:
-        data = json.loads(raw.decode('utf-8'))
-    except (UnicodeError, ValueError):
-        return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
-    if type(data) is not dict:
+        return {'ok': False, 'code': 'CANCEL_CREATE_FAILED'}
+    if created_cancel:
+        return {'ok': True, 'state': 'CANCELLED'}
+
+    data, err = _read_json_file(record_path)
+    if err is not None:
+        return {'ok': False, 'code': err}
+    decision = data.get('decision')
+    if decision == 'cancel' and set(data) == {'decision'}:
+        return {'ok': True, 'state': 'CANCELLED'}
+    if decision != 'launch' or set(data) != {'decision', 'boot_id'}:
         return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
     recorded_boot_id = data.get('boot_id')
     if not _valid_boot_id(recorded_boot_id):
         return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
+    if _has_confirmed_termination(record_path, recorded_boot_id):
+        return {'ok': True, 'state': 'TERMINATED'}
     current_boot_id = _read_boot_id()
     if current_boot_id is None:
         return {'ok': False, 'code': 'BOOT_ID_UNAVAILABLE'}
     if current_boot_id == recorded_boot_id:
         return {'ok': True, 'state': 'SAME_BOOT'}
-    try:
-        os.unlink(record_path)
-    except OSError:
-        pass
     return {'ok': True, 'state': 'REBOOTED'}
 
 try:
@@ -383,7 +432,7 @@ def _check_host_hold_clearance(
             set(data) != {'ok', 'state'} or
             data.get('ok') is not True):
         return False
-    return data.get('state') in ('RECORD_ABSENT', 'REBOOTED')
+    return data.get('state') in ('CANCELLED', 'TERMINATED', 'REBOOTED')
 
 
 def _write_new_inode(path: Path, data: bytes, mode: int) -> None:

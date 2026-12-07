@@ -20,6 +20,8 @@ REMOTE_CONNECTION_LOST = 'REMOTE_CONNECTION_LOST'
 REMOTE_OUTPUT_TOO_LARGE = 'REMOTE_OUTPUT_TOO_LARGE'
 REMOTE_HOST_UNSUPPORTED = 'REMOTE_HOST_UNSUPPORTED'
 REMOTE_SUBREAPER_FAILED = 'REMOTE_SUBREAPER_FAILED'
+REMOTE_DIRECTORY_MISSING = 'REMOTE_DIRECTORY_MISSING'
+REMOTE_LAUNCH_DECISION_EXISTS = 'REMOTE_LAUNCH_DECISION_EXISTS'
 
 FIXED_HOST_ENV_NAMES = (
     'PATH',
@@ -40,7 +42,7 @@ _USER_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_-]{0,31}\Z')
 _ABS_POSIX_PATH_RE = re.compile(r'/[A-Za-z0-9._/-]{1,1023}\Z')
 _STARTED_HEADER = b'LLMTOOL_RUN_V1:STARTED\n'
 
-_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, select, selectors, signal, subprocess, sys, tempfile, time
+_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, select, selectors, signal, stat, subprocess, sys, tempfile, time
 
 FIXED_ENV_NAMES = (
     'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
@@ -276,7 +278,7 @@ def _read_boot_id():
     return value
 
 
-def _write_launch_record(path, boot_id):
+def _exclusive_create_decision(path, payload):
     parent = os.path.dirname(path) or '/'
     fd, tmp_path = tempfile.mkstemp(dir=parent, prefix='.llmtool-launch-')
     try:
@@ -286,26 +288,44 @@ def _write_launch_record(path, boot_id):
             os.close(fd)
             raise
         with handle:
-            json.dump({'boot_id': boot_id}, handle, separators=(',', ':'), sort_keys=True)
+            json.dump(payload, handle, separators=(',', ':'), sort_keys=True)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-    except BaseException:
+        os.link(tmp_path, path)
+    finally:
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
-        raise
 
 
-def _remove_launch_record(path):
+def _write_terminated_record(path, boot_id):
     if path is None:
         return
+    term_path = path + '.terminated'
+    parent = os.path.dirname(term_path) or '/'
     try:
-        os.unlink(path)
+        fd, tmp_path = tempfile.mkstemp(dir=parent, prefix='.llmtool-terminated-')
     except OSError:
-        pass
+        return
+    try:
+        try:
+            handle = os.fdopen(fd, 'w', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            json.dump({'terminated': True, 'boot_id': boot_id}, handle, separators=(',', ':'), sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, term_path)
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
 def _main():
@@ -346,12 +366,24 @@ def _main():
         _write_frame(b'T 1\n')
         return 0
 
+    try:
+        dir_info = os.lstat(remote_dir)
+    except OSError:
+        dir_info = None
+    if dir_info is None or not stat.S_ISDIR(dir_info.st_mode):
+        _write_frame(b'R DIRECTORY_MISSING\n')
+        return 0
+
     if launch_record_path is not None:
+        boot_id = _read_boot_id()
         if boot_id is None:
             _write_frame(b'R BOOT_ID_UNAVAILABLE\n')
             return 0
         try:
-            _write_launch_record(launch_record_path, boot_id)
+            _exclusive_create_decision(launch_record_path, {'decision': 'launch', 'boot_id': boot_id})
+        except FileExistsError:
+            _write_frame(b'R LAUNCH_DECISION_EXISTS\n')
+            return 0
         except OSError:
             _write_frame(b'R LAUNCH_RECORD_FAILED\n')
             return 0
@@ -372,7 +404,7 @@ def _main():
             start_new_session=True,
         )
     except OSError as exc:
-        _remove_launch_record(launch_record_path)
+        _write_terminated_record(launch_record_path, boot_id)
         msg = f'{type(exc).__name__}: {exc}\n'.encode('utf-8', 'replace')[:max_stderr]
         _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
         _write_frame(b'X 127\n')
@@ -398,7 +430,7 @@ def _main():
                 cleaned = _kill_process_tree(proc, timeout)
                 cleanup_done = True
                 if cleaned:
-                    _remove_launch_record(launch_record_path)
+                    _write_terminated_record(launch_record_path, boot_id)
                 _write_frame(b'T 1\n' if cleaned else b'T 0\n')
                 return 0
             for key, _ in selector.select(min(remaining, 0.1)):
@@ -412,7 +444,7 @@ def _main():
                         cleaned = _kill_process_tree(proc, timeout)
                         cleanup_done = True
                         if cleaned:
-                            _remove_launch_record(launch_record_path)
+                            _write_terminated_record(launch_record_path, boot_id)
                         _write_frame(b'L stdout 1\n' if cleaned else b'L stdout 0\n')
                         return 0
                 else:
@@ -421,7 +453,7 @@ def _main():
                         cleaned = _kill_process_tree(proc, timeout)
                         cleanup_done = True
                         if cleaned:
-                            _remove_launch_record(launch_record_path)
+                            _write_terminated_record(launch_record_path, boot_id)
                         _write_frame(b'L stderr 1\n' if cleaned else b'L stderr 0\n')
                         return 0
                 _write_frame(key.data + f' {len(chunk)}\n'.encode('ascii') + chunk)
@@ -433,7 +465,7 @@ def _main():
                 cleaned = _kill_process_tree(proc, timeout)
                 cleanup_done = True
                 if cleaned:
-                    _remove_launch_record(launch_record_path)
+                    _write_terminated_record(launch_record_path, boot_id)
                 _write_frame(b'T 1\n' if cleaned else b'T 0\n')
                 return 0
             try:
@@ -445,7 +477,7 @@ def _main():
         cleanup_done = True
         if not cleaned:
             return 1
-        _remove_launch_record(launch_record_path)
+        _write_terminated_record(launch_record_path, boot_id)
         _write_frame(f'X {code}\n'.encode('ascii'))
         return 0
     except (BrokenPipeError, OSError):
@@ -595,6 +627,10 @@ def _parse_framed_output(
             raise _RemoteHostRefusal(REMOTE_HOST_UNSUPPORTED)
         if header == b'R SUBREAPER_FAILED':
             raise _RemoteHostRefusal(REMOTE_SUBREAPER_FAILED)
+        if header == b'R DIRECTORY_MISSING':
+            raise _RemoteHostRefusal(REMOTE_DIRECTORY_MISSING)
+        if header == b'R LAUNCH_DECISION_EXISTS':
+            raise _RemoteHostRefusal(REMOTE_LAUNCH_DECISION_EXISTS)
         if header in (b'R BOOT_ID_UNAVAILABLE', b'R LAUNCH_RECORD_FAILED'):
             raise _RemoteHostRefusal(REMOTE_CONNECTION_FAILED)
         if header.startswith(b'X '):

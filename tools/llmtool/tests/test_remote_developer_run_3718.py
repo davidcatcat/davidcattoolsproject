@@ -1210,8 +1210,8 @@ class ConcurrencyGuardTests(unittest.TestCase):
             self.assertTrue(res_reboot['ok'], res_reboot)
             self.assertFalse(hold_path.exists())
 
-    def test_absent_launch_record_confirms_non_launch_and_ends_hold(self):
-        host = 'absent-record.example'
+    def test_absent_record_answer_keeps_hold_and_cancel_or_terminated_ends_hold(self):
+        host = 'decision-states.example'
         hold_path = rdr._host_hold_path(host.casefold())
         hold_path.unlink(missing_ok=True)
         self.addCleanup(lambda: hold_path.unlink(missing_ok=True))
@@ -1229,22 +1229,268 @@ class ConcurrencyGuardTests(unittest.TestCase):
                     'launch_record_path': f'/tmp/llmtool-run-launch.{HEX_DIR}',
                 },
             )
-            dir_t = _ScriptedDirTransport()
-            proc_t = _framed_process_transport(hold_state='RECORD_ABSENT')
-            res = rdr.run_remote_developer(
+            dir_t_absent = _ScriptedDirTransport()
+            res_absent = rdr.run_remote_developer(
                 host_entry=_host_entry(host=host),
                 d6_root=d6,
                 head_sha=SHA,
                 ref=REF,
                 write_paths=(),
                 account_name='acct-alpha',
-                run_fn=lambda runner, _m: runner(['/usr/local/bin/claude', '-p', 'ok'], str(d6), {}, 10),
-                dir_transport=dir_t,
-                process_transport=proc_t,
+                run_fn=lambda _r, _m: AssertionError('must not launch CLI on RECORD_ABSENT'),
+                dir_transport=dir_t_absent,
+                process_transport=_framed_process_transport(hold_state='RECORD_ABSENT'),
             )
-            self.assertTrue(res['ok'], res)
-            self.assertEqual([c[0] for c in dir_t.calls], ['prepare', 'collect', 'remove'])
+            self.assertFalse(res_absent['ok'])
+            self.assertEqual(res_absent['code'], rdr.REMOTE_HOST_HELD)
+            self.assertEqual(dir_t_absent.calls, [])
+            self.assertTrue(hold_path.exists())
+
+            for clearing_state in ('CANCELLED', 'TERMINATED'):
+                with self.subTest(state=clearing_state):
+                    rdr._persist_host_hold(
+                        host.casefold(),
+                        {
+                            'host': host.casefold(),
+                            'user': 'runner',
+                            'remote_dir': REMOTE_DIR,
+                            'base': '/tmp',
+                            'launch_record_path': f'/tmp/llmtool-run-launch.{HEX_DIR}',
+                        },
+                    )
+                    dir_t = _ScriptedDirTransport()
+                    proc_t = _framed_process_transport(hold_state=clearing_state)
+                    res = rdr.run_remote_developer(
+                        host_entry=_host_entry(host=host),
+                        d6_root=d6,
+                        head_sha=SHA,
+                        ref=REF,
+                        write_paths=(),
+                        account_name='acct-alpha',
+                        run_fn=lambda runner, _m: runner(['/usr/local/bin/claude', '-p', 'ok'], str(d6), {}, 10),
+                        dir_transport=dir_t,
+                        process_transport=proc_t,
+                    )
+                    self.assertTrue(res['ok'], res)
+                    self.assertEqual([c[0] for c in dir_t.calls], ['prepare', 'collect', 'remove'])
+                    self.assertFalse(hold_path.exists())
+
+    def test_atomic_decision_pending_interval_same_boot_reboot_terminated_and_unreadable(self):
+        host = 'atomic-decision.example'
+        hold_path = rdr._host_hold_path(host.casefold())
+        hold_path.unlink(missing_ok=True)
+        self.addCleanup(lambda: hold_path.unlink(missing_ok=True))
+
+        def _run_host_script(script, argv, boot_id_value):
+            with tempfile.TemporaryDirectory() as site_tmp:
+                site_dir = Path(site_tmp)
+                (site_dir / 'sitecustomize.py').write_text(
+                    'import builtins, ctypes, io, sys\n'
+                    'sys.platform = "linux"\n'
+                    '_orig_cdll = ctypes.CDLL\n'
+                    'class _FakeLibc:\n'
+                    '    def __init__(self, real):\n'
+                    '        self._real = real\n'
+                    '    def __getattr__(self, name):\n'
+                    '        return getattr(self._real, name)\n'
+                    '    def prctl(self, *_args):\n'
+                    '        return 0\n'
+                    'def _patched_cdll(name, *args, **kwargs):\n'
+                    '    if name is None:\n'
+                    '        return _FakeLibc(_orig_cdll(name, *args, **kwargs))\n'
+                    '    return _orig_cdll(name, *args, **kwargs)\n'
+                    'ctypes.CDLL = _patched_cdll\n'
+                    '_orig_open = builtins.open\n'
+                    'def _patched_open(file, *args, **kwargs):\n'
+                    '    if file == "/proc/sys/kernel/random/boot_id":\n'
+                    f'        return io.StringIO({(boot_id_value + chr(10))!r})\n'
+                    '    return _orig_open(file, *args, **kwargs)\n'
+                    'builtins.open = _patched_open\n',
+                    encoding='utf-8',
+                )
+                env = dict(os.environ)
+                existing_pp = env.get('PYTHONPATH', '')
+                env['PYTHONPATH'] = f'{site_dir}{os.pathsep}{existing_pp}' if existing_pp else str(site_dir)
+                proc = subprocess.run(
+                    [sys.executable, '-'],
+                    input=script.encode('utf-8'),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                    timeout=10,
+                    check=False,
+                )
+                return subprocess.CompletedProcess(list(argv), proc.returncode, proc.stdout, proc.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            d6 = tmp_path / 'd6'
+            d6.mkdir()
+            host_base = tmp_path / 'host_base'
+            host_base.mkdir()
+            run_sub = host_base / f'llmtool-run-dir.{HEX_DIR}'
+            run_files = run_sub / 'files'
+            run_files.mkdir(parents=True)
+            cli_marker = tmp_path / 'cli_started'
+            standin = tmp_path / 'fake_cli.py'
+            standin.write_text(
+                f'#!{sys.executable}\n'
+                f'open({str(cli_marker)!r}, "w", encoding="utf-8").write("started")\n'
+                'print("ok")\n',
+                encoding='utf-8',
+            )
+            standin.chmod(0o755)
+            decision_path = host_base / f'llmtool-run-launch.{HEX_DIR}'
+
+            # 1. Pending-command interval: capture launch script, crash before sending,
+            #    admission cancels first, then late launch refuses and starts nothing.
+            captured_launch = {}
+
+            def capture_and_exit(argv, script, _timeout):
+                captured_launch['argv'] = tuple(argv)
+                captured_launch['script'] = script
+                raise RuntimeError('controller exited before SSH reached host')
+
+            res_crash = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host, executable=str(standin)),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                base=str(host_base),
+                run_fn=lambda runner, _m: runner([str(standin), '-p', 'hi'], str(d6), {}, 10),
+                dir_transport=_ScriptedDirTransport(directory=str(run_files)),
+                process_transport=capture_and_exit,
+            )
+            self.assertFalse(res_crash['ok'])
+            self.assertEqual(res_crash['code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+            self.assertTrue(hold_path.exists())
+            crash_hold = json.loads(hold_path.read_text(encoding='utf-8'))
+            decision_path = Path(crash_hold['launch_record_path'])
+            captured_remote_dir = Path(crash_hold['remote_dir'])
+
+            current_boot = ['boot-interval-1']
+
+            def real_host_transport(argv, script, _timeout):
+                return _run_host_script(script, argv, current_boot[0])
+
+            res_admit = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host, executable=str(standin)),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                base=str(host_base),
+                run_fn=lambda _r, _m: 'admitted-after-cancel',
+                dir_transport=_ScriptedDirTransport(),
+                process_transport=real_host_transport,
+            )
+            self.assertTrue(res_admit['ok'], res_admit)
+            self.assertEqual(res_admit['result'], 'admitted-after-cancel')
+            self.assertEqual(json.loads(decision_path.read_text(encoding='utf-8')), {'decision': 'cancel'})
             self.assertFalse(hold_path.exists())
+
+            # Now the late launch arrives on the host -> must refuse and start nothing.
+            late_cp = _run_host_script(captured_launch['script'], captured_launch['argv'], current_boot[0])
+            with self.assertRaises(RouteError) as late_ctx:
+                rrp._parse_framed_output(late_cp.stdout, max_stdout_bytes=65536, max_stderr_bytes=65536)
+            self.assertEqual(late_ctx.exception.code, rrp.REMOTE_LAUNCH_DECISION_EXISTS)
+            self.assertFalse(cli_marker.exists())
+
+            # 2. Launch first, then admission on same boot (held) and different boot (ended).
+            decision_path.unlink(missing_ok=True)
+            captured_remote_dir.mkdir(parents=True, exist_ok=True)
+            rdr._persist_host_hold(
+                host.casefold(),
+                {
+                    'host': host.casefold(),
+                    'user': 'runner',
+                    'remote_dir': str(captured_remote_dir),
+                    'base': str(host_base),
+                    'launch_record_path': str(decision_path),
+                },
+            )
+            late_cp2 = _run_host_script(captured_launch['script'], captured_launch['argv'], 'boot-same-1')
+            self.assertEqual(late_cp2.returncode, 0)
+            self.assertTrue(cli_marker.exists())
+            cli_marker.unlink()
+
+            # Remove .terminated to simulate uncertain/in-flight launch without confirmed cleanup.
+            term_path = Path(str(decision_path) + '.terminated')
+            term_path.unlink(missing_ok=True)
+
+            current_boot[0] = 'boot-same-1'
+            res_same = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host, executable=str(standin)),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                base=str(host_base),
+                run_fn=lambda _r, _m: AssertionError('must not launch while held on same boot'),
+                dir_transport=_ScriptedDirTransport(),
+                process_transport=real_host_transport,
+            )
+            self.assertFalse(res_same['ok'])
+            self.assertEqual(res_same['code'], rdr.REMOTE_HOST_HELD)
+            self.assertTrue(hold_path.exists())
+
+            # Different boot -> hold ends.
+            current_boot[0] = 'boot-after-reboot-2'
+            res_reboot = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host, executable=str(standin)),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                base=str(host_base),
+                run_fn=lambda _r, _m: 'admitted-after-reboot',
+                dir_transport=_ScriptedDirTransport(),
+                process_transport=real_host_transport,
+            )
+            self.assertTrue(res_reboot['ok'], res_reboot)
+            self.assertFalse(hold_path.exists())
+
+            # 3. Unreadable / partial decision -> hold stays.
+            for bad_mode in ('partial', 'chmod0'):
+                with self.subTest(bad_mode=bad_mode):
+                    decision_path.unlink(missing_ok=True)
+                    if bad_mode == 'partial':
+                        decision_path.write_text('{"decision":', encoding='utf-8')
+                    else:
+                        decision_path.write_text('{"decision":"cancel"}', encoding='utf-8')
+                        decision_path.chmod(0o000)
+                    rdr._persist_host_hold(
+                        host.casefold(),
+                        {
+                            'host': host.casefold(),
+                            'user': 'runner',
+                            'remote_dir': str(run_files),
+                            'base': str(host_base),
+                            'launch_record_path': str(decision_path),
+                        },
+                    )
+                    res_bad = rdr.run_remote_developer(
+                        host_entry=_host_entry(host=host, executable=str(standin)),
+                        d6_root=d6,
+                        head_sha=SHA,
+                        ref=REF,
+                        write_paths=(),
+                        account_name='acct-alpha',
+                        base=str(host_base),
+                        run_fn=lambda _r, _m: AssertionError('must not launch on unreadable decision'),
+                        dir_transport=_ScriptedDirTransport(),
+                        process_transport=real_host_transport,
+                    )
+                    if bad_mode == 'chmod0':
+                        decision_path.chmod(0o600)
+                    self.assertFalse(res_bad['ok'])
+                    self.assertEqual(res_bad['code'], rdr.REMOTE_HOST_HELD)
+                    self.assertTrue(hold_path.exists())
 
     def test_prelaunch_boot_id_failure_refuses_without_cli_launch_or_hold(self):
         host = 'prelaunch-boot-fail.example'

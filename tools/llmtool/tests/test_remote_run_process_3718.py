@@ -1412,8 +1412,17 @@ class ConfigDirTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(out, b'ok\n')
             self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
-            self.assertEqual(json.loads(observed_file.read_text(encoding='utf-8')), {'boot_id': 'boot-local-test-1'})
-            self.assertFalse(launch_record.exists())
+            self.assertEqual(
+                json.loads(observed_file.read_text(encoding='utf-8')),
+                {'decision': 'launch', 'boot_id': 'boot-local-test-1'},
+            )
+            self.assertTrue(launch_record.exists())
+            term_record = Path(str(launch_record) + '.terminated')
+            self.assertTrue(term_record.exists())
+            self.assertEqual(
+                json.loads(term_record.read_text(encoding='utf-8')),
+                {'terminated': True, 'boot_id': 'boot-local-test-1'},
+            )
 
     def test_launch_record_refuses_cli_start_when_boot_id_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1481,6 +1490,103 @@ class ConfigDirTests(unittest.TestCase):
             self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
             self.assertFalse(cli_marker.exists())
             self.assertFalse(launch_record.exists())
+
+    def test_missing_run_directory_refuses_cli_start_without_creating_dir_or_decision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            missing_dir = tmp_path / 'missing_work'
+            launch_record = tmp_path / 'launch.json'
+            cli_marker = tmp_path / 'cli_ran'
+            standin = _make_standin_executable(
+                tmp_path,
+                'must_not_run_missing_dir.py',
+                f'open({str(cli_marker)!r}, "w", encoding="utf-8").write("ran")\n',
+            )
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(missing_dir),
+                expected_executable='/local/claude',
+                launch_record_path=str(launch_record),
+                transport=_local_script_transport(),
+            )
+            with self.assertRaises(routes_base.RouteError) as ctx:
+                runner(['/local/claude'], '/local/d6', {}, 10)
+            self.assertEqual(ctx.exception.code, rrp.REMOTE_DIRECTORY_MISSING)
+            self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+            self.assertFalse(cli_marker.exists())
+            self.assertFalse(missing_dir.exists())
+            self.assertFalse(launch_record.exists())
+
+    def test_existing_cancel_decision_refuses_cli_start_and_preserves_cancel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            launch_record = tmp_path / 'launch.json'
+            launch_record.write_text(json.dumps({'decision': 'cancel'}), encoding='utf-8')
+            cli_marker = tmp_path / 'cli_ran'
+            standin = _make_standin_executable(
+                tmp_path,
+                'must_not_run_cancelled.py',
+                f'open({str(cli_marker)!r}, "w", encoding="utf-8").write("ran")\n',
+            )
+
+            def boot_id_transport(argv, script, timeout):
+                with tempfile.TemporaryDirectory() as site_tmp:
+                    site_dir = Path(site_tmp)
+                    env = _prepare_standin_env(None, site_dir)
+                    site_file = site_dir / 'sitecustomize.py'
+                    existing_site = site_file.read_text(encoding='utf-8') if site_file.exists() else ''
+                    site_file.write_text(
+                        existing_site
+                        + '\nimport builtins, io\n'
+                        '_orig_open = builtins.open\n'
+                        'def _patched_open(file, *args, **kwargs):\n'
+                        '    if file == "/proc/sys/kernel/random/boot_id":\n'
+                        '        return io.StringIO("boot-local-test-1\\n")\n'
+                        '    return _orig_open(file, *args, **kwargs)\n'
+                        'builtins.open = _patched_open\n',
+                        encoding='utf-8',
+                    )
+                    existing_pp = env.get('PYTHONPATH', '')
+                    if str(site_dir) not in existing_pp.split(os.pathsep):
+                        env['PYTHONPATH'] = (
+                            f'{site_dir}{os.pathsep}{existing_pp}' if existing_pp else str(site_dir)
+                        )
+                    proc = subprocess.Popen(
+                        [sys.executable, '-'],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=env,
+                        shell=False,
+                    )
+                    out, err = proc.communicate(input=script.encode('utf-8'), timeout=timeout)
+                    return subprocess.CompletedProcess(
+                        args=list(argv),
+                        returncode=proc.returncode,
+                        stdout=out,
+                        stderr=err,
+                    )
+
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
+                launch_record_path=str(launch_record),
+                transport=boot_id_transport,
+            )
+            with self.assertRaises(routes_base.RouteError) as ctx:
+                runner(['/local/claude'], '/local/d6', {}, 10)
+            self.assertEqual(ctx.exception.code, rrp.REMOTE_LAUNCH_DECISION_EXISTS)
+            self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+            self.assertFalse(cli_marker.exists())
+            self.assertEqual(json.loads(launch_record.read_text(encoding='utf-8')), {'decision': 'cancel'})
+            self.assertFalse(Path(str(launch_record) + '.terminated').exists())
 
 
 if __name__ == '__main__':
