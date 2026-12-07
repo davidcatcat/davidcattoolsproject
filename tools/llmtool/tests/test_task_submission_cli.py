@@ -2736,14 +2736,12 @@ class TaskSubmissionCLITests(unittest.TestCase):
                 self.assertIsNone(saved['developer'])
 
     def _write_opencode_developer_model(self, model, *, steps=None):
-        from llmtool import config as llmtool_config
         config = self.home / '.config/llmtool/config.yaml'
         config.parent.mkdir(parents=True, exist_ok=True)
         text = 'providers:\n  opencode-developer:\n    model: ' + model + '\n'
         if steps is not None:
             text += '    provider_options:\n      steps: ' + str(steps) + '\n'
         config.write_text(text)
-        llmtool_config._YAML_CACHE.clear()
 
     def test_opencode_developer_profile_free_model_is_used_and_recorded(self):
         task = self._pm_task_with_opencode_assignment()

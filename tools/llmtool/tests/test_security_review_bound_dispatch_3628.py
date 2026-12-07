@@ -827,6 +827,37 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
                 self.assertEqual(err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED')
                 self.assertEqual(store.get(TASK), before)
 
+        with self.subTest(case='malformed_completed_security_pass'):
+            with tempfile.TemporaryDirectory() as sub_dir:
+                store = task_store.TaskStore(Path(sub_dir).resolve() / 'tasks')
+                rec = store.create(_make_task_record(profile='claude'))
+                claimed = {
+                    'executor_task': EXECUTOR, 'pr': PR, 'head_sha': HEAD,
+                    'version': 91, 'state': 'CLAIMED',
+                    'reviewer_task': 'reviewer-' + '1' * 20,
+                    'native_session_id': None, 'account_mode': 'ROLES',
+                    'claimed_at': STAMP, 'updated_at': STAMP,
+                    'review_kind': 'security',
+                }
+                rec = store.compare_and_update(
+                    TASK, expected={'record_sha256': rec['record_sha256']},
+                    review_dispatch_claim=[claimed])
+                completed = dict(
+                    claimed, state='COMPLETED', native_session_id='thread-1',
+                    review_result={
+                        'task_id': TASK, 'run_id': RUN,
+                        'contract_digest': rec['task_binding']['contract_digest'],
+                        'head': HEAD, 'verdict': 'PASS', 'review_text': '',
+                    })
+                store.compare_and_update(
+                    TASK, expected={'record_sha256': rec['record_sha256']},
+                    review_dispatch_claim=[completed])
+                before = store.get(TASK)
+                with self.assertRaises(LLMToolError) as err:
+                    _run_formal(store, _fake_github_get(files=[{'filename': 'AGENTS.md'}]))
+                self.assertEqual(err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED')
+                self.assertEqual(store.get(TASK), before)
+
     def test_formal_shaped_verdict_rejected_for_security_dispatch_and_result(self):
         formal_text = _verdict_text(digest=self.digest, verdict='PASS', version=91, kind='formal')
         raw_jsonl = (

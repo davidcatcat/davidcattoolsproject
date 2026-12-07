@@ -3129,10 +3129,23 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                 item.get('head_sha') == head and
                 review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY
             ]
-            has_security_pass = bool(security_claims) and (
-                security_claims[-1].get('state') == 'COMPLETED' and
-                review_classify.eligible_to_pass(
-                    review_classify.classify_stored_verdict(security_claims[-1])))
+            has_security_pass = False
+            if security_claims:
+                latest_sec = security_claims[-1]
+                sec_version = review_classify.classify_item_version(latest_sec)
+                if (latest_sec.get('state') == 'COMPLETED' and
+                        sec_version != review_classify.UNKNOWN and
+                        review_classify.eligible_to_pass(
+                            review_classify.classify_stored_verdict(latest_sec))):
+                    try:
+                        latest_res, _event_id = review_result._completed_claim_result(
+                            task, latest_sec, version=sec_version)
+                    except LLMToolError:
+                        latest_res = None
+                    if latest_res is not None:
+                        outcome_word = review_classify.classify_verdict_word(
+                            latest_res[2], review_classify.PLACE_EVENT_OUTCOME)
+                        has_security_pass = (outcome_word == review_classify.WORD_PASS)
             if not has_security_pass:
                 _refuse('SECURITY_REVIEW_REQUIRED')
     reviewer_role = _resolve_reviewer_role(reviewer_key)
