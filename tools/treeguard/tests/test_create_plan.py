@@ -49,6 +49,9 @@ REASON_ORDER = (
     'branch-malformed',
 )
 
+# The default worktree path used by the test cases.
+_WT_PATH = '/home/dev/scratch/wt-r2'
+
 
 def _full_40_hex():
     """Build a full 40-character lower-case hex commit id from plain data."""
@@ -71,7 +74,7 @@ _UNSET = object()
 class _PlanCaseBase(unittest.TestCase):
     """Shared defaults: unused path, unused branch, valid base commit."""
 
-    PATH = '/home/dev/scratch/wt-r2'
+    PATH = _WT_PATH
     BRANCH = 'issue-2787-r2'
 
     def plan(self, path=_UNSET, branch=_UNSET, base=_UNSET,
@@ -326,9 +329,9 @@ class TestNeverRaises(_PlanCaseBase):
 
     WEIRD_SCALARS = (None, 12345, 1.5, True, _full_40_hex(), b'/x',
                      ['nested'], object(), _EqRaises())
-    WEIRD_LISTS = (None, 42, 'string', (self.PATH,), {0: 1}, {self.PATH},
+    WEIRD_LISTS = (None, 42, 'string', (_WT_PATH,), {0: 1}, {_WT_PATH},
                    [None],
-                   [12345, '/home/dev/scratch/wt-r2', None], [_EqRaises()])
+                   [12345, _WT_PATH, None], [_EqRaises()])
 
     def _check_result(self, result):
         self.assertIsInstance(result, dict)
