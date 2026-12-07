@@ -144,6 +144,18 @@ class CompletionCancelledOutcomeTests(unittest.TestCase):
         self.assertEqual(result['successful_checks'], [])
         self.assertEqual(result['check_ids'], {})
 
+    def test_completed_cancelled_job_with_empty_runner_and_steps_is_cancelled(self):
+        # The real API shape is an empty runner name and an empty steps list,
+        # not just absent keys.
+        result = _collect(jobs=[
+            _make_job(name='select', job_id=3000, conclusion='success',
+                      runner_name='unused', steps=[]),
+            _make_job(runner_name='', steps=[]),
+        ])
+        self.assertEqual(result['check_outcomes'], {_CHECK_NAME: 'CANCELLED'})
+        self.assertEqual(result['successful_checks'], [])
+        self.assertEqual(result['check_ids'], {})
+
     def test_queued_job_without_runner_metadata_is_still_pending(self):
         result = _collect(
             run=_make_run(status='queued', conclusion=None),
@@ -190,6 +202,10 @@ def _advance_jobs(*, with_runner=False, steps=None):
         'name': _MAC_CHECK,
         'conclusion': 'cancelled',
         'head_sha': _SHA,
+        # GitHub reports a job no runner took with an empty runner name and an
+        # empty steps list.
+        'runner_name': '',
+        'steps': [],
     }
     if with_runner:
         mac_job['runner_name'] = 'untrusted-runner'

@@ -170,10 +170,12 @@ def _job_never_assigned(job, run):
     """
     if not (type(run) is dict and run.get('event') == 'pull_request'):
         return False
+    # GitHub reports a job no runner took with a null or empty runner name and
+    # a missing or empty steps list; any other shape keeps the trust check.
     return (job.get('status') == 'completed' and
             job.get('conclusion') == 'cancelled' and
-            not job.get('runner_name') and
-            not job.get('steps'))
+            job.get('runner_name') in (None, '') and
+            job.get('steps') in (None, []))
 
 
 def _collect_one_ci_workflow(*, pr_number, result_sha, workflow_path,
