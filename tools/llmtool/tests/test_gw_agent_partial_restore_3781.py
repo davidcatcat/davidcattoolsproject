@@ -663,7 +663,7 @@ class GwAgentPartialRestoreTests(unittest.TestCase):
         saved = self.store.get(task['task_id'])['developer']
         self.assertNotEqual(saved.get('error_cause'), partial_restore.D6_DIRTY_AFTER_FAILURE)
 
-    def test_persistence_rejected_keeps_store_error_cause_when_d6_dirty(self):
+    def test_persistence_rejected_sets_dirty_cause_when_d6_dirty(self):
         task = self._create_task()
         expected_developer = {
             'assignment_id': task_store.new_id(),
@@ -713,7 +713,7 @@ class GwAgentPartialRestoreTests(unittest.TestCase):
         saved = self.store.get(task['task_id'])['developer']
         self.assertEqual(saved['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
         self.assertEqual(saved['error_code'], 'DEVELOPER_RESULT_PERSISTENCE_REJECTED')
-        self.assertEqual(saved.get('error_cause'), 'TASK_STORE_CONFLICT')
+        self.assertEqual(saved.get('error_cause'), partial_restore.D6_DIRTY_AFTER_FAILURE)
 
     def test_persistence_rejected_keeps_store_error_cause_when_d6_clean(self):
         task = self._create_task()
@@ -762,6 +762,54 @@ class GwAgentPartialRestoreTests(unittest.TestCase):
         self.assertEqual(saved['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
         self.assertEqual(saved['error_code'], 'DEVELOPER_RESULT_PERSISTENCE_REJECTED')
         self.assertEqual(saved.get('error_cause'), 'TASK_STORE_CONFLICT')
+
+    def test_budget_exceeded_saves_binary_partial_diff_and_restores_write_paths(self):
+        original_bytes = b'\x00\x01\x02\x03original-binary'
+        modified_bytes = b'\x00\xff\x02\x03modified-binary'
+        created_bytes = b'\x89PNG\r\n\x1a\n\x00\x01created-binary'
+        (self.d6_root / 'changed.bin').write_bytes(original_bytes)
+        _git(self.d6_root, 'add', 'changed.bin')
+        _git(self.d6_root, 'commit', '-m', 'add binary fixture')
+        self.start_head = _git(self.d6_root, 'rev-parse', '--verify', 'HEAD').strip()
+        self.registration.source_sha = self.start_head
+        self.snapshot.head = self.start_head
+        self.write_paths = ['changed.bin', 'created.bin']
+        self.read_paths = ['changed.bin', 'created.bin']
+
+        task = self._create_task()
+
+        def runner(_route, _request, *, gate, boundary, snapshot, on_launch):
+            (self.d6_root / 'changed.bin').write_bytes(modified_bytes)
+            (self.d6_root / 'created.bin').write_bytes(created_bytes)
+            raise RouteError('GW_AGENT_BUDGET_EXCEEDED', facts={'gateway_code': 'OUTPUT_TRUNCATED'})
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli.run_task_gw_agent_delegate(
+                self._delegate_args(task['task_id']), store=self.store, route_runner=runner)
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(_git(self.d6_root, 'status', '--porcelain'), '')
+        self.assertEqual((self.d6_root / 'changed.bin').read_bytes(), original_bytes)
+        self.assertFalse((self.d6_root / 'created.bin').exists())
+
+        diff_files = self._saved_diff_files()
+        self.assertEqual(len(diff_files), 1)
+        self.assertEqual(stat.S_IMODE(diff_files[0].lstat().st_mode), 0o600)
+        diff_text = diff_files[0].read_text(encoding='utf-8')
+        self.assertIn('changed.bin', diff_text)
+        self.assertIn('created.bin', diff_text)
+        self.assertEqual(diff_text.count('GIT binary patch'), 2)
+        self.assertNotIn('Binary files', diff_text)
+
+        printed = out.getvalue()
+        self.assertNotIn('GIT binary patch', printed)
+        self.assertNotIn(str(diff_files[0]), printed)
+
+        saved = self.store.get(task['task_id'])['developer']
+        self.assertEqual(saved['state'], 'DEVELOPER_UNAVAILABLE')
+        self.assertEqual(saved['error_code'], 'DEVELOPER_GW_AGENT_BUDGET_EXCEEDED_OUTPUT_TRUNCATED')
+        self.assertNotEqual(saved.get('error_cause'), partial_restore.D6_DIRTY_AFTER_FAILURE)
 
 
 if __name__ == '__main__':

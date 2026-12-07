@@ -233,7 +233,7 @@ def _collect_partial_diff(
         try:
             res = git_runner(
                 root,
-                ('diff', '--no-color', '--no-ext-diff', '--no-renames', source_sha, '--', *tracked),
+                ('diff', '--binary', '--no-color', '--no-ext-diff', '--no-renames', source_sha, '--', *tracked),
             )
         except Exception:
             return None
@@ -249,7 +249,7 @@ def _collect_partial_diff(
         try:
             res = git_runner(
                 root,
-                ('diff', '--no-color', '--no-ext-diff', '--no-index', '--', '/dev/null', rel),
+                ('diff', '--binary', '--no-color', '--no-ext-diff', '--no-index', '--', '/dev/null', rel),
             )
         except Exception:
             return None
