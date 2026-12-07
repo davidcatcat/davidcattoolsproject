@@ -6091,6 +6091,64 @@ def _agy_blocked_run_ended(developer):
     return type(execution) is dict and execution.get('cleanup_status') == 'CONFIRMED'
 
 
+_D6_UNSET = object()
+
+
+def _agy_exit_nonzero_run_ended(developer, d6=_D6_UNSET, record=None):
+    """#3794: True only for an AGY non-zero exit whose run ended and left nothing.
+
+    task_submission_cli records state BLOCKED with error code AGY_EXIT_NONZERO
+    when the AGY route refuses after its process exited non-zero. With a
+    recorded non-zero process exit code, a confirmed cleanup, no committed
+    artifact and no recorded partial work, the run is a no-change result like
+    AGY_BLOCKED (#3190), so it may be retried. The working tree must also be
+    clean at the run's claim head (the recorded source head), with both the
+    observed and recorded result heads on that head; otherwise the outcome
+    stays unknown. When the caller supplies no snapshot, the record's own
+    completion evidence is read for the live D6. A missing snapshot, a missing,
+    zero or unconfirmed exit code or cleanup, another route, a committed result
+    or any recorded leftover edit is never this outcome.
+    """
+    if (type(developer) is not dict or developer.get('provider_profile') != 'agy' or
+            developer.get('state') != 'BLOCKED' or
+            developer.get('error_code') != 'AGY_EXIT_NONZERO'):
+        return False
+    execution = developer.get('execution')
+    if (type(execution) is not dict or
+            execution.get('cleanup_status') != 'CONFIRMED'):
+        return False
+    exit_code = execution.get('process_exit_code')
+    if type(exit_code) is not int or exit_code == 0:
+        # The rule is for a recorded non-zero exit; a missing or zero code is a
+        # different outcome and keeps its former UNKNOWN state.
+        return False
+    if developer.get('artifact') is not None or developer.get('artifact_sha256') is not None:
+        return False
+    if (developer.get('changed_files') not in (None, []) or
+            developer.get('progress') is not None or
+            developer.get('partial_work') is not None):
+        return False
+    head = developer.get('source_sha')
+    if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
+        return False
+    if d6 is _D6_UNSET:
+        # The record-only read must still check the live D6, never trust the
+        # record's own fields alone.
+        completion = record.get('completion') if type(record) is dict else None
+        executor_task = (completion.get('executor_task_id')
+                         if type(completion) is dict else None)
+        if type(executor_task) is not str:
+            return False
+        try:
+            d6 = _d6_snapshot(record, executor_task)
+        except Exception:
+            return False
+    if type(d6) is not dict:
+        return False
+    return (d6.get('dirty') is False and d6.get('state') != 'DIRTY' and
+            d6.get('result_head') == head and d6.get('recorded_result_head') == head)
+
+
 def _empty_direct_diff(developer):
     """#2974: True when a Developer's recorded diff is empty (the one definition).
 
@@ -6110,7 +6168,7 @@ _START_FAILURE_ROUTE_CHECKS = {
 }
 
 
-def derive_repair_state(repair_record):
+def derive_repair_state(repair_record, *, d6=_D6_UNSET):
     """Normalize a repair Task record into the state used by the advance loop.
 
     START_FAILED (#2188 section 2 checks 1-5, record only; #3495 B3): the
@@ -6118,6 +6176,13 @@ def derive_repair_state(repair_record):
     started under that route's own classification. The PM decides whether to
     run `task retry-start`; advance never retries it and never spends a repair
     on it.
+
+    #3794: an AGY non-zero exit with a confirmed cleanup and no committed
+    result is a no-change answer only when the live D6 is clean at its claim
+    head, so it derives BLOCKED and the existing manual retry admits it. When
+    d6 is not given, the record's own completion evidence is read for that live
+    snapshot; without a readable clean snapshot the outcome stays UNKNOWN. Any
+    other outcome keeps its former state.
     """
     if type(repair_record) is not dict:
         return 'UNKNOWN'
@@ -6128,6 +6193,8 @@ def derive_repair_state(repair_record):
     if state == 'BLOCKED' and developer.get('error_code') == 'CLAUDE_NO_CHANGES':
         return 'BLOCKED'
     if _agy_blocked_run_ended(developer):
+        return 'BLOCKED'
+    if _agy_exit_nonzero_run_ended(developer, d6, repair_record):
         return 'BLOCKED'
     profile = developer.get('provider_profile') if type(developer) is dict else None
     route_check = _START_FAILURE_ROUTE_CHECKS.get(profile)
@@ -6162,7 +6229,7 @@ def derive_repair_state(repair_record):
     return 'UNKNOWN'
 
 
-def derive_advance_repair_state(repair_record):
+def derive_advance_repair_state(repair_record, *, d6=_D6_UNSET):
     """Advance's reading of a repair Task: retry-start runs stop like a start failure.
 
     #3258: `task retry-start` also admits a no-change quota stop and a status
@@ -6171,11 +6238,14 @@ def derive_advance_repair_state(repair_record):
     stops at DEVELOPER_START_FAILED for it too. Every other caller keeps the
     narrower derive_repair_state reading, which still admits only a start
     failure (start_failure.record_checks).
+
+    #3794: d6 is advance's live D6 snapshot, so the AGY non-zero exit retry
+    needs a clean working tree at the claim head.
     """
     if (type(repair_record) is dict and
             start_failure.retry_checks(repair_record).start_failure):
         return 'START_FAILED'
-    return derive_repair_state(repair_record)
+    return derive_repair_state(repair_record, d6=d6)
 
 
 def unknown_repair_reason(repair_record, claim, d6, pr):
@@ -9761,7 +9831,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         repair_record = None
         try:
             repair_record = store.get(claim['repair_task_id'])
-            repair_state = (derive_advance_repair_state(repair_record)
+            repair_state = (derive_advance_repair_state(repair_record, d6=d6)
                             if type(repair_record) is dict else 'RECORD_UNAVAILABLE')
         except Exception:
             repair_state = 'RECORD_UNAVAILABLE'
