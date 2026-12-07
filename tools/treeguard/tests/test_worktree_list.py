@@ -10,44 +10,43 @@ c7458044565):
   that changes interpreter bytecode writing.
 
 The input follows ``git worktree list --porcelain -z``: fields are
-NUL-separated, each ``worktree`` field begins a new entry (there is
-no explicit record delimiter; the trailing NUL ends the final entry),
-and every synthetic input below is valid for that format.
+NUL-separated, each record is terminated by an empty NUL-terminated
+field (so records are separated by ``\\0\\0`` and the final record ends
+with ``\\0\\0``), and every synthetic input below is valid for that
+format.
 """
 
 import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
 _TESTS_DIR = Path(__file__).resolve().parent
-# unittest discovery may import this file as a top-level module with
-# only the tests directory on sys.path, so make the module under test
-# importable however the runner is invoked (nothing is created on
-# disk):
-#   tools/treeguard           -> ``import treeguard.worktree_list``
-#   tools/treeguard/treeguard -> fallback: ``import worktree_list``
-for _entry in (_TESTS_DIR.parent, _TESTS_DIR.parent / 'treeguard'):
-    _key = str(_entry)
-    if _key not in sys.path:
-        sys.path.insert(0, _key)
+_WORKTREE_LIST_PATH = _TESTS_DIR.parent / 'treeguard' / 'worktree_list.py'
 
-from treeguard import worktree_list  # noqa: E402
-
-from treeguard.worktree_list import (  # noqa: E402
-    AttributeBeforeWorktree,
-    DuplicatedAttribute,
-    EmptyPath,
-    IncompleteEntry,
-    InvalidHEAD,
-    MalformedPorcelain,
-    MisplacedReason,
-    UnknownAttribute,
-    WorktreeEntry,
-    parse_worktree_list,
+# Load the module under test via compile + exec rather than import so
+# importing it never creates __pycache__ in the source tree (A5).
+worktree_list = types.ModuleType('treeguard.worktree_list')
+worktree_list.__file__ = str(_WORKTREE_LIST_PATH)
+sys.modules['treeguard.worktree_list'] = worktree_list
+exec(
+    compile(_WORKTREE_LIST_PATH.read_text(encoding='utf-8'),
+            str(_WORKTREE_LIST_PATH), 'exec'),
+    worktree_list.__dict__,
 )
+
+AttributeBeforeWorktree = worktree_list.AttributeBeforeWorktree
+DuplicatedAttribute = worktree_list.DuplicatedAttribute
+EmptyPath = worktree_list.EmptyPath
+IncompleteEntry = worktree_list.IncompleteEntry
+InvalidHEAD = worktree_list.InvalidHEAD
+MalformedPorcelain = worktree_list.MalformedPorcelain
+UnknownAttribute = worktree_list.UnknownAttribute
+WorktreeEntry = worktree_list.WorktreeEntry
+parse_worktree_list = worktree_list.parse_worktree_list
 
 SHA = 'a' * 40
 SHA2 = 'b' * 40
@@ -55,8 +54,8 @@ SHA64 = 'c' * 64
 
 
 def nul(*lines):
-    """Join porcelain lines with NUL and terminate with NUL."""
-    return '\0'.join(lines) + '\0'
+    """Join porcelain lines with NUL and terminate with an empty record."""
+    return '\0'.join(lines) + '\0\0'
 
 
 def expect_refusal(self, text, exc_type, reason):
@@ -97,12 +96,13 @@ class ParseWorktreeListTests(unittest.TestCase):
         self.assertIsNone(entry.prunable_reason)
 
     def test_linked_worktree_on_branch(self):
-        # In real porcelain output the next ``worktree`` field simply
-        # starts the next entry; no explicit delimiter is present.
+        # In real porcelain -z output, records are separated by an
+        # empty NUL-terminated field (``\0\0``).
         text = nul(
             'worktree /w/main',
             'HEAD %s' % SHA,
             'branch refs/heads/main',
+            '',
             'worktree /w/feature',
             'HEAD %s' % SHA2,
             'branch refs/heads/feature',
@@ -116,6 +116,8 @@ class ParseWorktreeListTests(unittest.TestCase):
     def test_input_order_is_preserved(self):
         lines = []
         for i in range(5):
+            if i > 0:
+                lines.append('')
             lines.extend([
                 'worktree /w/t%d' % i,
                 'HEAD %s' % ('%040x' % i),
@@ -132,6 +134,7 @@ class ParseWorktreeListTests(unittest.TestCase):
             'worktree /w/main',
             'HEAD %s' % SHA,
             'branch refs/heads/main',
+            '',
             'worktree /w/detached',
             'HEAD %s' % SHA2,
             'detached',
@@ -149,6 +152,7 @@ class ParseWorktreeListTests(unittest.TestCase):
         text = nul(
             'worktree /w/bare.git',
             'bare',
+            '',
             'worktree /w/main',
             'HEAD %s' % SHA,
             'branch refs/heads/main',
@@ -176,8 +180,7 @@ class ParseWorktreeListTests(unittest.TestCase):
             'worktree /w/locked',
             'HEAD %s' % SHA,
             'branch refs/heads/main',
-            'locked',
-            'reason: keep for migration',
+            'locked keep for migration',
         )
         (entry,) = parse_worktree_list(text)
         self.assertTrue(entry.locked)
@@ -201,8 +204,8 @@ class ParseWorktreeListTests(unittest.TestCase):
             'worktree /w/p1',
             'HEAD %s' % SHA,
             'branch refs/heads/one',
-            'prunable',
-            'reason: gitdir missing',
+            'prunable gitdir missing',
+            '',
             'worktree /w/p2',
             'HEAD %s' % SHA2,
             'branch refs/heads/two',
@@ -219,16 +222,29 @@ class ParseWorktreeListTests(unittest.TestCase):
             'worktree /w/both',
             'HEAD %s' % SHA,
             'branch refs/heads/main',
-            'locked',
-            'reason: pinned',
-            'prunable',
-            'reason: stale gitdir',
+            'locked pinned',
+            'prunable stale gitdir',
         )
         (entry,) = parse_worktree_list(text)
         self.assertTrue(entry.locked)
         self.assertEqual(entry.lock_reason, 'pinned')
         self.assertTrue(entry.prunable)
         self.assertEqual(entry.prunable_reason, 'stale gitdir')
+
+    def test_embedded_newlines_in_path_and_reasons(self):
+        text = nul(
+            'worktree /w/dir\nwith\nnewlines',
+            'HEAD %s' % SHA,
+            'branch refs/heads/main',
+            'locked line one\nline two',
+            'prunable stale\ngitdir',
+        )
+        (entry,) = parse_worktree_list(text)
+        self.assertEqual(entry.path, '/w/dir\nwith\nnewlines')
+        self.assertTrue(entry.locked)
+        self.assertEqual(entry.lock_reason, 'line one\nline two')
+        self.assertTrue(entry.prunable)
+        self.assertEqual(entry.prunable_reason, 'stale\ngitdir')
 
     def test_full_sha_head_is_accepted(self):
         text = nul(
@@ -290,9 +306,9 @@ class ParseWorktreeListTests(unittest.TestCase):
                 'branch refs/heads/m', 'branch refs/heads/other'),
             DuplicatedAttribute, 'DUPLICATED_ATTRIBUTE')
 
-    def test_worktree_field_starts_a_new_entry(self):
-        # A ``worktree`` field never repeats an attribute inside one
-        # entry: it closes the open entry and starts the next one.
+    def test_worktree_without_record_separator_is_refused(self):
+        # A new ``worktree`` field without the empty record separator
+        # (``\0\0``) is a duplicated attribute inside the open entry.
         text = nul(
             'worktree /w/main',
             'HEAD %s' % SHA,
@@ -301,11 +317,8 @@ class ParseWorktreeListTests(unittest.TestCase):
             'HEAD %s' % SHA2,
             'detached',
         )
-        main, other = parse_worktree_list(text)
-        self.assertEqual(main.path, '/w/main')
-        self.assertEqual(other.path, '/w/other')
-        self.assertTrue(other.detached)
-        self.assertIsNone(other.branch)
+        expect_refusal(self, text, DuplicatedAttribute,
+                       'DUPLICATED_ATTRIBUTE')
 
     def test_empty_path(self):
         expect_refusal(self, nul('worktree ', 'HEAD %s' % SHA,
@@ -341,23 +354,26 @@ class ParseWorktreeListTests(unittest.TestCase):
             self,
             'worktree /w/main\0HEAD %s\0branch refs/heads/m' % SHA,
             IncompleteEntry, 'INCOMPLETE_ENTRY')
+        expect_refusal(
+            self,
+            'worktree /w/main\0HEAD %s\0branch refs/heads/m\0' % SHA,
+            IncompleteEntry, 'INCOMPLETE_ENTRY')
 
-    def test_reason_not_following_locked_or_prunable(self):
+    def test_separate_reason_attribute_is_refused(self):
         expect_refusal(
             self,
             nul('worktree /w/main', 'HEAD %s' % SHA,
-                'branch refs/heads/m', 'reason: orphan'),
-            MisplacedReason, 'MISPLACED_REASON')
+                'branch refs/heads/m', 'locked', 'reason: orphan'),
+            MalformedPorcelain, 'MALFORMED_PORCELAIN')
         expect_refusal(
             self,
             nul('worktree /w/main', 'HEAD %s' % SHA,
-                'branch refs/heads/m', 'locked', 'reason: one',
-                'reason: two'),
-            MisplacedReason, 'MISPLACED_REASON')
+                'branch refs/heads/m', 'locked', 'reason orphan'),
+            UnknownAttribute, 'UNKNOWN_ATTRIBUTE')
 
     def test_line_without_attribute_value_separators(self):
-        # 'not-a-line' is neither ``attribute``, ``attribute value``
-        # nor ``attribute: value``: the generic refusal applies.
+        # 'not-a-line' is neither ``attribute`` nor
+        # ``attribute value``: the generic refusal applies.
         expect_refusal(
             self,
             nul('worktree /w/main', 'HEAD %s' % SHA,

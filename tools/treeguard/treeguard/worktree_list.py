@@ -7,22 +7,20 @@ environment.  It depends only on the Python standard library and on no
 other TreeGuard module.  Running Git and comparing the entries against
 registry records are later slices.
 
-Input format (one field per porcelain line, fields NUL-separated, the
-final field followed by a trailing NUL; each ``worktree`` field begins
-a new entry)::
+Input format (one field per porcelain line, fields NUL-separated, each
+record terminated by an empty NUL-terminated field so records are
+separated by ``\\0\\0`` and the final record ends with ``\\0\\0``)::
 
     worktree /path/to/main
     HEAD <sha>
     branch refs/heads/main
     bare
-    locked
-    reason: <text>
-    prunable
-    reason: <text>
+    locked <optional reason>
+    prunable <optional reason>
 
 Every entry that carries a ``HEAD`` line also carries exactly one of
-``branch`` / ``detached``; a ``reason`` line immediately follows the
-``locked`` or ``prunable`` line that refers to it.
+``branch`` / ``detached``; ``locked`` and ``prunable`` carry their
+optional reason text after a single space on the same field.
 """
 
 import re
@@ -34,7 +32,6 @@ __all__ = [
     'IncompleteEntry',
     'InvalidHEAD',
     'MalformedPorcelain',
-    'MisplacedReason',
     'UnknownAttribute',
     'WorktreeEntry',
     'parse_worktree_list',
@@ -44,9 +41,10 @@ __all__ = [
 _SHA_RE = re.compile(r'\A[0-9a-f]{40}([0-9a-f]{24})?\Z')
 
 # An attribute is a bare word, optionally followed by a space-separated
-# value (``branch refs/heads/x``) or a ``: ``-separated value
-# (``reason: text``).  Values may contain anything, including colons.
-_LINE_RE = re.compile(r'\A([A-Za-z_]+)(:( .*))?( .*)?\Z')
+# value (``branch refs/heads/x``, ``locked reason``).  Values may
+# contain any character other than NUL, including embedded newlines and
+# colons.
+_LINE_RE = re.compile(r'\A([A-Za-z_]+)(?: (.*))?\Z', re.DOTALL)
 
 _WORKTREE_ATTR = 'worktree'
 _HEAD_ATTR = 'HEAD'
@@ -55,7 +53,6 @@ _DETACHED_ATTR = 'detached'
 _BARE_ATTR = 'bare'
 _LOCK_ATTR = 'locked'
 _PRUNABLE_ATTR = 'prunable'
-_REASON_ATTR = 'reason'
 
 
 class MalformedPorcelain(ValueError):
@@ -103,12 +100,6 @@ class IncompleteEntry(MalformedPorcelain):
     """A worktree entry is missing the lines that complete it."""
 
     REASON = 'INCOMPLETE_ENTRY'
-
-
-class MisplacedReason(MalformedPorcelain):
-    """A ``reason`` line does not directly follow ``locked``/``prunable``."""
-
-    REASON = 'MISPLACED_REASON'
 
 
 class WorktreeEntry(object):
@@ -168,22 +159,18 @@ class WorktreeEntry(object):
 
 
 def _parse_line(line):
-    """Split one porcelain line into (attribute, value).
+    """Split one porcelain field into (attribute, value).
 
     Raises:
-        MalformedPorcelain: the line is not ``attribute``,
-            ``attribute value`` or ``attribute: value``.
+        MalformedPorcelain: the field is not ``attribute`` or
+            ``attribute value``.
     """
     match = _LINE_RE.match(line)
     if match is None:
         raise MalformedPorcelain(
             'malformed porcelain: %s' % MalformedPorcelain.REASON)
     if match.group(2) is not None:
-        # ``attribute: value`` (the space after the colon belongs to the
-        # separator, not to the value).
-        return match.group(1), match.group(3)[1:]
-    if match.group(4) is not None:
-        return match.group(1), match.group(4)[1:]
+        return match.group(1), match.group(2)
     return match.group(1), ''
 
 
@@ -217,48 +204,32 @@ def parse_worktree_list(text):
             characters, an entry missing its ``branch``/``detached``
             line, and an unterminated final entry.
     """
-    if isinstance(text, (bytes, bytearray, memoryview)):
+    if not isinstance(text, str):
         raise TypeError('expected str, got %s' % type(text).__name__)
+    if text == '':
+        return []
+    if not text.endswith('\0'):
+        _fail(IncompleteEntry)
     entries = []
     entry = None
     seen = set()
-    previous = None
-    for field in text.split('\0'):
+    for field in text[:-1].split('\0'):
         if field == '':
-            # Record boundary: flush the current entry (if any).
+            # Empty record separator: flush the current entry (if any).
             if entry is not None:
                 _finalize(entry)
                 entries.append(entry)
             entry = None
             seen = set()
-            previous = None
             continue
         attribute, value = _parse_line(field)
-        if attribute == _WORKTREE_ATTR:
-            # A ``worktree`` field begins a new record; the record
-            # currently open (if any) ends there.
-            if entry is not None:
-                _finalize(entry)
-                entries.append(entry)
+        if entry is None:
+            if attribute != _WORKTREE_ATTR:
+                _fail(AttributeBeforeWorktree)
             if value == '':
                 _fail(EmptyPath)
             entry = WorktreeEntry(path=value)
-            seen = set()
-            seen.add(attribute)
-            previous = attribute
-            continue
-        if entry is None:
-            # Any other attribute before the first ``worktree`` line.
-            _fail(AttributeBeforeWorktree)
-        if attribute == _REASON_ATTR:
-            if previous == _LOCK_ATTR and entry.lock_reason is None:
-                entry.lock_reason = value
-            elif previous == _PRUNABLE_ATTR \
-                    and entry.prunable_reason is None:
-                entry.prunable_reason = value
-            else:
-                _fail(MisplacedReason)
-            previous = attribute
+            seen = {attribute}
             continue
         if attribute in seen:
             _fail(DuplicatedAttribute)
@@ -285,8 +256,7 @@ def parse_worktree_list(text):
                 entry.prunable_reason = value
         else:
             _fail(UnknownAttribute)
-        previous = attribute
     if entry is not None:
-        # The final record lacks its terminating NUL.
+        # The final record lacks its empty record separator.
         _fail(IncompleteEntry)
     return entries
