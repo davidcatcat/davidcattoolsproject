@@ -1401,12 +1401,13 @@ class ConcurrencyGuardTests(unittest.TestCase):
 
             # Now clear the local hold and simulate a failing run whose own cancel claim succeeds.
             hold_path.unlink(missing_ok=True)
+            cancelled_launch = {}
 
             def fail_launch_then_cancel_claim(argv, script, _timeout):
                 if script == rdr._HOST_CANCEL_CLAIM_SCRIPT:
                     return _run_host_script(script, argv, current_boot[0])
-                captured_launch['argv'] = tuple(argv)
-                captured_launch['script'] = script
+                cancelled_launch['argv'] = tuple(argv)
+                cancelled_launch['script'] = script
                 raise ConnectionError('transport failed before reaching host')
 
             res_cancelled = rdr.run_remote_developer(
@@ -1425,17 +1426,17 @@ class ConcurrencyGuardTests(unittest.TestCase):
             self.assertEqual(res_cancelled['code'], rrp.REMOTE_CONNECTION_FAILED)
             self.assertTrue(res_cancelled['process_cleanup_confirmed'])
             self.assertFalse(hold_path.exists())
-            cancelled_decision = Path(
-                json.loads(
-                    base64.b64decode(
-                        captured_launch['script'].split("base64.b64decode('", 1)[1].split("'", 1)[0]
-                    ).decode('utf-8')
-                )['launch_record_path']
+            cancelled_payload = json.loads(
+                base64.b64decode(
+                    cancelled_launch['script'].split("base64.b64decode('", 1)[1].split("'", 1)[0]
+                ).decode('utf-8')
             )
+            cancelled_decision = Path(cancelled_payload['launch_record_path'])
             self.assertEqual(json.loads(cancelled_decision.read_text(encoding='utf-8')), {'decision': 'cancel'})
 
             # Now the late launch arrives on the host -> must refuse and start nothing.
-            late_cp = _run_host_script(captured_launch['script'], captured_launch['argv'], current_boot[0])
+            Path(cancelled_payload['dir']).mkdir(parents=True, exist_ok=True)
+            late_cp = _run_host_script(cancelled_launch['script'], cancelled_launch['argv'], current_boot[0])
             with self.assertRaises(RouteError) as late_ctx:
                 rrp._parse_framed_output(late_cp.stdout, max_stdout_bytes=65536, max_stderr_bytes=65536)
             self.assertEqual(late_ctx.exception.code, rrp.REMOTE_LAUNCH_DECISION_EXISTS)
