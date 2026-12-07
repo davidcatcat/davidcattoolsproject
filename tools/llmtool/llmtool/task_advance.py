@@ -8545,18 +8545,20 @@ def _ff_writer_lock(root):
     fd = None
     try:
         lock_path = os.path.join(root, '.git', _FF_LOCK_NAME)
-        if not os.path.islink(lock_path):
-            flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
-            try:
-                fd = os.open(lock_path, flags, 0o600)
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            except OSError:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                    fd = None
+        if os.path.islink(lock_path):
+            raise _FastForwardRefused('UNKNOWN')
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = None
+            raise _FastForwardRefused('UNKNOWN') from None
         yield
     finally:
         if fd is not None:
@@ -8575,24 +8577,27 @@ def _ff_writer_lock(root):
 def _fast_forward_until_settled(root, run):
     if not _ff_root_ok(root):
         return 'ROOT_INVALID'
-    with _ff_writer_lock(root):
-        seen = {}
-        before = _ff_observe(run, root)
-        while True:
-            try:
-                _fast_forward_steps(root, run, seen)
-                return None
-            except _FastForwardRefused as refused:
-                reason = refused.reason if refused.reason in _FF_REASONS else 'UNKNOWN'
-            if reason == 'ROOT_INVALID':
-                return reason
-            after = _ff_observe(run, root)
-            on_main, main, _status = after
-            if on_main is True and _ff_is_ancestor(run, root, seen.get('merged'), main):
-                return None
-            if reason in _FF_FINAL_REASONS or not _ff_moved(run, root, before, after):
-                return reason
-            before = after
+    try:
+        with _ff_writer_lock(root):
+            seen = {}
+            before = _ff_observe(run, root)
+            while True:
+                try:
+                    _fast_forward_steps(root, run, seen)
+                    return None
+                except _FastForwardRefused as refused:
+                    reason = refused.reason if refused.reason in _FF_REASONS else 'UNKNOWN'
+                if reason == 'ROOT_INVALID':
+                    return reason
+                after = _ff_observe(run, root)
+                on_main, main, _status = after
+                if on_main is True and _ff_is_ancestor(run, root, seen.get('merged'), main):
+                    return None
+                if reason in _FF_FINAL_REASONS or not _ff_moved(run, root, before, after):
+                    return reason
+                before = after
+    except _FastForwardRefused as refused:
+        return refused.reason if refused.reason in _FF_REASONS else 'UNKNOWN'
 
 
 def _fast_forward_after_merge(result, d6, git_runner):

@@ -504,6 +504,53 @@ class FastForwardOverlapTests(_Base):
         self.assertIsNone(outcome.get('b'))
         self.assert_at_origin_main(repos, m2, second, 'mid-read-tree overlap')
 
+    def test_writer_lock_acquisition_failure_refuses_without_running_git(self):
+        """A symlink lock or OSError from open/flock must fail closed without running git."""
+        lock_name = task_advance._FF_LOCK_NAME
+        orig_open = os.open
+
+        def open_raises(path, flags, mode=0o777):
+            if os.path.basename(path) == lock_name:
+                raise OSError('open refused')
+            return orig_open(path, flags, mode)
+
+        for kind in ('symlink', 'open_oserror', 'flock_oserror'):
+            with self.subTest(kind):
+                repos = self.repos()
+                target = repos.publish_c2()
+                before = repos.heads()
+                git_calls = []
+
+                def counting_runner(root, args):
+                    git_calls.append(list(args))
+                    return repos.run(root, args)
+
+                lock_path = os.path.join(repos.canon, '.git', lock_name)
+                result = {'step': 'MERGED', 'codes': []}
+                d6 = {'common_dir': os.path.join(repos.canon, '.git')}
+
+                with contextlib.ExitStack() as stack:
+                    if kind == 'symlink':
+                        os.symlink(os.path.join(repos.canon, 'a.txt'), lock_path)
+                    elif kind == 'open_oserror':
+                        stack.enter_context(patch.object(
+                            task_advance.os, 'open', side_effect=open_raises))
+                    elif kind == 'flock_oserror':
+                        stack.enter_context(patch.object(
+                            task_advance.fcntl, 'flock', side_effect=OSError('flock refused')))
+                    task_advance._fast_forward_after_merge(result, d6, counting_runner)
+
+                self.assertEqual(result, {'step': 'MERGED', 'codes': [CODE],
+                                          REASON_KEY: 'UNKNOWN'})
+                self.assertEqual(git_calls, [])
+                self.assertEqual(repos.heads(), before)
+                self.assertEqual(repos.heads()['refs/heads/main'], repos.c1)
+                if kind == 'symlink':
+                    os.unlink(lock_path)
+                # Lock state (_FF_ACTIVE_RUNS) was cleaned up so a subsequent run succeeds.
+                self.assertIsNone(repos.fast_forward())
+                self.assertEqual(repos.heads()['refs/heads/main'], target)
+
 
 class FastForwardAttemptsEndTests(_Base):
     """A new attempt runs only after main or the working tree was seen to move."""
