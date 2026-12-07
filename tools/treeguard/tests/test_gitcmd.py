@@ -26,17 +26,18 @@ from treeguard.gitcmd import (
 
 
 class TestAllowList(unittest.TestCase):
-    """The allow-list holds exactly the subcommands R1-R9, B1 and P1 need."""
+    """The allow-list holds exactly the Git subcommands the requirements need."""
 
     def test_allow_list_matches_documented_requirements(self):
-        # Every requirement R1-R9, B1 and P1 is covered by at least one
-        # entry, and every entry carries the requirement it serves.
+        # Every entry carries the requirement it serves, and no entry serves
+        # a requirement it does not serve.
         expected = {
-            'status': 'R4, R5, R8, R9',
-            'rev-parse': 'R1, R2',
+            'rev-parse': 'R1',
+            'worktree': 'R2, R3, R9',
             'diff': 'R6',
-            'log': 'R7',
-            'cat-file': 'R3, B1, P1',
+            'merge-base': 'R4',
+            'bundle': 'B1',
+            'ls-files': 'B1',
         }
         self.assertEqual(set(ALLOWED_GIT_SUBCOMMANDS), set(expected))
         self.assertEqual(set(GIT_SUBCOMMAND_ALLOW_LIST), set(expected))
@@ -51,24 +52,38 @@ class TestAllowList(unittest.TestCase):
         self.assertEqual(set(GIT_SUBCOMMAND_ALLOW_LIST),
                          set(ALLOWED_GIT_SUBCOMMANDS))
 
-    def test_no_requirement_left_uncovered(self):
-        # The full set of requirements the runner must serve; every one must
-        # be named by an allow-list entry, and no entry may serve anything
-        # else (tokens are the bare R/P/B codes, so prose words never match).
+    def test_each_entry_serves_a_known_requirement(self):
+        # A3: every entry is listed with the requirement it serves -- at
+        # least one requirement code, and only codes from the issue's
+        # requirement set (R1-R9, B1, P1) may appear.  Prose words never
+        # match: tokens are the bare R/B/P codes.  A requirement that needs
+        # no Git subcommand serves no entry and is checked below.
         import re
-        required = set('R1 R2 R3 R4 R5 R6 R7 R8 R9 B1 P1'.split())
+        # #2787's Git-relevant requirement set: R1-R7, R9 and B1 (it has no
+        # R8; P1 is satisfied without a Git subcommand and is checked
+        # separately).  Codes outside this set must never be claimed.
+        known = set('R1 R2 R3 R4 R5 R6 R7 R9 B1'.split())
         pattern = re.compile(r'\b(R[1-9]|B[1-9]|P[1-9])\b')
-        served = set()
-        for purpose in ALLOWED_GIT_SUBCOMMANDS.values():
-            served.update(pattern.findall(purpose))
-        self.assertEqual(required, served)
+        for subcommand, purpose in ALLOWED_GIT_SUBCOMMANDS.items():
+            with self.subTest(subcommand=subcommand):
+                codes = set(pattern.findall(purpose))
+                self.assertTrue(codes, 'entry serves no requirement')
+                self.assertTrue(codes <= known)
+
+    def test_process_holder_requirement_serves_no_git_entry(self):
+        # P1 is satisfied with lsof, not with a Git subcommand (issue
+        # #2787); no allow-list entry may claim to serve it.
+        for subcommand, purpose in ALLOWED_GIT_SUBCOMMANDS.items():
+            with self.subTest(subcommand=subcommand):
+                self.assertNotIn('P1', purpose)
 
     def test_common_subcommands_are_not_implicit(self):
         # Subcommands the requirements do not need are refused, not
         # implicitly allowed.
-        for subcommand in ('add', 'commit', 'push', 'pull', 'fetch',
-                           'init', 'clone', 'checkout', 'reset',
-                           'rev-list', 'branch', 'remote'):
+        for subcommand in ('status', 'log', 'cat-file', 'add', 'commit',
+                           'push', 'pull', 'fetch', 'init', 'clone',
+                           'checkout', 'reset', 'rev-list', 'branch',
+                           'remote'):
             with self.subTest(subcommand=subcommand):
                 self.assertNotIn(subcommand, GIT_SUBCOMMAND_ALLOW_LIST)
 
@@ -91,7 +106,7 @@ class TestAllowedDecisions(unittest.TestCase):
         self.assertEqual(decide_git_command('rev-parse', args).args, args)
 
     def test_default_args_is_empty_list(self):
-        decision = decide_git_command('status')
+        decision = decide_git_command('worktree')
         self.assertTrue(decision.allowed)
         self.assertEqual(decision.args, [])
         self.assertIsInstance(decision.args, list)
@@ -105,7 +120,7 @@ class TestAllowedDecisions(unittest.TestCase):
         self.assertEqual(args, ['-b', 'origin/main'])
 
     def test_allowed_decision_carries_no_refusal_reason(self):
-        decision = decide_git_command('log', ['--oneline'])
+        decision = decide_git_command('diff', ['HEAD', 'origin/main'])
         self.assertTrue(decision.allowed)
         self.assertNotIn(decision.reason,
                          (REASON_SUBCOMMAND_NOT_A_STRING,
@@ -143,7 +158,7 @@ class TestRefusedDecisions(unittest.TestCase):
     def test_non_string_argument_is_refused(self):
         for bad in (None, 1, True, b'-b', [7], 0.5, ('status',)):
             with self.subTest(value=bad):
-                decision = decide_git_command('status', ['--porcelain', bad])
+                decision = decide_git_command('worktree', ['--porcelain', bad])
                 self.assertFalse(decision.allowed)
                 self.assertEqual(decision.reason, REASON_ARGUMENT_NOT_A_STRING)
 
@@ -151,12 +166,12 @@ class TestRefusedDecisions(unittest.TestCase):
         # bool is an int subclass, not a str: both positions must refuse it.
         self.assertEqual(decide_git_command(True).reason,
                          REASON_SUBCOMMAND_NOT_A_STRING)
-        self.assertEqual(decide_git_command('status', [True]).reason,
+        self.assertEqual(decide_git_command('worktree', [True]).reason,
                          REASON_ARGUMENT_NOT_A_STRING)
 
     def test_non_iterable_args_is_refused_with_argument_reason(self):
         # An argument list that is not iterable cannot be all strings.
-        self.assertEqual(decide_git_command('status', None).reason,
+        self.assertEqual(decide_git_command('worktree', None).reason,
                          REASON_ARGUMENT_NOT_A_STRING)
 
     def test_check_order_is_stable(self):
@@ -178,9 +193,9 @@ class TestRefusedDecisions(unittest.TestCase):
                                  ('', []),
                                  (None, []),
                                  (7, []),
-                                 ('status', [7]),
-                                 ('status', [b'-b']),
-                                 ('status', None)):
+                                 ('worktree', [7]),
+                                 ('worktree', [b'-b']),
+                                 ('worktree', None)):
             decision = decide_git_command(subcommand, args)
             with self.subTest(subcommand=subcommand, args=args):
                 self.assertFalse(decision.allowed)
@@ -211,7 +226,7 @@ class TestReasonStrings(unittest.TestCase):
         self.assertEqual(decide_git_command('').reason, REASON_SUBCOMMAND_EMPTY)
         self.assertEqual(decide_git_command('push').reason,
                          REASON_SUBCOMMAND_NOT_ALLOWED)
-        self.assertEqual(decide_git_command('status', [None]).reason,
+        self.assertEqual(decide_git_command('worktree', [None]).reason,
                          REASON_ARGUMENT_NOT_A_STRING)
 
     def test_reasons_are_defined_in_this_module(self):

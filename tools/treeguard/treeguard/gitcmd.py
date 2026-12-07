@@ -31,15 +31,18 @@ REASON_SUBCOMMAND_NOT_ALLOWED = 'SUBCOMMAND_NOT_ALLOWED'
 REASON_ARGUMENT_NOT_A_STRING = 'ARGUMENT_NOT_A_STRING'
 
 # The allow-list holds only the subcommands the G1 requirements R1-R9, B1 and
-# P1 of issue #2787 need, each paired with the requirement it serves.  Any
+# P1 of issue #2787 need, each paired with the requirement it serves.
+# A requirement that is satisfied without a Git subcommand serves no entry:
+# P1 is the process-holder discovery (lsof), not a Git operation.  Any
 # addition must extend this mapping with its own requirement and update the
 # pinned tests; nothing else may reach the Git runner.
 ALLOWED_GIT_SUBCOMMANDS = {
-    'status': 'R4, R5, R8, R9 worktree and index state',
-    'rev-parse': 'R1, R2 HEAD, ref and commit identifier resolution',
-    'diff': 'R6 tree-content comparison between commits',
-    'log': 'R7 history and ancestry traversal',
-    'cat-file': 'R3, B1, P1 blob and commit object contents and metadata',
+    'rev-parse': 'R1 resolving HEAD, refs and commit identifiers',
+    'worktree': 'R2 worktree add, R3 worktree verify via list, R9 worktree lock',
+    'diff': 'R6 comparing tree contents between commits',
+    'merge-base': 'R4 ancestry check (new head descends from base)',
+    'bundle': 'B1 repository backup as a bundle',
+    'ls-files': 'B1 untracked-file detection via --others --exclude-standard',
 }
 
 # Immutable view of the allowed subcommands (the keys of the mapping above).
