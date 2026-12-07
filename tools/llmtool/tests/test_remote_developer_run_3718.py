@@ -685,6 +685,130 @@ class ConcurrencyGuardTests(unittest.TestCase):
                     proc.kill()
                     proc.wait(timeout=5)
 
+    def test_unknown_process_cleanup_holds_host_and_clears_only_on_confirmed_absence(self):
+        host = 'held-host.example'
+        hold_path = rdr._host_hold_path(host.casefold())
+        hold_path.unlink(missing_ok=True)
+        self.addCleanup(lambda: hold_path.unlink(missing_ok=True))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+
+            def timeout_after_start(argv, _script, _timeout):
+                raise subprocess.TimeoutExpired(
+                    cmd=list(argv),
+                    timeout=10,
+                    output=b'LLMTOOL_RUN_V1:STARTED\n',
+                )
+
+            dir_t1 = _ScriptedDirTransport()
+            res1 = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda runner, _m: runner(['/usr/local/bin/claude', '-p', 'hi'], str(d6), {}, 10),
+                dir_transport=dir_t1,
+                process_transport=timeout_after_start,
+            )
+            self.assertFalse(res1['ok'])
+            self.assertEqual(res1['code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+            self.assertEqual(res1['removal'], 'REMOVED')
+            self.assertTrue(res1['removal_confirmed'])
+            self.assertFalse(res1['process_cleanup_confirmed'])
+            self.assertEqual(res1['underlying_code'], rrp.REMOTE_CONNECTION_LOST)
+            self.assertEqual([c[0] for c in dir_t1.calls], ['prepare', 'remove'])
+            self.assertTrue(hold_path.exists())
+
+            # 1. Host check finds an active process -> hold kept, zero CLI launches.
+            dir_t2 = _ScriptedDirTransport()
+            check_calls_active = []
+
+            def check_active(argv, _script, _timeout):
+                check_calls_active.append(tuple(argv))
+                return subprocess.CompletedProcess(argv, 0, b'{"ok":true,"active":true}\n', b'')
+
+            res2 = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda _r, _m: AssertionError('must not launch CLI while held'),
+                dir_transport=dir_t2,
+                process_transport=check_active,
+            )
+            self.assertFalse(res2['ok'])
+            self.assertEqual(res2['code'], rdr.REMOTE_HOST_HELD)
+            self.assertFalse(res2['process_cleanup_confirmed'])
+            self.assertEqual(len(check_calls_active), 1)
+            self.assertEqual(dir_t2.calls, [])
+            self.assertTrue(hold_path.exists())
+
+            # 2. Host check fails or cannot be read -> hold kept, zero CLI launches.
+            bad_checks = (
+                subprocess.CompletedProcess([], 1, b'', b'err'),
+                subprocess.CompletedProcess([], 0, b'not-json', b''),
+                subprocess.CompletedProcess([], 0, b'{"ok":false,"code":"PROC_UNAVAILABLE"}', b''),
+                subprocess.TimeoutExpired(cmd=['ssh'], timeout=30),
+            )
+            for bad in bad_checks:
+                with self.subTest(bad=bad):
+                    dir_t_bad = _ScriptedDirTransport()
+
+                    def check_bad(argv, _script, _timeout, outcome=bad):
+                        if isinstance(outcome, BaseException):
+                            raise outcome
+                        return outcome
+
+                    res_bad = rdr.run_remote_developer(
+                        host_entry=_host_entry(host=host),
+                        d6_root=d6,
+                        head_sha=SHA,
+                        ref=REF,
+                        write_paths=(),
+                        account_name='acct-alpha',
+                        run_fn=lambda _r, _m: AssertionError('must not launch CLI while held'),
+                        dir_transport=dir_t_bad,
+                        process_transport=check_bad,
+                    )
+                    self.assertFalse(res_bad['ok'])
+                    self.assertEqual(res_bad['code'], rdr.REMOTE_HOST_HELD)
+                    self.assertEqual(dir_t_bad.calls, [])
+                    self.assertTrue(hold_path.exists())
+
+            # 3. Host check confirms no active process -> hold ended, new run admitted.
+            dir_t3 = _ScriptedDirTransport()
+            proc_calls = []
+
+            def check_none_then_run(argv, _script, _timeout):
+                proc_calls.append(tuple(argv))
+                if len(proc_calls) == 1:
+                    return subprocess.CompletedProcess(argv, 0, b'{"ok":true,"active":false}\n', b'')
+                frames = b'LLMTOOL_RUN_V1:STARTED\nO 2\nokE 0\nX 0\n'
+                return subprocess.CompletedProcess(argv, 0, frames, b'')
+
+            res3 = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda runner, _m: runner(['/usr/local/bin/claude', '-p', 'ok'], str(d6), {}, 10),
+                dir_transport=dir_t3,
+                process_transport=check_none_then_run,
+            )
+            self.assertTrue(res3['ok'], res3)
+            self.assertTrue(res3['process_cleanup_confirmed'])
+            self.assertEqual([c[0] for c in dir_t3.calls], ['prepare', 'collect', 'remove'])
+            self.assertEqual(len(proc_calls), 2)
+            self.assertFalse(hold_path.exists())
+
 
 class CleanupAndScreenRefusalTests(unittest.TestCase):
     def test_run_dir_removed_on_every_exit_path(self):
@@ -847,6 +971,160 @@ class CleanupAndScreenRefusalTests(unittest.TestCase):
             self.assertEqual(res_coll['code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
             self.assertFalse(res_coll['removal_confirmed'])
             self.assertEqual(res_coll['removal'], 'REMOVE_FAILED')
+
+    def test_sticky_unknown_across_reinvoication_and_skips_collect_apply(self):
+        host = 'sticky-host.example'
+        hold_path = rdr._host_hold_path(host.casefold())
+        hold_path.unlink(missing_ok=True)
+        self.addCleanup(lambda: hold_path.unlink(missing_ok=True))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            (d6 / 'keep.txt').write_bytes(b'original')
+
+            dir_t = _ScriptedDirTransport(entries=[{
+                'path': 'keep.txt',
+                'status': 'changed',
+                'kind': 'file',
+                'size': 7,
+                'executable': False,
+                'content_b64': base64.b64encode(b'changed').decode('ascii'),
+            }])
+            proc_calls = []
+
+            def timeout_once_then_confirm(argv, _script, _timeout):
+                proc_calls.append(tuple(argv))
+                if len(proc_calls) == 1:
+                    raise subprocess.TimeoutExpired(
+                        cmd=list(argv),
+                        timeout=10,
+                        output=b'LLMTOOL_RUN_V1:STARTED\n',
+                    )
+                return subprocess.CompletedProcess(
+                    argv, 0, b'LLMTOOL_RUN_V1:STARTED\nO 2\nokE 0\nX 0\n', b''
+                )
+
+            seen = {}
+
+            def swallowing_caller(runner, _mapper):
+                try:
+                    runner(['/usr/local/bin/claude', '-p', 'first'], str(d6), {}, 10)
+                except RouteError as exc:
+                    seen['first_err'] = exc.code
+                try:
+                    runner(['/usr/local/bin/claude', '-p', 'second'], str(d6), {}, 10)
+                except RouteError as exc:
+                    seen['second_err'] = exc.code
+                seen['status'] = runner.last_cleanup_status
+                return 'swallowed'
+
+            res = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=('keep.txt',),
+                account_name='acct-alpha',
+                run_fn=swallowing_caller,
+                dir_transport=dir_t,
+                process_transport=timeout_once_then_confirm,
+            )
+            self.assertFalse(res['ok'])
+            self.assertEqual(res['code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+            self.assertTrue(res['removal_confirmed'])
+            self.assertFalse(res['process_cleanup_confirmed'])
+            self.assertEqual(seen['first_err'], rrp.REMOTE_CONNECTION_LOST)
+            self.assertEqual(seen['second_err'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+            self.assertEqual(seen['status'], 'UNKNOWN')
+            self.assertEqual(len(proc_calls), 1)
+            self.assertEqual([c[0] for c in dir_t.calls], ['prepare', 'remove'])
+            self.assertEqual((d6 / 'keep.txt').read_bytes(), b'original')
+            self.assertTrue(hold_path.exists())
+
+    def test_confirmed_non_launch_does_not_create_hold_and_readmits(self):
+        host = 'nonlaunch-host.example'
+        hold_path = rdr._host_hold_path(host.casefold())
+        hold_path.unlink(missing_ok=True)
+        self.addCleanup(lambda: hold_path.unlink(missing_ok=True))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            dir_t1 = _ScriptedDirTransport()
+            proc_t1 = _framed_process_transport()
+
+            res1 = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda runner, _m: runner(['/wrong/executable'], str(d6), {}, 10),
+                dir_transport=dir_t1,
+                process_transport=proc_t1,
+            )
+            self.assertFalse(res1['ok'])
+            self.assertEqual(res1['code'], rrp.REMOTE_RUN_INVALID)
+            self.assertTrue(res1['process_cleanup_confirmed'])
+            self.assertEqual(proc_t1.calls, [])
+            self.assertFalse(hold_path.exists())
+
+            dir_t2 = _ScriptedDirTransport()
+            proc_t2 = _framed_process_transport()
+            res2 = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda _r, _m: 'ok-after-nonlaunch',
+                dir_transport=dir_t2,
+                process_transport=proc_t2,
+            )
+            self.assertTrue(res2['ok'], res2)
+            self.assertEqual(proc_t2.calls, [])
+
+    def test_unconfirmed_removal_and_unconfirmed_process_cleanup_reported_separately(self):
+        host = 'both-unconfirmed.example'
+        hold_path = rdr._host_hold_path(host.casefold())
+        hold_path.unlink(missing_ok=True)
+        self.addCleanup(lambda: hold_path.unlink(missing_ok=True))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            dir_t = _ScriptedDirTransport(
+                remove_fail=json.dumps({'ok': False, 'code': 'REMOVE_FAILED'}).encode('utf-8')
+            )
+
+            def timeout_after_start(argv, _script, _timeout):
+                raise subprocess.TimeoutExpired(
+                    cmd=list(argv),
+                    timeout=10,
+                    output=b'LLMTOOL_RUN_V1:STARTED\n',
+                )
+
+            res = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda runner, _m: runner(['/usr/local/bin/claude', '-p', 'hi'], str(d6), {}, 10),
+                dir_transport=dir_t,
+                process_transport=timeout_after_start,
+            )
+            self.assertFalse(res['ok'])
+            self.assertEqual(res['code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+            self.assertEqual(res['removal'], 'REMOVE_FAILED')
+            self.assertFalse(res['removal_confirmed'])
+            self.assertFalse(res['process_cleanup_confirmed'])
+            self.assertEqual(res['underlying_code'], rrp.REMOTE_CONNECTION_LOST)
+            self.assertTrue(hold_path.exists())
 
 
 class MapperTests(unittest.TestCase):

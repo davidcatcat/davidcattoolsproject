@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import stat
@@ -27,6 +28,61 @@ REMOTE_RUN_TIMEOUT = 'REMOTE_RUN_TIMEOUT'
 REMOTE_CALLER_FAILED = 'REMOTE_CALLER_FAILED'
 REMOTE_APPLY_FAILED = 'REMOTE_APPLY_FAILED'
 REMOTE_REMOVAL_UNCONFIRMED = 'REMOTE_REMOVAL_UNCONFIRMED'
+REMOTE_PROCESS_CLEANUP_UNCONFIRMED = 'REMOTE_PROCESS_CLEANUP_UNCONFIRMED'
+REMOTE_HOST_HELD = 'REMOTE_HOST_HELD'
+
+_HOST_CHECK_TIMEOUT_SECONDS = 30
+_HOST_CHECK_ANSWER_LIMIT = 4096
+
+_HOST_PROCESS_CHECK_SCRIPT = r'''import json, os, re, sys
+
+RUN_DIR_PART = re.compile(r'^llmtool-run-dir\.[0-9a-f]{32}$')
+
+def main():
+    if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        return {'ok': False, 'code': 'ROOT_REFUSED'}
+    if not os.path.isdir('/proc'):
+        return {'ok': False, 'code': 'PROC_UNAVAILABLE'}
+    uid = os.geteuid()
+    self_pid = str(os.getpid())
+    unreadable = False
+    try:
+        entries = os.listdir('/proc')
+    except OSError:
+        return {'ok': False, 'code': 'PROC_UNAVAILABLE'}
+    for name in entries:
+        if not name.isdigit() or name == self_pid:
+            continue
+        proc_dir = '/proc/' + name
+        try:
+            st = os.lstat(proc_dir)
+        except OSError:
+            continue
+        if st.st_uid != uid:
+            continue
+        try:
+            cwd = os.readlink(proc_dir + '/cwd')
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            unreadable = True
+            continue
+        if cwd.endswith(' (deleted)'):
+            cwd = cwd[:-10]
+        parts = [p for p in cwd.split('/') if p]
+        if any(RUN_DIR_PART.fullmatch(part) is not None for part in parts):
+            return {'ok': True, 'active': True}
+    if unreadable:
+        return {'ok': False, 'code': 'CWD_UNREADABLE'}
+    return {'ok': True, 'active': False}
+
+try:
+    reply = main()
+except Exception:
+    reply = {'ok': False, 'code': 'CHECK_FAILED'}
+sys.stdout.write(json.dumps(reply, separators=(',', ':'), sort_keys=True))
+sys.stdout.flush()
+'''
 
 _REQUIRED_HOST_KEYS = frozenset(('host', 'user', 'repo_path', 'executable', 'config_dirs'))
 _ALLOWED_HOST_KEYS = _REQUIRED_HOST_KEYS | frozenset(('port', 'base'))
@@ -202,6 +258,98 @@ def _release_host_lock(host_key: str, fd: int) -> None:
     finally:
         with _ACTIVE_HOSTS_LOCK:
             _ACTIVE_HOSTS.discard(host_key)
+
+
+def _host_hold_path(host_key: str) -> Path:
+    digest = hashlib.sha256(host_key.encode('utf-8')).hexdigest()
+    return _lock_dir() / f'{digest}.hold'
+
+
+def _has_host_hold(host_key: str) -> bool:
+    hold_path = _host_hold_path(host_key)
+    try:
+        os.lstat(hold_path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _persist_host_hold(host_key: str, metadata: Mapping[str, Any]) -> None:
+    lock_dir = _lock_dir()
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    hold_path = _host_hold_path(host_key)
+    digest = hashlib.sha256(host_key.encode('utf-8')).hexdigest()
+    fd, tmp_name = tempfile.mkstemp(dir=lock_dir, prefix=f'.{digest}.hold.')
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            handle = os.fdopen(fd, 'w', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            json.dump(dict(metadata), handle, separators=(',', ':'), sort_keys=True)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, hold_path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _clear_host_hold(host_key: str) -> None:
+    _host_hold_path(host_key).unlink(missing_ok=True)
+
+
+def _check_host_no_active_run_processes(
+    *,
+    host: str,
+    user: str,
+    port: int | None,
+    timeout: int,
+    process_transport: Callable[..., Any] | None,
+) -> bool:
+    ssh_argv: list[str] = [
+        'ssh',
+        '-F', '/dev/null',
+        '-T',
+        '-o', 'BatchMode=yes',
+        '-o', 'ForwardAgent=no',
+        '-o', 'ForwardX11=no',
+        '-o', 'ClearAllForwardings=yes',
+        '-o', 'PermitLocalCommand=no',
+    ]
+    if port is not None:
+        ssh_argv.extend(['-p', str(port)])
+    ssh_argv.extend([f'{user}@{host}', 'python3', '-I', '-X', 'utf8', '-'])
+    execute_transport = process_transport if process_transport is not None else remote_run_process._ssh_transport
+    try:
+        result = execute_transport(
+            tuple(ssh_argv),
+            _HOST_PROCESS_CHECK_SCRIPT,
+            min(timeout, _HOST_CHECK_TIMEOUT_SECONDS),
+        )
+    except Exception:
+        return False
+    stdout = getattr(result, 'stdout', None)
+    returncode = getattr(result, 'returncode', None)
+    if (type(returncode) is not int or returncode != 0 or
+            type(stdout) is not bytes or len(stdout) > _HOST_CHECK_ANSWER_LIMIT):
+        return False
+    try:
+        data = json.loads(stdout.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        return False
+    return (
+        type(data) is dict and
+        set(data) == {'ok', 'active'} and
+        data.get('ok') is True and
+        data.get('active') is False
+    )
 
 
 def _write_new_inode(path: Path, data: bytes, mode: int) -> None:
@@ -382,6 +530,30 @@ def run_remote_developer(
     if lock_fd is None:
         return {'ok': False, 'code': REMOTE_HOST_BUSY, 'removal': None, 'removal_confirmed': True}
 
+    if _has_host_hold(host_key):
+        cleared = False
+        if _check_host_no_active_run_processes(
+            host=entry['host'],
+            user=entry['user'],
+            port=effective_port,
+            timeout=timeout,
+            process_transport=process_transport,
+        ):
+            try:
+                _clear_host_hold(host_key)
+                cleared = True
+            except OSError:
+                cleared = False
+        if not cleared:
+            _release_host_lock(host_key, lock_fd)
+            return {
+                'ok': False,
+                'code': REMOTE_HOST_HELD,
+                'removal': None,
+                'removal_confirmed': True,
+                'process_cleanup_confirmed': False,
+            }
+
     remote_dir: str | None = None
     removed_by_step = False
     removal_state: Any = None
@@ -389,6 +561,8 @@ def run_remote_developer(
     failure_code: str | None = None
     caller_result: Any = None
     accepted_paths: tuple[str, ...] = ()
+    hold_persisted = False
+    cleanup_uncertain = False
 
     try:
         prep = remote_run_dir.prepare(
@@ -408,7 +582,32 @@ def run_remote_developer(
             failure_code = prep.get('code', remote_run_dir.HOST_FAILED)
         else:
             remote_dir = prep['directory']
-            runner = remote_run_process.build_remote_runner(
+            base_process_transport = (
+                process_transport if process_transport is not None else remote_run_process._ssh_transport
+            )
+
+            transport_calls = 0
+
+            def tracked_process_transport(
+                ssh_argv: Sequence[str],
+                script: str,
+                call_timeout: int | float,
+            ) -> Any:
+                nonlocal hold_persisted, transport_calls
+                _persist_host_hold(
+                    host_key,
+                    {
+                        'host': host_key,
+                        'user': entry['user'],
+                        'remote_dir': remote_dir,
+                        'base': effective_base,
+                    },
+                )
+                hold_persisted = True
+                transport_calls += 1
+                return base_process_transport(ssh_argv, script, call_timeout)
+
+            raw_runner = remote_run_process.build_remote_runner(
                 host=entry['host'],
                 user=entry['user'],
                 remote_executable=entry['executable'],
@@ -416,8 +615,35 @@ def run_remote_developer(
                 expected_executable=effective_expected_exe,
                 config_dir=account_config_dir,
                 port=effective_port,
-                transport=process_transport,
+                transport=tracked_process_transport,
             )
+
+            def runner(
+                argv: Sequence[str],
+                cwd: Any,
+                env: Mapping[str, str] | None,
+                call_timeout: int | float,
+            ) -> tuple[int, bytes, bytes]:
+                nonlocal cleanup_uncertain
+                if cleanup_uncertain:
+                    runner.last_cleanup_status = 'UNKNOWN'
+                    raise RouteError(REMOTE_PROCESS_CLEANUP_UNCONFIRMED, facts={'result_known': False})
+                calls_before = transport_calls
+                try:
+                    result = raw_runner(argv, cwd, env, call_timeout)
+                except BaseException:
+                    if transport_calls > calls_before and raw_runner.last_cleanup_status != 'CONFIRMED':
+                        cleanup_uncertain = True
+                    runner.last_cleanup_status = 'UNKNOWN' if cleanup_uncertain else raw_runner.last_cleanup_status
+                    raise
+                if transport_calls > calls_before and raw_runner.last_cleanup_status != 'CONFIRMED':
+                    cleanup_uncertain = True
+                    runner.last_cleanup_status = 'UNKNOWN'
+                else:
+                    runner.last_cleanup_status = raw_runner.last_cleanup_status
+                return result
+
+            runner.last_cleanup_status = raw_runner.last_cleanup_status
             mapper = _build_mapper(remote_dir)
             try:
                 caller_result = run_fn(runner, mapper)
@@ -428,7 +654,7 @@ def run_remote_developer(
             except Exception:
                 failure_code = REMOTE_CALLER_FAILED
 
-            if failure_code is None:
+            if failure_code is None and not cleanup_uncertain:
                 collected = remote_run_dir.collect(
                     user=entry['user'],
                     host=entry['host'],
@@ -485,15 +711,30 @@ def run_remote_developer(
                     else:
                         removal_state = rem.get('code', remote_run_dir.HOST_FAILED)
                         removal_confirmed = False
+            if hold_persisted and not cleanup_uncertain:
+                try:
+                    _clear_host_hold(host_key)
+                except OSError:
+                    cleanup_uncertain = True
         finally:
             _release_host_lock(host_key, lock_fd)
 
+    if cleanup_uncertain:
+        return {
+            'ok': False,
+            'code': REMOTE_PROCESS_CLEANUP_UNCONFIRMED,
+            'removal': removal_state,
+            'removal_confirmed': removal_confirmed,
+            'process_cleanup_confirmed': False,
+            'underlying_code': failure_code,
+        }
     if not removal_confirmed:
         return {
             'ok': False,
             'code': REMOTE_REMOVAL_UNCONFIRMED,
             'removal': removal_state,
             'removal_confirmed': False,
+            'process_cleanup_confirmed': True,
         }
     if failure_code is not None:
         return {
@@ -501,6 +742,7 @@ def run_remote_developer(
             'code': failure_code,
             'removal': removal_state,
             'removal_confirmed': True,
+            'process_cleanup_confirmed': True,
         }
     return {
         'ok': True,
@@ -509,4 +751,5 @@ def run_remote_developer(
         'applied_paths': accepted_paths,
         'removal': removal_state,
         'removal_confirmed': True,
+        'process_cleanup_confirmed': True,
     }
