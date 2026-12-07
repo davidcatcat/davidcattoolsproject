@@ -329,6 +329,22 @@ def _open_confined_file(root_fd: int, rel_path: str) -> int:
                 if err_no == errno.ELOOP:
                     raise BackupError(backup_scan.REASON_SYMLINK, rel_path) from exc
                 if err_no == errno.ENOTDIR:
+                    if (
+                        os.stat in os.supports_dir_fd
+                        and os.stat in os.supports_follow_symlinks
+                    ):
+                        try:
+                            info = os.stat(
+                                component,
+                                dir_fd=current_fd,
+                                follow_symlinks=False,
+                            )
+                        except OSError:
+                            info = None
+                        if info is not None and stat.S_ISLNK(info.st_mode):
+                            raise BackupError(
+                                backup_scan.REASON_SYMLINK, rel_path,
+                            ) from exc
                     raise BackupError(
                         backup_scan.REASON_NON_REGULAR_FILE, rel_path,
                     ) from exc

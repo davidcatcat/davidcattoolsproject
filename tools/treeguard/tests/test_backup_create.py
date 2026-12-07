@@ -448,6 +448,39 @@ class BackupCreateTests(unittest.TestCase):
         self.assertEqual(caught.exception.reason, backup_scan.REASON_SYMLINK)
         self.assertFalse(self.backup_dir.exists())
 
+    def test_parent_symlink_enotdir_on_open_maps_to_symlink_reason(self) -> None:
+        nested = self.repo / 'nested'
+        (nested / 'sub').mkdir(parents=True)
+        (nested / 'sub' / 'note.txt').write_text('inside\n', encoding='utf-8')
+
+        outside = self.tmp_path / 'outside'
+        (outside / 'sub').mkdir(parents=True)
+        (outside / 'sub' / 'note.txt').write_text('outside payload\n', encoding='utf-8')
+
+        real_scan = backup_scan.scan_backup_paths
+        real_open = os.open
+
+        def swap_after_scan(root, rel_paths, exclusions=None):
+            result = real_scan(root, rel_paths, exclusions=exclusions)
+            shutil.rmtree(nested)
+            nested.symlink_to(outside)
+            return result
+
+        def linux_like_open(path, flags, mode=0o777, *, dir_fd=None):
+            if dir_fd is not None and path == 'nested':
+                raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        with mock.patch.object(
+            backup_scan, 'scan_backup_paths', side_effect=swap_after_scan,
+        ):
+            with mock.patch('os.open', side_effect=linux_like_open):
+                with self.assertRaises(backup_create.BackupError) as caught:
+                    backup_create.create_backup(self.repo, self.backup_dir)
+
+        self.assertEqual(caught.exception.reason, backup_scan.REASON_SYMLINK)
+        self.assertFalse(self.backup_dir.exists())
+
     def test_nested_untracked_file_round_trip_with_confined_open(self) -> None:
         deep_dir = self.repo / 'a' / 'b' / 'c'
         deep_dir.mkdir(parents=True)
