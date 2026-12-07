@@ -54,14 +54,14 @@ class CardPinFetchTests(unittest.TestCase):
 
     def test_failed_fetch_has_its_own_code_and_no_fetch_detail(self):
         value, exc, fetch = self._run(
-            [SkillManifestError(NOT_ON_MAIN), SkillManifestError(NOT_ON_MAIN)], False)
+            [SkillManifestError(NOT_LOCAL), SkillManifestError(NOT_LOCAL)], False)
         self.assertIsNone(value)
         self.assertEqual(exc.code, task_submission_cli.SKILL_MANIFEST_FETCH_FAILED)
         self.assertEqual(str(exc), task_submission_cli.SKILL_MANIFEST_FETCH_FAILED)
         self.assertNotIn(REGISTRATION.root, str(exc))
         self.assertEqual(fetch.call_count, 1)
 
-    def test_successful_fetch_still_absent_keeps_not_on_main(self):
+    def test_successful_fetch_off_main_keeps_not_on_main(self):
         value, exc, fetch = self._run(
             [SkillManifestError(NOT_ON_MAIN), SkillManifestError(NOT_ON_MAIN)], True)
         self.assertIsNone(value)
@@ -78,7 +78,7 @@ class CardPinFetchTests(unittest.TestCase):
 
     def test_unconfirmed_fetch_result_keeps_not_on_main(self):
         value, exc, fetch = self._run(
-            [SkillManifestError(NOT_ON_MAIN), SkillManifestError(NOT_ON_MAIN)], None)
+            [SkillManifestError(NOT_LOCAL), SkillManifestError(NOT_LOCAL)], None)
         self.assertIsNone(value)
         self.assertEqual(exc.code, NOT_ON_MAIN)
         self.assertEqual(fetch.call_count, 1)
@@ -100,12 +100,12 @@ class CardPinFetchTests(unittest.TestCase):
         self.assertEqual(exc.code, NOT_ON_MAIN)
         self.assertEqual(fetch.call_count, 1)
 
-    def test_local_pin_off_main_with_failed_fetch_has_its_own_code(self):
+    def test_local_pin_off_main_with_failed_fetch_keeps_not_on_main(self):
         value, exc, fetch = self._run(
             [SkillManifestError(NOT_ON_MAIN), SkillManifestError(NOT_ON_MAIN)], False,
             ensured=True)
         self.assertIsNone(value)
-        self.assertEqual(exc.code, task_submission_cli.SKILL_MANIFEST_FETCH_FAILED)
+        self.assertEqual(exc.code, NOT_ON_MAIN)
         self.assertEqual(fetch.call_count, 1)
 
 

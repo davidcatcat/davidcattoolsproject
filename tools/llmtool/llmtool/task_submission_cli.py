@@ -7353,9 +7353,10 @@ def _developer_card_prefix(task, registration, provider):
     <PROVIDER>_SKILL_PIN_FAILED, a card missing at the pin is
     <PROVIDER>_ROLE_CARD_MISSING, unsafe card text is
     <PROVIDER>_SKILL_TEXT_REFUSED, a failed fetch of origin/main that leaves
-    the pin unresolved is SKILL_MANIFEST_FETCH_FAILED, and any other card build
-    failure (not on main, not a file, not UTF-8, prefix over 14 KiB) keeps its
-    SKILL_MANIFEST_* code. The legacy whole-file manifest is not used.
+    the pinned commit absent locally is SKILL_MANIFEST_FETCH_FAILED, and any
+    other card build failure (not on main, not a file, not UTF-8, prefix over
+    14 KiB) keeps its SKILL_MANIFEST_* code. The legacy whole-file manifest is
+    not used.
     """
     route = _SKILL_CARD_ROUTES[provider]
     label = provider.upper()
@@ -7371,8 +7372,8 @@ def _developer_card_prefix(task, registration, provider):
     # #2029: a merge during dispatch can leave the authenticated pin newer than the local fetch.
     # #3715: ensure_main_commit fetches once when the pin is not local, but a
     # pin that is local yet off main can still appear on origin/main after a
-    # fresh fetch. Both refusals therefore fetch once more and report a failed
-    # fetch as its own cause.
+    # fresh fetch. Both refusals therefore fetch once more; when that fetch
+    # fails and the commit is still absent locally, the refusal names it.
     task_completion.ensure_main_commit(registration.root, pinned)
     try:
         try:
@@ -7394,10 +7395,15 @@ def _developer_card_prefix(task, registration, provider):
                             skill_manifest.SKILL_MANIFEST_COMMIT_NOT_LOCAL,
                             skill_manifest.SKILL_MANIFEST_COMMIT_NOT_ON_MAIN):
                         raise
-                    # Only the helper's exact bool False is a confirmed failed
-                    # fetch. A test double that returns no result cannot turn a
-                    # build refusal into the fetch-failure code.
-                    code = (SKILL_MANIFEST_FETCH_FAILED if fetched is False
+                    # A pin whose object is still absent after a confirmed
+                    # failed fetch cannot be placed by this run, so name the
+                    # fetch as the real cause. A pin that is local but off main
+                    # keeps NOT_ON_MAIN even when the refetch failed: the local
+                    # state itself names that cause. Only the helper's exact
+                    # bool False is a confirmed failed fetch.
+                    code = (SKILL_MANIFEST_FETCH_FAILED
+                            if (fetched is False and retry_exc.code ==
+                                skill_manifest.SKILL_MANIFEST_COMMIT_NOT_LOCAL)
                             else skill_manifest.SKILL_MANIFEST_COMMIT_NOT_ON_MAIN)
                     raise _prelaunch_error(code, code) from None
             else:
