@@ -200,6 +200,7 @@ def _advance_jobs(*, with_runner=False, steps=None):
     mac_job = {
         'id': 202,
         'name': _MAC_CHECK,
+        'status': 'completed',
         'conclusion': 'cancelled',
         'head_sha': _SHA,
         # GitHub reports a job no runner took with an empty runner name and an
@@ -212,8 +213,10 @@ def _advance_jobs(*, with_runner=False, steps=None):
     if steps is not None:
         mac_job['steps'] = steps
     return [
-        {'id': 500, 'name': 'select', 'conclusion': 'success', 'head_sha': _SHA},
-        {'id': 501, 'name': 'shards (1/2)', 'conclusion': 'skipped', 'head_sha': _SHA},
+        {'id': 500, 'name': 'select', 'status': 'completed',
+         'conclusion': 'success', 'head_sha': _SHA},
+        {'id': 501, 'name': 'shards (1/2)', 'status': 'completed',
+         'conclusion': 'skipped', 'head_sha': _SHA},
         mac_job,
     ]
 
