@@ -162,13 +162,14 @@ def verify_artifact_applied(root, artifact, artifact_sha256, source_sha, result_
 
 
 def _job_never_assigned(job, run):
-    """True for a pull_request job cancelled before a runner took it (#3782).
+    """True for a required job cancelled before a runner took it (#3782).
 
-    Only a pull_request run whose required job completed cancelled with no
-    runner name and no steps is the arm64 capacity case. A workflow_dispatch
-    run, and any job with a runner name or steps, keeps the previous outcome.
+    A required job that completed cancelled with no runner name and no steps
+    was never assigned a runner, whether the run came from a pull_request
+    event or the workflow_dispatch fallback used after a merge. A job with any
+    runner name or any step keeps the previous outcome.
     """
-    if not (type(run) is dict and run.get('event') == 'pull_request'):
+    if type(run) is not dict:
         return False
     # GitHub reports a job no runner took with a null or empty runner name and
     # a missing or empty steps list; any other shape keeps the trust check.

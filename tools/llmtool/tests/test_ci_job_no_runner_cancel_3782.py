@@ -38,15 +38,17 @@ _LINUX_CHECK = 'check (Linux 3.14)'
 _MAC_WORKFLOW = '.github/workflows/llmtool-mac-ci.yml'
 
 
-def _make_run(*, status='completed', conclusion='cancelled'):
+def _make_run(*, status='completed', conclusion='cancelled',
+              event='pull_request', head_branch='feature/x'):
     return {
         'id': _RUN_ID,
         'run_number': 10,
         'run_attempt': 1,
         'workflow_id': _WORKFLOW_ID,
         'path': _WORKFLOW_PATH,
-        'event': 'pull_request',
+        'event': event,
         'head_sha': _SHA,
+        'head_branch': head_branch,
         'status': status,
         'conclusion': conclusion,
         'pull_requests': [{'number': _PR_NUMBER, 'head': {'sha': _SHA}}],
@@ -94,8 +96,11 @@ def _make_check(*, status='completed', conclusion='cancelled'):
     }
 
 
-def _collect(*, run=None, jobs=None, check=None):
-    run = _make_run() if run is None else run
+def _collect(*, run=None, jobs=None, check=None, dispatch_run=None,
+             pull_request_runs=None, pr_head_ref=None):
+    if pull_request_runs is None:
+        run = _make_run() if run is None else run
+        pull_request_runs = [run]
     jobs = ([_make_job(name='select', job_id=3000,
                        conclusion='success', runner_name='unused', steps=[]),
              _make_job()] if jobs is None else jobs)
@@ -106,7 +111,11 @@ def _collect(*, run=None, jobs=None, check=None):
         'name': _WORKFLOW_NAME,
         'state': 'active',
     }
-    runs_data = {'total_count': 1, 'workflow_runs': [run]}
+    runs_data = {'total_count': len(pull_request_runs),
+                 'workflow_runs': list(pull_request_runs)}
+    dispatch_data = ({'total_count': 1, 'workflow_runs': [dispatch_run]}
+                     if dispatch_run is not None else
+                     {'total_count': 0, 'workflow_runs': []})
     jobs_data = {'total_count': len(jobs), 'jobs': jobs}
     checks_data = {'total_count': 1, 'check_runs': [check]}
 
@@ -116,6 +125,9 @@ def _collect(*, run=None, jobs=None, check=None):
         if path == (f'actions/workflows/{_WORKFLOW_ID}/runs?head_sha={_SHA}'
                     '&event=pull_request&per_page=100'):
             return runs_data
+        if path == (f'actions/workflows/{_WORKFLOW_ID}/runs?head_sha={_SHA}'
+                    '&event=workflow_dispatch&per_page=100'):
+            return dispatch_data
         if path == f'actions/runs/{_RUN_ID}/attempts/1/jobs?per_page=100':
             return jobs_data
         if path == f'commits/{_SHA}/check-runs?per_page=100':
@@ -134,6 +146,7 @@ def _collect(*, run=None, jobs=None, check=None):
             runner_labels=None,
             mode='self-hosted',
             app_id=_APP_ID,
+            pr_head_ref=pr_head_ref,
         )
 
 
@@ -152,6 +165,16 @@ class CompletionCancelledOutcomeTests(unittest.TestCase):
                       runner_name='unused', steps=[]),
             _make_job(runner_name='', steps=[]),
         ])
+        self.assertEqual(result['check_outcomes'], {_CHECK_NAME: 'CANCELLED'})
+        self.assertEqual(result['successful_checks'], [])
+        self.assertEqual(result['check_ids'], {})
+
+    def test_completed_cancelled_job_on_dispatch_fallback_is_cancelled(self):
+        # A Mac run started by the mac-ci label can be the workflow_dispatch
+        # fallback used after a merge; the never-assigned job is still cancelled.
+        dispatch = _make_run(event='workflow_dispatch')
+        result = _collect(dispatch_run=dispatch, pull_request_runs=[],
+                          pr_head_ref='feature/x')
         self.assertEqual(result['check_outcomes'], {_CHECK_NAME: 'CANCELLED'})
         self.assertEqual(result['successful_checks'], [])
         self.assertEqual(result['check_ids'], {})
