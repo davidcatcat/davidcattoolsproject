@@ -45,7 +45,7 @@ REASON_ORDER = (
 
 def _full_40_hex():
     """Build a full 40-character lower-case hex commit id from plain data."""
-    return '0123456789abcdef' * 2 + '0000000000'
+    return '0123456789abcdef0123456789abcdef01234567'
 
 
 class _EqRaises(object):
