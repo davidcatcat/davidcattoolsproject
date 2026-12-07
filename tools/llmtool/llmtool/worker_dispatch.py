@@ -813,6 +813,32 @@ def _start_retry_executor_bound(current, old, new):
     return True
 
 
+def route_start_retry_record(record, worker_key):
+    """Scope start-retry counts to the current route after a direct handoff (#3678 I6)."""
+    developer = record.get('developer') if type(record) is dict else None
+    if type(developer) is not dict or not developer.get('direct_handoffs'):
+        return record
+    profile = developer.get('provider_profile')
+    stored = record.get('start_failures', [])
+    audit = record.get('dispatch_audit', [])
+    if type(stored) is not list or type(audit) is not list:
+        return record
+    filtered = dict(record)
+    filtered['start_failures'] = [
+        entry for entry in stored
+        if type(entry) is not dict or
+        type(entry.get('failed_developer')) is not dict or
+        entry['failed_developer'].get('provider_profile') == profile
+    ]
+    filtered['dispatch_audit'] = [
+        item for item in audit
+        if type(item) is not dict or
+        item.get('action') != 'START_RETRY' or
+        stored_worker_id(item.get('worker_key')) == worker_key
+    ]
+    return filtered
+
+
 def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
                        worker_key=None):
     """#2188 design section 3 / #3495 B1: a start failure D re-dispatched as a new assignment.
@@ -972,9 +998,11 @@ def task_store_attempts(current, changes):
     stored_failures = current.get('start_failures')
     archive_full = (type(stored_failures) is list and
                     len(stored_failures) >= MAX_START_RETRIES_PER_TASK)
+    same_profile = new_developer.get('provider_profile') == old_profile
     if (new_developer.get('state') == 'DEVELOPER_PENDING' and (
-            (old_profile == 'claude' and old_state == 'BLOCKED') or
-            (('start_failures' in changes or archive_full) and (
+            (old_profile == 'claude' and old_state == 'BLOCKED' and
+             (same_profile or 'start_failures' in changes)) or
+            (('start_failures' in changes or (archive_full and same_profile)) and (
                 (old_profile == 'agy' and old_state == 'BLOCKED') or
                 (old_profile == 'gw-agent' and old_state == 'DEVELOPER_UNAVAILABLE'))))):
         worker = worker_key_for(old_profile)
@@ -1114,7 +1142,8 @@ def authorize_task_store_change(current, changes, expected=None, d6_unchanged=No
                                           'WORKER_START_RETRY_PRECONDITION',
                                           decision.policy_sha256)
             prior = start_failure.count_true_start_retries(
-                current, limit=MAX_START_RETRIES_PER_TASK)
+                route_start_retry_record(current, worker_key),
+                limit=MAX_START_RETRIES_PER_TASK)
             if prior >= MAX_START_RETRIES_PER_TASK:
                 decision = PolicyDecision(worker_key, False, 'WORKER_START_RETRY_LIMIT',
                                           decision.policy_sha256)
@@ -1197,7 +1226,12 @@ def authorize_task_store_change(current, changes, expected=None, d6_unchanged=No
                            old_developer.get('dispatch_boundary') == 'PREPARED' and
                            old_developer.get('execution') is None) or
                           (old_developer.get('state') == 'DEVELOPER_OUTCOME_UNKNOWN' and
-                           old_developer.get('dispatch_boundary') == 'STOPPED')) and
+                           old_developer.get('dispatch_boundary') == 'STOPPED') or
+                          (old_developer.get('state') in (
+                              'BLOCKED', 'DEVELOPER_UNAVAILABLE', 'DEVELOPER_OUTPUT_REJECTED') and
+                           (old_developer.get('execution') is None or
+                            (type(old_developer.get('execution')) is dict and
+                             old_developer['execution'].get('status') != 'RUNNING')))) and
                          new_developer.get('state') == 'DEVELOPER_PENDING')
             if not (bound and (pending or recovered)):
                 decision = PolicyDecision(worker_key, False,

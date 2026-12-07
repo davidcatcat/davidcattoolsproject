@@ -434,6 +434,14 @@ CLAUDE_FAILURE_MAX_TURNS = _NO_CHANGES_MAX_TURNS
 CLAUDE_FAILURE_MAX_DURATION_MS = 86_400_000
 CLAUDE_FAILURE_EXIT_CODE_RANGE = (-255, 255)
 _DIRECT_DISPATCH_PROFILES = frozenset(('opencode', 'agy'))
+_DIRECT_DISPATCH_SOURCE_PROFILES = _DIRECT_DISPATCH_PROFILES | frozenset(('claude', 'gw-agent'))
+_DIRECT_REASSIGN_SOURCE_STATES = frozenset((
+    'DEVELOPER_DISPATCHING', 'DEVELOPER_PENDING', 'DEVELOPER_OUTCOME_UNKNOWN',
+    'BLOCKED', 'DEVELOPER_UNAVAILABLE', 'DEVELOPER_OUTPUT_REJECTED',
+))
+_DIRECT_REASSIGN_FAILED_STATES = frozenset((
+    'BLOCKED', 'DEVELOPER_UNAVAILABLE', 'DEVELOPER_OUTPUT_REJECTED',
+))
 _DIRECT_DISPATCH_BOUNDARY = 'dispatch_boundary'
 _DIRECT_HANDOFF_HISTORY = 'direct_handoffs'
 # #2503: optional bounded, screened tail of the Developer CLI's stderr
@@ -611,12 +619,13 @@ def _valid_direct_handoffs(entries):
     fields = {'old_assignment', 'new_assignment', 'old_profile', 'new_profile',
               'old_session_ref', 'executor_task', 'source_sha', 'old_record_sha256',
               'reason', 'recorded_at'}
+    optional_fields = fields | {'pm_reason'}
     return (type(entries) is list and 0 < len(entries) <= 8 and
-            all(type(entry) is dict and set(entry) == fields and
+            all(type(entry) is dict and set(entry) in (fields, optional_fields) and
                 all(_safe_identifier(entry[key], TASK_ID)
                     for key in ('old_assignment', 'new_assignment')) and
                 entry['old_assignment'] != entry['new_assignment'] and
-                entry['old_profile'] in _DIRECT_DISPATCH_PROFILES and
+                entry['old_profile'] in _DIRECT_DISPATCH_SOURCE_PROFILES and
                 entry['new_profile'] in _DIRECT_DISPATCH_PROFILES and
                 entry['old_profile'] != entry['new_profile'] and
                 type(entry['old_session_ref']) is str and
@@ -626,7 +635,12 @@ def _valid_direct_handoffs(entries):
                 type(entry['source_sha']) is str and
                 re.fullmatch(r'[0-9a-f]{40}', entry['source_sha']) is not None and
                 _policy_digest(entry['old_record_sha256']) and
-                entry['reason'] in ('PENDING', 'NOT_STARTED_CONFIRMED', 'STOPPED_CONFIRMED') and
+                entry['reason'] in ('PENDING', 'NOT_STARTED_CONFIRMED', 'STOPPED_CONFIRMED',
+                                    'FAILED_CONFIRMED') and
+                ('pm_reason' not in entry or (
+                    type(entry['pm_reason']) is str and 0 < len(entry['pm_reason']) <= 512 and
+                    bool(entry['pm_reason'].strip()) and entry['pm_reason'].isprintable() and
+                    not _emitted_sensitive(entry['pm_reason']))) and
                 _valid_utc_seconds(entry['recorded_at']) for entry in entries))
 
 
@@ -5537,7 +5551,7 @@ class TaskStore:
             direct_dispatch_boundary='STOPPED')
 
     def reassign_direct_developer(self, task_id, *, current, developer, completion,
-                                  verify_binding):
+                                  verify_binding, pm_reason=None):
         """Replace the assignment once with the same scope and a pending writer handoff.
 
         The controller must install the new D6 identity before dispatch. A pending
@@ -5553,9 +5567,12 @@ class TaskStore:
             'old_record_sha256': current['record_sha256'],
             'reason': ('PENDING' if old['state'] == 'DEVELOPER_PENDING'
                        else 'STOPPED_CONFIRMED' if old.get('dispatch_boundary') == 'STOPPED'
+                       else 'FAILED_CONFIRMED' if old['state'] in _DIRECT_REASSIGN_FAILED_STATES
                        else 'NOT_STARTED_CONFIRMED'),
             'recorded_at': datetime.now(timezone.utc).strftime(_UTC_SECONDS),
         }
+        if pm_reason is not None:
+            entry['pm_reason'] = pm_reason
         replacement = dict(developer, direct_handoffs=[*old.get('direct_handoffs', []), entry])
         return self._update(task_id,
             expected={'record_sha256': current['record_sha256'], 'developer': old},
@@ -7409,11 +7426,14 @@ class TaskStore:
                             set(changes) != {'developer', 'completion'} or
                             not _valid_direct_handoffs(new_history) or
                             new_history[:-1] != old_history or
-                            old.get('provider_profile') not in _DIRECT_DISPATCH_PROFILES or
+                            old.get('provider_profile') not in _DIRECT_DISPATCH_SOURCE_PROFILES or
                             new.get('provider_profile') not in _DIRECT_DISPATCH_PROFILES or
                             old.get('provider_profile') == new.get('provider_profile') or
                             new.get('state') != 'DEVELOPER_PENDING' or
-                            (old.get('execution') is not None and before != 'STOPPED') or
+                            (old.get('execution') is not None and before != 'STOPPED' and
+                             (old.get('state') not in _DIRECT_REASSIGN_FAILED_STATES or
+                              type(old.get('execution')) is not dict or
+                              old['execution'].get('status') == 'RUNNING')) or
                             any(old.get(field) is not None for field in (
                                 'artifact', 'artifact_sha256', 'usage')) or
                             new_completion.get('executor_task_id') !=
@@ -7421,8 +7441,7 @@ class TaskStore:
                             any(old.get(field) != new.get(field) for field in (
                                 'source_sha', 'read_paths', 'write_paths', 'acceptance',
                                 'egress_basis', 'selection_source', 'data_class')) or
-                            old.get('state') not in ('DEVELOPER_DISPATCHING', 'DEVELOPER_PENDING',
-                                                     'DEVELOPER_OUTCOME_UNKNOWN') or
+                            old.get('state') not in _DIRECT_REASSIGN_SOURCE_STATES or
                             (old.get('state') == 'DEVELOPER_OUTCOME_UNKNOWN' and before != 'STOPPED') or
                             (old.get('state') == 'DEVELOPER_DISPATCHING' and before != 'PREPARED') or
                             direct_reassign_verify() is not True):

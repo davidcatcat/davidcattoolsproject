@@ -1213,6 +1213,8 @@ def add_task_submission_parsers(actions):
                           help='run a direct Codex or OpenCode Developer in a detached child')
     delegate.add_argument('--reassign-from', metavar='ASSIGNMENT_ID',
                           help='replace a verified AGY or OpenCode assignment in its existing D6')
+    delegate.add_argument('--reassign-reason', metavar='TEXT',
+                          help='PM reason for handing off the repair assignment to the new route')
     delegate.add_argument('--selection-source', required=True, choices=('PM', 'USER'))
     delegate.add_argument('--executor-task', required=True,
                           help='registered D6 Executor task id; root/source/identity are read from its record')
@@ -7703,6 +7705,13 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         decision = worker_dispatch.evaluate('opencode-developer', None, task['task_id'])
         if not decision.allowed:
             raise worker_dispatch.WorkerDispatchDenied(decision.reason_code)
+        refusal = worker_availability.quota_refusal(
+            store, 'opencode-developer', owner_assignment_ref=None, policy_task_id=task['task_id'])
+        if refusal is not None:
+            code = (worker_availability.ROUTE_PAUSE_REFUSAL_CODE
+                    if refusal.startswith(worker_availability.ROUTE_PAUSE_REFUSAL_CODE)
+                    else worker_availability.REFUSAL_CODE)
+            raise _prelaunch_error(refusal, code)
     # #1502 WP-F: pin main and read the role cards before any Task write or
     # provider call; any pin or card failure refuses here (fail closed).
     card_prefix, card_prefix_sha256 = _developer_card_prefix(task, registration, 'opencode')
@@ -7736,6 +7745,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
         'direct_result_callback': _direct_result_callback(
             task, registration, snapshot.head, test_policy=callback_policy),
     }
+    if reassignment is not None and previous_developer.get('data_class') is not None:
+        developer['data_class'] = previous_developer['data_class']
     completion = {
         'state': 'WAITING_EXECUTOR', 'executor_task_id': registration.task_id,
         'reviewer_task_id': None,
@@ -8323,6 +8334,13 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         args, store, task, registration, snapshot, 'agy', read_paths, write_paths)
     if reassignment is not None:
         registration = reassignment.successor
+        refusal = worker_availability.quota_refusal(
+            store, 'agy', owner_assignment_ref=owner_ref, policy_task_id=task['task_id'])
+        if refusal is not None:
+            code = (worker_availability.ROUTE_PAUSE_REFUSAL_CODE
+                    if refusal.startswith(worker_availability.ROUTE_PAUSE_REFUSAL_CODE)
+                    else worker_availability.REFUSAL_CODE)
+            raise _prelaunch_error(refusal, code)
     _validate_delegate_workflow_grants(task, registration, snapshot, read_paths, write_paths)
     repair_packet = (reassignment.repair_packet if reassignment is not None
                      else getattr(args, 'repair_packet', None))
@@ -8413,6 +8431,11 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         'direct_result_callback': _direct_result_callback(
             task, registration, snapshot.head, test_policy=test_policy),
     }
+    if ((reassignment is not None or retry) and type(previous_developer) is dict and
+            previous_developer.get('data_class') is not None):
+        developer['data_class'] = previous_developer['data_class']
+    if retry and type(previous_developer) is dict and previous_developer.get('direct_handoffs'):
+        developer['direct_handoffs'] = copy.deepcopy(previous_developer['direct_handoffs'])
     completion = {
         'state': 'WAITING_EXECUTOR', 'executor_task_id': registration.task_id,
         'reviewer_task_id': None,
@@ -11832,7 +11855,7 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
             raise _prelaunch_error('DELEGATE_REPAIR_LIMIT_REACHED',
                                    'DELEGATE_REPAIR_LIMIT_REACHED')
     if debug_count <= REVIEW_REPAIRS_WITHOUT_DEBUG:
-        packet = getattr(args, 'repair_packet', None)
+        packet = _effective_repair_packet(args, store)
         if type(packet) is dict and 'high_debug_report_sha256' in packet:
             _check_repair_packet_rca(packet, store, getattr(args, 'executor_task', None),
                                      current_task_id)
@@ -11844,7 +11867,7 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
             0 <= reviewed_heads <= REVIEW_REPAIRS_WITHOUT_DEBUG):
         # #2775: fewer formally reviewed heads than D1 needs before a Debug;
         # the other runs fixed test failures. A supplied root cause is still checked.
-        packet = getattr(args, 'repair_packet', None)
+        packet = _effective_repair_packet(args, store)
         if type(packet) is dict and 'high_debug_report_sha256' in packet:
             _check_repair_packet_rca(packet, store, getattr(args, 'executor_task', None),
                                      current_task_id)
@@ -11862,11 +11885,26 @@ def _check_repair_limits(args, store, d6_binding, policy, current_task_id, count
     _check_repair_rca(args, store, d6_binding, times[debug_cover_index], covered=True)
 
 
+def _effective_repair_packet(args, store):
+    packet = getattr(args, 'repair_packet', None)
+    if packet is not None or getattr(args, 'reassign_from', None) is None or store is None:
+        return packet
+    task_id = getattr(args, 'task_id', None)
+    if type(task_id) is not str:
+        return None
+    try:
+        record = store.get(task_id)
+    except Exception:
+        return None
+    raw = record.get('repair_packet') if type(record) is dict else None
+    return start_failure.decode_repair_packet(raw) if type(raw) is str else None
+
+
 def _check_repair_rca(args, store, d6_binding, newest_assignment, *, covered=False):
     """Require a confirmed diagnosis applicable to the current failed review."""
     executor_task = getattr(args, 'executor_task', None)
     high_debug_task = getattr(args, 'high_debug_task', None)
-    packet = getattr(args, 'repair_packet', None)
+    packet = _effective_repair_packet(args, store)
     if type(packet) is dict and 'high_debug_report_sha256' in packet:
         _check_repair_packet_rca(packet, store, executor_task, getattr(args, 'task_id', None))
         return
@@ -12817,14 +12855,19 @@ def _start_retry_callback_kept(failed, developer):
 
 
 def _start_retry_count(record):
-    """Earlier true start retries of one Task (#3662).
+    """Earlier true start retries of one Task (#3662, #3678 I6).
 
     Account-side failures (no-change quota stops and empty status failures) do
     not count toward the Task's start allowance; anything unreadable counts as
-    reaching the limit.
+    reaching the limit. After a direct handoff, only the current route's retries
+    count.
     """
+    developer = record.get('developer') if type(record) is dict else None
+    worker_key = worker_dispatch.worker_key_for(
+        developer.get('provider_profile') if type(developer) is dict else None)
+    scoped = worker_dispatch.route_start_retry_record(record, worker_key)
     return start_failure.count_true_start_retries(
-        record, limit=worker_dispatch.MAX_START_RETRIES_PER_TASK)
+        scoped, limit=worker_dispatch.MAX_START_RETRIES_PER_TASK)
 
 
 def _not_start_failure(verdict):
