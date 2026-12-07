@@ -5365,9 +5365,23 @@ def _well_formed_review_refusal(refusal):
     return refusal
 
 
+def _is_security_claim(claim):
+    """#3801: True for a bound security review claim (version 91 and up).
+
+    A security claim follows its own path: its REVIEWER event carries no
+    version, ``task review-result --version 9N`` records it, review_repair
+    reads its FAIL, and the merge gate reads it through _claims. The formal
+    dispatch gate refuses until security passes. So a step that picks the
+    head's review claim never picks it; otherwise its higher version hides
+    every formal claim and the step re-records the security verdict forever.
+    """
+    return review_classify.classify_item_kind(claim) == review_classify.KIND_SECURITY
+
+
 def _head_review_claim(record, number, head):
-    """Return the highest-version claim for one PR and head, if any."""
+    """Return the highest-version formal claim for one PR and head, if any."""
     matching = [claim for claim in _non_ruling_claims(record) if type(claim) is dict and
+                not _is_security_claim(claim) and
                 claim.get('pr') == number and claim.get('head_sha') == head]
     return max(matching, key=lambda item: item.get('version', 0), default=None)
 
@@ -6729,7 +6743,9 @@ def decide(record, d6, pr, related, docs_only=False, extra_modules=()):
             published.get('head_sha') != result_head):
         return 'PUBLISH'
 
+    # #3801: a security claim never picks the step (see _is_security_claim).
     matching = [claim for claim in claims if type(claim) is dict and
+                not _is_security_claim(claim) and
                 claim.get('pr') == chosen_pr and claim.get('head_sha') == result_head]
     if not matching:
         return _pre_review_action(record, d6, pr, related, result_head, docs_only,
