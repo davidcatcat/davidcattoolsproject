@@ -322,6 +322,49 @@ def _completed(version=1, verdict='FAIL', text=None, **changes):
     return claim
 
 
+def _security_verdict_body(version=91, verdict='FAIL',
+                           task_id=SETTLE_TASK, run_id=SETTLE_RUN,
+                           contract=SETTLE_CONTRACT, head=HEAD):
+    """A bound Codex security verdict body with the security marker and binding."""
+    marker = 'PASS' if verdict == 'PASS' else 'FIX' if verdict == 'FIX' else 'FAIL'
+    lines = [
+        f'<!-- activity: type=security_review_verdict actor=Codex target=PM status={marker} -->',
+        f'Verdict: {verdict} | Version: v{version} | HEAD: {head}',
+        f'LLMTOOL-SECURITY-REVIEW-BINDING v1 task={task_id} run={run_id} contract={contract} head={head}',
+    ]
+    if verdict == 'PASS':
+        lines.append('SECURITY ACCEPT')
+    else:
+        lines.append('Finding: F1 [High] a.py:2 guard missing')
+    return '\n'.join(lines)
+
+
+def _security_completed(version=91, verdict='FAIL', text=None, **changes):
+    """A COMPLETED security claim whose stored result binds SETTLE_TASK/RUN/CONTRACT."""
+    body = (_security_verdict_body(version=version, verdict=verdict)
+            if text is None else text)
+    claim = {'state': 'COMPLETED', 'executor_task': EXECUTOR, 'pr': PR,
+             'head_sha': HEAD, 'version': version, 'updated_at': OLD,
+             'review_kind': 'security',
+             'review_result': {
+                 'head': HEAD, 'task_id': SETTLE_TASK, 'run_id': SETTLE_RUN,
+                 'contract_digest': SETTLE_CONTRACT,
+                 'verdict': verdict, 'review_text': body}}
+    return _apply(claim, changes)
+
+
+def _security_completed_result(claim):
+    task = {
+        'task_id': SETTLE_TASK, 'run_id': SETTLE_RUN,
+        'task_binding': {'contract_digest': SETTLE_CONTRACT},
+        'review_dispatch_claim': [claim],
+        'developer': {'provider_profile': 'agy',
+                      'model': 'gemini-3.8-flash-medium'},
+    }
+    return review_result._completed_claim_result(
+        task, claim, version=claim.get('version'))
+
+
 def _completed_result(claim):
     task = dict(_task(claim), developer={'provider_profile': 'agy',
                                         'model': 'gemini-3.8-flash-medium'})
@@ -521,10 +564,43 @@ class CompletedClaimResultRecognisedTests(_RecognisedMixin, unittest.TestCase):
                          'REVIEW_RESULT_INVALID')
 
     def test_security_claim_is_read_as_on_main(self):
-        claim = _completed(version=91, review_kind='security')
+        for verdict, expected_outcome in (('FAIL', 'REVIEW_FAIL'), ('PASS', 'REVIEW_PASS')):
+            with self.subTest(verdict=verdict):
+                claim = _security_completed(version=91, verdict=verdict)
+                self.assert_recognised(claim, 'security')
+                latest, event_id = _security_completed_result(claim)
+                self.assertEqual(latest[2], expected_outcome)
+                self.assertEqual(
+                    event_id,
+                    review_result.verdict_event_id(
+                        SETTLE_TASK, SETTLE_RUN, HEAD, 91, expected_outcome,
+                        latest[1], kind='security'))
+
+    def test_security_claim_refuses_formal_verdict_body(self):
+        formal_body = _verdict_body(
+            91, 'FAIL', actor='Codex', task_id=SETTLE_TASK,
+            run_id=SETTLE_RUN, contract=SETTLE_CONTRACT)
+        claim = _security_completed(version=91, verdict='FAIL', text=formal_body)
         self.assert_recognised(claim, 'security')
-        latest, _ = _completed_result(claim)
-        self.assertEqual(latest[2], 'REVIEW_FAIL')
+        with self.assertRaises(LLMToolError) as caught:
+            _security_completed_result(claim)
+        self.assertEqual(caught.exception.review_dispatch_code,
+                         'REVIEW_RESULT_INVALID')
+
+    def test_security_claim_refuses_mismatched_security_binding(self):
+        for field, bad_kwargs in (
+                ('task_id', {'task_id': 'd' * 32}),
+                ('run_id', {'run_id': 'e' * 32}),
+                ('contract', {'contract': 'f' * 64}),
+                ('head', {'head': 'cd' * 20})):
+            with self.subTest(field=field):
+                bad_body = _security_verdict_body(version=91, verdict='FAIL', **bad_kwargs)
+                claim = _security_completed(version=91, verdict='FAIL', text=bad_body)
+                self.assert_recognised(claim, 'security')
+                with self.assertRaises(LLMToolError) as caught:
+                    _security_completed_result(claim)
+                self.assertEqual(caught.exception.review_dispatch_code,
+                                 'REVIEW_RESULT_INVALID')
 
     def test_a_ruling_stored_ruling_word_refuses_as_on_main(self):
         claim = _ruling(2, verdict='RULING')
