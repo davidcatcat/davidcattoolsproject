@@ -269,10 +269,35 @@ class AbandonedRowsCase(unittest.TestCase):
         row = rows[0]
         self.assertEqual((row.kind, row.task, row.other), ("abandoned", old[:8], new[:8]))
         self.assertEqual(row.key, f"abandoned:{old}")
+        # Owner 2026-12-07: a taken-over Task is counted in one plain line, not
+        # listed; its ids, reason and time are not on the screen.
+        self.assertEqual(mon.abandon_lines(rows),
+                         [("另有 1 筆舊 Task 已由後繼 Task 接手，工作繼續中，不需處理", "")])
         line = self.text(rows)
         for part in (old[:8], new[:8], "worktree is unrecoverable", "2026-12-01 12:30 UTC",
-                     f"abandoned:{old[:8]}"):
-            self.assertIn(part, line)
+                     "abandoned:"):
+            self.assertNotIn(part, line)
+
+    def test_taken_over_tasks_are_one_count_line_after_the_final_rows(self):
+        root = tid(1)
+        self.put(root, lineage=lineage("root", root, "FAILED_FINAL", "no way forward", T2))
+        for number in (10, 12, 14):
+            old, new = tid(number), tid(number + 1)
+            self.put(old, abandonment={"reason": "worktree is unrecoverable", "abandoned_at": T2,
+                                       "pm_session_id": "pm-1"})
+            self.put(new, continues=old, created_at=T3)
+        rows, problem = self.read()
+        self.assertEqual((problem, len(rows)), ("", 4))
+        lines = mon.abandon_lines(rows)
+        self.assertEqual(len(lines), 2)
+        self.assertIn(f"需求已最終放棄：ROOT {root[:8]}", lines[0][0])
+        self.assertEqual(lines[0][1], "!")
+        self.assertEqual(lines[1], ("另有 3 筆舊 Task 已由後繼 Task 接手，工作繼續中，不需處理", ""))
+        # a shortfall still follows, and cleared rows leave the count
+        self.assertEqual(mon.abandon_lines(rows, mon.ABANDON_UNREAD)[-1],
+                         (f"放棄紀錄清單可能不完整：{mon.ABANDON_UNREAD}", ""))
+        self.assertEqual(mon.clear_abandoned([f"abandoned:{tid(10)}"], self.cleared), 1)
+        self.assertEqual(mon.abandon_lines(self.read()[0])[-1][0][:6], "另有 2 筆")
 
     def test_abandoned_task_without_a_successor_does_not_show(self):
         self.put(tid(10), abandonment={"reason": "worktree is unrecoverable", "abandoned_at": T2,
@@ -508,11 +533,11 @@ class AbandonedRowsCase(unittest.TestCase):
         rows, _ = self.read()
         with unittest.mock.patch.object(mon, "_reason_screened", return_value=True) as screen:
             lines = mon.abandon_lines(rows)
-        self.assertEqual(screen.call_count, 2)
+        self.assertEqual(screen.call_count, 1)    # the taken-over Task's reason is not shown at all
         text = "\n".join(line for line, _ in lines)
         self.assertNotIn("plain reason", text)
-        self.assertEqual(text.count(mon.WAITING_HIDDEN), 2)
-        for part in (root[:8], child[:8], old[:8], new[:8]):
+        self.assertEqual(text.count(mon.WAITING_HIDDEN), 1)
+        for part in (root[:8], child[:8]):
             self.assertIn(part, text)
 
     def test_an_unavailable_screen_hides_the_reason(self):
@@ -574,6 +599,31 @@ class AbandonedRowsCase(unittest.TestCase):
         with unittest.mock.patch.object(mon, "_remote_test_open",
                                         side_effect=AssertionError("unchanged file was read")):
             self.assertEqual([row.key for row in self.read()[0]], [f"final:{root}"])
+
+    def test_the_start_up_read_finishes_an_unfinished_pass_beside_the_screen(self):
+        """#3746: with the start-up read on, a pass that needs more calls is
+        finished by one worker; meanwhile the list says it is still being read."""
+        tasks = [tid(1), tid(2), tid(3)]
+        for task in tasks:
+            self.put(task, lineage=lineage("root", task, "FAILED_FINAL", "no way forward", T2))
+        size = os.path.getsize(os.path.join(self.tasks, f"{tasks[0]}.json"))
+        held = []
+        self.addCleanup(mon.task_catch_up_disable)
+        mon.task_catch_up_enable(held.append)
+        rows, problem = self.read(budget=size)
+        self.assertIsInstance(problem, mon.TaskReading)
+        self.assertEqual(problem, "task 檔還在讀取中（已讀 1/3 個，33%）")
+        self.assertEqual((len(rows), len(held)), (1, 1))
+        line = mon.abandon_lines(rows, problem)[-1]
+        self.assertEqual(line, (f"放棄紀錄清單：{problem}；已找到的先列出", ""))
+        self.assertNotIn("可能不完整", line[0])
+        held.pop()()   # the worker reads the rest; no further rebuild is needed
+        rows, problem = self.read(budget=size)
+        self.assertEqual((len(rows), problem, held), (3, "", []))
+        # off: the plain shortfall and one call a rebuild, as before
+        mon.task_catch_up_disable()
+        mon.abandon_scan_reset()
+        self.assertEqual(self.read(budget=size)[1], mon.ABANDON_PARTIAL)
 
     def test_a_complete_read_is_reused_within_the_reuse_window(self):
         root = tid(1)

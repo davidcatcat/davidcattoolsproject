@@ -73,20 +73,23 @@ def _comment_verdict(comment, *, head, version, task):
     if len(lines) < 2:
         return None
     marker = task_completion._VERDICT_MARKER.fullmatch(lines[0])
-    developer = task.get('developer')
+    # #3678 HF-1b: every family that wrote the reviewed head (the root author
+    # plus each verified handoff successor, HF-1a), or None when not known.
+    # For a Task with no handoff this is exactly the root author's family.
+    writer_families = (task_completion._head_writer_families(task)
+                       if marker is not None else None)
     if (marker is not None and marker.group(1) == 'Claude' and
-            task_completion._reviewer_author_family(developer) == 'claude'):
+            writer_families is not None and 'claude' in writer_families):
         return None
     # A structured CLI Reviewer (Codex or the AGY route, #1019) always binds the
-    # exact Task, run, contract and HEAD line; its family must differ from the
-    # Developer's. A Claude-family Task therefore never accepts an AGY verdict.
+    # exact Task, run, contract and HEAD line; its family must differ from
+    # every writer's. A Claude-family Task therefore never accepts an AGY verdict.
     structured_actor = (marker.group(1) if marker is not None and
                         marker.group(1) in ('Codex', 'AGY') else None)
     structured_formal_pass = False
     if structured_actor is not None:
-        developer_family = task_completion._reviewer_author_family(developer)
         actor_family = 'codex' if structured_actor == 'Codex' else 'claude'
-        if developer_family is None or developer_family == actor_family:
+        if writer_families is None or actor_family in writer_families:
             return None
         binding = next((match for line in lines[1:]
                         if (match := _CODEX_BINDING.fullmatch(line)) is not None), None)
@@ -140,8 +143,8 @@ def _comment_verdict(comment, *, head, version, task):
     formal_pass = (structured_formal_pass or
                    (marker_matches and marker.group(1) == 'Claude' and
                     review_classify.eligible_to_pass(status_word) and
-                    task_completion._review_family_compatible(
-                        developer, 'claude-reviewer') and
+                    task_completion._review_task_family_compatible(
+                        task, 'claude-reviewer') and
                     task_completion.is_formal_claude_pass(
                         body, task_id=task['task_id'], run_id=task['run_id'],
                         contract_digest=task['task_binding']['contract_digest'],
@@ -671,8 +674,8 @@ def _claude_fail_result(task, claim, comment, *, head, version, event_id):
     if (kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY) or
             claim_version == review_classify.UNKNOWN or
             claim.get('account_mode') == 'CODEX_CLI' or type(comment) is not dict or
-            not task_completion._review_family_compatible(
-                task.get('developer'), 'claude-reviewer')):
+            not task_completion._review_task_family_compatible(
+                task, 'claude-reviewer')):
         return None
     verdict = _comment_verdict(comment, head=head, version=version, task=task)
     if verdict is None:

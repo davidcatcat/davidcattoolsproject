@@ -103,16 +103,9 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
             type(modules) not in (tuple, list, set, frozenset) or
             any(type(item) is not str or not _MODULE.fullmatch(item) for item in modules)):
         return _incident_denied(INCIDENT_ARGUMENT_INVALID, incident_id)
-    try:
-        record = incident_store.get(incident_id, root)
-    except LLMToolError as exc:
-        missing = getattr(exc, 'incident_code', None) == incident_store.INCIDENT_RECORD_UNAVAILABLE
-        return _incident_denied(INCIDENT_UNKNOWN if missing else INCIDENT_UNREADABLE,
-                                incident_id)
-    if record['outcome'] != incident_store.OPEN:
-        return _incident_denied(INCIDENT_NOT_OPEN, incident_id)
-    if sha not in incident_store.admitted_shas(record):
-        return _incident_denied(INCIDENT_SHA_NOT_RECORDED, incident_id)
+    denial, record = _incident_check(incident_id, sha, root)
+    if denial is not None:
+        return denial
     failing = incident_store.failing_modules(record)
     selected = tuple(sorted(set(modules or failing)))
     if len(selected) > incident_store.MAX_REMOTE_MODULES:
@@ -125,7 +118,8 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
         return _incident_denied(INCIDENT_CONFIG_INVALID, incident_id)
     try:
         timeout = _ssh_timeout()
-        module_timeout, total_timeout = _remote_test_timeouts(timeout)
+        module_timeout, total_timeout = _remote_test_timeouts(
+            timeout, module_count=len(selected))
     except LLMToolError:
         return _incident_denied(INCIDENT_CONFIG_INVALID, incident_id)
     argv = _ssh_argv(config, sha, sha, selected, module_timeout, total_timeout)
@@ -137,31 +131,101 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
                  'recorded_at': incident_store.utc_stamp(now)}
         return _record_incident_result(incident_store, incident_id, entry, root)
 
+    def session(send):
+        try:
+            result = send()
+        except subprocess.TimeoutExpired:
+            return finish('TIMEOUT', 'SSH_TIMEOUT')
+        except (OSError, ConnectionError):
+            return finish('UNAVAILABLE', 'SSH_UNAVAILABLE')
+        stdout = result.stdout if type(result.stdout) is bytes else str(result.stdout).encode()
+        if result.returncode != 0 and not stdout:
+            code = {75: 'REMOTE_BUSY', 76: 'REMOTE_LOCK_UNSAFE'}.get(result.returncode, 'SSH_FAILED')
+            return finish('UNAVAILABLE', code)
+        parsed = _validate_remote_receipt(stdout, sha=sha, modules=selected)
+        if parsed is None:
+            return finish('UNKNOWN', 'RECEIPT_INVALID')
+        # #2119 WP-1: keep the incident receipt shape unchanged (design section 5.2).
+        parsed.pop('module_results', None)
+        screened = _screen_incident_receipt(parsed)
+        if screened is None:
+            return finish('UNKNOWN', INCIDENT_RECEIPT_SENSITIVE)
+        receipt = dict(screened, incident_id=incident_id, command_digest=command_digest)
+        if not incident_store.receipt_consistent(receipt):
+            return finish('UNKNOWN', INCIDENT_RECEIPT_INCONSISTENT)
+        receipt['receipt_digest'] = incident_store.remote_test_digest(receipt)
+        return finish(parsed['result'], None, receipt)
+
     if transport is None:
         transport = _ssh_transport
+    # #3657: the same per-user EC2 line as the Task path (ec2_test_line).
+    kind, value = _ec2_line.run_in_line(
+        session, send=lambda: transport(argv, _REMOTE_SCRIPT, timeout), budget=timeout,
+        place=(incident_id, sha), recheck=lambda _: _incident_check(incident_id, sha, root)[0])
+    return _incident_denied(value, incident_id) if kind == _ec2_line.REFUSED else value
+
+
+def _incident_check(incident_id, sha, root):
+    """Admission, and #3657 again at the turn: return ``(denial or None, record)``.
+
+    An unreadable incident (INCIDENT_UNKNOWN or INCIDENT_UNREADABLE), one no
+    longer open, or a SHA not recorded in it is denied without an EC2 call.
+    """
+    from . import main_incident_store as incident_store
     try:
-        result = transport(argv, _REMOTE_SCRIPT, timeout)
-    except subprocess.TimeoutExpired:
-        return finish('TIMEOUT', 'SSH_TIMEOUT')
-    except (OSError, ConnectionError):
-        return finish('UNAVAILABLE', 'SSH_UNAVAILABLE')
-    stdout = result.stdout if type(result.stdout) is bytes else str(result.stdout).encode()
-    if result.returncode != 0 and not stdout:
-        code = {75: 'REMOTE_BUSY', 76: 'REMOTE_LOCK_UNSAFE'}.get(result.returncode, 'SSH_FAILED')
-        return finish('UNAVAILABLE', code)
-    parsed = _validate_remote_receipt(stdout, sha=sha, modules=selected)
-    if parsed is None:
-        return finish('UNKNOWN', 'RECEIPT_INVALID')
-    # #2119 WP-1: keep the incident receipt shape unchanged (design section 5.2).
-    parsed.pop('module_results', None)
-    screened = _screen_incident_receipt(parsed)
-    if screened is None:
-        return finish('UNKNOWN', INCIDENT_RECEIPT_SENSITIVE)
-    receipt = dict(screened, incident_id=incident_id, command_digest=command_digest)
-    if not incident_store.receipt_consistent(receipt):
-        return finish('UNKNOWN', INCIDENT_RECEIPT_INCONSISTENT)
-    receipt['receipt_digest'] = incident_store.remote_test_digest(receipt)
-    return finish(parsed['result'], None, receipt)
+        record = incident_store.get(incident_id, root)
+    except LLMToolError as exc:
+        missing = getattr(exc, 'incident_code', None) == incident_store.INCIDENT_RECORD_UNAVAILABLE
+        return _incident_denied(INCIDENT_UNKNOWN if missing else INCIDENT_UNREADABLE,
+                                incident_id), None
+    if record['outcome'] != incident_store.OPEN:
+        return _incident_denied(INCIDENT_NOT_OPEN, incident_id), record
+    if sha not in incident_store.admitted_shas(record):
+        return _incident_denied(INCIDENT_SHA_NOT_RECORDED, incident_id), record
+    return None, record
+
+
+def _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest):
+    """The cached same-head receipt that makes a new EC2 run unnecessary, else None."""
+    for known in reversed(task.get('remote_test_receipts', [])):
+        if (known.get('executor_task') != executor_task or known.get('source_sha') != sha):
+            continue
+        if (known.get('modules') == list(selected) and known.get('command_digest') == command_digest and
+                (known.get('result') == 'SHA_MISMATCH' or pass_receipt_covers(known, selected))):
+            record_remote_test_event(store, task_id, known)
+            return known
+        # A newer same-head receipt supersedes older cached test evidence.
+        break
+    return None
+
+
+def _ec2_recheck(store, task_id, executor_task, sha, selected, command_digest, common_dir,
+                 denied, pr=None, older=False):
+    """#3657: at its turn, the admission checks decide the head moved or a receipt exists.
+
+    Fails closed like admission: a Task that can no longer be read returns the
+    same TASK_UNREADABLE result as admission, without an EC2 call. ``pr`` is
+    given only for a PR call that waited: its fresh PR head must still be
+    ``sha``, with admission's codes (``older``: admission had older heads).
+    """
+    try:
+        task = store.get(task_id)
+    except (KeyError, LLMToolError):
+        return {'result': 'UNKNOWN', 'code': 'TASK_UNREADABLE',
+                'persisted': False, 'delivery': 'NOT_DELIVERED_TASK_UNREADABLE',
+                'event_id': None}
+    try:
+        head = getattr(read_d6_registration(executor_task, common_dir), 'result_sha', None)
+    except Exception:
+        return denied('RECEIPT_HEAD_UNRECORDED')
+    if head != sha:
+        return denied('RECEIPT_HEAD_MISMATCH')
+    if pr is not None:
+        fresh = _fresh_pr_head(pr)
+        if fresh != sha:
+            return denied('RECEIPT_HEAD_UNRECORDED' if fresh is None and not older
+                          else 'RECEIPT_HEAD_MISMATCH')
+    return _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest)
 
 
 def _new_nonce():

@@ -7,15 +7,18 @@ The wiring tests patch the fast-forward itself and drive `advance`.
 """
 
 import contextlib
+import fcntl
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
 from llmtool import task_advance
 
 CODE = 'INSTALLED_CHECKOUT_FAST_FORWARD_FAILED'
+REASON_KEY = 'installed_checkout_fast_forward_reason'
 
 
 class _Repos:
@@ -302,7 +305,8 @@ class FastForwardBranchSwitchTests(_Base):
         d6 = {'common_dir': os.path.join(repos.canon, '.git')}
         task_advance._fast_forward_after_merge(result, d6, runner)
         self.assertEqual(seen, [0])
-        self.assertEqual(result, {'step': 'MERGED', 'codes': [CODE], 'result': {'pr': 17}})
+        self.assertEqual(result, {'step': 'MERGED', 'codes': [CODE], 'result': {'pr': 17},
+                                  REASON_KEY: 'NOT_ON_MAIN'})
         self.assertEqual(repos.heads(), before)
 
     def test_after_merge_wiring_success_adds_no_code(self):
@@ -320,7 +324,299 @@ class FastForwardBranchSwitchTests(_Base):
             with self.subTest(d6=d6):
                 result = {'step': 'MERGED', 'codes': []}
                 task_advance._fast_forward_after_merge(result, d6, lambda *_a: None)
-                self.assertEqual(result, {'step': 'MERGED', 'codes': [CODE]})
+                self.assertEqual(result, {'step': 'MERGED', 'codes': [CODE],
+                                          REASON_KEY: 'ROOT_INVALID'})
+
+
+class FastForwardOverlapTests(_Base):
+    """Two advances fast-forward one checkout at once, for two merges on origin's main.
+
+    Writer A runs through the injected runner. Right before A's command number
+    `at`, writer B runs a whole fast-forward of the same checkout (B overtakes
+    A there). `at` walks every command A makes, so every step where B can
+    overtake A is covered, in a fixed order.
+    """
+
+    FIRST = {'a.txt': 'a-m1\n', 'one.txt': 'o1\n'}
+    VARIANTS = (
+        ('second merge changes the same file', False, {'a.txt': 'a-m2\n', 'two.txt': 't2\n'}),
+        ('second merge changes other files', False, {'b.txt': 'b-m2\n', 'two.txt': 't2\n'}),
+        ('both merges on origin before A starts', True, {'a.txt': 'a-m2\n', 'two.txt': 't2\n'}),
+    )
+
+    @staticmethod
+    def merge(repos, name, files):
+        for path, text in files.items():
+            repos.write(repos.seed, path, text)
+        repos.git(repos.seed, 'add', *files)
+        repos.git(repos.seed, 'commit', '-q', '-m', name)
+        repos.git(repos.seed, 'push', '-q', 'origin', 'main')
+        return repos.rev(repos.seed)
+
+    def overtaking_runner(self, repos, at, second, outcome):
+        count = [0]
+
+        def run(root, args):
+            if count[0] == at and 'b' not in outcome:
+                outcome['tree_mid_update'] = repos.status() != ''
+                if 'm2' not in outcome:
+                    outcome['m2'] = self.merge(repos, 'm2', second)
+                outcome['b'] = repos.fast_forward()
+            count[0] += 1
+            return repos.run(root, args)
+        return run
+
+    def drive(self, early, second, at):
+        repos = self.repos()
+        self.merge(repos, 'm1', self.FIRST)
+        outcome = {}
+        if early:
+            outcome['m2'] = self.merge(repos, 'm2', second)
+        outcome['a'] = repos.fast_forward(self.overtaking_runner(repos, at, second, outcome))
+        return repos, outcome
+
+    def assert_at_origin_main(self, repos, m2, second, label):
+        self.assertEqual(repos.heads()['refs/heads/main'], m2, label)
+        self.assertEqual(repos.head_ref(), 'refs/heads/main', label)
+        self.assertEqual(repos.status(), '', label)
+        expected = dict({'b.txt': 'b1\n'}, **self.FIRST)
+        expected.update(second)
+        for path, text in expected.items():
+            self.assertEqual(repos.read(repos.canon, path), text, f'{label}: {path}')
+        folder = task_advance._ff_progress_dir(repos.canon)
+        self.assertEqual(os.listdir(folder) if os.path.isdir(folder) else [], [],
+                         f'{label}: no in-progress record is left behind')
+
+    def test_both_overlapping_fast_forwards_succeed_at_every_overtaking_step(self):
+        for name, early, second in self.VARIANTS:
+            with self.subTest(name):
+                at = 0
+                mid_update_seen = False
+                while True:
+                    repos, outcome = self.drive(early, second, at)
+                    if 'b' not in outcome:
+                        break  # A made fewer than `at` commands: every step was covered
+                    label = f'{name}, B overtakes before command {at}'
+                    self.assertIsNone(outcome['a'], label)
+                    self.assertIsNone(outcome['b'], label)
+                    self.assert_at_origin_main(repos, outcome['m2'], second, label)
+                    mid_update_seen = mid_update_seen or outcome['tree_mid_update']
+                    at += 1
+                self.assertGreater(at, 10, 'A must have run its whole fast-forward')
+                self.assertTrue(mid_update_seen,
+                                'B must also overtake A between its tree update and its ref update')
+
+    def test_after_merge_wiring_adds_no_code_when_another_writer_wins(self):
+        repos = self.repos()
+        self.merge(repos, 'm1', self.FIRST)
+        second = {'b.txt': 'b-m2\n', 'two.txt': 't2\n'}
+        outcome = {}
+
+        def runner(root, args):
+            if args and args[0] == 'update-ref' and 'b' not in outcome:
+                outcome['m2'] = self.merge(repos, 'm2', second)
+                outcome['b'] = repos.fast_forward()
+            return repos.run(root, args)
+        result = {'step': 'MERGED', 'codes': [], 'result': {'pr': 17}}
+        d6 = {'common_dir': os.path.join(repos.canon, '.git')}
+        task_advance._fast_forward_after_merge(result, d6, runner)
+        self.assertIsNone(outcome['b'])
+        self.assertEqual(result, {'step': 'MERGED', 'codes': [], 'result': {'pr': 17}})
+        self.assert_at_origin_main(repos, outcome['m2'], second, 'wiring')
+
+    def test_staged_changes_equal_to_origin_main_still_refuse_dirty(self):
+        """Review #3768 v1 F1: a staged tree is never taken for another writer's update."""
+        for variant in ('no record', 'a record that starts from another commit'):
+            with self.subTest(variant):
+                repos = self.repos()
+                target = repos.publish_c2()
+                repos.git(repos.canon, 'fetch', '-q', 'origin')
+                # The user stages exactly the tree of origin's main; nothing else moves.
+                repos.git(repos.canon, 'read-tree', '-m', '-u', repos.c1, target)
+                if variant != 'no record':
+                    folder = task_advance._ff_progress_dir(repos.canon)
+                    os.makedirs(folder)
+                    repos.write(folder, 'other', f'{repos.c0} {target}\n')
+                staged = repos.status()
+                self.assertNotEqual(staged, '')
+                before = repos.heads()
+                runner, calls = FastForwardAttemptsEndTests.counting(repos)
+                result = {'step': 'MERGED', 'codes': []}
+                task_advance._fast_forward_after_merge(
+                    result, {'common_dir': os.path.join(repos.canon, '.git')}, runner)
+                self.assertEqual(result, {'step': 'MERGED', 'codes': [CODE],
+                                          REASON_KEY: 'DIRTY'})
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(repos.heads(), before)
+                self.assertEqual(repos.heads()['refs/heads/main'], repos.c1)
+                self.assertEqual(repos.status(), staged)
+
+    def test_main_already_holding_the_merge_at_a_refusal_is_success(self):
+        repos = self.repos()
+        repos.write(repos.canon, 'a.txt', 'local edit\n')
+        before = repos.heads()
+        self.assertIsNone(repos.fast_forward())
+        self.assertEqual(repos.heads(), before)
+        self.assertEqual(repos.read(repos.canon, 'a.txt'), 'local edit\n')
+
+    def test_concurrent_writer_mid_read_tree_dirty_tree_still_succeeds(self):
+        """Review #3768 v2 F1: a second writer arriving mid-read-tree waits and succeeds."""
+        repos = self.repos()
+        self.merge(repos, 'm1', self.FIRST)
+        second = {'b.txt': 'b-m2\n', 'two.txt': 't2\n'}
+        m2 = self.merge(repos, 'm2', second)
+        a_mid_read_tree = threading.Event()
+        b_waiting_on_lock = threading.Event()
+        outcome = {}
+        orig_flock = fcntl.flock
+
+        def runner_a(root, args):
+            if args and args[0] == 'read-tree':
+                # Simulate read-tree having modified a working-tree file while
+                # .git/llmtool-ff-progress is active and read-tree has not finished.
+                repos.write(repos.canon, 'a.txt', 'partial-update\n')
+                a_mid_read_tree.set()
+                self.assertTrue(b_waiting_on_lock.wait(timeout=10),
+                                'writer B must reach the writer lock while A is mid-read-tree')
+                repos.write(repos.canon, 'a.txt', 'a0\n')
+            return repos.run(root, args)
+
+        b_thread = threading.Thread(
+            target=lambda: outcome.__setitem__('b', repos.fast_forward()))
+
+        def flock_hook(fd, op):
+            if threading.current_thread() is b_thread and op == fcntl.LOCK_EX:
+                b_waiting_on_lock.set()
+            return orig_flock(fd, op)
+
+        with patch.object(task_advance.fcntl, 'flock', side_effect=flock_hook):
+            a_thread = threading.Thread(
+                target=lambda: outcome.__setitem__('a', repos.fast_forward(runner_a)))
+            a_thread.start()
+            self.assertTrue(a_mid_read_tree.wait(timeout=10),
+                            'writer A must reach read-tree')
+            b_thread.start()
+            a_thread.join(timeout=10)
+            b_thread.join(timeout=10)
+        self.assertFalse(a_thread.is_alive())
+        self.assertFalse(b_thread.is_alive())
+        self.assertIsNone(outcome.get('a'))
+        self.assertIsNone(outcome.get('b'))
+        self.assert_at_origin_main(repos, m2, second, 'mid-read-tree overlap')
+
+    def test_writer_lock_acquisition_failure_refuses_without_running_git(self):
+        """A symlink lock or OSError from open/flock must fail closed without running git."""
+        lock_name = task_advance._FF_LOCK_NAME
+        orig_open = os.open
+
+        def open_raises(path, flags, mode=0o777):
+            if os.path.basename(path) == lock_name:
+                raise OSError('open refused')
+            return orig_open(path, flags, mode)
+
+        for kind in ('symlink', 'open_oserror', 'flock_oserror'):
+            with self.subTest(kind):
+                repos = self.repos()
+                target = repos.publish_c2()
+                before = repos.heads()
+                git_calls = []
+
+                def counting_runner(root, args):
+                    git_calls.append(list(args))
+                    return repos.run(root, args)
+
+                lock_path = os.path.join(repos.canon, '.git', lock_name)
+                result = {'step': 'MERGED', 'codes': []}
+                d6 = {'common_dir': os.path.join(repos.canon, '.git')}
+
+                with contextlib.ExitStack() as stack:
+                    if kind == 'symlink':
+                        os.symlink(os.path.join(repos.canon, 'a.txt'), lock_path)
+                    elif kind == 'open_oserror':
+                        stack.enter_context(patch.object(
+                            task_advance.os, 'open', side_effect=open_raises))
+                    elif kind == 'flock_oserror':
+                        stack.enter_context(patch.object(
+                            task_advance.fcntl, 'flock', side_effect=OSError('flock refused')))
+                    task_advance._fast_forward_after_merge(result, d6, counting_runner)
+
+                self.assertEqual(result, {'step': 'MERGED', 'codes': [CODE],
+                                          REASON_KEY: 'UNKNOWN'})
+                self.assertEqual(git_calls, [])
+                self.assertEqual(repos.heads(), before)
+                self.assertEqual(repos.heads()['refs/heads/main'], repos.c1)
+                if kind == 'symlink':
+                    os.unlink(lock_path)
+                # Lock state (_FF_ACTIVE_RUNS) was cleaned up so a subsequent run succeeds.
+                self.assertIsNone(repos.fast_forward())
+                self.assertEqual(repos.heads()['refs/heads/main'], target)
+
+
+class FastForwardAttemptsEndTests(_Base):
+    """A new attempt runs only after main or the working tree was seen to move."""
+
+    @staticmethod
+    def counting(repos, inner=None):
+        calls = []
+
+        def run(root, args):
+            if args and args[0] == 'ls-remote':
+                calls.append(1)
+            return (inner or repos.run)(root, args)
+        return run, calls
+
+    def test_a_refusal_with_nothing_moving_runs_one_attempt(self):
+        def dirty(repos):
+            repos.write(repos.canon, 'a.txt', 'local edit\n')
+
+        def not_on_main(repos):
+            repos.git(repos.canon, 'checkout', '-q', '--detach')
+
+        def not_fast_forward(repos):
+            repos.write(repos.canon, 'b.txt', 'b local commit\n')
+            repos.git(repos.canon, 'commit', '-q', '-am', 'local only')
+
+        def fetch_failed(repos):
+            repos.git(repos.canon, 'remote', 'set-url', 'origin',
+                      os.path.join(os.path.dirname(repos.origin), 'missing.git'))
+        for prepare, reason in ((dirty, 'DIRTY'), (not_on_main, 'NOT_ON_MAIN'),
+                                (not_fast_forward, 'NOT_FAST_FORWARD'),
+                                (fetch_failed, 'FETCH_FAILED')):
+            with self.subTest(reason):
+                repos = self.repos()
+                repos.publish_c2()
+                prepare(repos)
+                before = repos.heads()
+                runner, calls = self.counting(repos)
+                result = {'step': 'MERGED', 'codes': []}
+                task_advance._fast_forward_after_merge(
+                    result, {'common_dir': os.path.join(repos.canon, '.git')}, runner)
+                # Reported once, with its reason; one attempt only.
+                self.assertEqual(result, {'step': 'MERGED', 'codes': [CODE],
+                                          REASON_KEY: reason})
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(repos.heads(), before)
+
+    def test_main_moved_forward_gives_one_new_attempt_then_the_refusal_stands(self):
+        repos = self.repos()
+        repos.publish_c2()
+        moved = []
+
+        def inner(root, args):
+            if args and args[0] == 'update-ref' and not moved:
+                # Another writer moves main forward to a commit that is not
+                # origin's: same tree as c1, so the working tree stays clean.
+                tree = repos.git(repos.canon, 'rev-parse', f'{repos.c1}^{{tree}}')
+                side = repos.git(repos.canon, 'commit-tree', tree, '-p', repos.c1,
+                                 '-m', 'side')
+                repos.git(repos.canon, 'update-ref', 'refs/heads/main', side, repos.c1)
+                moved.append(side)
+            return repos.run(root, args)
+        runner, calls = self.counting(repos, inner)
+        self.assertEqual(repos.fast_forward(runner), 'NOT_FAST_FORWARD')
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(repos.heads()['refs/heads/main'], moved[0])
+        self.assertEqual(repos.status(), '')
 
 
 HEAD = 'a' * 40
@@ -382,6 +678,7 @@ class AdvanceWiringTests(unittest.TestCase):
         self.assertEqual(result['step'], 'MERGED')
         self.assertEqual(result['next'], 'MERGED')
         self.assertEqual(result['codes'], [CODE])
+        self.assertEqual(result[REASON_KEY], 'DIRTY')
         self.assertEqual(result['result'], {'pr': 17, 'head': HEAD})
 
     def test_a_stored_merge_replay_also_fast_forwards(self):
@@ -396,6 +693,7 @@ class AdvanceWiringTests(unittest.TestCase):
                 self.assertEqual(result['step'], 'MERGED')
                 self.assertTrue(result['result']['replay'])
                 self.assertEqual(result['codes'], codes)
+                self.assertEqual(result.get(REASON_KEY), reason)
 
     def test_a_refused_merge_does_not_fast_forward(self):
         refused = {'step': 'MERGE_REFUSED', 'codes': ['MERGE_REVIEW_NOT_PASS'], 'result': None}

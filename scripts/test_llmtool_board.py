@@ -253,6 +253,58 @@ class PmPackTests(unittest.TestCase):
         plain, _ = cards_for(summaries(record(ROOT)), {ROOT: "REPAIR_REVIEW"}, debugging=runs)
         self.assertEqual((plain[0]["debug_now"], plain[0]["rca"]), ("", False))
 
+    def test_a_running_high_debug_command_puts_its_card_in_debug_before_the_worktree_is_registered(self):
+        """#3650: PR #3726 stayed in the review area while `task high-debug`
+        ran, because its Debug worktree is registered minutes after the start."""
+        d6 = "work-agy-42-20261207"
+        sums = summaries(record(ROOT, completion={"executor_task_id": d6}))
+        procs = [mock.Mock(debug_task=ROOT, role="llmtool CLI", elapsed="03:20"),
+                 mock.Mock(debug_task=ROOT, role="llmtool CLI", elapsed="01:00"),
+                 mock.Mock(debug_task=OTHER, role="llmtool CLI (zombie)", elapsed="00:10"),
+                 mock.Mock(debug_task=CHILD, role="llmtool CLI", elapsed="?"),
+                 mock.Mock(debug_task="", role="llmtool CLI", elapsed="00:10"),
+                 mock.Mock(role="Codex CLI", elapsed="00:10")]
+        running = board.debug_tasks(procs, NOW)
+        self.assertEqual(running, {ROOT: NOW - 200, CHILD: None})
+        self.assertEqual(board.debug_tasks(None, NOW), {})
+        cards, _ = cards_for(sums, {ROOT: "RECORD_REVIEW_RESULT"}, debug_live=running)
+        self.assertEqual((cards[0]["debug_now"], cards[0]["debug_since"]),
+                         (board.DEBUG_STARTING, NOW - 200))
+        # the start is not readable: still in Debug, the time is unknown
+        cards, _ = cards_for(sums, {ROOT: "RECORD_REVIEW_RESULT"}, debug_live={ROOT: None})
+        self.assertEqual((cards[0]["debug_now"], cards[0]["debug_since"]),
+                         (board.DEBUG_STARTING, None))
+        # once the worktree is registered, the registry says who diagnoses
+        runs = {d6: {"by": "codex", "since": NOW - 30}}
+        cards, _ = cards_for(sums, {ROOT: "RECORD_REVIEW_RESULT"}, debugging=runs,
+                             debug_live=running)
+        self.assertEqual((cards[0]["debug_now"], cards[0]["debug_since"]), ("codex", NOW - 30))
+        # a Debug for another Task, or none, leaves the card where it was
+        for live in ({OTHER: NOW - 5}, {}, None):
+            cards, _ = cards_for(sums, {ROOT: "RECORD_REVIEW_RESULT"}, debug_live=live)
+            self.assertEqual((cards[0]["debug_now"], cards[0]["debug_since"]), ("", None))
+
+    def test_the_board_reads_running_debug_commands_from_its_process_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, ROOT + ".json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(record(ROOT), handle)
+            os.utime(path, (NOW - 10, NOW - 10))
+            scan = board.TaskScan(tmp, step_reader=mock.Mock(
+                task_step=lambda rec, read_child: "REPAIR_REVIEW"))
+            procs = []
+            made = board.Board(scan, process_source=lambda: procs, cli_source=lambda p: {},
+                               host_source=lambda: {})
+            self.assertEqual([c["debug_now"] for c in json.loads(made.refresh(NOW))["cards"]], [""])
+            procs.append(mock.Mock(drive_task="", llmtool_run=(), job=(), debug_task=ROOT,
+                                   role="llmtool CLI", elapsed="00:40"))
+            # the same second, nothing else changed: the new command alone redraws the card
+            self.assertEqual([(c["debug_now"], c["debug_since"])
+                              for c in json.loads(made.refresh(NOW))["cards"]],
+                             [(board.DEBUG_STARTING, NOW - 40)])
+            procs.clear()
+            self.assertEqual([c["debug_now"] for c in json.loads(made.refresh(NOW))["cards"]], [""])
+
     def test_the_board_reads_open_debug_worktrees_from_its_debug_source(self):
         d6 = "work-claude-42-20261205"
         with tempfile.TemporaryDirectory() as tmp:
@@ -308,6 +360,55 @@ class PmPackTests(unittest.TestCase):
         self.assertEqual(board.lineage_items(summaries(root, child, ended), NOW), ([], []))
         self.assertEqual(board.lineage_items(summaries(record(ROOT)), NOW), ([], []))
         self.assertEqual(board.lineage_items({ROOT: {"id": ROOT, "unreadable": True}}, NOW), ([], []))
+
+    def test_cleared_notices_stay_hidden_and_later_ones_show(self):
+        """Owner 2026-12-06: the notices can be cleared; only a local time is saved."""
+        def ended(task, ago):
+            return record(task, ago=ago + 100, lineage={
+                "kind": "child", "state": "STOPPED", "lineage_id": ROOT,
+                "recorded_at": stamp(ago), "reason": "synthetic reason"})
+        sums = summaries(ended(CHILD, 600), ended(OTHER, 200))
+
+        def ids(seen):
+            return [i["id"] for i in board.lineage_items(sums, NOW, seen=seen)[1]]
+        self.assertEqual(ids(0.0), [OTHER, CHILD])
+        self.assertEqual(ids(NOW - 400), [OTHER])       # raised after the clear
+        self.assertEqual(ids(NOW - 200), [])            # the clear time itself is covered
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "state", "seen")
+            self.assertEqual(board.read_notice_seen(path), 0.0)
+            self.assertEqual(board.read_notice_seen(None), 0.0)
+            b = board.Board(board.TaskScan(tmp), process_source=lambda: [],
+                            cli_source=lambda procs: {}, host_source=lambda: {},
+                            notice_seen_path=path)
+            self.assertEqual(b.notice_seen, 0.0)
+            b.clear_notices(NOW - 300)
+            self.assertEqual(b.notice_seen, NOW - 300)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            self.assertEqual(board.read_notice_seen(path, NOW), NOW - 300)
+            # a saved time later than now cannot hide later notices
+            self.assertEqual(board.read_notice_seen(path, NOW - 1000), NOW - 1000)
+            for text in ("", "soon", "nan", "inf", "-5"):
+                with open(path, "w", encoding="ascii") as handle:
+                    handle.write(text)
+                self.assertEqual(board.read_notice_seen(path, NOW), 0.0, text)
+            memory = board.Board(board.TaskScan(tmp), process_source=lambda: [])
+            memory.clear_notices(NOW)                    # no path: kept in memory only
+            self.assertEqual(memory.notice_seen, NOW)
+            # The cut is the newest notice the page was showing, not the click
+            # time: a notice raised after the page's last poll stays.
+            shown = board.Board(board.TaskScan(tmp), process_source=lambda: [])
+            shown.clear_notices(NOW, upto=NOW - 600)
+            self.assertEqual(shown.notice_seen, NOW - 600)
+            self.assertEqual(ids(shown.notice_seen), [OTHER])
+            shown.clear_notices(NOW, upto=NOW - 900)     # never moves back
+            self.assertEqual(shown.notice_seen, NOW - 600)
+            shown.clear_notices(NOW, upto=NOW + 900)     # never later than now
+            self.assertEqual(shown.notice_seen, NOW)
+        for text, want in (("1765000000", 1765000000.0), ("1765000000.250", 1765000000.25),
+                           (None, None), ("", None), ("-1", None), ("nan", None), ("inf", None),
+                           ("1e9", None), ("1.", None), ("9" * 13, None), (" 5", None)):
+            self.assertEqual(board.notice_cut(text), want, text)
 
     def test_lineage_end_states_match_the_program(self):
         policy = board.monitor._checkout_llmtool_module("repair_policy", "owner_notice")
@@ -769,6 +870,70 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(scan.step(ROOT), "DEVELOPER_RUNNING")
 
 
+class StepBudgetTests(unittest.TestCase):
+    """A rebuild starts next-step work only within its time; a card whose step
+    is not worked out yet waits (or keeps its last step), it is never guessed."""
+
+    def board(self, tmp, clock, cost, budget=4.0):
+        def task_step(rec, read_child):
+            clock[0] += cost    # each next-step read takes `cost` seconds
+            return "REPAIR_REVIEW"
+        scan = board.TaskScan(tmp, step_reader=mock.Mock(task_step=task_step))
+        scan.clock = lambda: clock[0]
+        return board.Board(scan, process_source=lambda: [], cli_source=lambda p: {},
+                           host_source=lambda: {}, step_budget=budget)
+
+    def write(self, tmp, task_id, ago=10):
+        path = os.path.join(tmp, task_id + ".json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(record(task_id, request=f"#{int(task_id[0], 16)} work"), handle)
+        os.utime(path, (NOW - ago, NOW - ago))
+
+    def test_slow_steps_spread_over_rebuilds_and_then_stay_cached(self):
+        clock = [1000.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            for task_id in (ROOT, CHILD, OTHER):
+                self.write(tmp, task_id)
+            made = self.board(tmp, clock, cost=3.0)
+            first = json.loads(made.refresh(NOW))
+            # 3 s + 3 s pass the 4 s budget: the third card waits for the next rebuild
+            self.assertEqual(len(first["cards"]), 2)
+            self.assertTrue(any(p.startswith("STEPS_PENDING：1 ") for p in first["problems"]))
+            second = json.loads(made.refresh(NOW))    # same second, nothing changed: it still goes on
+            self.assertEqual(len(second["cards"]), 3)
+            self.assertFalse(any(p.startswith("STEPS_PENDING") for p in second["problems"]))
+            before = clock[0]
+            third = json.loads(made.refresh(NOW + 40))
+            self.assertEqual((len(third["cards"]), clock[0]), (3, before))    # all cached: no new work
+
+    def test_a_changed_record_keeps_its_last_step_until_the_new_one_is_read(self):
+        clock = [1000.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(tmp, ROOT)
+            made = self.board(tmp, clock, cost=0.0)
+            self.assertEqual([c["step"] for c in json.loads(made.refresh(NOW))["cards"]],
+                             ["REPAIR_REVIEW"])
+            self.write(tmp, ROOT, ago=5)
+            made.scan.steps[ROOT] = made.scan.steps[ROOT][:2] + ("PUBLISH",)
+            made.step_budget = 0.0    # no time at all in this rebuild
+            later = json.loads(made.refresh(NOW + 40))
+            self.assertEqual([c["step"] for c in later["cards"]], ["PUBLISH"])    # the last step read
+            self.assertTrue(any(p.startswith("STEPS_PENDING：1 ") for p in later["problems"]))
+            made.step_budget = 4.0
+            self.assertEqual([c["step"] for c in json.loads(made.refresh(NOW + 41))["cards"]],
+                             ["REPAIR_REVIEW"])
+
+    def test_without_a_budget_every_step_is_read_in_one_rebuild(self):
+        clock = [1000.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            for task_id in (ROOT, CHILD, OTHER):
+                self.write(tmp, task_id)
+            made = self.board(tmp, clock, cost=30.0, budget=None)
+            data = json.loads(made.refresh(NOW))
+            self.assertEqual(len(data["cards"]), 3)
+            self.assertFalse(any(p.startswith("STEPS_PENDING") for p in data["problems"]))
+
+
 class LiveTests(unittest.TestCase):
     def test_live_tasks_from_monitor_process_facts(self):
         procs = [mock.Mock(drive_task=ROOT, llmtool_run=(), job=()),
@@ -776,6 +941,31 @@ class LiveTests(unittest.TestCase):
                  mock.Mock(drive_task="", llmtool_run=(), job=("cli", OTHER[:8], "", ()))]
         self.assertEqual(board.live_tasks(procs),
                          {ROOT: "drive", CHILD: "developer", OTHER[:8]: "ec2"})
+
+
+    def test_an_ec2_test_started_by_a_drive_is_found_through_its_ssh_child(self):
+        """Owner 2026-12-07: the EC2 robot never showed work. A drive starts
+        the EC2 test itself, so no `task remote-test` process exists; only the
+        ssh below the drive shows it, and that command names no Task."""
+        P = board.monitor.Process
+
+        def proc(pid, ppid, **facts):
+            return P(pid, ppid, pid, "00:10", "S", "x", **facts)
+        # The command llmtool really starts (remote_test_part2._ssh_argv): the
+        # two time limits come before the modules.
+        sha = "abcdef0" + "1" * 33
+        ssh = board.monitor._remote_test_job(" ".join([
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "user@host", "python3", "-",
+            sha, sha, "/srv/repo", "/srv/venv/bin/python", "600", "3000", "test_alpha", "test_beta"]))
+        self.assertEqual(ssh, ("ssh", "", "abcdef0", ("test_alpha", "test_beta")))
+        procs = [proc(10, 1, drive_task=ROOT),
+                 proc(11, 10), proc(12, 11, job=ssh),             # below a helper of the drive
+                 proc(20, 1, llmtool_run=("repair", CHILD)), proc(21, 20, job=ssh),
+                 proc(30, 1, drive_task=OTHER),                   # a drive with no test running
+                 proc(40, 1, job=ssh),                            # an ssh with no llmtool above it
+                 proc(50, 51, job=ssh), proc(51, 50)]             # a parent loop ends
+        self.assertEqual(board.live_tasks(procs),
+                         {ROOT: "ec2", CHILD: "ec2", OTHER: "drive"})
 
 
 class TextTests(unittest.TestCase):
@@ -856,6 +1046,97 @@ class CiTests(unittest.TestCase):
             12: {"all": board.UNKNOWN},
             13: {"mac": "skipped"},
         })
+
+    def test_running_shard_jobs_make_a_skipped_or_missing_check_read_as_running(self):
+        """PR #3747, 2026-12-07: the Mac shards ran for 21 minutes while the
+        chip said 略過 (the skipped check of the run before the `mac-ci` label)."""
+        head = board.monitor.HeadChecks
+        mac = frozenset({"mac"})
+        checks = {
+            (20, self.SHA): head(frozenset({"linux", "mac"}), {
+                "linux": ("completed", "success"), "mac": ("completed", "skipped")}, False, mac),
+            (21, self.SHA): head(frozenset({"linux"}), {"linux": ("completed", "success")},
+                                 False, mac),
+            # a finished or running check of its own keeps its own state
+            (22, self.SHA): head(frozenset({"mac"}), {"mac": ("completed", "failure")}, False, mac),
+            (23, self.SHA): head(frozenset({"mac"}), {"mac": ("completed", "success")}, False, mac),
+            (24, self.SHA): head(None, None, False, mac),
+            (25, self.SHA): head(frozenset({"linux", "mac"}), {
+                "linux": ("completed", "skipped"), "mac": ("completed", "skipped")}, False,
+                frozenset({"linux"})),
+        }
+        self.assertEqual(board.ci_badges(checks), {
+            20: {"linux": "pass", "mac": "running"},
+            21: {"linux": "pass", "mac": "running"},
+            22: {"mac": "fail"},
+            23: {"mac": "pass"},
+            24: {"all": board.UNKNOWN},
+            25: {"linux": "running", "mac": "skipped"},
+        })
+
+    def test_the_ci_list_names_every_unfinished_run_with_or_without_a_task(self):
+        """Owner 2026-12-07: the office lists what the TUI's hosted CI rows
+        list: which PR, which jobs, how long, PRs without a Task and main too."""
+        def run(run_id, name, status="COMPLETED", conclusion="SUCCESS", started=None):
+            return {"__typename": "CheckRun", "name": name, "status": status,
+                    "conclusion": conclusion, "databaseId": run_id, "startedAt": started}
+
+        def commit(sha, runs):
+            return {"oid": sha, "statusCheckRollup": {"contexts": {"totalCount": len(runs),
+                                                                   "nodes": runs}}}
+
+        def pull(number, sha, runs, fork=False):
+            return {"number": number, "headRefOid": sha, "isDraft": False,
+                    "isCrossRepository": fork, "files": {"totalCount": 0, "nodes": []},
+                    "commits": {"nodes": [{"commit": commit(sha, runs)}]}}
+        first, second, main = "a" * 40, "b" * 40, "c" * 40
+        at = "2026-12-07T03:00:00Z"
+        started = board.monitor._github_time(at)
+        answer = {"data": {"repository": {
+            "defaultBranchRef": {"target": commit(main, [
+                run(1, "linux shard 1/3 (3.14)", "QUEUED", None)])},
+            "pullRequests": {"nodes": [
+                pull(47, first, [
+                    run(10, "check (Linux 3.14)"),
+                    run(11, "check (macOS 3.13)", conclusion="SKIPPED"),
+                    run(12, "shards (2/3)", "IN_PROGRESS", None, at),
+                    run(13, "shards (1/3)", "IN_PROGRESS", None, "2026-12-07T03:01:00Z"),
+                    run(14, "shards (3/3)", "QUEUED", None),
+                    run(15, "linux shard 1/3 (3.14)", "IN_PROGRESS", None, at),
+                    run(16, "linux shard 1/3 (3.14)"),          # a newer run of the same job ended
+                    run(17, "odd job", "IN_PROGRESS", None, "not a time"),
+                    run(18, "bad\nname", "IN_PROGRESS", None, at), {"__typename": "StatusContext"}]),
+                pull(48, second, [run(20, "check (Linux 3.14)")]),
+                pull(49, second, [run(30, "shards (1/3)", "IN_PROGRESS", None, at)], fork=True),
+                {"number": "x"}, None]}}}}
+        found = board.ci_runs(answer)
+        self.assertEqual(found, [
+            {"ref": "PR #47", "pr": 47, "sha": "aaaaaaa", "workflow": "Mac CI",
+             "jobs": "shards (1/3)、shards (2/3)、shards (3/3)", "running": 2, "queued": 1,
+             "since": started},
+            {"ref": "PR #47", "pr": 47, "sha": "aaaaaaa", "workflow": "CI", "jobs": "odd job",
+             "running": 1, "queued": 0, "since": None},
+            {"ref": "main", "pr": None, "sha": "ccccccc", "workflow": "Linux CI",
+             "jobs": "linux shard 1/3 (3.14)", "running": 0, "queued": 1, "since": None},
+        ])
+        # the chips read the same answer as before
+        self.assertEqual(board.ci_badges(board.monitor.pr_head_checks(answer))[47],
+                         {"linux": "pass", "mac": "running"})
+        with self.assertRaises(ValueError):
+            board.ci_runs({"data": {"repository": {}}})
+        # one GitHub read serves both; the query is the monitor's with two additions
+        self.assertTrue(board.CI_RUNS_READABLE)
+        self.assertEqual(board.CI_RUNS_QUERY.count("startedAt"), 2)
+        self.assertIn("defaultBranchRef", board.CI_RUNS_QUERY)
+        source = board.CiSource(read_extra=lambda: (set(), [], 0))
+        asked = []
+        source._graphql = lambda query: asked.append(query) or answer
+        source.refresh()
+        self.assertEqual((asked, source.ci_runs, source.badges[47]["mac"]),
+                         ([board.CI_RUNS_QUERY], found, "running"))
+        source._graphql = lambda query: {"data": {}}
+        source.refresh()
+        self.assertEqual((source.ci_runs, source.badges), (None, None))
 
     def test_only_unfinished_cards_with_an_open_pr_get_chips(self):
         cards = [{"pr": 10, "column": "reviewing"}, {"pr": 10, "column": "done"},
@@ -1013,6 +1294,36 @@ class ServerTests(unittest.TestCase):
         conn.close()
         return response.status, response.getheader("Content-Type"), body
 
+    def test_notices_clear_is_same_origin_only(self):
+        """Owner 2026-12-06: the one POST of the board pages; it calls the board, nothing else."""
+        t, calls = self.token, []
+
+        def post(headers=None, query="?upto=1765000000.5"):
+            return self.get(f"/{t}/notices-clear{query}", method="POST",
+                            headers=dict({"Content-Length": "0"}, **(headers or {})))
+        origin = {"Origin": f"http://127.0.0.1:{self.port}"}
+        self.assertEqual(post(origin)[0], 405)           # a server without the board gives none
+        self.server.clear_notices = lambda upto: calls.append(upto)
+        self.assertEqual(post()[0], 403)                 # no Origin
+        self.assertEqual(post({"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(post({"Origin": f"http://127.0.0.1:{self.port + 1}"})[0], 403)
+        self.assertEqual(self.get("/wrong-value/notices-clear", method="POST", headers=origin)[0], 404)
+        self.assertEqual(self.get(f"/{t}/notices-clear")[0], 404)   # GET changes nothing
+        # The request must name the newest notice the page was showing.
+        for query in ("", "?upto=", "?upto=now", "?upto=-1", "?upto=1e9", "?other=1"):
+            self.assertEqual(post(origin, query)[0], 400, query)
+        self.assertEqual(calls, [])
+        status, kind, body = post(origin)
+        self.assertEqual((status, kind, json.loads(body)), (200, "application/json", {"ok": True}))
+        self.assertEqual(calls, [1765000000.5])
+
+        def fail(upto):
+            raise OSError("disk")
+        self.server.clear_notices = fail
+        self.assertEqual(post(origin)[0], 500)
+        self.server.mode = "terminal"                    # the terminal server has no board
+        self.assertEqual(post(origin)[0], 405)
+
     def test_page_and_files_need_the_token(self):
         t = self.token
         # Owner 2026-12-04: the bare URL opens the home page; the board is at "board".
@@ -1087,36 +1398,25 @@ class ServerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             board.monitor.StateServer(("0.0.0.0", 0), board.BoardRequestHandler)
 
-    def test_term_list_refuses_cross_site_and_accepts_same_origin(self):
-        path = f"/{self.token}/term-list"
-        refused_headers = (
-            {},
-            {"Origin": "https://evil.test"},
-            {"Origin": "https://evil.test", "Sec-Fetch-Site": "cross-site"},
-            {"Sec-Fetch-Site": "cross-site"},
-            {"Sec-Fetch-Site": "same-site"},
-            {"Origin": f"http://127.0.0.1:{self.port}", "Sec-Fetch-Site": "cross-site"},
-        )
+    def test_term_list_and_term_close_are_unknown_routes(self):
+        # #3664: the page calls neither, so neither route exists. A request to
+        # either gets the answer of a name the server does not know, from the
+        # page's own origin too, and never reaches the terminal host.
+        same = {"Origin": f"http://127.0.0.1:{self.port}", "Sec-Fetch-Site": "same-origin"}
         with mock.patch.object(board.board_term.term, "ensure_host") as ensure_host, \
-                mock.patch.object(board.board_term.term, "request",
-                                   return_value={"ok": True, "sessions": []}) as request:
-            for headers in refused_headers:
-                status, _, body = self.get(path, headers=headers)
-                self.assertEqual((status, body), (403, b"Forbidden\n"), headers)
+                mock.patch.object(board.board_term.term, "request") as request:
+            for method in ("GET", "HEAD", "POST"):
+                unknown = self.get(f"/{self.token}/term-nope", method=method, headers=same)
+                for name in ("term-list", "term-close"):
+                    self.assertEqual(self.get(f"/{self.token}/{name}", method=method,
+                                              headers=same), unknown, (method, name))
+            self.assertEqual(self.get(f"/{self.token}/term-list", headers=same)[0], 404)
+            self.assertEqual(self.get(f"/{self.token}/term-close", method="POST",
+                                      headers=same)[0], 405)
             ensure_host.assert_not_called()
             request.assert_not_called()
-
-            accepted_headers = (
-                {"Sec-Fetch-Site": "same-origin"},
-                {"Origin": f"http://127.0.0.1:{self.port}"},
-                {"Origin": f"http://localhost:{self.port}", "Sec-Fetch-Site": "same-origin"},
-            )
-            for headers in accepted_headers:
-                status, kind, body = self.get(path, headers=headers)
-                self.assertEqual((status, kind), (200, "application/json"), headers)
-                self.assertEqual(json.loads(body), {"ok": True, "sessions": []}, headers)
-            self.assertEqual(ensure_host.call_count, len(accepted_headers))
-            self.assertEqual(request.call_count, len(accepted_headers))
+        self.assertFalse(hasattr(board.board_term, "list_sessions"))
+        self.assertEqual(set(board.board_term.POST_OPS), {"term-new", "term-rename"})
 
 
 class PhoneServerTests(unittest.TestCase):

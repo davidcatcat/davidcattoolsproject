@@ -1,6 +1,7 @@
 """Advance one durable Task by one step: publish, EC2 remote test, review, repair, completion, merge or closure."""
 
 import base64
+import fcntl
 import hashlib
 import contextlib
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from argparse import Namespace
@@ -21,6 +23,7 @@ from . import active_pm_inbox, ci_failure_overlap, ci_profile, github_events, re
 from . import github_identity, review_result, sensitive_paths, task_completion
 from . import lineage_counts, mac_full_due, mac_full_suite, repair_policy, review_transcript
 from . import remote_test, selfdev_test_backend, start_failure, task_submission_cli
+from . import pinned_tests, read_scope_advice
 from . import review_classify
 from . import guidance_refresh
 from . import main_incident_graph
@@ -157,6 +160,66 @@ _PUSH_STDERR_PATTERNS = (
 )
 _PUSH_STDERR_MAX = 65536
 
+# #3318 follow-up: for REMOTE_REJECTED only, one more word from this closed list
+# names which kind of reason the remote stated. Checked in this order; the first
+# group with a match wins (push protection before rules, because GitHub reports a
+# push-protection block as a repository rule violation; rules before hooks,
+# because a protected branch is reported as "protected branch hook declined";
+# a stated internal error before hooks, because the remote can add the generic
+# "pre-receive hook declined" suffix to an internal error). A stated reason
+# that fits none is OTHER_REASON. Only the word leaves _publish_push_reason.
+_PUSH_REASONS = ('LOCK_OR_UPDATE', 'RULE_OR_PROTECTED_BRANCH', 'PUSH_PROTECTION',
+                 'HOOK_DECLINED', 'REMOTE_INTERNAL_ERROR', 'OTHER_REASON')
+_PUSH_REASON_PATTERNS = (
+    ('PUSH_PROTECTION', ('push protection', 'push cannot contain secrets',
+                         'secret scanning')),
+    ('RULE_OR_PROTECTED_BRANCH', ('protected branch', 'repository rule',
+                                  'rule violation', 'branch protection',
+                                  'gh006', 'gh013')),
+    ('LOCK_OR_UPDATE', ('cannot lock ref', 'unable to lock', 'failed to lock',
+                        'failed to update ref', 'unable to update ref',
+                        'failed to update', 'incorrect old value',
+                        'reference already exists')),
+    ('REMOTE_INTERNAL_ERROR', ('internal server error', 'internal error',
+                               'unpacker error', 'unpack failed',
+                               'fatal error in commit_refs')),
+    ('HOOK_DECLINED', ('hook declined', 'pre-receive', 'update hook')),
+)
+# A passing condition on the remote: the same push can succeed when run again.
+# Every other reason keeps the REMOTE_REJECTED hint in _PUSH_CAUSE_HINTS.
+_PUSH_REASON_HINTS = {
+    'LOCK_OR_UPDATE': (
+        'the remote refused for a passing condition: it could not lock or update '
+        'the branch reference, for example while another push held it. Run llmtool '
+        'task advance again.'),
+    'REMOTE_INTERNAL_ERROR': (
+        'the remote refused for a passing condition: it reported an internal '
+        'error. Run llmtool task advance again.'),
+}
+
+
+def _publish_push_text(result):
+    """Return the bounded lower-case push stderr, or None; never stored."""
+    raw = getattr(result, 'stderr', None)
+    if type(raw) is bytes:
+        text = raw[:_PUSH_STDERR_MAX].decode('utf-8', errors='replace')
+    elif type(raw) is str:
+        text = raw[:_PUSH_STDERR_MAX]
+    else:
+        return None
+    return text.lower()
+
+
+def _publish_push_reason(result):
+    """Return one fixed reason word for a REMOTE_REJECTED push; never any text."""
+    text = _publish_push_text(result)
+    if text is None:
+        return 'OTHER_REASON'
+    for reason, needles in _PUSH_REASON_PATTERNS:
+        if any(needle in text for needle in needles):
+            return reason
+    return 'OTHER_REASON'
+
 
 def _publish_push_cause(result=None, exc=None):
     """Return one fixed cause word for a failed push; never any stderr text.
@@ -169,31 +232,40 @@ def _publish_push_cause(result=None, exc=None):
         if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
             return 'NETWORK_OR_TIMEOUT'
         return 'RUNNER_EXCEPTION'
-    raw = getattr(result, 'stderr', None)
-    if type(raw) is bytes:
-        text = raw[:_PUSH_STDERR_MAX].decode('utf-8', errors='replace')
-    elif type(raw) is str:
-        text = raw[:_PUSH_STDERR_MAX]
-    else:
+    text = _publish_push_text(result)
+    if text is None:
         return 'OTHER'
-    text = text.lower()
     for cause, needles in _PUSH_STDERR_PATTERNS:
         if any(needle in text for needle in needles):
             return cause
     return 'OTHER'
 
 
-def _publish_push_refusal(code, cause):
+def _publish_push_refusal(code, cause, reason=None):
+    """Build the push refusal; only REMOTE_REJECTED carries a reason word.
+
+    A reason given for another cause is dropped; a reason not in the closed list
+    becomes OTHER_REASON, so only listed words ever reach the refusal.
+    """
+    if cause != 'REMOTE_REJECTED' or reason is None:
+        return _PublishRefusal(
+            code,
+            message=f'{code}: cause {cause}. Next step: {_PUSH_CAUSE_HINTS[cause]}',
+            details={'push_cause': cause})
+    if reason not in _PUSH_REASONS:
+        reason = 'OTHER_REASON'
+    hint = _PUSH_REASON_HINTS.get(reason, _PUSH_CAUSE_HINTS[cause])
     return _PublishRefusal(
         code,
-        message=f'{code}: cause {cause}. Next step: {_PUSH_CAUSE_HINTS[cause]}',
-        details={'push_cause': cause})
+        message=f'{code}: cause {cause}, reason {reason}. Next step: {hint}',
+        details={'push_cause': cause, 'push_reason': reason})
 
 
 def _publish_command(runner, root, args, *, code='PUBLISH_COMMAND_FAILED', cause=False):
     """Run one publish command; a refusal carries its code only.
 
-    cause=True (#3318) also adds the fixed cause word and its next-step hint.
+    cause=True (#3318) also adds the fixed cause word and its next-step hint;
+    for REMOTE_REJECTED it adds one fixed reason word as well.
     """
     try:
         result = runner(root, args)
@@ -203,7 +275,9 @@ def _publish_command(runner, root, args, *, code='PUBLISH_COMMAND_FAILED', cause
         raise _PublishRefusal(code) from None
     if getattr(result, 'returncode', 1) != 0:
         if cause:
-            raise _publish_push_refusal(code, _publish_push_cause(result=result))
+            word = _publish_push_cause(result=result)
+            reason = _publish_push_reason(result) if word == 'REMOTE_REJECTED' else None
+            raise _publish_push_refusal(code, word, reason)
         raise _PublishRefusal(code)
     return _publish_output(result)
 
@@ -2102,20 +2176,88 @@ def _module_sets_match(first, second, d6_root=None):
     return pair_up(0, frozenset())
 
 
-def _module_in_write(module, write_paths):
+def _listed_path(raw):
+    """One Task write or read path without surrounding blanks and leading './'."""
+    path = raw.strip() if type(raw) is str else ''
+    while path.startswith('./'):
+        path = path[2:]
+    return path
+
+
+def _in_source_package(path):
+    """True when a repository path lies in the llmtool source package.
+
+    The llmtool package is the code under test, not a place a test run
+    discovers test modules, so a same-named file there is a different file
+    from a failing test module (#3319).
+    """
+    return path.startswith(ci_failure_overlap._LLMTOOL_SOURCE_PREFIX)
+
+
+def _listed_module_files(module, listed_paths, *, any_directory=False):
+    """The Task's listed files whose file name is a bare failing module's file.
+
+    A failure log names a module by bare name, which says nothing about its
+    directory. A file the Task itself lists (write or read) whose file name is
+    ``<module>.py`` is that module's file, wherever its directory is (for
+    example tools/treeguard/tests or tools/custom/specs). A same-named file in
+    the llmtool source package (tools/llmtool/llmtool/test_x.py) is a
+    different file, as before #3610; any_directory=True lists it as well. A
+    known path, a directory, a glob or an unclear name gives no file.
+    """
+    if type(module) is not str or '/' in module or type(listed_paths) not in (list, tuple):
+        return []
+    stem = ci_failure_overlap._module_name(module)
+    if stem is None:
+        return []
+    found = set()
+    for raw in listed_paths:
+        path = _listed_path(raw)
+        if (not path or path.endswith('/') or
+                any(mark in path for mark in '*?[')):
+            continue
+        if not any_directory and _in_source_package(path):
+            continue
+        if path.rsplit('/', 1)[-1] == f'{stem}.py':
+            found.add(path)
+    return sorted(found)
+
+
+def _bare_module_unnameable(module, listed_paths, d6_root):
+    """True when a read stop could only name files the D6 shows do not exist.
+
+    A bare name stays a set of fixed-directory candidates when the D6 holds
+    none of them. When the Task's own lists also hold a file of that file
+    name, naming those absent candidates would ask for a correction that
+    cannot be made, so the read side treats the name as doubt.
+    """
+    if (type(module) is not str or '/' in module or
+            type(d6_root) is not str or not os.path.isdir(d6_root)):
+        return False
+    if not _listed_module_files(module, listed_paths, any_directory=True):
+        return False
+    candidates = _module_candidate_paths(module)
+    return bool(candidates) and not any(_d6_holds_file(path, d6_root) for path in candidates)
+
+
+def _module_in_write(module, write_paths, listed_paths=None):
     """True when a write path names the module or holds it. Any doubt says True.
 
     A write file counts only when its full repository path is the module's path
     (or one of its candidate paths); the same base name in another directory is
-    a different file.
+    a different file. When listed_paths (the Task's own write and read files)
+    is given, a bare module name is also that write file when listed_paths
+    hold exactly one file of that file name outside the llmtool source
+    package (_listed_module_files) and it is in write_paths; two listed files
+    of that file name in different directories (a source-package file
+    included) are doubt, so True. Without
+    listed_paths the judgement is the fixed test directories only.
     """
     candidates = _module_candidate_paths(module)
     if not candidates:
         return True
     for raw in write_paths:
-        path = raw.strip()
-        while path.startswith('./'):
-            path = path[2:]
+        path = _listed_path(raw)
         if path in ('', '.', '/') or any(mark in path for mark in '*?['):
             return True
         base = path.rstrip('/').rsplit('/', 1)[-1]
@@ -2125,10 +2267,51 @@ def _module_in_write(module, write_paths):
                 return True
         elif path in candidates:
             return True
+    if listed_paths is None:
+        return False
+    # Two listed files of that file name are doubt even when one of them lies
+    # in the llmtool source package: which one the bare name means is unknown.
+    if len(_listed_module_files(module, listed_paths, any_directory=True)) > 1:
+        return True
+    listed = _listed_module_files(module, listed_paths)
+    if len(listed) == 1:
+        return listed[0] in {_listed_path(raw) for raw in write_paths}
     return False
 
 
-def _outside_write_stems(record, modules):
+def _d6_holds_file(path, d6_root):
+    """True when the D6 root shows path as an existing file inside it."""
+    if type(d6_root) is not str or not os.path.isdir(d6_root) or type(path) is not str:
+        return False
+    try:
+        root_real = Path(d6_root).resolve()
+        candidate = (root_real / path).resolve()
+        return candidate.is_relative_to(root_real) and candidate.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _module_in_scope(module, paths, listed_paths, d6_root=None):
+    """True when paths name or hold one failing module. Any doubt says True.
+
+    A bare name the D6 shows as one existing file in a fixed test directory is
+    that file and is judged by its full path, as before #3610's listed-file
+    match; when another listed file of that file name also exists in the D6,
+    the name is doubt. Otherwise a bare name is matched to the Task's own
+    listed files (_module_in_write with listed_paths).
+    """
+    if type(module) is str and '/' not in module:
+        resolved = _resolve_bare_modules([module], d6_root)[0]
+        if resolved != module:
+            others = [path for path in _listed_module_files(module, listed_paths)
+                      if path != resolved]
+            if any(_d6_holds_file(path, d6_root) for path in others):
+                return True
+            return _module_in_write(resolved, paths, listed_paths)
+    return _module_in_write(module, paths, listed_paths)
+
+
+def _outside_write_stems(record, modules, d6_root=None):
     """The failing module names when every one lies outside the write list, else None."""
     stems = _failing_module_stems(modules)
     write_paths = _task_write_paths(record)
@@ -2137,7 +2320,14 @@ def _outside_write_stems(record, modules):
     # One file named twice (bare name and full path) is judged by the full path:
     # the bare name must not stand for another directory's file that a write path
     # happens to share the base name with.
-    if any(_module_in_write(module, write_paths) for module in _distinct_modules(modules)):
+    # A bare name is matched to the Task's own listed files (write and read) as
+    # well, so a test file outside the two fixed test directories is judged as
+    # the file it is; two listed files of that name are doubt, so no stop. A
+    # bare name the D6 shows as one fixed-directory file stays that file.
+    read_paths = _task_read_paths(record)
+    listed = list(write_paths) + (list(read_paths) if read_paths is not None else [])
+    if any(_module_in_scope(module, write_paths, listed, d6_root)
+           for module in _distinct_modules(modules)):
         return None
     return stems
 
@@ -2163,7 +2353,7 @@ def _task_read_paths(record):
     return paths
 
 
-def _outside_read_stems(record, modules):
+def _outside_read_stems(record, modules, d6_root=None):
     """The failing module names when every one lies outside read, else None.
 
     The Developer may read its read and its write paths, so both count as
@@ -2176,7 +2366,13 @@ def _outside_read_stems(record, modules):
     if stems is None or read_paths is None or write_paths is None:
         return None
     visible = list(read_paths) + list(write_paths)
-    if any(_module_in_write(module, visible) for module in _distinct_modules(modules)):
+    # A bare name is also matched to the Task's own listed files by file name,
+    # so a visible test file outside the fixed test directories counts as seen.
+    # A bare name whose only nameable files the D6 shows absent, while the
+    # Task lists a file of that name, is doubt: the stop must not name them.
+    if any(_module_in_scope(module, visible, visible, d6_root) or
+           _bare_module_unnameable(module, visible, d6_root)
+           for module in _distinct_modules(modules)):
         return None
     return stems
 
@@ -2191,6 +2387,29 @@ def _outside_read_files(modules, d6_root):
     for module in _resolve_bare_modules(_distinct_modules(modules), d6_root):
         files.extend(_module_candidate_paths(module))
     return sorted(set(files))
+
+
+def _listed_stop_names(record, modules, stems, d6_root):
+    """The stem names for the write stop, each with its one Task-listed file.
+
+    A bare name that stays bare (no full path beside it, no single file the D6
+    shows in a fixed test directory) and that the Task's write and read lists
+    hold exactly one file of (_listed_module_files) is named with that real
+    path, so the PM can correct the Task. A listed file the D6 shows absent is
+    never named. Every other name is the stem alone, as before.
+    """
+    write_paths = _task_write_paths(record) or []
+    read_paths = _task_read_paths(record) or []
+    listed = list(write_paths) + list(read_paths)
+    has_root = type(d6_root) is str and os.path.isdir(d6_root)
+    files = {}
+    for module in _resolve_bare_modules(_distinct_modules(modules), d6_root):
+        if type(module) is not str or '/' in module:
+            continue
+        found = _listed_module_files(module, listed)
+        if len(found) == 1 and (not has_root or _d6_holds_file(found[0], d6_root)):
+            files[ci_failure_overlap._module_name(module)] = found[0]
+    return [f'{stem} ({files[stem]})' if stem in files else stem for stem in stems]
 
 
 def _same_failure_code(result):
@@ -2251,14 +2470,14 @@ def _same_out_of_write_failure(record, related, number, head, current_modules,
     and the caller stops with SAME_OUT_OF_READ_FAILURE instead
     (_same_failure_code). Otherwise the #3319 result is returned unchanged.
     """
-    current = _outside_write_stems(record, current_modules)
+    current = _outside_write_stems(record, current_modules, d6_root)
     if current is None:
         return None
     # #3610: every failing file outside read is outside write as well (the
     # Developer reads read and write), so the read stop is the narrower case of
     # this one and is chosen first. It is judged on the record alone, so the
     # same inputs always give the same code.
-    outside_read = _outside_read_stems(record, current_modules)
+    outside_read = _outside_read_stems(record, current_modules, d6_root)
     claim = _last_counted_test_repair(related, number, head)
     if claim is None:
         return None
@@ -2291,13 +2510,16 @@ def _same_out_of_write_failure(record, related, number, head, current_modules,
                 f"head {previous_head}); no further counted repair is opened. Next "
                 f"step: {SAME_OUT_OF_READ_NEXT}."),
         }
+    # A bare name that is one of the Task's own listed (read-only) files is
+    # named with that real path; the sentence is otherwise unchanged.
+    write_names = ', '.join(_listed_stop_names(record, current_modules, current, d6_root))
     return {
         'failing_modules': current,
         'head': head,
         'previous_head': previous_head,
         'next_step': SAME_OUT_OF_WRITE_NEXT,
         'message': (
-            f"The failing test modules ({names}) are outside the Task write list and "
+            f"The failing test modules ({write_names}) are outside the Task write list and "
             f"are the same as after the last counted repair (failed head "
             f"{previous_head}); no further counted repair is opened. Next step: "
             f"{SAME_OUT_OF_WRITE_NEXT}."),
@@ -5459,52 +5681,10 @@ def _remote_test_status(record, d6, extra_modules=()):
 # #2602 item k: an EC2 run that could not reach the runner is retried once on
 # the same commit, then waited on with an Owner notice, never counted as a repair.
 _UNREACHABLE_OUTCOME_CODES = frozenset(('SSH_UNAVAILABLE', 'SSH_FAILED'))
-# #3560 slice S1: consecutive EC2 REMOTE_BUSY outcomes on the same head stop
-# at the configured bound instead of retrying without limit.
-REMOTE_TEST_BUSY_LIMIT = 'REMOTE_TEST_BUSY_LIMIT'
-
-
-def _remote_test_busy_count(record, d6):
-    """Count trailing consecutive exact-head EC2 REMOTE_BUSY outcomes."""
-    head = d6.get('result_head') if type(d6) is dict else None
-    completion = record.get('completion') if type(record) is dict else None
-    executor_task = completion.get('executor_task_id') if type(completion) is dict else None
-    if type(head) is not str or type(executor_task) is not str:
-        return 0
-    outcomes = record.get('remote_test_outcomes', [])
-    if type(outcomes) is not list:
-        return 0
-    count = 0
-    for outcome in reversed(outcomes):
-        if (type(outcome) is not dict or
-                outcome.get('executor_task') != executor_task or
-                outcome.get('sha') != head):
-            continue
-        if (outcome.get('result') == 'UNAVAILABLE' and
-                outcome.get('code') == 'REMOTE_BUSY'):
-            count += 1
-            continue
-        break
-    return count
-
-
-def _remote_test_busy_stop_result(task_id, number, head, busy_count, busy_limit):
-    """Build (codes, result, instruction) for a REMOTE_TEST_BUSY_LIMIT stop."""
-    instruction = selfdev_test_backend.switch_to_hosted_instruction()
-    return (
-        [REMOTE_TEST_BUSY_LIMIT],
-        {
-            'task_id': task_id,
-            'pr': number,
-            'head': head,
-            'busy_count': busy_count,
-            'busy_limit': busy_limit,
-            # #3560 slice S1 (R3): a busy stop counts only EC2 attempts.
-            'backend': selfdev_test_backend.BACKEND_EC2,
-            'instruction': instruction,
-        },
-        instruction,
-    )
+# #3657: an EC2 REMOTE_BUSY outcome never stops a head. Since #3657 package 1 an
+# EC2 test that finds EC2 busy waits its turn, so a head whose latest outcomes
+# are busy is handled like a head with no exact-head result: the next advance
+# runs the test again.
 
 
 # #3560 slice S1 (R3): the GitHub-hosted run could not be confirmed as started or
@@ -6035,6 +6215,232 @@ def _admission_test_module_stem(profile, path):
     return stem if profile.kind_for(path) == 'unittest' else None
 
 
+# #3662: a pinned set that could not be computed completely.  Advance stops
+# with this fixed code and neither runs a partial list nor dispatches review.
+PINNED_TESTS_INCOMPLETE = pinned_tests.INCOMPLETE
+# The whole pinned search for one head.  It reads local Git objects only, so
+# the bound exists to end a hung process, not to judge a busy machine.  Measured
+# on this repository (862 test modules, load 7): about 6 s after the batch read;
+# the 15 s read-scope bound it used before was reached on every such Task.
+PINNED_SEARCH_MAX_SECONDS = 300.0
+
+
+def _pinned_test_modules_for_repo(root, base, head, *, profile=_PROFILE_UNSET):
+    """Return (pinned test module stems, None) or (None, PINNED_TESTS_INCOMPLETE).
+
+    The reader is the local repository at root.  It reads the changed paths and
+    both revisions with read-only git commands under one deadline
+    (PINNED_SEARCH_MAX_SECONDS).  A named revision whose commit is unavailable,
+    a production module that cannot be parsed or an unfinished search is
+    incomplete, never a shortened list.  No comparison is possible when the
+    base is absent or equals the head, or when root names no repository content:
+    that set is complete and empty.
+    """
+    if (type(base) is not str or _HEX40.fullmatch(base) is None or
+            type(head) is not str or _HEX40.fullmatch(head) is None or base == head):
+        return (), None
+    if (type(root) is not str or not root or not os.path.isdir(root) or
+            not os.path.exists(os.path.join(root, '.git'))):
+        # No repository content is available, so there is no revision pair to
+        # compare.  A real D6 always has its repository root; a stub without one
+        # is the historical "nothing to compare" case.
+        return (), None
+    resolved = _admission_test_profile(profile)
+    if resolved is None:
+        return None, PINNED_TESTS_INCOMPLETE
+    deadline = time.monotonic() + PINNED_SEARCH_MAX_SECONDS
+
+    def commit_present(revision):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        result = subprocess.run(
+            ['git', '-C', root, 'cat-file', '-e', f'{revision}^{{commit}}'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, check=False,
+            timeout=min(remaining, read_scope_advice.PRECISE_CALL_TIMEOUT_SECONDS))
+        return getattr(result, 'returncode', 1) == 0
+
+    try:
+        for revision in (base, head):
+            if not commit_present(revision):
+                # A named revision that is not readable here cannot be compared;
+                # the pinned set is unknown, never a complete empty list.
+                return None, PINNED_TESTS_INCOMPLETE
+    except Exception:
+        return None, PINNED_TESTS_INCOMPLETE
+
+    def run(args):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        result = subprocess.run(
+            ['git', '-C', root, *args], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+            timeout=min(remaining, read_scope_advice.PRECISE_CALL_TIMEOUT_SECONDS))
+        if getattr(result, 'returncode', 1) != 0:
+            raise OSError('git read failed')
+        return getattr(result, 'stdout', b'') or b''
+
+    def is_ancestor(older, newer):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        result = subprocess.run(
+            ['git', '-C', root, '--no-replace-objects', 'merge-base', '--is-ancestor',
+             older, newer], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, check=False,
+            timeout=min(remaining, read_scope_advice.PRECISE_CALL_TIMEOUT_SECONDS))
+        return getattr(result, 'returncode', 1) == 0
+
+    def merged_main():
+        """The newest main commit merged into the head, else None.
+
+        A PR brought up to date with main (``task update-branch``) gets a merge
+        commit whose second parent is main.  Compared with the registered base,
+        the head then also holds every main change since that base, so the
+        search pinned the tests of other people's merged work: 833 modules for
+        PR #3719, more than one exact-head run can hold.  The Task's own change
+        is the head compared with the main it merged, as a pull request shows
+        it: every commit the head holds that main does not is still compared,
+        including work a split child carries from its parent.  That parent is
+        used only when a local main ref already holds it; anything else keeps
+        the registered base.
+        """
+        raw = run(['--no-replace-objects', 'rev-list', '--first-parent', '--merges',
+                   f'{base}..{head}'])
+        merges = raw.decode('ascii', 'replace').split()
+        if not merges:
+            return None
+        parent = run(['--no-replace-objects', 'rev-parse', '--verify', '--quiet',
+                      f'{merges[0]}^2^{{commit}}']).decode('ascii', 'replace').strip()
+        if _HEX40.fullmatch(parent) is None or parent == base:
+            return None
+        for ref in ('refs/remotes/origin/main', 'refs/heads/main'):
+            if is_ancestor(parent, ref):
+                return parent
+        return None
+
+    try:
+        compared = merged_main()
+    except Exception:
+        compared = None
+    if compared is not None:
+        base = compared
+
+    def changed_paths():
+        raw = run(['--no-replace-objects', 'diff', '--name-only', '-z',
+                   '--no-renames', base, head])
+        return [path for path in raw.decode('utf-8', 'surrogateescape').split('\0')
+                if path]
+
+    def list_files(revision):
+        raw = run(['--no-replace-objects', 'ls-tree', '-r', '-z', '--name-only',
+                   revision])
+        return [path for path in raw.decode('utf-8', 'surrogateescape').split('\0')
+                if path]
+
+    head_tests = {}
+    batch = {'tried': False}
+
+    def load_head_tests():
+        # One git process reads every Python file of the head.  One process per
+        # file took longer than the whole deadline on a large repository, so
+        # every Task that changed a production definition stopped here.  Any
+        # doubt about the batch answer leaves the per-file read in charge.
+        batch['tried'] = True
+        paths = [path for path in list_files(head)
+                 if '\n' not in path and path.endswith('.py')]
+        remaining = deadline - time.monotonic()
+        if not paths or remaining <= 0:
+            return
+        request = ''.join(f'{head}:{path}\n' for path in paths)
+        result = subprocess.run(
+            ['git', '-C', root, '--no-replace-objects', 'cat-file', '--batch'],
+            input=request.encode('utf-8', 'surrogateescape'),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+            timeout=remaining)
+        data = getattr(result, 'stdout', None)
+        if getattr(result, 'returncode', 1) != 0 or type(data) is not bytes:
+            return
+        loaded, position = {}, 0
+        for path in paths:
+            end = data.find(b'\n', position)
+            if end < 0:
+                return
+            header = data[position:end].split(b' ')
+            if len(header) != 3 or header[1] != b'blob' or not header[2].isdigit():
+                return
+            start, size = end + 1, int(header[2])
+            if data[start + size:start + size + 1] != b'\n':
+                return
+            loaded[path] = data[start:start + size]
+            position = start + size + 1
+        if position == len(data):
+            head_tests.update(loaded)
+
+    def read(revision, path):
+        if revision == head and not batch['tried'] and path.endswith('.py'):
+            try:
+                load_head_tests()
+            except Exception:
+                pass
+        if revision == head and path in head_tests:
+            try:
+                return head_tests[path].decode('utf-8')
+            except UnicodeDecodeError:
+                raise OSError('source is not UTF-8') from None
+        spec = f'{revision}:{path}'
+        try:
+            raw = run(['--no-replace-objects', 'show', spec])
+        except Exception:
+            if time.monotonic() >= deadline:
+                raise
+            present = subprocess.run(
+                ['git', '-C', root, 'cat-file', '-e', spec],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, check=False, timeout=10)
+            if getattr(present, 'returncode', 1) != 0:
+                return None
+            raise
+        try:
+            return raw.decode('utf-8')
+        except UnicodeDecodeError:
+            raise OSError('source is not UTF-8') from None
+
+    def is_test_path(path):
+        return resolved.kind_for(path) is not None
+
+    def test_module(path):
+        return _admission_test_module_stem(resolved, path)
+
+    try:
+        changed = changed_paths()
+    except Exception:
+        return None, PINNED_TESTS_INCOMPLETE
+    return pinned_tests.pinned_test_modules(
+        base=base, head=head, changed_paths=changed, list_files=list_files,
+        read=read, test_module=test_module, is_test_path=is_test_path,
+        deadline=deadline)
+
+
+def _pinned_test_modules(d6, *, profile=_PROFILE_UNSET):
+    """Return (pinned stems, None) or (None, PINNED_TESTS_INCOMPLETE) for a D6."""
+    if type(d6) is not dict:
+        return (), None
+    base, head = d6.get('base_sha'), d6.get('result_head')
+    if (type(base) is not str or _HEX40.fullmatch(base) is None or
+            type(head) is not str or _HEX40.fullmatch(head) is None or base == head):
+        # No revision pair to compare: the pinned set is complete and empty.
+        return (), None
+    return _pinned_test_modules_for_repo(d6.get('root'), base, head, profile=profile)
+
+
+def _extra_test_modules(pr_changed, pinned):
+    """#3662: the PR-changed and pinned test modules as one sorted extra set."""
+    return tuple(sorted(set(pr_changed or ()) | set(pinned or ())))
+
+
 def _pr_changed_test_modules(number, head, github_get, pr, profile=_PROFILE_UNSET):
     """Return (test module stems, None) the PR adds or changes at this exact head.
 
@@ -6145,8 +6551,7 @@ def _pr_docs_only(number, head, github_get):
 _EC2_DERIVED_STEPS = frozenset((
     'RUN_REMOTE_TEST', 'REPAIR_REVIEW', 'NEEDS_ATTENTION', 'WAITING_OWNER',
     'WAITING_REPAIR', 'REPAIR_RETRY', 'DEVELOPER_START_FAILED',
-    'REPAIR_OUTCOME_UNKNOWN', TEST_REPAIR_NO_CHANGE_STOP,
-    REMOTE_TEST_BUSY_LIMIT))
+    'REPAIR_OUTCOME_UNKNOWN', TEST_REPAIR_NO_CHANGE_STOP))
 
 
 def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=None,
@@ -6232,11 +6637,8 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
         return 'PR_MERGED_NO_REVIEW'
     if not docs_only and remote_status is None:
         setting = selfdev_test_backend.read_setting()
-        # #3560 slice S2 (R5): the EC2 busy stop applies to the EC2 selection
-        # only, so a local selection never gets its switch instruction.
-        if (setting['backend'] == selfdev_test_backend.BACKEND_EC2 and
-                _remote_test_busy_count(record, d6) >= setting['ec2_busy_limit']):
-            return REMOTE_TEST_BUSY_LIMIT
+        # #3657: trailing EC2 busy outcomes no longer stop the head; it is run
+        # again below like a head with no exact-head result.
         # #3560 slice S1 (R3): the hosted wait with no older attempt on the head.
         if _hosted_unavailable_wait(record, d6, setting['backend'], remote_status,
                                     status_receipt):
@@ -8188,7 +8590,181 @@ def _ff_would_overwrite(root, added_paths):
     return False
 
 
-def _fast_forward_steps(root, run):
+def _ff_root_ok(root):
+    return (type(root) is str and os.path.isabs(root) and
+            os.path.isdir(os.path.join(root, '.git')))
+
+
+def _ff_is_ancestor(run, root, older, newer):
+    """True only when git confirms older is newer or an ancestor of it."""
+    if type(older) is not str or type(newer) is not str:
+        return False
+    if older == newer:
+        return True
+    try:
+        result = _ff_git(run, root, ['merge-base', '--is-ancestor', older, newer],
+                         'UNKNOWN', allowed=(0, 1))
+    except _FastForwardRefused:
+        return False
+    return getattr(result, 'returncode', None) == 0
+
+
+def _ff_main_sha(run, root):
+    try:
+        return _ff_sha(run, root, ['rev-parse', '--verify', f'{_FF_MAIN_REF}^{{commit}}'],
+                       'LOCAL_MAIN_UNKNOWN')
+    except _FastForwardRefused:
+        return None
+
+
+def _ff_observe(run, root):
+    """What the checkout shows now: (HEAD on main, main's SHA, status text).
+
+    A part that cannot be read is None. It never raises and changes nothing.
+    """
+    try:
+        on_main = _ff_head_on_main(run, root)
+    except _FastForwardRefused:
+        on_main = None
+    main = _ff_main_sha(run, root)
+    try:
+        status = _ff_text(_ff_git(run, root, ['status', '--porcelain=v1', '-z',
+                                              '--untracked-files=all'], 'DIRTY'), 'DIRTY')
+    except _FastForwardRefused:
+        status = None
+    return on_main, main, status
+
+
+def _ff_moved(run, root, before, after):
+    """True when main moved forward, or the working tree changed, between two observations.
+
+    Only a checkout still on main counts. A main that moved backwards or
+    sideways is not another fast-forward and is never a reason to try again.
+    """
+    _on_before, main_before, status_before = before
+    on_after, main_after, status_after = after
+    if on_after is not True or main_before is None or main_after is None:
+        return False
+    if main_after != main_before:
+        return _ff_is_ancestor(run, root, main_before, main_after)
+    return (status_before is not None and status_after is not None and
+            status_after != status_before)
+
+
+_FF_PROGRESS_DIR = 'llmtool-ff-progress'
+_FF_PROGRESS_MAX_BYTES = 256
+
+
+def _ff_progress_dir(root):
+    return os.path.join(root, '.git', _FF_PROGRESS_DIR)
+
+
+def _ff_progress_begin(root, local, target):
+    """Record that this fast-forward is about to update the tree from local to target.
+
+    One file per writer under .git/llmtool-ff-progress, holding only the two
+    SHAs. It is the evidence another fast-forward needs before it may take a
+    tree that differs from main as this writer's partly completed update
+    (_ff_in_progress_base); a tree without such a record stays DIRTY. Returns
+    the file path, or None when it could not be written (the update still runs;
+    another writer then only refuses DIRTY, which is safe). Never raises.
+    """
+    try:
+        folder = _ff_progress_dir(root)
+        if os.path.islink(folder):
+            return None
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f'{os.getpid()}-{os.urandom(8).hex()}')
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0),
+                     0o600)
+        try:
+            os.write(fd, f'{local} {target}\n'.encode('ascii'))
+        finally:
+            os.close(fd)
+        return path
+    except Exception:
+        return None
+
+
+def _ff_progress_end(path):
+    if path is None:
+        return
+    try:
+        os.unlink(path)
+    except Exception:
+        pass
+
+
+def _ff_progress_targets(root, local):
+    """Targets of recorded in-progress fast-forwards that start from local. Never raises."""
+    found = []
+    try:
+        folder = _ff_progress_dir(root)
+        if os.path.islink(folder) or not os.path.isdir(folder):
+            return found
+        names = sorted(os.listdir(folder))
+    except Exception:
+        return found
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            with open(path, 'rb') as handle:
+                data = handle.read(_FF_PROGRESS_MAX_BYTES + 1)
+        except Exception:
+            continue
+        if len(data) > _FF_PROGRESS_MAX_BYTES:
+            continue
+        try:
+            parts = data.decode('ascii').split()
+        except UnicodeDecodeError:
+            continue
+        if (len(parts) == 2 and parts[0] == local and _HEX40.fullmatch(parts[1]) and
+                parts[1] not in found):
+            found.append(parts[1])
+    return found
+
+
+def _ff_in_progress_base(run, root, local, target, status):
+    """The commit whose tree the index and working tree hold, mid fast-forward; else None.
+
+    Another fast-forward of this checkout updates the tree first and moves main
+    second. Between the two, main is still at local while the index and the
+    working tree hold the tree of that writer's target. That writer records the
+    pair (local, its target) before its tree update (_ff_progress_begin). Only
+    that exact, recorded state is returned: no record from local, any untracked
+    file, any working-tree change against the index, a recorded target that is
+    not on the way from local to this target, or an index that does not match
+    the recorded target gives None and the caller refuses DIRTY as before. So
+    local changes a user staged, even ones equal to a commit on origin's main,
+    are never taken for another writer's update.
+    """
+    if local == target:
+        return None
+    candidates = _ff_progress_targets(root, local)
+    if not candidates:
+        return None
+    for entry in status.split('\0'):
+        if entry.startswith('??') or entry.startswith('!!'):
+            return None
+    clean = _ff_git(run, root, ['diff-files', '--quiet'], 'DIRTY', allowed=(0, 1))
+    if getattr(clean, 'returncode', None) != 0:
+        return None
+    for sha in candidates:
+        if sha == local:
+            continue
+        if not (_ff_is_ancestor(run, root, local, sha) and
+                _ff_is_ancestor(run, root, sha, target)):
+            continue
+        same = _ff_git(run, root, ['diff-index', '--cached', '--quiet', sha], 'DIRTY',
+                       allowed=(0, 1))
+        if getattr(same, 'returncode', None) == 0:
+            return sha
+    return None
+
+
+def _fast_forward_steps(root, run, seen=None):
     """Fast-forward main of the installed checkout; raise _FastForwardRefused.
 
     The only ref this changes is refs/heads/main, only by update-ref with the
@@ -8199,9 +8775,17 @@ def _fast_forward_steps(root, run):
     after the ref update, so a branch switch by another process can never make
     a branch other than main move; the run then fails. The write order is: tree
     update (refuses, all or nothing, on any local change), then the ref CAS.
+
+    A tree another fast-forward already updated, with main not yet moved, is
+    taken as the start of the tree update only when that writer recorded the
+    update under .git/llmtool-ff-progress (_ff_in_progress_base); staged local
+    changes without such a record refuse DIRTY. Each writer keeps its own
+    record only while its tree and ref update run. Main still moves only from
+    the verified local SHA. When the ref CAS loses to a writer
+    that moved main to or past the target, the tree is not undone: it is that
+    writer's. seen['merged'] records the first fetched target.
     """
-    if (type(root) is not str or not os.path.isabs(root) or
-            not os.path.isdir(os.path.join(root, '.git'))):
+    if not _ff_root_ok(root):
         raise _FastForwardRefused('ROOT_INVALID')
     # The fetched SHA is an exact value named by the remote, fetched, then
     # required to be a commit present locally.
@@ -8212,6 +8796,8 @@ def _fast_forward_steps(root, run):
     target = listed[0]
     _ff_git(run, root, ['fetch', '--no-auto-gc', '--no-tags', 'origin', _FF_MAIN_REF], 'FETCH_FAILED')
     _ff_git(run, root, ['cat-file', '-e', f'{target}^{{commit}}'], 'FETCH_FAILED')
+    if type(seen) is dict:
+        seen.setdefault('merged', target)
 
     if not _ff_head_on_main(run, root):
         raise _FastForwardRefused('NOT_ON_MAIN')
@@ -8219,8 +8805,12 @@ def _fast_forward_steps(root, run):
                     'LOCAL_MAIN_UNKNOWN')
     status = _ff_text(_ff_git(run, root, ['status', '--porcelain=v1', '-z',
                                           '--untracked-files=all'], 'DIRTY'), 'DIRTY')
+    # base: the commit whose tree the index and working tree hold now.
+    base = local
     if status:
-        raise _FastForwardRefused('DIRTY')
+        base = _ff_in_progress_base(run, root, local, target, status)
+        if base is None:
+            raise _FastForwardRefused('DIRTY')
     if local == target:
         return
     ancestor = _ff_git(run, root, ['merge-base', '--is-ancestor', local, target],
@@ -8228,7 +8818,7 @@ def _fast_forward_steps(root, run):
     if getattr(ancestor, 'returncode', None) != 0:
         raise _FastForwardRefused('NOT_FAST_FORWARD')
     added = _ff_text(_ff_git(run, root, ['diff', '--no-renames', '--name-only', '-z',
-                                         '--diff-filter=A', local, target],
+                                         '--diff-filter=A', base, target],
                              'WOULD_OVERWRITE'), 'WOULD_OVERWRITE')
     if _ff_would_overwrite(root, [p for p in added.split('\0') if p]):
         raise _FastForwardRefused('WOULD_OVERWRITE')
@@ -8236,17 +8826,31 @@ def _fast_forward_steps(root, run):
     def undo_tree():
         # Best effort, only with HEAD on main: the index is then main's. Any
         # failure is ignored; the run already reports FAILED.
+        if base == target:
+            return
         try:
             if _ff_head_on_main(run, root):
-                _ff_git(run, root, ['read-tree', '-m', '-u', target, local], 'UNDO')
+                _ff_git(run, root, ['read-tree', '-m', '-u', target, base], 'UNDO')
         except _FastForwardRefused:
             pass
 
     if not _ff_head_on_main(run, root):
         raise _FastForwardRefused('NOT_ON_MAIN')
+    # The record that this writer's tree update from local to target is under
+    # way lives from before the tree update until the ref update is settled.
+    progress = _ff_progress_begin(root, local, target) if base != target else None
+    try:
+        _fast_forward_tree_and_ref(root, run, local, base, target, undo_tree)
+    finally:
+        _ff_progress_end(progress)
+
+
+def _fast_forward_tree_and_ref(root, run, local, base, target, undo_tree):
+    """The tree update then the ref compare-and-swap of _fast_forward_steps."""
     # Tree update between two explicit commits: independent of HEAD. It refuses
     # (changing nothing) when a local or ignored file is in the way.
-    _ff_git(run, root, ['read-tree', '-m', '-u', local, target], 'WORKTREE_UPDATE_REFUSED')
+    if base != target:
+        _ff_git(run, root, ['read-tree', '-m', '-u', base, target], 'WORKTREE_UPDATE_REFUSED')
     try:
         still_main = _ff_head_on_main(run, root)
     except _FastForwardRefused:
@@ -8258,7 +8862,10 @@ def _fast_forward_steps(root, run):
         _ff_git(run, root, ['update-ref', '-m', 'llmtool: fast-forward main to origin/main',
                             _FF_MAIN_REF, target, local], 'MAIN_MOVED')
     except _FastForwardRefused:
-        undo_tree()
+        # Lost to a writer that moved main to or past target: the tree is now
+        # that writer's and is left alone. Otherwise undo as before.
+        if not _ff_is_ancestor(run, root, target, _ff_main_sha(run, root)):
+            undo_tree()
         raise
     # Final re-verification: HEAD is still main and main is at the expected SHA.
     try:
@@ -8290,14 +8897,107 @@ def _fast_forward_installed_checkout(root, git_runner):
     NOT_ON_MAIN, DIRTY, NOT_FAST_FORWARD, WOULD_OVERWRITE,
     WORKTREE_UPDATE_REFUSED, MAIN_MOVED, HEAD_OR_MAIN_CHANGED, LOCAL_MAIN_UNKNOWN
     or UNKNOWN. It never raises.
+
+    The outcome is judged by the state left behind, because another advance
+    may fast-forward the same checkout at the same time. After a refusal the
+    checkout is read again: when HEAD is on main and main holds the first
+    fetched target (this merge's commit, or a later origin main that contains
+    it), that is success. Otherwise a new attempt runs only when main moved
+    forward or the working tree changed since the previous observation, and
+    never after ROOT_INVALID, FETCH_FAILED or UNKNOWN. There is no timer and
+    no fixed attempt count: with nothing moving, the first refusal stands.
     """
     try:
-        _fast_forward_steps(root, git_runner)
-    except _FastForwardRefused as refused:
-        return refused.reason
+        return _fast_forward_until_settled(root, git_runner)
     except (Exception, _ExternalActionRefused):
         return 'UNKNOWN'
-    return None
+
+
+_FF_REASONS = frozenset((
+    'ROOT_INVALID', 'FETCH_FAILED', 'NOT_ON_MAIN', 'DIRTY', 'NOT_FAST_FORWARD',
+    'WOULD_OVERWRITE', 'WORKTREE_UPDATE_REFUSED', 'MAIN_MOVED', 'HEAD_OR_MAIN_CHANGED',
+    'LOCAL_MAIN_UNKNOWN', 'UNKNOWN'))
+_FF_FINAL_REASONS = frozenset(('ROOT_INVALID', 'FETCH_FAILED', 'UNKNOWN'))
+INSTALLED_CHECKOUT_FAST_FORWARD_REASON = 'installed_checkout_fast_forward_reason'
+_FF_LOCK_NAME = 'llmtool-ff-lock'
+_FF_ACTIVE_LOCK = threading.Lock()
+_FF_ACTIVE_RUNS = set()
+
+
+@contextlib.contextmanager
+def _ff_writer_lock(root):
+    """Serialize concurrent fast-forward writers on the same checkout.
+
+    Separate processes (and separate threads) block on an flock under
+    .git/llmtool-ff-lock so one writer's in-progress read-tree cannot make
+    another writer observe a transient DIRTY tree and give up early. Calls
+    nested on the same thread (such as a synchronous overtaking test runner)
+    re-enter without blocking.
+    """
+    key = (os.getpid(), threading.get_ident(), os.path.realpath(root))
+    with _FF_ACTIVE_LOCK:
+        nested = key in _FF_ACTIVE_RUNS
+        if not nested:
+            _FF_ACTIVE_RUNS.add(key)
+    if nested:
+        yield
+        return
+    fd = None
+    try:
+        lock_path = os.path.join(root, '.git', _FF_LOCK_NAME)
+        if os.path.islink(lock_path):
+            raise _FastForwardRefused('UNKNOWN')
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = None
+            raise _FastForwardRefused('UNKNOWN') from None
+        yield
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        with _FF_ACTIVE_LOCK:
+            _FF_ACTIVE_RUNS.discard(key)
+
+
+def _fast_forward_until_settled(root, run):
+    if not _ff_root_ok(root):
+        return 'ROOT_INVALID'
+    try:
+        with _ff_writer_lock(root):
+            seen = {}
+            before = _ff_observe(run, root)
+            while True:
+                try:
+                    _fast_forward_steps(root, run, seen)
+                    return None
+                except _FastForwardRefused as refused:
+                    reason = refused.reason if refused.reason in _FF_REASONS else 'UNKNOWN'
+                if reason == 'ROOT_INVALID':
+                    return reason
+                after = _ff_observe(run, root)
+                on_main, main, _status = after
+                if on_main is True and _ff_is_ancestor(run, root, seen.get('merged'), main):
+                    return None
+                if reason in _FF_FINAL_REASONS or not _ff_moved(run, root, before, after):
+                    return reason
+                before = after
+    except _FastForwardRefused as refused:
+        return refused.reason if refused.reason in _FF_REASONS else 'UNKNOWN'
 
 
 def _fast_forward_after_merge(result, d6, git_runner):
@@ -8305,7 +9005,9 @@ def _fast_forward_after_merge(result, d6, git_runner):
 
     The canonical checkout is the parent of the D6 common dir. A refused or
     failed fast-forward only appends INSTALLED_CHECKOUT_FAST_FORWARD_FAILED to
-    result['codes']; the step, result and Task state are left as they are.
+    result['codes'] and its short reason, one fixed upper-case word from
+    _FF_REASONS, under result['installed_checkout_fast_forward_reason']; the
+    step, result and Task state are left as they are. A success adds nothing.
     """
     common_dir = d6.get('common_dir') if type(d6) is dict else None
     root = None
@@ -8320,6 +9022,8 @@ def _fast_forward_after_merge(result, d6, git_runner):
             result['codes'] = codes
         if INSTALLED_CHECKOUT_FAST_FORWARD_FAILED not in codes:
             codes.append(INSTALLED_CHECKOUT_FAST_FORWARD_FAILED)
+        result[INSTALLED_CHECKOUT_FAST_FORWARD_REASON] = (
+            reason if reason in _FF_REASONS else 'UNKNOWN')
     return result
 
 
@@ -8804,8 +9508,7 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             # #3273: the wait names its detail and next step, as the real advance does.
             planned['next'] = result['next']
             planned['result'] = result.get('result')
-        if ((REMOTE_TEST_BUSY_LIMIT in planned['codes'] or
-                'REMOTE_TEST_UNREACHABLE' in planned['codes'] or
+        if (('REMOTE_TEST_UNREACHABLE' in planned['codes'] or
                 REMOTE_TEST_HOSTED_UNAVAILABLE in planned['codes']) and
                 type(result.get('next')) is str):
             # #3560 slice S1: the stop/wait names the explicit switch instruction.
@@ -9163,6 +9866,17 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         except selfdev_test_backend.SelfdevTestBackendError as exc:
             ack_context['failed'] = True
             return _advance_refused(task_id, exc.code)
+    # #3662: the pinned set of this head is needed before any test run or
+    # review.  A real base and result head are compared; when there is nothing
+    # to compare the set is complete and empty.  A partial result never runs.
+    pinned_modules = ()
+    if (not plan and ci is not None and
+            step not in ('PUBLISH', 'DEVELOPER_ATTENTION') and type(d6) is dict):
+        pinned_modules, pinned_code = _pinned_test_modules(d6)
+        if pinned_code is not None:
+            ack_context['failed'] = True
+            return {'task_id': task_id, 'step': 'STOPPED', 'result': None,
+                    'next': pinned_code, 'codes': [pinned_code]}
     if step == 'REVIEW_OUTCOME_UNKNOWN':
         # #3572 part (ii): a usage-limit UNKNOWN claim on this exact head either
         # waits for its Reviewer's availability record or, once clear, takes the
@@ -9274,10 +9988,14 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 if ci_code is not None and ci_code in codes:
                     codes.remove(ci_code)
                 codes.append(pr_test_modules_code)
-            elif pr_test_modules:
+            elif pr_test_modules or pinned_modules:
+                # #3662: the PR-changed test modules and the pinned modules are
+                # one extra set, so the run request, the admission and the
+                # receipt coverage all use it.
+                extra_modules = _extra_test_modules(pr_test_modules, pinned_modules)
                 try:
                     action = _pre_review_action(record, d6, pr, related, d6['result_head'],
-                                                extra_modules=pr_test_modules)
+                                                extra_modules=extra_modules)
                 except selfdev_test_backend.SelfdevTestBackendError as exc:
                     ack_context['failed'] = True
                     return _advance_refused(task_id, exc.code)
@@ -9411,13 +10129,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         instruction = selfdev_test_backend.switch_to_hosted_instruction()
                         result['instruction'] = instruction
                         review_unknown_next = instruction
-                    elif code == 'REMOTE_BUSY':
-                        busy_count = _remote_test_busy_count(fresh_record, d6)
-                        if busy_count >= setting['ec2_busy_limit']:
-                            step = 'STOPPED'
-                            codes, result, review_unknown_next = _remote_test_busy_stop_result(
-                                task_id, number, d6['result_head'],
-                                busy_count, setting['ec2_busy_limit'])
+                    # #3657: a REMOTE_BUSY outcome is recorded and reported
+                    # with no stop; the next advance runs the test again.
                 elif (hosted_unavailable and
                         _remote_test_hosted_unavailable_count(fresh_record, d6) >=
                         selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT):
@@ -9933,17 +10646,6 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         # #3268: stop for the PM. A no-change answer to a test repair is not
         # retried automatically, so no new counted claim is made.
         codes.append(step)
-    elif step == REMOTE_TEST_BUSY_LIMIT:
-        try:
-            setting = selfdev_test_backend.read_setting()
-        except selfdev_test_backend.SelfdevTestBackendError as exc:
-            ack_context['failed'] = True
-            return _advance_refused(task_id, exc.code)
-        step = 'STOPPED'
-        busy_codes, result, review_unknown_next = _remote_test_busy_stop_result(
-            task_id, number, d6.get('result_head') if type(d6) is dict else None,
-            _remote_test_busy_count(record, d6), setting['ec2_busy_limit'])
-        codes.extend(busy_codes)
     elif step == 'WAITING_OWNER':
         try:
             backend = selfdev_test_backend.read_setting()['backend']

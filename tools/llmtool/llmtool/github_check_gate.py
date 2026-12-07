@@ -8,11 +8,20 @@ This module maps that result to a ``merge_gate_decision.RequiredCheckEvidence``
 and requires the merged ``llmtool.evidence_binding.evidence_binding_status``
 check to accept the evidence mapping before returning it.
 
+A check-run listing alone does not prove that the workflow tested that commit
+(#3560). The caller therefore also passes the answer of
+``llmtool.github_run_binding.run_binding`` for the check run behind the
+result. A PASS is reported ``passed`` only when that answer is exactly
+``GITHUB_RUN_BOUND``; any other answer turns a PASS into fail-closed
+``unknown`` evidence. FAIL, PENDING and NOT_RUN never report ``passed`` and
+are mapped the same whatever the answer is.
+
 Refusals never raise and never include a caller value in a message. They return
 the merge gate's existing fail-closed state words (``unknown`` for invalid
-input or an evidence-binding refusal, ``mismatched`` for a test selection that
-is not exactly the check name). The function performs no file, Git, ``gh`` or
-network access and is not called by any other module.
+input, an unbound PASS or an evidence-binding refusal, ``mismatched`` for a
+test selection that is not exactly the check name). The function performs no
+file, Git, ``gh``, environment or network access and is not called by any
+other module.
 """
 
 from .evidence_binding import evidence_binding_status
@@ -23,6 +32,7 @@ from .github_check_result import (
     CHECK_RESULT_PENDING,
     CheckResult,
 )
+from .github_run_binding import GITHUB_RUN_BOUND
 from .merge_gate_decision import (
     CHECK_STATE_PASSED,
     ConfiguredCheck,
@@ -76,20 +86,31 @@ def _refusal(name, state):
     return RequiredCheckEvidence(name=name, state=state)
 
 
-def build_required_check_evidence(project, head, configured_check, result):
+def _is_bound(run_binding_answer):
+    return (type(run_binding_answer) is str
+            and run_binding_answer == GITHUB_RUN_BOUND)
+
+
+def build_required_check_evidence(project, head, configured_check, result,
+                                  run_binding_answer):
     """Build one required-check evidence record for a GitHub-mode check.
 
     ``configured_check`` is a ``merge_gate_decision.ConfiguredCheck`` whose mode
     is ``github`` and whose test selection is exactly its own check name.
     ``result`` is the ``github_check_result.CheckResult`` for that name, exact
-    ``head`` and trusted app. PASS maps to ``passed``, FAIL to ``failed``,
-    PENDING to ``pending`` and NOT_RUN to ``missing``, never ``passed``.
+    ``head`` and trusted app. ``run_binding_answer`` is the answer of
+    ``github_run_binding.run_binding`` for the check run behind ``result``.
+    PASS maps to ``passed`` only when ``run_binding_answer`` is exactly
+    ``GITHUB_RUN_BOUND``; FAIL maps to ``failed``, PENDING to ``pending`` and
+    NOT_RUN to ``missing``, never ``passed``, whatever the answer is.
 
     A non-GitHub mode, a head that is not 40 lowercase hexadecimal characters,
-    a malformed or refused check result, or a refused evidence binding returns
-    fail-closed evidence with state ``unknown``. A test selection other than
-    exactly the check name returns state ``mismatched`` and creates no outcome
-    for any other name. This function never raises.
+    a malformed or refused check result, a PASS whose binding answer is
+    anything other than ``GITHUB_RUN_BOUND`` (a refusal code, a missing answer,
+    a value of another type or unknown text), or a refused evidence binding
+    returns fail-closed evidence with state ``unknown``. A test selection other
+    than exactly the check name returns state ``mismatched`` and creates no
+    outcome for any other name. This function never raises.
     """
     if type(configured_check) is not ConfiguredCheck:
         return _refusal('', CHECK_STATE_UNKNOWN)
@@ -119,6 +140,10 @@ def build_required_check_evidence(project, head, configured_check, result):
         return _refusal(name, CHECK_STATE_UNKNOWN)
 
     state, binding_outcome = mapped
+    # #3560: a PASS from the check-run listing alone is not proof that the
+    # workflow tested this commit; only a bound workflow run makes it passed.
+    if state == CHECK_STATE_PASSED and not _is_bound(run_binding_answer):
+        return _refusal(name, CHECK_STATE_UNKNOWN)
     evidence = {
         'project': project,
         'commit': head,

@@ -1,0 +1,678 @@
+"""Build a Developer route runner that executes the provider CLI over SSH."""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import os
+import re
+import subprocess
+import time
+from typing import Any, Callable, Mapping, Sequence
+
+from .developer_routes.base import MAX_STDERR_BYTES, MAX_STDOUT_BYTES, RouteError
+
+REMOTE_TARGET_INVALID = 'REMOTE_TARGET_INVALID'
+REMOTE_RUN_INVALID = 'REMOTE_RUN_INVALID'
+REMOTE_CONNECTION_FAILED = 'REMOTE_CONNECTION_FAILED'
+REMOTE_CONNECTION_LOST = 'REMOTE_CONNECTION_LOST'
+REMOTE_OUTPUT_TOO_LARGE = 'REMOTE_OUTPUT_TOO_LARGE'
+REMOTE_HOST_UNSUPPORTED = 'REMOTE_HOST_UNSUPPORTED'
+REMOTE_SUBREAPER_FAILED = 'REMOTE_SUBREAPER_FAILED'
+
+FIXED_HOST_ENV_NAMES = (
+    'PATH',
+    'HOME',
+    'USER',
+    'LOGNAME',
+    'LANG',
+    'LC_ALL',
+    'LC_CTYPE',
+    'TMPDIR',
+    'SSL_CERT_FILE',
+    'SSL_CERT_DIR',
+    'NODE_EXTRA_CA_CERTS',
+)
+
+_HOST_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,251}[A-Za-z0-9]?\Z')
+_USER_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_-]{0,31}\Z')
+_ABS_POSIX_PATH_RE = re.compile(r'/[A-Za-z0-9._/-]{1,1023}\Z')
+_STARTED_HEADER = b'LLMTOOL_RUN_V1:STARTED\n'
+
+_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, select, selectors, signal, subprocess, sys, time
+
+FIXED_ENV_NAMES = (
+    'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
+    'TMPDIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
+)
+
+
+def _write_frame(data):
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
+def _stdout_closed(poller):
+    if poller is None:
+        return False
+    for _fd, revents in poller.poll(0):
+        if revents & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+            return True
+    return False
+
+
+def _handle_term_signal(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def _enable_subreaper():
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl = libc.prctl
+        try:
+            prctl.argtypes = [
+                ctypes.c_int,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+                ctypes.c_ulong,
+            ]
+            prctl.restype = ctypes.c_int
+        except (AttributeError, TypeError):
+            pass
+        return prctl(36, 1, 0, 0, 0) == 0
+    except Exception:
+        return False
+
+
+def _reap_children():
+    while True:
+        try:
+            pid, _status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        except OSError:
+            return
+        if pid == 0:
+            return
+
+
+def _read_process_table():
+    entries = []
+    if os.path.isdir('/proc'):
+        try:
+            names = os.listdir('/proc')
+        except OSError:
+            return None
+        for name in names:
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            try:
+                with open(f'/proc/{pid}/stat', 'r', encoding='utf-8', errors='replace') as fh:
+                    stat_line = fh.read()
+            except OSError:
+                continue
+            rparen = stat_line.rfind(')')
+            if rparen == -1:
+                continue
+            fields = stat_line[rparen + 2:].split()
+            if len(fields) < 20:
+                continue
+            state = fields[0]
+            try:
+                ppid = int(fields[1])
+                pgid = int(fields[2])
+            except ValueError:
+                continue
+            start_token = fields[19]
+            entries.append((pid, ppid, pgid, state, start_token))
+        return entries
+    ps_proc = None
+    out = None
+    for ps_bin in ('ps', '/bin/ps', '/usr/bin/ps'):
+        try:
+            ps_proc = subprocess.Popen(
+                [ps_bin, '-axo', 'pid=,ppid=,pgid=,state=,lstart='],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                shell=False,
+            )
+            out, _ = ps_proc.communicate(timeout=2.0)
+            break
+        except FileNotFoundError:
+            ps_proc = None
+            continue
+        except Exception:
+            if ps_proc is not None and ps_proc.poll() is None:
+                ps_proc.kill()
+                try:
+                    ps_proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            return None
+    if ps_proc is None or ps_proc.returncode != 0 or out is None:
+        return None
+    ps_pid = ps_proc.pid
+    for line in out.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) < 5:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            pgid = int(parts[2])
+        except ValueError:
+            continue
+        if pid == ps_pid:
+            continue
+        entries.append((pid, ppid, pgid, parts[3], parts[4].strip()))
+    return entries
+
+
+def _list_descendants(owner_pid, child_pgid=None):
+    table = _read_process_table()
+    if table is None:
+        return None
+    children_by_ppid = {}
+    pgid_matches = []
+    for pid, ppid, pgid, state, start_token in table:
+        if state.startswith('Z'):
+            continue
+        children_by_ppid.setdefault(ppid, []).append((pid, start_token))
+        if child_pgid is not None and pgid == child_pgid and pid != owner_pid:
+            pgid_matches.append((pid, start_token))
+    descendants = []
+    seen = {owner_pid}
+    queue = [owner_pid]
+    for pid, start_token in pgid_matches:
+        if pid not in seen:
+            seen.add(pid)
+            descendants.append((pid, start_token))
+            queue.append(pid)
+    while queue:
+        current = queue.pop(0)
+        for child_pid, start_token in children_by_ppid.get(current, ()):
+            if child_pid in seen:
+                continue
+            seen.add(child_pid)
+            descendants.append((child_pid, start_token))
+            queue.append(child_pid)
+    return descendants
+
+
+def _signal_descendants(descendants, sig, known_tokens):
+    for pid, start_token in descendants:
+        if pid in known_tokens and known_tokens[pid] != start_token:
+            continue
+        known_tokens[pid] = start_token
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _signal_fallback(proc, sig):
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        pass
+    if proc.poll() is None:
+        try:
+            os.kill(proc.pid, sig)
+        except OSError:
+            pass
+
+
+def _kill_process_tree(proc, timeout):
+    owner_pid = os.getpid()
+    term_wait = min(0.1, timeout * 0.05)
+    kill_wait = min(0.5, timeout * 0.1)
+    known_tokens = {}
+
+    term_deadline = time.monotonic() + term_wait
+    while True:
+        _reap_children()
+        descendants = _list_descendants(owner_pid, proc.pid)
+        if descendants is not None and not descendants and proc.poll() is not None:
+            return True
+        if descendants is None:
+            _signal_fallback(proc, signal.SIGTERM)
+        else:
+            _signal_descendants(descendants, signal.SIGTERM, known_tokens)
+        if time.monotonic() >= term_deadline:
+            break
+        time.sleep(min(0.01, max(0.0, term_deadline - time.monotonic())))
+
+    kill_deadline = time.monotonic() + kill_wait
+    while True:
+        _reap_children()
+        descendants = _list_descendants(owner_pid, proc.pid)
+        if descendants is not None and not descendants and proc.poll() is not None:
+            return True
+        if descendants is None:
+            _signal_fallback(proc, signal.SIGKILL)
+        else:
+            _signal_descendants(descendants, signal.SIGKILL, known_tokens)
+        if time.monotonic() >= kill_deadline:
+            break
+        time.sleep(min(0.01, max(0.0, kill_deadline - time.monotonic())))
+
+    _reap_children()
+    descendants = _list_descendants(owner_pid, proc.pid)
+    return proc.poll() is not None and descendants is not None and not descendants
+
+
+def _main():
+    payload = json.loads(base64.b64decode('__PAYLOAD_B64__').decode('utf-8'))
+    executable = payload['executable']
+    remote_dir = payload['dir']
+    args = payload['args']
+    timeout = payload['timeout']
+    max_stdout = payload['max_stdout_bytes']
+    max_stderr = payload['max_stderr_bytes']
+
+    deadline = time.monotonic() + timeout
+    _write_frame(b'LLMTOOL_RUN_V1:STARTED\n')
+
+    if not sys.platform.startswith('linux'):
+        _write_frame(b'R HOST_UNSUPPORTED\n')
+        return 0
+
+    if os.geteuid() == 0 or os.getuid() == 0:
+        msg = b'refusing to run as uid 0\n'[:max_stderr]
+        _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
+        _write_frame(b'X 126\n')
+        return 0
+
+    if not _enable_subreaper():
+        _write_frame(b'R SUBREAPER_FAILED\n')
+        return 0
+    for sig_name in ('SIGTERM', 'SIGHUP'):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            signal.signal(sig, _handle_term_signal)
+
+    if time.monotonic() >= deadline:
+        _write_frame(b'T 1\n')
+        return 0
+
+    host_env = {name: os.environ[name] for name in FIXED_ENV_NAMES if name in os.environ}
+    try:
+        proc = subprocess.Popen(
+            [executable, *args],
+            cwd=remote_dir,
+            env=host_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        msg = f'{type(exc).__name__}: {exc}\n'.encode('utf-8', 'replace')[:max_stderr]
+        _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
+        _write_frame(b'X 127\n')
+        return 0
+
+    out_total = 0
+    err_total = 0
+    selector = selectors.DefaultSelector()
+    poller = None
+    if hasattr(select, 'poll'):
+        poller = select.poll()
+        poller.register(sys.stdout.fileno(), getattr(select, 'POLLOUT', 0))
+    cleanup_done = False
+    try:
+        for stream, tag in ((proc.stdout, b'O'), (proc.stderr, b'E')):
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ, tag)
+        while selector.get_map():
+            if _stdout_closed(poller):
+                return 1
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                cleaned = _kill_process_tree(proc, timeout)
+                cleanup_done = True
+                _write_frame(b'T 1\n' if cleaned else b'T 0\n')
+                return 0
+            for key, _ in selector.select(min(remaining, 0.1)):
+                chunk = os.read(key.fileobj.fileno(), 8192)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                if key.data == b'O':
+                    out_total += len(chunk)
+                    if out_total > max_stdout:
+                        cleaned = _kill_process_tree(proc, timeout)
+                        cleanup_done = True
+                        _write_frame(b'L stdout 1\n' if cleaned else b'L stdout 0\n')
+                        return 0
+                else:
+                    err_total += len(chunk)
+                    if err_total > max_stderr:
+                        cleaned = _kill_process_tree(proc, timeout)
+                        cleanup_done = True
+                        _write_frame(b'L stderr 1\n' if cleaned else b'L stderr 0\n')
+                        return 0
+                _write_frame(key.data + f' {len(chunk)}\n'.encode('ascii') + chunk)
+        while True:
+            if _stdout_closed(poller):
+                return 1
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                cleaned = _kill_process_tree(proc, timeout)
+                cleanup_done = True
+                _write_frame(b'T 1\n' if cleaned else b'T 0\n')
+                return 0
+            try:
+                code = proc.wait(timeout=min(remaining, 0.1))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        cleaned = _kill_process_tree(proc, timeout)
+        cleanup_done = True
+        if not cleaned:
+            return 1
+        _write_frame(f'X {code}\n'.encode('ascii'))
+        return 0
+    except (BrokenPipeError, OSError):
+        return 1
+    finally:
+        if not cleanup_done:
+            _kill_process_tree(proc, timeout)
+        selector.close()
+        proc.stdout.close()
+        proc.stderr.close()
+
+
+if __name__ == '__main__':
+    raise SystemExit(_main())
+'''
+
+
+def _has_control_or_dot_segment(value: str) -> bool:
+    if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in value):
+        return True
+    parts = value.split('/')
+    return any(part in ('.', '..') for part in parts)
+
+
+def _validate_host(host: Any) -> str:
+    if (type(host) is not str or not host or '..' in host or
+            host.startswith('-') or host.startswith('.') or host.endswith('.') or
+            _HOST_RE.fullmatch(host) is None):
+        raise RouteError(REMOTE_TARGET_INVALID)
+    return host
+
+
+def _validate_user(user: Any) -> str:
+    if type(user) is not str or _USER_RE.fullmatch(user) is None or user.lower() == 'root':
+        raise RouteError(REMOTE_TARGET_INVALID)
+    return user
+
+
+def _validate_remote_path(path: Any, *, allow_slash_only: bool) -> str:
+    if type(path) is not str or not path:
+        raise RouteError(REMOTE_TARGET_INVALID)
+    if path == '/' and allow_slash_only:
+        return path
+    if (not allow_slash_only and path.endswith('/')) or _ABS_POSIX_PATH_RE.fullmatch(path) is None:
+        raise RouteError(REMOTE_TARGET_INVALID)
+    if _has_control_or_dot_segment(path):
+        raise RouteError(REMOTE_TARGET_INVALID)
+    return path
+
+
+def _validate_expected_executable(executable: Any) -> str:
+    if (type(executable) is not str or not executable or
+            not os.path.isabs(executable) or
+            any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in executable)):
+        raise RouteError(REMOTE_TARGET_INVALID)
+    return executable
+
+
+def _validate_port(port: Any) -> int | None:
+    if port is None:
+        return None
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise RouteError(REMOTE_TARGET_INVALID)
+    return port
+
+
+def _validate_byte_bound(value: Any) -> int:
+    if type(value) is not int or value < 1:
+        raise RouteError(REMOTE_TARGET_INVALID)
+    return value
+
+
+def _validate_timeout(timeout: Any) -> int | float:
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise RouteError(REMOTE_RUN_INVALID)
+    return timeout
+
+
+def _ssh_transport(argv: Sequence[str], script: str, timeout: int | float) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        list(argv),
+        input=script.encode('utf-8'),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        shell=False,
+        check=False,
+    )
+
+
+class _RemoteTimeout(TimeoutError):
+    def __init__(self, cleanup_confirmed: bool) -> None:
+        super().__init__('remote process timed out')
+        self.cleanup_confirmed = cleanup_confirmed
+
+
+class _RemoteOutputTooLarge(RouteError):
+    def __init__(self, cleanup_confirmed: bool) -> None:
+        super().__init__(REMOTE_OUTPUT_TOO_LARGE, facts={'result_known': False})
+        self.cleanup_confirmed = cleanup_confirmed
+
+
+class _RemoteHostRefusal(RouteError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code, facts={'cli_started': False})
+
+
+def _parse_framed_output(
+    raw: bytes,
+    *,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+) -> tuple[int, bytes, bytes]:
+    if not raw.startswith(_STARTED_HEADER):
+        raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False})
+
+    pos = len(_STARTED_HEADER)
+    total_len = len(raw)
+    out_buf = bytearray()
+    err_buf = bytearray()
+
+    while pos < total_len:
+        nl = raw.find(b'\n', pos)
+        if nl == -1:
+            raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
+        header = raw[pos:nl]
+        pos = nl + 1
+
+        if header in (b'T', b'T 1'):
+            raise _RemoteTimeout(True)
+        if header == b'T 0':
+            raise _RemoteTimeout(False)
+        if header in (b'L stdout', b'L stderr', b'L stdout 1', b'L stderr 1'):
+            raise _RemoteOutputTooLarge(True)
+        if header in (b'L stdout 0', b'L stderr 0'):
+            raise _RemoteOutputTooLarge(False)
+        if header == b'R HOST_UNSUPPORTED':
+            raise _RemoteHostRefusal(REMOTE_HOST_UNSUPPORTED)
+        if header == b'R SUBREAPER_FAILED':
+            raise _RemoteHostRefusal(REMOTE_SUBREAPER_FAILED)
+        if header.startswith(b'X '):
+            if pos != total_len:
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
+            try:
+                exit_code = int(header[2:].decode('ascii'))
+            except (UnicodeError, ValueError):
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
+            return exit_code, bytes(out_buf), bytes(err_buf)
+
+        if header.startswith(b'O ') or header.startswith(b'E '):
+            tag = header[:1]
+            try:
+                chunk_len = int(header[2:].decode('ascii'))
+            except (UnicodeError, ValueError):
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
+            if chunk_len < 0 or pos + chunk_len > total_len:
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
+            chunk = raw[pos:pos + chunk_len]
+            pos += chunk_len
+            if tag == b'O':
+                if len(out_buf) + chunk_len > max_stdout_bytes:
+                    raise RouteError(REMOTE_OUTPUT_TOO_LARGE, facts={'result_known': False})
+                out_buf.extend(chunk)
+            else:
+                if len(err_buf) + chunk_len > max_stderr_bytes:
+                    raise RouteError(REMOTE_OUTPUT_TOO_LARGE, facts={'result_known': False})
+                err_buf.extend(chunk)
+            continue
+
+        raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
+
+    raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
+
+
+def build_remote_runner(
+    *,
+    host: str,
+    user: str,
+    remote_executable: str,
+    remote_dir: str,
+    expected_executable: str,
+    port: int | None = None,
+    max_stdout_bytes: int = MAX_STDOUT_BYTES,
+    max_stderr_bytes: int = MAX_STDERR_BYTES,
+    transport: Callable[[Sequence[str], str, int | float], Any] | None = None,
+) -> Callable[[Sequence[str], Any, Mapping[str, str] | None, int | float], tuple[int, bytes, bytes]]:
+    """Return a runner for ``run_route`` that executes the command on a remote host via SSH."""
+    valid_host = _validate_host(host)
+    valid_user = _validate_user(user)
+    valid_executable = _validate_remote_path(remote_executable, allow_slash_only=False)
+    valid_dir = _validate_remote_path(remote_dir, allow_slash_only=True)
+    valid_expected_executable = _validate_expected_executable(expected_executable)
+    valid_port = _validate_port(port)
+    valid_max_stdout = _validate_byte_bound(max_stdout_bytes)
+    valid_max_stderr = _validate_byte_bound(max_stderr_bytes)
+    if transport is not None and not callable(transport):
+        raise RouteError(REMOTE_TARGET_INVALID)
+    execute_transport = transport if transport is not None else _ssh_transport
+
+    ssh_argv: list[str] = [
+        'ssh',
+        '-F', '/dev/null',
+        '-T',
+        '-o', 'BatchMode=yes',
+        '-o', 'ForwardAgent=no',
+        '-o', 'ForwardX11=no',
+        '-o', 'ClearAllForwardings=yes',
+        '-o', 'PermitLocalCommand=no',
+    ]
+    if valid_port is not None:
+        ssh_argv.extend(['-p', str(valid_port)])
+    ssh_argv.extend([f'{valid_user}@{valid_host}', 'python3', '-'])
+
+    def runner(
+        argv: Sequence[str],
+        cwd: Any,
+        env: Mapping[str, str] | None,
+        timeout: int | float,
+    ) -> tuple[int, bytes, bytes]:
+        del cwd, env
+        runner.last_cleanup_status = 'UNKNOWN'
+        if (type(argv) not in (list, tuple) or not argv or
+                any(type(item) is not str for item in argv) or
+                argv[0] != valid_expected_executable):
+            raise RouteError(REMOTE_RUN_INVALID)
+        valid_timeout = _validate_timeout(timeout)
+        caller_deadline = time.monotonic() + valid_timeout
+
+        payload = {
+            'executable': valid_executable,
+            'dir': valid_dir,
+            'args': list(argv[1:]),
+            'timeout': valid_timeout,
+            'max_stdout_bytes': valid_max_stdout,
+            'max_stderr_bytes': valid_max_stderr,
+        }
+        encoded_payload = base64.b64encode(
+            json.dumps(payload, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+        ).decode('ascii')
+        script = _REMOTE_SCRIPT_TEMPLATE.replace('__PAYLOAD_B64__', encoded_payload, 1)
+
+        remaining = caller_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('remote runner timed out')
+        try:
+            result = execute_transport(tuple(ssh_argv), script, remaining)
+        except (subprocess.TimeoutExpired, TimeoutError) as exc:
+            partial_stdout = getattr(exc, 'stdout', None)
+            if type(partial_stdout) is bytes and partial_stdout.startswith(_STARTED_HEADER):
+                try:
+                    _parse_framed_output(
+                        partial_stdout,
+                        max_stdout_bytes=valid_max_stdout,
+                        max_stderr_bytes=valid_max_stderr,
+                    )
+                except _RemoteTimeout as rto:
+                    runner.last_cleanup_status = 'CONFIRMED' if rto.cleanup_confirmed else 'UNKNOWN'
+                    raise TimeoutError('remote runner timed out') from None
+                except _RemoteOutputTooLarge as rotl:
+                    runner.last_cleanup_status = 'CONFIRMED' if rotl.cleanup_confirmed else 'UNKNOWN'
+                    raise
+                except _RemoteHostRefusal:
+                    runner.last_cleanup_status = 'CONFIRMED'
+                    raise
+                except RouteError:
+                    pass
+                if time.monotonic() >= caller_deadline:
+                    raise TimeoutError('remote runner timed out') from None
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
+            if time.monotonic() >= caller_deadline:
+                raise TimeoutError('remote runner timed out') from None
+            raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False}) from None
+        except (OSError, ConnectionError):
+            raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False}) from None
+
+        raw_stdout = getattr(result, 'stdout', None)
+        if type(raw_stdout) is not bytes:
+            raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False})
+
+        try:
+            exit_code, stdout_bytes, stderr_bytes = _parse_framed_output(
+                raw_stdout,
+                max_stdout_bytes=valid_max_stdout,
+                max_stderr_bytes=valid_max_stderr,
+            )
+        except _RemoteTimeout as rto:
+            runner.last_cleanup_status = 'CONFIRMED' if rto.cleanup_confirmed else 'UNKNOWN'
+            raise TimeoutError('remote runner timed out') from None
+        except _RemoteOutputTooLarge as rotl:
+            runner.last_cleanup_status = 'CONFIRMED' if rotl.cleanup_confirmed else 'UNKNOWN'
+            raise
+        except _RemoteHostRefusal:
+            runner.last_cleanup_status = 'CONFIRMED'
+            raise
+        runner.last_cleanup_status = 'CONFIRMED'
+        return exit_code, stdout_bytes, stderr_bytes
+
+    runner.last_cleanup_status = 'UNKNOWN'
+    return runner

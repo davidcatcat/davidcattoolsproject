@@ -199,15 +199,22 @@ def local_command_digest(sha, modules):
     return hashlib.sha256(_LOCAL_DIGEST_DOMAIN + payload.encode('ascii')).hexdigest()
 
 
-def _local_test_timeouts():
-    """(module, total) seconds from the #2281 remote test limits, capped for part A."""
+def _local_test_timeouts(module_count=1):
+    """(module, total) seconds from the #2281 remote test limits, capped for part A.
+
+    #3745: the whole-run value follows the number of modules by the same rule
+    as the EC2 call (_whole_run_limit); here the largest value it can take is
+    part A's own timeout ceiling, which also still caps the policy value.
+    """
     from . import repair_policy
     module_limit = repair_policy.remote_test_module_timeout_seconds()
     total_limit = repair_policy.remote_test_total_timeout_seconds()
     if (type(module_limit) is not int or type(total_limit) is not int or
             module_limit < 1 or total_limit < 1):
         raise ValueError('local test timeouts are invalid')
-    total = min(total_limit, int(local_check_runner.MAX_TIMEOUT_SECONDS))
+    ceiling = int(local_check_runner.MAX_TIMEOUT_SECONDS)
+    total = min(_whole_run_limit(total_limit, module_limit, module_count, ceiling),
+                ceiling)
     return min(module_limit, total), total
 
 
@@ -301,7 +308,7 @@ def _run_local(store, task_id, task, executor_task, sha, modules, registration,
         return outcome('ADMISSION_DENIED',
                        selfdev_local_check.SELFDEV_LOCAL_REPOSITORY_INVALID)
     try:
-        module_limit, total_limit = _local_test_timeouts()
+        module_limit, total_limit = _local_test_timeouts(len(modules_list))
     except Exception:
         return outcome('UNKNOWN', SELFDEV_LOCAL_CONFIG_INVALID)
     check = (selfdev_local_check.run_selfdev_local_check

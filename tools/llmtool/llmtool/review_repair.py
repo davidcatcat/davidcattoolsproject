@@ -8,6 +8,7 @@ import json
 import re
 import shutil
 import threading
+import unicodedata
 from argparse import Namespace
 
 from . import review_classify, review_result, run_budget, sensitive_paths, task_completion, worker_availability, worker_dispatch
@@ -18,6 +19,31 @@ from .task_store import REVIEW_DISPUTE_DEFERRABLE, REVIEW_DISPUTE_SEVERITIES, _j
 # #2367: it follows policy.json through run_budget (repair_policy.repair_attempts_max).
 MAX_REPAIR_ATTEMPTS = run_budget.MAX_REPAIR_ATTEMPTS
 MAX_EXCERPT_CHARS = 2000
+PM_GUIDANCE_MAX_CHARS = 2000
+
+
+def _validate_pm_guidance(pm_guidance):
+    """Validate optional PM guidance text before any Task or claim write."""
+    if type(pm_guidance) is not str:
+        _refuse('REPAIR_GUIDANCE_INVALID')
+    if not pm_guidance.strip():
+        _refuse('REPAIR_GUIDANCE_EMPTY')
+    if len(pm_guidance) > PM_GUIDANCE_MAX_CHARS:
+        _refuse('REPAIR_GUIDANCE_TOO_LARGE')
+    try:
+        pm_guidance.encode('utf-8')
+    except UnicodeError:
+        _refuse('REPAIR_GUIDANCE_INVALID')
+    if any((ord(c) < 32 and c not in '\t\n\r') or 127 <= ord(c) <= 159 or
+           unicodedata.category(c) == 'Cf' for c in pm_guidance):
+        _refuse('REPAIR_GUIDANCE_INVALID')
+    from .test_output_excerpts import _emitted_sensitive
+    if _emitted_sensitive(pm_guidance):
+        error = LLMToolError('Review repair refused; details omitted')
+        error.review_repair_code = 'DELEGATE_TEXT_SENSITIVE'
+        error.code = 'DELEGATE_TEXT_SENSITIVE'
+        raise error from None
+    return pm_guidance
 
 
 def _refuse(code, *, prelaunch=False):
@@ -1483,7 +1509,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                   auto=False,
                   extra_read_paths=None, remote_test_details=None,
                   high_debug_task=None, high_debug_ref=None,
-                  high_debug_family=None, completion_test_failure=None):
+                  high_debug_family=None, completion_test_failure=None,
+                  pm_guidance=None):
     """Claim and dispatch one repair for a failed review, remote test or CI check.
 
     remote_test_receipt (EC2), ci_failure (#1502 WP-D D11) and
@@ -1518,6 +1545,12 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         _refuse(CI_REPAIR_PROFILE_INVALID)
     test_failure = (remote_test_receipt is not None or ci_failure is not None or
                     completion_test_failure is not None)
+    if pm_guidance is not None:
+        if test_failure:
+            _refuse('REPAIR_GUIDANCE_INVALID')
+        validated_guidance = _validate_pm_guidance(pm_guidance)
+    else:
+        validated_guidance = None
     task = store.get(task_id)
     if type(task) is not dict or task.get('task_id') != task_id:
         _refuse('REPAIR_TASK_INVALID')
@@ -1718,6 +1751,27 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                 repair_task = store.get(existing['repair_task_id'])
             except (LLMToolError, KeyError):
                 pass
+        existing_guidance = existing.get('pm_guidance')
+        if existing_guidance is None:
+            if validated_guidance is not None:
+                _refuse('REPAIR_GUIDANCE_MISMATCH')
+        else:
+            recorded_sha = (existing_guidance.get('sha256')
+                            if type(existing_guidance) is dict else None)
+            if validated_guidance is not None:
+                if hashlib.sha256(validated_guidance.encode('utf-8')).hexdigest() != recorded_sha:
+                    _refuse('REPAIR_GUIDANCE_MISMATCH')
+                packet = dict(packet, pm_guidance=validated_guidance)
+            elif type(repair_task) is dict and 'repair_packet' in repair_task:
+                from . import start_failure
+                decoded = start_failure.decode_repair_packet(repair_task['repair_packet'])
+                if (type(decoded) is dict and type(decoded.get('pm_guidance')) is str and
+                        hashlib.sha256(decoded['pm_guidance'].encode('utf-8')).hexdigest() == recorded_sha):
+                    packet = dict(packet, pm_guidance=decoded['pm_guidance'])
+                else:
+                    _refuse('REPAIR_GUIDANCE_MISMATCH')
+            elif existing.get('state') == 'CLAIMED':
+                _refuse('REPAIR_GUIDANCE_MISMATCH')
         repair_developer = repair_task.get('developer') if type(repair_task) is dict else None
         history = (repair_developer.get('direct_handoffs') or []
                    if type(repair_developer) is dict else [])
@@ -1836,6 +1890,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                 packet = dict(packet,
                               high_debug_report_untrusted_data=rca_entry['report'][:6000],
                               high_debug_report_sha256=rca_entry['report_sha256'])
+            if validated_guidance is not None:
+                packet = dict(packet, pm_guidance=validated_guidance)
         else:
             test_policy = _policy()
             used = counts['test_fails']
@@ -1851,6 +1907,7 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             # identity, which the store refuses; refuse before any write.
             _refuse('REPAIR_CLAIM_UNAVAILABLE')
         repair_task_id = new_id()
+        claimed_at = _now()
         claim = {
             'executor_task': executor_task, 'pr': pr_number,
             'head_sha': packet['failed_head'], 'version': claim_version,
@@ -1858,12 +1915,21 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             'repair_task_id': repair_task_id,
             'comment_id': (None if packet_version == 0 else packet.get('verdict_comment_id')),
             'packet_sha256': packet_sha,
-            'claimed_at': _now(),
+            'claimed_at': claimed_at,
         }
         if rca_entry is not None:
             claim['high_debug_report_sha256'] = rca_entry['report_sha256']
             if inherited is not None and rca_entry is inherited[1]:
                 claim['high_debug_source_task'] = inherited[0]
+        if validated_guidance is not None:
+            pm_session_id = task.get('pm_session_id')
+            if type(pm_session_id) is not str or not pm_session_id:
+                _refuse('REPAIR_TASK_INVALID')
+            claim['pm_guidance'] = {
+                'pm_session_id': pm_session_id,
+                'recorded_at': claimed_at,
+                'sha256': hashlib.sha256(validated_guidance.encode('utf-8')).hexdigest(),
+            }
         next_claims = list(claims)
         if retry_claim is not None:
             retry_index = next((index for index, item in enumerate(next_claims)

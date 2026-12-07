@@ -1,4 +1,5 @@
 from .remote_log_path import is_valid_remote_log_path
+from . import ec2_test_line as _ec2_line
 
 # #2281 row 9: fixed total-deadline reserve and SSH-timeout safety margin.
 _REMOTE_WORK_RESERVE_SECONDS = 60
@@ -260,8 +261,27 @@ def _fresh_pr_head(pr):
     return head['sha']
 
 
-def _remote_test_timeouts(ssh_timeout=None):
-    """Resolve and validate the #2281 row 9 remote test timeouts before SSH."""
+def _whole_run_limit(policy_total, module_limit, module_count, ceiling):
+    """#3745: the whole-run limit for a run of module_count modules.
+
+    The time every module needs at its full per-module limit, plus the fixed
+    reserve, kept at or below ceiling (the largest whole-run value the caller
+    can hold) and never below the policy value. A module_count that is not a
+    positive int counts as one module. The caller has validated the policy
+    values, so the policy value itself is at or below ceiling.
+    """
+    count = module_count if type(module_count) is int and module_count > 0 else 1
+    needed = count * module_limit + _REMOTE_WORK_RESERVE_SECONDS
+    return max(policy_total, min(needed, ceiling))
+
+
+def _remote_test_timeouts(ssh_timeout=None, module_count=1):
+    """Resolve and validate the #2281 row 9 remote test timeouts before SSH.
+
+    The policy values are validated as before. #3745: the whole-run value then
+    follows the number of modules (_whole_run_limit), up to the largest value
+    for which the total plus the margin stays below the SSH timeout.
+    """
     from . import repair_policy
     if ssh_timeout is None:
         ssh_timeout = _ssh_timeout()
@@ -274,7 +294,10 @@ def _remote_test_timeouts(ssh_timeout=None):
     if total_limit + _REMOTE_SSH_TIMEOUT_MARGIN_SECONDS >= ssh_timeout:
         raise LLMToolError(
             'REMOTE_TEST_TIMEOUT_INVALID: total plus margin reaches the SSH timeout')
-    return module_limit, total_limit
+    # The largest whole number of seconds strictly below SSH timeout minus margin.
+    room = ssh_timeout - _REMOTE_SSH_TIMEOUT_MARGIN_SECONDS
+    ceiling = int(room) - 1 if int(room) == room else int(room)
+    return module_limit, _whole_run_limit(total_limit, module_limit, module_count, ceiling)
 
 
 def _ssh_argv(config, sha, ref, modules, module_timeout, total_timeout):
@@ -401,22 +424,29 @@ def run_remote_test(task_id, *, executor_task, sha, ref, modules=(), pr=None,
     except LLMToolError:
         return denied('CONFIG_INVALID')
     timeout = _ssh_timeout()
-    module_timeout, total_timeout = _remote_test_timeouts(timeout)
+    module_timeout, total_timeout = _remote_test_timeouts(
+        timeout, module_count=len(selected))
     argv = _ssh_argv(config, sha, ref, selected, module_timeout, total_timeout)
     command_digest = _command_digest(argv)
-    for known in reversed(task.get('remote_test_receipts', [])):
-        if (known.get('executor_task') != executor_task or known.get('source_sha') != sha):
-            continue
-        if (known.get('modules') == list(selected) and known.get('command_digest') == command_digest and
-                (known.get('result') == 'SHA_MISMATCH' or pass_receipt_covers(known, selected))):
-            record_remote_test_event(store, task_id, known)
-            return known
-        # A newer same-head receipt supersedes older cached test evidence.
-        break
+    known = _known_receipt(store, task_id, task, executor_task, sha, selected, command_digest)
+    if known is not None:
+        return known
     if transport is None:
         transport = _ssh_transport
+    # #3657: wait in this user's EC2 line (ec2_test_line); recheck at the turn.
+    kind, value = _ec2_line.run_in_line(
+        lambda send: _ec2_session(store, task_id, task, executor_task, sha, selected,
+                                  command_digest, send),
+        send=lambda: transport(argv, _REMOTE_SCRIPT, timeout), budget=timeout,
+        place=(task_id, sha), recheck=lambda waited: _ec2_recheck(
+            store, task_id, executor_task, sha, selected, command_digest, common_dir, denied,
+            pr if waited else None, bool(older_heads)))
+    return denied(value) if kind == _ec2_line.REFUSED else value
+
+
+def _ec2_session(store, task_id, task, executor_task, sha, selected, command_digest, send):
     try:
-        result = transport(argv, _REMOTE_SCRIPT, timeout)
+        result = send()
     except subprocess.TimeoutExpired as exc:
         return _record_outcome(store, task_id, task, result='TIMEOUT', code='SSH_TIMEOUT',
                                executor_task=executor_task, sha=sha, modules=selected,

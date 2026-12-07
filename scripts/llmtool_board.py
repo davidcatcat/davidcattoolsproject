@@ -65,6 +65,14 @@ BLOCKED = "blocked"
 # nobody needs to act. ``stage`` keeps the column it would have had.
 EXTERNAL = "external"
 UNKNOWN = "UNKNOWN"
+# The next step of a card was not worked out within this rebuild's time
+# (TaskScan.deadline): the card waits for a later rebuild, it is not guessed.
+STEP_PENDING = "STEP_PENDING"
+# Seconds of next-step work a page rebuild may start. On 2026-12-07 one
+# step took 5 to 30 s for a card before its review (the step reader searches
+# the tests that pin the change), and a first rebuild 97 s; the other cards
+# took under 0.1 s each.
+STEP_BUDGET = 4.0
 # A card in one column longer than this is marked (PM 2026-12-04).
 STUCK_SECONDS = 30 * 60
 # A Task created this long ago and never dispatched is left over, not queued
@@ -150,6 +158,9 @@ D6_NAME = re.compile(r"[A-Za-z0-9._+-]{1,128}")
 # and bound to a codex-high-debug-... or claude-high-debug-... agent.
 DEBUG_D6 = re.compile(r"(.+)-hd[0-9]+-[0-9a-fA-F]{7}")
 DEBUG_AGENT = re.compile(r"(codex|claude)-high-debug(?:-|$)")
+# Who diagnoses while `task high-debug` runs but no Debug worktree is
+# registered yet (#3650): the AI is not known until the worktree is bound.
+DEBUG_STARTING = "AI Debug"
 
 
 def _ts(value) -> float | None:
@@ -513,6 +524,11 @@ class TaskScan:
         self.stamp_at = 0.0
         self.seen: dict[str, dict] = {}
         self.full_every = 60.0
+        # time.monotonic() after which step() starts no new next-step work in
+        # this rebuild (None: no limit), and how many steps it put off since.
+        self.deadline = None
+        self.deferred = 0
+        self.clock = time.monotonic
 
     @staticmethod
     def _key(st) -> tuple:
@@ -625,6 +641,11 @@ class TaskScan:
         cached = self.steps.get(task_id)
         if cached is not None and cached[0] == key and self._children_same(cached[1]):
             return cached[2]
+        if self.deadline is not None and self.clock() >= self.deadline:
+            # Out of time for this rebuild: the step read before the record
+            # changed stands in until a later rebuild works the new one out.
+            self.deferred += 1
+            return cached[2] if cached is not None else STEP_PENDING
         child_keys: dict = {}
         try:
             record = self._read(task_id)
@@ -674,7 +695,8 @@ def debug_runs(details, recorded, now: float) -> dict[str, dict]:
 
 def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
                 active_hours: float = 12.0, done_hours: float = 24.0,
-                step_of=None, closed_prs=None, debugging=None) -> tuple[list, dict]:
+                step_of=None, closed_prs=None, debugging=None,
+                debug_live=None) -> tuple[list, dict]:
     """(cards, counts). ``live`` maps Task ID (or 8-char prefix) to what runs it now;
     ``step_of(task_id)`` gives the next-step code of an unfinished lead Task (by
     default the summary's own ``step``). It is called only for cards shown."""
@@ -741,10 +763,13 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
             # clean-up of old work does not flash its card into 阻塞 first.
             active = max((r.get("active_last", r.get("last")) or 0 for r in rows),
                          default=0) or None
-            if not running and (active is None or now - active > active_hours * 3600):
+            if (not running and not (debug_live and any(r["id"] in debug_live for r in rows))
+                    and (active is None or now - active > active_hours * 3600)):
                 hidden_old += 1
                 continue
             step = step_of(lead["id"])
+            if step == STEP_PENDING:
+                continue    # shown once a later rebuild works its next step out
             if step == "QUEUED" and live_of(lead["id"]) == "developer":
                 # The Developer process is running before its record is written.
                 column, step = "developing", "DEVELOPER_RUNNING"
@@ -784,6 +809,14 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
         debug = max((debugging[r["executor"]] for r in readable
                      if debugging and r.get("executor") in debugging),
                     key=lambda run: run["since"], default=None)
+        if debug is None and debug_live:
+            # #3650: `task high-debug` runs for this work, and its Debug
+            # worktree is not registered yet (the first minutes of a Debug),
+            # so which AI diagnoses is not known yet.
+            started = [debug_live[r["id"]] for r in rows if r["id"] in debug_live]
+            if started:
+                known = [since for since in started if since is not None]
+                debug = {"by": DEBUG_STARTING, "since": min(known) if known else None}
         title = root_row.get("title") or lead.get("title") or ""
         if REPAIR_OF.search(title or ""):
             title = lead.get("title") or title
@@ -866,7 +899,7 @@ def _work_ref(summary: dict) -> str:
 
 
 def lineage_items(summaries: dict[str, dict], now: float, done_hours: float = 24.0,
-                  active_hours: float = 12.0) -> tuple[list, list]:
+                  active_hours: float = 12.0, seen: float = 0.0) -> tuple[list, list]:
     """(consult, notices) from the Tasks' lineage records, newest first.
 
     consult: a ROOT that was split (lineage PARKED with children) while at
@@ -874,7 +907,8 @@ def lineage_items(summaries: dict[str, dict], now: float, done_hours: float = 24
     (not merged, closed or abandoned, lineage not in an end state) and, like
     a card, had real work within ``active_hours``.
     notices: a Task whose lineage ended in a state that notifies the Owner
-    (D4: work that did not end successfully), within ``done_hours``."""
+    (D4: work that did not end successfully), within ``done_hours`` and newer
+    than ``seen``, the time the Owner last cleared the notices on the page."""
     readable = [s for s in summaries.values() if not s.get("unreadable")]
     members: dict[str, list] = {}
     for s in readable:
@@ -895,7 +929,7 @@ def lineage_items(summaries: dict[str, dict], now: float, done_hours: float = 24
                     state))
         elif state in OWNER_NOTICE_STATES:
             at = s.get("lineage_at")
-            if at is not None and 0 <= now - at <= done_hours * 3600:
+            if at is not None and at > seen and 0 <= now - at <= done_hours * 3600:
                 notices.append(_item(
                     "notice", s["id"], _work_ref(s), s.get("title") or UNKNOWN,
                     f"沒有成功結束（{state}）" + (f"：{s['lineage_reason']}" if s.get("lineage_reason") else ""),
@@ -976,7 +1010,45 @@ def live_tasks(processes) -> dict[str, str]:
         job = getattr(proc, "job", ())
         if job and len(job) > 1 and job[1]:
             live[job[1]] = "ec2"
+    # An EC2 test started by `task drive` or `task advance` has no
+    # `task remote-test` process: the only sign is the ssh the llmtool process
+    # starts, whose command names the commit but not the Task. Its Task is the
+    # one its nearest llmtool ancestor runs (Owner 2026-12-07: the EC2 robot
+    # never showed work).
+    by_pid = {getattr(proc, "pid", None): proc for proc in processes}
+    for proc in processes:
+        job = getattr(proc, "job", ())
+        if not job or len(job) < 2 or job[0] != "ssh" or job[1]:
+            continue
+        parent = by_pid.get(getattr(proc, "ppid", None))
+        for _ in range(8):
+            if parent is None:
+                break
+            run, above = getattr(parent, "llmtool_run", ()), getattr(parent, "job", ())
+            task = (getattr(parent, "drive_task", "") or (run[1] if run and len(run) > 1 else "")
+                    or (above[1] if above and len(above) > 1 else ""))
+            if task:
+                live[task] = "ec2"
+                break
+            parent = by_pid.get(getattr(parent, "ppid", None))
     return live
+
+
+def debug_tasks(processes, now: float) -> dict[str, float | None]:
+    """{Task ID: start time or None} of the `llmtool task high-debug` commands
+    that run now (#3650). The registry shows a Debug only once its worktree is
+    built and bound, minutes after the command starts; the process shows it
+    from the start. A zombie is not a run."""
+    found: dict[str, float | None] = {}
+    for proc in processes or ():
+        task = getattr(proc, "debug_task", "")
+        if type(task) is not str or not task or "zombie" in str(getattr(proc, "role", "")):
+            continue
+        ran = monitor._elapsed_seconds(getattr(proc, "elapsed", ""))
+        since = now - ran if type(ran) in (int, float) and ran >= 0 else None
+        held = found.get(task)
+        found[task] = since if held is None else held if since is None else min(held, since)
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -1057,7 +1129,9 @@ def ci_badges(checks) -> dict:
     A check shows when the PR's changed paths require it or a run of it exists
     on the head. State: pass, fail, running, waiting (required, no run yet),
     skipped (a skipped check the PR does not need gets no chip); a PR whose
-    check list could not be read is {"all": UNKNOWN}."""
+    check list could not be read is {"all": UNKNOWN}. A check whose shard jobs
+    run on the head, while the check itself has no run yet or only a skipped
+    one (the run before the `mac-ci` label), is running, not skipped."""
     out: dict = {}
     for key, head in (checks or {}).items():
         number = key[0] if type(key) is tuple and key else None
@@ -1068,10 +1142,16 @@ def ci_badges(checks) -> dict:
             out[number] = {"all": UNKNOWN}
             continue
         required = getattr(head, "required", None)
-        wanted = set(runs) | set(required or ())
+        parts = getattr(head, "parts_running", None)
+        parts = parts if type(parts) in (set, frozenset) else ()
+        wanted = set(runs) | set(required or ()) | set(parts)
         badge = {}
         for check in CI_KEYS:
             if check not in wanted:
+                continue
+            if check in parts and (check not in runs or runs[check] in (
+                    ("completed", "skipped"), ("completed", "neutral"))):
+                badge[check] = "running"
                 continue
             if (required is not None and check not in required and check in runs
                     and runs[check] == ("completed", "skipped")):
@@ -1089,6 +1169,105 @@ def ci_badges(checks) -> dict:
             else:
                 badge[check] = "fail"
         out[number] = badge
+    return out
+
+
+# The office's CI list (Owner 2026-12-07: the same content as the TUI's hosted
+# CI rows, PRs without a Task included). The monitor's PR checks query, with
+# each check run's start time and the main branch's head added, so one GitHub
+# read serves the chips and the list. When the monitor's query no longer has
+# the text these additions hang on, the plain query is sent and the list is
+# unknown.
+_RUN_FIELDS = "name status conclusion databaseId"
+_REPO_OPEN = "repository(owner: $owner, name: $name) {"
+CI_RUNS_QUERY = monitor.PR_CHECKS_QUERY.replace(
+    _RUN_FIELDS, _RUN_FIELDS + " startedAt").replace(
+    _REPO_OPEN, _REPO_OPEN + """
+    defaultBranchRef { target { ... on Commit { oid statusCheckRollup {
+      contexts(first: 100) { nodes { __typename ... on CheckRun {
+        name status conclusion databaseId startedAt } } } } } } }""", 1)
+CI_RUNS_READABLE = ("startedAt" in CI_RUNS_QUERY and "defaultBranchRef" in CI_RUNS_QUERY)
+# Which workflow a job belongs to, by the start of its name (the two CI
+# workflows' job names); any other job is listed under plain "CI".
+CI_WORKFLOW_JOBS = (("shards (", "Mac CI"), ("check (macOS", "Mac CI"), ("select", "Mac CI"),
+                    ("linux shard", "Linux CI"), ("check (Linux", "Linux CI"),
+                    ("check (docs)", "Linux CI"), ("classify changed paths", "Linux CI"),
+                    ("gateway tests", "Linux CI"), ("ai-loop helper tests", "Linux CI"))
+CI_JOB_NAME = re.compile(r"[A-Za-z0-9 ()./_${}:,-]{1,80}")
+
+
+def _open_jobs(commit, sha: str) -> dict:
+    """{workflow: {job name: (database id, status, start or None)}} of the check
+    runs on one commit that are not completed; the newest run of a name wins."""
+    found: dict = {}
+    oid = commit.get("oid") if type(commit) is dict else None
+    if type(oid) is not str or oid.lower() != sha:
+        return found
+    rollup = commit.get("statusCheckRollup")
+    contexts = rollup.get("contexts") if type(rollup) is dict else None
+    runs = contexts.get("nodes") if type(contexts) is dict else None
+    newest: dict = {}
+    for run in runs if type(runs) is list else ():
+        if type(run) is not dict:
+            continue
+        name, run_id, status = run.get("name"), run.get("databaseId"), run.get("status")
+        if (type(name) is not str or not CI_JOB_NAME.fullmatch(name) or type(run_id) is not int
+                or type(status) is not str):
+            continue
+        if name not in newest or run_id > newest[name][0]:
+            try:
+                started = monitor._github_time(run.get("startedAt")) or None
+            except (OverflowError, OSError, ValueError, TypeError):
+                started = None
+            newest[name] = (run_id, status.lower(), started)
+    for name, entry in newest.items():
+        if entry[1] == "completed":
+            continue
+        workflow = next((flow for start, flow in CI_WORKFLOW_JOBS if name.startswith(start)), "CI")
+        found.setdefault(workflow, {})[name] = entry
+    return found
+
+
+def ci_runs(payload) -> list:
+    """The CI runs that are queued or in progress, from one CI_RUNS_QUERY
+    answer: one entry per (PR or main, workflow) with the jobs not finished,
+    how many of them run, how many wait, and the earliest start. Every open
+    PR counts, with a Task or not; forks are left out as on the board. Raises
+    ValueError on an answer without the pull request list."""
+    data = payload.get("data") if type(payload) is dict else None
+    repository = data.get("repository") if type(data) is dict else None
+    pulls = repository.get("pullRequests") if type(repository) is dict else None
+    nodes = pulls.get("nodes") if type(pulls) is dict else None
+    if type(nodes) is not list:
+        raise ValueError("GraphQL pull requests")
+    heads = []
+    branch = repository.get("defaultBranchRef")
+    target = branch.get("target") if type(branch) is dict else None
+    oid = target.get("oid") if type(target) is dict else None
+    if type(oid) is str and monitor.HEX_SHA.fullmatch(oid.lower()):
+        heads.append(("main", None, oid.lower(), target))
+    for node in nodes:
+        number = node.get("number") if type(node) is dict else None
+        sha = node.get("headRefOid") if type(node) is dict else None
+        sha = sha.lower() if type(sha) is str else ""
+        if (type(number) is not int or number < 1 or not monitor.HEX_SHA.fullmatch(sha)
+                or node.get("isCrossRepository") is not False):
+            continue
+        commits = node.get("commits")
+        entries = commits.get("nodes") if type(commits) is dict else None
+        for entry in entries if type(entries) is list else ():
+            heads.append((f"PR #{number}", number, sha,
+                          entry.get("commit") if type(entry) is dict else None))
+    out = []
+    for ref, number, sha, commit in heads:
+        for workflow, jobs in sorted(_open_jobs(commit, sha).items()):
+            running = sorted(name for name, entry in jobs.items() if entry[1] == "in_progress")
+            waiting = sorted(name for name in jobs if name not in running)
+            starts = [entry[2] for entry in jobs.values() if entry[2]]
+            out.append({"ref": ref, "pr": number, "sha": sha[:7], "workflow": workflow,
+                        "jobs": "、".join(running + waiting), "running": len(running),
+                        "queued": len(waiting), "since": min(starts) if starts else None})
+    out.sort(key=lambda run: (run["since"] is None, run["since"] or 0, run["ref"], run["workflow"]))
     return out
 
 
@@ -1172,6 +1351,7 @@ class CiSource:
         self.interval = interval
         self.github = None
         self.badges: dict | None = None
+        self.ci_runs: list | None = None     # None: not read, or the read failed
         self.closed_prs: set | None = None   # closed, not merged
         self.issues: list | None = None
         self.issue_total = 0
@@ -1187,7 +1367,15 @@ class CiSource:
         return github_extra(self._graphql(GITHUB_EXTRA_QUERY))
 
     def _read(self):
-        return monitor.pr_head_checks(self._graphql(monitor.PR_CHECKS_QUERY))
+        self.ci_runs = None
+        answer = self._graphql(CI_RUNS_QUERY)
+        checks = monitor.pr_head_checks(answer)
+        if CI_RUNS_READABLE:
+            try:
+                self.ci_runs = ci_runs(answer)
+            except Exception:
+                self.ci_runs = None    # the office then says the list is unknown; chips are unaffected
+        return checks
 
     def _read_asks(self):
         if self.github is None:
@@ -1210,6 +1398,7 @@ class CiSource:
             self.badges = ci_badges(self.read())
         except Exception as exc:
             self.badges = None
+            self.ci_runs = None
             problems.append(f"GITHUB_CI_UNAVAILABLE ({type(exc).__name__})：CI 標記暫不顯示")
         try:
             self.closed_prs, self.issues, self.issue_total = self.read_extra()
@@ -1521,6 +1710,50 @@ def column_since(cards: list, since: dict, now: float) -> dict:
     return out
 
 
+NOTICE_SEEN_FILE = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool",
+                                "gui-board-notices-seen")
+
+
+def read_notice_seen(path: str | None, now: float | None = None) -> float:
+    """The saved time the notices were last cleared; 0 when there is none.
+    A time later than now is read as now, so it cannot hide later notices."""
+    if not path:
+        return 0.0
+    try:
+        with open(path, encoding="ascii") as handle:
+            value = float(handle.read(64).strip())
+    except (OSError, ValueError):
+        return 0.0
+    if not 0 <= value < float("inf"):
+        return 0.0
+    return min(value, time.time() if now is None else now)
+
+
+def notice_cut(text) -> float | None:
+    """The time a ``notices-clear`` request names, or None when it names none."""
+    if type(text) is not str or not re.fullmatch(r"[0-9]{1,12}(\.[0-9]{1,6})?", text):
+        return None
+    return float(text)
+
+
+def write_private(path: str, text: str) -> None:
+    """Replace ``path`` with ``text`` in one step, mode 0600."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".gui-board-", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 # ---------------------------------------------------------------------------
 # Board state (shared by the HTTP page and --once)
 # ---------------------------------------------------------------------------
@@ -1529,8 +1762,18 @@ class Board:
     def __init__(self, scan: TaskScan, interval: float = 3.0, active_hours: float = 12.0,
                  done_hours: float = 24.0, process_source=None, ci: CiSource | None = None,
                  snapshot_path: str | None = None, cli_source=None, host_source=None,
-                 debug_source=None):
+                 debug_source=None, notice_seen_path: str | None = None,
+                 step_budget: float | None = None):
         self.scan = scan
+        # Seconds of next-step work one rebuild may start (None: no limit, as
+        # --once and --text need a whole answer), and whether the last rebuild
+        # put some off, so the next one goes on even when nothing else changed.
+        self.step_budget = step_budget
+        self.steps_deferred = False
+        # When the Owner last cleared the notices (page button, Owner
+        # 2026-12-06 「通知可以清掉了」). One local time; no Task record changes.
+        self.notice_seen_path = notice_seen_path
+        self.notice_seen = read_notice_seen(notice_seen_path)
         # The D6 registry's view of AI Debug worktrees (#3617). A board built
         # with its own process source (a test) reads none unless given one.
         self.debug_source = debug_source or (self._debug_details if process_source is None
@@ -1568,8 +1811,9 @@ class Board:
         try:
             processes = self.process_source()
             live = live_tasks(processes)
+            debug_live = debug_tasks(processes, now)
         except Exception as exc:
-            processes, live = None, {}
+            processes, live, debug_live = None, {}, {}
             problems.append(f"PROCESS_TABLE_UNAVAILABLE ({type(exc).__name__})")
         try:
             clis = self.cli_source(processes) if processes is not None else None
@@ -1589,13 +1833,14 @@ class Board:
             open_debug = {}
             problems.append(f"D6_REGISTRY_UNAVAILABLE ({type(exc).__name__})：正在 Debug 的單暫不顯示")
         store_changed = self.scan.changed(now)
-        inputs = (tuple(sorted(live.items())), tuple(problems), tuple(sorted((clis or {}).items())),
+        inputs = (tuple(sorted(live.items())), tuple(sorted(debug_live)), tuple(problems),
+                  tuple(sorted((clis or {}).items())),
                   clis is None, tuple(sorted((k, v[0]) for k, v in open_debug.items()
                                              if type(v) is tuple and v)),
                   json.dumps([badges, sorted(closed_prs or ()), issues, issue_total, asks, advisor],
                              sort_keys=True, default=str))
         if (not store_changed and inputs == self.inputs and now - self.built_at < 30
-                and self.built_at):
+                and self.built_at and not self.steps_deferred):
             return self.get_bytes()
         summaries = self.scan.scan(now)
         self.inputs, self.built_at = inputs, now
@@ -1603,13 +1848,21 @@ class Board:
             problems.append(self.scan.problem)
         if self.scan.step_reader is None:
             problems.append("STEP_READER_UNAVAILABLE: every column is UNKNOWN")
+        self.scan.deferred = 0
+        self.scan.deadline = (None if self.step_budget is None
+                              else self.scan.clock() + self.step_budget)
         cards, counts = build_cards(summaries, live, now, active_hours=self.active_hours,
                                     done_hours=self.done_hours, step_of=self.scan.step,
                                     closed_prs=closed_prs,
                                     debugging=debug_runs(
                                         open_debug,
                                         {name for s in summaries.values()
-                                         for name in s.get("debug_d6", ())}, now))
+                                         for name in s.get("debug_d6", ())}, now),
+                                    debug_live=debug_live)
+        self.steps_deferred = self.scan.deferred > 0
+        if self.steps_deferred:
+            problems.append(f"STEPS_PENDING：{self.scan.deferred} 張卡的下一步還在計算，"
+                            "算好前先不顯示或顯示上一次的結果")
         attach_ci(cards, badges)
         umbrellas, umbrella_problem = read_umbrellas()
         if umbrella_problem:
@@ -1618,7 +1871,8 @@ class Board:
                              merged=merged_issues(summaries), umbrellas=umbrellas)
         place_external(cards, counts, badges is not None)
         self.since = column_since(cards, self.since, now)
-        consult, notices = lineage_items(summaries, now, self.done_hours, self.active_hours)
+        consult, notices = lineage_items(summaries, now, self.done_hours, self.active_hours,
+                                         self.notice_seen)
         payload = {
             "schema_version": SCHEMA_VERSION,
             "generated_at": datetime.fromtimestamp(now, timezone.utc).strftime(
@@ -1634,6 +1888,9 @@ class Board:
             "host": self.host_source(),
             "stats": getattr(self.ci, "stats", None),
             "asks": asks,
+            # Every CI run queued or in progress, PRs without a Task included
+            # (None: not read).
+            "ci_runs": getattr(self.ci, "ci_runs", None),
             # The office's rooms that are not board columns (#3617 batch 3).
             "consult": consult,
             "notices": notices,
@@ -1659,6 +1916,16 @@ class Board:
     def get_bytes(self) -> bytes:
         with self.lock:
             return self.payload
+
+    def clear_notices(self, now: float | None = None, upto: float | None = None) -> None:
+        """Hide the notices raised up to ``upto``, the newest one the page was
+        showing; later ones show as before. Without ``upto`` the cut is now.
+        The cut is never later than now and never moves back."""
+        now = time.time() if now is None else now
+        cut = max(self.notice_seen, now if upto is None else min(upto, now))
+        if self.notice_seen_path:
+            write_private(self.notice_seen_path, f"{cut:.3f}\n")
+        self.notice_seen = cut
 
     def run_forever(self, stop: threading.Event) -> None:
         while not stop.is_set():
@@ -1847,8 +2114,10 @@ def _static(name: str) -> bytes:
 class BoardRequestHandler(monitor.StateRequestHandler):
     """Same host check, headers and token rule as the monitor's state server.
 
-    The board itself is read-only. The Terminal page (#3416, Owner 2026-12-04)
-    is the one interactive part; its routes are in llmtool_board_term."""
+    The board itself is read-only towards Task records and GitHub. The
+    Terminal page (#3416, Owner 2026-12-04) is the one interactive part; its
+    routes are in llmtool_board_term. ``notices-clear`` (Owner 2026-12-06)
+    only saves the time the Owner cleared the notices, in a local file."""
 
     def _route(self, send_body: bool = True):
         """(name under the token, query) or None after answering 404."""
@@ -1891,8 +2160,25 @@ class BoardRequestHandler(monitor.StateRequestHandler):
         if route is None:
             return
         name = route[0]
-        if name in ("term-new", "term-rename", "term-close") and self.server.mode != "board":
+        if name in board_term.POST_OPS and self.server.mode != "board":
             board_term.post(self, name, self.server.term_state_dir)
+        elif name == "notices-clear" and self.server.mode != "terminal" and self.server.clear_notices:
+            # Same-origin only, like the terminal POST routes; the body is not read.
+            if not board_term.same_origin(self):
+                self._send_reply(403, b"Forbidden\n")
+                return
+            # The page names the newest notice it was showing, so a notice
+            # raised after its last poll is never cleared unseen.
+            upto = notice_cut(route[1].get("upto"))
+            if upto is None:
+                self._send_reply(400, b'{"ok":false}\n', "application/json")
+                return
+            try:
+                self.server.clear_notices(upto=upto)
+            except OSError:
+                self._send_reply(500, b'{"ok":false}\n', "application/json")
+                return
+            self._send_reply(200, b'{"ok":true}\n', "application/json")
         else:
             self._send_reply(405, b"Method Not Allowed\n", extra_headers={"Allow": "GET, HEAD"})
 
@@ -1926,8 +2212,6 @@ class BoardRequestHandler(monitor.StateRequestHandler):
                              send_body=send_body)
         elif name == "terminal":
             self._send_terminal_page(send_body)
-        elif name == "term-list" and send_body:
-            board_term.list_sessions(self, self.server.term_state_dir)
         elif name == "term-ws" and send_body:
             board_term.websocket(self, query, self.server.term_state_dir)
         elif name == "board":
@@ -1987,7 +2271,7 @@ def board_token(path: str = TOKEN_FILE, renew: bool = False) -> str:
 
 def make_board_server(get_bytes, port: int = 0, token: str | None = None,
                       term_state_dir: str | None = None, mode: str = "both",
-                      terminal_port: int = 0):
+                      terminal_port: int = 0, clear_notices=None):
     """``mode`` "board" needs ``terminal_port``: where the terminal server listens."""
     if mode not in ("both", "board", "terminal") or (mode == "board") != bool(terminal_port):
         raise ValueError("mode")
@@ -1996,6 +2280,7 @@ def make_board_server(get_bytes, port: int = 0, token: str | None = None,
                                  get_bytes=get_bytes, token=token)
     server.term_state_dir = term_state_dir or board_term.term.STATE_DIR
     server.mode = mode
+    server.clear_notices = clear_notices
     server.terminal_port = terminal_port
     server.terminal_url = f"http://127.0.0.1:{terminal_port}/{token}/terminal" if terminal_port else ""
     return server, f"http://127.0.0.1:{server.server_port}/{token}/"
@@ -2232,7 +2517,9 @@ def main(argv: list[str] | None = None) -> int:
     board = Board(TaskScan(window=window, step_reader=_load_step_reader()),
                   interval=args.interval, active_hours=args.active_hours,
                   done_hours=args.done_hours, ci=ci,
-                  snapshot_path=None if (args.no_snapshot or args.once or args.text) else SNAPSHOT_FILE)
+                  snapshot_path=None if (args.no_snapshot or args.once or args.text) else SNAPSHOT_FILE,
+                  notice_seen_path=NOTICE_SEEN_FILE,
+                  step_budget=None if (args.once or args.text) else STEP_BUDGET)
     if ci is not None and (args.once or args.text):
         ci.refresh()
     if args.once:
@@ -2247,7 +2534,8 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr, flush=True)
     server, url = make_board_server(board.get_bytes, args.port, token=token,
                                     mode="board" if args.terminal_port else "both",
-                                    terminal_port=args.terminal_port)
+                                    terminal_port=args.terminal_port,
+                                    clear_notices=board.clear_notices)
     stop = threading.Event()
     threading.Thread(target=board.run_forever, args=(stop,), daemon=True).start()
     if ci is not None:

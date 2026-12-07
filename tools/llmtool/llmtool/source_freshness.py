@@ -23,6 +23,18 @@ from .errors import LLMToolError
 
 
 _TIMEOUT_SECONDS = 5
+# The fetch of origin's main has no wall-clock limit by default, so a slow
+# machine only makes it slow (Owner decision 2026-12-06, as for Git snapshot
+# reads in PR #3706). A numeric value still limits it and then ends the whole
+# process group.
+_FETCH_TIMEOUT_SECONDS = None
+# Git's documented http.lowSpeedLimit / http.lowSpeedTime, passed with -c to
+# the fetch command only. They bound a stalled transfer: the fetch gives up
+# when it moves fewer than _FETCH_STALL_BYTES_PER_SECOND bytes per second for
+# _FETCH_STALL_SECONDS seconds. They are not a limit on how long a working
+# fetch may take.
+_FETCH_STALL_BYTES_PER_SECOND = 1
+_FETCH_STALL_SECONDS = 60
 _ERROR_CODES = {
     'STALE': 'LLMTOOL_SOURCE_STALE',
     'UNAPPROVED': 'LLMTOOL_SOURCE_UNAPPROVED',
@@ -99,14 +111,23 @@ def read_pin():
 
 
 def _fetch_origin_main(repo_root):
-    """Fetch origin/main, stopping the full process group if it times out."""
+    """Fetch origin/main once.
+
+    No wall-clock limit applies unless _FETCH_TIMEOUT_SECONDS is numeric; then
+    the full process group is stopped when it passes. A stalled transfer ends
+    through Git's low-speed setting. Failure is silent; callers read the
+    tracking ref or the object afterwards and refuse as before.
+    """
     home = os.environ.get('HOME') or os.path.expanduser('~')
     try:
         env = github_identity.ai_github_env(os.environ, home)
     except (ValueError, TypeError):
         return
     env['GIT_TERMINAL_PROMPT'] = '0'
-    argv = ['git', 'fetch', '--no-auto-gc', '--quiet', '--no-tags', 'origin', 'main']
+    argv = ['git',
+            '-c', f'http.lowSpeedLimit={_FETCH_STALL_BYTES_PER_SECOND}',
+            '-c', f'http.lowSpeedTime={_FETCH_STALL_SECONDS}',
+            'fetch', '--no-auto-gc', '--quiet', '--no-tags', 'origin', 'main']
     try:
         process = subprocess.Popen(
             argv, cwd=str(repo_root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -115,7 +136,7 @@ def _fetch_origin_main(repo_root):
     except OSError:
         return
     try:
-        process.communicate(timeout=_TIMEOUT_SECONDS)
+        process.communicate(timeout=_FETCH_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(process.pid, signal.SIGKILL)

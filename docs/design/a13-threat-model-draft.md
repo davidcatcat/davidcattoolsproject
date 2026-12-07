@@ -84,7 +84,7 @@ Sources: [GitHub target identity](a13-1-github-target-identity-design.md) sectio
 ### GH-4 The configuration directory is redirected
 
 - **Attacker or failure:** a changed `HOME`, or changed contents of the AI configuration directory.
-- **Mitigation:** code: `verified_ai_env` refuses a missing directory (`AI_GH_CONFIG_MISSING`) and a failed or mismatching login probe (`AI_GH_LOGIN_MISMATCH`), without reporting probe output.
+- **Mitigation:** code: `verified_ai_env` refuses a missing directory (`AI_GH_CONFIG_MISSING`), a failed login probe (`AI_GH_LOGIN_CHECK_FAILED`), a probe that reached its time limit (`AI_GH_LOGIN_TIMEOUT`) and a probe that returned a different login (`AI_GH_LOGIN_MISMATCH`), without reporting probe output. A check that did not finish and a different login are therefore reported with different reason words.
 - **Residual risk:** the home value (the `home` argument, otherwise `HOME` from the environment, otherwise the platform home) is passed to `ai_github_env`, and the note places the directory under it. This module checks only that the result is a directory, not its owner or mode. Which inherited variables `ai_github_env` removes or overrides is UNKNOWN.
 - **Missing:** project-bound directory resolution (proposed); evidence of how inherited GitHub credential variables are handled.
 

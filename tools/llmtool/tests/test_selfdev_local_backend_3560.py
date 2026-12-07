@@ -265,7 +265,12 @@ class LocalSettingTests(unittest.TestCase):
             path = _write_setting(tmp, LOCAL_SETTING)
             self.assertEqual(selfdev_test_backend.read_setting(path), {
                 'backend': 'local',
-                'ec2_busy_limit': selfdev_test_backend.DEFAULT_EC2_BUSY_LIMIT,
+                'local_risk_acknowledged': True,
+            })
+            # #3657: the former busy-limit key has no effect next to local.
+            legacy = _write_setting(tmp, dict(LOCAL_SETTING, ec2_busy_limit=2))
+            self.assertEqual(selfdev_test_backend.read_setting(legacy), {
+                'backend': 'local',
                 'local_risk_acknowledged': True,
             })
             self.assertEqual(selfdev_test_backend.read_backend(path), 'local')
@@ -310,18 +315,14 @@ class LocalSettingTests(unittest.TestCase):
     def test_ec2_default_and_existing_settings_read_as_before(self):
         with tempfile.TemporaryDirectory() as tmp:
             absent = Path(tmp) / 'absent.json'
-            self.assertEqual(selfdev_test_backend.read_setting(absent), {
-                'backend': 'ec2',
-                'ec2_busy_limit': selfdev_test_backend.DEFAULT_EC2_BUSY_LIMIT,
-            })
+            self.assertEqual(selfdev_test_backend.read_setting(absent), {'backend': 'ec2'})
+            # #3657: a file with the former busy-limit key reads as its backend alone.
             for payload in ({'backend': 'ec2'}, {'backend': 'github-hosted'},
                             {'backend': 'ec2', 'ec2_busy_limit': 5}):
                 with self.subTest(payload=payload):
                     path = _write_setting(tmp, payload)
                     self.assertEqual(selfdev_test_backend.read_setting(path), {
                         'backend': payload['backend'],
-                        'ec2_busy_limit': payload.get(
-                            'ec2_busy_limit', selfdev_test_backend.DEFAULT_EC2_BUSY_LIMIT),
                     })
 
 

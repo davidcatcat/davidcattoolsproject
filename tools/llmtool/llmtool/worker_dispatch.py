@@ -180,8 +180,8 @@ _GW_AGENT_OWNER_REF = (
 class WorkerDispatchDenied(LLMToolError):
     """A worker dispatch was denied or could not be durably audited."""
 
-    def __init__(self, code):
-        super().__init__('worker dispatch denied; details omitted')
+    def __init__(self, code, message='worker dispatch denied; details omitted'):
+        super().__init__(message)
         self.dispatch_code = code
 
 
@@ -813,6 +813,32 @@ def _start_retry_executor_bound(current, old, new):
     return True
 
 
+def route_start_retry_record(record, worker_key):
+    """Scope start-retry counts to the current route after a direct handoff (#3678 I6)."""
+    developer = record.get('developer') if type(record) is dict else None
+    if type(developer) is not dict or not developer.get('direct_handoffs'):
+        return record
+    profile = developer.get('provider_profile')
+    stored = record.get('start_failures', [])
+    audit = record.get('dispatch_audit', [])
+    if type(stored) is not list or type(audit) is not list:
+        return record
+    filtered = dict(record)
+    filtered['start_failures'] = [
+        entry for entry in stored
+        if type(entry) is not dict or
+        type(entry.get('failed_developer')) is not dict or
+        entry['failed_developer'].get('provider_profile') == profile
+    ]
+    filtered['dispatch_audit'] = [
+        item for item in audit
+        if type(item) is not dict or
+        item.get('action') != 'START_RETRY' or
+        stored_worker_id(item.get('worker_key')) == worker_key
+    ]
+    return filtered
+
+
 def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
                        worker_key=None):
     """#2188 design section 3 / #3495 B1: a start failure D re-dispatched as a new assignment.
@@ -833,6 +859,11 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
                        classifier(current, probe).start_failure)
     except Exception:
         valid_start = False
+    stored = current.get('start_failures', []) if type(current) is dict else None
+    if type(stored) is not list:
+        return False
+    archive_full = len(stored) >= MAX_START_RETRIES_PER_TASK
+    expected_changes = {'developer'} if archive_full else {'developer', 'start_failures'}
     if not (type(current) is dict and type(changes) is dict and
             type(old) is dict and type(new) is dict and
             type(expected) is dict and
@@ -840,7 +871,7 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
             'completion' in expected and
             expected['completion'] == current.get('completion') and
             valid_start and
-            set(changes) == {'developer', 'start_failures'} and
+            set(changes) == expected_changes and
             new.get('state') == 'DEVELOPER_PENDING' and
             all(field in new and new[field] is None for field in _START_RETRY_EMPTY_FIELDS) and
             _start_retry_same_identity(old, new, profile) and
@@ -852,9 +883,6 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
             assignment_id != old.get('assignment_id') and
             type(session_id) is str and session_id != old.get('session_id')):
         return False
-    stored = current.get('start_failures', [])
-    if type(stored) is not list:
-        return False
     for entry in stored:
         archived = entry.get('failed_developer') if type(entry) is dict else None
         if (type(archived) is not dict or
@@ -862,6 +890,8 @@ def _start_retry_valid(current, changes, expected, old, new, d6_unchanged=None,
                                   entry.get('retry_assignment_id')) or
                 session_id == archived.get('session_id')):
             return False
+    if archive_full:
+        return True
     proposed = changes['start_failures']
     if not (type(proposed) is list and len(proposed) == len(stored) + 1 and
             proposed[:-1] == stored):
@@ -965,9 +995,14 @@ def task_store_attempts(current, changes):
     # below).
     old_profile = old_developer.get('provider_profile')
     old_state = old_developer.get('state')
+    stored_failures = current.get('start_failures')
+    archive_full = (type(stored_failures) is list and
+                    len(stored_failures) >= MAX_START_RETRIES_PER_TASK)
+    same_profile = new_developer.get('provider_profile') == old_profile
     if (new_developer.get('state') == 'DEVELOPER_PENDING' and (
-            (old_profile == 'claude' and old_state == 'BLOCKED') or
-            ('start_failures' in changes and (
+            (old_profile == 'claude' and old_state == 'BLOCKED' and
+             (same_profile or 'start_failures' in changes)) or
+            (('start_failures' in changes or (archive_full and same_profile)) and (
                 (old_profile == 'agy' and old_state == 'BLOCKED') or
                 (old_profile == 'gw-agent' and old_state == 'DEVELOPER_UNAVAILABLE'))))):
         worker = worker_key_for(old_profile)
@@ -1106,12 +1141,17 @@ def authorize_task_store_change(current, changes, expected=None, d6_unchanged=No
                 decision = PolicyDecision(worker_key, False,
                                           'WORKER_START_RETRY_PRECONDITION',
                                           decision.policy_sha256)
-            prior = sum(1 for item in audit if type(item) is dict and
-                        item.get('action') == 'START_RETRY' and
-                        item.get('decision') == 'ALLOWED')
+            prior = start_failure.count_true_start_retries(
+                route_start_retry_record(current, worker_key),
+                limit=MAX_START_RETRIES_PER_TASK)
             if prior >= MAX_START_RETRIES_PER_TASK:
                 decision = PolicyDecision(worker_key, False, 'WORKER_START_RETRY_LIMIT',
                                           decision.policy_sha256)
+            elif (decision.allowed and
+                  start_failure.is_account_side_failure(old_developer)):
+                decision = PolicyDecision(
+                    worker_key, True, start_failure.ACCOUNT_SIDE_RETRY_REASON_CODE,
+                    decision.policy_sha256)
         if action == 'COMMITTED_RESULT_CARRY':
             # #2281 row 14 (basis #1148): the carry limit comes from the
             # committed_result_carries_max policy key (repair_policy); a policy
@@ -1186,7 +1226,12 @@ def authorize_task_store_change(current, changes, expected=None, d6_unchanged=No
                            old_developer.get('dispatch_boundary') == 'PREPARED' and
                            old_developer.get('execution') is None) or
                           (old_developer.get('state') == 'DEVELOPER_OUTCOME_UNKNOWN' and
-                           old_developer.get('dispatch_boundary') == 'STOPPED')) and
+                           old_developer.get('dispatch_boundary') == 'STOPPED') or
+                          (old_developer.get('state') in (
+                              'BLOCKED', 'DEVELOPER_UNAVAILABLE', 'DEVELOPER_OUTPUT_REJECTED') and
+                           (old_developer.get('execution') is None or
+                            (type(old_developer.get('execution')) is dict and
+                             old_developer['execution'].get('status') != 'RUNNING')))) and
                          new_developer.get('state') == 'DEVELOPER_PENDING')
             if not (bound and (pending or recovered)):
                 decision = PolicyDecision(worker_key, False,

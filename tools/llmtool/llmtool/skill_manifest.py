@@ -37,7 +37,10 @@ MAX_SKILL_FILE_SIZE = 1024 * 1024
 # WP-F design 3.7: the whole Developer rule prefix (common core + card) stays
 # within 14 KiB so at least 50 KiB of a 64 KiB prompt is left for the Task.
 MAX_DEVELOPER_PREFIX_SIZE = 14 * 1024
-GIT_READ_TIMEOUT_SECONDS = 10
+# A rule-card Git read has no wall-clock limit by default: on a loaded machine
+# a slow local read only makes it slow, and never fails as a different cause
+# (Owner decision 2026-12-06, PR #3706). A numeric value still limits each read.
+GIT_READ_TIMEOUT_SECONDS = None
 
 COMMON_CORE_CARD_PATH = '.claude/skills/role-cards/common-core.md'
 DEVELOPER_CARD_PATH = '.claude/skills/role-cards/developer.md'
@@ -125,7 +128,11 @@ def resolve(role, gate):
 
 
 def _run_git(git_runner, repo_root, args):
-    """Run one bounded Git read, suppressing stderr from safe errors."""
+    """Run one Git read, suppressing stderr from safe errors.
+
+    The read is limited only when GIT_READ_TIMEOUT_SECONDS is numeric; any
+    runner failure, a timeout included, returns None as before.
+    """
     try:
         # Environment variables such as GIT_DIR and GIT_WORK_TREE can redirect
         # this read away from repo_root. Do not inherit any Git-specific state.

@@ -553,15 +553,21 @@ class AttemptBackendNameTests(unittest.TestCase):
         self.assertEqual(name({'backend': 'ec2', 'code': 'HOSTED_PENDING'}), 'ec2')
         self.assertEqual(name({'backend': 'local'}), 'ec2')
 
-    def test_ec2_busy_stop_names_ec2(self):
+    def test_ec2_busy_outcome_reruns_on_ec2_without_a_stop(self):
+        # #3657: the busy stop is removed; a file still carrying the former
+        # busy-limit key runs the EC2 test again with no switch instruction.
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _write_config(tmp, 'ec2', ec2_busy_limit=1)
             store = _FakeStore(_base_record(remote_test_outcomes=[_outcome('REMOTE_BUSY')]))
-            res = _run_advance(store, config_path=cfg)
-            self.assertEqual(res['step'], 'STOPPED')
-            self.assertEqual(res['codes'], [task_advance.REMOTE_TEST_BUSY_LIMIT])
-            self.assertEqual(res['result']['backend'], 'ec2')
-            self.assertIn('github-hosted', res['result']['instruction'])
+            calls = []
+            res = _run_advance(store, config_path=cfg, remote_test=_recording_run(
+                calls, reply={'result': 'PASS', 'code': 0}))
+            self.assertEqual(calls, [False])
+            self.assertEqual(res['step'], 'RUN_REMOTE_TEST')
+            self.assertNotIn('REMOTE_TEST_BUSY_LIMIT', res['codes'])
+            self.assertNotIn('instruction', res['result'])
+            self.assertEqual(selfdev_test_backend.attempt_backend(_outcome('REMOTE_BUSY')),
+                             'ec2')
 
     def test_default_ec2_run_and_wait_results_keep_their_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
