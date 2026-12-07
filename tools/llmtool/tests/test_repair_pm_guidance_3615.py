@@ -993,7 +993,11 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             with self.subTest(kind=name):
                 store = self._new_store(target_rec, *extra_records)
                 dispatched = []
-                with patch.object(task_store, 'TaskStore', lambda *_a, **_k: store):
+                real_head_writer_families = task_completion._head_writer_families
+                with patch.object(
+                    task_completion, '_head_writer_families',
+                    lambda t, s=None: real_head_writer_families(t, store if s is None else s),
+                ):
                     review_repair.repair_review(
                         store=store,
                         task_id=target_rec['task_id'],
