@@ -58,9 +58,9 @@ Reason codes (fixed order, first to last)
 14. ``'branch-malformed'`` -- ``branch`` is not a valid Git branch name,
     checked component by component the way Git does: it contains ``..``
     or ``@{``, or one of its ``/``-separated components is empty, is
-    ``.`` or ``..``, begins with ``.``, ends with ``.lock`` (so
-    ``feature.lock/child`` is refused even though the whole name does not
-    end in ``.lock``), or contains a character outside
+    ``.`` or ``..``, begins with ``.``, ends with ``.`` or ends with
+    ``.lock`` (so ``feature.lock/child`` is refused even though the whole
+    name does not end in ``.lock``), or contains a character outside
     ``[A-Za-z0-9._-]`` (whitespace included). A ``/`` is allowed; Git
     branch namespaces use it.
 
@@ -132,12 +132,14 @@ def _is_malformed_branch(value):
     Checked component by component the way ``git check-ref-format`` does
     for branch names: no ``..`` or ``@{`` anywhere; each ``/``-separated
     component non-empty, not ``.`` or ``..``, not beginning with ``.``,
-    not ending with ``.lock`` (so ``feature.lock/child`` is refused
-    although the whole name does not end in ``.lock``), and every
-    character inside the component from [A-Za-z0-9._-] (which also
-    rejects whitespace, ``~``, ``^``, ``:``, ``?``, ``*``, ``[``,
-    backslash and control characters). Only plain ``str`` values are
-    validated; anything else is malformed by definition.
+    not ending with ``.`` (Git refuses a ref whose component ends in a
+    dot, e.g. ``a.b.``), not ending with ``.lock`` (so
+    ``feature.lock/child`` is refused although the whole name does not
+    end in ``.lock``), and every character inside the component from
+    [A-Za-z0-9._-] (which also rejects whitespace, ``~``, ``^``, ``:``,
+    ``?``, ``*``, ``[``, backslash and control characters). Only plain
+    ``str`` values are validated; anything else is malformed by
+    definition.
     """
     if not _plain_string(value):
         return True
@@ -147,7 +149,8 @@ def _is_malformed_branch(value):
     for component in value.split('/'):
         if not component or component in ('.', '..'):
             return True
-        if component.startswith('.') or component.endswith('.lock'):
+        if (component.startswith('.') or component.endswith('.')
+                or component.endswith('.lock')):
             return True
         if not set(component) <= _SEGMENT_CHARS:
             return True
