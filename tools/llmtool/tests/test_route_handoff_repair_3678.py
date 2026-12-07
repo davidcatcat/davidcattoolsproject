@@ -54,13 +54,13 @@ class StubReg:
     source_sha: str = SOURCE_SHA
 
 
+@dataclass(frozen=True)
 class StubSnapshot:
-    def __init__(self, head=SOURCE_SHA, clean=True):
-        self.root = ROOT_DIR
-        self.common_dir = COMMON_DIR
-        self.branch = BRANCH
-        self.head = head
-        self.clean = clean
+    head: str = SOURCE_SHA
+    clean: bool = True
+    root: str = ROOT_DIR
+    common_dir: str = COMMON_DIR
+    branch: str = BRANCH
 
 
 class MemoryStore:
