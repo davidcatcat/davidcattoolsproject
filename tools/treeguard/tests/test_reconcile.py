@@ -45,7 +45,10 @@ class ReconcileTests(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
 
     def reasons(self, report):
-        return [finding.reason for finding in report.findings]
+        out = []
+        for finding in report.findings:
+            out.extend(finding.reasons)
+        return out
 
     def items(self, report):
         return [finding.item for finding in report.findings]
@@ -87,10 +90,12 @@ class ReconcileTests(unittest.TestCase):
         entry = _entry(branch='feature', head='b' * 40)
         report = reconcile([_record()], [entry])
         self.assertEqual(self.reasons(report), [BRANCH_MISMATCH, HEAD_MISMATCH])
-        branch, head = report.findings
-        self.assertIn(('recorded', 'main'), branch.details)
-        self.assertIn(('observed', 'feature'), branch.details)
-        self.assertIn(('observed', 'b' * 40), head.details)
+        self.assertEqual(len(report.findings), 1)
+        finding = report.findings[0]
+        self.assertEqual(finding.reasons, (BRANCH_MISMATCH, HEAD_MISMATCH))
+        self.assertIn(('recorded', 'main'), finding.details)
+        self.assertIn(('observed', 'feature'), finding.details)
+        self.assertIn(('observed', 'b' * 40), finding.details)
 
     def test_all_reasons_for_one_record_returned_together(self):
         # Unlocked + wrong branch + wrong head on one record: all three
@@ -103,8 +108,8 @@ class ReconcileTests(unittest.TestCase):
 
     def test_every_reason_code_can_occur_in_the_documented_order(self):
         records = [
-            _record(),                                        # -> unlocked, branch, head
-            {'branch': 'main'},                               # -> invalid (missing path)
+            _record(),                                # -> one finding: unlocked, branch, head
+            {'branch': 'main'},                       # -> invalid (missing path)
             {'path': '/tmp/wt-b', 'branch': 7, 'head': None},  # -> invalid (wrong types)
             {'path': '/tmp/wt-g', 'branch': 'main', 'head': 'd' * 40},  # -> gone
         ]
@@ -115,6 +120,13 @@ class ReconcileTests(unittest.TestCase):
         ]
         report = reconcile(records, entries)
         self.assertFalse(report.consistent)
+        self.assertEqual(len(report.findings), 6)
+        # The first record needs three reasons: they arrive together in one
+        # finding, in the documented order, never only the first.
+        self.assertEqual(
+            report.findings[0].reasons,
+            (UNLOCKED, BRANCH_MISMATCH, HEAD_MISMATCH),
+        )
         self.assertEqual(
             self.reasons(report),
             [UNLOCKED, BRANCH_MISMATCH, HEAD_MISMATCH,
@@ -127,7 +139,7 @@ class ReconcileTests(unittest.TestCase):
              HEAD_MISMATCH: 1, MALFORMED_ENTRY: 1, UNRECORDED_WORKTREE: 1},
         )
         self.assertEqual(self.items(report), [
-            '/tmp/wt-a', '/tmp/wt-a', '/tmp/wt-a',
+            '/tmp/wt-a',
             '<record 1>', '<record 2>', '/tmp/wt-g',
             '<entry 1>', '/tmp/wt-u',
         ])
@@ -162,6 +174,19 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(self.reasons(report), [INVALID_RECORD])
         self.assertEqual(self.items(report), ['<record 0>'])
         self.assertIn(('type', 'list'), report.findings[0].details)
+
+    def test_invalid_record_with_usable_path_is_not_falsely_unrecorded(self):
+        # A record that names a usable path but has an invalid field still
+        # "records" that path: the matching observed worktree must not be
+        # reported as unrecorded; the record's own finding covers it.
+        for record in (
+            {'path': '/tmp/wt-a', 'branch': 7, 'head': 'a' * 40},
+            {'path': '/tmp/wt-a'},
+        ):
+            with self.subTest(record=record):
+                report = reconcile([record], [_entry()])
+                self.assertEqual(self.reasons(report), [INVALID_RECORD])
+                self.assertEqual(self.items(report), ['<record 0>'])
 
     def test_entry_locked_wrong_type_is_malformed_not_exception(self):
         # bool(0) is a real bool; the int 0 is not and must be rejected.

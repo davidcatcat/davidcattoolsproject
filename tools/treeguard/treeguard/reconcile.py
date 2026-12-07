@@ -18,8 +18,8 @@ skipped silently.
 The reason codes are stable, upper-case strings defined below, documented in
 their fixed order (``REASON_ORDER``).  Findings appear in the report in
 input order: registry records in the order given, then observed entries in
-the order given; a record or entry that needs several reasons lists all of
-them, one finding each, in ``REASON_ORDER``.  A record that matches its
+the order given; a record or entry that needs several reasons is one finding
+carrying all of them, never only the first and never split across findings.  A record that matches its
 listed, locked worktree on path, branch and head produces no finding, and a
 report with no findings says the registry is consistent.
 """
@@ -62,17 +62,20 @@ _ENTRY_REQUIRED = _RECORD_REQUIRED + (('locked', bool),)
 
 @dataclass(frozen=True)
 class Finding:
-    """One reason an item needs attention.
+    """One item that needs attention, carrying all its reasons.
 
     ``item`` is the worktree path for well-formed items; for invalid
     records and malformed entries it is a positional label, since the path
-    itself may be unusable.  ``details`` is an optional tuple of
-    human-readable ``(key, value)`` pairs.  A finding names a problem only;
-    it never proposes a change.
+    itself may be unusable.  ``reasons`` holds every reason that applies to
+    the item, in ``REASON_ORDER``; an item with several reasons is one
+    finding with all of them, never only the first and never split across
+    findings.  ``details`` is a tuple of human-readable ``(key, value)``
+    pairs, one per reason.  A finding names problems only; it never
+    proposes a change.
     """
 
     item: str
-    reason: str
+    reasons: Tuple[str, ...]
     details: Tuple[Tuple[str, str], ...] = ()
 
 
@@ -90,11 +93,12 @@ class ReconcileReport:
 
     @property
     def reason_counts(self) -> Dict[str, int]:
-        """How many findings each (known) reason code accounts for."""
+        """How many times each (known) reason code occurs in the report."""
         counts: Dict[str, int] = {reason: 0 for reason in REASON_ORDER}
         for finding in self.findings:
-            if finding.reason in counts:
-                counts[finding.reason] += 1
+            for reason in finding.reasons:
+                if reason in counts:
+                    counts[reason] += 1
         return counts
 
     def to_lines(self) -> Tuple[str, ...]:
@@ -106,8 +110,12 @@ class ReconcileReport:
         if self.consistent:
             return ('registry consistent: no findings',)
         return tuple(
-            '- %s: %s (%s)' % (f.item, f.reason, '; '.join('%s=%s' % kv for kv in f.details))
-            for f in self.findings
+            '- %s: %s (%s)' % (
+                finding.item,
+                ' + '.join(finding.reasons),
+                '; '.join('%s=%s' % kv for kv in finding.details),
+            )
+            for finding in self.findings
         )
 
 
@@ -154,19 +162,26 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
 
     findings: list = []
 
-    # Pass one: per record, every reason that applies, in input order.  A
-    # well-formed entry is the only one a record can be compared against;
-    # if a malformed entry is the only entry for the record's path, the
-    # record cannot be compared at all (the entry's own finding covers it),
-    # so it is neither silently gone nor compared.
+    # Pass one: one finding per record that needs attention, carrying every
+    # reason that applies to it.  A well-formed entry is the only one a
+    # record can be compared against; if a malformed entry is the only
+    # entry for the record's path, the record cannot be compared at all
+    # (the entry's own finding covers it), so it is neither silently gone
+    # nor compared.  A usable path is always preserved as recorded, even
+    # on an invalid record, so a matching observed worktree is never
+    # falsely called unrecorded.
     recorded_paths = set()
     for index, record in enumerate(records):
         if isinstance(record, Mapping):
-            details = _bad_fields(record, _RECORD_REQUIRED)
+            problems = _bad_fields(record, _RECORD_REQUIRED)
         else:
-            details = (('type', type(record).__name__),)
-        if details:
-            findings.append(Finding(_item_label(index, 'record'), INVALID_RECORD, details))
+            problems = (('type', type(record).__name__),)
+        if problems:
+            path = record.get('path') if isinstance(record, Mapping) else None
+            if isinstance(path, str) and path.strip():
+                recorded_paths.add(path)
+            findings.append(
+                Finding(_item_label(index, 'record'), (INVALID_RECORD,), problems))
             continue
         recorded_paths.add(record['path'])
         observed = None
@@ -182,19 +197,25 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
             )
             if not path_anywhere:
                 findings.append(
-                    Finding(record['path'], GONE, (('observed', 'path absent from the worktree list'),)))
+                    Finding(record['path'], (GONE,),
+                            (('observed', 'path absent from the worktree list'),)))
             continue
+        reasons: list = []
+        details: list = []
         if observed['locked'] is not True:
-            findings.append(
-                Finding(record['path'], UNLOCKED, (('locked', observed['locked']),)))
+            reasons.append(UNLOCKED)
+            details.append(('locked', str(observed['locked'])))
         if observed['branch'] != record['branch']:
-            findings.append(
-                Finding(record['path'], BRANCH_MISMATCH,
-                        (('recorded', record['branch']), ('observed', observed['branch']))))
+            reasons.append(BRANCH_MISMATCH)
+            details.append(('recorded', record['branch']))
+            details.append(('observed', observed['branch']))
         if observed['head'] != record['head']:
+            reasons.append(HEAD_MISMATCH)
+            details.append(('recorded', record['head']))
+            details.append(('observed', observed['head']))
+        if reasons:
             findings.append(
-                Finding(record['path'], HEAD_MISMATCH,
-                        (('recorded', record['head']), ('observed', observed['head']))))
+                Finding(record['path'], tuple(reasons), tuple(details)))
 
     # Pass two: one finding per malformed entry, then one per well-formed
     # observed worktree no record names, both in input order.
@@ -204,10 +225,11 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
         else:
             details = (('type', type(entry).__name__),)
         if details:
-            findings.append(Finding(_item_label(index, 'entry'), MALFORMED_ENTRY, details))
+            findings.append(
+                Finding(_item_label(index, 'entry'), (MALFORMED_ENTRY,), details))
         elif entry['path'] not in recorded_paths:
             findings.append(
-                Finding(entry['path'], UNRECORDED_WORKTREE,
+                Finding(entry['path'], (UNRECORDED_WORKTREE,),
                         (('observed', 'no registry record names this path'),)))
 
     return ReconcileReport(findings=tuple(findings), consistent=not findings)
