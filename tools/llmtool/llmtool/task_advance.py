@@ -158,6 +158,66 @@ _PUSH_STDERR_PATTERNS = (
 )
 _PUSH_STDERR_MAX = 65536
 
+# #3318 follow-up: for REMOTE_REJECTED only, one more word from this closed list
+# names which kind of reason the remote stated. Checked in this order; the first
+# group with a match wins (push protection before rules, because GitHub reports a
+# push-protection block as a repository rule violation; rules before hooks,
+# because a protected branch is reported as "protected branch hook declined";
+# a stated internal error before hooks, because the remote can add the generic
+# "pre-receive hook declined" suffix to an internal error). A stated reason
+# that fits none is OTHER_REASON. Only the word leaves _publish_push_reason.
+_PUSH_REASONS = ('LOCK_OR_UPDATE', 'RULE_OR_PROTECTED_BRANCH', 'PUSH_PROTECTION',
+                 'HOOK_DECLINED', 'REMOTE_INTERNAL_ERROR', 'OTHER_REASON')
+_PUSH_REASON_PATTERNS = (
+    ('PUSH_PROTECTION', ('push protection', 'push cannot contain secrets',
+                         'secret scanning')),
+    ('RULE_OR_PROTECTED_BRANCH', ('protected branch', 'repository rule',
+                                  'rule violation', 'branch protection',
+                                  'gh006', 'gh013')),
+    ('LOCK_OR_UPDATE', ('cannot lock ref', 'unable to lock', 'failed to lock',
+                        'failed to update ref', 'unable to update ref',
+                        'failed to update', 'incorrect old value',
+                        'reference already exists')),
+    ('REMOTE_INTERNAL_ERROR', ('internal server error', 'internal error',
+                               'unpacker error', 'unpack failed',
+                               'fatal error in commit_refs')),
+    ('HOOK_DECLINED', ('hook declined', 'pre-receive', 'update hook')),
+)
+# A passing condition on the remote: the same push can succeed when run again.
+# Every other reason keeps the REMOTE_REJECTED hint in _PUSH_CAUSE_HINTS.
+_PUSH_REASON_HINTS = {
+    'LOCK_OR_UPDATE': (
+        'the remote refused for a passing condition: it could not lock or update '
+        'the branch reference, for example while another push held it. Run llmtool '
+        'task advance again.'),
+    'REMOTE_INTERNAL_ERROR': (
+        'the remote refused for a passing condition: it reported an internal '
+        'error. Run llmtool task advance again.'),
+}
+
+
+def _publish_push_text(result):
+    """Return the bounded lower-case push stderr, or None; never stored."""
+    raw = getattr(result, 'stderr', None)
+    if type(raw) is bytes:
+        text = raw[:_PUSH_STDERR_MAX].decode('utf-8', errors='replace')
+    elif type(raw) is str:
+        text = raw[:_PUSH_STDERR_MAX]
+    else:
+        return None
+    return text.lower()
+
+
+def _publish_push_reason(result):
+    """Return one fixed reason word for a REMOTE_REJECTED push; never any text."""
+    text = _publish_push_text(result)
+    if text is None:
+        return 'OTHER_REASON'
+    for reason, needles in _PUSH_REASON_PATTERNS:
+        if any(needle in text for needle in needles):
+            return reason
+    return 'OTHER_REASON'
+
 
 def _publish_push_cause(result=None, exc=None):
     """Return one fixed cause word for a failed push; never any stderr text.
@@ -170,31 +230,40 @@ def _publish_push_cause(result=None, exc=None):
         if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
             return 'NETWORK_OR_TIMEOUT'
         return 'RUNNER_EXCEPTION'
-    raw = getattr(result, 'stderr', None)
-    if type(raw) is bytes:
-        text = raw[:_PUSH_STDERR_MAX].decode('utf-8', errors='replace')
-    elif type(raw) is str:
-        text = raw[:_PUSH_STDERR_MAX]
-    else:
+    text = _publish_push_text(result)
+    if text is None:
         return 'OTHER'
-    text = text.lower()
     for cause, needles in _PUSH_STDERR_PATTERNS:
         if any(needle in text for needle in needles):
             return cause
     return 'OTHER'
 
 
-def _publish_push_refusal(code, cause):
+def _publish_push_refusal(code, cause, reason=None):
+    """Build the push refusal; only REMOTE_REJECTED carries a reason word.
+
+    A reason given for another cause is dropped; a reason not in the closed list
+    becomes OTHER_REASON, so only listed words ever reach the refusal.
+    """
+    if cause != 'REMOTE_REJECTED' or reason is None:
+        return _PublishRefusal(
+            code,
+            message=f'{code}: cause {cause}. Next step: {_PUSH_CAUSE_HINTS[cause]}',
+            details={'push_cause': cause})
+    if reason not in _PUSH_REASONS:
+        reason = 'OTHER_REASON'
+    hint = _PUSH_REASON_HINTS.get(reason, _PUSH_CAUSE_HINTS[cause])
     return _PublishRefusal(
         code,
-        message=f'{code}: cause {cause}. Next step: {_PUSH_CAUSE_HINTS[cause]}',
-        details={'push_cause': cause})
+        message=f'{code}: cause {cause}, reason {reason}. Next step: {hint}',
+        details={'push_cause': cause, 'push_reason': reason})
 
 
 def _publish_command(runner, root, args, *, code='PUBLISH_COMMAND_FAILED', cause=False):
     """Run one publish command; a refusal carries its code only.
 
-    cause=True (#3318) also adds the fixed cause word and its next-step hint.
+    cause=True (#3318) also adds the fixed cause word and its next-step hint;
+    for REMOTE_REJECTED it adds one fixed reason word as well.
     """
     try:
         result = runner(root, args)
@@ -204,7 +273,9 @@ def _publish_command(runner, root, args, *, code='PUBLISH_COMMAND_FAILED', cause
         raise _PublishRefusal(code) from None
     if getattr(result, 'returncode', 1) != 0:
         if cause:
-            raise _publish_push_refusal(code, _publish_push_cause(result=result))
+            word = _publish_push_cause(result=result)
+            reason = _publish_push_reason(result) if word == 'REMOTE_REJECTED' else None
+            raise _publish_push_refusal(code, word, reason)
         raise _PublishRefusal(code)
     return _publish_output(result)
 
