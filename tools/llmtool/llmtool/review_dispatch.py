@@ -480,7 +480,12 @@ def _preflight(store, task_id, executor_task, pr_number, version, *, task=None,
         _refuse('CLAUDE_TASK_ABANDONED')
     # Reviewer family/dispatch refusals precede binding, D6, and PR checks;
     # dispatch-policy details are intentionally normalized to REVIEWER_NOT_ALLOWED.
-    reviewer_key = _select_reviewer(task, reviewer, store=store)
+    if kind == 'security':
+        if reviewer is not None and reviewer != 'codex-reviewer':
+            _refuse('REVIEWER_INVALID')
+        reviewer_key = _select_reviewer(task, 'codex-reviewer', store=store)
+    else:
+        reviewer_key = _select_reviewer(task, reviewer, store=store)
     binding = task.get('task_binding')
     try:
         task_completion.validate_task_binding(
@@ -685,7 +690,8 @@ def _codex_stream_without_skipped_events(raw):
     return ('\n'.join(kept) + ('\n' if kept else '')).encode('utf-8')
 
 
-def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, version=1):
+def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, version=1,
+                              kind='formal'):
     """Accept one exact, binding-complete Codex review object from JSONL."""
     if type(raw) is not bytes or len(raw) > _CODEX_REVIEW_STREAM_CEILING:
         _refuse('REVIEW_NOT_POSTED', reason='OUTPUT_UNREADABLE')
@@ -754,22 +760,31 @@ def _parse_codex_review_inner(raw, *, task_id, run_id, contract_digest, head, ve
     status = verdict['verdict']
     displayed_status = 'PASS' if status == 'PASS' else 'FAIL'
     marker_status = 'PASS' if status == 'PASS' else 'FIX'
-    expected_marker = (f'<!-- activity: type=review_verdict actor=Codex target=PM '
-                       f'status={marker_status} -->')
+    if kind == 'security':
+        expected_marker = (f'<!-- activity: type=security_review_verdict actor=Codex target=PM '
+                           f'status={marker_status} -->')
+        binding_line = (f'LLMTOOL-SECURITY-REVIEW-BINDING v1 task={task_id} run={run_id} '
+                        f'contract={contract_digest} head={head}')
+    else:
+        expected_marker = (f'<!-- activity: type=review_verdict actor=Codex target=PM '
+                           f'status={marker_status} -->')
+        binding_line = (f'LLMTOOL-REVIEW-BINDING v1 task={task_id} run={run_id} '
+                        f'contract={contract_digest} head={head}')
     expected_status = (f'Verdict: {displayed_status} | Version: v{version} | HEAD: {head}')
-    binding_line = (f'LLMTOOL-REVIEW-BINDING v1 task={task_id} run={run_id} '
-                    f'contract={contract_digest} head={head}')
     if len(lines) < 3 or lines[0] != expected_marker or lines[1] != expected_status:
         _refuse('REVIEW_NOT_POSTED', reason='REVIEW_HEADER_MISMATCH')
     if binding_line not in lines:
         _refuse('REVIEW_NOT_POSTED', reason='REVIEW_BINDING_LINE_MISSING',
                 binding_diagnostic=_binding_diagnostic(
                     verdict['review'], task_id=task_id, run_id=run_id,
-                    contract_digest=contract_digest, head=head, reply=final))
+                    contract_digest=contract_digest, head=head, reply=final,
+                    kind=kind))
     # Use the persisted-result classifier as the authority for the body shape.
     # This keeps direct Codex results and later comment classification in parity.
     from . import review_result
-    classified = review_result._comment_verdict(
+    classifier = (review_result._security_verdict if kind == 'security'
+                  else review_result._comment_verdict)
+    classified = classifier(
         {'id': 0, 'body': verdict['review'],
          'created_at': '2000-01-01T00:00:00Z',
          'updated_at': '2000-01-01T00:00:00Z'},
@@ -967,6 +982,7 @@ def _reply_diagnostic_for_raw(raw):
 
 # #3188: the only words a binding diagnosis may hold, in a fixed order.
 _BINDING_PREFIX = 'LLMTOOL-REVIEW-BINDING v1 '
+_SECURITY_BINDING_PREFIX = 'LLMTOOL-SECURITY-REVIEW-BINDING v1 '
 _BINDING_DIAGNOSTIC_FIELDS = ('task', 'run', 'contract', 'head')
 # #3227: the envelope facts are booleans and counts, and the walk over a parsed
 # JSON value is bounded so a deep or huge reply can never raise or run long.
@@ -977,7 +993,7 @@ _BINDING_ENVELOPE_KEYS = (
     'reply_envelope_well_formed_lines')
 
 
-def _reply_envelope_facts(reply):
+def _reply_envelope_facts(reply, *, kind='formal'):
     """#3227: fixed facts about a full reply that is one JSON object or array.
 
     Only whether the reply is one JSON object or array and, if so, how many
@@ -1002,6 +1018,8 @@ def _reply_envelope_facts(reply):
     if type(parsed) not in (dict, list):
         return facts
     from . import review_result
+    prefix = _SECURITY_BINDING_PREFIX if kind == 'security' else _BINDING_PREFIX
+    pattern = review_result._SECURITY_BINDING if kind == 'security' else review_result._CODEX_BINDING
     prefix_lines = 0
     well_formed = 0
     nodes = 0
@@ -1013,10 +1031,10 @@ def _reply_envelope_facts(reply):
             return facts
         if type(value) is str:
             for line in value.splitlines():
-                if not line.startswith(_BINDING_PREFIX):
+                if not line.startswith(prefix):
                     continue
                 prefix_lines += 1
-                if review_result._CODEX_BINDING.fullmatch(line) is not None:
+                if pattern.fullmatch(line) is not None:
                     well_formed += 1
         elif type(value) is dict:
             stack.extend((item, depth + 1) for item in value.values())
@@ -1029,27 +1047,29 @@ def _reply_envelope_facts(reply):
 
 
 def _binding_diagnostic(review, *, task_id, run_id, contract_digest, head,
-                        reply=None):
+                        reply=None, kind='formal'):
     """#3188: content-free diagnosis of a missing review binding line.
 
-    It uses the binding rule of review_result (``_CODEX_BINDING``). It keeps
-    only whether a line starts with the binding prefix, line counts, and which
+    It uses the binding rule of review_result (``_CODEX_BINDING`` or ``_SECURITY_BINDING``).
+    It keeps only whether a line starts with the binding prefix, line counts, and which
     of task, run, contract and head differ in the closest well-formed line.
     #3227 adds whether the full reply is one JSON object or array and what its
     strings hold. It never keeps reply text or any binding value.
     """
     from . import review_result
+    prefix = _SECURITY_BINDING_PREFIX if kind == 'security' else _BINDING_PREFIX
+    pattern = review_result._SECURITY_BINDING if kind == 'security' else review_result._CODEX_BINDING
     prefix_lines = 0
     well_formed = 0
     differs = None
     for line in review.splitlines():
         # The binding rule matches the unstripped line, so a line with leading
         # whitespace does not start with the prefix and is not counted.
-        if not line.startswith(_BINDING_PREFIX):
+        if not line.startswith(prefix):
             continue
         prefix_lines += 1
         # Trailing whitespace keeps the prefix but makes the line not well formed.
-        match = review_result._CODEX_BINDING.fullmatch(line)
+        match = pattern.fullmatch(line)
         if match is None:
             continue
         well_formed += 1
@@ -1066,7 +1086,7 @@ def _binding_diagnostic(review, *, task_id, run_id, contract_digest, head,
     }
     # The callers pass the full reply; when they do not, the review text itself
     # is the only reply available and is inspected the same way.
-    diagnostic.update(_reply_envelope_facts(review if reply is None else reply))
+    diagnostic.update(_reply_envelope_facts(review if reply is None else reply, kind=kind))
     return diagnostic
 
 
@@ -1186,12 +1206,13 @@ def _codex_stream_diagnostic(raw):
     return None
 
 
-def _parse_codex_review(raw, *, task_id, run_id, contract_digest, head, version=1):
+def _parse_codex_review(raw, *, task_id, run_id, contract_digest, head, version=1,
+                        kind='formal'):
     """Parse a bound review; refusals carry a shape and a content-free diagnostic."""
     try:
         return _parse_codex_review_inner(
             raw, task_id=task_id, run_id=run_id,
-            contract_digest=contract_digest, head=head, version=version)
+            contract_digest=contract_digest, head=head, version=version, kind=kind)
     except LLMToolError as exc:
         if getattr(exc, 'review_dispatch_code', None) != 'REVIEW_NOT_POSTED':
             raise
@@ -1558,7 +1579,7 @@ def _codex_stream_usage(raw):
 def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
                     model=None, effort=_CODEX_REVIEW_EFFORT,
                     config_dir=None, parser=_parse_codex_review,
-                    usage_out=None, session_out=None):
+                    usage_out=None, session_out=None, kind='formal'):
     model = _review_model('codex-reviewer', model)
     try:
         timeout = developer_routes.role_timeout('codex-reviewer')
@@ -1611,10 +1632,13 @@ def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
     if type(binding) is not dict:
         _refuse('REVIEW_PROMPT_BINDING_MISSING')
     _record_codex_quota(result.stdout)
+    parser_kwargs = {}
+    if parser is _parse_codex_review or kind != 'formal':
+        parser_kwargs['kind'] = kind
     return parser(
         result.stdout, task_id=task.get('task_id'), run_id=task.get('run_id'),
         contract_digest=binding.get('contract_digest'),
-        head=head, version=version)
+        head=head, version=version, **parser_kwargs)
 
 
 def _agy_review_argv(executable, *, prompt, model, effort, log_path):
@@ -2942,7 +2966,7 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
     ``REVIEW_KIND_UNSUPPORTED`` before the store is read, before any preflight,
     claim, Reviewer D6 or session. The kind-aware readers below stay in place.
     """
-    if type(kind) is not str or kind != 'formal':
+    if type(kind) is not str or kind not in ('formal', 'security'):
         _refuse('REVIEW_KIND_UNSUPPORTED')
     clock = post_clock or time.time
     task = store.get(task_id)
@@ -3153,7 +3177,7 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                     reviewer_root=reviewer.root, prompt=prompt,
                     task=task, head=head, version=version,
                     model=codex_model, effort=codex_effort,
-                    config_dir=config_dir, usage_out=codex_usage)
+                    config_dir=config_dir, usage_out=codex_usage, kind=kind)
             else:
                 codex_result = codex_runner(
                     reviewer_root=reviewer.root, prompt=prompt,

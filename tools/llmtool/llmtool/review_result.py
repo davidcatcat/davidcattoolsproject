@@ -17,6 +17,12 @@ _VERDICT_VERSION_HEAD = re.compile(
 _CODEX_BINDING = re.compile(
     r'LLMTOOL-REVIEW-BINDING v1 task=([0-9a-f]{32}) run=([0-9a-f]{32}) '
     r'contract=([0-9a-f]{64}) head=([0-9a-f]{40})\Z')
+_SECURITY_VERDICT_MARKER = re.compile(
+    r'<!-- activity: type=security_review_verdict actor=Codex target=PM '
+    r'status=(PASS|FIX|FAIL) -->\Z')
+_SECURITY_BINDING = re.compile(
+    r'LLMTOOL-SECURITY-REVIEW-BINDING v1 task=([0-9a-f]{32}) run=([0-9a-f]{32}) '
+    r'contract=([0-9a-f]{64}) head=([0-9a-f]{40})\Z')
 _PRIORITY_FINDING = re.compile(r'^(?:\*\*)?\[P[0-3]\]')
 
 
@@ -63,6 +69,86 @@ def _codex_formal_pass(lines, *, head, version, task_id, run_id, contract_digest
         (f'LLMTOOL-REVIEW-BINDING v1 task={task_id} run={run_id} '
          f'contract={contract_digest} head={head}') in lines[2:]
     )
+
+
+def _codex_security_pass(lines, *, head, version, task_id, run_id, contract_digest):
+    """Match a structured security Reviewer PASS header and its exact accept and binding lines."""
+    if len(lines) < 4:
+        return False
+    return (
+        lines[0] == ('<!-- activity: type=security_review_verdict actor=Codex '
+                     'target=PM status=PASS -->') and
+        lines[1] == f'Verdict: PASS | Version: v{version} | HEAD: {head}' and
+        'SECURITY ACCEPT' in lines[2:] and
+        (f'LLMTOOL-SECURITY-REVIEW-BINDING v1 task={task_id} run={run_id} '
+         f'contract={contract_digest} head={head}') in lines[2:]
+    )
+
+
+def _security_verdict(comment, *, head, version, task):
+    """Classify a bound Codex security review verdict against head, version, and task."""
+    body = comment.get('body')
+    if type(body) is not str or len(body.encode('utf-8', 'replace')) > 65536:
+        return None
+    lines = [line for line in body.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    marker = _SECURITY_VERDICT_MARKER.fullmatch(lines[0])
+    if marker is None:
+        return None
+    writer_families = task_completion._head_writer_families(task)
+    if writer_families is None or 'codex' in writer_families:
+        return None
+    binding = next((match for line in lines[1:]
+                    if (match := _SECURITY_BINDING.fullmatch(line)) is not None), None)
+    task_binding = task.get('task_binding')
+    structured_bound = (
+        binding is not None and type(task_binding) is dict and
+        binding.group(1) == task.get('task_id') and
+        binding.group(2) == task.get('run_id') and
+        binding.group(3) == task_binding.get('contract_digest') and
+        binding.group(4) == head)
+    if not structured_bound:
+        return None
+    status_line = _VERDICT_VERSION_HEAD.fullmatch(lines[1])
+    if status_line is None:
+        return None
+    status, raw_version, raw_head = status_line.groups()
+    if raw_head != head or int(raw_version) != version:
+        return None
+    marker_word = review_classify.classify_verdict_word(
+        marker.group(1), review_classify.PLACE_MARKER_STATUS)
+    status_word = review_classify.classify_verdict_word(
+        status, review_classify.PLACE_STATUS_LINE_VERSION_HEAD)
+    if status_word == review_classify.UNKNOWN:
+        return None
+    marker_matches = (marker_word != review_classify.UNKNOWN and
+                      marker_word == status_word)
+    structured_security_pass = False
+    if marker_matches and review_classify.eligible_to_pass(status_word):
+        structured_security_pass = _codex_security_pass(
+            lines, head=head, version=version,
+            task_id=task['task_id'], run_id=task['run_id'],
+            contract_digest=task['task_binding']['contract_digest'])
+        if not structured_security_pass:
+            return None
+    comment_id = comment.get('id')
+    if type(comment_id) is not int or comment_id < 0:
+        _refuse('REVIEW_RESULT_INVALID')
+    outcome = 'REVIEW_PASS' if structured_security_pass else 'REVIEW_FAIL'
+    created_at = comment.get('created_at')
+    updated_at = comment.get('updated_at', created_at)
+    if (type(created_at) is not str or type(updated_at) is not str or
+            not created_at or not updated_at):
+        _refuse('REVIEW_RESULT_INVALID')
+    if updated_at != created_at:
+        outcome = 'REVIEW_FAIL'
+    findings = sum(1 for line in lines[2:]
+                   if line.lstrip().startswith(('-', '*')) or
+                   re.match(r'(?i)^finding\b', line.strip()) or
+                   _PRIORITY_FINDING.match(line.strip()) or
+                   _FINDING_ID.search(line))
+    return (updated_at, comment_id, outcome, findings)
 
 
 def _comment_verdict(comment, *, head, version, task):
@@ -206,10 +292,13 @@ def blocking_findings(body):
                   key=lambda fid: int(fid[1:]))
 
 
-def verdict_event_id(task_id, run_id, head, version, outcome, comment_id):
+def verdict_event_id(task_id, run_id, head, version, outcome, comment_id,
+                     kind='formal'):
     """Hash the identity of one REVIEWER completion event."""
     identity = {'task': task_id, 'run': run_id, 'head': head,
                 'version': version, 'outcome': outcome, 'comment_id': comment_id}
+    if kind == review_classify.KIND_SECURITY:
+        identity['kind'] = review_classify.KIND_SECURITY
     return hashlib.sha256(json.dumps(
         identity, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()[:32]
 
@@ -543,8 +632,13 @@ def _completed_claim_result(task, claim, *, version):
             result.get('head') != head or
             type(result.get('review_text')) is not str):
         _refuse('REVIEW_RESULT_INVALID')
+    claim_kind = review_classify.classify_item_kind(claim)
+    if claim_kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY):
+        _refuse('REVIEW_RESULT_INVALID')
     claim_stamp = claim.get('updated_at')
-    latest = _comment_verdict(
+    classifier = (_security_verdict if claim_kind == review_classify.KIND_SECURITY
+                  else _comment_verdict)
+    latest = classifier(
         {'id': 0, 'body': result['review_text'],
          'created_at': claim_stamp, 'updated_at': claim_stamp},
         head=head, version=version, task=task)
@@ -556,10 +650,8 @@ def _completed_claim_result(task, claim, *, version):
             (word == review_classify.WORD_PASS) !=
             (outcome == review_classify.WORD_PASS)):
         _refuse('REVIEW_RESULT_INVALID')
-    identity = {'task': task_id, 'run': run_id, 'head': head,
-                'version': version, 'outcome': latest[2], 'comment_id': latest[1]}
-    event_id = hashlib.sha256(json.dumps(
-        identity, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()[:32]
+    event_id = verdict_event_id(
+        task_id, run_id, head, version, latest[2], latest[1], kind=claim_kind)
     return latest, event_id
 
 
@@ -789,7 +881,8 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
     ``REVIEW_KIND_UNSUPPORTED`` before the store or GitHub is read and before
     any event is written.
     """
-    if type(kind) is not str or kind != review_classify.KIND_FORMAL:
+    if (type(kind) is not str or
+            kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY)):
         _refuse('REVIEW_KIND_UNSUPPORTED')
     if (type(version) is not int or not 1 <= version <= 9999 or
             type(pr_number) is not int or not 1 <= pr_number <= 9999999 or
@@ -821,7 +914,7 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
         if len(ruling_claims) == 1:
             _refuse('REVIEW_RESULT_CLAIM_INVALID')
         raise
-    if review_classify.classify_item_kind(claim) != review_classify.KIND_FORMAL:
+    if review_classify.classify_item_kind(claim) != kind:
         _refuse('REVIEW_RESULT_CLAIM_INVALID')
     if (task.get('schema_version') != 2 or
             type(task.get('run_id')) is not str or _HEX32.fullmatch(task['run_id']) is None or
@@ -837,7 +930,7 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
     if claim.get('state') == 'COMPLETED':
         latest, event_id = _completed_claim_result(task, claim, version=version)
         latest_body = claim['review_result']['review_text']
-    else:
+    elif kind != review_classify.KIND_SECURITY:
         get = task_completion._github_get if github_get is None else github_get
         comments = get(f'issues/{pr_number}/comments?per_page=100')
         if type(comments) is not list or len(comments) >= 100:
@@ -860,14 +953,17 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
 
     payload = {'outcome': outcome, 'head': head, 'version': version,
                'comment_id': comment_id, 'findings_count': findings_count}
+    if kind == review_classify.KIND_SECURITY:
+        payload['kind'] = kind
     payload_bytes = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
     if len(payload_bytes) > 512:
         _refuse('REVIEW_RESULT_INVALID')
     payload_sha256 = hashlib.sha256(payload_bytes).hexdigest()
     if event_id is None:
         event_id = verdict_event_id(task_id, task['run_id'], head, version,
-                                    outcome, comment_id)
-    settle = (claim.get('state') == 'UNKNOWN' and
+                                    outcome, comment_id, kind=kind)
+    settle = (kind != review_classify.KIND_SECURITY and
+              claim.get('state') == 'UNKNOWN' and
               _settle_candidate(task, claim, comments, head=head, version=version))
     if settle and not _reviewer_session_bound(claim, common_dir):
         # #1909 item 2: completion could never verify an unbound Reviewer
@@ -890,9 +986,10 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
             # can later hold that text and no other.
             text_binding['review_text_sha256'] = review_text_digest(
                 qualified['review_text'])
+    session_prefix = 'secreview-' if kind == review_classify.KIND_SECURITY else 'review-'
     result = store.record_completion_event(
         task_id, event_id=event_id, run_id=task['run_id'],
-        session_id='review-' + event_id, source='REVIEWER', source_sha=head,
+        session_id=session_prefix + event_id, source='REVIEWER', source_sha=head,
         sequence=0, payload_sha256=payload_sha256,
         review_kind=kind, **text_binding)
     if settle:

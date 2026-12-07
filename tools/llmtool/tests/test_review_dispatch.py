@@ -451,9 +451,8 @@ class ReviewDispatchTests(unittest.TestCase):
                          'REVIEW_KIND_UNSUPPORTED')
         self.assertEqual(self.store.data['review_dispatch_claim'], before)
 
-        # 3. Existing claim is legacy unkinded at version >= 91: a formal
-        # dispatch fails closed on the unknown prior kind; a security dispatch
-        # is refused on its kind before the claim is even looked at.
+        # 3. Existing claim is legacy unkinded at version >= 91: both formal and
+        # security dispatches fail closed on the unknown prior kind.
         self.store.data['review_dispatch_claim'] = [{
             'executor_task': 'executor-d6', 'pr': 42, 'head_sha': HEAD,
             'version': 91, 'state': 'CLAIMED', 'reviewer_task': 'reviewer-old',
@@ -461,7 +460,7 @@ class ReviewDispatchTests(unittest.TestCase):
             'claimed_at': '2026-10-27T00:00:00Z', 'updated_at': '2026-10-27T00:00:00Z',
         }]
         for kind, code in (('formal', 'REVIEW_DISPATCH_CLAIM_MISMATCH'),
-                           ('security', 'REVIEW_KIND_UNSUPPORTED')):
+                           ('security', 'REVIEW_DISPATCH_CLAIM_MISMATCH')):
             with self.subTest(kind=kind), \
                     patch.object(review_dispatch, '_preflight',
                                  return_value=(TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')), \
@@ -505,8 +504,7 @@ class ReviewDispatchTests(unittest.TestCase):
                          'REVIEW_DISPATCH_VERSION_USED')
         self.assertIn('use version 2.', str(caught.exception))
 
-        # A security dispatch is refused on its kind (PR 1 has no security
-        # writer); the stored claims are untouched.
+        # Re-dispatching version 91 for security on a new head: next version is 92.
         before = json.loads(json.dumps(self.store.data['review_dispatch_claim']))
         with patch.object(review_dispatch, '_preflight',
                           return_value=(TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')), \
@@ -516,12 +514,12 @@ class ReviewDispatchTests(unittest.TestCase):
                 store=self.store, task_id=TASK, executor_task='executor-d6',
                 pr_number=42, version=91, kind='security')
         self.assertEqual(caught.exception.review_dispatch_code,
-                         'REVIEW_KIND_UNSUPPORTED')
+                         'REVIEW_DISPATCH_VERSION_USED')
+        self.assertIn('use version 92.', str(caught.exception))
         self.assertEqual(self.store.data['review_dispatch_claim'], before)
 
-    def test_non_formal_dispatch_is_refused_before_any_read_preflight_claim_d6_or_session(self):
-        # #2199 PR 1 (security v91 F1, CWE-841): dispatch_review has no
-        # security writer path. Every kind but 'formal' is refused with one
+    def test_unsupported_kind_dispatch_is_refused_before_any_read_preflight_claim_d6_or_session(self):
+        # #3628: every kind except 'formal' and 'security' is refused with one
         # stable code before the store is read and before any side effect.
         self.store.data.update({
             'developer': {'provider_profile': 'claude'},
@@ -543,7 +541,7 @@ class ReviewDispatchTests(unittest.TestCase):
         def record(name):
             return lambda *args, **kwargs: calls.append(name)
 
-        for kind in ('security', 'invalid_kind', '', 'FORMAL', None, 1):
+        for kind in ('ruling', 'invalid_kind', '', 'FORMAL', None, 1):
             with self.subTest(kind=kind):
                 calls.clear()
                 with patch.object(review_dispatch, '_preflight',
@@ -579,16 +577,15 @@ class ReviewDispatchTests(unittest.TestCase):
         }
         self.store.data.update(task_data)
         self.store.path.write_text(json.dumps(self.store.data))
-        # A formal dispatch outside 1..90 is refused on its range; any other
-        # kind is refused on the kind itself (PR 1 has no security writer).
+        # Formal outside 1..90 and security outside 91..9999 are refused on
+        # their range; any other kind is refused on the kind itself.
         cases = [
             ('formal', 91, 'REVIEW_VERSION_RANGE_INVALID'),
             ('formal', 0, 'REVIEW_VERSION_RANGE_INVALID'),
             ('formal', 92, 'REVIEW_VERSION_RANGE_INVALID'),
-            ('security', 1, 'REVIEW_KIND_UNSUPPORTED'),
-            ('security', 90, 'REVIEW_KIND_UNSUPPORTED'),
-            ('security', 91, 'REVIEW_KIND_UNSUPPORTED'),
-            ('security', 10000, 'REVIEW_KIND_UNSUPPORTED'),
+            ('security', 1, 'REVIEW_VERSION_RANGE_INVALID'),
+            ('security', 90, 'REVIEW_VERSION_RANGE_INVALID'),
+            ('security', 10000, 'REVIEW_VERSION_RANGE_INVALID'),
             ('invalid_kind', 1, 'REVIEW_KIND_UNSUPPORTED'),
         ]
         executor = SimpleNamespace(

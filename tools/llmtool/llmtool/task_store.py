@@ -5831,7 +5831,7 @@ class TaskStore:
             binding.update(github_metadata)
         if review_kind is not None:
             if (source != 'REVIEWER' or type(review_kind) is not str or
-                    review_kind != 'formal'):
+                    review_kind not in ('formal', 'security')):
                 _fail('COMPLETION_EVENT_INVALID')
             binding['review_kind'] = review_kind
         if review_text_sha256 is not None and (
@@ -7544,7 +7544,8 @@ class TaskStore:
                         allowed_claim_transition = (
                             type(added_claim) is dict and
                             added_claim.get('state') == 'CLAIMED' and
-                            added_claim.get('review_kind') != 'security')
+                            (added_claim.get('review_kind') != 'security' or
+                             'purpose' not in added_claim))
                         if allowed_claim_transition and 'purpose' in added_claim:
                             dispute = added_claim.get('dispute')
                             if (type(dispute) is dict and any(
@@ -7575,8 +7576,8 @@ class TaskStore:
                                 not ruled_entry and
                                 before.get('state') == 'CLAIMED' and
                                 after.get('state') in ('UNKNOWN', 'DISPATCHED', 'COMPLETED') and
-                                before.get('review_kind') != 'security' and
-                                after.get('review_kind') != 'security' and
+                                (before.get('review_kind') != 'security' or
+                                 after.get('state') in ('UNKNOWN', 'COMPLETED')) and
                                 all(before.get(key) == after.get(key) for key in (
                                     'executor_task', 'pr', 'head_sha', 'version',
                                     'account_mode', 'account', 'claimed_at',
