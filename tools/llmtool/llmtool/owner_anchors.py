@@ -363,13 +363,28 @@ def preflight(home: Optional[str] = None) -> tuple[int, str]:
     return 0, "OK"
 
 
+class _SilentArgumentError(Exception):
+    """Raised when CLI argument parsing fails without echoing input."""
+
+
+class _SilentArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise _SilentArgumentError()
+
+
 def main(argv: Optional[list[str]] = None) -> int:
-    parser = argparse.ArgumentParser(
+    """Run the read-only preflight CLI; return 0 for OK and 1 on any error."""
+    parser = _SilentArgumentParser(
         prog="python -m llmtool.owner_anchors",
         description="Read-only preflight check for owner-anchors.json.",
+        allow_abbrev=False,
     )
     parser.add_argument("--home", default=None, help="Override home directory for preflight.")
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except _SilentArgumentError:
+        print("OWNER_ANCHORS_ARGS_INVALID")
+        return 1
     exit_code, status = preflight(home=args.home)
     print(status)
     return exit_code

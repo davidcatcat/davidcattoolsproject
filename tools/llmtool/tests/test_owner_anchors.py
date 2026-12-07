@@ -343,6 +343,44 @@ class OwnerAnchorsTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "OK\n")
         self.assertEqual(err.getvalue(), "")
 
+    def test_preflight_argument_errors_return_fixed_code_without_echoing_input(self):
+        self._write_json(_valid_payload())
+        path_arg = "/tmp/private-anchors-path/owner"
+        login_arg = "example-owner"
+        bad_argvs = [
+            ["--unknown"],
+            ["-x"],
+            ["--ho", self.home],
+            ["--home"],
+            [path_arg, login_arg],
+            ["--home", self.home, path_arg, login_arg],
+        ]
+        for argv in bad_argvs:
+            with self.subTest(argv=argv):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = owner_anchors.main(argv)
+                self.assertEqual(code, 1)
+                self.assertEqual(out.getvalue(), "OWNER_ANCHORS_ARGS_INVALID\n")
+                self.assertEqual(err.getvalue(), "")
+                for sensitive in (path_arg, login_arg, self.home):
+                    self.assertNotIn(sensitive, out.getvalue())
+                    self.assertNotIn(sensitive, err.getvalue())
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(sys.modules), \
+                patch.object(sys, "argv", ["llmtool.owner_anchors", path_arg, login_arg]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            sys.modules.pop("llmtool.owner_anchors", None)
+            with self.assertRaises(SystemExit) as caught:
+                runpy.run_module("llmtool.owner_anchors", run_name="__main__")
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(out.getvalue(), "OWNER_ANCHORS_ARGS_INVALID\n")
+        self.assertEqual(err.getvalue(), "")
+        for sensitive in (path_arg, login_arg):
+            self.assertNotIn(sensitive, out.getvalue())
+            self.assertNotIn(sensitive, err.getvalue())
+
     # -- Stdlib-only and import-time isolation ---------------------------
 
     def test_module_imports_only_stdlib(self):
