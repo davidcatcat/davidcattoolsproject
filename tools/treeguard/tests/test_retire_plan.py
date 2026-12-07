@@ -299,10 +299,13 @@ class MissingAndWrongTypeTests(unittest.TestCase):
                 self.assertFalse(result.may_proceed)
         # Only the unknown sentinel and a list of holder strings are
         # valid for this fact: any other value -- including any other
-        # string or an empty string -- is a wrong-type refusal, never a
-        # pass and never a value reason.
-        for value in ('', 'none', 'no holders', 'unknown', 3, None, True,
-                      [1], [None], [1.0], {}, {1: 2},
+        # string, a case-differing near-miss of the sentinel, or an
+        # empty string -- is a wrong-type refusal, never a pass and
+        # never a value reason.  ('unknown' itself is the sentinel and
+        # is well-typed, so it is not part of this loop; see the
+        # subTest below for how it is evaluated.)
+        for value in ('', 'none', 'no holders', 'UNKNOWN', ' unknown ', 3,
+                      None, True, [1], [None], [1.0], {}, {1: 2},
                       ('retire-harness-worker',)):
             with self.subTest(fact='process_holder_result', value=repr(value)):
                 result = evaluate_retire_plan(
@@ -310,6 +313,16 @@ class MissingAndWrongTypeTests(unittest.TestCase):
                 self.assertEqual(result.refusal_reasons,
                                  ['FACT_WRONG_TYPE_PROCESS_HOLDER_RESULT'])
                 self.assertFalse(result.may_proceed)
+        # The sentinel itself is well-typed: it is evaluated as the
+        # value-based unknown-holder reason, never as a wrong-type
+        # refusal, and its spelling is exact (the near-miss above proves
+        # that a case-differing string is a wrong-type refusal).
+        sentinel = clean_facts()
+        sentinel['process_holder_result'] = UNKNOWN
+        self.assertEqual(
+            evaluate_retire_plan(sentinel).refusal_reasons,
+            ['PROCESS_HOLDERS_UNKNOWN'])
+        self.assertFalse(UNKNOWN == 'UNKNOWN')
 
     def test_wrong_type_is_never_a_pass_and_never_a_value_reason(self):
         # A falsy wrong-typed value must not masquerade as a value-based
