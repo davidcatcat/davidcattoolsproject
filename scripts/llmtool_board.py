@@ -1010,6 +1010,27 @@ def live_tasks(processes) -> dict[str, str]:
         job = getattr(proc, "job", ())
         if job and len(job) > 1 and job[1]:
             live[job[1]] = "ec2"
+    # An EC2 test started by `task drive` or `task advance` has no
+    # `task remote-test` process: the only sign is the ssh the llmtool process
+    # starts, whose command names the commit but not the Task. Its Task is the
+    # one its nearest llmtool ancestor runs (Owner 2026-12-07: the EC2 robot
+    # never showed work).
+    by_pid = {getattr(proc, "pid", None): proc for proc in processes}
+    for proc in processes:
+        job = getattr(proc, "job", ())
+        if not job or len(job) < 2 or job[0] != "ssh" or job[1]:
+            continue
+        parent = by_pid.get(getattr(proc, "ppid", None))
+        for _ in range(8):
+            if parent is None:
+                break
+            run, above = getattr(parent, "llmtool_run", ()), getattr(parent, "job", ())
+            task = (getattr(parent, "drive_task", "") or (run[1] if run and len(run) > 1 else "")
+                    or (above[1] if above and len(above) > 1 else ""))
+            if task:
+                live[task] = "ec2"
+                break
+            parent = by_pid.get(getattr(parent, "ppid", None))
     return live
 
 
