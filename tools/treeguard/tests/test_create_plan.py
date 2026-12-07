@@ -58,21 +58,27 @@ class _EqRaises(object):
         return 1
 
 
+_UNSET = object()
+
+
 class _PlanCaseBase(unittest.TestCase):
     """Shared defaults: unused path, unused branch, valid base commit."""
 
     PATH = '/home/dev/scratch/wt-r2'
     BRANCH = 'issue-2787-r2'
 
-    def plan(self, path=None, branch=None, base=None,
-             worktree_paths=None, branch_names=None, record_paths=None):
+    def plan(self, path=_UNSET, branch=_UNSET, base=_UNSET,
+             worktree_paths=_UNSET, branch_names=_UNSET,
+             record_paths=_UNSET):
+        # ``_UNSET`` (not ``None``) marks "use the default", so an explicit
+        # ``None`` is forwarded to the planner untouched.
         return plan_worktree_creation(
-            self.PATH if path is None else path,
-            self.BRANCH if branch is None else branch,
-            _full_40_hex() if base is None else base,
-            [] if worktree_paths is None else worktree_paths,
-            [] if branch_names is None else branch_names,
-            [] if record_paths is None else record_paths,
+            self.PATH if path is _UNSET else path,
+            self.BRANCH if branch is _UNSET else branch,
+            _full_40_hex() if base is _UNSET else base,
+            [] if worktree_paths is _UNSET else worktree_paths,
+            [] if branch_names is _UNSET else branch_names,
+            [] if record_paths is _UNSET else record_paths,
         )
 
     def assert_refused(self, result, expected_reasons):
@@ -254,11 +260,15 @@ class TestInvalidListInputs(_PlanCaseBase):
         self.assert_refused(result, ['invalid-input'])
 
     def test_worktree_paths_non_string_member(self):
-        result = self.plan(worktree_paths=[self.PATH, None])
+        # The non-string member must not also be the requested path, or the
+        # valid string member would add path-used-by-worktree.
+        result = self.plan(worktree_paths=['/other', None])
         self.assert_refused(result, ['invalid-input'])
 
     def test_branch_names_non_string_member(self):
-        result = self.plan(branch_names=[self.BRANCH, 3])
+        # The non-string member must not also be the requested branch, or
+        # the valid string member would add branch-exists.
+        result = self.plan(branch_names=['unrelated', 3])
         self.assert_refused(result, ['invalid-input'])
 
     def test_record_paths_non_string_member(self):
@@ -336,7 +346,8 @@ class TestPurity(_PlanCaseBase):
         with tempfile.TemporaryDirectory() as tmp:
             before = set(os.listdir(tmp))
             self.plan()
-            self.assert_refused(self.plan(path='/x'), ['path-malformed'])
+            # '/' is a string path, so only the malformed-shape reason applies.
+            self.assert_refused(self.plan(path='/'), ['path-malformed'])
             self.assert_refused(self.plan(branch='x/y'),
                                 ['branch-malformed'])
             self.assert_refused(self.plan(worktree_paths=[None]),
