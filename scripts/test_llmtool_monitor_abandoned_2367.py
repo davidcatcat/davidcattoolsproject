@@ -269,10 +269,35 @@ class AbandonedRowsCase(unittest.TestCase):
         row = rows[0]
         self.assertEqual((row.kind, row.task, row.other), ("abandoned", old[:8], new[:8]))
         self.assertEqual(row.key, f"abandoned:{old}")
+        # Owner 2026-12-07: a taken-over Task is counted in one plain line, not
+        # listed; its ids, reason and time are not on the screen.
+        self.assertEqual(mon.abandon_lines(rows),
+                         [("另有 1 筆舊 Task 已由後繼 Task 接手，工作繼續中，不需處理", "")])
         line = self.text(rows)
         for part in (old[:8], new[:8], "worktree is unrecoverable", "2026-12-01 12:30 UTC",
-                     f"abandoned:{old[:8]}"):
-            self.assertIn(part, line)
+                     "abandoned:"):
+            self.assertNotIn(part, line)
+
+    def test_taken_over_tasks_are_one_count_line_after_the_final_rows(self):
+        root = tid(1)
+        self.put(root, lineage=lineage("root", root, "FAILED_FINAL", "no way forward", T2))
+        for number in (10, 12, 14):
+            old, new = tid(number), tid(number + 1)
+            self.put(old, abandonment={"reason": "worktree is unrecoverable", "abandoned_at": T2,
+                                       "pm_session_id": "pm-1"})
+            self.put(new, continues=old, created_at=T3)
+        rows, problem = self.read()
+        self.assertEqual((problem, len(rows)), ("", 4))
+        lines = mon.abandon_lines(rows)
+        self.assertEqual(len(lines), 2)
+        self.assertIn(f"需求已最終放棄：ROOT {root[:8]}", lines[0][0])
+        self.assertEqual(lines[0][1], "!")
+        self.assertEqual(lines[1], ("另有 3 筆舊 Task 已由後繼 Task 接手，工作繼續中，不需處理", ""))
+        # a shortfall still follows, and cleared rows leave the count
+        self.assertEqual(mon.abandon_lines(rows, mon.ABANDON_UNREAD)[-1],
+                         (f"放棄紀錄清單可能不完整：{mon.ABANDON_UNREAD}", ""))
+        self.assertEqual(mon.clear_abandoned([f"abandoned:{tid(10)}"], self.cleared), 1)
+        self.assertEqual(mon.abandon_lines(self.read()[0])[-1][0][:6], "另有 2 筆")
 
     def test_abandoned_task_without_a_successor_does_not_show(self):
         self.put(tid(10), abandonment={"reason": "worktree is unrecoverable", "abandoned_at": T2,
@@ -508,11 +533,11 @@ class AbandonedRowsCase(unittest.TestCase):
         rows, _ = self.read()
         with unittest.mock.patch.object(mon, "_reason_screened", return_value=True) as screen:
             lines = mon.abandon_lines(rows)
-        self.assertEqual(screen.call_count, 2)
+        self.assertEqual(screen.call_count, 1)    # the taken-over Task's reason is not shown at all
         text = "\n".join(line for line, _ in lines)
         self.assertNotIn("plain reason", text)
-        self.assertEqual(text.count(mon.WAITING_HIDDEN), 2)
-        for part in (root[:8], child[:8], old[:8], new[:8]):
+        self.assertEqual(text.count(mon.WAITING_HIDDEN), 1)
+        for part in (root[:8], child[:8]):
             self.assertIn(part, text)
 
     def test_an_unavailable_screen_hides_the_reason(self):

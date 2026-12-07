@@ -39,10 +39,11 @@ remote-test receipts/outcomes, live office rows, registry details, and already-r
 CI runs and branch PRs.
 
 The Owner is also shown when a requirement was finally abandoned (a ROOT in
-FAILED_FINAL) or an old Task was marked unrecoverable and continued by a
-successor, from existing Task fields only. Those rows stay until the PM clears
-them on the Owner's request with --clear-abandoned; the only thing the monitor
-ever writes is that clear marker, in its own state file.
+FAILED_FINAL), from existing Task fields only; old Tasks that were marked
+unrecoverable and continued by a successor are only counted in one line
+(Owner 2026-12-07). The rows stay until the PM clears them on the Owner's
+request with --clear-abandoned; the only thing the monitor ever writes is that
+clear marker, in its own state file.
 
 Also lists the other members of every observed agent process group, plus their
 descendants, including zombies (state Z). A lingering member after its leader
@@ -8401,22 +8402,27 @@ def _abandon_when(at) -> str:
 
 
 def abandon_lines(records, problem: str = "") -> list[tuple[str, str]]:
-    """[(line, style)]: one row per abandonment, none folded into a count; a
-    shortfall is shown even when no row was found."""
+    """[(line, style)]: one row per final abandonment, none folded into a
+    count; a shortfall is shown even when no row was found.
+
+    Owner 2026-12-07 (chat; 405 such rows had piled up on the screen): an old
+    Task that a successor took over is work that goes on, so those rows are
+    not listed one by one any more; one plain line gives their number."""
     out = []
-    shown = [row for row in records or [] if isinstance(row, AbandonRow)]
+    found = [row for row in records or [] if isinstance(row, AbandonRow)]
+    shown = [row for row in found if row.kind == "final"]
+    taken_over = len(found) - len(shown)
     shorts = [row.short for row in shown]
     for row in shown:
         # Two rows can share their first eight Task-ID characters; then the
         # short id would name both, so the full key is shown for each.
         clear_id = row.key if shorts.count(row.short) > 1 else row.short
         reason, when = _abandon_reason_text(row.reason), _abandon_when(row.at)
-        if row.kind == "final":
-            child = f"，終止的子任務 {row.other}" if row.other else ""
-            text = f"需求已最終放棄：ROOT {row.task}{child}（{reason}，{when}）"
-        else:
-            text = f"舊 Task 已標示無法復原：task {row.task}，由 {row.other} 接手（{reason}，{when}）"
+        child = f"，終止的子任務 {row.other}" if row.other else ""
+        text = f"需求已最終放棄：ROOT {row.task}{child}（{reason}，{when}）"
         out.append((f"{text}；PM 依 Owner 要求清除：{clear_id}", "!"))
+    if taken_over:
+        out.append((f"另有 {taken_over} 筆舊 Task 已由後繼 Task 接手，工作繼續中，不需處理", ""))
     if isinstance(problem, TaskReading):   # #3746: still reading, not a shortfall
         out.append((f"放棄紀錄清單：{problem}；已找到的先列出", ""))
     elif problem:
