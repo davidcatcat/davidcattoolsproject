@@ -298,6 +298,7 @@ class FullRunOrderAndD6StateTests(unittest.TestCase):
                     'path': 'dir_link/outside.txt',
                     'status': 'removed',
                     'kind': 'file',
+                    'size': 10,
                 },
             ])
             res_parent = rdr.run_remote_developer(
