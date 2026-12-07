@@ -81,7 +81,10 @@ def _request_paths(directory, lease_name):
 def _validated_ttl(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise LeaseError(LEASE_INVALID_REQUEST)
-    value = float(value)
+    try:
+        value = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise LeaseError(LEASE_INVALID_REQUEST) from exc
     if not math.isfinite(value) or value <= 0:
         raise LeaseError(LEASE_INVALID_REQUEST)
     return value
@@ -183,10 +186,18 @@ def _validated_record(record):
         raise LeaseError(LEASE_CORRUPT)
     if not isinstance(holder, str) or not holder:
         raise LeaseError(LEASE_CORRUPT)
+    numbers = []
     for value in (acquired_at, expires_at):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise LeaseError(LEASE_CORRUPT)
-    if float(expires_at) < float(acquired_at):
+        try:
+            number = float(value)
+        except (OverflowError, ValueError) as exc:
+            raise LeaseError(LEASE_CORRUPT) from exc
+        if not math.isfinite(number):
+            raise LeaseError(LEASE_CORRUPT)
+        numbers.append(number)
+    if numbers[1] < numbers[0]:
         raise LeaseError(LEASE_CORRUPT)
     return {
         'magic': MAGIC,

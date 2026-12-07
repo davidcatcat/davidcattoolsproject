@@ -1,8 +1,10 @@
 """Tests for treeguard.lease (#2787 "L1 - Lease"). Standard library only."""
 
 import ast
+import atexit
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -11,7 +13,30 @@ import time
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+# Discovery imports this module before its body runs, and importing the module
+# under test would otherwise write bytecode caches into the source tree.  Send
+# every cache to a temporary directory instead, and drop the entry discovery
+# wrote for this module before this body ran.
+_TEMP_DIR = '/private/tmp' if sys.platform == 'darwin' else None
+_PYCACHE_ROOT = tempfile.mkdtemp(prefix='treeguard-pycache-', dir=_TEMP_DIR)
+atexit.register(shutil.rmtree, _PYCACHE_ROOT, True)
+sys.pycache_prefix = _PYCACHE_ROOT
+_TESTS_DIR = Path(__file__).resolve().parent
+for _cached in (_TESTS_DIR / '__pycache__').glob('test_lease.*.pyc'):
+    try:
+        _cached.unlink()
+    except OSError:
+        pass
+try:
+    (_TESTS_DIR / '__pycache__').rmdir()
+except OSError:
+    pass
+
+ROOT = _TESTS_DIR.parent
+_SOURCE_CACHE = ROOT / 'treeguard' / '__pycache__'
+_SOURCE_CACHE_BEFORE = sorted(
+    entry.name for entry in _SOURCE_CACHE.glob('*.pyc')
+) if _SOURCE_CACHE.is_dir() else []
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -22,14 +47,15 @@ import json
 import sys
 import time
 
-sys.path.insert(0, sys.argv[1])
+sys.pycache_prefix = sys.argv[1]
+sys.path.insert(0, sys.argv[2])
 from treeguard import lease
 
-directory = sys.argv[2]
-name = sys.argv[3]
-holder = sys.argv[4]
-ttl = float(sys.argv[5])
-start = float(sys.argv[6])
+directory = sys.argv[3]
+name = sys.argv[4]
+holder = sys.argv[5]
+ttl = float(sys.argv[6])
+start = float(sys.argv[7])
 delay = start - time.time()
 if delay > 0:
     time.sleep(delay)
@@ -68,6 +94,11 @@ class LeaseTests(unittest.TestCase):
             call()
         self.assertEqual(caught.exception.reason, reason)
         return caught.exception
+
+    def _corrupt_number(self, name, field, value):
+        record = json.loads(self.path(name).read_text(encoding='utf-8'))
+        record[field] = value
+        self.path(name).write_text(json.dumps(record), encoding='utf-8')
 
     def test_acquire_uses_caller_directory_name_ttl_and_holder(self):
         started = time.time()
@@ -133,7 +164,7 @@ class LeaseTests(unittest.TestCase):
         start = time.time() + 0.75
         for holder in ('process-a', 'process-b'):
             process = subprocess.Popen(
-                [sys.executable, '-c', CHILD, str(ROOT), str(self.directory),
+                [sys.executable, '-c', CHILD, _PYCACHE_ROOT, str(ROOT), str(self.directory),
                  'race', holder, '60', repr(start)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -262,6 +293,22 @@ class LeaseTests(unittest.TestCase):
             lambda: lease.acquire(self.directory, 'unsafe', holder='first', ttl_seconds=30),
         )
 
+    def test_unrepresentable_numeric_fields_are_corrupt(self):
+        for field in ('acquired_at', 'expires_at'):
+            with self.subTest(field=field):
+                name = 'huge-' + field.replace('_', '-')
+                first = lease.acquire(self.directory, name, holder='first', ttl_seconds=30)
+                self._corrupt_number(name, field, 10 ** 400)
+                for operation in (
+                        lambda: lease.status(self.directory, name),
+                        lambda: lease.renew(self.directory, name, owner=first.owner,
+                                            generation=first.generation, ttl_seconds=30),
+                        lambda: lease.release(self.directory, name, owner=first.owner,
+                                              generation=first.generation),
+                        lambda: lease.acquire(self.directory, name, holder='second',
+                                              ttl_seconds=30)):
+                    self.assert_reason(lease.LEASE_CORRUPT, operation)
+
     def test_module_imports_only_the_standard_library(self):
         source = (ROOT / 'treeguard' / 'lease.py').read_text(encoding='utf-8')
         tree = ast.parse(source, filename='lease.py')
@@ -279,6 +326,19 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(roots - allowed, set())
         self.assertNotIn('treeguard', roots)
         self.assertNotIn('llmtool', roots)
+
+    def test_bytecode_caches_live_only_in_the_temporary_directory(self):
+        self.assertEqual(sys.pycache_prefix, _PYCACHE_ROOT)
+        prefix = Path(_PYCACHE_ROOT)
+        self.assertTrue(prefix.is_dir())
+        self.assertTrue(prefix.resolve().is_relative_to(
+            Path(_TEMP_DIR or tempfile.gettempdir()).resolve()))
+        self.assertTrue(Path(lease.__cached__).resolve().is_relative_to(prefix.resolve()))
+        self.assertEqual(list((_TESTS_DIR / '__pycache__').glob('test_lease.*.pyc')), [])
+        current = sorted(
+            entry.name for entry in _SOURCE_CACHE.glob('*.pyc')
+        ) if _SOURCE_CACHE.is_dir() else []
+        self.assertEqual(current, _SOURCE_CACHE_BEFORE)
 
     def test_modules_do_not_change_bytecode_writing(self):
         needles = ('dont_write_' + 'bytecode', 'PYTHONDONT' + 'WRITEBYTECODE')
