@@ -34,8 +34,8 @@ _CODE_SIGNIN_FAILED = "CLAUDE_ACCOUNT_SIGNIN_FAILED"
 _CODE_PROBE_UNKNOWN = "CLAUDE_ACCOUNT_PROBE_UNKNOWN"
 
 
-def _f(*args):
-    return decide_signin_probe(*args)
+def _f(*args, **kwargs):
+    return decide_signin_probe(*args, **kwargs)
 
 
 class DecideSigninProbeTests(unittest.TestCase):
