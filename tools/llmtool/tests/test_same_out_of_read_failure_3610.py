@@ -433,6 +433,39 @@ class BareNameInOtherTestDirectoryTests(unittest.TestCase):
                 self.assertIsNone(self._gate(record))
                 self.assertIsNone(self._gate(record, d6_root=d6_root))
 
+    def test_source_package_file_and_other_listed_file_are_doubt_so_no_stop(self):
+        # A same-named file in the llmtool source package alone is a different
+        # file (#3319), but when the Task lists it beside another file of that
+        # name, which one the bare name means is unknown, so no stop.
+        source_named = f'tools/llmtool/llmtool/{self.MODULE}.py'
+        cases = (
+            ([self.SOURCE_PATH, source_named], READ_OUTSIDE + [self.TREEGUARD_PATH]),
+            ([self.SOURCE_PATH, self.TREEGUARD_PATH], READ_OUTSIDE + [source_named]),
+        )
+        for write_paths, read_paths in cases:
+            listed = [path for path in write_paths + read_paths
+                      if path.endswith(f'/{self.MODULE}.py')]
+            d6_root = self._d6_with(*listed)
+            with self.subTest(write_paths=write_paths, read_paths=read_paths):
+                record = self._record(write_paths, read_paths)
+                self.assertIsNone(task_advance._outside_write_stems(record, [self.MODULE]))
+                self.assertIsNone(task_advance._outside_read_stems(record, [self.MODULE]))
+                self.assertIsNone(self._gate(record))
+                self.assertIsNone(self._gate(record, d6_root=d6_root))
+        # A read file in tools/llmtool/tests beside the source-package write
+        # file: without a D6 it is doubt, so no stop; when the D6 shows the
+        # tools/llmtool/tests file, the bare name is that file, as before.
+        record = self._record([self.SOURCE_PATH, source_named],
+                              READ_OUTSIDE + [self.LLMTOOL_PATH])
+        self.assertIsNone(task_advance._outside_write_stems(record, [self.MODULE]))
+        self.assertIsNone(self._gate(record))
+        result = self._gate(record, d6_root=self._d6_with(source_named, self.LLMTOOL_PATH))
+        self.assertEqual(task_advance._same_failure_code(result), WRITE_STOP)
+        # The single source-package file keeps the earlier judgement.
+        record = self._record([self.SOURCE_PATH, source_named], READ_OUTSIDE)
+        self.assertEqual(task_advance._outside_write_stems(record, [self.MODULE]),
+                         [self.MODULE])
+
     def test_known_path_is_still_judged_by_its_full_path(self):
         # A failure that names its full path in another directory is a
         # different file from the Task's same-named write file, as before.

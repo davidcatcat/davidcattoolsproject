@@ -2174,8 +2174,9 @@ def _module_in_write(module, write_paths, listed_paths=None):
     a different file. When listed_paths (the Task's own write and read files)
     is given, a bare module name is also that write file when listed_paths
     hold exactly one file of that file name outside the llmtool source
-    package (_listed_module_files) and it is in write_paths; two such
-    listed files in different directories are doubt, so True. Without
+    package (_listed_module_files) and it is in write_paths; two listed files
+    of that file name in different directories (a source-package file
+    included) are doubt, so True. Without
     listed_paths the judgement is the fixed test directories only.
     """
     candidates = _module_candidate_paths(module)
@@ -2194,9 +2195,11 @@ def _module_in_write(module, write_paths, listed_paths=None):
             return True
     if listed_paths is None:
         return False
-    listed = _listed_module_files(module, listed_paths)
-    if len(listed) > 1:
+    # Two listed files of that file name are doubt even when one of them lies
+    # in the llmtool source package: which one the bare name means is unknown.
+    if len(_listed_module_files(module, listed_paths, any_directory=True)) > 1:
         return True
+    listed = _listed_module_files(module, listed_paths)
     if len(listed) == 1:
         return listed[0] in {_listed_path(raw) for raw in write_paths}
     return False
