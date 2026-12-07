@@ -554,6 +554,43 @@ class StableFindingIdTests(unittest.TestCase):
         self.assertEqual(review_result.diagnosis_findings(task, head, 'developer-d6'),
                          ('High a.py:2 wrong authorization target',))
 
+    def test_diagnosis_reads_a_bound_security_fix_when_no_formal_review_binds_the_head(self):
+        # #3783: formal review waits for a security PASS, so a security FAIL is
+        # the only FAIL a Debug or an RCA can explain at that head.
+        head = 'a' * 40
+        text = ('Verdict: FAIL | Version: v91 | HEAD: ' + head +
+                '\nFinding: F1 [High] a.py:2 secret kept\nFinding: F2 [Low] b.py:1 note')
+        security = {'state': 'COMPLETED', 'review_kind': 'security',
+                    'executor_task': 'developer-d6', 'head_sha': head, 'version': 91,
+                    'pr': 3783, 'updated_at': '2026-12-07T18:01:06Z',
+                    'review_result': {'head': head, 'task_id': 'task', 'verdict': 'FIX',
+                                      'review_text': text}}
+        task = {'task_id': 'task', 'review_dispatch_claim': [security]}
+        self.assertEqual(review_result.diagnosis_findings(task, head, 'developer-d6', pr=3783),
+                         ('High a.py:2 secret kept',))
+        self.assertEqual(review_result.diagnosis_findings(
+            task, head, 'developer-d6', pr=3783, version=91), ('High a.py:2 secret kept',))
+        from llmtool import high_debug
+        self.assertTrue(high_debug._review_fail_at_head(task, head, 'developer-d6', 3783))
+        self.assertIsNone(review_result.diagnosis_findings(task, 'b' * 40, 'developer-d6'))
+        self.assertIsNone(review_result.diagnosis_findings(task, head, 'other-d6'))
+        self.assertIsNone(review_result.diagnosis_findings(
+            task, head, 'developer-d6', before='2026-12-07T18:00:00Z'))
+        security['review_result']['verdict'] = 'PASS'
+        self.assertIsNone(review_result.diagnosis_findings(task, head, 'developer-d6'))
+        self.assertFalse(high_debug._review_fail_at_head(task, head, 'developer-d6', 3783))
+        # A formal claim at the head always wins over the security claim.
+        security['review_result']['verdict'] = 'FIX'
+        formal = {'state': 'COMPLETED', 'review_kind': 'formal', 'executor_task': 'developer-d6',
+                  'head_sha': head, 'version': 1, 'pr': 3783,
+                  'updated_at': '2026-12-06T00:00:00Z',
+                  'review_result': {'head': head, 'task_id': 'task', 'verdict': 'PASS',
+                                    'review_text': 'Verdict: PASS'}}
+        task['review_dispatch_claim'].append(formal)
+        self.assertIsNone(review_result.diagnosis_findings(task, head, 'developer-d6'))
+        self.assertEqual(review_result.diagnosis_findings(
+            task, head, 'developer-d6', version=91), ('High a.py:2 secret kept',))
+
     def test_diagnosis_reads_a_codex_fix_as_the_formal_fail_and_nothing_else(self):
         # A Codex Reviewer stores verdict FIX for a posted "Verdict: FAIL" (#2666 v3).
         head = 'a' * 40

@@ -85,8 +85,13 @@ def _codex_security_pass(lines, *, head, version, task_id, run_id, contract_dige
     )
 
 
-def _security_verdict(text, *, head, version, task, updated_at='2000-01-01T00:00:00Z'):
-    """Classify a bound security review text using the security marker and binding line."""
+def _security_verdict(text, *, head, version, task, updated_at='2000-01-01T00:00:00Z',
+                      store=None):
+    """Classify a bound security review text using the security marker and binding line.
+
+    ``store`` is the caller's Task store; a lineage Task's writer families are
+    read from it (default: the user's store, as before).
+    """
     if type(text) is not str or len(text.encode('utf-8', 'replace')) > 65536:
         return None
     lines = [line for line in text.splitlines() if line.strip()]
@@ -95,7 +100,7 @@ def _security_verdict(text, *, head, version, task, updated_at='2000-01-01T00:00
     marker = _SECURITY_VERDICT_MARKER.fullmatch(lines[0])
     if marker is None:
         return None
-    writer_families = task_completion._head_writer_families(task)
+    writer_families = task_completion._head_writer_families(task, store)
     if writer_families is None or 'codex' in writer_families:
         return None
     binding = next((match for line in lines[1:]
@@ -459,13 +464,18 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
     (1 to 90), with a version review_classify returns; a claim it answers
     unknown for is skipped by itself and never changes the choice among the
     others.
+
+    #3783: when no such candidate binds the head, a bound security claim at
+    the head is the candidate instead. A head that needs security review gets
+    no formal review until security passes, so a security FAIL is the only FAIL
+    a Debug or an RCA can explain there; formal candidates always win.
     """
     claims = task.get('review_dispatch_claim', [])
     if type(claims) is dict:
         claims = [claims]
     if type(claims) is not list:
         return None
-    matching = []
+    matching, security = [], []
     for claim in claims:
         if type(claim) is not dict:
             continue
@@ -475,7 +485,8 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
                      (kind == review_classify.KIND_RULING and
                       review_classify.classify_version_space(claim) ==
                       review_classify.KIND_FORMAL))
-        if (not candidate or claim_version == review_classify.UNKNOWN or
+        if ((not candidate and kind != review_classify.KIND_SECURITY) or
+                claim_version == review_classify.UNKNOWN or
                 claim.get('head_sha') != head or claim.get('executor_task') != executor or
                 (pr is not None and claim.get('pr') != pr) or
                 (version is not None and claim_version != version)):
@@ -484,7 +495,9 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
         if type(at) is not str:
             return None
         if before is None or at <= before:
-            matching.append(claim)
+            (matching if candidate else security).append(claim)
+    if not matching:
+        matching = security
     if not matching:
         return None
     latest = max(matching, key=lambda item: (
@@ -690,7 +703,7 @@ def _settle_unknown_claim(store, task, claim, comments, *, head, version):
     return True
 
 
-def _completed_claim_result(task, claim, *, version):
+def _completed_claim_result(task, claim, *, version, store=None):
     """Classify a completed claim's stored verdict and return its event identity.
 
     #2680: the claim kind, its version and the stored verdict word come from
@@ -721,7 +734,7 @@ def _completed_claim_result(task, claim, *, version):
             _refuse('REVIEW_RESULT_INVALID')
         latest = _security_verdict(
             result['review_text'], head=head, version=version, task=task,
-            updated_at=claim_stamp)
+            updated_at=claim_stamp, store=store)
     else:
         latest = _comment_verdict(
             {'id': 0, 'body': result['review_text'],
@@ -1023,7 +1036,7 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
     event_id = None
     comments = ()
     if claim.get('state') == 'COMPLETED':
-        latest, event_id = _completed_claim_result(task, claim, version=version)
+        latest, event_id = _completed_claim_result(task, claim, version=version, store=store)
         latest_body = claim['review_result']['review_text']
     elif kind == review_classify.KIND_FORMAL:
         get = task_completion._github_get if github_get is None else github_get
