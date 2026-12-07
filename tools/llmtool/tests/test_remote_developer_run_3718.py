@@ -1311,8 +1311,10 @@ class ConcurrencyGuardTests(unittest.TestCase):
                 env = dict(os.environ)
                 existing_pp = env.get('PYTHONPATH', '')
                 env['PYTHONPATH'] = f'{site_dir}{os.pathsep}{existing_pp}' if existing_pp else str(site_dir)
+                argv_list = list(argv)
+                script_args = argv_list[argv_list.index('-') + 1:] if '-' in argv_list else []
                 proc = subprocess.run(
-                    [sys.executable, '-'],
+                    [sys.executable, '-', *script_args],
                     input=script.encode('utf-8'),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
