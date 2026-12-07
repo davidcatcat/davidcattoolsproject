@@ -92,10 +92,11 @@ def failure_excerpt(outputs,work,home):
             if not SENSITIVE.search(without_test_id): return line
         return None
     def report_lines(lines):
-        found=[]
+        found=[]; matched=False
         index=0
         while index<len(lines):
             if not re.match(r"^(?:FAIL|ERROR): ",lines[index]): index+=1; continue
+            matched=True
             block=[]
             header=safe_line(lines[index])
             if header is not None: block.append(header)
@@ -110,14 +111,24 @@ def failure_excerpt(outputs,work,home):
                 if line is not None: block.append(line)
                 index+=1
             found.extend(block)
-        return found
+        return found,matched
     def tail_lines(lines):
         kept=[]; size=0
         for line in reversed(lines):
             safe=safe_line(line)
             if safe is None: continue
             encoded=(safe+"\n").encode("utf8")
-            if len(kept)>=40 or size+len(encoded)>4096: break
+            if len(kept)>=40 or size+len(encoded)>4096:
+                if kept: break
+                # #3811 F2: a single final line larger than the whole excerpt
+                # must still leave a bounded, filtered representation instead
+                # of producing an empty excerpt.
+                room=4096-size-1
+                if room<=0: break
+                safe=safe.encode("utf8")[:room].decode("utf8","ignore")
+                if not safe: break
+                kept.append(safe); size+=len(safe.encode("utf8"))+1
+                break
             kept.append(safe); size+=len(encoded)
         kept.reverse()
         return kept
@@ -129,9 +140,15 @@ def failure_excerpt(outputs,work,home):
     for offset in range(0,len(outputs),2):
         pair=outputs[offset:offset+2]
         found=[]
+        matched=False
         for output in pair:
-            found.extend(report_lines(output.decode("utf8","replace").splitlines()))
-        if found:
+            excerpt_lines,report=report_lines(output.decode("utf8","replace").splitlines())
+            found.extend(excerpt_lines)
+            matched=matched or report
+        # #3811 F1: a report block that safe_line filters away entirely must
+        # not fall back to unrelated module output; keep the pre-existing
+        # empty result for that module.
+        if matched:
             blocks.extend(found)
         else:
             lines=[]

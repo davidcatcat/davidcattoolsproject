@@ -86,6 +86,19 @@ class AbortedModuleExcerptTests(unittest.TestCase):
         self.assertNotIn('DROP_MARKER_LINE', excerpt)
         self.assertIn('RuntimeError: boom', excerpt)
 
+    def test_filtered_report_block_does_not_fall_back_to_module_output(self):
+        marker = re.compile('HIDDEN')
+        report = (
+            'FAIL: HIDDEN (test_mod.Case)\n'
+            'HIDDEN traceback detail\n'
+            'HIDDEN assertion detail\n'
+            '----------------------------------------------------------------------\n'
+        )
+        excerpt = failure_excerpt(
+            'RuntimeError: unrelated tail\n', report, sensitive=marker)
+        self.assertEqual(excerpt, '')
+        self.assertNotIn('unrelated tail', excerpt)
+
     def test_long_tail_stays_bounded_and_the_validator_accepts_it(self):
         cases = (
             ('line-bound', '\n'.join(
@@ -108,6 +121,21 @@ class AbortedModuleExcerptTests(unittest.TestCase):
                     receipt_bytes(excerpt), sha=SHA, modules=(MODULE,))
                 self.assertIsNotNone(parsed)
                 self.assertEqual(parsed['failure_excerpt'], excerpt)
+
+    def test_oversized_final_traceback_line_stays_non_empty(self):
+        output = (
+            'Traceback (most recent call last):\n'
+            'RuntimeError: ' + ('z' * 5000)
+        )
+        excerpt = failure_excerpt(output)
+        self.assertTrue(excerpt)
+        self.assertTrue(excerpt.startswith('RuntimeError: '))
+        self.assertLessEqual(len(excerpt.splitlines()), 40)
+        self.assertLessEqual(len(excerpt.encode('utf-8')), 4096)
+        parsed = remote_test._validate_remote_receipt(
+            receipt_bytes(excerpt), sha=SHA, modules=(MODULE,))
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed['failure_excerpt'], excerpt)
 
     def test_unittest_report_block_excerpt_is_unchanged(self):
         output = (
