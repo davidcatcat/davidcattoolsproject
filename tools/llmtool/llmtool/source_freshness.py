@@ -115,9 +115,10 @@ def _fetch_origin_main(repo_root):
 
     No wall-clock limit applies unless _FETCH_TIMEOUT_SECONDS is numeric; then
     the full process group is stopped when it passes. A stalled transfer ends
-    through Git's low-speed setting. Returns True only when the fetch started
-    and exited zero; a start error, a non-zero exit and a stopped fetch all
-    return False. No output text, URL or path is returned.
+    through Git's low-speed setting. Returns False on a start error, a reported
+    non-zero exit and a stopped fetch; otherwise True. A process object that
+    reports no exit code is not treated as a failure. No output text, URL or
+    path is returned.
     """
     home = os.environ.get('HOME') or os.path.expanduser('~')
     try:
@@ -144,7 +145,11 @@ def _fetch_origin_main(repo_root):
         except ProcessLookupError:
             pass
         process.communicate()
-    return process.returncode == 0
+        return False
+    # A real Popen reports returncode once communicate() returns. An injected
+    # process object without that field reports no failure; only a reported
+    # non-zero exit is a failed fetch.
+    return getattr(process, 'returncode', 0) == 0
 
 
 def code_tree():
