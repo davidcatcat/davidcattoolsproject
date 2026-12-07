@@ -699,7 +699,7 @@ def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=Non
 
 
 def _failed_security_event(task, *, executor_task, pr_number, body_holder=None,
-                           body_out=None, version=None):
+                           body_out=None, version=None, store=None):
     """The repair packet of the newest pending security FAIL event, or of one version.
 
     Security reviews never read GitHub comments; the verdict text and outcome
@@ -736,7 +736,7 @@ def _failed_security_event(task, *, executor_task, pr_number, body_holder=None,
     _, event, claim_version, claim = max(candidates, key=lambda row: row[0])
     try:
         latest, expected_event_id = review_result._completed_claim_result(
-            task, claim, version=claim_version)
+            task, claim, version=claim_version, store=store)
     except LLMToolError:
         _refuse('REVIEW_FAIL_EVENT_MISSING')
     _, comment_id, outcome, findings_count = latest
@@ -1696,7 +1696,7 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         if kind == 'security':
             packet, _event = _failed_security_event(
                 task, executor_task=executor_task, pr_number=pr_number,
-                body_holder=body_holder)
+                body_holder=body_holder, store=store)
             packet_kind = 'security'
         elif kind == 'formal':
             packet, _event = _failed_event(
@@ -1706,7 +1706,7 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             try:
                 packet, _event = _failed_security_event(
                     task, executor_task=executor_task, pr_number=pr_number,
-                    body_holder=body_holder)
+                    body_holder=body_holder, store=store)
                 packet_kind = 'security'
             except LLMToolError as exc:
                 if getattr(exc, 'review_repair_code', None) != 'REVIEW_FAIL_EVENT_MISSING':
