@@ -106,7 +106,8 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
 
     def _valid_task_store_record(self, claim, *, task_id=TASK, pm_assignment=None,
                                  claims=None, developer=None, completion=None,
-                                 lineage=None, continues=None, review_disputes=None):
+                                 lineage=None, continues=None, review_disputes=None,
+                                 review_dispatch_claim=None, completion_events=None):
         run_id = '1' * 32
         contract = TaskContract(
             schema_version=1,
@@ -154,6 +155,10 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             record['continues'] = continues
         if review_disputes is not None:
             record['review_disputes'] = review_disputes
+        if review_dispatch_claim is not None:
+            record['review_dispatch_claim'] = review_dispatch_claim
+        if completion_events is not None:
+            record['completion_events'] = completion_events
         record['record_sha256'] = task_store._digest(record)
         return record
 
@@ -198,6 +203,36 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             'pm_usage': None,
             'pm_error_code': None,
         }
+        event_id = 'e' * 32
+        review_dispatch_claim = [{
+            'executor_task': EXECUTOR,
+            'pr': PR,
+            'head_sha': HEAD,
+            'version': 1,
+            'state': 'DISPATCHED',
+            'reviewer_task': 'reviewer-1',
+            'native_session_id': 'rev-session-1',
+            'account_mode': 'CODEX_CLI',
+            'claimed_at': '2026-12-06T00:00:00Z',
+            'updated_at': '2026-12-06T00:00:00Z',
+        }]
+        completion_events = [{
+            'event_id': event_id,
+            'task_id': task_id,
+            'run_id': '1' * 32,
+            'pm_session_id': 'pm-session-1',
+            'session_id': 'review-' + event_id,
+            'source': 'REVIEWER',
+            'source_sha': HEAD,
+            'sequence': 1,
+            'payload_sha256': 'f' * 64,
+            'state': 'PENDING',
+            'received_at': '2026-12-06T00:00:00Z',
+            'consumed_at': None,
+            'pm_decision_sha256': None,
+            'acked_at': None,
+            'dispatch_intent': None,
+        }]
         return self._valid_task_store_record(
             None,
             task_id=task_id,
@@ -207,6 +242,8 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             lineage=lineage,
             continues=continues,
             review_disputes=review_disputes,
+            review_dispatch_claim=review_dispatch_claim,
+            completion_events=completion_events,
         )
 
     def _new_store(self, *records):
