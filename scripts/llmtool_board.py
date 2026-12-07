@@ -150,6 +150,9 @@ D6_NAME = re.compile(r"[A-Za-z0-9._+-]{1,128}")
 # and bound to a codex-high-debug-... or claude-high-debug-... agent.
 DEBUG_D6 = re.compile(r"(.+)-hd[0-9]+-[0-9a-fA-F]{7}")
 DEBUG_AGENT = re.compile(r"(codex|claude)-high-debug(?:-|$)")
+# Who diagnoses while `task high-debug` runs but no Debug worktree is
+# registered yet (#3650): the AI is not known until the worktree is bound.
+DEBUG_STARTING = "AI Debug"
 
 
 def _ts(value) -> float | None:
@@ -674,7 +677,8 @@ def debug_runs(details, recorded, now: float) -> dict[str, dict]:
 
 def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
                 active_hours: float = 12.0, done_hours: float = 24.0,
-                step_of=None, closed_prs=None, debugging=None) -> tuple[list, dict]:
+                step_of=None, closed_prs=None, debugging=None,
+                debug_live=None) -> tuple[list, dict]:
     """(cards, counts). ``live`` maps Task ID (or 8-char prefix) to what runs it now;
     ``step_of(task_id)`` gives the next-step code of an unfinished lead Task (by
     default the summary's own ``step``). It is called only for cards shown."""
@@ -741,7 +745,8 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
             # clean-up of old work does not flash its card into 阻塞 first.
             active = max((r.get("active_last", r.get("last")) or 0 for r in rows),
                          default=0) or None
-            if not running and (active is None or now - active > active_hours * 3600):
+            if (not running and not (debug_live and any(r["id"] in debug_live for r in rows))
+                    and (active is None or now - active > active_hours * 3600)):
                 hidden_old += 1
                 continue
             step = step_of(lead["id"])
@@ -784,6 +789,14 @@ def build_cards(summaries: dict[str, dict], live: dict[str, str], now: float, *,
         debug = max((debugging[r["executor"]] for r in readable
                      if debugging and r.get("executor") in debugging),
                     key=lambda run: run["since"], default=None)
+        if debug is None and debug_live:
+            # #3650: `task high-debug` runs for this work, and its Debug
+            # worktree is not registered yet (the first minutes of a Debug),
+            # so which AI diagnoses is not known yet.
+            started = [debug_live[r["id"]] for r in rows if r["id"] in debug_live]
+            if started:
+                known = [since for since in started if since is not None]
+                debug = {"by": DEBUG_STARTING, "since": min(known) if known else None}
         title = root_row.get("title") or lead.get("title") or ""
         if REPAIR_OF.search(title or ""):
             title = lead.get("title") or title
@@ -978,6 +991,23 @@ def live_tasks(processes) -> dict[str, str]:
         if job and len(job) > 1 and job[1]:
             live[job[1]] = "ec2"
     return live
+
+
+def debug_tasks(processes, now: float) -> dict[str, float | None]:
+    """{Task ID: start time or None} of the `llmtool task high-debug` commands
+    that run now (#3650). The registry shows a Debug only once its worktree is
+    built and bound, minutes after the command starts; the process shows it
+    from the start. A zombie is not a run."""
+    found: dict[str, float | None] = {}
+    for proc in processes or ():
+        task = getattr(proc, "debug_task", "")
+        if type(task) is not str or not task or "zombie" in str(getattr(proc, "role", "")):
+            continue
+        ran = monitor._elapsed_seconds(getattr(proc, "elapsed", ""))
+        since = now - ran if type(ran) in (int, float) and ran >= 0 else None
+        held = found.get(task)
+        found[task] = since if held is None else held if since is None else min(held, since)
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -1617,8 +1647,9 @@ class Board:
         try:
             processes = self.process_source()
             live = live_tasks(processes)
+            debug_live = debug_tasks(processes, now)
         except Exception as exc:
-            processes, live = None, {}
+            processes, live, debug_live = None, {}, {}
             problems.append(f"PROCESS_TABLE_UNAVAILABLE ({type(exc).__name__})")
         try:
             clis = self.cli_source(processes) if processes is not None else None
@@ -1638,7 +1669,8 @@ class Board:
             open_debug = {}
             problems.append(f"D6_REGISTRY_UNAVAILABLE ({type(exc).__name__})：正在 Debug 的單暫不顯示")
         store_changed = self.scan.changed(now)
-        inputs = (tuple(sorted(live.items())), tuple(problems), tuple(sorted((clis or {}).items())),
+        inputs = (tuple(sorted(live.items())), tuple(sorted(debug_live)), tuple(problems),
+                  tuple(sorted((clis or {}).items())),
                   clis is None, tuple(sorted((k, v[0]) for k, v in open_debug.items()
                                              if type(v) is tuple and v)),
                   json.dumps([badges, sorted(closed_prs or ()), issues, issue_total, asks, advisor],
@@ -1658,7 +1690,8 @@ class Board:
                                     debugging=debug_runs(
                                         open_debug,
                                         {name for s in summaries.values()
-                                         for name in s.get("debug_d6", ())}, now))
+                                         for name in s.get("debug_d6", ())}, now),
+                                    debug_live=debug_live)
         attach_ci(cards, badges)
         umbrellas, umbrella_problem = read_umbrellas()
         if umbrella_problem:

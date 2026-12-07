@@ -11634,6 +11634,21 @@ class RouteDelegateTests(unittest.TestCase):
         self.assertEqual(runs[50], ("repair", "f" * 32))
         self.assertEqual((runs[20], runs[30], runs[11]), ((), (), ()))
 
+    def test_a_high_debug_command_gives_its_task_and_is_no_developer_run(self):
+        """#3650: `task high-debug <Task>` names the Task under AI Debug; it is
+        never evidence of a Developer run, and no other argv text is kept."""
+        entries = self.ENTRIES + [
+            (60, 1, 60, "03:00", "S", "/opt/venv/bin/llmtool task high-debug " + "A" * 32
+             + " --executor-task work-agy-1-20261207 --pr 7 --early words"),
+            (61, 60, 60, "02:00", "S", "/opt/bin/codex exec diagnose"),
+            (70, 1, 70, "03:00", "S", "/opt/venv/bin/llmtool task high-debug --pr 7"),
+        ]
+        procs = {p.pid: p for p in self.processes(entries)}
+        self.assertEqual((procs[60].debug_task, procs[60].llmtool_run), ("a" * 32, ()))
+        self.assertEqual([procs[pid].debug_task for pid in (10, 20, 30, 50, 61, 70)], [""] * 6)
+        self.assertEqual(mon.route_delegates(list(procs.values()), NOW),
+                         mon.route_delegates(self.processes(), NOW))
+
     def test_route_processes_need_an_llmtool_developer_run_above_them(self):
         found = mon.route_delegates(self.processes(), NOW)
         self.assertEqual(sorted(found, key=lambda item: item.route), [

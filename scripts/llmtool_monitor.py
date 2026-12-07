@@ -177,6 +177,10 @@ class Process:
     # #2311: an llmtool CLI's (subcommand, 32-hex Task id or "") when it runs a
     # Task command that can start a Developer; checked tokens only.
     llmtool_run: tuple = ()
+    # The 32-hex Task id of a running `llmtool task high-debug <Task>` ("" for
+    # any other command); checked token only. An AI Debug shows here from its
+    # first second, before its Debug worktree is registered (#3650).
+    debug_task: str = ""
 
 
 SAFE_NAME = re.compile(r"[^A-Za-z0-9._+-]")
@@ -295,9 +299,11 @@ def _llmtool_role(command: str) -> str:
 
 # #2311: `llmtool task <command>` runs that can start a Developer.
 LLMTOOL_DEVELOPER_RUNS = ("delegate", "repair")
+# #3650: `llmtool task high-debug <Task>` runs an AI Debug for that Task.
+LLMTOOL_DEBUG_RUNS = ("high-debug",)
 
 
-def _llmtool_run(command: str) -> tuple:
+def _llmtool_run(command: str, runs: tuple = LLMTOOL_DEVELOPER_RUNS) -> tuple:
     """(subcommand, 32-hex Task id or "") of `llmtool task <run>`, else ().
     Only the allowlisted subcommand word and a strict 32-hex token are kept,
     never any other argv text (see _row_facts)."""
@@ -305,7 +311,7 @@ def _llmtool_run(command: str) -> tuple:
         command = command[1:-1]
     parts = command.split()
     for i in range(len(parts) - 1):
-        if parts[i] == "task" and parts[i + 1] in LLMTOOL_DEVELOPER_RUNS:
+        if parts[i] == "task" and parts[i + 1] in runs:
             task = next((part.lower() for part in parts[i + 2:] if HEX_TASK_ID.fullmatch(part)), "")
             return (parts[i + 1], task)
     return ()
@@ -454,15 +460,18 @@ def _argv_digest(command: str) -> bytes:
 
 def _row_facts(command: str) -> tuple:
     """(role, safe name, remote-test job, codex exec, gw run, drive task, llmtool
-    run) of a command line; only these sanitized results are ever stored."""
+    run, AI Debug task) of a command line; only these sanitized results are
+    ever stored."""
     role = classify(command)
     job = _remote_test_job(command)
     drive_task = _llmtool_drive_task(command) if role == "llmtool drive" else ""
+    llmtool = role in ("llmtool CLI", "llmtool drive")
     return (role, safe_name(command), job,
             role is not None and role.startswith("Codex CLI") and _codex_exec_command(command),
             _gw_run_job(command, role),
             drive_task,
-            _llmtool_run(command) if role in ("llmtool CLI", "llmtool drive") else ())
+            _llmtool_run(command) if llmtool else (),
+            (_llmtool_run(command, LLMTOOL_DEBUG_RUNS) or ("", ""))[1] if llmtool else "")
 
 
 def parse_processes(output: str, self_pid: int, remembered: dict | None = None) -> Snapshot:
@@ -553,7 +562,8 @@ def snapshot_from(entries, self_pid: int, remembered: dict | None = None) -> Sna
             role += " (zombie)"
         result.append(Process(pid, ppid, pgid, elapsed, stat, role, facts[1], owner, facts[2],
                               facts[3], facts[4], facts[5] if len(facts) > 5 else "",
-                              facts[6] if len(facts) > 6 else ()))
+                              facts[6] if len(facts) > 6 else (),
+                              facts[7] if len(facts) > 7 else ""))
     watched = {g: {pid for pid, row in rows.items() if row[1] == g} for g in groups}
     watched.update(orphans)
     lingering = sorted(
