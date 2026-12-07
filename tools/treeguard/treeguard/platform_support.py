@@ -21,12 +21,15 @@ Inputs (plain facts, passed by the caller)::
 Behaviour.  The module is pure: it performs no file, process, network or
 environment access, never raises, and imports nothing from the other
 TreeGuard modules.  It never places an input value into a reason; every
-reason is a fixed literal.  A string input is coerced to a plain built-in
-string before comparison, and no method that a ``str`` subclass could
-override (``strip``, ``lower``, ...) is ever invoked on it; an input that
-is not a string or cannot be coerced this way (including a ``str``
-subclass whose coercion raises) produces the fixed ``invalid-input``
-reason.  ``check_support(...)`` returns the list of
+reason is a fixed literal.  Each input is accepted only when it is a
+plain built-in string: the plainness test is the identity check
+``type(value) is str``, which performs no call on the input at all, so
+no code a ``str`` subclass could override (``strip``, ``lower``,
+``__str__``, ``__bytes__``, ``__fspath__``, ...) is ever executed --
+neither for the comparison nor for any conversion.  A ``str`` subclass
+or any other non-string input produces the fixed ``invalid-input``
+reason.
+``check_support(...)`` returns the list of
 every refusal reason in a fixed order (operating system first, then the
 repository filesystem, then the worktree filesystem).  An empty list
 means supported.
@@ -101,8 +104,10 @@ Fixed refusal reasons (one per distinct problem, in this order when
 several apply):
 
     invalid-input
-        One of the inputs was not a string.  This is the only reason
-        returned in that case, even if the other inputs are also wrong.
+        One of the inputs was not a plain built-in string (in
+        particular, a ``str`` subclass is not accepted).  This is the
+        only reason returned in that case, even if the other inputs
+        are also wrong.
     unsupported-os
         The operating system name is neither macOS (Darwin) nor Linux.
     network-filesystem (repository)
@@ -193,27 +198,18 @@ _NETWORK_FS_NAMES = frozenset((
 
 
 def _is_string(value):
-    """Return True iff ``value`` is a string (not a bool)."""
-    return isinstance(value, str) and not isinstance(value, bool)
+    """Return True iff ``value`` is a plain built-in string.
 
-
-def _to_plain_str(value):
-    """Return a plain built-in ``str`` for ``value`` or ``None``.
-
-    A ``str`` subclass may override methods such as ``strip`` or
-    ``lower`` to raise; ``check_support`` must not invoke any method
-    that a subclass could override.  Coercing with ``str(value)`` calls
-    only the value itself (never a method on it) and yields a plain
-    built-in string, whose ``strip`` and ``lower`` are the safe
-    built-in implementations.  ``None`` is returned when coercion is
-    impossible (the value is not a string, or ``str(value)`` raises).
+    The identity check ``type(value) is str`` is exact: a ``bool``
+    (whose type is ``bool``) is rejected, and a ``str`` subclass is
+    rejected as well, because accepting it would require executing
+    code the subclass could override (``strip``, ``lower``,
+    ``__str__``, ``__bytes__``, ``__fspath__``, ...) that might
+    raise, perform I/O or substitute a different name.  No method on
+    the input is ever called, so the check cannot raise and remains
+    fully pure.
     """
-    if not _is_string(value):
-        return None
-    try:
-        return str(value)
-    except Exception:
-        return None
+    return type(value) is str
 
 
 def _reason_code(code, location):
@@ -250,25 +246,23 @@ def check_support(os_name, repository_filesystem, worktree_filesystem):
     """
     reasons = []
 
-    # Coerce each string input to a plain built-in string without
-    # invoking any method a str subclass could override.  If any input
-    # is not a string, or coercion fails, return the single fixed
-    # invalid-input reason and never raise.
-    plain_os = _to_plain_str(os_name)
-    plain_repo = _to_plain_str(repository_filesystem)
-    plain_work = _to_plain_str(worktree_filesystem)
-    if plain_os is None or plain_repo is None or plain_work is None:
+    # Accept only plain built-in strings.  A str subclass or any other
+    # non-string yields the single fixed invalid-input reason; no
+    # code on the input is executed, so this cannot raise.
+    if (not _is_string(os_name)
+            or not _is_string(repository_filesystem)
+            or not _is_string(worktree_filesystem)):
         return [REASON_INVALID_INPUT]
 
-    lowered_os = plain_os.strip().lower()
+    lowered_os = os_name.strip().lower()
     if lowered_os not in _SUPPORTED_OS_NAMES:
         reasons.append(REASON_UNSUPPORTED_OS)
 
-    repo_code = _fs_reason_for(plain_repo)
+    repo_code = _fs_reason_for(repository_filesystem)
     if repo_code is not None:
         reasons.append(_reason_code(repo_code, _LOCATION_REPOSITORY))
 
-    work_code = _fs_reason_for(plain_work)
+    work_code = _fs_reason_for(worktree_filesystem)
     if work_code is not None:
         reasons.append(_reason_code(work_code, _LOCATION_WORKTREE))
 
