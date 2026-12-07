@@ -32,9 +32,10 @@ documented order::
        A partial-clone or promisor configuration: the presence of a
        config key ``remote.<name>.promisor``,
        ``remote.<name>.partialclone`` or
-       ``remote.<name>.partialclonefilter`` for any ``<name>``, or
-       the key ``extensions.partialclone`` (the key's value is
-       irrelevant).
+       ``remote.<name>.partialclonefilter`` for any non-empty
+       ``<name>`` (the remote name may itself contain dots, e.g.
+       ``remote.team.origin.promisor``), or the key
+       ``extensions.partialclone`` (the key's value is irrelevant).
     2. ``filter-driver``
        A filter driver configured: the presence of a config key under
        the ``filter`` section, e.g. ``filter.lfs.process``.
@@ -105,9 +106,13 @@ def _valid_attributes(attributes):
 def _is_partial_clone_key(key):
     if key == _EXTENSIONS_PARTIALCLONE_KEY:
         return True
-    parts = key.split('.')
-    return (len(parts) == 3 and parts[0] == 'remote' and
-            parts[2] in _PARTIAL_CLONE_SUFFIXES)
+    # A remote name may contain dots (e.g. the section
+    # ``remote.team.origin``), so match on the ``remote.`` prefix and
+    # the final variable name rather than on a fixed number of parts.
+    prefix = 'remote.'
+    return (key.startswith(prefix) and
+            key[len(prefix):] and
+            key.rsplit('.', 1)[-1] in _PARTIAL_CLONE_SUFFIXES)
 
 
 def _is_filter_driver_key(key):

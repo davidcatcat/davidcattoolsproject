@@ -97,6 +97,25 @@ class PartialCloneReasonTest(unittest.TestCase):
             evaluate([('extensions.partialclone', 'origin')], [], False),
             [REASON_PARTIAL_CLONE])
 
+    def test_dotted_remote_name_promisor_key_gives_the_reason(self):
+        # The remote name itself may contain dots (the section is
+        # ``remote.team.origin``), so the check must look at the final
+        # variable, not at a fixed number of parts.
+        self.assertEqual(
+            evaluate([('remote.team.origin.promisor', 'true')], [], False),
+            [REASON_PARTIAL_CLONE])
+
+    def test_dotted_remote_name_partialclone_key_gives_the_reason(self):
+        self.assertEqual(
+            evaluate([('remote.team.origin.partialclone', 'true')], [], False),
+            [REASON_PARTIAL_CLONE])
+
+    def test_dotted_remote_name_plain_key_is_not_a_reason(self):
+        self.assertEqual(
+            evaluate([('remote.team.origin.url', 'https://example.invalid/a')],
+                     [], False),
+            _supported())
+
     def test_extensions_partialclone_is_a_reason_regardless_of_value(self):
         for value in ('origin', 'upstream', ''):
             self.assertEqual(
