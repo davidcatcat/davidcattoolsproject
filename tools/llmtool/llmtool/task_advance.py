@@ -2170,7 +2170,39 @@ def _module_in_write(module, write_paths, listed_paths=None):
     return False
 
 
-def _outside_write_stems(record, modules):
+def _d6_holds_file(path, d6_root):
+    """True when the D6 root shows path as an existing file inside it."""
+    if type(d6_root) is not str or not os.path.isdir(d6_root) or type(path) is not str:
+        return False
+    try:
+        root_real = Path(d6_root).resolve()
+        candidate = (root_real / path).resolve()
+        return candidate.is_relative_to(root_real) and candidate.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _module_in_scope(module, paths, listed_paths, d6_root=None):
+    """True when paths name or hold one failing module. Any doubt says True.
+
+    A bare name the D6 shows as one existing file in a fixed test directory is
+    that file and is judged by its full path, as before #3610's listed-file
+    match; when another listed file of that file name also exists in the D6,
+    the name is doubt. Otherwise a bare name is matched to the Task's own
+    listed files (_module_in_write with listed_paths).
+    """
+    if type(module) is str and '/' not in module:
+        resolved = _resolve_bare_modules([module], d6_root)[0]
+        if resolved != module:
+            others = [path for path in _listed_module_files(module, listed_paths)
+                      if path != resolved]
+            if any(_d6_holds_file(path, d6_root) for path in others):
+                return True
+            return _module_in_write(resolved, paths, listed_paths)
+    return _module_in_write(module, paths, listed_paths)
+
+
+def _outside_write_stems(record, modules, d6_root=None):
     """The failing module names when every one lies outside the write list, else None."""
     stems = _failing_module_stems(modules)
     write_paths = _task_write_paths(record)
@@ -2181,10 +2213,11 @@ def _outside_write_stems(record, modules):
     # happens to share the base name with.
     # A bare name is matched to the Task's own listed files (write and read) as
     # well, so a test file outside the two fixed test directories is judged as
-    # the file it is; two listed files of that name are doubt, so no stop.
+    # the file it is; two listed files of that name are doubt, so no stop. A
+    # bare name the D6 shows as one fixed-directory file stays that file.
     read_paths = _task_read_paths(record)
     listed = list(write_paths) + (list(read_paths) if read_paths is not None else [])
-    if any(_module_in_write(module, write_paths, listed)
+    if any(_module_in_scope(module, write_paths, listed, d6_root)
            for module in _distinct_modules(modules)):
         return None
     return stems
@@ -2211,7 +2244,7 @@ def _task_read_paths(record):
     return paths
 
 
-def _outside_read_stems(record, modules):
+def _outside_read_stems(record, modules, d6_root=None):
     """The failing module names when every one lies outside read, else None.
 
     The Developer may read its read and its write paths, so both count as
@@ -2226,7 +2259,7 @@ def _outside_read_stems(record, modules):
     visible = list(read_paths) + list(write_paths)
     # A bare name is also matched to the Task's own listed files by file name,
     # so a visible test file outside the fixed test directories counts as seen.
-    if any(_module_in_write(module, visible, visible)
+    if any(_module_in_scope(module, visible, visible, d6_root)
            for module in _distinct_modules(modules)):
         return None
     return stems
@@ -2302,14 +2335,14 @@ def _same_out_of_write_failure(record, related, number, head, current_modules,
     and the caller stops with SAME_OUT_OF_READ_FAILURE instead
     (_same_failure_code). Otherwise the #3319 result is returned unchanged.
     """
-    current = _outside_write_stems(record, current_modules)
+    current = _outside_write_stems(record, current_modules, d6_root)
     if current is None:
         return None
     # #3610: every failing file outside read is outside write as well (the
     # Developer reads read and write), so the read stop is the narrower case of
     # this one and is chosen first. It is judged on the record alone, so the
     # same inputs always give the same code.
-    outside_read = _outside_read_stems(record, current_modules)
+    outside_read = _outside_read_stems(record, current_modules, d6_root)
     claim = _last_counted_test_repair(related, number, head)
     if claim is None:
         return None

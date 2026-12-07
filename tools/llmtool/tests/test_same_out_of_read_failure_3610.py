@@ -388,6 +388,31 @@ class BareNameInOtherTestDirectoryTests(unittest.TestCase):
         self.assertEqual(task_advance._same_failure_code(result), READ_STOP)
         self.assertEqual(result['outside_read_files'], [self.LLMTOOL_PATH])
 
+    def test_bare_name_the_d6_shows_in_a_fixed_directory_is_that_file(self):
+        # The D6 holds the module only in tools/llmtool/tests, so the bare name
+        # is that file, as before: the Task's same-named write file in another
+        # directory (absent from the D6) does not take it into scope.
+        record = self._record([self.TREEGUARD_PATH], READ_OUTSIDE)
+        d6_root = self._d6_with(self.LLMTOOL_PATH)
+        self.assertEqual(task_advance._outside_write_stems(
+            record, [self.MODULE], d6_root), [self.MODULE])
+        result = self._gate(record, d6_root=d6_root)
+        self.assertEqual(task_advance._same_failure_code(result), READ_STOP)
+        self.assertEqual(result['outside_read_files'], [self.LLMTOOL_PATH])
+        # Without the D6 the listed write file decides, so no stop.
+        self.assertIsNone(self._gate(record))
+
+    def test_bare_name_in_both_d6_files_is_doubt_so_no_stop(self):
+        # The D6 holds the module in tools/llmtool/tests and the Task's own
+        # write file of that name exists too: which one failed is unknown.
+        record = self._record([self.TREEGUARD_PATH], READ_OUTSIDE)
+        d6_root = self._d6_with(self.LLMTOOL_PATH, self.TREEGUARD_PATH)
+        self.assertIsNone(task_advance._outside_write_stems(
+            record, [self.MODULE], d6_root))
+        self.assertIsNone(task_advance._outside_read_stems(
+            record, [self.MODULE], d6_root))
+        self.assertIsNone(self._gate(record, d6_root=d6_root))
+
     def test_changed_set_still_gives_no_stop(self):
         record = self._record([self.SOURCE_PATH], READ_OUTSIDE + [self.TREEGUARD_PATH])
         self.assertIsNone(self._gate(record, previous=['test_scope_gate_other']))
