@@ -91,8 +91,8 @@ def failure_excerpt(outputs,work,home):
             without_test_id=re.sub(r"\([A-Za-z0-9_.]+\)","()",line)
             if not SENSITIVE.search(without_test_id): return line
         return None
-    for output in outputs:
-        lines=output.decode("utf8","replace").splitlines()
+    def report_lines(lines):
+        found=[]
         index=0
         while index<len(lines):
             if not re.match(r"^(?:FAIL|ERROR): ",lines[index]): index+=1; continue
@@ -109,9 +109,37 @@ def failure_excerpt(outputs,work,home):
                 line=safe_line(lines[index])
                 if line is not None: block.append(line)
                 index+=1
-            blocks.extend(block)
+            found.extend(block)
+        return found
+    def tail_lines(lines):
+        kept=[]; size=0
+        for line in reversed(lines):
+            safe=safe_line(line)
+            if safe is None: continue
+            encoded=(safe+"\n").encode("utf8")
+            if len(kept)>=40 or size+len(encoded)>4096: break
+            kept.append(safe); size+=len(encoded)
+        kept.reverse()
+        return kept
+    # failed_outputs holds stdout and stderr for each failed module, in order.
+    # #3811: a module that aborts prints no unittest report block, so keep the
+    # filtered tail of its output instead of returning an empty excerpt. Report
+    # blocks stay first so a module that prints one keeps its earlier excerpt.
+    tails=[]
+    for offset in range(0,len(outputs),2):
+        pair=outputs[offset:offset+2]
+        found=[]
+        for output in pair:
+            found.extend(report_lines(output.decode("utf8","replace").splitlines()))
+        if found:
+            blocks.extend(found)
+        else:
+            lines=[]
+            for output in pair:
+                lines.extend(output.decode("utf8","replace").splitlines())
+            tails.extend(tail_lines(lines))
     kept=[]; size=0
-    for line in blocks:
+    for line in blocks+tails:
         encoded=(line+"\n").encode("utf8")
         if len(kept)>=40 or size+len(encoded)>4096: break
         kept.append(line); size+=len(encoded)
