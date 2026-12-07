@@ -1291,6 +1291,59 @@ class ConfigDirTests(unittest.TestCase):
                     )
                 self.assertEqual(ctx.exception.code, rrp.REMOTE_TARGET_INVALID)
 
+    def test_boot_id_frame_recorded_on_success_and_timeout(self):
+        runner_ok = rrp.build_remote_runner(
+            host='host.example',
+            user='runner',
+            remote_executable='/usr/local/bin/claude',
+            remote_dir='/tmp/run',
+            expected_executable='/local/claude',
+            transport=lambda argv, _s, _t: subprocess.CompletedProcess(
+                argv, 0, b'LLMTOOL_RUN_V1:STARTED\nB boot-uuid-abc\nO 2\nokE 0\nX 0\n', b''
+            ),
+        )
+        code, out, _ = runner_ok(['/local/claude'], '/local/d6', {}, 10)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, b'ok')
+        self.assertEqual(runner_ok.last_boot_id, 'boot-uuid-abc')
+        self.assertEqual(runner_ok.last_cleanup_status, 'CONFIRMED')
+
+        def timeout_with_boot(argv, _s, _t):
+            raise subprocess.TimeoutExpired(
+                cmd=list(argv),
+                timeout=10,
+                output=b'LLMTOOL_RUN_V1:STARTED\nB boot-uuid-xyz\n',
+            )
+
+        runner_to = rrp.build_remote_runner(
+            host='host.example',
+            user='runner',
+            remote_executable='/usr/local/bin/claude',
+            remote_dir='/tmp/run',
+            expected_executable='/local/claude',
+            transport=timeout_with_boot,
+        )
+        with self.assertRaises(routes_base.RouteError) as ctx:
+            runner_to(['/local/claude'], '/local/d6', {}, 10)
+        self.assertEqual(ctx.exception.code, rrp.REMOTE_CONNECTION_LOST)
+        self.assertEqual(runner_to.last_boot_id, 'boot-uuid-xyz')
+        self.assertEqual(runner_to.last_cleanup_status, 'UNKNOWN')
+
+        runner_bad = rrp.build_remote_runner(
+            host='host.example',
+            user='runner',
+            remote_executable='/usr/local/bin/claude',
+            remote_dir='/tmp/run',
+            expected_executable='/local/claude',
+            transport=lambda argv, _s, _t: subprocess.CompletedProcess(
+                argv, 0, b'LLMTOOL_RUN_V1:STARTED\nB bad boot\nX 0\n', b''
+            ),
+        )
+        with self.assertRaises(routes_base.RouteError) as ctx_bad:
+            runner_bad(['/local/claude'], '/local/d6', {}, 10)
+        self.assertEqual(ctx_bad.exception.code, rrp.REMOTE_CONNECTION_LOST)
+        self.assertIsNone(runner_bad.last_boot_id)
+
 
 if __name__ == '__main__':
     unittest.main()

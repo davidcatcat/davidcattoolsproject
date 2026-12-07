@@ -34,52 +34,24 @@ REMOTE_HOST_HELD = 'REMOTE_HOST_HELD'
 _HOST_CHECK_TIMEOUT_SECONDS = 30
 _HOST_CHECK_ANSWER_LIMIT = 4096
 
-_HOST_PROCESS_CHECK_SCRIPT = r'''import json, os, re, sys
-
-RUN_DIR_PART = re.compile(r'^llmtool-run-dir\.[0-9a-f]{32}$')
+_HOST_BOOT_ID_SCRIPT = r'''import json, os, sys
 
 def main():
     if hasattr(os, 'geteuid') and os.geteuid() == 0:
         return {'ok': False, 'code': 'ROOT_REFUSED'}
-    if not os.path.isdir('/proc'):
-        return {'ok': False, 'code': 'PROC_UNAVAILABLE'}
-    uid = os.geteuid()
-    self_pid = str(os.getpid())
-    unreadable = False
     try:
-        entries = os.listdir('/proc')
+        with open('/proc/sys/kernel/random/boot_id', 'r', encoding='utf-8', errors='strict') as fh:
+            boot_id = fh.read().strip()
     except OSError:
-        return {'ok': False, 'code': 'PROC_UNAVAILABLE'}
-    for name in entries:
-        if not name.isdigit() or name == self_pid:
-            continue
-        proc_dir = '/proc/' + name
-        try:
-            st = os.lstat(proc_dir)
-        except OSError:
-            continue
-        if st.st_uid != uid:
-            continue
-        try:
-            cwd = os.readlink(proc_dir + '/cwd')
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except OSError:
-            unreadable = True
-            continue
-        if cwd.endswith(' (deleted)'):
-            cwd = cwd[:-10]
-        parts = [p for p in cwd.split('/') if p]
-        if any(RUN_DIR_PART.fullmatch(part) is not None for part in parts):
-            return {'ok': True, 'active': True}
-    if unreadable:
-        return {'ok': False, 'code': 'CWD_UNREADABLE'}
-    return {'ok': True, 'active': False}
+        return {'ok': False, 'code': 'BOOT_ID_UNAVAILABLE'}
+    if not boot_id or len(boot_id) > 128 or any(ord(ch) < 0x21 or ord(ch) > 0x7e for ch in boot_id):
+        return {'ok': False, 'code': 'BOOT_ID_INVALID'}
+    return {'ok': True, 'boot_id': boot_id}
 
 try:
     reply = main()
 except Exception:
-    reply = {'ok': False, 'code': 'CHECK_FAILED'}
+    reply = {'ok': False, 'code': 'BOOT_ID_FAILED'}
 sys.stdout.write(json.dumps(reply, separators=(',', ':'), sort_keys=True))
 sys.stdout.flush()
 '''
@@ -265,15 +237,19 @@ def _host_hold_path(host_key: str) -> Path:
     return _lock_dir() / f'{digest}.hold'
 
 
-def _has_host_hold(host_key: str) -> bool:
+def _read_host_hold(host_key: str) -> dict[str, Any] | None:
     hold_path = _host_hold_path(host_key)
     try:
-        os.lstat(hold_path)
+        raw = hold_path.read_text(encoding='utf-8')
     except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return True
+        return None
+    except (OSError, UnicodeError):
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _persist_host_hold(host_key: str, metadata: Mapping[str, Any]) -> None:
@@ -305,14 +281,14 @@ def _clear_host_hold(host_key: str) -> None:
     _host_hold_path(host_key).unlink(missing_ok=True)
 
 
-def _check_host_no_active_run_processes(
+def _read_host_boot_id(
     *,
     host: str,
     user: str,
     port: int | None,
     timeout: int,
     process_transport: Callable[..., Any] | None,
-) -> bool:
+) -> str | None:
     ssh_argv: list[str] = [
         'ssh',
         '-F', '/dev/null',
@@ -330,26 +306,28 @@ def _check_host_no_active_run_processes(
     try:
         result = execute_transport(
             tuple(ssh_argv),
-            _HOST_PROCESS_CHECK_SCRIPT,
+            _HOST_BOOT_ID_SCRIPT,
             min(timeout, _HOST_CHECK_TIMEOUT_SECONDS),
         )
     except Exception:
-        return False
+        return None
     stdout = getattr(result, 'stdout', None)
     returncode = getattr(result, 'returncode', None)
     if (type(returncode) is not int or returncode != 0 or
             type(stdout) is not bytes or len(stdout) > _HOST_CHECK_ANSWER_LIMIT):
-        return False
+        return None
     try:
         data = json.loads(stdout.decode('utf-8'))
     except (UnicodeError, ValueError):
-        return False
-    return (
-        type(data) is dict and
-        set(data) == {'ok', 'active'} and
-        data.get('ok') is True and
-        data.get('active') is False
-    )
+        return None
+    if (type(data) is not dict or
+            set(data) != {'ok', 'boot_id'} or
+            data.get('ok') is not True):
+        return None
+    boot_id = data.get('boot_id')
+    if not remote_run_process._is_valid_boot_id(boot_id):
+        return None
+    return boot_id
 
 
 def _write_new_inode(path: Path, data: bytes, mode: int) -> None:
@@ -530,25 +508,30 @@ def run_remote_developer(
     if lock_fd is None:
         return {'ok': False, 'code': REMOTE_HOST_BUSY, 'removal': None, 'removal_confirmed': True}
 
-    if _has_host_hold(host_key):
+    hold_info = _read_host_hold(host_key)
+    if hold_info is not None:
         cleared = False
-        if _check_host_no_active_run_processes(
-            host=entry['host'],
-            user=entry['user'],
-            port=effective_port,
-            timeout=timeout,
-            process_transport=process_transport,
-        ):
-            try:
-                _clear_host_hold(host_key)
-                cleared = True
-            except OSError:
-                cleared = False
+        recorded_hold_boot_id = hold_info.get('boot_id')
+        if remote_run_process._is_valid_boot_id(recorded_hold_boot_id):
+            current_boot_id = _read_host_boot_id(
+                host=entry['host'],
+                user=entry['user'],
+                port=effective_port,
+                timeout=timeout,
+                process_transport=process_transport,
+            )
+            if current_boot_id is not None and current_boot_id != recorded_hold_boot_id:
+                try:
+                    _clear_host_hold(host_key)
+                    cleared = True
+                except OSError:
+                    cleared = False
         if not cleared:
             _release_host_lock(host_key, lock_fd)
             return {
                 'ok': False,
                 'code': REMOTE_HOST_HELD,
+                'message': 'Host is held until confirmed cleanup or host restart.',
                 'removal': None,
                 'removal_confirmed': True,
                 'process_cleanup_confirmed': False,
@@ -563,6 +546,7 @@ def run_remote_developer(
     accepted_paths: tuple[str, ...] = ()
     hold_persisted = False
     cleanup_uncertain = False
+    recorded_boot_id: str | None = None
 
     try:
         prep = remote_run_dir.prepare(
@@ -601,6 +585,7 @@ def run_remote_developer(
                         'user': entry['user'],
                         'remote_dir': remote_dir,
                         'base': effective_base,
+                        'boot_id': None,
                     },
                 )
                 hold_persisted = True
@@ -624,7 +609,7 @@ def run_remote_developer(
                 env: Mapping[str, str] | None,
                 call_timeout: int | float,
             ) -> tuple[int, bytes, bytes]:
-                nonlocal cleanup_uncertain
+                nonlocal cleanup_uncertain, recorded_boot_id
                 if cleanup_uncertain:
                     runner.last_cleanup_status = 'UNKNOWN'
                     raise RouteError(REMOTE_PROCESS_CLEANUP_UNCONFIRMED, facts={'result_known': False})
@@ -632,10 +617,14 @@ def run_remote_developer(
                 try:
                     result = raw_runner(argv, cwd, env, call_timeout)
                 except BaseException:
+                    if raw_runner.last_boot_id is not None and recorded_boot_id is None:
+                        recorded_boot_id = raw_runner.last_boot_id
                     if transport_calls > calls_before and raw_runner.last_cleanup_status != 'CONFIRMED':
                         cleanup_uncertain = True
                     runner.last_cleanup_status = 'UNKNOWN' if cleanup_uncertain else raw_runner.last_cleanup_status
                     raise
+                if raw_runner.last_boot_id is not None and recorded_boot_id is None:
+                    recorded_boot_id = raw_runner.last_boot_id
                 if transport_calls > calls_before and raw_runner.last_cleanup_status != 'CONFIRMED':
                     cleanup_uncertain = True
                     runner.last_cleanup_status = 'UNKNOWN'
@@ -711,11 +700,27 @@ def run_remote_developer(
                     else:
                         removal_state = rem.get('code', remote_run_dir.HOST_FAILED)
                         removal_confirmed = False
-            if hold_persisted and not cleanup_uncertain:
-                try:
-                    _clear_host_hold(host_key)
-                except OSError:
-                    cleanup_uncertain = True
+            if hold_persisted:
+                if cleanup_uncertain:
+                    if recorded_boot_id is not None:
+                        try:
+                            _persist_host_hold(
+                                host_key,
+                                {
+                                    'host': host_key,
+                                    'user': entry['user'],
+                                    'remote_dir': remote_dir,
+                                    'base': effective_base,
+                                    'boot_id': recorded_boot_id,
+                                },
+                            )
+                        except OSError:
+                            pass
+                else:
+                    try:
+                        _clear_host_hold(host_key)
+                    except OSError:
+                        cleanup_uncertain = True
         finally:
             _release_host_lock(host_key, lock_fd)
 

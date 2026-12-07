@@ -265,6 +265,17 @@ def _kill_process_tree(proc, timeout):
     return proc.poll() is not None and descendants is not None and not descendants
 
 
+def _read_boot_id():
+    try:
+        with open('/proc/sys/kernel/random/boot_id', 'r', encoding='utf-8', errors='strict') as fh:
+            value = fh.read().strip()
+    except OSError:
+        return None
+    if not value or len(value) > 128 or any(ord(ch) < 0x21 or ord(ch) > 0x7e for ch in value):
+        return None
+    return value
+
+
 def _main():
     payload = json.loads(base64.b64decode('__PAYLOAD_B64__').decode('utf-8'))
     executable = payload['executable']
@@ -276,7 +287,9 @@ def _main():
     max_stderr = payload['max_stderr_bytes']
 
     deadline = time.monotonic() + timeout
-    _write_frame(b'LLMTOOL_RUN_V1:STARTED\n')
+    boot_id = _read_boot_id()
+    boot_frame = f'B {boot_id}\n'.encode('ascii') if boot_id is not None else b''
+    _write_frame(b'LLMTOOL_RUN_V1:STARTED\n' + boot_frame)
 
     if not sys.platform.startswith('linux'):
         _write_frame(b'R HOST_UNSUPPORTED\n')
@@ -487,11 +500,20 @@ class _RemoteHostRefusal(RouteError):
         super().__init__(code, facts={'cli_started': False})
 
 
+def _is_valid_boot_id(value: Any) -> bool:
+    return (
+        type(value) is str and
+        1 <= len(value) <= 128 and
+        all(0x21 <= ord(ch) <= 0x7e for ch in value)
+    )
+
+
 def _parse_framed_output(
     raw: bytes,
     *,
     max_stdout_bytes: int,
     max_stderr_bytes: int,
+    boot_id_holder: list[str | None] | None = None,
 ) -> tuple[int, bytes, bytes]:
     if not raw.startswith(_STARTED_HEADER):
         raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False})
@@ -528,6 +550,17 @@ def _parse_framed_output(
             except (UnicodeError, ValueError):
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
             return exit_code, bytes(out_buf), bytes(err_buf)
+
+        if header.startswith(b'B '):
+            try:
+                candidate = header[2:].decode('ascii')
+            except UnicodeError:
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
+            if not _is_valid_boot_id(candidate):
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
+            if boot_id_holder is not None:
+                boot_id_holder[0] = candidate
+            continue
 
         if header.startswith(b'O ') or header.startswith(b'E '):
             tag = header[:1]
@@ -606,6 +639,7 @@ def build_remote_runner(
     ) -> tuple[int, bytes, bytes]:
         del cwd, env
         runner.last_cleanup_status = 'UNKNOWN'
+        runner.last_boot_id = None
         if (type(argv) not in (list, tuple) or not argv or
                 any(type(item) is not str for item in argv) or
                 argv[0] != valid_expected_executable):
@@ -636,23 +670,28 @@ def build_remote_runner(
         except (subprocess.TimeoutExpired, TimeoutError) as exc:
             partial_stdout = getattr(exc, 'stdout', None)
             if type(partial_stdout) is bytes and partial_stdout.startswith(_STARTED_HEADER):
+                boot_id_holder: list[str | None] = [None]
                 try:
                     _parse_framed_output(
                         partial_stdout,
                         max_stdout_bytes=valid_max_stdout,
                         max_stderr_bytes=valid_max_stderr,
+                        boot_id_holder=boot_id_holder,
                     )
                 except _RemoteTimeout as rto:
+                    runner.last_boot_id = boot_id_holder[0]
                     runner.last_cleanup_status = 'CONFIRMED' if rto.cleanup_confirmed else 'UNKNOWN'
                     raise TimeoutError('remote runner timed out') from None
                 except _RemoteOutputTooLarge as rotl:
+                    runner.last_boot_id = boot_id_holder[0]
                     runner.last_cleanup_status = 'CONFIRMED' if rotl.cleanup_confirmed else 'UNKNOWN'
                     raise
                 except _RemoteHostRefusal:
+                    runner.last_boot_id = boot_id_holder[0]
                     runner.last_cleanup_status = 'CONFIRMED'
                     raise
                 except RouteError:
-                    pass
+                    runner.last_boot_id = boot_id_holder[0]
                 if time.monotonic() >= caller_deadline:
                     raise TimeoutError('remote runner timed out') from None
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
@@ -666,23 +705,33 @@ def build_remote_runner(
         if type(raw_stdout) is not bytes:
             raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False})
 
+        boot_id_holder = [None]
         try:
             exit_code, stdout_bytes, stderr_bytes = _parse_framed_output(
                 raw_stdout,
                 max_stdout_bytes=valid_max_stdout,
                 max_stderr_bytes=valid_max_stderr,
+                boot_id_holder=boot_id_holder,
             )
         except _RemoteTimeout as rto:
+            runner.last_boot_id = boot_id_holder[0]
             runner.last_cleanup_status = 'CONFIRMED' if rto.cleanup_confirmed else 'UNKNOWN'
             raise TimeoutError('remote runner timed out') from None
         except _RemoteOutputTooLarge as rotl:
+            runner.last_boot_id = boot_id_holder[0]
             runner.last_cleanup_status = 'CONFIRMED' if rotl.cleanup_confirmed else 'UNKNOWN'
             raise
         except _RemoteHostRefusal:
+            runner.last_boot_id = boot_id_holder[0]
             runner.last_cleanup_status = 'CONFIRMED'
             raise
+        except RouteError:
+            runner.last_boot_id = boot_id_holder[0]
+            raise
+        runner.last_boot_id = boot_id_holder[0]
         runner.last_cleanup_status = 'CONFIRMED'
         return exit_code, stdout_bytes, stderr_bytes
 
     runner.last_cleanup_status = 'UNKNOWN'
+    runner.last_boot_id = None
     return runner
