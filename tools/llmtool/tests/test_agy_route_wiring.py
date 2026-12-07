@@ -120,6 +120,7 @@ class AgyRouteWiringTests(unittest.TestCase):
                           bound_registration_mutation=False, audit=None,
                           store=None, verified_model='gemini-test', card_git=None,
                           ledger_record=None, pin_dispatch=None, summary='', stderr=None,
+                          fetch_result=True,
                           owner_ref=('https://github.com/davidcatcat/davidcattoolsproject/'
                                      'issues/289#issuecomment-1')):
         # #1502 WP-F: role cards go through the real build_role_cards(); only
@@ -310,6 +311,8 @@ class AgyRouteWiringTests(unittest.TestCase):
              patch.object(task_submission_cli, 'for_platform', return_value=boundary), \
              patch.object(task_submission_cli, '_task_view', return_value={}), \
              patch.object(task_submission_cli.skill_manifest, '_run_git', card_git), \
+             patch.object(task_submission_cli.source_freshness, '_fetch_origin_main',
+                          return_value=fetch_result), \
              patch.object(task_submission_cli.skill_ledger, 'record_card_delivery',
                           ledger_record), \
              patch.object(task_submission_cli.skill_ledger, 'pin_dispatch', pin_dispatch), \
@@ -1246,11 +1249,12 @@ class AgyRouteWiringTests(unittest.TestCase):
         with self.assertRaisesRegex(LLMToolError, 'recognizable credential material'):
             self._run_agy_delegate(repair_packet=packet)
 
-    def _assert_skill_refusal(self, message, **kwargs):
+    def _assert_skill_refusal(self, message, *, fetch_result=True, **kwargs):
         audit = {}
         record = Mock()
         with self.assertRaisesRegex(LLMToolError, message):
-            self._run_agy_delegate(audit=audit, ledger_record=record, **kwargs)
+            self._run_agy_delegate(audit=audit, ledger_record=record,
+                                   fetch_result=fetch_result, **kwargs)
         self.assertEqual(audit['store_writes'], [])
         self.assertEqual(audit['prompts'], [])
         record.assert_not_called()
@@ -1417,6 +1421,11 @@ class AgyRouteWiringTests(unittest.TestCase):
         status, _task, _events, prompts = self._run_agy_delegate(card_git=_CardGit(cards))
         self.assertEqual(status, 0)
         return _sent_prefix(prompts[0])
+
+    def test_failed_off_main_fetch_refuses_with_fetch_failure(self):
+        self._assert_skill_refusal(
+            task_submission_cli.SKILL_MANIFEST_FETCH_FAILED,
+            card_git=_CardGit(_CARDS, main='e' * 40), fetch_result=False)
 
     def test_production_sized_cards_fit_the_14_kib_prefix(self):
         # Real card files where the checkout has them; a card not yet on this
