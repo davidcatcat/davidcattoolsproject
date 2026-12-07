@@ -126,7 +126,7 @@ class Ec2TimeoutReportTest(unittest.TestCase):
                 ),
             ])
 
-            # Task with 1 PASS and 1 TIMEOUT (running module: test_slow_two, band: 300s-599s).
+            # Task with 1 PASS and 1 TIMEOUT (real producer appends 'TIMEOUT' to final).
             _write_task(state_dir, task_t1, [
                 _make_receipt(
                     task_id=task_t1,
@@ -144,7 +144,7 @@ class Ec2TimeoutReportTest(unittest.TestCase):
                     ended_at='2026-12-01T01:10:45Z',
                     elapsed_s=345,
                     modules=['test_one', 'test_slow_two', 'test_three'],
-                    final=['OK (skipped=1)'],
+                    final=['OK (skipped=1)', 'TIMEOUT'],
                 ),
             ])
 
@@ -161,7 +161,7 @@ class Ec2TimeoutReportTest(unittest.TestCase):
                 ),
             ])
 
-            # Task with TIMEOUT on third module, band: <60s.
+            # Task with TIMEOUT on last module (appended 'TIMEOUT' in final), band: <60s.
             _write_task(state_dir, task_t3, [
                 _make_receipt(
                     task_id=task_t3,
@@ -170,7 +170,7 @@ class Ec2TimeoutReportTest(unittest.TestCase):
                     ended_at='2026-12-01T03:00:45Z',
                     elapsed_s=45,
                     modules=['test_m1', 'test_m2', 'test_hang_three'],
-                    final=['OK', 'OK (skipped=2)'],
+                    final=['OK', 'OK (skipped=2)', 'TIMEOUT'],
                 ),
             ])
 
@@ -186,7 +186,8 @@ class Ec2TimeoutReportTest(unittest.TestCase):
             self.assertIn(
                 f'- task_id={task_t1} started_at=2026-12-01T01:05:00Z '
                 'ended_at=2026-12-01T01:10:45Z elapsed_s=345 planned=3 '
-                'running_module=test_slow_two finished=[test_one: OK (skipped=1)]',
+                'running_module=test_slow_two '
+                'finished=[test_one: OK (skipped=1), test_slow_two: TIMEOUT]',
                 output,
             )
             self.assertIn(
@@ -199,7 +200,8 @@ class Ec2TimeoutReportTest(unittest.TestCase):
                 f'- task_id={task_t3} started_at=2026-12-01T03:00:00Z '
                 'ended_at=2026-12-01T03:00:45Z elapsed_s=45 planned=3 '
                 'running_module=test_hang_three '
-                'finished=[test_m1: OK, test_m2: OK (skipped=2)]',
+                'finished=[test_m1: OK, test_m2: OK (skipped=2), '
+                'test_hang_three: TIMEOUT]',
                 output,
             )
 
@@ -265,7 +267,41 @@ class Ec2TimeoutReportTest(unittest.TestCase):
                 json.dumps({'task_id': '4' * 32, 'remote_test_receipts': 'bad'}),
                 encoding='utf-8',
             )
-            # 5. Valid record with one valid TIMEOUT receipt
+            # 5. Malformed TIMEOUT receipt with arbitrary task_id, module, or final free text
+            _write_task(state_dir, '5' * 32, [
+                _make_receipt(
+                    task_id='/var/log/malformed-task-id.log',
+                    result='TIMEOUT',
+                    started_at='2026-12-01T05:00:00Z',
+                    ended_at='2026-12-01T05:02:00Z',
+                    elapsed_s=120,
+                    modules=['test_only'],
+                    final=[],
+                ),
+            ])
+            _write_task(state_dir, '6' * 32, [
+                _make_receipt(
+                    task_id='6' * 32,
+                    result='TIMEOUT',
+                    started_at='2026-12-01T05:00:00Z',
+                    ended_at='2026-12-01T05:02:00Z',
+                    elapsed_s=120,
+                    modules=['/var/log/malformed-module.log'],
+                    final=[],
+                ),
+            ])
+            _write_task(state_dir, '7' * 32, [
+                _make_receipt(
+                    task_id='7' * 32,
+                    result='TIMEOUT',
+                    started_at='2026-12-01T05:00:00Z',
+                    ended_at='2026-12-01T05:02:00Z',
+                    elapsed_s=120,
+                    modules=['test_only'],
+                    final=['MALFORMED_FINAL_FREE_TEXT'],
+                ),
+            ])
+            # 6. Valid record with one valid TIMEOUT receipt
             _write_task(state_dir, good_id, [
                 _make_receipt(
                     task_id=good_id,
@@ -281,9 +317,12 @@ class Ec2TimeoutReportTest(unittest.TestCase):
             output = self._run_main(state_dir)
 
             self.assertIn('TIMEOUT receipts: 1', output)
-            self.assertIn('Unreadable records: 4', output)
+            self.assertIn('Unreadable records: 7', output)
             self.assertIn(f'task_id={good_id}', output)
             self.assertIn('- 60s-299s: 1', output)
+            self.assertNotIn('/var/log/malformed-task-id.log', output)
+            self.assertNotIn('/var/log/malformed-module.log', output)
+            self.assertNotIn('MALFORMED_FINAL_FREE_TEXT', output)
 
     def test_script_writes_nothing_to_state_dir_or_missing_dir(self):
         task_id = '0' * 32

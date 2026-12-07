@@ -5,7 +5,16 @@ from collections import Counter
 import json
 import math
 from pathlib import Path
+import re
 import sys
+
+
+_TASK_ID_RE = re.compile(r'[0-9a-f]{32}')
+_TIMESTAMP_RE = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ')
+_MODULE_NAME_RE = re.compile(r'test_[a-z0-9_]{1,80}')
+_FINAL_WORD_RE = re.compile(
+    r'OK|TIMEOUT|(?:OK|FAILED) \([a-z]+=[0-9]+(?:, [a-z]+=[0-9]+)*\)'
+)
 
 
 ELAPSED_BANDS = (
@@ -35,49 +44,57 @@ def elapsed_band(elapsed_s):
 
 
 def _running_module(modules, final):
-    """Return the first planned module with no final result, or UNKNOWN."""
+    """Return the module running when the timeout hit, or UNKNOWN."""
+    for index, word in enumerate(final):
+        if word == 'TIMEOUT' and index < len(modules):
+            return modules[index]
     if len(final) < len(modules):
         return modules[len(final)]
     return 'UNKNOWN'
 
 
-def _extract_timeout_receipt(record, receipt, fallback_task_id):
-    """Extract only safe, structured fields from a TIMEOUT receipt."""
+def _extract_timeout_receipt(record, receipt):
+    """Validate and extract safe, structured fields from a TIMEOUT receipt.
+
+    Returns None when any extracted field is missing or malformed.
+    """
     task_id = receipt.get('task_id')
-    if not isinstance(task_id, str) or not task_id:
-        record_task_id = record.get('task_id')
-        task_id = (record_task_id
-                   if isinstance(record_task_id, str) and record_task_id
-                   else fallback_task_id)
+    record_task_id = record.get('task_id')
+    if (type(task_id) is not str or
+            _TASK_ID_RE.fullmatch(task_id) is None or
+            (record_task_id is not None and task_id != record_task_id)):
+        return None
 
     started_at = receipt.get('started_at')
-    if not isinstance(started_at, str) or not started_at:
-        started_at = 'UNKNOWN'
-
     ended_at = receipt.get('ended_at')
-    if not isinstance(ended_at, str) or not ended_at:
-        ended_at = 'UNKNOWN'
+    if (type(started_at) is not str or
+            _TIMESTAMP_RE.fullmatch(started_at) is None or
+            type(ended_at) is not str or
+            _TIMESTAMP_RE.fullmatch(ended_at) is None):
+        return None
 
     raw_elapsed = receipt.get('elapsed_s')
-    if (isinstance(raw_elapsed, bool) or
-            not isinstance(raw_elapsed, (int, float)) or
+    if (type(raw_elapsed) not in (int, float) or
             not math.isfinite(raw_elapsed) or raw_elapsed < 0):
-        elapsed_s = None
-    else:
-        elapsed_s = raw_elapsed
+        return None
 
     raw_modules = receipt.get('modules')
-    modules = (list(raw_modules)
-               if isinstance(raw_modules, list) and
-               all(isinstance(item, str) for item in raw_modules)
-               else [])
+    if (type(raw_modules) is not list or not raw_modules or
+            any(type(item) is not str or
+                _MODULE_NAME_RE.fullmatch(item) is None
+                for item in raw_modules) or
+            len(set(raw_modules)) != len(raw_modules)):
+        return None
 
     raw_final = receipt.get('final')
-    final = (list(raw_final)
-             if isinstance(raw_final, list) and
-             all(isinstance(item, str) for item in raw_final)
-             else [])
+    if (type(raw_final) is not list or len(raw_final) > len(raw_modules) or
+            any(type(item) is not str or
+                _FINAL_WORD_RE.fullmatch(item) is None
+                for item in raw_final)):
+        return None
 
+    modules = list(raw_modules)
+    final = list(raw_final)
     finished = list(zip(modules, final))
     running = _running_module(modules, final)
 
@@ -85,8 +102,8 @@ def _extract_timeout_receipt(record, receipt, fallback_task_id):
         'task_id': task_id,
         'started_at': started_at,
         'ended_at': ended_at,
-        'elapsed_s': elapsed_s,
-        'elapsed_band': elapsed_band(elapsed_s),
+        'elapsed_s': raw_elapsed,
+        'elapsed_band': elapsed_band(raw_elapsed),
         'planned_count': len(modules),
         'finished': finished,
         'running_module': running,
@@ -152,7 +169,10 @@ def collect_timeout_receipts(state_dir):
                 continue
             if item.get('result') != 'TIMEOUT':
                 continue
-            extracted = _extract_timeout_receipt(record, item, entry.stem)
+            extracted = _extract_timeout_receipt(record, item)
+            if extracted is None:
+                record_malformed = True
+                continue
             receipts.append(extracted)
             by_running_module[extracted['running_module']] += 1
             by_elapsed_band[extracted['elapsed_band']] += 1
