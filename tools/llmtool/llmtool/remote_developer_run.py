@@ -36,7 +36,7 @@ _HOST_CHECK_TIMEOUT_SECONDS = 30
 _HOST_CHECK_ANSWER_LIMIT = 4096
 _RUN_DIR_NAME_RE = re.compile(r'/llmtool-run-dir\.([0-9a-f]{32})/files\Z')
 
-_HOST_HOLD_CHECK_SCRIPT = r'''import json, os, stat, sys, tempfile
+_HOST_HOLD_CHECK_SCRIPT = r'''import json, os, stat, sys
 
 def _valid_boot_id(value):
     return (
@@ -90,31 +90,6 @@ def _has_confirmed_termination(record_path, recorded_boot_id):
         term_data.get('boot_id') == recorded_boot_id
     )
 
-def _exclusive_create_cancel(record_path):
-    parent = os.path.dirname(record_path) or '/'
-    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix='.llmtool-cancel-')
-    try:
-        try:
-            handle = os.fdopen(fd, 'w', encoding='utf-8')
-        except BaseException:
-            os.close(fd)
-            raise
-        with handle:
-            json.dump({'decision': 'cancel'}, handle, separators=(',', ':'), sort_keys=True)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp_path, 0o600)
-        try:
-            os.link(tmp_path, record_path)
-            return True
-        except FileExistsError:
-            return False
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-
 def _evaluate_existing_record(record_path, data):
     decision = data.get('decision')
     if decision == 'cancel' and set(data) == {'decision'}:
@@ -141,10 +116,87 @@ def main():
     record_path = sys.argv[1]
 
     data, err = _read_json_file(record_path)
-    if err is None:
-        return _evaluate_existing_record(record_path, data)
-    if err != 'LAUNCH_RECORD_ABSENT':
+    if err == 'LAUNCH_RECORD_ABSENT':
+        return {'ok': True, 'state': 'RECORD_ABSENT'}
+    if err is not None:
         return {'ok': False, 'code': err}
+    return _evaluate_existing_record(record_path, data)
+
+try:
+    reply = main()
+except Exception:
+    reply = {'ok': False, 'code': 'HOLD_CHECK_FAILED'}
+sys.stdout.write(json.dumps(reply, separators=(',', ':'), sort_keys=True))
+sys.stdout.flush()
+'''
+
+_HOST_CANCEL_CLAIM_SCRIPT = r'''import json, os, stat, sys, tempfile
+
+def _valid_boot_id(value):
+    return (
+        type(value) is str and
+        1 <= len(value) <= 128 and
+        all(0x21 <= ord(ch) <= 0x7e for ch in value)
+    )
+
+def _read_json_file(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, 'LAUNCH_RECORD_ABSENT'
+    except OSError:
+        return None, 'LAUNCH_RECORD_UNREADABLE'
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 4096:
+            return None, 'LAUNCH_RECORD_INVALID'
+        raw = os.read(fd, 4097)
+    except OSError:
+        return None, 'LAUNCH_RECORD_UNREADABLE'
+    finally:
+        os.close(fd)
+    if len(raw) > 4096:
+        return None, 'LAUNCH_RECORD_INVALID'
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        return None, 'LAUNCH_RECORD_INVALID'
+    if type(data) is not dict:
+        return None, 'LAUNCH_RECORD_INVALID'
+    return data, None
+
+def _exclusive_create_cancel(record_path):
+    parent = os.path.dirname(record_path) or '/'
+    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix='.llmtool-cancel-')
+    try:
+        try:
+            handle = os.fdopen(fd, 'w', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            json.dump({'decision': 'cancel'}, handle, separators=(',', ':'), sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        try:
+            os.link(tmp_path, record_path)
+            return True
+        except FileExistsError:
+            return False
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+def main():
+    if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        return {'ok': False, 'code': 'ROOT_REFUSED'}
+    if len(sys.argv) != 2 or not sys.argv[1]:
+        return {'ok': False, 'code': 'ARGUMENT_INVALID'}
+    record_path = sys.argv[1]
 
     try:
         created_cancel = _exclusive_create_cancel(record_path)
@@ -156,12 +208,17 @@ def main():
     data, err = _read_json_file(record_path)
     if err is not None:
         return {'ok': False, 'code': err}
-    return _evaluate_existing_record(record_path, data)
+    decision = data.get('decision')
+    if decision == 'cancel' and set(data) == {'decision'}:
+        return {'ok': True, 'state': 'CANCELLED'}
+    if decision == 'launch' and set(data) == {'decision', 'boot_id'} and _valid_boot_id(data.get('boot_id')):
+        return {'ok': True, 'state': 'LAUNCHED', 'boot_id': data['boot_id']}
+    return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
 
 try:
     reply = main()
 except Exception:
-    reply = {'ok': False, 'code': 'HOLD_CHECK_FAILED'}
+    reply = {'ok': False, 'code': 'CANCEL_CLAIM_FAILED'}
 sys.stdout.write(json.dumps(reply, separators=(',', ':'), sort_keys=True))
 sys.stdout.flush()
 '''
@@ -400,15 +457,13 @@ def _launch_record_path_for(effective_base: str, remote_dir: str) -> str:
     return f'{effective_base}/llmtool-run-launch.{run_id}'
 
 
-def _check_host_hold_clearance(
+def _build_host_check_ssh_argv(
     *,
     host: str,
     user: str,
     port: int | None,
     launch_record_path: str,
-    timeout: int | float,
-    process_transport: Callable[..., Any] | None,
-) -> bool:
+) -> tuple[str, ...]:
     ssh_argv: list[str] = [
         'ssh',
         '-F', '/dev/null',
@@ -422,29 +477,98 @@ def _check_host_hold_clearance(
     if port is not None:
         ssh_argv.extend(['-p', str(port)])
     ssh_argv.extend([f'{user}@{host}', 'python3', '-I', '-X', 'utf8', '-', launch_record_path])
+    return tuple(ssh_argv)
+
+
+def _run_host_check_script(
+    *,
+    host: str,
+    user: str,
+    port: int | None,
+    launch_record_path: str,
+    script: str,
+    timeout: int | float,
+    process_transport: Callable[..., Any] | None,
+) -> dict[str, Any] | None:
+    ssh_argv = _build_host_check_ssh_argv(
+        host=host,
+        user=user,
+        port=port,
+        launch_record_path=launch_record_path,
+    )
     execute_transport = process_transport if process_transport is not None else remote_run_process._ssh_transport
     try:
         result = execute_transport(
-            tuple(ssh_argv),
-            _HOST_HOLD_CHECK_SCRIPT,
+            ssh_argv,
+            script,
             min(timeout, _HOST_CHECK_TIMEOUT_SECONDS),
         )
     except Exception:
-        return False
+        return None
     stdout = getattr(result, 'stdout', None)
     returncode = getattr(result, 'returncode', None)
     if (type(returncode) is not int or returncode != 0 or
             type(stdout) is not bytes or len(stdout) > _HOST_CHECK_ANSWER_LIMIT):
-        return False
+        return None
     try:
         data = json.loads(stdout.decode('utf-8'))
     except (UnicodeError, ValueError):
-        return False
-    if (type(data) is not dict or
-            set(data) != {'ok', 'state'} or
-            data.get('ok') is not True):
+        return None
+    if type(data) is not dict or data.get('ok') is not True:
+        return None
+    return data
+
+
+def _check_host_hold_clearance(
+    *,
+    host: str,
+    user: str,
+    port: int | None,
+    launch_record_path: str,
+    timeout: int | float,
+    process_transport: Callable[..., Any] | None,
+) -> bool:
+    data = _run_host_check_script(
+        host=host,
+        user=user,
+        port=port,
+        launch_record_path=launch_record_path,
+        script=_HOST_HOLD_CHECK_SCRIPT,
+        timeout=timeout,
+        process_transport=process_transport,
+    )
+    if data is None or set(data) != {'ok', 'state'}:
         return False
     return data.get('state') in ('CANCELLED', 'TERMINATED', 'REBOOTED')
+
+
+def _attempt_cancel_claim(
+    *,
+    host: str,
+    user: str,
+    port: int | None,
+    launch_record_path: str,
+    timeout: int | float,
+    process_transport: Callable[..., Any] | None,
+) -> tuple[str, str | None]:
+    data = _run_host_check_script(
+        host=host,
+        user=user,
+        port=port,
+        launch_record_path=launch_record_path,
+        script=_HOST_CANCEL_CLAIM_SCRIPT,
+        timeout=timeout,
+        process_transport=process_transport,
+    )
+    if data is None:
+        return ('UNKNOWN', None)
+    if set(data) == {'ok', 'state'} and data.get('state') == 'CANCELLED':
+        return ('CANCELLED', None)
+    if (set(data) == {'ok', 'state', 'boot_id'} and
+            data.get('state') == 'LAUNCHED' and
+            remote_run_process._is_valid_boot_id(data.get('boot_id'))):
+        return ('LAUNCHED', data['boot_id'])
+    return ('UNKNOWN', None)
 
 
 def _write_new_inode(path: Path, data: bytes, mode: int) -> None:
@@ -672,6 +796,7 @@ def run_remote_developer(
     accepted_paths: tuple[str, ...] = ()
     hold_persisted = False
     cleanup_uncertain = False
+    last_runner_error_code: str | None = None
 
     try:
         prep = remote_run_dir.prepare(
@@ -736,14 +861,20 @@ def run_remote_developer(
                 env: Mapping[str, str] | None,
                 call_timeout: int | float,
             ) -> tuple[int, bytes, bytes]:
-                nonlocal cleanup_uncertain
+                nonlocal cleanup_uncertain, last_runner_error_code
                 if cleanup_uncertain:
                     runner.last_cleanup_status = 'UNKNOWN'
                     raise RouteError(REMOTE_PROCESS_CLEANUP_UNCONFIRMED, facts={'result_known': False})
                 calls_before = transport_calls
                 try:
                     result = raw_runner(argv, cwd, env, call_timeout)
-                except BaseException:
+                except BaseException as exc:
+                    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+                        last_runner_error_code = REMOTE_RUN_TIMEOUT
+                    elif isinstance(exc, RouteError):
+                        last_runner_error_code = exc.code
+                    else:
+                        last_runner_error_code = REMOTE_CALLER_FAILED
                     if transport_calls > calls_before and raw_runner.last_cleanup_status != 'CONFIRMED':
                         cleanup_uncertain = True
                     runner.last_cleanup_status = (
@@ -827,7 +958,38 @@ def run_remote_developer(
                         removal_state = rem.get('code', remote_run_dir.HOST_FAILED)
                         removal_confirmed = False
             if hold_persisted:
-                if cleanup_uncertain:
+                if cleanup_uncertain and launch_record_path is not None:
+                    claim_state, launch_boot_id = _attempt_cancel_claim(
+                        host=entry['host'],
+                        user=entry['user'],
+                        port=effective_port,
+                        launch_record_path=launch_record_path,
+                        timeout=timeout,
+                        process_transport=process_transport,
+                    )
+                    if claim_state == 'CANCELLED':
+                        try:
+                            _clear_host_hold(host_key)
+                            cleanup_uncertain = False
+                            if failure_code is None:
+                                failure_code = last_runner_error_code or REMOTE_CALLER_FAILED
+                        except OSError:
+                            cleanup_uncertain = True
+                    else:
+                        hold_metadata: dict[str, Any] = {
+                            'host': host_key,
+                            'user': entry['user'],
+                            'remote_dir': remote_dir,
+                            'base': effective_base,
+                            'launch_record_path': launch_record_path,
+                        }
+                        if claim_state == 'LAUNCHED' and launch_boot_id is not None:
+                            hold_metadata['boot_id'] = launch_boot_id
+                        try:
+                            _persist_host_hold(host_key, hold_metadata)
+                        except OSError:
+                            pass
+                elif cleanup_uncertain:
                     try:
                         _persist_host_hold(
                             host_key,
