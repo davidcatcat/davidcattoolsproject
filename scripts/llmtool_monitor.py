@@ -4315,6 +4315,9 @@ def ci_head_runs(payload) -> dict:
 REQUIRED_CHECKS = {"check (Linux 3.14)": "linux", "check (macOS 3.13)": "mac",
                    "check (docs)": "docs"}
 
+# Shard jobs of the two CI workflows, by the start of their job name.
+SHARD_CHECKS = (("shards (", "mac"), ("linux shard ", "linux"))
+
 # One read per refresh for every open PR: its head, changed paths (which
 # checks its workflows' path filters require) and the head commit's check runs.
 # isDraft and isCrossRepository keep the board's draft step and fork filter
@@ -4359,6 +4362,12 @@ class HeadChecks:
     required: frozenset | None
     runs: dict | None
     draft: bool = False
+    # The checks whose workflow has a shard job on this commit that has not
+    # finished. A labelled Mac run starts its shards first and reports
+    # `check (macOS 3.13)` last, so until then `runs` still holds the skipped
+    # check of the run before the label (PR #3747, 2026-12-07). Display only:
+    # no gate reads this.
+    parts_running: frozenset = frozenset()
 
 
 def _ci_path_class(path: str) -> str:
@@ -4461,6 +4470,29 @@ def _rollup_runs(node: dict, sha: str):
     return {key: entry for key, (_, entry) in best.items()}
 
 
+def _rollup_parts_running(node: dict, sha: str) -> frozenset:
+    """The checks (SHARD_CHECKS) with a shard job on the head commit that is
+    not completed; empty when the list cannot be read. Display only."""
+    commits = node.get("commits")
+    entries = commits.get("nodes") if type(commits) is dict else None
+    found = set()
+    for entry in entries if type(entries) is list else ():
+        commit = entry.get("commit") if type(entry) is dict else None
+        oid = commit.get("oid") if type(commit) is dict else None
+        rollup = commit.get("statusCheckRollup") if type(oid) is str and oid.lower() == sha else None
+        contexts = rollup.get("contexts") if type(rollup) is dict else None
+        runs = contexts.get("nodes") if type(contexts) is dict else None
+        for run in runs if type(runs) is list else ():
+            name = run.get("name") if type(run) is dict else None
+            status = run.get("status") if type(run) is dict else None
+            if type(name) is not str or type(status) is not str or status.lower() == "completed":
+                continue
+            for start, key in SHARD_CHECKS:
+                if name.startswith(start):
+                    found.add(key)
+    return frozenset(found)
+
+
 def pr_head_checks(payload) -> dict:
     """{(PR number, full head SHA): HeadChecks} from one PR_CHECKS_QUERY
     answer, newest updated first; PRs from forks are left out, as on the
@@ -4520,7 +4552,8 @@ def pr_head_checks(payload) -> dict:
             required = (required_checks(paths)
                         if paths is not None and all(type(path) is str for path in paths)
                         and type(total) is int and total <= len(paths) else None)
-            result = HeadChecks(required, _rollup_runs(node, sha), draft)
+            result = HeadChecks(required, _rollup_runs(node, sha), draft,
+                                _rollup_parts_running(node, sha))
         found[(number, sha)] = result
     return found
 
