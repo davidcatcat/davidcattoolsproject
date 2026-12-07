@@ -10922,6 +10922,62 @@ class WaitingTaskTests(unittest.TestCase):
             self.assertEqual([record.task[0] for record in records], ["b", "a"])
             self.assertEqual(problem, "")
 
+    def test_the_start_up_read_finishes_the_first_pass_beside_the_screen(self):
+        """#3746: with the start-up read on, one worker takes the bounded steps
+        to the end of the first pass; meanwhile the list says it is still
+        being read and how far, never that it may be incomplete."""
+        tasks = [self.task(task=f"{index:032x}") for index in range(6)]
+        held = []
+        self.addCleanup(mon.task_catch_up_disable)
+        with self.tasks_root() as root, patch.object(mon, "WAITING_SCAN", 2):
+            self.write_tasks(root, tasks)
+            mon.task_catch_up_enable(held.append)
+            records, problem = mon.waiting_records(root)
+            self.assertIsInstance(problem, mon.TaskReading)
+            self.assertEqual(problem, "task 檔還在讀取中（已讀 2 個）")
+            line = mon.waiting_lines(records, self.NOW, problem=problem)[-1]
+            self.assertEqual(line, (f"WAITING 清單：{problem}；已找到的先列出", ""))
+            self.assertNotIn("可能不完整", line[0])
+            # the route reader shares the scan and the note; one worker serves both
+            self.assertIsInstance(mon.route_tasks(root)[1], mon.TaskReading)
+            self.assertIsInstance(mon.waiting_records(root)[1], mon.TaskReading)
+            self.assertEqual(len(held), 1)
+            held.pop()()   # the worker: no further rebuild is needed for the pass
+            self.assertEqual(held, [])
+            records, problem = mon.waiting_records(root)
+            self.assertEqual((len(records), problem), (6, ""))
+            self.assertEqual(held, [])   # a covered scan starts no worker
+
+    def test_the_start_up_read_counts_the_files_and_stops_when_turned_off(self):
+        tasks = [self.task(task=f"{index:032x}") for index in range(6)]
+        held = []
+        self.addCleanup(mon.task_catch_up_disable)
+        with self.tasks_root() as root, patch.object(mon, "WAITING_SCAN", 2):
+            self.write_tasks(root, tasks)
+            Path(root, "note.txt").write_text("not a Task file", encoding="utf-8")
+            mon.task_catch_up_enable(held.append)
+            mon.waiting_records(root)
+            scan = mon._waiting_scans[root]
+            with patch.object(scan, "step", side_effect=lambda folder: mon.task_catch_up_disable()):
+                held.pop()()   # the worker counts, takes one step, and sees the read is off
+            self.assertEqual(scan.total, 6)
+            # off again: the bounded steps and the plain wording, as before
+            self.assertEqual(mon.waiting_records(root)[1], mon.WAITING_UNSEEN)
+            self.assertEqual(held, [])
+            mon.task_catch_up_enable(held.append)
+            self.assertRegex(mon.waiting_records(root)[1],
+                             r"^task 檔還在讀取中（已讀 [0-9]+/6 個，[0-9]+%）$")
+            # a runner that cannot start a thread leaves the rebuilds stepping
+            mon.task_catch_up_disable()
+            mon.waiting_scan_reset()
+
+            def refuse(work):
+                raise RuntimeError("no thread")
+            mon.task_catch_up_enable(refuse)
+            self.assertIsInstance(mon.waiting_records(root)[1], mon.TaskReading)
+            self.assertEqual(mon._catch_up_running, set())
+            self.assertEqual(self.calls(root, 4)[-1][1], "")
+
     def test_waiting_scan_closes_its_folder_and_restarts_incomplete(self):
         tasks = [self.task(task=f"{index:032x}") for index in range(6)]
         log, opener = self.counting()
@@ -11336,6 +11392,18 @@ class RouteRowTests(unittest.TestCase):
         self.assertEqual(stale["AGY"].next, "無（白板 31 分鐘沒更新）")
         missing = self.by_name(self.rows(board=mon.PmBoard("missing", None, [], [], [])))
         self.assertEqual(missing["AGY"].next, "未確認（PM 白板檔不存在）")
+
+    def test_a_start_up_read_in_progress_is_said_as_reading_not_as_a_shortfall(self):
+        """#3746: every route stays 未確認 until the Task folder is read, and
+        says that it is still being read."""
+        note = mon._reading_note(3, 12)
+        rows = self.rows(task_problem=note)
+        self.assertEqual({row.state for row in rows}, {mon.UNCHECKED})
+        for row in rows:
+            self.assertIn("task 檔還在讀取中（已讀 3/12 個，25%），讀完才能確認有沒有工作", row.detail)
+            self.assertNotIn("未讀全", row.detail)
+        self.assertEqual(mon._reading_note(9, 4), "task 檔還在讀取中（已讀 4/4 個，100%）")
+        self.assertEqual(mon._reading_note(5, None), "task 檔還在讀取中（已讀 5 個）")
 
     def test_task_read_shortfall_never_reads_as_no_work(self):
         # Reviewer F3: with Task records not all read, no route says 可派工／沒有工作.
