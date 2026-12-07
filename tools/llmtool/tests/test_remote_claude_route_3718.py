@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,6 @@ from llmtool import config as llmtool_config
 from llmtool import doctor
 from llmtool import remote_developer_run as rdr
 from llmtool import remote_route_setting as rrs
-from llmtool import remote_run_dir
 from llmtool import task_submission_cli
 from llmtool.developer_routes import ClaudeRoute, RouteError, run_route
 from llmtool.developer_routes import base as route_base
@@ -41,6 +41,26 @@ HOST = 'r4-claude-route-host.example'
 HOST_EXE = '/opt/claude/bin/claude'
 LOCAL_PREFIX = ('/usr/bin/sandbox-exec', '-p', 'policy')
 NEW_CONTENT = b'value = 2\n'
+
+
+def _live_module(name):
+    """The module a lazy ``from .. import <name>`` in llmtool code resolves to now.
+
+    The Claude route and the doctor import the remote modules lazily. Another
+    test module may have dropped and re-imported llmtool modules after this one
+    was imported, so patches and state go to the module the production code
+    will actually use, found the same way the import statement finds it.
+    """
+    package = importlib.import_module('llmtool')
+    module = getattr(package, name, None)
+    if module is None:
+        module = importlib.import_module('llmtool.' + name)
+    return module
+
+
+def _clear_setting_caches():
+    llmtool_config._YAML_CACHE.clear()
+    _live_module('remote_route_setting').llmtool_config._YAML_CACHE.clear()
 
 
 def _host_entry(**overrides):
@@ -175,6 +195,8 @@ class _RouteFixture(unittest.TestCase):
         self.locks = base / 'locks'
         self.local_exe = str(base / 'mac-bin' / 'claude')
         self.gate_calls = []
+        # The remote run module the route's lazy import will use.
+        self.rdr = _live_module('remote_developer_run')
         # A minimal process environment, so the executor's own variables never
         # reach build_env or the setting lookup.
         env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(self.home)}
@@ -183,7 +205,7 @@ class _RouteFixture(unittest.TestCase):
         for patcher in (
                 mock.patch.dict(os.environ, env, clear=True),
                 mock.patch('llmtool.config.Path.home', return_value=self.home),
-                mock.patch.object(rdr, '_lock_dir', return_value=self.locks),
+                mock.patch.object(self.rdr, '_lock_dir', return_value=self.locks),
                 mock.patch.object(route_base.task_completion, 'collect_git_snapshot',
                                   side_effect=_git_snapshot),
                 mock.patch.object(route_base, '_git_status_paths', return_value=()),
@@ -194,7 +216,7 @@ class _RouteFixture(unittest.TestCase):
 
     def write_setting(self, value):
         text = value if isinstance(value, str) else json.dumps(value)
-        llmtool_config._YAML_CACHE.clear()
+        _clear_setting_caches()
         (self.home / '.config/llmtool' / rrs.SETTING_FILE_NAME).write_text(text, encoding='utf-8')
 
     def route(self, dir_transport=None, process_transport=None):
@@ -353,13 +375,13 @@ class RemoteRouteRunTests(_RouteFixture):
         self.assertEqual(self.gate_calls, [True])
 
     def test_existing_write_scope_check_judges_the_applied_result(self):
-        original = rdr._apply_entries_to_d6
+        original = self.rdr._apply_entries_to_d6
 
         def apply_with_stray(d6_root, entries):
             original(d6_root, entries)
             (Path(d6_root) / 'stray.txt').write_text('extra\n', encoding='utf-8')
 
-        with mock.patch.object(rdr, '_apply_entries_to_d6', side_effect=apply_with_stray):
+        with mock.patch.object(self.rdr, '_apply_entries_to_d6', side_effect=apply_with_stray):
             with self.assertRaises(RouteError) as caught:
                 self.run(self.route(_DirTransport(), _ProcessTransport()))
         self.assertEqual(caught.exception.code, 'CLAUDE_WRITE_SCOPE_VIOLATION')
@@ -434,25 +456,25 @@ class RemoteRefusalTests(_RouteFixture):
 
     def test_busy_host_refuses_with_its_own_code(self):
         self.write_setting(_remote_setting())
-        fd = rdr._acquire_host_lock(HOST)
+        fd = self.rdr._acquire_host_lock(HOST)
         self.assertIsNotNone(fd)
         try:
             self.assert_refused_before_provider('REMOTE_HOST_BUSY')
         finally:
-            rdr._release_host_lock(HOST, fd)
+            self.rdr._release_host_lock(HOST, fd)
 
     def test_held_host_refuses_with_its_own_code(self):
         self.write_setting(_remote_setting())
-        rdr._persist_host_hold(HOST, {'host': HOST})
+        self.rdr._persist_host_hold(HOST, {'host': HOST})
         self.assert_refused_before_provider('REMOTE_HOST_HELD')
 
     def test_remote_refusal_reaches_the_task_record_under_its_own_code(self):
         self.write_setting(_remote_setting())
-        fd = rdr._acquire_host_lock(HOST)
+        fd = self.rdr._acquire_host_lock(HOST)
         try:
             exc = self.assert_refused_before_provider('REMOTE_HOST_BUSY')
         finally:
-            rdr._release_host_lock(HOST, fd)
+            self.rdr._release_host_lock(HOST, fd)
         developer = {'execution': None, 'usage': None}
         task_submission_cli._claude_route_refusal_record(
             developer, exc, exc.code, model=MODEL_ID, result=None, owner_gate_denied=False)
@@ -516,7 +538,7 @@ class DoctorLineTests(unittest.TestCase):
 
     def write_setting(self, value):
         text = value if isinstance(value, str) else json.dumps(value)
-        llmtool_config._YAML_CACHE.clear()
+        _clear_setting_caches()
         (self.user / '.config/llmtool' / rrs.SETTING_FILE_NAME).write_text(text, encoding='utf-8')
 
     def transport(self, stdout=None, returncode=0, exc=None):
@@ -592,8 +614,10 @@ class DoctorLineTests(unittest.TestCase):
 
     def test_doctor_output_shows_the_line_only_with_the_remote_setting(self):
         fake = self.transport()
+        # The SSH transport of the setting module the doctor's lazy import uses.
+        live_dir = _live_module('remote_route_setting').remote_run_dir
         with mock.patch.dict(os.environ, {'LLMTOOL_HOME': str(self.state)}, clear=True), \
-                mock.patch.object(remote_run_dir, '_ssh_transport', side_effect=fake):
+                mock.patch.object(live_dir, '_ssh_transport', side_effect=fake):
             text, _degraded, _overall = doctor.doctor_output()
             self.assertNotIn('claude_route=', text)
             self.write_setting(_remote_setting())
