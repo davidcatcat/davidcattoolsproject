@@ -346,6 +346,21 @@ class AgyRetryBoundaryTaskStoreTests(unittest.TestCase):
                 self._assert_boundary_forbidden(
                     record, {'developer': replacement, 'start_failures': [entry]})
 
+    def test_agy_stopped_boundary_refused(self):
+        base = self._build_prepared_blocked_agy(code='AGY_CONFIG_INVALID')
+        stopped = dict(base['developer'], dispatch_boundary='STOPPED')
+        moved = dict(base, developer=stopped)
+        with self.assertRaises(LLMToolError) as raised:
+            self.store._write(moved, create=False)
+        self.assertEqual(raised.exception.task_store_error_code,
+                         'DIRECT_DISPATCH_BOUNDARY_INVALID')
+
+        replacement = self._pending_replacement(stopped)
+        entry = self._start_failure_entry(moved, replacement)
+        self.assertFalse(task_store._agy_start_retry_boundary_admitted(
+            moved, {'developer': replacement, 'start_failures': [entry]},
+            stopped, replacement, 'STOPPED', None))
+
     def test_refused_when_start_retry_append_is_missing(self):
         record = self._build_prepared_blocked_agy(code='AGY_CONFIG_INVALID')
         replacement = self._pending_replacement(record['developer'])
