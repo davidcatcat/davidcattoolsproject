@@ -209,7 +209,7 @@ class PaginationTest(unittest.TestCase):
                 self.assertEqual(answer.binding,
                                  g.GITHUB_CHECK_READER_INCOMPLETE)
 
-    def test_malformed_listing_envelopes_are_invalid(self):
+    def test_malformed_listing_envelopes_keep_the_result_refusal(self):
         values = (
             {'check_runs': []},
             {'total_count': 0},
@@ -220,9 +220,24 @@ class PaginationTest(unittest.TestCase):
         )
         for value in values:
             with self.subTest(value=value):
-                answer = _read(value)
+                judge = mock.Mock(wraps=result_module.check_result)
+                with mock.patch.object(g, 'check_result', judge):
+                    answer = _read(value)
+                judge.assert_called_once()
                 self.assertIsNone(answer.result)
-                self.assertEqual(answer.binding, g.GITHUB_CHECK_READER_INVALID)
+                self.assertEqual(answer.binding,
+                                 result_module.GITHUB_CHECK_RESULT_INVALID)
+
+    def test_a_malformed_later_page_is_an_incomplete_read_not_a_part(self):
+        pages = [
+            _check_listing(_check_run(10), total=2),
+            {'check_runs': []},
+        ]
+        with mock.patch.object(g, 'check_result',
+                               side_effect=AssertionError('judged a part')):
+            answer = _read(*pages)
+        self.assertIsNone(answer.result)
+        self.assertEqual(answer.binding, g.GITHUB_CHECK_READER_INCOMPLETE)
 
 
 class BindingTest(unittest.TestCase):

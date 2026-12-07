@@ -491,7 +491,13 @@ def _page_path(base, page):
 
 
 def _read_listing(read, base, key, max_bytes):
-    """Read every page of one GitHub listing and return it only when complete."""
+    """Read every page of one GitHub listing and return it only when complete.
+
+    A malformed first-page envelope is returned unchanged so the pure judge
+    refuses it with its own code; a page that cannot be read completely after
+    a well-formed first page refuses as a reader incomplete read, never as a
+    part of the listing.
+    """
     items = []
     total_count = None
     page = 1
@@ -502,7 +508,9 @@ def _read_listing(read, base, key, max_bytes):
         counted = data.get('total_count')
         runs = data.get(key)
         if (type(counted) is not int or counted < 0 or type(runs) is not list):
-            raise _invalid()
+            if page == 1:
+                return data
+            raise _Refusal(GITHUB_CHECK_READER_INCOMPLETE)
         if total_count is None:
             total_count = counted
         elif counted != total_count:
