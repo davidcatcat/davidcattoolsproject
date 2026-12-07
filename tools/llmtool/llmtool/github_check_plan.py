@@ -19,7 +19,10 @@ they produce no item and no refusal.
 
 The CI trust settings are judged by ``project_checks.py`` itself (its
 coverage reading of ``ci_trust``); the rules are used here, never restated.
-Settings that cover no GitHub check at all can never cover a GitHub-mode
+The settings are copied once into a stable snapshot; that snapshot is what
+``project_checks.py`` judges and the only place the app id and workflow paths
+are read from, so a mapping that answers differently on a later read cannot
+bring in a value that was not judged.  Settings that cover no GitHub check at all can never cover a GitHub-mode
 check, so they are refused as not acceptable.  Exactly as in
 ``project_checks.validate_project_checks``, the settings are only consulted
 when at least one GitHub-mode check is present.
@@ -83,6 +86,9 @@ REFUSAL_CODES = frozenset((
 _GITHUB_MODE = 'github'
 _OTHER_MODES = frozenset(('local', 'remote'))
 _CHECK_FIELDS = ('code_check', 'docs_check')
+# Acceptable settings nest at most five levels (settings, workflows, workflow,
+# runner label alternatives, labels); anything deeper is never acceptable.
+_SNAPSHOT_DEPTH = 8
 
 
 @dataclass(frozen=True)
@@ -157,19 +163,42 @@ def _github_entries(checks_result):
     return tuple(entries)
 
 
+def _snapshot(value, depth=0):
+    """Return a stable copy of ``value``, reading every mapping key once.
+
+    Mappings become ``dict``; ``list`` and ``tuple`` keep their exact type so
+    the ``project_checks`` type rules judge the copy as they would the input;
+    every other value is kept as it is (the accepted ones are immutable
+    exact ``str``, ``int`` or ``None``).  Nesting deeper than any acceptable
+    settings is refused.
+    """
+    if depth > _SNAPSHOT_DEPTH:
+        raise _Refusal(GITHUB_CHECK_PLAN_CI_TRUST_INVALID)
+    if isinstance(value, Mapping):
+        return {key: _snapshot(value[key], depth + 1) for key in list(value.keys())}
+    if type(value) is list:
+        return [_snapshot(item, depth + 1) for item in list(value)]
+    if type(value) is tuple:
+        return tuple(_snapshot(item, depth + 1) for item in value)
+    return value
+
+
 def _trusted_workflows(ci_trust):
     """Return ``(app_id, {github check name: workflow path})``.
 
-    Acceptability is decided by ``project_checks._covered_github_checks``; the
-    second read only collects values from settings it has accepted, and
-    refuses if that read does not agree with it.
+    The settings are first copied into one stable snapshot.  Acceptability of
+    that snapshot is decided by ``project_checks._covered_github_checks``, and
+    every value given back is read from the same snapshot it accepted, so no
+    later read of the caller's settings can bring in an unjudged value.  The
+    collection refuses if it does not agree with that judgement.
     """
-    covered = _covered_github_checks(ci_trust)
-    if type(covered) is not frozenset or not covered:
-        raise _Refusal(GITHUB_CHECK_PLAN_CI_TRUST_INVALID)
-
     settings = ci_trust.ci_trust if isinstance(ci_trust, TrustConfig) else ci_trust
     if not isinstance(settings, Mapping):
+        raise _Refusal(GITHUB_CHECK_PLAN_CI_TRUST_INVALID)
+    settings = _snapshot(settings)
+
+    covered = _covered_github_checks(settings)
+    if type(covered) is not frozenset or not covered:
         raise _Refusal(GITHUB_CHECK_PLAN_CI_TRUST_INVALID)
     app_id = settings['github_actions_app_id']
     if type(app_id) is not int or app_id < 1:

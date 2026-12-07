@@ -1,6 +1,7 @@
 """#3560: validated GitHub-mode checks -> GitHub check gate plan, fail closed."""
 
 import builtins
+from collections.abc import Mapping
 from pathlib import Path
 import socket
 import subprocess
@@ -88,6 +89,29 @@ def _trust_config(ci_trust):
 
 def _refused(code):
     return GithubCheckPlan(code=code, items=())
+
+
+class _Shifting(Mapping):
+    """Synthetic mapping whose listed keys answer differently on each read."""
+
+    def __init__(self, base, shifts):
+        self._base = dict(base)
+        self._shifts = {key: list(values) for key, values in shifts.items()}
+        self.reads = {}
+
+    def __getitem__(self, key):
+        count = self.reads.get(key, 0)
+        self.reads[key] = count + 1
+        if key in self._shifts:
+            values = self._shifts[key]
+            return values[min(count, len(values) - 1)]
+        return self._base[key]
+
+    def __iter__(self):
+        return iter(self._base)
+
+    def __len__(self):
+        return len(self._base)
 
 
 class PlanItemsTest(unittest.TestCase):
@@ -234,6 +258,59 @@ class RefusalTest(unittest.TestCase):
         result = _validated([_github('own-a', 'syn-a-code')])
         self.assertEqual(plan_github_checks(result, Exploding(_ci_trust())),
                          _refused(GITHUB_CHECK_PLAN_CI_TRUST_INVALID))
+
+    def test_settings_that_change_between_reads_use_only_the_judged_values(self):
+        # F1 (#3736 v1): a later read must not bring in an unjudged value.
+        result = _validated([_github('own-a', 'syn-a-code')])
+        valid_then_other_app = _Shifting(
+            _ci_trust(), {'github_actions_app_id': [APP_ID, APP_ID + 1]})
+        workflows = _ci_trust()['workflows']
+        shifting_path = _Shifting(
+            workflows[0], {'path': [PATH_A, 'not/a/workflow/path']})
+        valid_then_bad_path = _ci_trust()
+        valid_then_bad_path['workflows'] = [shifting_path, workflows[1]]
+        for settings in (valid_then_other_app,
+                         _Shifting(valid_then_bad_path, {})):
+            with self.subTest(settings=type(settings).__name__):
+                plan = plan_github_checks(result, settings)
+                self.assertEqual(plan.code, GITHUB_CHECK_PLAN_READY)
+                self.assertEqual(plan.items[0].app_id, APP_ID)
+                self.assertEqual(plan.items[0].workflow_path, PATH_A)
+        self.assertEqual(valid_then_other_app.reads['github_actions_app_id'], 1)
+        self.assertEqual(shifting_path.reads['path'], 1)
+
+    def test_settings_invalid_on_first_read_refuse_even_if_later_valid(self):
+        result = _validated([_github('own-a', 'syn-a-code')])
+        other_then_valid_app = _Shifting(
+            _ci_trust(), {'github_actions_app_id': [APP_ID + 1, APP_ID]})
+        workflows = _ci_trust()['workflows']
+        bad_then_valid_path = _ci_trust()
+        bad_then_valid_path['workflows'] = [
+            _Shifting(workflows[0], {'path': ['not/a/workflow/path', PATH_A]}),
+            workflows[1],
+        ]
+        for settings in (other_then_valid_app, bad_then_valid_path):
+            with self.subTest(settings=repr(settings)[:40]):
+                self.assertEqual(plan_github_checks(result, settings),
+                                 _refused(GITHUB_CHECK_PLAN_CI_TRUST_INVALID))
+
+    def test_too_deeply_nested_settings_refuse_without_raising(self):
+        result = _validated([_github('own-a', 'syn-a-code')])
+        deep = _ci_trust()
+        nested = []
+        deep['not_run_checks'] = nested
+        for _ in range(50):
+            inner = []
+            nested.append(inner)
+            nested = inner
+        cyclic = _ci_trust()
+        loop = []
+        loop.append(loop)
+        cyclic['not_run_checks'] = loop
+        for settings in (deep, cyclic):
+            with self.subTest(settings=type(settings).__name__):
+                self.assertEqual(plan_github_checks(result, settings),
+                                 _refused(GITHUB_CHECK_PLAN_CI_TRUST_INVALID))
 
     def test_raw_configuration_and_other_types_refuse(self):
         raw = [_github('own-a', 'syn-a-code')]
