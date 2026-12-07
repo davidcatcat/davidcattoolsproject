@@ -1,0 +1,629 @@
+"""#3718 R-4: the Claude route behind the explicit remote setting, its doctor line.
+
+No real SSH, network or host access: every run-directory and process call goes
+through an injected transport, local process creation is made to fail, and
+every file written lives in a temporary directory (the host lock directory
+included).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from llmtool import config as llmtool_config
+from llmtool import doctor
+from llmtool import remote_developer_run as rdr
+from llmtool import remote_route_setting as rrs
+from llmtool import remote_run_dir
+from llmtool import task_submission_cli
+from llmtool.developer_routes import ClaudeRoute, RouteError, run_route
+from llmtool.developer_routes import base as route_base
+from llmtool.developer_routes import claude as claude_module
+
+HEAD_SHA = 'a' * 40
+POLICY_SHA = 'b' * 64
+SESSION_ID = '12345678-1234-4123-8123-1234567890ab'
+MODEL_ID = 'claude-sonnet-4-20250514'
+PROMPT = 'Update target.py as the Task asks.'
+HOST = 'build-host.example'
+HOST_EXE = '/opt/claude/bin/claude'
+LOCAL_PREFIX = ('/usr/bin/sandbox-exec', '-p', 'policy')
+NEW_CONTENT = b'value = 2\n'
+
+
+def _host_entry(**overrides):
+    entry = {
+        'host': HOST,
+        'user': 'runner',
+        'repo_path': '/srv/repo',
+        'executable': HOST_EXE,
+        'config_dirs': {'acct-alpha': '/srv/claude/alpha'},
+    }
+    entry.update(overrides)
+    return entry
+
+
+def _remote_setting(**overrides):
+    value = {'runs_on': 'aws-ec2', 'account': 'acct-alpha', 'host': _host_entry()}
+    value.update(overrides)
+    return value
+
+
+class _Boundary:
+    def __init__(self):
+        self.verify_runners = []
+
+    def prepare(self, root, paths, state_dirs=()):
+        return LOCAL_PREFIX, POLICY_SHA
+
+    def verify(self, root, paths, state_dirs=(), *, runner):
+        self.verify_runners.append(runner)
+        return {'verified': True, 'policy_sha256': POLICY_SHA}
+
+
+def _git_snapshot(_root=None):
+    return SimpleNamespace(branch='task-branch', head=HEAD_SHA, clean=True)
+
+
+def _dir_snapshot(root):
+    files = {}
+    for path in sorted(Path(root).rglob('*')):
+        if path.is_file():
+            files[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {'files': files}
+
+
+def _result_event():
+    return json.dumps({
+        'type': 'result', 'subtype': 'success', 'is_error': False,
+        'session_id': SESSION_ID, 'num_turns': 2, 'duration_ms': 150,
+        'result': 'Edited target.py.',
+        'usage': {'input_tokens': 100, 'output_tokens': 25},
+        'modelUsage': {MODEL_ID: {'outputTokens': 25}},
+    })
+
+
+def _tool_event(name, key, value):
+    return json.dumps({'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+        {'type': 'tool_use', 'id': 'toolu_01', 'name': name, 'input': {key: value}}]}})
+
+
+def _decode_runner_payload(script):
+    marker = "base64.b64decode('"
+    start = script.index(marker) + len(marker)
+    end = script.index("'", start)
+    return json.loads(base64.b64decode(script[start:end]).decode('utf-8'))
+
+
+def _dir_words(argv):
+    return argv[argv.index('python3') + 5:]
+
+
+class _DirTransport:
+    """Scripted run-directory host: prepare, collect and remove answers."""
+
+    def __init__(self, entries=None):
+        self.entries = entries if entries is not None else [{
+            'path': 'target.py', 'status': 'changed', 'kind': 'file',
+            'size': len(NEW_CONTENT), 'executable': False,
+            'content_b64': base64.b64encode(NEW_CONTENT).decode('ascii')}]
+        self.directory = None
+        self.ops = []
+
+    def __call__(self, argv, script, timeout):
+        words = _dir_words(argv)
+        self.ops.append(words[0])
+        if words[0] == 'prepare':
+            self.directory = words[3]
+            answer = {'ok': True, 'directory': words[3], 'commit': HEAD_SHA}
+        elif words[0] == 'collect':
+            answer = {'ok': True, 'entries': self.entries}
+        elif words[0] == 'remove':
+            answer = {'ok': True, 'state': 'REMOVED'}
+        else:
+            raise AssertionError('unexpected run-directory operation')
+        return subprocess.CompletedProcess(argv, 0, json.dumps(answer).encode('utf-8'), b'')
+
+
+class _ProcessTransport:
+    """Scripted remote runner answer: the framed stream-json of one CLI run."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, argv, script, timeout):
+        self.calls.append((tuple(argv), script, timeout))
+        payload = _decode_runner_payload(script)
+        remote_dir = payload['dir']
+        stream = ('\n'.join((
+            _tool_event('Read', 'file_path', remote_dir + '/target.py'),
+            _tool_event('Read', 'file_path', '/srv/other/notes.txt'),
+            _tool_event('Glob', 'path', 'docs'),
+            _result_event(),
+        )) + '\n').encode('utf-8')
+        frames = (b'LLMTOOL_RUN_V1:STARTED\nB boot-one\n' +
+                  b'O %d\n' % len(stream) + stream + b'E 0\n' + b'X 0\n')
+        return subprocess.CompletedProcess(argv, 0, frames, b'')
+
+
+def _no_transport(*_args, **_kwargs):
+    raise AssertionError('no transport call expected')
+
+
+class _RouteFixture(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name).resolve()
+        self.home = base / 'home'
+        (self.home / '.config/llmtool').mkdir(parents=True)
+        self.root = base / 'd6'
+        self.root.mkdir()
+        (self.root / 'target.py').write_bytes(b'value = 1\n')
+        self.locks = base / 'locks'
+        self.local_exe = str(base / 'mac-bin' / 'claude')
+        self.gate_calls = []
+        for patcher in (
+                mock.patch('llmtool.config.Path.home', return_value=self.home),
+                mock.patch.object(rdr, '_lock_dir', return_value=self.locks),
+                mock.patch.object(route_base.task_completion, 'collect_git_snapshot',
+                                  side_effect=_git_snapshot),
+                mock.patch.object(route_base, '_git_status_paths', return_value=()),
+                mock.patch.object(subprocess, 'Popen',
+                                  side_effect=AssertionError('no local process expected'))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def write_setting(self, value):
+        text = value if isinstance(value, str) else json.dumps(value)
+        llmtool_config._YAML_CACHE.clear()
+        (self.home / '.config/llmtool' / rrs.SETTING_FILE_NAME).write_text(text, encoding='utf-8')
+
+    def route(self, dir_transport=None, process_transport=None):
+        route = ClaudeRoute({'executable': self.local_exe})
+        route.remote_dir_transport = dir_transport
+        route.remote_process_transport = process_transport
+        return route
+
+    def request(self):
+        return {'root': str(self.root), 'model': MODEL_ID, 'effort': 'medium',
+                'expected_branch': 'task-branch', 'expected_head': HEAD_SHA,
+                'read_paths': ['target.py'], 'write_paths': ['target.py'],
+                'executable': self.local_exe, 'prompt': PROMPT, 'timeout': 30}
+
+    def gate(self):
+        self.gate_calls.append(True)
+        return True
+
+    def run(self, route, boundary=None, **kwargs):
+        return run_route(route, self.request(), gate=self.gate,
+                         boundary=boundary or _Boundary(), snapshot=_dir_snapshot, **kwargs)
+
+    def expected_args(self):
+        return ClaudeRoute({'executable': self.local_exe}).build_argv(
+            self.local_exe, {'model': MODEL_ID, 'effort': 'medium', 'prompt': PROMPT})
+
+
+class SettingTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        (self.home / '.config/llmtool').mkdir(parents=True)
+        self.path = self.home / '.config/llmtool' / rrs.SETTING_FILE_NAME
+
+    def test_absent_setting_means_the_mac(self):
+        self.assertEqual(rrs.setting_path(self.home), self.path)
+        self.assertIsNone(rrs.load_claude_route_setting(self.home))
+
+    def test_explicit_mac_means_the_mac(self):
+        self.path.write_text('runs_on: mac\n', encoding='utf-8')
+        self.assertIsNone(rrs.load_claude_route_setting(self.home))
+
+    def test_remote_selection_names_one_host_entry_and_account(self):
+        self.path.write_text(json.dumps(_remote_setting()), encoding='utf-8')
+        setting = rrs.load_claude_route_setting(self.home)
+        self.assertEqual(setting.runs_on, 'aws-ec2')
+        self.assertEqual(setting.account, 'acct-alpha')
+        self.assertEqual(dict(setting.host_entry), _host_entry())
+
+    def test_malformed_settings_refuse_with_one_fixed_code(self):
+        cases = (
+            '',
+            'runs_on: aws-ec2\n',
+            'runs_on: [unclosed\n',
+            '- runs_on\n- aws-ec2\n',
+            'runs_on: mac\naccount: acct-alpha\n',
+            json.dumps(_remote_setting(runs_on='ec2')),
+            json.dumps(_remote_setting(extra='x')),
+            json.dumps(_remote_setting(account='acct-missing')),
+            json.dumps(_remote_setting(account='')),
+            json.dumps(_remote_setting(host=_host_entry(user='root'))),
+            json.dumps(_remote_setting(host=_host_entry(port=2222))),
+            json.dumps(_remote_setting(host=_host_entry(repo_path='relative/repo'))),
+            json.dumps(_remote_setting(host='not-a-mapping')),
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                llmtool_config._YAML_CACHE.clear()
+                self.path.write_text(text, encoding='utf-8')
+                with self.assertRaises(rrs.RemoteRouteSettingError) as caught:
+                    rrs.load_claude_route_setting(self.home)
+                self.assertEqual(caught.exception.code, 'REMOTE_ROUTE_SETTING_INVALID')
+                self.assertEqual(str(caught.exception), 'REMOTE_ROUTE_SETTING_INVALID')
+
+    def test_broken_symlink_setting_refuses(self):
+        os.symlink(self.home / 'missing.yaml', self.path)
+        with self.assertRaises(rrs.RemoteRouteSettingError):
+            rrs.load_claude_route_setting(self.home)
+
+
+class LocalRouteUnchangedTests(_RouteFixture):
+    def test_no_setting_runs_locally_with_the_boundary_prefix(self):
+        seen = []
+
+        def local_runner(argv, cwd, env, timeout):
+            seen.append(list(argv))
+            return 0, (_result_event() + '\n').encode('utf-8'), b''
+
+        route = self.route(_no_transport, _no_transport)
+        boundary = _Boundary()
+        result = self.run(route, boundary=boundary, runner=local_runner)
+        self.assertEqual(result.status, 'DONE')
+        self.assertEqual(seen, [list(LOCAL_PREFIX) + self.expected_args()])
+        self.assertIs(boundary.verify_runners[0], local_runner)
+        self.assertIsNone(route.process_runner({'root': str(self.root)}))
+        self.assertEqual(route.launch_prefix(LOCAL_PREFIX), LOCAL_PREFIX)
+        self.assertEqual((self.root / 'target.py').read_bytes(), b'value = 1\n')
+
+    def test_explicit_mac_setting_runs_locally(self):
+        self.write_setting('runs_on: mac\n')
+        seen = []
+
+        def local_runner(argv, cwd, env, timeout):
+            seen.append(list(argv))
+            return 0, (_result_event() + '\n').encode('utf-8'), b''
+
+        result = self.run(self.route(_no_transport, _no_transport), runner=local_runner)
+        self.assertEqual(result.status, 'DONE')
+        self.assertEqual(seen, [list(LOCAL_PREFIX) + self.expected_args()])
+
+    def test_default_hooks_keep_the_former_choice(self):
+        class _Plain(ClaudeRoute):
+            pass
+
+        plain = _Plain({'executable': self.local_exe})
+        self.assertIsNone(route_base.DeveloperRoute.process_runner(plain, {}))
+        self.assertEqual(route_base.DeveloperRoute.launch_prefix(plain, LOCAL_PREFIX),
+                         LOCAL_PREFIX)
+
+
+class RemoteRouteRunTests(_RouteFixture):
+    def setUp(self):
+        super().setUp()
+        self.write_setting(_remote_setting())
+
+    def test_remote_run_uses_same_args_maps_stream_and_applies_through_checks(self):
+        dir_t, proc_t = _DirTransport(), _ProcessTransport()
+        boundary = _Boundary()
+        result = self.run(self.route(dir_t, proc_t), boundary=boundary)
+
+        # Same CLI arguments and prompt, on the host executable, in the run directory.
+        self.assertEqual(len(proc_t.calls), 1)
+        ssh_argv, script, _timeout = proc_t.calls[0]
+        self.assertIn('runner@' + HOST, ssh_argv)
+        payload = _decode_runner_payload(script)
+        self.assertEqual(payload['args'], self.expected_args()[1:])
+        self.assertIn(PROMPT, payload['args'])
+        self.assertEqual(payload['executable'], HOST_EXE)
+        self.assertEqual(payload['dir'], dir_t.directory)
+        self.assertEqual(payload['config_dir'], '/srv/claude/alpha')
+        self.assertEqual(dir_t.ops, ['prepare', 'collect', 'remove'])
+        # Boundary probes keep the caller's (default) runner; no local prefix or process.
+        self.assertIs(boundary.verify_runners[0], route_base._default_runner)
+        # The mapped stream reached the existing collector and parser.
+        self.assertEqual(result.status, 'DONE')
+        self.assertEqual(result.summary, 'Edited target.py.')
+        self.assertEqual(result.session_id, SESSION_ID)
+        self.assertEqual(result.outside_reads,
+                         {'count': 2, 'targets': ('[outside-repo]', 'docs')})
+        # The applied file was judged by the existing second snapshot.
+        self.assertEqual(result.changed_files, ('target.py',))
+        self.assertEqual(result.cleanup_status, 'CONFIRMED')
+        self.assertEqual((self.root / 'target.py').read_bytes(), NEW_CONTENT)
+        self.assertEqual(self.gate_calls, [True])
+
+    def test_existing_write_scope_check_judges_the_applied_result(self):
+        original = rdr._apply_entries_to_d6
+
+        def apply_with_stray(d6_root, entries):
+            original(d6_root, entries)
+            (Path(d6_root) / 'stray.txt').write_text('extra\n', encoding='utf-8')
+
+        with mock.patch.object(rdr, '_apply_entries_to_d6', side_effect=apply_with_stray):
+            with self.assertRaises(RouteError) as caught:
+                self.run(self.route(_DirTransport(), _ProcessTransport()))
+        self.assertEqual(caught.exception.code, 'CLAUDE_WRITE_SCOPE_VIOLATION')
+        self.assertIn('stray.txt', caught.exception.facts['changed_files'])
+
+    def test_remote_result_screen_refusal_keeps_its_own_code_and_no_provider_result(self):
+        entries = [{'path': 'other.py', 'status': 'added', 'kind': 'file', 'size': 3,
+                    'executable': False,
+                    'content_b64': base64.b64encode(b'x=1').decode('ascii')}]
+        route = self.route(_DirTransport(entries), _ProcessTransport())
+        with self.assertRaises(RouteError) as caught:
+            self.run(route)
+        self.assertEqual(caught.exception.code, 'REMOTE_RESULT_PATH_OUTSIDE_WRITE_PATHS')
+        self.assertIs(caught.exception.facts['provider_called'], True)
+        self.assertIsNone(caught.exception.provider_evidence)
+        self.assertIsNone(route.cli_fields)
+        self.assertFalse((self.root / 'other.py').exists())
+        self.assertEqual((self.root / 'target.py').read_bytes(), b'value = 1\n')
+
+    def test_on_child_cannot_combine_with_the_remote_runner(self):
+        with self.assertRaises(RouteError) as caught:
+            self.run(self.route(_no_transport, _no_transport), on_child=lambda _pid: None)
+        self.assertEqual(caught.exception.code, 'CLAUDE_REQUEST_INVALID')
+
+
+class RemoteRefusalTests(_RouteFixture):
+    def assert_refused_before_provider(self, code, *, dir_transport=None, gate_called=True):
+        proc_calls = []
+
+        def proc_t(argv, script, timeout):
+            proc_calls.append(script)
+            raise AssertionError('the CLI must not be launched')
+
+        route = self.route(dir_transport or _no_transport, proc_t)
+        with self.assertRaises(RouteError) as caught:
+            self.run(route)
+        self.assertEqual(caught.exception.code, code)
+        self.assertEqual(proc_calls, [])
+        self.assertIsNone(caught.exception.provider_evidence)
+        self.assertIsNone(caught.exception.execution_facts)
+        self.assertEqual(self.gate_calls, [True] if gate_called else [])
+        self.assertEqual((self.root / 'target.py').read_bytes(), b'value = 1\n')
+        return caught.exception
+
+    def test_malformed_setting_refuses_before_the_gate(self):
+        for text in ('runs_on: aws-ec2\n', 'runs_on: [unclosed\n',
+                     json.dumps(_remote_setting(account='acct-missing'))):
+            with self.subTest(text=text):
+                self.gate_calls.clear()
+                self.write_setting(text)
+                self.assert_refused_before_provider('REMOTE_ROUTE_SETTING_INVALID',
+                                                    gate_called=False)
+
+    def test_unavailable_host_refuses_with_its_own_code(self):
+        self.write_setting(_remote_setting())
+
+        def ssh_os_error(argv, script, timeout):
+            raise OSError('connect failed')
+
+        def ssh_exit_255(argv, script, timeout):
+            return subprocess.CompletedProcess(argv, 255, b'', b'')
+
+        def ssh_timeout(argv, script, timeout):
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        for transport in (ssh_os_error, ssh_exit_255, ssh_timeout):
+            with self.subTest(transport=transport.__name__):
+                self.gate_calls.clear()
+                exc = self.assert_refused_before_provider('REMOTE_HOST_UNAVAILABLE',
+                                                          dir_transport=transport)
+                self.assertIs(exc.facts['provider_called'], False)
+
+    def test_busy_host_refuses_with_its_own_code(self):
+        self.write_setting(_remote_setting())
+        fd = rdr._acquire_host_lock(HOST)
+        self.assertIsNotNone(fd)
+        try:
+            self.assert_refused_before_provider('REMOTE_HOST_BUSY')
+        finally:
+            rdr._release_host_lock(HOST, fd)
+
+    def test_held_host_refuses_with_its_own_code(self):
+        self.write_setting(_remote_setting())
+        rdr._persist_host_hold(HOST, {'host': HOST})
+        self.assert_refused_before_provider('REMOTE_HOST_HELD')
+
+    def test_remote_refusal_reaches_the_task_record_under_its_own_code(self):
+        self.write_setting(_remote_setting())
+        fd = rdr._acquire_host_lock(HOST)
+        try:
+            exc = self.assert_refused_before_provider('REMOTE_HOST_BUSY')
+        finally:
+            rdr._release_host_lock(HOST, fd)
+        developer = {'execution': None, 'usage': None}
+        task_submission_cli._claude_route_refusal_record(
+            developer, exc, exc.code, model=MODEL_ID, result=None, owner_gate_denied=False)
+        self.assertEqual(developer['error_code'], 'REMOTE_HOST_BUSY')
+        self.assertIsNone(developer['execution'])
+        self.assertIsNone(developer['usage'])
+        self.assertIsNone(developer['artifact'])
+
+    def test_remote_codes_keep_their_identity(self):
+        self.assertEqual(claude_module._remote_route_code('CONNECTION_FAILED'),
+                         'REMOTE_CONNECTION_FAILED')
+        self.assertEqual(claude_module._remote_route_code('REMOTE_HOST_BUSY'), 'REMOTE_HOST_BUSY')
+        self.assertEqual(claude_module._remote_route_code('not a code'), 'REMOTE_RUN_FAILED')
+        self.assertEqual(claude_module._remote_route_code(None), 'REMOTE_RUN_FAILED')
+
+
+class StreamMappingTests(unittest.TestCase):
+    def test_only_read_tool_paths_are_mapped(self):
+        remote = '/tmp/llmtool-run-dir.' + '0' * 32 + '/files'
+        mapper = rdr._build_mapper(remote)
+        lines = [
+            _tool_event('Read', 'file_path', remote + '/pkg/a.py'),
+            _tool_event('Grep', 'path', '/etc'),
+            _tool_event('Glob', 'path', 'relative/dir'),
+            _tool_event('Edit', 'file_path', remote + '/pkg/a.py'),
+            'not json',
+            _result_event(),
+        ]
+        stdout = ('\n'.join(lines) + '\n').encode('utf-8')
+        mapped = claude_module._map_remote_stream(stdout, mapper, '/work/d6').split(b'\n')
+        self.assertEqual(json.loads(mapped[0])['message']['content'][0]['input'],
+                         {'file_path': '/work/d6/pkg/a.py'})
+        self.assertEqual(json.loads(mapped[1])['message']['content'][0]['input'],
+                         {'path': claude_module.OUTSIDE_REPO_PLACEHOLDER})
+        for index in (2, 3, 4, 5):
+            self.assertEqual(mapped[index], lines[index].encode('utf-8'))
+        self.assertEqual(mapped[6], b'')
+
+
+def _check_answer(**fields):
+    answer = {'ok': True, 'present': True, 'version': '2.1.0', 'signed_in': True}
+    answer.update(fields)
+    return json.dumps(answer).encode('utf-8')
+
+
+class DoctorLineTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.user = self.base / 'user'
+        (self.user / '.config/llmtool').mkdir(parents=True)
+        self.project = self.base / 'project'
+        self.project.mkdir()
+        self.state = self.base / 'state'
+        for patcher in (mock.patch('llmtool.config.Path.home', return_value=self.user),
+                        mock.patch('llmtool.config.Path.cwd', return_value=self.project)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.calls = []
+
+    def write_setting(self, value):
+        text = value if isinstance(value, str) else json.dumps(value)
+        llmtool_config._YAML_CACHE.clear()
+        (self.user / '.config/llmtool' / rrs.SETTING_FILE_NAME).write_text(text, encoding='utf-8')
+
+    def transport(self, stdout=None, returncode=0, exc=None):
+        def call(argv, script, timeout):
+            self.calls.append((tuple(argv), script, timeout))
+            if exc is not None:
+                raise exc
+            return subprocess.CompletedProcess(argv, returncode,
+                                               _check_answer() if stdout is None else stdout, b'')
+        return call
+
+    def test_no_line_without_the_remote_setting(self):
+        self.assertIsNone(doctor.remote_claude_line(transport=self.transport()))
+        self.write_setting('runs_on: mac\n')
+        self.assertIsNone(doctor.remote_claude_line(transport=self.transport()))
+        self.assertEqual(self.calls, [])
+
+    def test_line_reports_present_version_and_signed_in_from_one_bounded_call(self):
+        self.write_setting(_remote_setting())
+        line = doctor.remote_claude_line(transport=self.transport())
+        self.assertEqual(line, 'claude_route=aws-ec2 remote_cli=present version=2.1.0 signed_in=yes')
+        self.assertEqual(len(self.calls), 1)
+        argv, script, timeout = self.calls[0]
+        self.assertEqual(argv[0], 'ssh')
+        self.assertIn('BatchMode=yes', argv)
+        self.assertIn('ConnectTimeout=10', argv)
+        self.assertIn('runner@' + HOST, argv)
+        self.assertEqual(timeout, rrs.CHECK_TIMEOUT_SECONDS)
+        self.assertEqual(_decode_runner_payload(script),
+                         {'executable': HOST_EXE, 'config_dir': '/srv/claude/alpha'})
+
+    def test_line_reports_missing_cli_and_unknown_fields(self):
+        self.write_setting(_remote_setting())
+        line = doctor.remote_claude_line(transport=self.transport(
+            _check_answer(present=False, version=None, signed_in=None)))
+        self.assertEqual(line, 'claude_route=aws-ec2 remote_cli=missing version=unknown '
+                               'signed_in=unknown')
+        line = doctor.remote_claude_line(transport=self.transport(
+            _check_answer(version=None, signed_in=False)))
+        self.assertEqual(line, 'claude_route=aws-ec2 remote_cli=present version=unknown '
+                               'signed_in=no')
+
+    def test_failures_show_a_fixed_code_and_no_host_output(self):
+        marker = 'HOST-OUTPUT-MARKER'
+        self.write_setting(_remote_setting())
+        cases = (
+            (self.transport(exc=subprocess.TimeoutExpired('ssh', 60)),
+             'REMOTE_CLI_CHECK_UNAVAILABLE'),
+            (self.transport(exc=OSError(marker)), 'REMOTE_CLI_CHECK_UNAVAILABLE'),
+            (self.transport(stdout=marker.encode(), returncode=255),
+             'REMOTE_CLI_CHECK_UNAVAILABLE'),
+            (self.transport(stdout=marker.encode(), returncode=1), 'REMOTE_CLI_CHECK_FAILED'),
+            (self.transport(stdout=marker.encode()), 'REMOTE_CLI_CHECK_ANSWER_INVALID'),
+            (self.transport(stdout=_check_answer(version=marker)),
+             'REMOTE_CLI_CHECK_ANSWER_INVALID'),
+            (self.transport(stdout=_check_answer(extra=marker)),
+             'REMOTE_CLI_CHECK_ANSWER_INVALID'),
+            (self.transport(stdout=json.dumps({'ok': False, 'code': 'ROOT_REFUSED'}).encode()),
+             'REMOTE_CLI_CHECK_FAILED'),
+            (self.transport(stdout=b'x' * 5000), 'REMOTE_CLI_CHECK_ANSWER_INVALID'),
+        )
+        for transport, code in cases:
+            with self.subTest(code=code):
+                line = doctor.remote_claude_line(transport=transport)
+                self.assertEqual(line, 'claude_route=aws-ec2 remote_cli=unknown code=' + code)
+                self.assertNotIn(marker, line)
+
+    def test_malformed_setting_line_makes_no_call(self):
+        self.write_setting('runs_on: aws-ec2\n')
+        line = doctor.remote_claude_line(transport=self.transport())
+        self.assertEqual(line, 'claude_route=invalid code=REMOTE_ROUTE_SETTING_INVALID')
+        self.assertEqual(self.calls, [])
+
+    def test_doctor_output_shows_the_line_only_with_the_remote_setting(self):
+        fake = self.transport()
+        with mock.patch.dict(os.environ, {'LLMTOOL_HOME': str(self.state)}, clear=True), \
+                mock.patch.object(remote_run_dir, '_ssh_transport', side_effect=fake):
+            text, _degraded, _overall = doctor.doctor_output()
+            self.assertNotIn('claude_route=', text)
+            self.write_setting(_remote_setting())
+            text, _degraded, _overall = doctor.doctor_output()
+            self.assertEqual(text.splitlines()[-1],
+                             'claude_route=aws-ec2 remote_cli=present version=2.1.0 signed_in=yes')
+            text, _degraded, _overall = doctor.doctor_output(include_remote_cli=False)
+            self.assertNotIn('claude_route=', text)
+        self.assertEqual(len(self.calls), 1)
+
+    @unittest.skipIf(os.name != 'posix' or os.geteuid() == 0, 'needs a non-root POSIX user')
+    def test_check_script_reads_the_cli_report_locally(self):
+        fake_cli = self.base / 'fake-claude'
+        fake_cli.write_text(
+            f'#!{sys.executable}\n'
+            'import sys\n'
+            "if sys.argv[1:] == ['--version']:\n"
+            "    print('2.3.4 (Claude Code)')\n"
+            "elif sys.argv[1:] == ['auth', 'status']:\n"
+            "    print('{\"loggedIn\": false}')\n"
+            '    sys.exit(1)\n'
+            'else:\n'
+            '    sys.exit(2)\n', encoding='utf-8')
+        os.chmod(fake_cli, 0o755)
+        config_dir = self.base / 'claude-config'
+        config_dir.mkdir()
+        self.write_setting(_remote_setting(host=_host_entry(
+            executable=str(fake_cli), config_dirs={'acct-alpha': str(config_dir)})))
+
+        def local_python(argv, script, timeout):
+            self.calls.append(tuple(argv))
+            return subprocess.run([sys.executable, '-I', '-'], input=script.encode('utf-8'),
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  timeout=timeout, check=False)
+
+        line = doctor.remote_claude_line(transport=local_python)
+        self.assertEqual(line, 'claude_route=aws-ec2 remote_cli=present version=2.3.4 signed_in=no')
+        self.assertEqual(len(self.calls), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

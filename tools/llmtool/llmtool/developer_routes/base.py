@@ -333,6 +333,20 @@ class DeveloperRoute(ABC):
         """Optional hook, default none: incremental collector for bounded stdout."""
         return None
 
+    def process_runner(self, request: Mapping[str, Any]):
+        """Optional hook, default None: a runner this route chooses for its process.
+
+        #3718: a route that runs its provider process elsewhere returns that
+        runner. run_route then uses it, whatever runner the caller passed, for
+        the provider process only; boundary probes keep the caller's runner.
+        None keeps the existing choice unchanged.
+        """
+        return None
+
+    def launch_prefix(self, prefix: Any) -> Any:
+        """Optional hook, default unchanged: the local boundary prefix put before argv (#3718)."""
+        return prefix
+
     def validate_request(self, request: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(request, Mapping):
             raise RouteError(f'{self.name.upper()}_REQUEST_INVALID')
@@ -1382,7 +1396,18 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
         value['_route_tmpdir'] = private_tmp
         route.prepare_files(private_tmp, value)
         env = route.build_env(private_tmp)
-        argv = list(prefix) + route.build_argv(value['executable'], value)
+        # #3718: the route, not the caller, may choose where its process runs.
+        # A duck-typed route without the hooks keeps the former choice.
+        runner_hook = getattr(route, 'process_runner', None)
+        route_runner = runner_hook(value) if callable(runner_hook) else None
+        if route_runner is not None and (not callable(route_runner) or on_child is not None):
+            raise RouteError(_route_code(route, 'REQUEST_INVALID'))
+        prefix_hook = getattr(route, 'launch_prefix', None)
+        launch_prefix = prefix_hook(prefix) if callable(prefix_hook) else prefix
+        if (type(launch_prefix) not in (tuple, list) or
+                any(type(item) is not str for item in launch_prefix)):
+            raise RouteError(_route_code(route, 'REQUEST_INVALID'))
+        argv = list(launch_prefix) + route.build_argv(value['executable'], value)
         if on_launch is not None:
             on_launch()
     except RouteError:
@@ -1391,7 +1416,7 @@ def run_route(route: DeveloperRoute, request: Mapping[str, Any], *, gate,
     except Exception:
         shutil.rmtree(private_tmp, ignore_errors=True)
         raise RouteError(_route_code(route, 'REQUEST_INVALID')) from None
-    execute = runner or _default_runner
+    execute = route_runner if route_runner is not None else (runner or _default_runner)
     stdout_collector = route.stdout_collector()
     try:
         runner_args = (argv, value['root'], env, value['timeout'])

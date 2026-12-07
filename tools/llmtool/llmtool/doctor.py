@@ -80,10 +80,51 @@ _AGENT_CLI_NAMES = ('claude', 'codex', 'agy', 'opencode')
 _GH_AUTH_TIMEOUT_SECONDS = 10
 
 
-def doctor_output():
+def remote_claude_line(*, transport=None):
+    """#3718: the doctor line for the Claude route host, or None on the Mac.
+
+    Shown only when the explicit setting selects a remote host (or is
+    malformed, so the PM sees that dispatch will refuse). It reports whether
+    the CLI is present on the host, its version, and whether the CLI itself
+    reports being signed in, from one bounded read-only call. A failure shows
+    a fixed code and never host output.
+    """
+    from . import remote_route_setting
+    try:
+        setting = remote_route_setting.load_claude_route_setting()
+    except remote_route_setting.RemoteRouteSettingError:
+        return 'claude_route=invalid code=' + remote_route_setting.REMOTE_ROUTE_SETTING_INVALID
+    except Exception:
+        return 'claude_route=invalid code=' + remote_route_setting.REMOTE_ROUTE_SETTING_INVALID
+    if setting is None:
+        return None
+    prefix = 'claude_route=' + remote_route_setting.RUNS_ON_AWS_EC2
+    try:
+        report = remote_route_setting.check_remote_cli(setting, transport=transport)
+    except Exception:
+        report = {'ok': False, 'code': remote_route_setting.REMOTE_CLI_CHECK_FAILED}
+    if type(report) is not dict or report.get('ok') is not True:
+        code = report.get('code') if type(report) is dict else None
+        if code not in (remote_route_setting.REMOTE_ROUTE_SETTING_INVALID,
+                        remote_route_setting.REMOTE_CLI_CHECK_UNAVAILABLE,
+                        remote_route_setting.REMOTE_CLI_CHECK_FAILED,
+                        remote_route_setting.REMOTE_CLI_CHECK_ANSWER_INVALID):
+            code = remote_route_setting.REMOTE_CLI_CHECK_FAILED
+        return prefix + ' remote_cli=unknown code=' + code
+    signed_in = report.get('signed_in')
+    return (prefix + ' remote_cli=' + ('present' if report.get('present') else 'missing') +
+            ' version=' + (report['version'] if type(report.get('version')) is str
+                           else 'unknown') +
+            ' signed_in=' + ('yes' if signed_in is True else
+                             'no' if signed_in is False else 'unknown'))
+
+
+def doctor_output(include_remote_cli=True):
     """Buffer the complete safe projection before touching stdout.
 
     Returns the rendered report and whether diagnostics metadata is degraded.
+    #3718: ``include_remote_cli`` adds the Claude route host line (only with
+    the remote setting); the JSON report, which renders no text, omits it.
     """
     try:
         view = inspect_config()
@@ -135,6 +176,10 @@ def doctor_output():
     lines.append('Damaged diagnostics metadata reported; nothing repaired, '
                  'displayed or traced.' if degraded else
                  'Metadata validated read-only; trace evidence and write access unverified.')
+    if include_remote_cli:
+        remote_line = remote_claude_line()
+        if remote_line is not None:
+            lines.append(remote_line)
     return '\n'.join(lines) + '\n', degraded, overall
 
 
@@ -449,7 +494,7 @@ def _doctor_json_report():
     degraded = False
     overall = 'not-ready'
     try:
-        _, degraded, overall = doctor_output()
+        _, degraded, overall = doctor_output(include_remote_cli=False)
     except ReaderError as exc:
         store_error = True
         code = getattr(exc, 'code', None) or 'STORE_UNAVAILABLE'

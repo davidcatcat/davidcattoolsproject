@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import uuid
 
 from .base import (
@@ -285,6 +286,110 @@ class _ClaudeStdoutCollector:
         return bytes(self._kept)
 
 
+REMOTE_HOST_UNAVAILABLE = 'REMOTE_HOST_UNAVAILABLE'
+REMOTE_RUN_RESULT_UNKNOWN = 'REMOTE_RUN_RESULT_UNKNOWN'
+REMOTE_RUN_FAILED = 'REMOTE_RUN_FAILED'
+_FIXED_CODE = re.compile(r'[A-Z0-9_]{1,64}\Z')
+
+
+def _remote_route_code(code):
+    """#3718: the remote run's own code, kept under a REMOTE_ prefix; never a provider code."""
+    if type(code) is not str or _FIXED_CODE.match(code) is None:
+        return REMOTE_RUN_FAILED
+    if not code.startswith('REMOTE_'):
+        code = 'REMOTE_' + code
+    return code[:64]
+
+
+def _mapped_read_target(value, mapper, root):
+    """#3718: a host path inside the run directory becomes the same path in the D6.
+
+    A relative path is relative to the run directory, which mirrors the D6,
+    so it is kept. Any other absolute host path is outside the repository.
+    """
+    if type(value) is not str or not value.startswith('/'):
+        return value
+    try:
+        rel = mapper(value)
+    except Exception:
+        rel = None
+    if type(rel) is not str or not rel:
+        return OUTSIDE_REPO_PLACEHOLDER
+    return str(Path(root) / rel)
+
+
+def _map_remote_stream(stdout, mapper, root):
+    """#3718: map Read/Glob/Grep host paths in the stream-json events to D6 paths.
+
+    Only assistant events with such tool_use blocks are rewritten; every other
+    line is passed through byte for byte to the existing collector.
+    """
+    if type(stdout) is not bytes:
+        return stdout
+    lines = stdout.split(b'\n')
+    for index, line in enumerate(lines):
+        if b'"assistant"' not in line:
+            continue
+        try:
+            item = json.loads(line.rstrip(b'\r').decode('utf-8'),
+                              object_pairs_hook=_unique_pairs, parse_constant=_reject_constant)
+        except (UnicodeError, ValueError, TypeError, RecursionError):
+            continue
+        if type(item) is not dict or item.get('type') != 'assistant':
+            continue
+        message = item.get('message')
+        content = message.get('content') if type(message) is dict else None
+        if type(content) is not list:
+            continue
+        changed = False
+        for block in content:
+            if (type(block) is not dict or block.get('type') != 'tool_use' or
+                    block.get('name') not in _OBSERVED_READ_TOOLS or
+                    type(block.get('input')) is not dict):
+                continue
+            tool_input = block['input']
+            for key in ('file_path', 'path'):
+                if key in tool_input:
+                    mapped = _mapped_read_target(tool_input[key], mapper, root)
+                    if mapped != tool_input[key]:
+                        tool_input[key] = mapped
+                        changed = True
+        if changed:
+            lines[index] = json.dumps(item, ensure_ascii=False,
+                                      separators=(',', ':')).encode('utf-8')
+    return b'\n'.join(lines)
+
+
+class _HostReachProbe:
+    """#3718: wraps the run-directory transport to see whether the first host call connected.
+
+    An exception from SSH itself (timeout, OS error) or SSH's own exit 255
+    with no answer on the first call means the host could not be reached.
+    """
+
+    def __init__(self, transport):
+        self.transport = transport
+        self.first = None
+
+    def __call__(self, argv, script, timeout):
+        first = self.first is None
+        if self.transport is None:
+            from .. import remote_run_dir
+            execute = remote_run_dir._ssh_transport
+        else:
+            execute = self.transport
+        try:
+            result = execute(argv, script, timeout)
+        except (subprocess.TimeoutExpired, OSError):
+            if first:
+                self.first = 'UNAVAILABLE'
+            raise
+        if first:
+            self.first = ('UNAVAILABLE' if getattr(result, 'returncode', None) == 255 and
+                          not getattr(result, 'stdout', b'') else 'REACHED')
+        return result
+
+
 class ClaudeRoute(DeveloperRoute):
     name = 'claude'
     worker_key = 'claude-developer'
@@ -294,6 +399,11 @@ class ClaudeRoute(DeveloperRoute):
     _read_scope_root = None
     _read_scope = None
     _outside_reads = None
+    # #3718: the validated remote setting of the current request; None is the Mac.
+    _remote_setting = None
+    # #3718: injected run-directory and process transports (tests); None is SSH.
+    remote_dir_transport = None
+    remote_process_transport = None
 
     @property
     def family(self):
@@ -332,6 +442,7 @@ class ClaudeRoute(DeveloperRoute):
         return github_identity.ai_github_env(env, home)
 
     def validate_request(self, request):
+        self._remote_setting = None
         value = super().validate_request(request)
         # #3236: Claude Code protects its own .claude directory, so a headless
         # run cannot edit it even when the Task write list names it. Refuse the
@@ -355,7 +466,95 @@ class ClaudeRoute(DeveloperRoute):
         self._read_scope_root = value['root']
         self._read_scope = tuple(dict.fromkeys(
             (*value.get('read_paths', ()), *value['write_paths'])))
+        # #3718: where the route runs comes only from the explicit setting. A
+        # malformed setting refuses here, before the dispatch gate and before
+        # any provider call, and never falls back to the Mac.
+        from .. import remote_route_setting
+        try:
+            self._remote_setting = remote_route_setting.load_claude_route_setting()
+        except remote_route_setting.RemoteRouteSettingError as exc:
+            raise RouteError(exc.code) from None
+        except Exception:
+            raise RouteError(remote_route_setting.REMOTE_ROUTE_SETTING_INVALID) from None
         return value
+
+    def launch_prefix(self, prefix):
+        """#3718: the local boundary prefix does not wrap a process run on the host."""
+        return () if self._remote_setting is not None else prefix
+
+    def process_runner(self, request):
+        """#3718: with the remote setting, the merged remote run executes the CLI.
+
+        The returned runner runs the same argv (the prompt included) through
+        ``run_remote_developer``: its admission (one run per host), hold check,
+        run directory, SSH runner, path mapper, result screen and apply into
+        the D6. The stream-json stdout is path-mapped before run_route feeds it
+        to the existing collector, and run_route's second snapshot and
+        write-scope check then judge the applied files. Every remote refusal
+        ends with a RouteError under its own REMOTE_ code and carries no
+        provider result. None (the Mac) keeps the local runner.
+        """
+        setting = self._remote_setting
+        if setting is None:
+            return None
+        from .. import remote_developer_run
+        root = request['root']
+        head = request['expected_head']
+        ref = request['expected_branch']
+        write_paths = tuple(request['write_paths'])
+        dir_transport = self.remote_dir_transport
+        process_transport = self.remote_process_transport
+
+        def runner(argv, cwd, env, timeout):
+            runner.last_cleanup_status = 'UNKNOWN'
+            probe = _HostReachProbe(dir_transport)
+            state = {'called': False}
+
+            def run_fn(remote_runner, mapper):
+                state['called'] = True
+                code, stdout, stderr = remote_runner(argv, cwd, env, timeout)
+                return code, _map_remote_stream(stdout, mapper, root), stderr
+
+            try:
+                outcome = remote_developer_run.run_remote_developer(
+                    host_entry=setting.host_entry, d6_root=root, head_sha=head, ref=ref,
+                    write_paths=write_paths, account_name=setting.account, run_fn=run_fn,
+                    expected_executable=argv[0] if argv else None, timeout=timeout,
+                    dir_transport=probe, process_transport=process_transport)
+            except Exception:
+                raise RouteError(REMOTE_RUN_RESULT_UNKNOWN,
+                                 facts={'provider_called': state['called'],
+                                        'result_known': False}) from None
+            if type(outcome) is not dict:
+                raise RouteError(REMOTE_RUN_RESULT_UNKNOWN,
+                                 facts={'provider_called': state['called'],
+                                        'result_known': False})
+            cleanup_confirmed = outcome.get('process_cleanup_confirmed', True) is True
+            runner.last_cleanup_status = 'CONFIRMED' if cleanup_confirmed else 'UNKNOWN'
+            if outcome.get('ok') is True:
+                result = outcome.get('result')
+                if type(result) is not tuple or len(result) != 3:
+                    raise RouteError(REMOTE_RUN_RESULT_UNKNOWN,
+                                     facts={'provider_called': state['called'],
+                                            'result_known': False})
+                return result
+            raw_code = outcome.get('code')
+            if not state['called'] and probe.first == 'UNAVAILABLE':
+                code = REMOTE_HOST_UNAVAILABLE
+            else:
+                code = _remote_route_code(raw_code)
+            facts = {'provider_called': state['called'],
+                     'removal_confirmed': outcome.get('removal_confirmed') is True,
+                     'process_cleanup_confirmed': cleanup_confirmed}
+            if type(raw_code) is str and _FIXED_CODE.match(raw_code) is not None:
+                facts['remote_code'] = raw_code
+            underlying = outcome.get('underlying_code')
+            if type(underlying) is str and _FIXED_CODE.match(underlying) is not None:
+                facts['underlying_code'] = underlying
+            raise RouteError(code, facts=facts)
+
+        runner.last_cleanup_status = 'UNKNOWN'
+        return runner
 
     def parse_output(self, stdout, stderr, log_text):
         self._model_usage = None
