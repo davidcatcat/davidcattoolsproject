@@ -36,11 +36,11 @@ def _built():
 
 
 class CardPinFetchTests(unittest.TestCase):
-    def _run(self, builds, fetched):
+    def _run(self, builds, fetched, ensured=False):
         with mock.patch.object(task_submission_cli.skill_ledger, 'pin_dispatch',
                                return_value=PINNED), \
                 mock.patch.object(task_submission_cli.task_completion,
-                                  'ensure_main_commit', return_value=False), \
+                                  'ensure_main_commit', return_value=ensured), \
                 mock.patch.object(task_submission_cli.skill_manifest,
                                   'build_role_cards', side_effect=builds), \
                 mock.patch.object(task_submission_cli.source_freshness,
@@ -91,6 +91,13 @@ class CardPinFetchTests(unittest.TestCase):
         self.assertIn('REQUIRED_SKILL_BEGIN path=', prefix)
         self.assertEqual(digest, hashlib.sha256(prefix.encode('utf-8')).hexdigest())
         self.assertEqual(fetch.call_count, 1)
+
+    def test_local_pin_off_main_keeps_not_on_main_without_a_second_fetch(self):
+        value, exc, fetch = self._run(
+            [SkillManifestError(NOT_ON_MAIN)], True, ensured=True)
+        self.assertIsNone(value)
+        self.assertEqual(exc.code, NOT_ON_MAIN)
+        self.assertEqual(fetch.call_count, 0)
 
 
 class FetchHelperTests(unittest.TestCase):
