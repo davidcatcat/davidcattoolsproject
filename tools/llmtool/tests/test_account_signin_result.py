@@ -28,7 +28,9 @@ class ParseSuccessTests(unittest.TestCase):
         self.assertFalse(parsed.auth_error)
 
     def test_success_result_without_extra_fields_reads_as_no_error(self):
-        parsed = parse_account_signin_result(_success_result())
+        # A good run carrying only the is_error fact the module relies on
+        # still reads as no error; the subtype field is not needed for it.
+        parsed = parse_account_signin_result(json.dumps({"is_error": False}))
         self.assertEqual(parsed, AccountSigninResult(is_error=False,
                                                       auth_error=False))
 

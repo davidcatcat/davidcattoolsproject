@@ -77,14 +77,15 @@ def parse_account_signin_result(raw: Optional[str]) -> AccountSigninResult:
         # A success result reads as no error; api_error_status does not
         # apply to one.
         return AccountSigninResult(is_error=False, auth_error=False)
-    status = result.get("api_error_status")
-    if status is None:
-        # An error with no status reads as an error that is not an
-        # authentication error.
+    if "api_error_status" not in result:
+        # An error whose result object has no status field at all reads
+        # as an error that is not an authentication error.
         return AccountSigninResult(is_error=True, auth_error=False)
+    status = result["api_error_status"]
     if type(status) is not int:
-        # A non-integer api_error_status is not the shape the Claude route
-        # reads; do not guess.
+        # A present but non-integer api_error_status (null, string,
+        # float, boolean) is not the shape the Claude route reads; do
+        # not guess.
         return AccountSigninResult(is_error=None, auth_error=False)
     return AccountSigninResult(
         is_error=True, auth_error=status in _AUTH_ERROR_STATUSES
