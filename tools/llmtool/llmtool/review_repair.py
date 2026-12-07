@@ -1235,7 +1235,6 @@ def _read_scope_gate(task, developer, packet, executor_task, text):
 # the repair stops before any claim or count and the PM corrects the spec.
 TEST_REPAIR_SCOPE_MISSING = 'TEST_REPAIR_SCOPE_MISSING'
 TEST_REPAIR_SCOPE_MAX_PATHS = 8
-_TEST_SCOPE_MAX_MODULES = 20
 _TEST_FILE_NAME = re.compile(r'test_[A-Za-z0-9_]{1,120}\.py')
 _DOTTED_MODULE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+')
 _LLMTOOL_SOURCE_PACKAGE = 'tools/llmtool/llmtool/'
@@ -1247,14 +1246,17 @@ def _receipt_failing_modules(receipt, details):
     They come from the receipt's own failures and failed module_results, then
     from the failing_modules of the repair details task advance built for the
     same receipt. Anything that is not a non-empty string is skipped; an empty
-    result means there is no usable list.
+    result means there is no usable list. Every reported module is kept (#3775
+    security v91 F1): only the file names a refusal returns are capped.
     """
     found = []
+    seen = set()
 
     def add(value):
         if type(value) is str and value.strip() and len(value) <= 256:
             value = value.strip()
-            if value not in found and len(found) < _TEST_SCOPE_MAX_MODULES:
+            if value not in seen:
+                seen.add(value)
                 found.append(value)
 
     if type(receipt) is dict:
@@ -1314,15 +1316,19 @@ def _test_module_file(module, tests):
 
 
 def _path_in_scope(path, scope):
-    """True when one scope entry is the file or a directory holding it. Doubt says True."""
+    """True only when one scope entry is exactly this file (#3775 security v91 F2).
+
+    Task read and write entries are exact file paths: completion admits a
+    changed file only when it is itself in write (_worktree_snapshot), and reads
+    each entry as one regular file. So a wildcard or directory entry covers no
+    file but the one it literally names, and an unrelated test file cannot
+    authorize a counted repair through it. A leading ``./`` is ignored.
+    """
     for raw in scope:
         entry = raw.strip()
         while entry.startswith('./'):
             entry = entry[2:]
-        entry = entry.strip('/')
-        if entry in ('', '.') or any(mark in entry for mark in '*?['):
-            return True
-        if path == entry or path.startswith(entry + '/'):
+        if entry and path == entry:
             return True
     return False
 

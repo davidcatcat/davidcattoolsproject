@@ -223,10 +223,47 @@ class TestRepairScopeGateTest(unittest.TestCase):
         caught = harness.run(_receipt([WRITE_TEST]))
         self.assertRepairStarted(caught, harness)
 
-    def test_module_under_a_write_directory_starts_the_repair(self):
-        harness = _Harness(self, _task(write_paths=[WRITE_SOURCE, 'tools/llmtool/tests/']))
-        caught = harness.run(_receipt([OUTSIDE_TEST]))
-        self.assertRepairStarted(caught, harness)
+    def test_every_failing_module_is_checked_not_only_the_first_twenty(self):
+        # Security v91 F1: 21 failed module_results with the outside test last.
+        inside = [f'tools/llmtool/tests/test_inside_{index}.py' for index in range(20)]
+        results = [{'module': path, 'final': 'FAILED (failures=1)'}
+                   for path in inside + [OUTSIDE_TEST]]
+        harness = _Harness(self, _task(write_paths=[WRITE_SOURCE] + inside),
+                           tracked=TRACKED + inside)
+        caught = harness.run(_receipt([], module_results=results))
+        self.assertStopped(caught, harness, [OUTSIDE_TEST])
+
+    def test_a_directory_entry_does_not_cover_a_file_under_it(self):
+        # Security v91 F2: Task scope entries are exact files, as completion
+        # checks them, so a directory entry covers no test file under it.
+        for entry in ('tools/llmtool/tests/', 'tools/llmtool/tests', '.', ''):
+            with self.subTest(entry=entry):
+                harness = _Harness(self, _task(write_paths=[WRITE_SOURCE, entry]))
+                caught = harness.run(_receipt([OUTSIDE_TEST]))
+                self.assertStopped(caught, harness, [OUTSIDE_TEST])
+
+    def test_a_wildcard_entry_does_not_cover_an_unrelated_file(self):
+        # Security v91 F2: an entry for test_a*.py does not cover test_b.py.
+        test_a = 'tools/llmtool/tests/test_a_3775.py'
+        test_b = 'tools/llmtool/tests/test_b.py'
+        for scope in ('write', 'read'):
+            for entry in ('tools/llmtool/tests/test_a*.py', '*', 'tools/llmtool/tests/*',
+                          'tools/llmtool/tests/test_?.py', 'tools/llmtool/tests/test_[ab].py'):
+                with self.subTest(scope=scope, entry=entry):
+                    task = (_task(write_paths=[WRITE_SOURCE, entry]) if scope == 'write'
+                            else _task(read_paths=[READ_TEST, entry]))
+                    harness = _Harness(self, task, tracked=TRACKED + [test_a, test_b])
+                    caught = harness.run(_receipt([test_b]))
+                    self.assertStopped(caught, harness, [test_b])
+
+    def test_scope_match_is_exact(self):
+        self.assertTrue(review_repair._path_in_scope(OUTSIDE_TEST, [OUTSIDE_TEST]))
+        self.assertTrue(review_repair._path_in_scope(OUTSIDE_TEST, ['./' + OUTSIDE_TEST]))
+        for entry in ('tools/llmtool/tests/test_review_dispatch_classify_*.py',
+                      'tools/llmtool/tests/', 'tools/llmtool/tests', 'tools', '*', '',
+                      '.', 'tools/llmtool/tests/test_review_dispatch_classify_2680'):
+            with self.subTest(entry=entry):
+                self.assertFalse(review_repair._path_in_scope(OUTSIDE_TEST, [entry]))
 
     def test_module_in_read_only_starts_the_repair(self):
         harness = _Harness(self, _task())
