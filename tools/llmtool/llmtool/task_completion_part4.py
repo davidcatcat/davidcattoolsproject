@@ -161,6 +161,21 @@ def verify_artifact_applied(root, artifact, artifact_sha256, source_sha, result_
         _stop('DEVELOPER_ARTIFACT_CHECK_UNKNOWN')
 
 
+def _job_never_assigned(job, run):
+    """True for a pull_request job cancelled before a runner took it (#3782).
+
+    Only a pull_request run whose required job completed cancelled with no
+    runner name and no steps is the arm64 capacity case. A workflow_dispatch
+    run, and any job with a runner name or steps, keeps the previous outcome.
+    """
+    if not (type(run) is dict and run.get('event') == 'pull_request'):
+        return False
+    return (job.get('status') == 'completed' and
+            job.get('conclusion') == 'cancelled' and
+            not job.get('runner_name') and
+            not job.get('steps'))
+
+
 def _collect_one_ci_workflow(*, pr_number, result_sha, workflow_path,
                              workflow_name, check_name, runner_names,
                              runner_labels=None, mode='self-hosted',
@@ -256,10 +271,7 @@ def _collect_one_ci_workflow(*, pr_number, result_sha, workflow_path,
         # never assigned a runner (arm64 capacity), so it is cancelled evidence,
         # not an untrusted-runner refusal. Any runner name or any step keeps the
         # existing trusted-runner check.
-        never_assigned = (job.get('status') == 'completed' and
-                          job.get('conclusion') == 'cancelled' and
-                          not job.get('runner_name') and
-                          not job.get('steps'))
+        never_assigned = _job_never_assigned(job, run)
         if (check_name in required_jobs or job.get('run_id') != run_id or
                 (job.get('status') == 'completed' and not never_assigned and
                  not _trusted_ci_runner(job, mode=mode, runner_names=runner_names,
@@ -307,8 +319,9 @@ def _collect_one_ci_workflow(*, pr_number, result_sha, workflow_path,
     elif (run.get('status') != 'completed' or job.get('status') != 'completed' or
           check.get('status') != 'completed'):
         check_outcomes[check_name] = 'PENDING'
-    elif job.get('conclusion') == 'cancelled':
-        # #3782: a cancelled required job is a cancelled outcome, never success.
+    elif _job_never_assigned(job, run):
+        # #3782: only a cancelled job that never got a runner is a cancelled
+        # outcome. A cancelled job that did run keeps the FAILED outcome.
         check_outcomes[check_name] = 'CANCELLED'
     elif (run.get('conclusion') in ('success', 'failure', 'cancelled', 'timed_out',
                                      'action_required', 'startup_failure', 'stale',

@@ -164,6 +164,15 @@ class CompletionCancelledOutcomeTests(unittest.TestCase):
             ])])
         self.assertEqual(raised.exception.completion_code, 'CI_WORKFLOW_JOBS_INVALID')
 
+    def test_cancelled_job_with_a_runner_is_failed_not_cancelled(self):
+        # A trusted-runner cancellation keeps the per-check FAILED outcome; only
+        # the completed-but-never-assigned job is CANCELLED (#3782).
+        with mock.patch.object(task_completion, '_trusted_ci_runner',
+                               return_value=True):
+            result = _collect(jobs=[_make_job(runner_name='runner-1')])
+        self.assertEqual(result['check_outcomes'], {_CHECK_NAME: 'FAILED'})
+        self.assertEqual(result['successful_checks'], [])
+
 
 def _advance_run():
     return {
