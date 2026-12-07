@@ -77,11 +77,11 @@ class JsonLineTest(unittest.TestCase):
     def test_kind_and_code_come_first_then_sorted_fields(self):
         line, _ = render(
             OutcomeKind.REFUSED, "NO_PERMISSION",
-            {"zeta": "v", "alpha": 1, "mid": [True, False]})
+            {"zeta": "v", "alpha": 1, "mid": ["a", "b"]})
         self.assertEqual(
             line,
             '{"kind":"refused","code":"NO_PERMISSION","alpha":1,'
-            '"mid":[true,false],"zeta":"v"}')
+            '"mid":["a","b"],"zeta":"v"}')
 
     def test_none_and_string_list_values(self):
         line, _ = render(
