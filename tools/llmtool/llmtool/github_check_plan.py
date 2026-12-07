@@ -48,6 +48,7 @@ from .project_checks import (
     ProjectCheck,
     ProjectChecksResult,
     _covered_github_checks,
+    _is_nonempty_text,
 )
 from .trust import TrustConfig
 
@@ -122,7 +123,8 @@ class _Refusal(Exception):
 
 
 def _is_exact_name(value):
-    # The merge gate and the GitHub check gate accept only exact names.
+    # The merge gate and the GitHub check gate accept only exact names.  The
+    # validator's text rule (no control characters) is applied before this.
     return type(value) is str and bool(value) and value == value.strip()
 
 
@@ -152,6 +154,12 @@ def _github_entries(checks_result):
         if (type(check.name) is not str or check.command is not None
                 or type(check.github_check) is not str
                 or check.required is not True):
+            raise _Refusal(GITHUB_CHECK_PLAN_INVALID)
+        # F1 (#3736 v2): a name or GitHub check name that the validator's own
+        # text rule refuses (empty, all white space, control characters) is a
+        # shape validate_project_checks cannot produce.
+        if (not _is_nonempty_text(check.name)
+                or not _is_nonempty_text(check.github_check)):
             raise _Refusal(GITHUB_CHECK_PLAN_INVALID)
         entries.append(check)
 

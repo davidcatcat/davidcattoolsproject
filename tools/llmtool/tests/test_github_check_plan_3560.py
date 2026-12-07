@@ -29,6 +29,7 @@ from llmtool.project_checks import (
     CONFIGURED,
     NOT_TESTED,
     ProjectCheck,
+    ProjectChecksError,
     ProjectChecksResult,
     validate_project_checks,
 )
@@ -351,6 +352,28 @@ class RefusalTest(unittest.TestCase):
         )
         for value in cases:
             with self.subTest(value=repr(value)[:60]):
+                self.assertEqual(plan_github_checks(value, _ci_trust()),
+                                 _refused(GITHUB_CHECK_PLAN_INVALID))
+
+    def test_names_the_validator_cannot_produce_refuse(self):
+        # F1 (#3736 v2): a hand-built result with a name the validator refuses
+        # must not give READY, even when its GitHub check is covered.
+        bad_names = ('bad\nname', 'bad\tname', 'bad\x7fname', 'bad\x00name',
+                     '', '   ', '\n')
+        for name in bad_names:
+            with self.subTest(name=repr(name)):
+                with self.assertRaises(ProjectChecksError):
+                    _validated([_github(name, 'syn-a-code')])
+                value = ProjectChecksResult(status=CONFIGURED, checks=(
+                    ProjectCheck(name=name, mode='github',
+                                 github_check='syn-a-code'),))
+                self.assertEqual(plan_github_checks(value, _ci_trust()),
+                                 _refused(GITHUB_CHECK_PLAN_INVALID))
+        for github_check in ('syn-a\ncode', '', ' '):
+            with self.subTest(github_check=repr(github_check)):
+                value = ProjectChecksResult(status=CONFIGURED, checks=(
+                    ProjectCheck(name='own-a', mode='github',
+                                 github_check=github_check),))
                 self.assertEqual(plan_github_checks(value, _ci_trust()),
                                  _refused(GITHUB_CHECK_PLAN_INVALID))
 
