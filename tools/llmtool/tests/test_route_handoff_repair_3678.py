@@ -51,6 +51,7 @@ class StubReg:
     trusted_agent_id: str
     session_ref: str
     native_session_id: object
+    source_sha: str = SOURCE_SHA
 
 
 class StubSnapshot:
