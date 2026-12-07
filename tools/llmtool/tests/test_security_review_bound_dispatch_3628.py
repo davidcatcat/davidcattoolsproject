@@ -70,6 +70,42 @@ def _make_task_record(task_id=TASK, *, profile='claude', lineage=None):
         ),
     )
     binding = contract.binding(RUN).to_dict()
+    developer = {
+        'assignment_id': 'f' * 32,
+        'selection_source': 'PM',
+        'state': 'DEVELOPER_RESPONDED',
+        'provider_profile': profile,
+        'provider_type': 'agy-cli' if profile == 'agy' else ('codex-cli' if profile == 'codex' else None),
+        'model': 'gemini-2.5-pro' if profile == 'agy' else None,
+        'backend_session_semantics': (
+            'NO_NATIVE_SESSION_ID_EXPOSED' if profile == 'claude'
+            else 'CLI_REPORTED_SESSION_ID'
+        ),
+        'session_id': 'dev-session-1',
+        'source_sha': HEAD,
+        'source_sha_binding': 'D6_REGISTRY_OBSERVED',
+        'read_paths': ['tools/llmtool'],
+        'write_paths': ['tools/llmtool'],
+        'acceptance': ['Implement bounded security review support.'],
+        'context_sha256': '0' * 64,
+        'egress_basis': 'Bounded task context',
+        'input_bytes': 10,
+        'max_tokens': None,
+        'artifact_format': 'unified_diff',
+        'artifact': None if profile == 'claude' else 'diff',
+        'artifact_sha256': None if profile == 'claude' else hashlib.sha256(b'diff').hexdigest(),
+        'usage': None,
+        'error_code': None,
+        'created_at': STAMP,
+    }
+    if profile in ('agy', 'claude'):
+        developer['owner_assignment_ref'] = None
+    if profile == 'claude':
+        developer['claude_result'] = {
+            'executor_task_id': EXECUTOR,
+            'head_sha': HEAD,
+            'recorded_at': STAMP,
+        }
     record = {
         'schema_version': 2,
         'task_id': task_id,
@@ -91,47 +127,13 @@ def _make_task_record(task_id=TASK, *, profile='claude', lineage=None):
         'response': None,
         'usage': None,
         'error_code': None,
-        'developer': {
-            'assignment_id': 'f' * 32,
-            'selection_source': 'PM',
-            'state': 'DEVELOPER_RESPONDED',
-            'provider_profile': profile,
-            'provider_type': 'agy-cli' if profile == 'agy' else 'codex-cli',
-            'model': 'gemini-2.5-pro' if profile == 'agy' else None,
-            'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
-            'session_id': 'dev-session-1',
-            'source_sha': HEAD,
-            'source_sha_binding': 'D6_REGISTRY_OBSERVED',
-            'read_paths': ['tools/llmtool'],
-            'write_paths': ['tools/llmtool'],
-            'acceptance': ['Implement bounded security review support.'],
-            'context_sha256': '0' * 64,
-            'egress_basis': 'Bounded task context',
-            'input_bytes': 10,
-            'max_tokens': None,
-            'artifact_format': 'unified_diff',
-            'artifact': 'diff',
-            'artifact_sha256': hashlib.sha256(b'diff').hexdigest(),
-            'usage': None,
-            'error_code': None,
-            'created_at': STAMP,
-        },
+        'developer': developer,
         'pm_assignment': {
             'schema_version': 1,
             'route': profile,
             'risk': 'LOW',
             'goal': 'Security review binding test goal.',
             'acceptance': ['Implement bounded security review support.'],
-        },
-        'pm_provenance': {
-            'source': 'ACTIVE_PM_RUNTIME',
-            'provider_invoked': False,
-            'native_session_id_status': 'UNAVAILABLE',
-            'usage_status': 'UNKNOWN',
-            'session_restored': False,
-            'automatic_callback': False,
-            'pm_native_session_id': 'pm-native-1',
-            'pm_cwd': '/repo/worktree',
         },
         'completion': {
             'state': 'WAITING_REVIEW',
