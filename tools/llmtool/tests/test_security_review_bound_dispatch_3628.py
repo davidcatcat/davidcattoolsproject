@@ -124,7 +124,7 @@ def _make_task_record(task_id=TASK, *, profile='claude', lineage=None):
         'task_binding': binding,
         'request': 'Security review binding test.',
         'request_sha256': hashlib.sha256(b'Security review binding test.').hexdigest(),
-        'response': None,
+        'response': 'Security review binding test PM response.',
         'usage': None,
         'error_code': None,
         'developer': developer,
@@ -361,11 +361,14 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
 
     def test_unbound_or_mismatched_security_verdict_is_refused(self):
         self._dispatch_security(version=91, verdict='FAIL')
-        # Tamper with stored head in review_result to simulate mismatch.
+        # Tamper with stored review_text head in review_result to simulate mismatch.
         stored = self.store.get(TASK)
         claims = list(stored['review_dispatch_claim'])
         bad_claim = dict(claims[0])
-        bad_claim['review_result'] = dict(bad_claim['review_result'], head='0' * 40)
+        bad_claim['review_result'] = dict(
+            bad_claim['review_result'],
+            review_text=_verdict_text(digest=self.digest, verdict='FAIL', version=91, head='0' * 40),
+        )
         # Write directly via store root to bypass transition check for tampering test.
         path = self.store.root / f'{TASK}.json'
         tampered = dict(stored, review_dispatch_claim=[bad_claim])
