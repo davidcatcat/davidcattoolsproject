@@ -289,14 +289,15 @@ class TypeAnnotationTest(unittest.TestCase):
     def test_outcome_kind_constants_are_declared_str(self):
         for name in ("OK", "REFUSED", "UNKNOWN", "INVALID_INPUT",
                      "INTERNAL_ERROR"):
-            self.assertIs(OutcomeKind.__annotations__[name], "str", name)
+            self.assertEqual(OutcomeKind.__annotations__[name],
+                             "str", name)
 
     def test_outcome_kind_all_return_type(self):
         all_func = getattr(OutcomeKind.__dict__["all"],
                            "__func__",
                            OutcomeKind.__dict__["all"])
-        self.assertIs(all_func.__annotations__["return"],
-                      "tuple[str, ...]")
+        self.assertEqual(all_func.__annotations__["return"],
+                         "tuple[str, ...]")
 
     def test_outcome_kind_annotations_resolve(self):
         hints = typing.get_type_hints(OutcomeKind)
@@ -310,7 +311,7 @@ class TypeAnnotationTest(unittest.TestCase):
         hints = typing.get_type_hints(render)
         self.assertIs(hints["outcome_kind"], str)
         self.assertIs(hints["code"], str)
-        self.assertIs(hints["return"], tuple[str, int])
+        self.assertEqual(hints["return"], tuple[str, int])
         self.assertEqual(hints["extra"],
                          typing.Optional[Mapping[str, object]])
 
