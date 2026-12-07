@@ -100,12 +100,14 @@ class CardPinFetchTests(unittest.TestCase):
         self.assertEqual(exc.code, NOT_ON_MAIN)
         self.assertEqual(fetch.call_count, 1)
 
-    def test_local_pin_off_main_with_failed_fetch_keeps_not_on_main(self):
+    def test_local_pin_off_main_with_failed_fetch_reports_fetch_failure(self):
         value, exc, fetch = self._run(
             [SkillManifestError(NOT_ON_MAIN), SkillManifestError(NOT_ON_MAIN)], False,
             ensured=True)
         self.assertIsNone(value)
-        self.assertEqual(exc.code, NOT_ON_MAIN)
+        self.assertEqual(exc.code, task_submission_cli.SKILL_MANIFEST_FETCH_FAILED)
+        self.assertEqual(str(exc), task_submission_cli.SKILL_MANIFEST_FETCH_FAILED)
+        self.assertNotIn(REGISTRATION.root, str(exc))
         self.assertEqual(fetch.call_count, 1)
 
 
