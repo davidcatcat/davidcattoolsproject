@@ -1495,6 +1495,215 @@ class ConcurrencyGuardTests(unittest.TestCase):
                     self.assertEqual(res_bad['code'], rdr.REMOTE_HOST_HELD)
                     self.assertTrue(hold_path.exists())
 
+    def test_held_admission_with_existing_record_performs_no_host_writes(self):
+        host = 'held-no-writes.example'
+        hold_path = rdr._host_hold_path(host.casefold())
+        hold_path.unlink(missing_ok=True)
+        self.addCleanup(lambda: hold_path.unlink(missing_ok=True))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            d6 = tmp_path / 'd6'
+            d6.mkdir()
+            host_base = tmp_path / 'host_base'
+            host_base.mkdir()
+            run_sub = host_base / f'llmtool-run-dir.{HEX_DIR}'
+            run_files = run_sub / 'files'
+            run_files.mkdir(parents=True)
+            decision_path = host_base / f'llmtool-run-launch.{HEX_DIR}'
+            term_path = Path(str(decision_path) + '.terminated')
+            mutations_log = tmp_path / 'mutations.log'
+            current_boot = ['boot-no-write-1']
+
+            def run_host_script_recording_writes(argv, script, _timeout):
+                with tempfile.TemporaryDirectory() as site_tmp:
+                    site_dir = Path(site_tmp)
+                    (site_dir / 'sitecustomize.py').write_text(
+                        'import builtins, io, os, sys, tempfile\n'
+                        f'_LOG_PATH = {str(mutations_log)!r}\n'
+                        '_orig_open = builtins.open\n'
+                        '_orig_os_open = os.open\n'
+                        '_orig_mkstemp = tempfile.mkstemp\n'
+                        '_orig_chmod = os.chmod\n'
+                        '_orig_link = os.link\n'
+                        '_orig_unlink = os.unlink\n'
+                        '_orig_replace = os.replace\n'
+                        '_orig_rename = os.rename\n'
+                        '_orig_remove = os.remove\n'
+                        'def _record(op):\n'
+                        '    with _orig_open(_LOG_PATH, "a", encoding="utf-8") as fh:\n'
+                        '        fh.write(op + "\\n")\n'
+                        'def _patched_open(file, mode="r", *args, **kwargs):\n'
+                        '    if file == "/proc/sys/kernel/random/boot_id":\n'
+                        f'        return io.StringIO({(current_boot[0] + chr(10))!r})\n'
+                        '    if any(ch in str(mode) for ch in ("w", "a", "x", "+")):\n'
+                        '        _record(f"open:{mode}:{file}")\n'
+                        '    return _orig_open(file, mode, *args, **kwargs)\n'
+                        '_WRITE_FLAGS = (\n'
+                        '    os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND\n'
+                        ')\n'
+                        'def _patched_os_open(path, flags, *args, **kwargs):\n'
+                        '    if flags & _WRITE_FLAGS:\n'
+                        '        _record(f"os.open:{path}")\n'
+                        '    return _orig_os_open(path, flags, *args, **kwargs)\n'
+                        'def _patched_mkstemp(*args, **kwargs):\n'
+                        '    _record("tempfile.mkstemp")\n'
+                        '    return _orig_mkstemp(*args, **kwargs)\n'
+                        'def _patched_chmod(path, mode, *args, **kwargs):\n'
+                        '    _record(f"os.chmod:{path}")\n'
+                        '    return _orig_chmod(path, mode, *args, **kwargs)\n'
+                        'def _patched_link(src, dst, *args, **kwargs):\n'
+                        '    _record(f"os.link:{dst}")\n'
+                        '    return _orig_link(src, dst, *args, **kwargs)\n'
+                        'def _patched_unlink(path, *args, **kwargs):\n'
+                        '    _record(f"os.unlink:{path}")\n'
+                        '    return _orig_unlink(path, *args, **kwargs)\n'
+                        'def _patched_replace(src, dst, *args, **kwargs):\n'
+                        '    _record(f"os.replace:{dst}")\n'
+                        '    return _orig_replace(src, dst, *args, **kwargs)\n'
+                        'def _patched_rename(src, dst, *args, **kwargs):\n'
+                        '    _record(f"os.rename:{dst}")\n'
+                        '    return _orig_rename(src, dst, *args, **kwargs)\n'
+                        'def _patched_remove(path, *args, **kwargs):\n'
+                        '    _record(f"os.remove:{path}")\n'
+                        '    return _orig_remove(path, *args, **kwargs)\n'
+                        'builtins.open = _patched_open\n'
+                        'os.open = _patched_os_open\n'
+                        'tempfile.mkstemp = _patched_mkstemp\n'
+                        'os.chmod = _patched_chmod\n'
+                        'os.link = _patched_link\n'
+                        'os.unlink = _patched_unlink\n'
+                        'os.replace = _patched_replace\n'
+                        'os.rename = _patched_rename\n'
+                        'os.remove = _patched_remove\n',
+                        encoding='utf-8',
+                    )
+                    env = dict(os.environ)
+                    env['PYTHONDONTWRITEBYTECODE'] = '1'
+                    existing_pp = env.get('PYTHONPATH', '')
+                    env['PYTHONPATH'] = f'{site_dir}{os.pathsep}{existing_pp}' if existing_pp else str(site_dir)
+                    argv_list = list(argv)
+                    script_args = argv_list[argv_list.index('-') + 1:] if '-' in argv_list else []
+                    proc = subprocess.run(
+                        [sys.executable, '-', *script_args],
+                        input=script.encode('utf-8'),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=env,
+                        timeout=10,
+                        check=False,
+                    )
+                    return subprocess.CompletedProcess(list(argv), proc.returncode, proc.stdout, proc.stderr)
+
+            def _persist_hold():
+                rdr._persist_host_hold(
+                    host.casefold(),
+                    {
+                        'host': host.casefold(),
+                        'user': 'runner',
+                        'remote_dir': str(run_files),
+                        'base': str(host_base),
+                        'launch_record_path': str(decision_path),
+                    },
+                )
+
+            def _read_mutations():
+                if not mutations_log.exists():
+                    return []
+                return [line for line in mutations_log.read_text(encoding='utf-8').splitlines() if line]
+
+            # 1. Existing same-boot launch record without termination -> held with zero host writes.
+            decision_path.write_text(
+                json.dumps({'decision': 'launch', 'boot_id': 'boot-no-write-1'}),
+                encoding='utf-8',
+            )
+            _persist_hold()
+            mutations_log.unlink(missing_ok=True)
+            res_same = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                base=str(host_base),
+                run_fn=lambda _r, _m: AssertionError('must not launch while held'),
+                dir_transport=_ScriptedDirTransport(),
+                process_transport=run_host_script_recording_writes,
+            )
+            self.assertFalse(res_same['ok'])
+            self.assertEqual(res_same['code'], rdr.REMOTE_HOST_HELD)
+            self.assertTrue(hold_path.exists())
+            self.assertEqual(_read_mutations(), [])
+
+            # 2. Malformed, unreadable, and symlink decision records -> held with zero host writes.
+            for mode in ('malformed', 'chmod0', 'symlink'):
+                with self.subTest(mode=mode):
+                    decision_path.unlink(missing_ok=True)
+                    if mode == 'malformed':
+                        decision_path.write_text('{"decision":', encoding='utf-8')
+                    elif mode == 'chmod0':
+                        decision_path.write_text('{"decision":"cancel"}', encoding='utf-8')
+                        decision_path.chmod(0o000)
+                    else:
+                        target = tmp_path / 'symlink-target.json'
+                        target.write_text('{"decision":"cancel"}', encoding='utf-8')
+                        decision_path.symlink_to(target)
+                    _persist_hold()
+                    mutations_log.unlink(missing_ok=True)
+                    res_bad = rdr.run_remote_developer(
+                        host_entry=_host_entry(host=host),
+                        d6_root=d6,
+                        head_sha=SHA,
+                        ref=REF,
+                        write_paths=(),
+                        account_name='acct-alpha',
+                        base=str(host_base),
+                        run_fn=lambda _r, _m: AssertionError('must not launch on bad decision'),
+                        dir_transport=_ScriptedDirTransport(),
+                        process_transport=run_host_script_recording_writes,
+                    )
+                    if mode == 'chmod0':
+                        decision_path.chmod(0o600)
+                    self.assertFalse(res_bad['ok'])
+                    self.assertEqual(res_bad['code'], rdr.REMOTE_HOST_HELD)
+                    self.assertTrue(hold_path.exists())
+                    self.assertEqual(_read_mutations(), [])
+
+            # 3. Existing terminated record -> hold clears with zero host writes during check.
+            decision_path.unlink(missing_ok=True)
+            decision_path.write_text(
+                json.dumps({'decision': 'launch', 'boot_id': 'boot-no-write-1'}),
+                encoding='utf-8',
+            )
+            term_path.write_text(
+                json.dumps({'terminated': True, 'boot_id': 'boot-no-write-1'}),
+                encoding='utf-8',
+            )
+            _persist_hold()
+            mutations_log.unlink(missing_ok=True)
+
+            def admit_and_check_transport(argv, script, _timeout):
+                # Only the hold-check script runs when run_fn does not invoke runner.
+                return run_host_script_recording_writes(argv, script, _timeout)
+
+            res_term = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                base=str(host_base),
+                run_fn=lambda _r, _m: 'admitted-terminated',
+                dir_transport=_ScriptedDirTransport(),
+                process_transport=admit_and_check_transport,
+            )
+            self.assertTrue(res_term['ok'], res_term)
+            self.assertEqual(res_term['result'], 'admitted-terminated')
+            self.assertFalse(hold_path.exists())
+            self.assertEqual(_read_mutations(), [])
+
     def test_prelaunch_boot_id_failure_refuses_without_cli_launch_or_hold(self):
         host = 'prelaunch-boot-fail.example'
         hold_path = rdr._host_hold_path(host.casefold())

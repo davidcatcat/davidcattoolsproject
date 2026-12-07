@@ -57,6 +57,8 @@ def _read_json_file(path):
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
     try:
         fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, 'LAUNCH_RECORD_ABSENT'
     except OSError:
         return None, 'LAUNCH_RECORD_UNREADABLE'
     try:
@@ -113,22 +115,7 @@ def _exclusive_create_cancel(record_path):
         except OSError:
             pass
 
-def main():
-    if hasattr(os, 'geteuid') and os.geteuid() == 0:
-        return {'ok': False, 'code': 'ROOT_REFUSED'}
-    if len(sys.argv) != 2 or not sys.argv[1]:
-        return {'ok': False, 'code': 'ARGUMENT_INVALID'}
-    record_path = sys.argv[1]
-    try:
-        created_cancel = _exclusive_create_cancel(record_path)
-    except OSError:
-        return {'ok': False, 'code': 'CANCEL_CREATE_FAILED'}
-    if created_cancel:
-        return {'ok': True, 'state': 'CANCELLED'}
-
-    data, err = _read_json_file(record_path)
-    if err is not None:
-        return {'ok': False, 'code': err}
+def _evaluate_existing_record(record_path, data):
     decision = data.get('decision')
     if decision == 'cancel' and set(data) == {'decision'}:
         return {'ok': True, 'state': 'CANCELLED'}
@@ -145,6 +132,31 @@ def main():
     if current_boot_id == recorded_boot_id:
         return {'ok': True, 'state': 'SAME_BOOT'}
     return {'ok': True, 'state': 'REBOOTED'}
+
+def main():
+    if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        return {'ok': False, 'code': 'ROOT_REFUSED'}
+    if len(sys.argv) != 2 or not sys.argv[1]:
+        return {'ok': False, 'code': 'ARGUMENT_INVALID'}
+    record_path = sys.argv[1]
+
+    data, err = _read_json_file(record_path)
+    if err is None:
+        return _evaluate_existing_record(record_path, data)
+    if err != 'LAUNCH_RECORD_ABSENT':
+        return {'ok': False, 'code': err}
+
+    try:
+        created_cancel = _exclusive_create_cancel(record_path)
+    except OSError:
+        return {'ok': False, 'code': 'CANCEL_CREATE_FAILED'}
+    if created_cancel:
+        return {'ok': True, 'state': 'CANCELLED'}
+
+    data, err = _read_json_file(record_path)
+    if err is not None:
+        return {'ok': False, 'code': err}
+    return _evaluate_existing_record(record_path, data)
 
 try:
     reply = main()
