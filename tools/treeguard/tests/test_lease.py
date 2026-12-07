@@ -393,7 +393,9 @@ class LeaseTests(unittest.TestCase):
                 '-m', 'unittest', 'discover', '-s', str(tests), '-t', str(tests),
                 '-k', 'no_test_matches_this_filter',
             ])
-            self.assertEqual(result.returncode, 0, result.stderr)
+            # Python 3.12+ exits 5 when the filter selects no tests; discovery
+            # still completed and imported the module, which is what we check.
+            self.assertIn(result.returncode, (0, 5), result.stderr)
             self.assertTrue(cache.is_file())
             self.assertEqual(cache.read_bytes(), contents)
             self.assertEqual(cache.stat().st_mtime_ns, modified)
