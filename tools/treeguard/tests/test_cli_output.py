@@ -19,8 +19,7 @@ import ast
 import json
 import sys
 import unittest
-from collections import UserDict
-from collections.abc import MappingProxyType
+from collections import MappingProxyType, UserDict
 from pathlib import Path
 
 _TREEGUARD_ROOT = Path(__file__).resolve().parent.parent
