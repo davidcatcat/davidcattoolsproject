@@ -151,8 +151,9 @@ class InvalidInputTest(unittest.TestCase):
                 self._assert_invalid(answer)
 
     def test_parent_step_path_is_invalid(self):
-        for path in ('../up.log', 'a/../up.log', 'a/..\\up.log',
-                     '..', '..\\'):
+        bs = chr(92)  # the backslash character (never written as an escape)
+        for path in ('../up.log', 'a/../up.log', 'a/..' + bs + 'up.log',
+                     '..', bs):
             with self.subTest(path=path):
                 answer = evaluate([path], 'discard')
                 self._assert_invalid(answer)

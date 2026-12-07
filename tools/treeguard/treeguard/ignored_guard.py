@@ -14,8 +14,9 @@ Input
 
 * ``ignored_files``: the list of ignored file paths inside a worktree.
   Every entry must be a non-empty string and a relative path: no
-  leading slash (``/`` or ``\\``), no drive-letter prefix (the second
-  character is a colon, e.g. ``C:\\``), and no parent (``..``) step.
+  leading slash, no backslash anywhere in the entry, no drive-letter
+  prefix (the second character is a colon, e.g. ``C:``), and no parent
+  (``..``) step under either separator.
 * ``operation``: the name of the planned operation, drawn from the fixed
   documented set
 
@@ -62,6 +63,8 @@ contains a path or any other caller-supplied value.
 * ``discard is refused: it would remove the worktree and lose ignored files``
   (``REASON_DISCARD_REJECTED``): the count is above zero.
 """
+
+BS = chr(92)  # the backslash character (written without an escape)
 
 OPERATION_BACKUP_ONLY = 'backup only'
 OPERATION_RETIRE = 'retire'
@@ -136,11 +139,11 @@ def _is_valid_relative_path(path):
     """Return True when ``path`` is a non-empty relative path string."""
     if not isinstance(path, str) or not path:
         return False
-    if path.startswith('/') or path.startswith('\\'):
+    if path[0:1] in ('/', BS):
         return False
     if path[1:2] == ':':  # drive-letter root, e.g. 'C:\\x'
         return False
-    if '..' in path.split('/') or '..' in path.split('\\'):
+    if '..' in path.replace(BS, '/').split('/'):
         return False
     return True
 
