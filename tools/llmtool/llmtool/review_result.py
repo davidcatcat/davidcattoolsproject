@@ -459,13 +459,18 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
     (1 to 90), with a version review_classify returns; a claim it answers
     unknown for is skipped by itself and never changes the choice among the
     others.
+
+    #3783: when no such candidate binds the head, a bound security claim at
+    the head is the candidate instead. A head that needs security review gets
+    no formal review until security passes, so a security FAIL is the only FAIL
+    a Debug or an RCA can explain there; formal candidates always win.
     """
     claims = task.get('review_dispatch_claim', [])
     if type(claims) is dict:
         claims = [claims]
     if type(claims) is not list:
         return None
-    matching = []
+    matching, security = [], []
     for claim in claims:
         if type(claim) is not dict:
             continue
@@ -475,7 +480,8 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
                      (kind == review_classify.KIND_RULING and
                       review_classify.classify_version_space(claim) ==
                       review_classify.KIND_FORMAL))
-        if (not candidate or claim_version == review_classify.UNKNOWN or
+        if ((not candidate and kind != review_classify.KIND_SECURITY) or
+                claim_version == review_classify.UNKNOWN or
                 claim.get('head_sha') != head or claim.get('executor_task') != executor or
                 (pr is not None and claim.get('pr') != pr) or
                 (version is not None and claim_version != version)):
@@ -484,7 +490,9 @@ def diagnosis_review_body(task, head, executor, *, before=None, pr=None, version
         if type(at) is not str:
             return None
         if before is None or at <= before:
-            matching.append(claim)
+            (matching if candidate else security).append(claim)
+    if not matching:
+        matching = security
     if not matching:
         return None
     latest = max(matching, key=lambda item: (
