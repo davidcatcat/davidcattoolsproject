@@ -1,0 +1,584 @@
+"""TreeGuard B1 backup creation and round-trip restore (Issue #2787).
+
+Creates an owner-only backup directory containing:
+- ``repo.bundle``: a git bundle of the worktree branch,
+- ``tracked.patch``: ``git diff --binary HEAD`` for tracked changes,
+- ``untracked.tar``: a tar archive of untracked non-ignored regular files
+  screened by :mod:`treeguard.backup_scan`,
+- ``manifest.json``: a SHA-256 manifest built by
+  :mod:`treeguard.backup_manifest`.
+
+Ignored files are counted via ``git ls-files --others --ignored
+--exclude-standard -z``, never archived, and explicitly reported as excluded.
+
+All Git invocations follow Issue #2787 G1 hardening: fixed absolute executable
+path, ``shell=False``, ``stdin=DEVNULL``, fixed per-call timeout, controlled
+environment ignoring system/global configuration and restricting transport to
+``file``, and per-call ``-c`` settings disabling hooks, fsmonitor, and
+submodule recursion.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tarfile
+from typing import Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple, Union
+
+from . import backup_manifest
+from . import backup_scan
+
+PathLikeStr = Union[str, os.PathLike]
+
+BUNDLE_FILENAME = 'repo.bundle'
+DIFF_FILENAME = 'tracked.patch'
+ARCHIVE_FILENAME = 'untracked.tar'
+MANIFEST_FILENAME = 'manifest.json'
+ARTEFACT_NAMES: Tuple[str, ...] = (
+    BUNDLE_FILENAME,
+    DIFF_FILENAME,
+    ARCHIVE_FILENAME,
+)
+
+GIT_PATHS: Tuple[str, ...] = (
+    '/usr/bin/git',
+    '/usr/local/bin/git',
+    '/opt/homebrew/bin/git',
+    '/bin/git',
+)
+GIT_TIMEOUT_SECONDS = 30.0
+GIT_CONFIG_ARGS: Tuple[str, ...] = (
+    '-c', f'core.hooksPath={os.devnull}',
+    '-c', 'core.fsmonitor=false',
+    '-c', 'submodule.recurse=false',
+)
+
+REASON_INVALID_WORKTREE = 'INVALID_WORKTREE'
+REASON_BACKUP_DIR_EXISTS = 'BACKUP_DIR_EXISTS'
+REASON_INVALID_BACKUP_DIR = 'INVALID_BACKUP_DIR'
+REASON_RESTORE_DIR_EXISTS = 'RESTORE_DIR_EXISTS'
+REASON_GIT_NOT_FOUND = 'GIT_NOT_FOUND'
+REASON_GIT_FAILED = 'GIT_FAILED'
+REASON_GIT_TIMEOUT = 'GIT_TIMEOUT'
+REASON_NO_HEAD = 'NO_HEAD'
+REASON_DETACHED_HEAD = 'DETACHED_HEAD'
+REASON_MANIFEST_MISSING = 'MANIFEST_MISSING'
+REASON_MANIFEST_MISMATCH = 'MANIFEST_MISMATCH'
+REASON_UNSAFE_ARCHIVE_ENTRY = 'UNSAFE_ARCHIVE_ENTRY'
+REASON_IO_ERROR = 'IO_ERROR'
+
+GitRunner = Callable[
+    [Sequence[str], Mapping[str, str], float],
+    subprocess.CompletedProcess,
+]
+
+
+class BackupError(Exception):
+    """Refusal raised by backup or restore with a stable upper-case reason."""
+
+    def __init__(self, reason: str, detail: Optional[str] = None) -> None:
+        self.reason = reason
+        self.detail = detail
+        message = reason if detail is None else f'{reason}: {detail}'
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class BackupResult:
+    """Result and report of a completed backup."""
+
+    backup_dir: Path
+    bundle_path: Path
+    diff_path: Path
+    archive_path: Path
+    manifest_path: Path
+    manifest: backup_manifest.Manifest
+    branch: str
+    head_sha: str
+    archivable_files: Tuple[str, ...]
+    excluded_files: Tuple[str, ...]
+    ignored_count: int
+    ignored_excluded: bool
+    report: str
+
+
+@dataclass(frozen=True)
+class RestoreResult:
+    """Result of a completed, manifest-verified restore."""
+
+    restore_dir: Path
+    branch: str
+    head_sha: str
+    restored_untracked: Tuple[str, ...]
+
+
+def _is_regular_executable(path: str) -> bool:
+    if not os.path.isabs(path):
+        return False
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    return os.access(path, os.X_OK)
+
+
+def find_git_executable() -> Optional[str]:
+    """Return the first regular executable ``git`` at a fixed absolute path."""
+    for path in GIT_PATHS:
+        if _is_regular_executable(path):
+            return path
+    return None
+
+
+def build_git_env() -> Dict[str, str]:
+    """Return the controlled environment for hardened Git invocations."""
+    return {
+        'GIT_CONFIG_NOSYSTEM': '1',
+        'GIT_CONFIG_GLOBAL': os.devnull,
+        'GIT_TERMINAL_PROMPT': '0',
+        'GIT_ALLOW_PROTOCOL': 'file',
+        'LC_ALL': 'C',
+        'PATH': '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin',
+    }
+
+
+def _default_git_runner(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        list(argv),
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=False,
+        env=dict(env),
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _run_git(
+    git_exe: str,
+    args: Sequence[str],
+    runner: GitRunner,
+    *,
+    worktree: Optional[str] = None,
+) -> subprocess.CompletedProcess:
+    argv = [git_exe, *GIT_CONFIG_ARGS]
+    if worktree is not None:
+        argv.extend(['-C', worktree])
+    argv.extend(args)
+    env = build_git_env()
+    try:
+        return runner(tuple(argv), env, GIT_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        raise BackupError(REASON_GIT_TIMEOUT, ' '.join(args[:2])) from exc
+    except OSError as exc:
+        raise BackupError(REASON_GIT_FAILED, str(exc)) from exc
+
+
+def _require_git_ok(
+    completed: subprocess.CompletedProcess,
+    context: str,
+) -> bytes:
+    if completed.returncode != 0:
+        stderr = completed.stderr or b''
+        if isinstance(stderr, bytes):
+            detail = stderr.decode('utf-8', errors='replace').strip()
+        else:
+            detail = str(stderr).strip()
+        raise BackupError(
+            REASON_GIT_FAILED,
+            f'{context}: {detail}' if detail else context,
+        )
+    stdout = completed.stdout
+    if stdout is None:
+        return b''
+    if isinstance(stdout, str):
+        return stdout.encode('utf-8')
+    return stdout
+
+
+def _parse_nul_paths(raw: bytes) -> Tuple[str, ...]:
+    if not raw:
+        return ()
+    parts = [item for item in raw.split(b'\x00') if item]
+    return tuple(os.fsdecode(item) for item in parts)
+
+
+def _no_follow_opener(path: str, flags: int) -> int:
+    return os.open(path, flags | getattr(os, 'O_NOFOLLOW', 0))
+
+
+def _write_owner_only_file(path: Path, data: bytes) -> None:
+    fd = os.open(
+        os.fspath(path),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0),
+        0o600,
+    )
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+    except OSError as exc:
+        raise BackupError(REASON_IO_ERROR, str(exc)) from exc
+    os.chmod(path, 0o600)
+
+
+def _write_untracked_tar(
+    worktree_real: str,
+    rel_paths: Sequence[str],
+    tar_path: Path,
+) -> None:
+    fd = os.open(
+        os.fspath(tar_path),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0),
+        0o600,
+    )
+    try:
+        with os.fdopen(fd, 'wb') as raw_out:
+            with tarfile.open(fileobj=raw_out, mode='w') as archive:
+                for rel_path in rel_paths:
+                    full_path = os.path.join(worktree_real, rel_path)
+                    try:
+                        in_fd = _no_follow_opener(full_path, os.O_RDONLY)
+                    except OSError as exc:
+                        raise BackupError(REASON_IO_ERROR, rel_path) from exc
+                    with os.fdopen(in_fd, 'rb') as in_file:
+                        info = os.fstat(in_file.fileno())
+                        if not stat.S_ISREG(info.st_mode):
+                            raise BackupError(
+                                backup_scan.REASON_NON_REGULAR_FILE,
+                                rel_path,
+                            )
+                        arcname = Path(rel_path).as_posix()
+                        tar_info = archive.gettarinfo(
+                            arcname=arcname,
+                            fileobj=in_file,
+                        )
+                        if not tar_info.isreg():
+                            raise BackupError(
+                                backup_scan.REASON_NON_REGULAR_FILE,
+                                rel_path,
+                            )
+                        archive.addfile(tar_info, in_file)
+    except BackupError:
+        raise
+    except OSError as exc:
+        raise BackupError(REASON_IO_ERROR, str(exc)) from exc
+    os.chmod(tar_path, 0o600)
+
+
+def create_backup(
+    worktree: PathLikeStr,
+    backup_dir: PathLikeStr,
+    exclusions: Optional[Iterable[PathLikeStr]] = None,
+    *,
+    runner: Optional[GitRunner] = None,
+) -> BackupResult:
+    """Create an owner-only backup of ``worktree`` at ``backup_dir``.
+
+    Never modifies ``worktree``. Refuses if ``backup_dir`` already exists,
+    if ``backup_scan`` refuses any untracked path (symlink, device, FIFO,
+    credential-looking path without an explicit exclusion), or if any Git
+    step fails. Leaves no partial ``backup_dir`` on refusal.
+    """
+    worktree_raw = os.fspath(worktree)
+    if not os.path.isdir(worktree_raw):
+        raise BackupError(REASON_INVALID_WORKTREE, worktree_raw)
+    worktree_real = os.path.realpath(worktree_raw)
+
+    target_dir = Path(os.fspath(backup_dir))
+    if target_dir.exists() or target_dir.is_symlink():
+        raise BackupError(REASON_BACKUP_DIR_EXISTS, os.fspath(target_dir))
+
+    git_exe = find_git_executable()
+    if git_exe is None:
+        raise BackupError(REASON_GIT_NOT_FOUND)
+    active_runner = runner or _default_git_runner
+
+    head_res = _run_git(
+        git_exe, ['rev-parse', '--verify', 'HEAD'], active_runner,
+        worktree=worktree_real,
+    )
+    if head_res.returncode != 0:
+        raise BackupError(REASON_NO_HEAD)
+    head_sha = _require_git_ok(head_res, 'rev-parse HEAD').decode(
+        'utf-8', errors='replace',
+    ).strip()
+
+    branch_res = _run_git(
+        git_exe, ['symbolic-ref', '--short', 'HEAD'], active_runner,
+        worktree=worktree_real,
+    )
+    if branch_res.returncode != 0:
+        raise BackupError(REASON_DETACHED_HEAD)
+    branch = _require_git_ok(branch_res, 'symbolic-ref HEAD').decode(
+        'utf-8', errors='replace',
+    ).strip()
+
+    untracked_raw = _require_git_ok(
+        _run_git(
+            git_exe,
+            ['ls-files', '--others', '--exclude-standard', '-z'],
+            active_runner,
+            worktree=worktree_real,
+        ),
+        'ls-files untracked',
+    )
+    untracked_paths = _parse_nul_paths(untracked_raw)
+
+    ignored_raw = _require_git_ok(
+        _run_git(
+            git_exe,
+            ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'],
+            active_runner,
+            worktree=worktree_real,
+        ),
+        'ls-files ignored',
+    )
+    ignored_paths = _parse_nul_paths(ignored_raw)
+
+    scan_result = backup_scan.scan_backup_paths(
+        worktree_real,
+        untracked_paths,
+        exclusions=exclusions,
+    )
+    if not scan_result.ok:
+        detail = ', '.join(f'{r.path} ({r.reason})' for r in scan_result.refused)
+        raise BackupError(
+            scan_result.reason or backup_scan.REASON_STAT_ERROR,
+            detail,
+        )
+
+    diff_bytes = _require_git_ok(
+        _run_git(
+            git_exe,
+            ['diff', '--binary', 'HEAD'],
+            active_runner,
+            worktree=worktree_real,
+        ),
+        'diff --binary HEAD',
+    )
+
+    try:
+        os.makedirs(os.fspath(target_dir), mode=0o700, exist_ok=False)
+        os.chmod(target_dir, 0o700)
+    except OSError as exc:
+        raise BackupError(REASON_IO_ERROR, str(exc)) from exc
+
+    bundle_path = target_dir / BUNDLE_FILENAME
+    diff_path = target_dir / DIFF_FILENAME
+    archive_path = target_dir / ARCHIVE_FILENAME
+    manifest_path = target_dir / MANIFEST_FILENAME
+
+    try:
+        bundle_res = _run_git(
+            git_exe,
+            ['bundle', 'create', os.fspath(bundle_path), 'HEAD', f'refs/heads/{branch}'],
+            active_runner,
+            worktree=worktree_real,
+        )
+        _require_git_ok(bundle_res, 'bundle create')
+        if bundle_path.exists():
+            os.chmod(bundle_path, 0o600)
+
+        _write_owner_only_file(diff_path, diff_bytes)
+        _write_untracked_tar(worktree_real, scan_result.archivable, archive_path)
+
+        manifest = backup_manifest.build_manifest(target_dir, ARTEFACT_NAMES)
+        _write_owner_only_file(
+            manifest_path,
+            backup_manifest.manifest_to_json(manifest).encode('utf-8'),
+        )
+    except Exception:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise
+
+    ignored_count = len(ignored_paths)
+    report = (
+        f'Backup created for branch {branch} ({head_sha}); '
+        f'archived untracked files: {len(scan_result.archivable)}; '
+        f'explicitly excluded paths: {len(scan_result.excluded)}; '
+        f'ignored files: {ignored_count} (excluded; not archived).'
+    )
+
+    return BackupResult(
+        backup_dir=target_dir,
+        bundle_path=bundle_path,
+        diff_path=diff_path,
+        archive_path=archive_path,
+        manifest_path=manifest_path,
+        manifest=manifest,
+        branch=branch,
+        head_sha=head_sha,
+        archivable_files=scan_result.archivable,
+        excluded_files=scan_result.excluded,
+        ignored_count=ignored_count,
+        ignored_excluded=True,
+        report=report,
+    )
+
+
+def _validate_tar_member(member: tarfile.TarInfo) -> str:
+    name = member.name
+    if not name or '\x00' in name:
+        raise BackupError(REASON_UNSAFE_ARCHIVE_ENTRY, repr(name))
+    if name.startswith('/') or name.startswith('\\') or '\\' in name:
+        raise BackupError(REASON_UNSAFE_ARCHIVE_ENTRY, name)
+    raw_parts = name.split('/')
+    if any(part in ('', '.', '..') for part in raw_parts):
+        raise BackupError(REASON_UNSAFE_ARCHIVE_ENTRY, name)
+    if not member.isreg():
+        raise BackupError(REASON_UNSAFE_ARCHIVE_ENTRY, name)
+    return name
+
+
+def _extract_validated_tar(tar_path: Path, restore_dir: Path) -> Tuple[str, ...]:
+    extracted = []
+    restore_real = os.path.realpath(os.fspath(restore_dir))
+    fd = _no_follow_opener(os.fspath(tar_path), os.O_RDONLY)
+    with os.fdopen(fd, 'rb') as raw_in:
+        with tarfile.open(fileobj=raw_in, mode='r') as archive:
+            members = archive.getmembers()
+            for member in members:
+                _validate_tar_member(member)
+            for member in members:
+                rel_name = member.name
+                dest_path = os.path.join(restore_real, rel_name)
+                dest_parent = os.path.dirname(dest_path)
+                os.makedirs(dest_parent, exist_ok=True)
+                parent_real = os.path.realpath(dest_parent)
+                if os.path.commonpath([restore_real, parent_real]) != restore_real:
+                    raise BackupError(REASON_UNSAFE_ARCHIVE_ENTRY, rel_name)
+                src_file = archive.extractfile(member)
+                if src_file is None:
+                    raise BackupError(REASON_UNSAFE_ARCHIVE_ENTRY, rel_name)
+                with src_file:
+                    out_fd = os.open(
+                        dest_path,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                        | getattr(os, 'O_NOFOLLOW', 0),
+                        0o600,
+                    )
+                    with os.fdopen(out_fd, 'wb') as out_handle:
+                        shutil.copyfileobj(src_file, out_handle)
+                    os.chmod(dest_path, (member.mode & 0o777) or 0o600)
+                extracted.append(rel_name)
+    return tuple(extracted)
+
+
+def restore_backup(
+    backup_dir: PathLikeStr,
+    restore_dir: PathLikeStr,
+    *,
+    runner: Optional[GitRunner] = None,
+) -> RestoreResult:
+    """Verify the backup manifest and restore into a new ``restore_dir``.
+
+    Refuses before writing anything to ``restore_dir`` if ``restore_dir``
+    already exists, if ``manifest.json`` is missing or malformed, or if
+    ``backup_manifest.verify_manifest`` reports any mismatch.
+    """
+    src_dir = Path(os.fspath(backup_dir))
+    if not src_dir.is_dir():
+        raise BackupError(REASON_INVALID_BACKUP_DIR, os.fspath(src_dir))
+
+    dest_dir = Path(os.fspath(restore_dir))
+    if dest_dir.exists() or dest_dir.is_symlink():
+        raise BackupError(REASON_RESTORE_DIR_EXISTS, os.fspath(dest_dir))
+
+    manifest_path = src_dir / MANIFEST_FILENAME
+    try:
+        fd = _no_follow_opener(os.fspath(manifest_path), os.O_RDONLY)
+        with os.fdopen(fd, 'rb') as handle:
+            manifest_text = handle.read().decode('utf-8')
+    except FileNotFoundError as exc:
+        raise BackupError(REASON_MANIFEST_MISSING, MANIFEST_FILENAME) from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise BackupError(REASON_MANIFEST_MISMATCH, str(exc)) from exc
+
+    try:
+        manifest = backup_manifest.manifest_from_json(manifest_text)
+    except backup_manifest.ManifestError as exc:
+        raise BackupError(exc.reason, exc.detail) from exc
+
+    if set(manifest.files.keys()) != set(ARTEFACT_NAMES):
+        raise BackupError(
+            REASON_MANIFEST_MISMATCH,
+            'manifest artefact set mismatch',
+        )
+
+    verification = backup_manifest.verify_manifest(src_dir, manifest)
+    if not verification.verified:
+        detail = ', '.join(
+            f'{diff.name} ({diff.reason})' for diff in verification.differences
+        )
+        raise BackupError(REASON_MANIFEST_MISMATCH, detail)
+
+    archive_path = src_dir / ARCHIVE_FILENAME
+    fd = _no_follow_opener(os.fspath(archive_path), os.O_RDONLY)
+    with os.fdopen(fd, 'rb') as raw_in:
+        with tarfile.open(fileobj=raw_in, mode='r') as archive:
+            for member in archive.getmembers():
+                _validate_tar_member(member)
+
+    git_exe = find_git_executable()
+    if git_exe is None:
+        raise BackupError(REASON_GIT_NOT_FOUND)
+    active_runner = runner or _default_git_runner
+
+    bundle_path = src_dir / BUNDLE_FILENAME
+    diff_path = src_dir / DIFF_FILENAME
+
+    try:
+        clone_res = _run_git(
+            git_exe,
+            ['clone', os.fspath(bundle_path), os.fspath(dest_dir)],
+            active_runner,
+        )
+        _require_git_ok(clone_res, 'clone bundle')
+
+        if diff_path.stat().st_size > 0:
+            apply_res = _run_git(
+                git_exe,
+                ['apply', '--binary', os.fspath(diff_path)],
+                active_runner,
+                worktree=os.fspath(dest_dir),
+            )
+            _require_git_ok(apply_res, 'apply diff')
+
+        restored_untracked = _extract_validated_tar(archive_path, dest_dir)
+
+        head_sha = _require_git_ok(
+            _run_git(
+                git_exe, ['rev-parse', '--verify', 'HEAD'], active_runner,
+                worktree=os.fspath(dest_dir),
+            ),
+            'rev-parse HEAD',
+        ).decode('utf-8', errors='replace').strip()
+
+        branch = _require_git_ok(
+            _run_git(
+                git_exe, ['symbolic-ref', '--short', 'HEAD'], active_runner,
+                worktree=os.fspath(dest_dir),
+            ),
+            'symbolic-ref HEAD',
+        ).decode('utf-8', errors='replace').strip()
+    except Exception:
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        raise
+
+    return RestoreResult(
+        restore_dir=dest_dir,
+        branch=branch,
+        head_sha=head_sha,
+        restored_untracked=restored_untracked,
+    )
