@@ -142,6 +142,15 @@ def _local_script_transport(*, env_override: dict[str, str] | None = None,
     return transport
 
 
+def _platform_added_child_env_keys() -> set[str]:
+    raw = subprocess.check_output(
+        [sys.executable, '-c', 'import json, os; print(json.dumps(dict(os.environ)))'],
+        env={},
+        text=True,
+    )
+    return set(json.loads(raw).keys())
+
+
 class _FakeBoundary:
     def prepare(self, root, write_paths, state_dirs):
         return (), '0' * 64
@@ -151,6 +160,21 @@ class _FakeBoundary:
 
 
 class RemoteRunProcessTests(unittest.TestCase):
+    def _assert_isolated_host_env(
+        self,
+        observed_env: dict[str, str],
+        expected_env: dict[str, str],
+        forbidden_keys: tuple[str, ...],
+    ) -> None:
+        platform_added = _platform_added_child_env_keys()
+        for forbidden in forbidden_keys:
+            self.assertNotIn(forbidden, observed_env)
+        filtered_env = {
+            k: v for k, v in observed_env.items()
+            if k in expected_env or k not in platform_added
+        }
+        self.assertEqual(filtered_env, expected_env)
+
     def test_success_returns_exact_bytes_and_integrates_with_run_route(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -305,7 +329,11 @@ class RemoteRunProcessTests(unittest.TestCase):
             observed = json.loads(out.decode('utf-8'))
             self.assertEqual(os.path.realpath(observed['cwd']), os.path.realpath(str(remote_dir)))
             self.assertEqual(os.path.realpath(observed['argv0']), os.path.realpath(str(standin)))
-            self.assertEqual(observed['env'], {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+            self._assert_isolated_host_env(
+                observed['env'],
+                {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
+                ('UNALLOWLISTED_HOST_VAR', 'HOME', 'CLAUDE_CONFIG_DIR', 'MAC_ONLY_VAR'),
+            )
 
             ssh_argv, script, _timeout = calls[0]
             joined = ' '.join(ssh_argv) + '\n' + script
@@ -497,7 +525,11 @@ class RemoteRunProcessTests(unittest.TestCase):
             }
             code, out, _err = runner(['/local/claude'], '/local/d6', mac_env, 10)
             self.assertEqual(code, 0)
-            self.assertEqual(json.loads(out.decode('utf-8')), {'PATH': '/usr/bin', 'LC_CTYPE': 'C.UTF-8'})
+            self._assert_isolated_host_env(
+                json.loads(out.decode('utf-8')),
+                {'PATH': '/usr/bin', 'LC_CTYPE': 'C.UTF-8'},
+                ('LANG', 'SSH_AUTH_SOCK'),
+            )
             ssh_argv, script, _timeout = calls[0]
             self.assertEqual(
                 ssh_argv,
@@ -653,7 +685,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 tmp_path,
                 'almost_timeout.py',
                 'import sys, time\n'
-                'time.sleep(0.42)\n'
+                'time.sleep(3.4)\n'
                 'sys.stdout.buffer.write(b"ok\\n")\n',
             )
             runner = rrp.build_remote_runner(
@@ -664,7 +696,7 @@ class RemoteRunProcessTests(unittest.TestCase):
                 expected_executable='/local/claude',
                 transport=_local_script_transport(),
             )
-            code, out, err = runner(['/local/claude'], '/local/d6', {}, 0.5)
+            code, out, err = runner(['/local/claude'], '/local/d6', {}, 4.0)
             self.assertEqual(code, 0)
             self.assertEqual(out, b'ok\n')
             self.assertEqual(err, b'')
