@@ -2174,20 +2174,88 @@ def _module_sets_match(first, second, d6_root=None):
     return pair_up(0, frozenset())
 
 
-def _module_in_write(module, write_paths):
+def _listed_path(raw):
+    """One Task write or read path without surrounding blanks and leading './'."""
+    path = raw.strip() if type(raw) is str else ''
+    while path.startswith('./'):
+        path = path[2:]
+    return path
+
+
+def _in_source_package(path):
+    """True when a repository path lies in the llmtool source package.
+
+    The llmtool package is the code under test, not a place a test run
+    discovers test modules, so a same-named file there is a different file
+    from a failing test module (#3319).
+    """
+    return path.startswith(ci_failure_overlap._LLMTOOL_SOURCE_PREFIX)
+
+
+def _listed_module_files(module, listed_paths, *, any_directory=False):
+    """The Task's listed files whose file name is a bare failing module's file.
+
+    A failure log names a module by bare name, which says nothing about its
+    directory. A file the Task itself lists (write or read) whose file name is
+    ``<module>.py`` is that module's file, wherever its directory is (for
+    example tools/treeguard/tests or tools/custom/specs). A same-named file in
+    the llmtool source package (tools/llmtool/llmtool/test_x.py) is a
+    different file, as before #3610; any_directory=True lists it as well. A
+    known path, a directory, a glob or an unclear name gives no file.
+    """
+    if type(module) is not str or '/' in module or type(listed_paths) not in (list, tuple):
+        return []
+    stem = ci_failure_overlap._module_name(module)
+    if stem is None:
+        return []
+    found = set()
+    for raw in listed_paths:
+        path = _listed_path(raw)
+        if (not path or path.endswith('/') or
+                any(mark in path for mark in '*?[')):
+            continue
+        if not any_directory and _in_source_package(path):
+            continue
+        if path.rsplit('/', 1)[-1] == f'{stem}.py':
+            found.add(path)
+    return sorted(found)
+
+
+def _bare_module_unnameable(module, listed_paths, d6_root):
+    """True when a read stop could only name files the D6 shows do not exist.
+
+    A bare name stays a set of fixed-directory candidates when the D6 holds
+    none of them. When the Task's own lists also hold a file of that file
+    name, naming those absent candidates would ask for a correction that
+    cannot be made, so the read side treats the name as doubt.
+    """
+    if (type(module) is not str or '/' in module or
+            type(d6_root) is not str or not os.path.isdir(d6_root)):
+        return False
+    if not _listed_module_files(module, listed_paths, any_directory=True):
+        return False
+    candidates = _module_candidate_paths(module)
+    return bool(candidates) and not any(_d6_holds_file(path, d6_root) for path in candidates)
+
+
+def _module_in_write(module, write_paths, listed_paths=None):
     """True when a write path names the module or holds it. Any doubt says True.
 
     A write file counts only when its full repository path is the module's path
     (or one of its candidate paths); the same base name in another directory is
-    a different file.
+    a different file. When listed_paths (the Task's own write and read files)
+    is given, a bare module name is also that write file when listed_paths
+    hold exactly one file of that file name outside the llmtool source
+    package (_listed_module_files) and it is in write_paths; two listed files
+    of that file name in different directories (a source-package file
+    included) are doubt, so True. Without
+    listed_paths the judgement is the fixed test directories only.
     """
     candidates = _module_candidate_paths(module)
     if not candidates:
         return True
     for raw in write_paths:
-        path = raw.strip()
-        while path.startswith('./'):
-            path = path[2:]
+        path = _listed_path(raw)
         if path in ('', '.', '/') or any(mark in path for mark in '*?['):
             return True
         base = path.rstrip('/').rsplit('/', 1)[-1]
@@ -2197,10 +2265,51 @@ def _module_in_write(module, write_paths):
                 return True
         elif path in candidates:
             return True
+    if listed_paths is None:
+        return False
+    # Two listed files of that file name are doubt even when one of them lies
+    # in the llmtool source package: which one the bare name means is unknown.
+    if len(_listed_module_files(module, listed_paths, any_directory=True)) > 1:
+        return True
+    listed = _listed_module_files(module, listed_paths)
+    if len(listed) == 1:
+        return listed[0] in {_listed_path(raw) for raw in write_paths}
     return False
 
 
-def _outside_write_stems(record, modules):
+def _d6_holds_file(path, d6_root):
+    """True when the D6 root shows path as an existing file inside it."""
+    if type(d6_root) is not str or not os.path.isdir(d6_root) or type(path) is not str:
+        return False
+    try:
+        root_real = Path(d6_root).resolve()
+        candidate = (root_real / path).resolve()
+        return candidate.is_relative_to(root_real) and candidate.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _module_in_scope(module, paths, listed_paths, d6_root=None):
+    """True when paths name or hold one failing module. Any doubt says True.
+
+    A bare name the D6 shows as one existing file in a fixed test directory is
+    that file and is judged by its full path, as before #3610's listed-file
+    match; when another listed file of that file name also exists in the D6,
+    the name is doubt. Otherwise a bare name is matched to the Task's own
+    listed files (_module_in_write with listed_paths).
+    """
+    if type(module) is str and '/' not in module:
+        resolved = _resolve_bare_modules([module], d6_root)[0]
+        if resolved != module:
+            others = [path for path in _listed_module_files(module, listed_paths)
+                      if path != resolved]
+            if any(_d6_holds_file(path, d6_root) for path in others):
+                return True
+            return _module_in_write(resolved, paths, listed_paths)
+    return _module_in_write(module, paths, listed_paths)
+
+
+def _outside_write_stems(record, modules, d6_root=None):
     """The failing module names when every one lies outside the write list, else None."""
     stems = _failing_module_stems(modules)
     write_paths = _task_write_paths(record)
@@ -2209,7 +2318,14 @@ def _outside_write_stems(record, modules):
     # One file named twice (bare name and full path) is judged by the full path:
     # the bare name must not stand for another directory's file that a write path
     # happens to share the base name with.
-    if any(_module_in_write(module, write_paths) for module in _distinct_modules(modules)):
+    # A bare name is matched to the Task's own listed files (write and read) as
+    # well, so a test file outside the two fixed test directories is judged as
+    # the file it is; two listed files of that name are doubt, so no stop. A
+    # bare name the D6 shows as one fixed-directory file stays that file.
+    read_paths = _task_read_paths(record)
+    listed = list(write_paths) + (list(read_paths) if read_paths is not None else [])
+    if any(_module_in_scope(module, write_paths, listed, d6_root)
+           for module in _distinct_modules(modules)):
         return None
     return stems
 
@@ -2235,7 +2351,7 @@ def _task_read_paths(record):
     return paths
 
 
-def _outside_read_stems(record, modules):
+def _outside_read_stems(record, modules, d6_root=None):
     """The failing module names when every one lies outside read, else None.
 
     The Developer may read its read and its write paths, so both count as
@@ -2248,7 +2364,13 @@ def _outside_read_stems(record, modules):
     if stems is None or read_paths is None or write_paths is None:
         return None
     visible = list(read_paths) + list(write_paths)
-    if any(_module_in_write(module, visible) for module in _distinct_modules(modules)):
+    # A bare name is also matched to the Task's own listed files by file name,
+    # so a visible test file outside the fixed test directories counts as seen.
+    # A bare name whose only nameable files the D6 shows absent, while the
+    # Task lists a file of that name, is doubt: the stop must not name them.
+    if any(_module_in_scope(module, visible, visible, d6_root) or
+           _bare_module_unnameable(module, visible, d6_root)
+           for module in _distinct_modules(modules)):
         return None
     return stems
 
@@ -2263,6 +2385,29 @@ def _outside_read_files(modules, d6_root):
     for module in _resolve_bare_modules(_distinct_modules(modules), d6_root):
         files.extend(_module_candidate_paths(module))
     return sorted(set(files))
+
+
+def _listed_stop_names(record, modules, stems, d6_root):
+    """The stem names for the write stop, each with its one Task-listed file.
+
+    A bare name that stays bare (no full path beside it, no single file the D6
+    shows in a fixed test directory) and that the Task's write and read lists
+    hold exactly one file of (_listed_module_files) is named with that real
+    path, so the PM can correct the Task. A listed file the D6 shows absent is
+    never named. Every other name is the stem alone, as before.
+    """
+    write_paths = _task_write_paths(record) or []
+    read_paths = _task_read_paths(record) or []
+    listed = list(write_paths) + list(read_paths)
+    has_root = type(d6_root) is str and os.path.isdir(d6_root)
+    files = {}
+    for module in _resolve_bare_modules(_distinct_modules(modules), d6_root):
+        if type(module) is not str or '/' in module:
+            continue
+        found = _listed_module_files(module, listed)
+        if len(found) == 1 and (not has_root or _d6_holds_file(found[0], d6_root)):
+            files[ci_failure_overlap._module_name(module)] = found[0]
+    return [f'{stem} ({files[stem]})' if stem in files else stem for stem in stems]
 
 
 def _same_failure_code(result):
@@ -2323,14 +2468,14 @@ def _same_out_of_write_failure(record, related, number, head, current_modules,
     and the caller stops with SAME_OUT_OF_READ_FAILURE instead
     (_same_failure_code). Otherwise the #3319 result is returned unchanged.
     """
-    current = _outside_write_stems(record, current_modules)
+    current = _outside_write_stems(record, current_modules, d6_root)
     if current is None:
         return None
     # #3610: every failing file outside read is outside write as well (the
     # Developer reads read and write), so the read stop is the narrower case of
     # this one and is chosen first. It is judged on the record alone, so the
     # same inputs always give the same code.
-    outside_read = _outside_read_stems(record, current_modules)
+    outside_read = _outside_read_stems(record, current_modules, d6_root)
     claim = _last_counted_test_repair(related, number, head)
     if claim is None:
         return None
@@ -2363,13 +2508,16 @@ def _same_out_of_write_failure(record, related, number, head, current_modules,
                 f"head {previous_head}); no further counted repair is opened. Next "
                 f"step: {SAME_OUT_OF_READ_NEXT}."),
         }
+    # A bare name that is one of the Task's own listed (read-only) files is
+    # named with that real path; the sentence is otherwise unchanged.
+    write_names = ', '.join(_listed_stop_names(record, current_modules, current, d6_root))
     return {
         'failing_modules': current,
         'head': head,
         'previous_head': previous_head,
         'next_step': SAME_OUT_OF_WRITE_NEXT,
         'message': (
-            f"The failing test modules ({names}) are outside the Task write list and "
+            f"The failing test modules ({write_names}) are outside the Task write list and "
             f"are the same as after the last counted repair (failed head "
             f"{previous_head}); no further counted repair is opened. Next step: "
             f"{SAME_OUT_OF_WRITE_NEXT}."),
