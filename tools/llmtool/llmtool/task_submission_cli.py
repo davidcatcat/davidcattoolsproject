@@ -9299,11 +9299,6 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         'direct_result_callback': _direct_result_callback(
             task, registration, snapshot.head, test_policy=test_policy),
     }
-    if ((reassignment is not None or retry) and type(previous_developer) is dict and
-            previous_developer.get('data_class') is not None):
-        developer['data_class'] = previous_developer['data_class']
-    if retry and type(previous_developer) is dict and previous_developer.get('direct_handoffs'):
-        developer['direct_handoffs'] = copy.deepcopy(previous_developer['direct_handoffs'])
     completion = {
         'state': 'WAITING_EXECUTOR', 'executor_task_id': registration.task_id,
         'reviewer_task_id': None,
