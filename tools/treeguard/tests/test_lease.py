@@ -21,6 +21,35 @@ _WORKSPACE = None
 lease = None
 
 
+def _discard_own_bytecode_cache():
+    """Remove the cache discovery wrote for this module before setUpModule.
+
+    Standard discovery imports this source file before ``setUpModule`` runs, so
+    the interpreter can cache that import inside the source directory.  Delete
+    only this module's cache, then the cache directory when it is empty, so no
+    test artifact is left in the source tree.  No interpreter setting is changed.
+    """
+    try:
+        cache = Path(importlib.util.cache_from_source(__file__)).resolve()
+    except (NotImplementedError, ValueError, OSError):
+        return
+    if _TESTS_DIR.resolve() not in cache.parents:
+        return
+    try:
+        cache.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
+    try:
+        cache.parent.rmdir()
+    except OSError:
+        pass
+
+
+_discard_own_bytecode_cache()
+
+
 def setUpModule():
     # Import the module under test from a copy inside a temporary workspace so
     # any bytecode cache the interpreter writes lands there, never in the
@@ -38,6 +67,7 @@ def setUpModule():
 def tearDownModule():
     if _WORKSPACE is not None:
         shutil.rmtree(_WORKSPACE, ignore_errors=True)
+    _discard_own_bytecode_cache()
 
 
 CHILD = r'''
@@ -345,6 +375,15 @@ class LeaseTests(unittest.TestCase):
             source = target.read_text(encoding='utf-8')
             for needle in needles:
                 self.assertNotIn(needle, source)
+
+    def test_discovery_leaves_no_bytecode_cache_in_the_source_tree(self):
+        try:
+            cache = Path(importlib.util.cache_from_source(__file__)).resolve()
+        except (NotImplementedError, ValueError, OSError):
+            self.skipTest('the interpreter defines no cache path')
+        if _TESTS_DIR.resolve() not in cache.parents:
+            self.skipTest('bytecode caching is redirected away from the source tree')
+        self.assertFalse(cache.exists())
 
     def test_module_is_imported_from_a_temporary_directory(self):
         workspace = Path(_WORKSPACE).resolve()
