@@ -291,6 +291,11 @@ class PublishPushCauseTests(unittest.TestCase):
              ' ! [remote rejected] HEAD -> feat (unpacker error)'),
             ('REMOTE_INTERNAL_ERROR', 'remote: fatal error in commit_refs\n'
                                       ' ! [remote rejected] HEAD -> feat (failure)'),
+            # A stated internal error with the generic hook-declined suffix is
+            # still an internal error, not a declined hook (review F1).
+            ('REMOTE_INTERNAL_ERROR',
+             'remote: internal server error\n'
+             ' ! [remote rejected] HEAD -> feat (pre-receive hook declined)'),
             ('OTHER_REASON', ' ! [remote rejected] HEAD -> feat (shallow update not allowed)'),
             ('OTHER_REASON',
              ' ! [remote rejected] HEAD -> feat (deletion of the current branch prohibited)'),
@@ -303,6 +308,19 @@ class PublishPushCauseTests(unittest.TestCase):
                     self.push_runner(returncode=1, stderr=_stderr(text)),
                     'REMOTE_REJECTED', reason)
                 self.assertEqual(result['push_reason'], reason)
+
+    def test_internal_error_with_hook_suffix_gets_the_passing_hint(self):
+        text = ('remote: internal server error\n'
+                ' ! [remote rejected] HEAD -> feat (pre-receive hook declined)')
+        refusal, result = self.refusal(self.push_runner(returncode=1, stderr=_stderr(text)))
+        self.assertEqual(result['push_cause'], 'REMOTE_REJECTED')
+        self.assertEqual(result['push_reason'], 'REMOTE_INTERNAL_ERROR')
+        self.assertEqual(refusal.details, {'push_cause': 'REMOTE_REJECTED',
+                                           'push_reason': 'REMOTE_INTERNAL_ERROR'})
+        hint = task_advance._PUSH_REASON_HINTS['REMOTE_INTERNAL_ERROR']
+        self.assertNotEqual(hint, task_advance._PUSH_CAUSE_HINTS['REMOTE_REJECTED'])
+        self.assertTrue(refusal.message.endswith(f'Next step: {hint}'))
+        self.assertIn('passing condition', refusal.message)
 
     def test_reason_function_returns_only_listed_words(self):
         for stderr in (b'', None, 7, b'\xff\xfe', _stderr('[remote rejected] (odd)'),

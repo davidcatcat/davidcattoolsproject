@@ -161,9 +161,10 @@ _PUSH_STDERR_MAX = 65536
 # names which kind of reason the remote stated. Checked in this order; the first
 # group with a match wins (push protection before rules, because GitHub reports a
 # push-protection block as a repository rule violation; rules before hooks,
-# because a protected branch is reported as "protected branch hook declined").
-# A stated reason that fits none is OTHER_REASON. Only the word leaves
-# _publish_push_reason.
+# because a protected branch is reported as "protected branch hook declined";
+# a stated internal error before hooks, because the remote can add the generic
+# "pre-receive hook declined" suffix to an internal error). A stated reason
+# that fits none is OTHER_REASON. Only the word leaves _publish_push_reason.
 _PUSH_REASONS = ('LOCK_OR_UPDATE', 'RULE_OR_PROTECTED_BRANCH', 'PUSH_PROTECTION',
                  'HOOK_DECLINED', 'REMOTE_INTERNAL_ERROR', 'OTHER_REASON')
 _PUSH_REASON_PATTERNS = (
@@ -176,10 +177,10 @@ _PUSH_REASON_PATTERNS = (
                         'failed to update ref', 'unable to update ref',
                         'failed to update', 'incorrect old value',
                         'reference already exists')),
-    ('HOOK_DECLINED', ('hook declined', 'pre-receive', 'update hook')),
     ('REMOTE_INTERNAL_ERROR', ('internal server error', 'internal error',
                                'unpacker error', 'unpack failed',
                                'fatal error in commit_refs')),
+    ('HOOK_DECLINED', ('hook declined', 'pre-receive', 'update hook')),
 )
 # A passing condition on the remote: the same push can succeed when run again.
 # Every other reason keeps the REMOTE_REJECTED hint in _PUSH_CAUSE_HINTS.
