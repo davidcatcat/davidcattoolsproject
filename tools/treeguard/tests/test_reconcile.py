@@ -84,7 +84,7 @@ class ReconcileTests(unittest.TestCase):
     def test_record_unlocked_is_reported(self):
         report = reconcile([_record()], [_entry(locked=False)])
         self.assertEqual(self.reasons(report), [UNLOCKED])
-        self.assertIn(('locked', False), report.findings[0].details)
+        self.assertIn(('locked', 'False'), report.findings[0].details)
 
     def test_branch_and_head_mismatch_reported_with_own_reasons(self):
         entry = _entry(branch='feature', head='b' * 40)
