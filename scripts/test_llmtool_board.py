@@ -1049,6 +1049,70 @@ class CiTests(unittest.TestCase):
             25: {"linux": "running", "mac": "skipped"},
         })
 
+    def test_the_ci_list_names_every_unfinished_run_with_or_without_a_task(self):
+        """Owner 2026-12-07: the office lists what the TUI's hosted CI rows
+        list: which PR, which jobs, how long, PRs without a Task and main too."""
+        def run(run_id, name, status="COMPLETED", conclusion="SUCCESS", started=None):
+            return {"__typename": "CheckRun", "name": name, "status": status,
+                    "conclusion": conclusion, "databaseId": run_id, "startedAt": started}
+
+        def commit(sha, runs):
+            return {"oid": sha, "statusCheckRollup": {"contexts": {"totalCount": len(runs),
+                                                                   "nodes": runs}}}
+
+        def pull(number, sha, runs, fork=False):
+            return {"number": number, "headRefOid": sha, "isDraft": False,
+                    "isCrossRepository": fork, "files": {"totalCount": 0, "nodes": []},
+                    "commits": {"nodes": [{"commit": commit(sha, runs)}]}}
+        first, second, main = "a" * 40, "b" * 40, "c" * 40
+        at = "2026-12-07T03:00:00Z"
+        started = board.monitor._github_time(at)
+        answer = {"data": {"repository": {
+            "defaultBranchRef": {"target": commit(main, [
+                run(1, "linux shard 1/3 (3.14)", "QUEUED", None)])},
+            "pullRequests": {"nodes": [
+                pull(47, first, [
+                    run(10, "check (Linux 3.14)"),
+                    run(11, "check (macOS 3.13)", conclusion="SKIPPED"),
+                    run(12, "shards (2/3)", "IN_PROGRESS", None, at),
+                    run(13, "shards (1/3)", "IN_PROGRESS", None, "2026-12-07T03:01:00Z"),
+                    run(14, "shards (3/3)", "QUEUED", None),
+                    run(15, "linux shard 1/3 (3.14)", "IN_PROGRESS", None, at),
+                    run(16, "linux shard 1/3 (3.14)"),          # a newer run of the same job ended
+                    run(17, "odd job", "IN_PROGRESS", None, "not a time"),
+                    run(18, "bad\nname", "IN_PROGRESS", None, at), {"__typename": "StatusContext"}]),
+                pull(48, second, [run(20, "check (Linux 3.14)")]),
+                pull(49, second, [run(30, "shards (1/3)", "IN_PROGRESS", None, at)], fork=True),
+                {"number": "x"}, None]}}}}
+        found = board.ci_runs(answer)
+        self.assertEqual(found, [
+            {"ref": "PR #47", "pr": 47, "sha": "aaaaaaa", "workflow": "Mac CI",
+             "jobs": "shards (1/3)、shards (2/3)、shards (3/3)", "running": 2, "queued": 1,
+             "since": started},
+            {"ref": "PR #47", "pr": 47, "sha": "aaaaaaa", "workflow": "CI", "jobs": "odd job",
+             "running": 1, "queued": 0, "since": None},
+            {"ref": "main", "pr": None, "sha": "ccccccc", "workflow": "Linux CI",
+             "jobs": "linux shard 1/3 (3.14)", "running": 0, "queued": 1, "since": None},
+        ])
+        # the chips read the same answer as before
+        self.assertEqual(board.ci_badges(board.monitor.pr_head_checks(answer))[47],
+                         {"linux": "pass", "mac": "running"})
+        with self.assertRaises(ValueError):
+            board.ci_runs({"data": {"repository": {}}})
+        # one GitHub read serves both; the query is the monitor's with two additions
+        self.assertTrue(board.CI_RUNS_READABLE)
+        self.assertEqual(board.CI_RUNS_QUERY.count("startedAt"), 2)
+        self.assertIn("defaultBranchRef", board.CI_RUNS_QUERY)
+        source = board.CiSource(read_extra=lambda: (set(), [], 0))
+        asked = []
+        source._graphql = lambda query: asked.append(query) or answer
+        source.refresh()
+        self.assertEqual((asked, source.ci_runs, source.badges[47]["mac"]),
+                         ([board.CI_RUNS_QUERY], found, "running"))
+        source._graphql = lambda query: {"data": {}}
+        source.refresh()
+        self.assertEqual((source.ci_runs, source.badges), (None, None))
+
     def test_only_unfinished_cards_with_an_open_pr_get_chips(self):
         cards = [{"pr": 10, "column": "reviewing"}, {"pr": 10, "column": "done"},
                  {"pr": 99, "column": "testing"}, {"pr": None, "column": "developing"}]

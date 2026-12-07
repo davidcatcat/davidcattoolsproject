@@ -317,7 +317,7 @@
       var prev = entry ? entry.data : null;
       if (!entry) {
         var node = el("article", "card");
-        node.addEventListener("click", function () { openDetail(c.id); });
+        node.addEventListener("click", function () { if (!selecting()) openDetail(c.id); });
         entry = cards[c.id] = { el: node, data: null, sig: "" };
       }
       var sig = signature(c);
@@ -370,7 +370,7 @@
         asks.slice().reverse().forEach(function (a) {
           var node = el("article", "card ask");
           node.title = "點一下看要你決定什麼";
-          node.addEventListener("click", function () { openAsk(a); });
+          node.addEventListener("click", function () { if (!selecting()) openAsk(a); });
           node.appendChild(el("div", "top", "★ 等你決定　GitHub " + a.ref));
           if (a.title) node.appendChild(el("div", "title", a.title));
           if (a.text) node.appendChild(el("div", "meta", a.text));
@@ -429,7 +429,8 @@
       entry.fx = null;
     });
     first = false;
-    if (openId && cards[openId]) fillDetail(cards[openId].data);
+    // Text being selected in the drawer is left alone: a redraw would drop the selection (copying).
+    if (openId && cards[openId] && !selecting(drawer)) fillDetail(cards[openId].data);
   }
 
   // ---- filters -----------------------------------------------------------
@@ -477,6 +478,13 @@
   // ---- detail drawer -----------------------------------------------------
   var drawer = document.getElementById("drawer");
   var scrim = document.getElementById("scrim");
+  // True while the reader has text selected (inside `box`, when given): a mouse
+  // release after dragging over text is a selection, not a click.
+  function selecting(box) {
+    var sel = window.getSelection ? window.getSelection() : null;
+    if (!sel || sel.isCollapsed || !String(sel)) return false;
+    return !box || box.contains(sel.anchorNode);
+  }
   function openDetail(id) {
     openId = id;
     fillDetail(cards[id].data);

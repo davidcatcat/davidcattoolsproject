@@ -1039,6 +1039,23 @@
       many("等重送", again.map(line), "沒有");
     } else if (kind === "m" && arg === "ci") {
       var rows = [];
+      if (!BoardCheck.unavailable(data.ci_runs)) {
+        // Every CI run GitHub has queued or in progress, a PR without a Task
+        // and main included (the TUI's hosted CI rows).
+        data.ci_runs.forEach(function (r) {
+          var said = [];
+          if (r.running) said.push("執行中 " + r.running + " 個");
+          if (r.queued) said.push("排隊 " + r.queued + " 個");
+          rows.push(r.workflow + "（" + r.ref + " @" + r.sha + "）：" + said.join("、") + "：" + r.jobs +
+            (typeof r.since === "number" ? "；已 " + dur(Math.max(0, data.now - r.since)) : ""));
+        });
+        head("GitHub CI", rows.length ? rows.length + " 個 CI 在跑或排隊" : "閒置：沒有 CI 在跑");
+        if (!rows.length) row("正在跑", "沒有");
+        rows.forEach(function (text, i) { row(i ? "" : "正在跑 " + rows.length, text); });
+        tip.appendChild(el("div", "hint", "資料來自 GitHub（約每分鐘讀一次）：每一張開著的 PR 和 main，沒有 Task 的 PR 也算"));
+        tipAt(node);
+        return;
+      }
       data.cards.forEach(function (x) {
         if (!x.ci || !x.pr || x.column === "done") return;
         var names = Object.keys(x.ci).filter(function (k) { return x.ci[k] === "running"; }).map(function (k) { return CI_NAME[k] || k; });
@@ -1046,11 +1063,16 @@
       });
       head("GitHub CI", rows.length ? rows.length + " 個 PR 的檢查在跑" : "閒置：沒有檢查在跑");
       many("正在跑", rows, "沒有");
+      row("說明", "CI 清單暫時讀不到，只列白板上有卡片的 PR");
     } else return;
     tip.appendChild(el("div", "hint", "資料來自白板；白板沒有的不會顯示"));
     tipAt(node);
   }
   document.addEventListener("click", function (e) {
+    // A mouse release after dragging over text, or a click inside the open box,
+    // keeps the box as it is, so its text can be selected and copied.
+    var sel = window.getSelection ? window.getSelection() : null;
+    if ((sel && !sel.isCollapsed && String(sel)) || (!tip.hidden && tip.contains(e.target))) return;
     var node = e.target.closest ? e.target.closest("[data-id]") : null;
     var who = !node && e.target.closest ? e.target.closest("[data-info]") : null;
     if (node) showTip(node);
