@@ -365,6 +365,29 @@ class BackupCreateTests(unittest.TestCase):
         self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
         self.assertEqual(kwargs['timeout'], 10.0)
 
+    def test_subdirectory_of_repo_refuses_as_invalid_worktree(self) -> None:
+        subdir = self.repo / 'subdir'
+        subdir.mkdir()
+        (self.repo / 'tracked.txt').write_text('root modification\n', encoding='utf-8')
+        (subdir / 'sub.txt').write_text('sub untracked\n', encoding='utf-8')
+
+        with self.assertRaises(backup_create.BackupError) as caught:
+            backup_create.create_backup(subdir, self.backup_dir)
+
+        self.assertEqual(caught.exception.reason, backup_create.REASON_INVALID_WORKTREE)
+        self.assertFalse(self.backup_dir.exists())
+
+    def test_non_git_directory_refuses_as_invalid_worktree(self) -> None:
+        non_git = self.tmp_path / 'plain_dir'
+        non_git.mkdir()
+        (non_git / 'file.txt').write_text('hello\n', encoding='utf-8')
+
+        with self.assertRaises(backup_create.BackupError) as caught:
+            backup_create.create_backup(non_git, self.backup_dir)
+
+        self.assertEqual(caught.exception.reason, backup_create.REASON_INVALID_WORKTREE)
+        self.assertFalse(self.backup_dir.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

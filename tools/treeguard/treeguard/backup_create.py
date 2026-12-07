@@ -363,6 +363,22 @@ def create_backup(
         raise BackupError(REASON_GIT_NOT_FOUND)
     active_runner = runner or _default_git_runner
 
+    toplevel_res = _run_git(
+        git_exe, ['rev-parse', '--show-toplevel'], active_runner,
+        worktree=worktree_real,
+    )
+    if toplevel_res.returncode != 0:
+        raise BackupError(REASON_INVALID_WORKTREE, worktree_raw)
+    toplevel_bytes = _require_git_ok(
+        toplevel_res, 'rev-parse --show-toplevel',
+    ).rstrip(b'\r\n')
+    toplevel_real = os.path.realpath(os.fsdecode(toplevel_bytes))
+    if toplevel_real != worktree_real:
+        raise BackupError(
+            REASON_INVALID_WORKTREE,
+            f'{worktree_raw} is not the Git worktree root ({toplevel_real})',
+        )
+
     head_res = _run_git(
         git_exe, ['rev-parse', '--verify', 'HEAD'], active_runner,
         worktree=worktree_real,
