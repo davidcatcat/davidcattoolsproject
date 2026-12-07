@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -387,6 +389,115 @@ class BackupCreateTests(unittest.TestCase):
 
         self.assertEqual(caught.exception.reason, backup_create.REASON_INVALID_WORKTREE)
         self.assertFalse(self.backup_dir.exists())
+
+    def test_ignored_credential_without_exclusion_refuses_and_leaves_no_partial_dir(self) -> None:
+        (self.repo / '.gitignore').write_text('.env\n', encoding='utf-8')
+        self._git(self.repo, 'add', '.gitignore')
+        self._git(self.repo, 'commit', '-m', 'Ignore dotenv')
+
+        (self.repo / '.env').write_text('', encoding='utf-8')
+        (self.repo / 'keep.txt').write_text('keep\n', encoding='utf-8')
+
+        with self.assertRaises(backup_create.BackupError) as caught:
+            backup_create.create_backup(self.repo, self.backup_dir)
+
+        self.assertEqual(caught.exception.reason, backup_scan.REASON_CREDENTIAL_PATH)
+        self.assertFalse(self.backup_dir.exists())
+
+    def test_ignored_credential_with_explicit_exclusion_succeeds_and_omits_file(self) -> None:
+        (self.repo / '.gitignore').write_text('.env\n', encoding='utf-8')
+        self._git(self.repo, 'add', '.gitignore')
+        self._git(self.repo, 'commit', '-m', 'Ignore dotenv')
+
+        (self.repo / '.env').write_text('', encoding='utf-8')
+        (self.repo / 'keep.txt').write_text('keep\n', encoding='utf-8')
+
+        result = backup_create.create_backup(
+            self.repo, self.backup_dir, exclusions=['.env'],
+        )
+        self.assertEqual(result.archivable_files, ('keep.txt',))
+        self.assertEqual(result.excluded_files, ('.env',))
+        self.assertEqual(result.ignored_count, 1)
+        self.assertTrue(result.ignored_excluded)
+        with tarfile.open(result.archive_path, 'r') as archive:
+            self.assertEqual(archive.getnames(), ['keep.txt'])
+
+    def test_parent_symlink_swap_between_scan_and_archive_refuses_and_leaves_no_partial_dir(self) -> None:
+        nested = self.repo / 'nested'
+        (nested / 'sub').mkdir(parents=True)
+        (nested / 'sub' / 'note.txt').write_text('inside\n', encoding='utf-8')
+
+        outside = self.tmp_path / 'outside'
+        (outside / 'sub').mkdir(parents=True)
+        (outside / 'sub' / 'note.txt').write_text('outside payload\n', encoding='utf-8')
+
+        real_scan = backup_scan.scan_backup_paths
+
+        def swap_after_scan(root, rel_paths, exclusions=None):
+            result = real_scan(root, rel_paths, exclusions=exclusions)
+            shutil.rmtree(nested)
+            nested.symlink_to(outside)
+            return result
+
+        with mock.patch.object(
+            backup_scan, 'scan_backup_paths', side_effect=swap_after_scan,
+        ):
+            with self.assertRaises(backup_create.BackupError) as caught:
+                backup_create.create_backup(self.repo, self.backup_dir)
+
+        self.assertEqual(caught.exception.reason, backup_scan.REASON_SYMLINK)
+        self.assertFalse(self.backup_dir.exists())
+
+    def test_nested_untracked_file_round_trip_with_confined_open(self) -> None:
+        deep_dir = self.repo / 'a' / 'b' / 'c'
+        deep_dir.mkdir(parents=True)
+        payload = b'deep\x00nested\xffbytes\n'
+        (deep_dir / 'deep.bin').write_bytes(payload)
+
+        backup = backup_create.create_backup(self.repo, self.backup_dir)
+        self.assertEqual(backup.archivable_files, ('a/b/c/deep.bin',))
+
+        restored = backup_create.restore_backup(self.backup_dir, self.restore_dir)
+        self.assertEqual(
+            (self.restore_dir / 'a' / 'b' / 'c' / 'deep.bin').read_bytes(),
+            payload,
+        )
+        self.assertEqual(restored.restored_untracked, ('a/b/c/deep.bin',))
+
+    def test_confined_open_closes_descriptors_on_success_and_refusal(self) -> None:
+        deep_dir = self.repo / 'dir1' / 'dir2'
+        deep_dir.mkdir(parents=True)
+        (deep_dir / 'item.txt').write_text('ok\n', encoding='utf-8')
+
+        opened_fds: list[int] = []
+        real_open = os.open
+
+        def tracking_open(path, flags, mode=0o777, *, dir_fd=None):
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            opened_fds.append(fd)
+            return fd
+
+        with mock.patch('os.open', side_effect=tracking_open):
+            backup_create.create_backup(self.repo, self.backup_dir)
+
+        self.assertGreater(len(opened_fds), 0)
+        for fd in set(opened_fds):
+            with self.assertRaises(OSError) as caught_stat:
+                os.fstat(fd)
+            self.assertEqual(caught_stat.exception.errno, errno.EBADF)
+
+        opened_fds.clear()
+        (self.repo / 'link.txt').symlink_to(self.repo / 'tracked.txt')
+        backup_dir_two = self.tmp_path / 'backup_out_two'
+        with mock.patch('os.open', side_effect=tracking_open):
+            with self.assertRaises(backup_create.BackupError):
+                backup_create.create_backup(self.repo, backup_dir_two)
+
+        self.assertGreater(len(opened_fds), 0)
+        for fd in set(opened_fds):
+            with self.assertRaises(OSError) as caught_stat:
+                os.fstat(fd)
+            self.assertEqual(caught_stat.exception.errno, errno.EBADF)
 
 
 if __name__ == '__main__':

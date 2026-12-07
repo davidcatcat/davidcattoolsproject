@@ -21,6 +21,7 @@ submodule recursion.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -265,6 +266,95 @@ def _no_follow_opener(path: str, flags: int) -> int:
     return os.open(path, flags | getattr(os, 'O_NOFOLLOW', 0))
 
 
+_O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+_O_DIRECTORY = getattr(os, 'O_DIRECTORY', 0)
+_O_CLOEXEC = getattr(os, 'O_CLOEXEC', 0)
+_O_NONBLOCK = getattr(os, 'O_NONBLOCK', 0)
+_REAL_OS_OPEN = os.open
+
+
+def _require_confined_open_support() -> None:
+    if not _O_NOFOLLOW or not _O_DIRECTORY or _REAL_OS_OPEN not in os.supports_dir_fd:
+        raise BackupError(
+            REASON_IO_ERROR,
+            'secure directory-confined open is not supported on this platform',
+        )
+
+
+def _open_confined_root(worktree_real: str) -> int:
+    _require_confined_open_support()
+    try:
+        root_fd = os.open(
+            worktree_real,
+            os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+        )
+    except OSError as exc:
+        raise BackupError(REASON_IO_ERROR, str(exc)) from exc
+    try:
+        info = os.fstat(root_fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise BackupError(REASON_INVALID_WORKTREE, worktree_real)
+    except Exception:
+        os.close(root_fd)
+        raise
+    return root_fd
+
+
+def _open_confined_file(root_fd: int, rel_path: str) -> int:
+    _require_confined_open_support()
+    if not rel_path or '\x00' in rel_path:
+        raise BackupError(backup_scan.REASON_INVALID_PATH, repr(rel_path))
+    native_path = Path(rel_path)
+    if native_path.is_absolute() or bool(native_path.drive) or bool(native_path.root):
+        raise BackupError(backup_scan.REASON_PATH_OUTSIDE_ROOT, rel_path)
+    parts = native_path.parts
+    if not parts or any(
+        part in ('', '.', '..') or '/' in part or '\\' in part
+        for part in parts
+    ):
+        raise BackupError(backup_scan.REASON_PATH_OUTSIDE_ROOT, rel_path)
+
+    current_fd = root_fd
+    opened_dir_fds: list[int] = []
+    try:
+        for component in parts[:-1]:
+            try:
+                next_fd = os.open(
+                    component,
+                    os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+                    dir_fd=current_fd,
+                )
+            except OSError as exc:
+                err_no = getattr(exc, 'errno', None)
+                if err_no == errno.ELOOP:
+                    raise BackupError(backup_scan.REASON_SYMLINK, rel_path) from exc
+                if err_no == errno.ENOTDIR:
+                    raise BackupError(
+                        backup_scan.REASON_NON_REGULAR_FILE, rel_path,
+                    ) from exc
+                raise BackupError(REASON_IO_ERROR, rel_path) from exc
+            opened_dir_fds.append(next_fd)
+            current_fd = next_fd
+
+        leaf = parts[-1]
+        try:
+            return os.open(
+                leaf,
+                os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+                dir_fd=current_fd,
+            )
+        except OSError as exc:
+            if getattr(exc, 'errno', None) == errno.ELOOP:
+                raise BackupError(backup_scan.REASON_SYMLINK, rel_path) from exc
+            raise BackupError(REASON_IO_ERROR, rel_path) from exc
+    finally:
+        for fd in reversed(opened_dir_fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _write_owner_only_file(path: Path, data: bytes) -> None:
     fd = os.open(
         os.fspath(path),
@@ -280,7 +370,7 @@ def _write_owner_only_file(path: Path, data: bytes) -> None:
 
 
 def _write_untracked_tar(
-    worktree_real: str,
+    root_fd: int,
     rel_paths: Sequence[str],
     tar_path: Path,
 ) -> None:
@@ -293,12 +383,13 @@ def _write_untracked_tar(
         with os.fdopen(fd, 'wb') as raw_out:
             with tarfile.open(fileobj=raw_out, mode='w') as archive:
                 for rel_path in rel_paths:
-                    full_path = os.path.join(worktree_real, rel_path)
+                    in_fd = _open_confined_file(root_fd, rel_path)
                     try:
-                        in_fd = _no_follow_opener(full_path, os.O_RDONLY)
-                    except OSError as exc:
-                        raise BackupError(REASON_IO_ERROR, rel_path) from exc
-                    with os.fdopen(in_fd, 'rb') as in_file:
+                        in_file = os.fdopen(in_fd, 'rb')
+                    except Exception:
+                        os.close(in_fd)
+                        raise
+                    with in_file:
                         info = os.fstat(in_file.fileno())
                         if not stat.S_ISREG(info.st_mode):
                             raise BackupError(
@@ -379,176 +470,201 @@ def create_backup(
             f'{worktree_raw} is not the Git worktree root ({toplevel_real})',
         )
 
-    head_res = _run_git(
-        git_exe, ['rev-parse', '--verify', 'HEAD'], active_runner,
-        worktree=worktree_real,
-    )
-    if head_res.returncode != 0:
-        raise BackupError(REASON_NO_HEAD)
-    head_sha = _require_git_ok(head_res, 'rev-parse HEAD').decode(
-        'utf-8', errors='replace',
-    ).strip()
-
-    branch_res = _run_git(
-        git_exe, ['symbolic-ref', '--short', 'HEAD'], active_runner,
-        worktree=worktree_real,
-    )
-    if branch_res.returncode != 0:
-        raise BackupError(REASON_DETACHED_HEAD)
-    branch = _require_git_ok(branch_res, 'symbolic-ref HEAD').decode(
-        'utf-8', errors='replace',
-    ).strip()
-
-    untracked_raw = _require_git_ok(
-        _run_git(
-            git_exe,
-            ['ls-files', '--others', '--exclude-standard', '-z'],
-            active_runner,
-            worktree=worktree_real,
-        ),
-        'ls-files untracked',
-    )
-    untracked_paths = _parse_nul_paths(untracked_raw)
-
-    ignored_raw = _require_git_ok(
-        _run_git(
-            git_exe,
-            ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'],
-            active_runner,
-            worktree=worktree_real,
-        ),
-        'ls-files ignored',
-    )
-    ignored_paths = _parse_nul_paths(ignored_raw)
-
-    special_paths = _find_special_entries(worktree_real)
-    if special_paths:
-        check_res = _run_git(
-            git_exe,
-            ['-c', 'core.quotePath=false', 'check-ignore', '--', *special_paths],
-            active_runner,
+    root_fd = _open_confined_root(worktree_real)
+    try:
+        head_res = _run_git(
+            git_exe, ['rev-parse', '--verify', 'HEAD'], active_runner,
             worktree=worktree_real,
         )
-        if check_res.returncode not in (0, 1):
-            _require_git_ok(check_res, 'check-ignore')
-        raw_ignored = check_res.stdout or b''
-        if isinstance(raw_ignored, str):
-            raw_ignored = raw_ignored.encode('utf-8')
-        ignored_special = set(_parse_line_paths(raw_ignored))
-        special_paths = tuple(p for p in special_paths if p not in ignored_special)
+        if head_res.returncode != 0:
+            raise BackupError(REASON_NO_HEAD)
+        head_sha = _require_git_ok(head_res, 'rev-parse HEAD').decode(
+            'utf-8', errors='replace',
+        ).strip()
 
-    untracked_set = set(untracked_paths)
-    scan_paths = untracked_paths + tuple(
-        p for p in special_paths if p not in untracked_set
-    )
-
-    exclusions_tuple = tuple(exclusions) if exclusions is not None else ()
-    exclusion_set = {_normalize_rel_str(item) for item in exclusions_tuple}
-
-    tracked_index_raw = _require_git_ok(
-        _run_git(
-            git_exe,
-            ['ls-files', '-z'],
-            active_runner,
+        branch_res = _run_git(
+            git_exe, ['symbolic-ref', '--short', 'HEAD'], active_runner,
             worktree=worktree_real,
-        ),
-        'ls-files tracked',
-    )
-    tracked_head_raw = _require_git_ok(
-        _run_git(
-            git_exe,
-            ['ls-tree', '-r', '--name-only', '-z', 'HEAD'],
-            active_runner,
-            worktree=worktree_real,
-        ),
-        'ls-tree HEAD',
-    )
-    tracked_paths = tuple(dict.fromkeys(
-        _parse_nul_paths(tracked_index_raw) + _parse_nul_paths(tracked_head_raw)
-    ))
+        )
+        if branch_res.returncode != 0:
+            raise BackupError(REASON_DETACHED_HEAD)
+        branch = _require_git_ok(branch_res, 'symbolic-ref HEAD').decode(
+            'utf-8', errors='replace',
+        ).strip()
 
-    tracked_refused: list[backup_scan.PathRefusal] = []
-    for tracked_path in tracked_paths:
-        if backup_scan.is_credential_path(tracked_path):
-            tracked_refused.append(
-                backup_scan.PathRefusal(
-                    path=tracked_path,
-                    reason=backup_scan.REASON_CREDENTIAL_PATH,
-                )
+        untracked_raw = _require_git_ok(
+            _run_git(
+                git_exe,
+                ['ls-files', '--others', '--exclude-standard', '-z'],
+                active_runner,
+                worktree=worktree_real,
+            ),
+            'ls-files untracked',
+        )
+        untracked_paths = _parse_nul_paths(untracked_raw)
+
+        ignored_raw = _require_git_ok(
+            _run_git(
+                git_exe,
+                ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'],
+                active_runner,
+                worktree=worktree_real,
+            ),
+            'ls-files ignored',
+        )
+        ignored_paths = _parse_nul_paths(ignored_raw)
+
+        special_paths = _find_special_entries(worktree_real)
+        if special_paths:
+            check_res = _run_git(
+                git_exe,
+                ['-c', 'core.quotePath=false', 'check-ignore', '--', *special_paths],
+                active_runner,
+                worktree=worktree_real,
             )
+            if check_res.returncode not in (0, 1):
+                _require_git_ok(check_res, 'check-ignore')
+            raw_ignored = check_res.stdout or b''
+            if isinstance(raw_ignored, str):
+                raw_ignored = raw_ignored.encode('utf-8')
+            ignored_special = set(_parse_line_paths(raw_ignored))
+            special_paths = tuple(p for p in special_paths if p not in ignored_special)
 
-    scan_result = backup_scan.scan_backup_paths(
-        worktree_real,
-        scan_paths,
-        exclusions=exclusions_tuple,
-    )
-    all_refused = scan_result.refused + tuple(tracked_refused)
-    if all_refused:
-        distinct_reasons = {r.reason for r in all_refused}
-        top_reason = (
-            next(iter(distinct_reasons))
-            if len(distinct_reasons) == 1
-            else backup_scan.REASON_MULTIPLE_REFUSALS
+        untracked_set = set(untracked_paths)
+        scan_paths = untracked_paths + tuple(
+            p for p in special_paths if p not in untracked_set
         )
-        tracked_refused_set = set(tracked_refused)
-        detail_parts = []
-        for r in all_refused:
-            if r in tracked_refused_set and _normalize_rel_str(r.path) in exclusion_set:
-                detail_parts.append(
-                    f'{r.path} ({r.reason}: tracked credential path cannot be excluded)'
+
+        exclusions_tuple = tuple(exclusions) if exclusions is not None else ()
+        exclusion_set = {_normalize_rel_str(item) for item in exclusions_tuple}
+
+        ignored_refused: list[backup_scan.PathRefusal] = []
+        ignored_excluded_creds: list[str] = []
+        for ignored_path in ignored_paths:
+            if backup_scan.is_credential_path(ignored_path):
+                if _normalize_rel_str(ignored_path) in exclusion_set:
+                    ignored_excluded_creds.append(ignored_path)
+                else:
+                    ignored_refused.append(
+                        backup_scan.PathRefusal(
+                            path=ignored_path,
+                            reason=backup_scan.REASON_CREDENTIAL_PATH,
+                        )
+                    )
+
+        tracked_index_raw = _require_git_ok(
+            _run_git(
+                git_exe,
+                ['ls-files', '-z'],
+                active_runner,
+                worktree=worktree_real,
+            ),
+            'ls-files tracked',
+        )
+        tracked_head_raw = _require_git_ok(
+            _run_git(
+                git_exe,
+                ['ls-tree', '-r', '--name-only', '-z', 'HEAD'],
+                active_runner,
+                worktree=worktree_real,
+            ),
+            'ls-tree HEAD',
+        )
+        tracked_paths = tuple(dict.fromkeys(
+            _parse_nul_paths(tracked_index_raw) + _parse_nul_paths(tracked_head_raw)
+        ))
+
+        tracked_refused: list[backup_scan.PathRefusal] = []
+        for tracked_path in tracked_paths:
+            if backup_scan.is_credential_path(tracked_path):
+                tracked_refused.append(
+                    backup_scan.PathRefusal(
+                        path=tracked_path,
+                        reason=backup_scan.REASON_CREDENTIAL_PATH,
+                    )
                 )
-            else:
-                detail_parts.append(f'{r.path} ({r.reason})')
-        raise BackupError(top_reason, ', '.join(detail_parts))
 
-    excluded_files = scan_result.excluded
-
-    diff_bytes = _require_git_ok(
-        _run_git(
-            git_exe,
-            ['diff', '--no-ext-diff', '--binary', 'HEAD'],
-            active_runner,
-            worktree=worktree_real,
-        ),
-        'diff --no-ext-diff --binary HEAD',
-    )
-
-    try:
-        os.makedirs(os.fspath(target_dir), mode=0o700, exist_ok=False)
-        os.chmod(target_dir, 0o700)
-    except OSError as exc:
-        raise BackupError(REASON_IO_ERROR, str(exc)) from exc
-
-    bundle_path = target_dir / BUNDLE_FILENAME
-    diff_path = target_dir / DIFF_FILENAME
-    archive_path = target_dir / ARCHIVE_FILENAME
-    manifest_path = target_dir / MANIFEST_FILENAME
-
-    try:
-        bundle_res = _run_git(
-            git_exe,
-            [
-                'bundle', 'create', os.path.abspath(os.fspath(bundle_path)),
-                'HEAD', f'refs/heads/{branch}',
-            ],
-            active_runner,
-            worktree=worktree_real,
+        scan_result = backup_scan.scan_backup_paths(
+            worktree_real,
+            scan_paths,
+            exclusions=exclusions_tuple,
         )
-        _require_git_ok(bundle_res, 'bundle create')
-        if bundle_path.exists():
-            os.chmod(bundle_path, 0o600)
-
-        _write_owner_only_file(diff_path, diff_bytes)
-        _write_untracked_tar(worktree_real, scan_result.archivable, archive_path)
-
-        manifest = backup_manifest.build_manifest(target_dir, ARTEFACT_NAMES)
-        _write_owner_only_file(
-            manifest_path,
-            backup_manifest.manifest_to_json(manifest).encode('utf-8'),
+        all_refused = (
+            scan_result.refused + tuple(ignored_refused) + tuple(tracked_refused)
         )
-    except Exception:
-        shutil.rmtree(target_dir, ignore_errors=True)
-        raise
+        if all_refused:
+            distinct_reasons = {r.reason for r in all_refused}
+            top_reason = (
+                next(iter(distinct_reasons))
+                if len(distinct_reasons) == 1
+                else backup_scan.REASON_MULTIPLE_REFUSALS
+            )
+            tracked_refused_set = set(tracked_refused)
+            detail_parts = []
+            for r in all_refused:
+                if r in tracked_refused_set and _normalize_rel_str(r.path) in exclusion_set:
+                    detail_parts.append(
+                        f'{r.path} ({r.reason}: tracked credential path cannot be excluded)'
+                    )
+                else:
+                    detail_parts.append(f'{r.path} ({r.reason})')
+            raise BackupError(top_reason, ', '.join(detail_parts))
+
+        excluded_files = tuple(dict.fromkeys(
+            scan_result.excluded + tuple(ignored_excluded_creds)
+        ))
+
+        diff_bytes = _require_git_ok(
+            _run_git(
+                git_exe,
+                ['diff', '--no-ext-diff', '--binary', 'HEAD'],
+                active_runner,
+                worktree=worktree_real,
+            ),
+            'diff --no-ext-diff --binary HEAD',
+        )
+
+        try:
+            os.makedirs(os.fspath(target_dir), mode=0o700, exist_ok=False)
+            os.chmod(target_dir, 0o700)
+        except OSError as exc:
+            raise BackupError(REASON_IO_ERROR, str(exc)) from exc
+
+        bundle_path = target_dir / BUNDLE_FILENAME
+        diff_path = target_dir / DIFF_FILENAME
+        archive_path = target_dir / ARCHIVE_FILENAME
+        manifest_path = target_dir / MANIFEST_FILENAME
+
+        try:
+            bundle_res = _run_git(
+                git_exe,
+                [
+                    'bundle', 'create', os.path.abspath(os.fspath(bundle_path)),
+                    'HEAD', f'refs/heads/{branch}',
+                ],
+                active_runner,
+                worktree=worktree_real,
+            )
+            _require_git_ok(bundle_res, 'bundle create')
+            if bundle_path.exists():
+                os.chmod(bundle_path, 0o600)
+
+            _write_owner_only_file(diff_path, diff_bytes)
+            _write_untracked_tar(root_fd, scan_result.archivable, archive_path)
+
+            manifest = backup_manifest.build_manifest(target_dir, ARTEFACT_NAMES)
+            _write_owner_only_file(
+                manifest_path,
+                backup_manifest.manifest_to_json(manifest).encode('utf-8'),
+            )
+        except Exception:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise
+    finally:
+        try:
+            os.close(root_fd)
+        except OSError:
+            pass
 
     ignored_count = len(ignored_paths)
     report = (
