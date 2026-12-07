@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import fcntl
+import hashlib
 import os
 from pathlib import Path
+import stat
 import subprocess
+import tempfile
 import threading
 from typing import Any, Callable, Sequence
 
@@ -153,6 +157,54 @@ def _to_screen_entries(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, A
     return screen_entries
 
 
+def _lock_dir() -> Path:
+    return Path(tempfile.gettempdir()) / 'llmtool-remote-host-locks'
+
+
+def _acquire_host_lock(host_key: str) -> int | None:
+    with _ACTIVE_HOSTS_LOCK:
+        if host_key in _ACTIVE_HOSTS:
+            return None
+        _ACTIVE_HOSTS.add(host_key)
+
+    fd: int | None = None
+    try:
+        lock_dir = _lock_dir()
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(host_key.encode('utf-8')).hexdigest()
+        lock_path = lock_dir / f'{digest}.lock'
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            fd = None
+            with _ACTIVE_HOSTS_LOCK:
+                _ACTIVE_HOSTS.discard(host_key)
+            return None
+        return fd
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        with _ACTIVE_HOSTS_LOCK:
+            _ACTIVE_HOSTS.discard(host_key)
+        raise
+
+
+def _release_host_lock(host_key: str, fd: int) -> None:
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    finally:
+        with _ACTIVE_HOSTS_LOCK:
+            _ACTIVE_HOSTS.discard(host_key)
+
+
 def _apply_entries_to_d6(d6_root: Path, entries: Sequence[Mapping[str, Any]]) -> None:
     resolved_root = d6_root.resolve(strict=True)
     for entry in entries:
@@ -167,17 +219,71 @@ def _apply_entries_to_d6(d6_root: Path, entries: Sequence[Mapping[str, Any]]) ->
         if resolved_parent != resolved_root and resolved_root not in resolved_parent.parents:
             raise ValueError('target parent outside d6 root')
 
-    for entry in entries:
-        target = d6_root / entry['path']
-        if entry['status'] == 'removed':
-            if target.is_symlink() or target.is_file():
-                target.unlink()
-            elif target.is_dir():
-                os.rmdir(target)
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(entry['content'])
-            os.chmod(target, 0o755 if entry['executable'] else 0o644)
+    undo: list[tuple[Any, ...]] = []
+    try:
+        for entry in entries:
+            target = d6_root / entry['path']
+            if entry['status'] == 'removed':
+                if target.is_symlink():
+                    undo.append(('symlink', target, os.readlink(target)))
+                    target.unlink()
+                elif target.is_file():
+                    mode = stat.S_IMODE(target.stat().st_mode)
+                    data = target.read_bytes()
+                    undo.append(('file', target, data, mode))
+                    target.unlink()
+                elif target.is_dir():
+                    mode = stat.S_IMODE(target.stat().st_mode)
+                    os.rmdir(target)
+                    undo.append(('dir', target, mode))
+            else:
+                missing_dirs: list[Path] = []
+                parent = target.parent
+                while parent != d6_root and not parent.exists():
+                    missing_dirs.append(parent)
+                    parent = parent.parent
+                for missing_dir in reversed(missing_dirs):
+                    missing_dir.mkdir()
+                    undo.append(('mkdir', missing_dir))
+
+                if target.is_symlink():
+                    raise ValueError('symlink in d6 target path')
+                if target.exists():
+                    if target.is_dir():
+                        raise IsADirectoryError(target)
+                    mode = stat.S_IMODE(target.stat().st_mode)
+                    data = target.read_bytes()
+                    undo.append(('file', target, data, mode))
+                else:
+                    undo.append(('absent', target))
+
+                target.write_bytes(entry['content'])
+                os.chmod(target, 0o755 if entry['executable'] else 0o644)
+    except Exception:
+        for action in reversed(undo):
+            kind = action[0]
+            try:
+                if kind == 'file':
+                    _, path, data, mode = action
+                    path.write_bytes(data)
+                    os.chmod(path, mode)
+                elif kind == 'symlink':
+                    _, path, link_target = action
+                    os.symlink(link_target, path)
+                elif kind == 'dir':
+                    _, path, mode = action
+                    path.mkdir()
+                    os.chmod(path, mode)
+                elif kind == 'absent':
+                    _, path = action
+                    if path.is_symlink() or path.is_file():
+                        path.unlink()
+                elif kind == 'mkdir':
+                    _, path = action
+                    path.rmdir()
+            except OSError:
+                pass
+        raise
 
 
 def run_remote_developer(
@@ -244,11 +350,10 @@ def run_remote_developer(
     except _InvalidInput as exc:
         return {'ok': False, 'code': exc.code, 'removal': None, 'removal_confirmed': True}
 
-    host_key = entry['host']
-    with _ACTIVE_HOSTS_LOCK:
-        if host_key in _ACTIVE_HOSTS:
-            return {'ok': False, 'code': REMOTE_HOST_BUSY, 'removal': None, 'removal_confirmed': True}
-        _ACTIVE_HOSTS.add(host_key)
+    host_key = entry['host'].casefold()
+    lock_fd = _acquire_host_lock(host_key)
+    if lock_fd is None:
+        return {'ok': False, 'code': REMOTE_HOST_BUSY, 'removal': None, 'removal_confirmed': True}
 
     remote_dir: str | None = None
     removed_by_step = False
@@ -349,22 +454,21 @@ def run_remote_developer(
                     removal_state = rem.get('code', remote_run_dir.HOST_FAILED)
                     removal_confirmed = False
         finally:
-            with _ACTIVE_HOSTS_LOCK:
-                _ACTIVE_HOSTS.discard(host_key)
+            _release_host_lock(host_key, lock_fd)
 
-    if failure_code is not None:
-        return {
-            'ok': False,
-            'code': failure_code,
-            'removal': removal_state,
-            'removal_confirmed': removal_confirmed,
-        }
     if not removal_confirmed:
         return {
             'ok': False,
             'code': REMOTE_REMOVAL_UNCONFIRMED,
             'removal': removal_state,
             'removal_confirmed': False,
+        }
+    if failure_code is not None:
+        return {
+            'ok': False,
+            'code': failure_code,
+            'removal': removal_state,
+            'removal_confirmed': True,
         }
     return {
         'ok': True,

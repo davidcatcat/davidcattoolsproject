@@ -193,6 +193,70 @@ class FullRunOrderAndD6StateTests(unittest.TestCase):
             self.assertFalse((d6 / 'to_remove.txt').exists())
             self.assertEqual((d6 / 'untouched.txt').read_bytes(), b'keep\n')
 
+    def test_partial_apply_failure_rolls_back_d6_working_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            (d6 / 'first.txt').write_bytes(b'original-first\n')
+            (d6 / 'to_remove.txt').write_bytes(b'keep-me\n')
+            (d6 / 'blocked_dir').mkdir()
+            (d6 / 'blocked_dir' / 'inside.txt').write_bytes(b'non-empty\n')
+
+            entries = [
+                {
+                    'path': 'first.txt',
+                    'status': 'changed',
+                    'kind': 'file',
+                    'size': 12,
+                    'executable': True,
+                    'content_b64': base64.b64encode(b'new-content\n').decode('ascii'),
+                },
+                {
+                    'path': 'new_sub/added.txt',
+                    'status': 'added',
+                    'kind': 'file',
+                    'size': 5,
+                    'executable': False,
+                    'content_b64': base64.b64encode(b'hello').decode('ascii'),
+                },
+                {
+                    'path': 'to_remove.txt',
+                    'status': 'removed',
+                    'kind': 'file',
+                    'size': 7,
+                },
+                {
+                    'path': 'blocked_dir',
+                    'status': 'added',
+                    'kind': 'file',
+                    'size': 4,
+                    'executable': False,
+                    'content_b64': base64.b64encode(b'fail').decode('ascii'),
+                },
+            ]
+            dir_t = _ScriptedDirTransport(entries=entries)
+            proc_t = _framed_process_transport()
+
+            res = rdr.run_remote_developer(
+                host_entry=_host_entry(),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=('first.txt', 'new_sub/added.txt', 'to_remove.txt', 'blocked_dir'),
+                account_name='acct-alpha',
+                run_fn=lambda _r, _m: 'ok',
+                dir_transport=dir_t,
+                process_transport=proc_t,
+            )
+            self.assertFalse(res['ok'])
+            self.assertEqual(res['code'], rdr.REMOTE_APPLY_FAILED)
+            self.assertTrue(res['removal_confirmed'])
+            self.assertEqual((d6 / 'first.txt').read_bytes(), b'original-first\n')
+            self.assertFalse(bool(os.stat(d6 / 'first.txt').st_mode & stat.S_IXUSR))
+            self.assertEqual((d6 / 'to_remove.txt').read_bytes(), b'keep-me\n')
+            self.assertFalse((d6 / 'new_sub').exists())
+            self.assertTrue((d6 / 'blocked_dir' / 'inside.txt').is_file())
+
 
 class RunnerTargetAndConfigDirTests(unittest.TestCase):
     def test_runner_targets_prepared_dir_host_user_exe_and_account_config_dir(self):
@@ -387,6 +451,110 @@ class ConcurrencyGuardTests(unittest.TestCase):
                     self.assertTrue(third['ok'])
                     self.assertEqual([c[0] for c in dir_t3.calls], ['prepare', 'collect', 'remove'])
 
+    def test_cross_process_run_for_same_host_refused_and_readmitted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            entered_flag = Path(tmp) / 'entered'
+            release_flag = Path(tmp) / 'release'
+
+            child_script = (
+                "import json, pathlib, subprocess, time, sys\n"
+                "from llmtool import remote_developer_run as rdr\n"
+                f"d6 = pathlib.Path({str(d6)!r})\n"
+                f"entered = pathlib.Path({str(entered_flag)!r})\n"
+                f"release = pathlib.Path({str(release_flag)!r})\n"
+                "def dir_t(argv, script, timeout):\n"
+                "    op = argv[argv.index('python3') + 5]\n"
+                "    if op == 'prepare':\n"
+                "        payload = {'ok': True, 'directory': argv[argv.index('python3') + 8], 'commit': "
+                f"{SHA!r}"
+                "}\n"
+                "    elif op == 'collect':\n"
+                "        payload = {'ok': True, 'entries': []}\n"
+                "    else:\n"
+                "        payload = {'ok': True, 'state': 'REMOVED'}\n"
+                "    return subprocess.CompletedProcess(argv, 0, json.dumps(payload).encode('utf-8'), b'')\n"
+                "def proc_t(argv, script, timeout):\n"
+                "    return subprocess.CompletedProcess(argv, 0, b'LLMTOOL_RUN_V1:STARTED\\nO 0\\nE 0\\nX 0\\n', b'')\n"
+                "def run_fn(_r, _m):\n"
+                "    entered.write_text('1', encoding='utf-8')\n"
+                "    deadline = time.monotonic() + 10.0\n"
+                "    while not release.exists():\n"
+                "        if time.monotonic() > deadline:\n"
+                "            raise TimeoutError('child wait timeout')\n"
+                "        time.sleep(0.02)\n"
+                "    return 'child-ok'\n"
+                f"res = rdr.run_remote_developer(host_entry={_host_entry()!r}, d6_root=d6, head_sha={SHA!r}, "
+                f"ref={REF!r}, write_paths=(), account_name='acct-alpha', run_fn=run_fn, "
+                "dir_transport=dir_t, process_transport=proc_t)\n"
+                "assert res['ok'], res\n"
+            )
+            env = dict(os.environ)
+            tools_dir = str(Path(__file__).resolve().parents[1])
+            env['PYTHONPATH'] = tools_dir + (os.pathsep + env['PYTHONPATH'] if 'PYTHONPATH' in env else '')
+
+            proc = subprocess.Popen(
+                [sys.executable, '-c', child_script],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                import time
+                deadline = time.monotonic() + 10.0
+                while not entered_flag.exists():
+                    if proc.poll() is not None:
+                        out, err = proc.communicate(timeout=2)
+                        self.fail(f'child exited early: {proc.returncode} {out} {err}')
+                    if time.monotonic() > deadline:
+                        self.fail('timed out waiting for child process to enter run_fn')
+                    time.sleep(0.02)
+
+                dir_t2 = _ScriptedDirTransport()
+                proc_t2 = _framed_process_transport()
+                second = rdr.run_remote_developer(
+                    host_entry=_host_entry(),
+                    d6_root=d6,
+                    head_sha=SHA,
+                    ref=REF,
+                    write_paths=(),
+                    account_name='acct-alpha',
+                    run_fn=lambda _r, _m: AssertionError('must not run'),
+                    dir_transport=dir_t2,
+                    process_transport=proc_t2,
+                )
+                self.assertFalse(second['ok'])
+                self.assertEqual(second['code'], rdr.REMOTE_HOST_BUSY)
+                self.assertEqual(dir_t2.calls, [])
+                self.assertEqual(proc_t2.calls, [])
+
+                release_flag.write_text('1', encoding='utf-8')
+                out, err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0, f'child failed: {out} {err}')
+
+                dir_t3 = _ScriptedDirTransport()
+                proc_t3 = _framed_process_transport()
+                third = rdr.run_remote_developer(
+                    host_entry=_host_entry(),
+                    d6_root=d6,
+                    head_sha=SHA,
+                    ref=REF,
+                    write_paths=(),
+                    account_name='acct-alpha',
+                    run_fn=lambda _r, _m: 'ok-after-child',
+                    dir_transport=dir_t3,
+                    process_transport=proc_t3,
+                )
+                self.assertTrue(third['ok'], third)
+                self.assertEqual([c[0] for c in dir_t3.calls], ['prepare', 'collect', 'remove'])
+            finally:
+                if proc.poll() is None:
+                    release_flag.write_text('1', encoding='utf-8')
+                    proc.kill()
+                    proc.wait(timeout=5)
+
 
 class CleanupAndScreenRefusalTests(unittest.TestCase):
     def test_run_dir_removed_on_every_exit_path(self):
@@ -485,6 +653,41 @@ class CleanupAndScreenRefusalTests(unittest.TestCase):
             self.assertEqual(res['code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
             self.assertFalse(res['removal_confirmed'])
             self.assertEqual(res['removal'], 'REMOVE_FAILED')
+
+    def test_unconfirmed_removal_after_prepare_or_collect_failure_reports_unconfirmed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+
+            dir_t_prep = _ScriptedDirTransport(
+                prepare_fail=json.dumps({'ok': False, 'code': 'COMMIT_MISMATCH'}).encode('utf-8'),
+                remove_fail=json.dumps({'ok': False, 'code': 'REMOVE_FAILED'}).encode('utf-8'),
+            )
+            res_prep = rdr.run_remote_developer(
+                host_entry=_host_entry(), d6_root=d6, head_sha=SHA, ref=REF,
+                write_paths=(), account_name='acct-alpha',
+                run_fn=lambda _r, _m: None, dir_transport=dir_t_prep,
+                process_transport=_framed_process_transport(),
+            )
+            self.assertFalse(res_prep['ok'])
+            self.assertEqual(res_prep['code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
+            self.assertFalse(res_prep['removal_confirmed'])
+            self.assertEqual(res_prep['removal'], 'REMOVE_FAILED')
+
+            dir_t_coll = _ScriptedDirTransport(
+                collect_fail=json.dumps({'ok': False, 'code': 'FILE_LIMIT'}).encode('utf-8'),
+                remove_fail=json.dumps({'ok': False, 'code': 'REMOVE_FAILED'}).encode('utf-8'),
+            )
+            res_coll = rdr.run_remote_developer(
+                host_entry=_host_entry(), d6_root=d6, head_sha=SHA, ref=REF,
+                write_paths=(), account_name='acct-alpha',
+                run_fn=lambda _r, _m: None, dir_transport=dir_t_coll,
+                process_transport=_framed_process_transport(),
+            )
+            self.assertFalse(res_coll['ok'])
+            self.assertEqual(res_coll['code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
+            self.assertFalse(res_coll['removal_confirmed'])
+            self.assertEqual(res_coll['removal'], 'REMOVE_FAILED')
 
 
 class MapperTests(unittest.TestCase):
