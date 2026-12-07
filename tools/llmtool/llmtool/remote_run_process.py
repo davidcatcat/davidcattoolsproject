@@ -20,6 +20,8 @@ REMOTE_CONNECTION_LOST = 'REMOTE_CONNECTION_LOST'
 REMOTE_OUTPUT_TOO_LARGE = 'REMOTE_OUTPUT_TOO_LARGE'
 REMOTE_HOST_UNSUPPORTED = 'REMOTE_HOST_UNSUPPORTED'
 REMOTE_SUBREAPER_FAILED = 'REMOTE_SUBREAPER_FAILED'
+REMOTE_DIRECTORY_MISSING = 'REMOTE_DIRECTORY_MISSING'
+REMOTE_LAUNCH_DECISION_EXISTS = 'REMOTE_LAUNCH_DECISION_EXISTS'
 
 FIXED_HOST_ENV_NAMES = (
     'PATH',
@@ -40,7 +42,7 @@ _USER_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_-]{0,31}\Z')
 _ABS_POSIX_PATH_RE = re.compile(r'/[A-Za-z0-9._/-]{1,1023}\Z')
 _STARTED_HEADER = b'LLMTOOL_RUN_V1:STARTED\n'
 
-_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, select, selectors, signal, subprocess, sys, time
+_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, select, selectors, signal, stat, subprocess, sys, tempfile, time
 
 FIXED_ENV_NAMES = (
     'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
@@ -265,17 +267,82 @@ def _kill_process_tree(proc, timeout):
     return proc.poll() is not None and descendants is not None and not descendants
 
 
+def _read_boot_id():
+    try:
+        with open('/proc/sys/kernel/random/boot_id', 'r', encoding='utf-8', errors='strict') as fh:
+            value = fh.read().strip()
+    except OSError:
+        return None
+    if not value or len(value) > 128 or any(ord(ch) < 0x21 or ord(ch) > 0x7e for ch in value):
+        return None
+    return value
+
+
+def _exclusive_create_decision(path, payload):
+    parent = os.path.dirname(path) or '/'
+    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix='.llmtool-launch-')
+    try:
+        try:
+            handle = os.fdopen(fd, 'w', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            json.dump(payload, handle, separators=(',', ':'), sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.link(tmp_path, path)
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def _write_terminated_record(path, boot_id):
+    if path is None:
+        return
+    term_path = path + '.terminated'
+    parent = os.path.dirname(term_path) or '/'
+    try:
+        fd, tmp_path = tempfile.mkstemp(dir=parent, prefix='.llmtool-terminated-')
+    except OSError:
+        return
+    try:
+        try:
+            handle = os.fdopen(fd, 'w', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            json.dump({'terminated': True, 'boot_id': boot_id}, handle, separators=(',', ':'), sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, term_path)
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
 def _main():
     payload = json.loads(base64.b64decode('__PAYLOAD_B64__').decode('utf-8'))
     executable = payload['executable']
     remote_dir = payload['dir']
+    config_dir = payload.get('config_dir')
+    launch_record_path = payload.get('launch_record_path')
     args = payload['args']
     timeout = payload['timeout']
     max_stdout = payload['max_stdout_bytes']
     max_stderr = payload['max_stderr_bytes']
 
     deadline = time.monotonic() + timeout
-    _write_frame(b'LLMTOOL_RUN_V1:STARTED\n')
+    boot_id = _read_boot_id()
+    boot_frame = f'B {boot_id}\n'.encode('ascii') if boot_id is not None else b''
+    _write_frame(b'LLMTOOL_RUN_V1:STARTED\n' + boot_frame)
 
     if not sys.platform.startswith('linux'):
         _write_frame(b'R HOST_UNSUPPORTED\n')
@@ -299,7 +366,31 @@ def _main():
         _write_frame(b'T 1\n')
         return 0
 
+    try:
+        dir_info = os.lstat(remote_dir)
+    except OSError:
+        dir_info = None
+    if dir_info is None or not stat.S_ISDIR(dir_info.st_mode):
+        _write_frame(b'R DIRECTORY_MISSING\n')
+        return 0
+
+    if launch_record_path is not None:
+        boot_id = _read_boot_id()
+        if boot_id is None:
+            _write_frame(b'R BOOT_ID_UNAVAILABLE\n')
+            return 0
+        try:
+            _exclusive_create_decision(launch_record_path, {'decision': 'launch', 'boot_id': boot_id})
+        except FileExistsError:
+            _write_frame(b'R LAUNCH_DECISION_EXISTS\n')
+            return 0
+        except OSError:
+            _write_frame(b'R LAUNCH_RECORD_FAILED\n')
+            return 0
+
     host_env = {name: os.environ[name] for name in FIXED_ENV_NAMES if name in os.environ}
+    if config_dir is not None:
+        host_env['CLAUDE_CONFIG_DIR'] = config_dir
     try:
         proc = subprocess.Popen(
             [executable, *args],
@@ -313,6 +404,7 @@ def _main():
             start_new_session=True,
         )
     except OSError as exc:
+        _write_terminated_record(launch_record_path, boot_id)
         msg = f'{type(exc).__name__}: {exc}\n'.encode('utf-8', 'replace')[:max_stderr]
         _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
         _write_frame(b'X 127\n')
@@ -337,6 +429,8 @@ def _main():
             if remaining <= 0:
                 cleaned = _kill_process_tree(proc, timeout)
                 cleanup_done = True
+                if cleaned:
+                    _write_terminated_record(launch_record_path, boot_id)
                 _write_frame(b'T 1\n' if cleaned else b'T 0\n')
                 return 0
             for key, _ in selector.select(min(remaining, 0.1)):
@@ -349,6 +443,8 @@ def _main():
                     if out_total > max_stdout:
                         cleaned = _kill_process_tree(proc, timeout)
                         cleanup_done = True
+                        if cleaned:
+                            _write_terminated_record(launch_record_path, boot_id)
                         _write_frame(b'L stdout 1\n' if cleaned else b'L stdout 0\n')
                         return 0
                 else:
@@ -356,6 +452,8 @@ def _main():
                     if err_total > max_stderr:
                         cleaned = _kill_process_tree(proc, timeout)
                         cleanup_done = True
+                        if cleaned:
+                            _write_terminated_record(launch_record_path, boot_id)
                         _write_frame(b'L stderr 1\n' if cleaned else b'L stderr 0\n')
                         return 0
                 _write_frame(key.data + f' {len(chunk)}\n'.encode('ascii') + chunk)
@@ -366,6 +464,8 @@ def _main():
             if remaining <= 0:
                 cleaned = _kill_process_tree(proc, timeout)
                 cleanup_done = True
+                if cleaned:
+                    _write_terminated_record(launch_record_path, boot_id)
                 _write_frame(b'T 1\n' if cleaned else b'T 0\n')
                 return 0
             try:
@@ -377,6 +477,7 @@ def _main():
         cleanup_done = True
         if not cleaned:
             return 1
+        _write_terminated_record(launch_record_path, boot_id)
         _write_frame(f'X {code}\n'.encode('ascii'))
         return 0
     except (BrokenPipeError, OSError):
@@ -484,11 +585,20 @@ class _RemoteHostRefusal(RouteError):
         super().__init__(code, facts={'cli_started': False})
 
 
+def _is_valid_boot_id(value: Any) -> bool:
+    return (
+        type(value) is str and
+        1 <= len(value) <= 128 and
+        all(0x21 <= ord(ch) <= 0x7e for ch in value)
+    )
+
+
 def _parse_framed_output(
     raw: bytes,
     *,
     max_stdout_bytes: int,
     max_stderr_bytes: int,
+    boot_id_holder: list[str | None] | None = None,
 ) -> tuple[int, bytes, bytes]:
     if not raw.startswith(_STARTED_HEADER):
         raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False})
@@ -517,6 +627,12 @@ def _parse_framed_output(
             raise _RemoteHostRefusal(REMOTE_HOST_UNSUPPORTED)
         if header == b'R SUBREAPER_FAILED':
             raise _RemoteHostRefusal(REMOTE_SUBREAPER_FAILED)
+        if header == b'R DIRECTORY_MISSING':
+            raise _RemoteHostRefusal(REMOTE_DIRECTORY_MISSING)
+        if header == b'R LAUNCH_DECISION_EXISTS':
+            raise _RemoteHostRefusal(REMOTE_LAUNCH_DECISION_EXISTS)
+        if header in (b'R BOOT_ID_UNAVAILABLE', b'R LAUNCH_RECORD_FAILED'):
+            raise _RemoteHostRefusal(REMOTE_CONNECTION_FAILED)
         if header.startswith(b'X '):
             if pos != total_len:
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
@@ -525,6 +641,17 @@ def _parse_framed_output(
             except (UnicodeError, ValueError):
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
             return exit_code, bytes(out_buf), bytes(err_buf)
+
+        if header.startswith(b'B '):
+            try:
+                candidate = header[2:].decode('ascii')
+            except UnicodeError:
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
+            if not _is_valid_boot_id(candidate):
+                raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
+            if boot_id_holder is not None:
+                boot_id_holder[0] = candidate
+            continue
 
         if header.startswith(b'O ') or header.startswith(b'E '):
             tag = header[:1]
@@ -558,9 +685,11 @@ def build_remote_runner(
     remote_executable: str,
     remote_dir: str,
     expected_executable: str,
+    config_dir: str | None = None,
     port: int | None = None,
     max_stdout_bytes: int = MAX_STDOUT_BYTES,
     max_stderr_bytes: int = MAX_STDERR_BYTES,
+    launch_record_path: str | None = None,
     transport: Callable[[Sequence[str], str, int | float], Any] | None = None,
 ) -> Callable[[Sequence[str], Any, Mapping[str, str] | None, int | float], tuple[int, bytes, bytes]]:
     """Return a runner for ``run_route`` that executes the command on a remote host via SSH."""
@@ -569,6 +698,14 @@ def build_remote_runner(
     valid_executable = _validate_remote_path(remote_executable, allow_slash_only=False)
     valid_dir = _validate_remote_path(remote_dir, allow_slash_only=True)
     valid_expected_executable = _validate_expected_executable(expected_executable)
+    valid_config_dir = (
+        _validate_remote_path(config_dir, allow_slash_only=False)
+        if config_dir is not None else None
+    )
+    valid_launch_record_path = (
+        _validate_remote_path(launch_record_path, allow_slash_only=False)
+        if launch_record_path is not None else None
+    )
     valid_port = _validate_port(port)
     valid_max_stdout = _validate_byte_bound(max_stdout_bytes)
     valid_max_stderr = _validate_byte_bound(max_stderr_bytes)
@@ -598,6 +735,7 @@ def build_remote_runner(
     ) -> tuple[int, bytes, bytes]:
         del cwd, env
         runner.last_cleanup_status = 'UNKNOWN'
+        runner.last_boot_id = None
         if (type(argv) not in (list, tuple) or not argv or
                 any(type(item) is not str for item in argv) or
                 argv[0] != valid_expected_executable):
@@ -613,6 +751,10 @@ def build_remote_runner(
             'max_stdout_bytes': valid_max_stdout,
             'max_stderr_bytes': valid_max_stderr,
         }
+        if valid_config_dir is not None:
+            payload['config_dir'] = valid_config_dir
+        if valid_launch_record_path is not None:
+            payload['launch_record_path'] = valid_launch_record_path
         encoded_payload = base64.b64encode(
             json.dumps(payload, ensure_ascii=True, separators=(',', ':')).encode('ascii')
         ).decode('ascii')
@@ -626,23 +768,28 @@ def build_remote_runner(
         except (subprocess.TimeoutExpired, TimeoutError) as exc:
             partial_stdout = getattr(exc, 'stdout', None)
             if type(partial_stdout) is bytes and partial_stdout.startswith(_STARTED_HEADER):
+                boot_id_holder: list[str | None] = [None]
                 try:
                     _parse_framed_output(
                         partial_stdout,
                         max_stdout_bytes=valid_max_stdout,
                         max_stderr_bytes=valid_max_stderr,
+                        boot_id_holder=boot_id_holder,
                     )
                 except _RemoteTimeout as rto:
+                    runner.last_boot_id = boot_id_holder[0]
                     runner.last_cleanup_status = 'CONFIRMED' if rto.cleanup_confirmed else 'UNKNOWN'
                     raise TimeoutError('remote runner timed out') from None
                 except _RemoteOutputTooLarge as rotl:
+                    runner.last_boot_id = boot_id_holder[0]
                     runner.last_cleanup_status = 'CONFIRMED' if rotl.cleanup_confirmed else 'UNKNOWN'
                     raise
                 except _RemoteHostRefusal:
+                    runner.last_boot_id = boot_id_holder[0]
                     runner.last_cleanup_status = 'CONFIRMED'
                     raise
                 except RouteError:
-                    pass
+                    runner.last_boot_id = boot_id_holder[0]
                 if time.monotonic() >= caller_deadline:
                     raise TimeoutError('remote runner timed out') from None
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False}) from None
@@ -656,23 +803,33 @@ def build_remote_runner(
         if type(raw_stdout) is not bytes:
             raise RouteError(REMOTE_CONNECTION_FAILED, facts={'result_known': False})
 
+        boot_id_holder = [None]
         try:
             exit_code, stdout_bytes, stderr_bytes = _parse_framed_output(
                 raw_stdout,
                 max_stdout_bytes=valid_max_stdout,
                 max_stderr_bytes=valid_max_stderr,
+                boot_id_holder=boot_id_holder,
             )
         except _RemoteTimeout as rto:
+            runner.last_boot_id = boot_id_holder[0]
             runner.last_cleanup_status = 'CONFIRMED' if rto.cleanup_confirmed else 'UNKNOWN'
             raise TimeoutError('remote runner timed out') from None
         except _RemoteOutputTooLarge as rotl:
+            runner.last_boot_id = boot_id_holder[0]
             runner.last_cleanup_status = 'CONFIRMED' if rotl.cleanup_confirmed else 'UNKNOWN'
             raise
         except _RemoteHostRefusal:
+            runner.last_boot_id = boot_id_holder[0]
             runner.last_cleanup_status = 'CONFIRMED'
             raise
+        except RouteError:
+            runner.last_boot_id = boot_id_holder[0]
+            raise
+        runner.last_boot_id = boot_id_holder[0]
         runner.last_cleanup_status = 'CONFIRMED'
         return exit_code, stdout_bytes, stderr_bytes
 
     runner.last_cleanup_status = 'UNKNOWN'
+    runner.last_boot_id = None
     return runner
