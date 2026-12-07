@@ -227,7 +227,7 @@ class HostProgramTests(unittest.TestCase):
                       'executable': False, 'content': b'alpha three\n'},
             'new/c.txt': {'path': 'new/c.txt', 'status': 'added', 'kind': 'file', 'size': 6,
                           'executable': False, 'content': b'gamma\n'},
-            'dir/b.txt': {'path': 'dir/b.txt', 'status': 'removed', 'kind': 'file'},
+            'dir/b.txt': {'path': 'dir/b.txt', 'status': 'removed', 'kind': 'file', 'size': 5},
             'run.sh': {'path': 'run.sh', 'status': 'changed', 'kind': 'file', 'size': 19,
                        'executable': False, 'content': b'#!/bin/sh\necho run\n'},
             'file-link': {'path': 'file-link', 'status': 'added', 'kind': 'symlink'},
@@ -525,6 +525,13 @@ class MacSideTests(unittest.TestCase):
             [{'path': 'a', 'status': [], 'kind': 'fifo'}],
             [{'path': 'a', 'status': 'added', 'kind': {}}],
             [{'path': 'a', 'status': {'x': 1}, 'kind': ['file']}],
+            # A removed regular file must carry its size and nothing more.
+            [{'path': 'a', 'status': 'removed', 'kind': 'file'}],
+            [{'path': 'a', 'status': 'removed', 'kind': 'file', 'size': -1}],
+            [{'path': 'a', 'status': 'removed', 'kind': 'file', 'size': '5'}],
+            [{'path': 'a', 'status': 'removed', 'kind': 'file', 'size': 5,
+              'content_b64': content}],
+            [{'path': 'a', 'status': 'removed', 'kind': 'symlink', 'size': 5}],
         )
         for entries in bad:
             with self.subTest(entries=entries):
@@ -539,6 +546,21 @@ class MacSideTests(unittest.TestCase):
                                      timeout=30, transport=host)
                 self.assertEqual(result, {'ok': False, 'code': 'ANSWER_MALFORMED',
                                           'removal': 'REMOVED'})
+
+    def test_removed_regular_file_reports_its_size_without_content(self):
+        entries = [{'path': 'gone.txt', 'status': 'removed', 'kind': 'file', 'size': 5000},
+                   {'path': 'gone-link', 'status': 'removed', 'kind': 'symlink'}]
+
+        def reply(words):
+            if words[0] == 'collect':
+                return 0, json.dumps({'ok': True, 'entries': entries}).encode()
+            return 0, b'{"ok":true,"state":"REMOVED"}'
+        host = Scripted(reply)
+        result = rrd.collect(user=USER, host=HOST, repo_path='/srv/repo',
+                             directory=self.directory, sha=self.sha, max_file_bytes=10,
+                             max_total_bytes=10, max_entries=2, timeout=30, transport=host)
+        self.assertEqual(result, {'ok': True, 'entries': entries})
+        self.assertEqual(host.ops(), ['collect'])
 
     def test_default_transport_sends_no_mac_environment_and_no_forwarding(self):
         answer = subprocess.CompletedProcess([], 0, b'{"ok":true,"state":"ALREADY_GONE"}', b'')

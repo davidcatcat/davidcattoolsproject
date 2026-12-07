@@ -325,10 +325,12 @@ def collect(directory,repo,sha,max_file,max_total,max_entries):
     seen=set()
     used=[0]
 
-    def add(path,status,kind,data=None,executable=None):
+    def add(path,status,kind,data=None,executable=None,size=None):
         if len(report)>=max_entries:
             raise Fail("ENTRY_LIMIT")
         entry={"path":path,"status":status,"kind":kind}
+        if size is not None:
+            entry.update(size=size)
         if data is not None:
             if len(data)>max_file:
                 raise Fail("FILE_LIMIT")
@@ -381,7 +383,8 @@ def collect(directory,repo,sha,max_file,max_total,max_entries):
     walk(directory,"")
     for path in sorted(items):
         if path not in seen:
-            add(path,"removed",items[path][0])
+            kind=items[path][0]
+            add(path,"removed",kind,size=items[path][2] if kind=="file" else None)
     return {"ok":True,"entries":report}
 
 
@@ -582,6 +585,12 @@ def _parse_entries(value, max_file_bytes, max_total_bytes, max_entries):
             if len(content) != size or total > max_total_bytes:
                 raise _Refused(ANSWER_MALFORMED)
             entry.update(size=size, executable=executable, content=content)
+        elif kind == 'file':
+            # A removed regular file reports its committed size; no content.
+            size = item.get('size')
+            if set(item) != {'path', 'status', 'kind', 'size'} or not _count(size):
+                raise _Refused(ANSWER_MALFORMED)
+            entry.update(size=size)
         elif set(item) != {'path', 'status', 'kind'}:
             raise _Refused(ANSWER_MALFORMED)
         parsed.append(entry)
@@ -595,7 +604,8 @@ def collect(*, user, host, repo_path, directory, sha, max_file_bytes, max_total_
     Success: ``{'ok': True, 'entries': [...]}``; each entry has ``path``
     (relative, '/'-separated), ``status`` (added, changed, removed) and
     ``kind``. An added or changed regular file also has ``size``,
-    ``executable`` and ``content`` (bytes). Links, empty directories and
+    ``executable`` and ``content`` (bytes); a removed regular file has
+    ``size`` (its size in the commit) and no content. Links, empty directories and
     special files are reported by kind only. Any failure attempts removal
     whenever the target, base, directory and time limit allow a remove call.
     """
