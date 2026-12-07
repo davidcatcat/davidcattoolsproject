@@ -3,12 +3,13 @@
 An AGY repair whose Developer record is state BLOCKED with error code
 AGY_EXIT_NONZERO used to derive UNKNOWN, so task advance stopped
 REPAIR_OUTCOME_UNKNOWN and a manual task repair only replayed the claim. When
-the run ended with cleanup CONFIRMED, no committed result and a clean D6 at the
-claim head, it now counts as a no-change result like AGY_BLOCKED (#3190):
-advance offers REPAIR_RETRY and the manual retry admits it. The record-only
-manual retry admission reads the live D6 too, so a D6 with leftover edits is
-never retried. An unconfirmed cleanup, another route with the same code and an
-AGY_BLOCKED answer keep their previous outcomes.
+the run ended with a recorded non-zero process exit, cleanup CONFIRMED, no
+committed result and a clean D6 at the claim head, it now counts as a no-change
+result like AGY_BLOCKED (#3190): advance offers REPAIR_RETRY and the manual
+retry admits it. The record-only manual retry admission reads the live D6 too,
+so a D6 with leftover edits is never retried. A missing or zero exit code, an
+unconfirmed cleanup, another route with the same code and an AGY_BLOCKED answer
+keep their previous outcomes.
 
 The records are synthetic and hold no credential-shaped text.
 """
@@ -37,14 +38,16 @@ def tearDownModule():
 
 def _agy_exit_nonzero(task_id, *, cleanup='CONFIRMED', state='BLOCKED',
                       error_code='AGY_EXIT_NONZERO', artifact=None,
-                      changed_files=None, progress=None, source_sha=HEAD):
+                      changed_files=None, progress=None, source_sha=HEAD,
+                      process_exit_code=1):
     """A repair Task whose AGY run exited non-zero, as the AGY route records it."""
     developer = {
         'provider_profile': 'agy', 'state': state, 'error_code': error_code,
         'artifact': artifact,
         'artifact_sha256': None if artifact is None else 'f' * 64,
         'source_sha': source_sha,
-        'execution': {'status': 'BLOCKED', 'cleanup_status': cleanup},
+        'execution': {'status': 'BLOCKED', 'cleanup_status': cleanup,
+                      'process_exit_code': process_exit_code},
     }
     if changed_files is not None:
         developer['changed_files'] = changed_files
@@ -144,6 +147,23 @@ class DeriveTests(unittest.TestCase):
                      recorded_result_head='b' * 40)
         self.assertEqual(task_advance.derive_repair_state(
             clean_record, d6=moved), 'UNKNOWN')
+
+    def test_missing_or_zero_exit_code_is_not_this_outcome(self):
+        for exit_code in (None, 0):
+            with self.subTest(process_exit_code=exit_code):
+                record = _agy_exit_nonzero('1' * 32, process_exit_code=exit_code)
+                self.assertEqual(task_advance.derive_repair_state(
+                    record, d6=advance_fixture.d6()), 'UNKNOWN')
+                self.assertFalse(review_repair._repair_retry_admitted(
+                    _retry_store(record), {'repair_task_id': '2' * 32}))
+
+        missing = _agy_exit_nonzero('1' * 32)
+        del missing['developer']['execution']['process_exit_code']
+        self.assertEqual(task_advance.derive_repair_state(
+            missing, d6=advance_fixture.d6()), 'UNKNOWN')
+        with patch.object(task_advance, '_d6_snapshot', return_value=advance_fixture.d6()):
+            self.assertFalse(review_repair._repair_retry_admitted(
+                _retry_store(missing), {'repair_task_id': '2' * 32}))
 
     def test_cleanup_not_confirmed_stays_unknown(self):
         for cleanup in (None, 'UNKNOWN', 'PENDING', 'FAILED'):

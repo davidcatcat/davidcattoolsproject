@@ -6022,14 +6022,15 @@ def _agy_exit_nonzero_run_ended(developer, d6=_D6_UNSET, record=None):
 
     task_submission_cli records state BLOCKED with error code AGY_EXIT_NONZERO
     when the AGY route refuses after its process exited non-zero. With a
-    confirmed cleanup, no committed artifact and no recorded partial work, the
-    run is a no-change result like AGY_BLOCKED (#3190), so it may be retried.
-    The working tree must also be clean at the run's claim head (the recorded
-    source head), with both the observed and recorded result heads on that head;
-    otherwise the outcome stays unknown. When the caller supplies no snapshot,
-    the record's own completion evidence is read for the live D6. A missing
-    snapshot, a missing or unconfirmed cleanup, another route, a committed
-    result or any recorded leftover edit is never this outcome.
+    recorded non-zero process exit code, a confirmed cleanup, no committed
+    artifact and no recorded partial work, the run is a no-change result like
+    AGY_BLOCKED (#3190), so it may be retried. The working tree must also be
+    clean at the run's claim head (the recorded source head), with both the
+    observed and recorded result heads on that head; otherwise the outcome
+    stays unknown. When the caller supplies no snapshot, the record's own
+    completion evidence is read for the live D6. A missing snapshot, a missing,
+    zero or unconfirmed exit code or cleanup, another route, a committed result
+    or any recorded leftover edit is never this outcome.
     """
     if (type(developer) is not dict or developer.get('provider_profile') != 'agy' or
             developer.get('state') != 'BLOCKED' or
@@ -6038,6 +6039,11 @@ def _agy_exit_nonzero_run_ended(developer, d6=_D6_UNSET, record=None):
     execution = developer.get('execution')
     if (type(execution) is not dict or
             execution.get('cleanup_status') != 'CONFIRMED'):
+        return False
+    exit_code = execution.get('process_exit_code')
+    if type(exit_code) is not int or exit_code == 0:
+        # The rule is for a recorded non-zero exit; a missing or zero code is a
+        # different outcome and keeps its former UNKNOWN state.
         return False
     if developer.get('artifact') is not None or developer.get('artifact_sha256') is not None:
         return False
