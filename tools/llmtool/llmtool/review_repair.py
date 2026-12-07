@@ -1491,7 +1491,7 @@ def _claim_bound_packet(task, claim, newer_body, *, executor_task, pr_number, gi
         _refuse('REPAIR_HEAD_ALREADY_CLAIMED')
     old_body = []
     try:
-        if claim_version >= 91:
+        if review_classify.classify_version_space(claim) == review_classify.KIND_SECURITY:
             packet, _event = _failed_security_event(
                 task, executor_task=executor_task, pr_number=pr_number,
                 body_holder=old_body, version=claim_version)

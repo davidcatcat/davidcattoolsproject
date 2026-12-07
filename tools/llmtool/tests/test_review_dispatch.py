@@ -429,8 +429,9 @@ class ReviewDispatchTests(unittest.TestCase):
                          'REVIEW_DISPATCH_CLAIM_MISMATCH')
 
         # 2. Existing claim has review_kind='formal', dispatch asks for 'security':
-        # PR 1 has no security writer, so the kind itself is refused and the
-        # stored claim is left exactly as it was.
+        # #3628: security dispatch is supported, so the prior-claim kind
+        # mismatch refuses REVIEW_DISPATCH_CLAIM_MISMATCH and leaves the stored
+        # claim exactly as it was.
         self.store.data['review_dispatch_claim'] = [{
             'executor_task': 'executor-d6', 'pr': 42, 'head_sha': HEAD,
             'version': 91, 'state': 'CLAIMED', 'reviewer_task': 'reviewer-f',
@@ -448,7 +449,7 @@ class ReviewDispatchTests(unittest.TestCase):
                 store=self.store, task_id=TASK, executor_task='executor-d6',
                 pr_number=42, version=91, kind='security')
         self.assertEqual(caught.exception.review_dispatch_code,
-                         'REVIEW_KIND_UNSUPPORTED')
+                         'REVIEW_DISPATCH_CLAIM_MISMATCH')
         self.assertEqual(self.store.data['review_dispatch_claim'], before)
 
         # 3. Existing claim is legacy unkinded at version >= 91: both formal and

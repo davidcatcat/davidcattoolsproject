@@ -2477,7 +2477,10 @@ def _verdict_binding_line(task, task_id, claim, text):
             result.get('contract_digest') != binding.get('contract_digest') or
             result.get('review_text') != text):
         raise _PostError('VERDICT_POST_BINDING_INVALID')
-    line = (f"LLMTOOL-REVIEW-BINDING v1 task={task_id} run={result['run_id']} "
+    prefix = ('LLMTOOL-SECURITY-REVIEW-BINDING v1'
+              if review_classify.classify_item_kind(claim) == review_classify.KIND_SECURITY
+              else 'LLMTOOL-REVIEW-BINDING v1')
+    line = (f"{prefix} task={task_id} run={result['run_id']} "
             f"contract={result['contract_digest']} head={result['head']}")
     if line not in text.splitlines():
         raise _PostError('VERDICT_POST_BINDING_INVALID')
@@ -2487,7 +2490,10 @@ def _verdict_binding_line(task, task_id, claim, text):
 def _comment_verdict_version(body, binding_line, *, head=None):
     """Return the verdict version of a bound review_verdict comment, or None."""
     lines = [line for line in body.splitlines() if line.strip()]
-    if len(lines) < 3 or _VERDICT_MARKER_LINE.match(lines[0]) is None:
+    marker_re = (_SECURITY_VERDICT_MARKER_LINE
+                 if binding_line.startswith(_SECURITY_BINDING_PREFIX)
+                 else _VERDICT_MARKER_LINE)
+    if len(lines) < 3 or marker_re.match(lines[0]) is None:
         return None
     if binding_line not in lines[2:]:
         return None
@@ -2537,6 +2543,8 @@ def _find_posted_verdict(comments, login, text, binding_line, *, version=None, h
 
 _RULING_MARKER_LINE = re.compile(r'^<!--\s*activity:\s*type=dispute_ruling\b')
 _VERDICT_MARKER_LINE = re.compile(r'^<!--\s*activity:\s*type=review_verdict\b')
+_SECURITY_VERDICT_MARKER_LINE = re.compile(
+    r'^<!--\s*activity:\s*type=security_review_verdict\b')
 
 
 def _find_posted_ruling(comments, login, text, binding_line, *,

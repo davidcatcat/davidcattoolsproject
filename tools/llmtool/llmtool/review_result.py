@@ -904,14 +904,18 @@ def record_review_result(*, store, task_id, executor_task, pr_number, version=1,
             raise
         stored = task.get('review_dispatch_claim')
         claims = [stored] if isinstance(stored, dict) else stored
-        ruling_claims = [
+        other_kind = (review_classify.KIND_FORMAL
+                      if kind == review_classify.KIND_SECURITY
+                      else review_classify.KIND_SECURITY)
+        mismatched_claims = [
             item for item in claims
-            if review_classify.classify_item_kind(item) == review_classify.KIND_RULING and
+            if review_classify.classify_item_kind(item) in (
+                review_classify.KIND_RULING, other_kind) and
             review_classify.classify_item_version(item) == version and
             item.get('executor_task') == executor_task and
             item.get('pr') == pr_number
         ] if type(claims) is list else []
-        if len(ruling_claims) == 1:
+        if len(mismatched_claims) == 1:
             _refuse('REVIEW_RESULT_CLAIM_INVALID')
         raise
     if review_classify.classify_item_kind(claim) != kind:

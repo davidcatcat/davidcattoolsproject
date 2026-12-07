@@ -521,9 +521,20 @@ class CompletedClaimResultRecognisedTests(_RecognisedMixin, unittest.TestCase):
                          'REVIEW_RESULT_INVALID')
 
     def test_security_claim_is_read_as_on_main(self):
-        claim = _completed(version=91, review_kind='security')
+        body = '\n'.join((
+            '<!-- activity: type=security_review_verdict actor=Codex target=PM status=FIX -->',
+            f'Verdict: FAIL | Version: v91 | HEAD: {HEAD}',
+            f'LLMTOOL-SECURITY-REVIEW-BINDING v1 task={SETTLE_TASK} run={SETTLE_RUN} '
+            f'contract={SETTLE_CONTRACT} head={HEAD}',
+            'Finding: F1 [High] a.py:2 guard missing',
+        ))
+        claim = _completed(version=91, review_kind='security', text=body)
+        claim['review_result'].update(task_id=SETTLE_TASK, run_id=SETTLE_RUN,
+                                     contract_digest=SETTLE_CONTRACT)
         self.assert_recognised(claim, 'security')
-        latest, _ = _completed_result(claim)
+        task = dict(_settle_task(claim), developer={'provider_profile': 'agy',
+                                                  'model': 'gemini-3.8-flash-medium'})
+        latest, _ = review_result._completed_claim_result(task, claim, version=91)
         self.assertEqual(latest[2], 'REVIEW_FAIL')
 
     def test_a_ruling_stored_ruling_word_refuses_as_on_main(self):
