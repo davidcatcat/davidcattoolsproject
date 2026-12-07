@@ -521,6 +521,7 @@ class MalformedStreamPositionTests(unittest.TestCase):
                     bind_session=lambda **_: None,
                     prompt_renderer=lambda *_: 'prompt',
                     codex_runner=runner,
+                    github_get=github_get,
                     **kwargs)
 
         def github_get(path):

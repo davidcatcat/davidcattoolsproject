@@ -1436,8 +1436,10 @@ class TaskSubmissionCLITests(unittest.TestCase):
         with patch.object(submission_cli.task_completion, 'read_d6_registration',
                           side_effect=read_registration), \
                 patch.object(submission_cli.task_completion, '_github_get',
-                    return_value={'number': 123, 'head': {'sha': result_head},
-                                  'base': {'sha': self.executor_head}}), \
+                    side_effect=lambda path: [{'filename': declared_test_path}]
+                    if path.endswith('/files?per_page=100') else
+                    {'number': 123, 'head': {'sha': result_head},
+                     'base': {'sha': self.executor_head}}), \
                 patch.object(review_dispatch, '_resolve_github_login',
                              return_value='reviewer-fixture'):
             review_result = review_dispatch.dispatch_review(

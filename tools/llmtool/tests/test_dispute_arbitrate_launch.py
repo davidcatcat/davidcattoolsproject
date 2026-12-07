@@ -1105,6 +1105,11 @@ class ArbitrateLaunchTests(_ArbitrateLaunchCase):
             res = review_dispatch.dispatch_review(
                 store=self.store, task_id=TASK, executor_task=EXECUTOR,
                 pr_number=PR, version=1, reviewer='codex-reviewer',
+                github_get=lambda path: (
+                    {'number': PR, 'head': {'sha': HEAD}}
+                    if path == f'pulls/{PR}' else
+                    [{'filename': 'tools/a.py'}]
+                    if path == f'pulls/{PR}/files?per_page=100' else []),
                 create_d6=self.fake_create_d6, bind_session=self.fake_bind,
                 prompt_renderer=lambda *_a: 'PROMPT',
             )
