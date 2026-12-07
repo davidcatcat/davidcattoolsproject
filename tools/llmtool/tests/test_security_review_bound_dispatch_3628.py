@@ -471,12 +471,6 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
                     },
                 )
 
-        # Premature formal dispatch is refused before any security claim exists.
-        with self.assertRaises(LLMToolError) as before_err:
-            _dispatch_formal()
-        self.assertEqual(before_err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED')
-        self.assertNotIn('review_dispatch_claim', self.store.get(TASK))
-
         # Security dispatch (with kind omitted, selected by version >= 91) succeeds with FAIL.
         sec_fail_text = _verdict_text(
             task_id=TASK, digest=self.digest, verdict='FAIL', version=91, kind='security')
@@ -566,7 +560,7 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
         self.assertEqual(len(claims), 1)
         self.assertEqual(claims[0]['review_kind'], 'formal')
 
-    def test_formal_dispatch_refused_when_security_requirement_unknown_and_recovers_to_security_first(self):
+    def test_security_dispatch_refused_when_requirement_unknown_and_formal_waits_for_security_pass(self):
         preflight = (TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')
         formal_text = _verdict_text(digest=self.digest, verdict='PASS', version=1, kind='formal')
         before_record = self.store.get(TASK)
@@ -603,20 +597,25 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
                 )
 
         with self.assertRaises(LLMToolError) as unknown_err:
-            _dispatch_formal(_fake_github_get(files=RuntimeError('github down')))
+            self._dispatch_security(
+                version=91,
+                github_get=_fake_github_get(files=RuntimeError('github down')),
+            )
         self.assertEqual(unknown_err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED_UNKNOWN')
-        self.assertEqual(side_effects, [])
         self.assertEqual(self.store.get(TASK), before_record)
         self.assertNotIn('review_dispatch_claim', self.store.get(TASK))
 
         rule_gh_get = _fake_github_get(files=[{'filename': 'AGENTS.md'}])
+        sec_fail = self._dispatch_security(version=91, verdict='FAIL', github_get=rule_gh_get)
+        self.assertEqual(sec_fail['state'], 'COMPLETED')
+        self.assertEqual(sec_fail['review_kind'], 'security')
+
         with self.assertRaises(LLMToolError) as req_err:
             _dispatch_formal(rule_gh_get)
         self.assertEqual(req_err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED')
         self.assertEqual(side_effects, [])
-        self.assertEqual(self.store.get(TASK), before_record)
 
-        sec_res = self._dispatch_security(version=91, verdict='PASS', github_get=rule_gh_get)
+        sec_res = self._dispatch_security(version=92, verdict='PASS', github_get=rule_gh_get)
         self.assertEqual(sec_res['state'], 'COMPLETED')
         self.assertEqual(sec_res['review_kind'], 'security')
 

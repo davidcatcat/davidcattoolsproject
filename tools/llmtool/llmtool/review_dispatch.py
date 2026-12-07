@@ -3116,27 +3116,21 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
         if required is not True:
             _refuse('SECURITY_REVIEW_REQUIRED_UNKNOWN')
     else:
-        from . import review_result
-        required = review_result.security_required(
-            task, pr_number, head, github_get=github_get)
-        if required is True:
-            security_claims = [
-                item for item in claims
-                if type(item) is dict and
-                item.get('pr') == pr_number and
-                item.get('head_sha') == head and
-                review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY
-            ]
-            latest_security = security_claims[-1] if security_claims else None
+        security_claims = [
+            item for item in claims
+            if type(item) is dict and
+            item.get('pr') == pr_number and
+            item.get('head_sha') == head and
+            review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY
+        ]
+        if security_claims:
+            latest_security = security_claims[-1]
             has_security_pass = (
-                latest_security is not None and
                 latest_security.get('state') == 'COMPLETED' and
                 review_classify.eligible_to_pass(
                     review_classify.classify_stored_verdict(latest_security)))
             if not has_security_pass:
                 _refuse('SECURITY_REVIEW_REQUIRED')
-        elif required is not False:
-            _refuse('SECURITY_REVIEW_REQUIRED_UNKNOWN')
     reviewer_role = _resolve_reviewer_role(reviewer_key)
     config_dir = reviewer_role['config_dir'] if reviewer_role is not None else None
     # #1777 (CWE-863): the Claude Reviewer never runs under another provider's

@@ -13,9 +13,11 @@ binding, recording, and repairing bound security review claims (versions 91–99
 security verdicts). When `kind` is omitted, `dispatch_review` and
 `record_review_result` select `security` for versions 91–9999 via `review_classify`,
 so `next_action` names `review-dispatch --version <N>` without `--kind`.
-`dispatch_review` enforces security-before-formal on both security and formal
-dispatches when security review is required. Advance routing, merge gates, and CLI
-`--kind` flags remain outside #3628.
+`dispatch_review` enforces `security_required` and `SECURITY_REVIEW_AFTER_FORMAL`
+on security dispatches, and refuses `SECURITY_REVIEW_REQUIRED` on formal
+dispatches when a security claim already exists on the same PR and head without
+a completed PASS (otherwise formal dispatch behaves as on `main`). Advance
+routing, merge gates, and CLI `--kind` flags remain outside #3628.
 Source commit read: `0f1014f2` (`main`). Line numbers below are at that commit.
 Repair 1 re-read the four modules at `1639658e`, a docs-only commit on top of
 `0f1014f2`, so the line numbers are unchanged. Repair 2 re-read the cited lines
