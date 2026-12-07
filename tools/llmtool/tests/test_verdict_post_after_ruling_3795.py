@@ -226,6 +226,52 @@ class VerdictPostAfterRulingTests(unittest.TestCase):
         self.assertTrue(review_dispatch._is_pure_ruling_comment(
             task_advance, good, good['body']))
 
+    def test_ruling_mentioning_security_verdict_in_free_text_is_pure(self):
+        # Security v94 F1: a valid ruling whose explanation only mentions the text
+        # security_review_verdict is a well-formed ruling, not a mixed comment.
+        from llmtool import task_advance
+
+        ruling = _ruling_text(extra='The security_review_verdict marker is unrelated.')
+        comment = self._comment(50, ruling)
+        self.assertTrue(task_advance._is_ruling_comment(comment, ruling))
+        self.assertTrue(review_dispatch._is_pure_ruling_comment(task_advance, comment, ruling))
+        v3_text = _verdict_text(version=3)
+        for version in (3, None):
+            with self.subTest(version=version):
+                self.assertEqual(
+                    review_dispatch._find_posted_verdict(
+                        [comment], LOGIN, v3_text, _binding_line(), version=version,
+                        head=HEAD if version is not None else None),
+                    (None, False, False))
+
+    def test_ruling_mentioning_security_verdict_does_not_block_later_verdict(self):
+        ruling = _ruling_text(extra='The security_review_verdict marker is unrelated.')
+        v3_text = _verdict_text(version=3, extra='All findings resolved.')
+        claim = self._claim(version=3, text=v3_text)
+        self.comments = [self._comment(51, ruling)]
+
+        first = self._ensure(claim, v3_text)
+        self.assertEqual(first, {'state': 'POSTED', 'comment_id': 901})
+        self.assertEqual(self.posts, [(PR, v3_text)])
+
+        self.comments.append(self._comment(901, v3_text))
+        second = self._ensure(claim, v3_text)
+        self.assertEqual(second, {'state': 'ALREADY_POSTED', 'comment_id': 901})
+        self.assertEqual(len(self.posts), 1)
+
+    def test_ruling_with_indented_security_verdict_marker_line_still_conflicts(self):
+        # A real marker line stays refused even when indented (v92 F1 kept).
+        from llmtool import task_advance
+
+        mixed_body = _ruling_text() + '\n   ' + SECURITY_MARKER
+        mixed = self._comment(52, mixed_body)
+        self.assertFalse(review_dispatch._is_pure_ruling_comment(
+            task_advance, mixed, mixed_body))
+        v3_text = _verdict_text(version=3)
+        claim = self._claim(version=3, text=v3_text)
+        self.comments = [mixed]
+        self._assert_conflict(claim, v3_text)
+
     def test_ruling_by_other_login_is_ignored_as_before(self):
         v3_text = _verdict_text(version=3)
         claim = self._claim(version=3, text=v3_text)

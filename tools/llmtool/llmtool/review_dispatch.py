@@ -2522,15 +2522,17 @@ def _is_pure_ruling_comment(task_advance, comment, body):
 
     ``task_advance._is_ruling_comment`` must accept the comment, and no line
     (split the same way as that reader) may carry a security_review_verdict
-    marker. A ruling with such a marker is a malformed mixed comment (security
-    v92 F1) and is never skipped by the verdict matcher, so it still conflicts.
+    marker line. A ruling with such a marker line is a malformed mixed comment
+    (security v92 F1) and is never skipped by the verdict matcher, so it still
+    conflicts. Only a real marker line counts: free text that merely mentions
+    security_review_verdict is accepted by the ruling readers and the ruling
+    output parser, so it does not make the ruling malformed here (security v94
+    F1).
     """
     if not task_advance._is_ruling_comment(comment, body):
         return False
     for line in body.splitlines():
-        stripped = line.strip()
-        if (_SECURITY_VERDICT_MARKER_LINE.match(stripped) is not None or
-                'security_review_verdict' in stripped):
+        if _SECURITY_VERDICT_MARKER_LINE.match(line.strip()) is not None:
             return False
     return True
 
