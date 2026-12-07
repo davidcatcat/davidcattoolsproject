@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import tempfile
@@ -33,25 +34,73 @@ REMOTE_HOST_HELD = 'REMOTE_HOST_HELD'
 
 _HOST_CHECK_TIMEOUT_SECONDS = 30
 _HOST_CHECK_ANSWER_LIMIT = 4096
+_RUN_DIR_NAME_RE = re.compile(r'/llmtool-run-dir\.([0-9a-f]{32})/files\Z')
 
-_HOST_BOOT_ID_SCRIPT = r'''import json, os, sys
+_HOST_HOLD_CHECK_SCRIPT = r'''import json, os, stat, sys
+
+def _valid_boot_id(value):
+    return (
+        type(value) is str and
+        1 <= len(value) <= 128 and
+        all(0x21 <= ord(ch) <= 0x7e for ch in value)
+    )
+
+def _read_boot_id():
+    try:
+        with open('/proc/sys/kernel/random/boot_id', 'r', encoding='utf-8', errors='strict') as fh:
+            value = fh.read().strip()
+    except OSError:
+        return None
+    return value if _valid_boot_id(value) else None
 
 def main():
     if hasattr(os, 'geteuid') and os.geteuid() == 0:
         return {'ok': False, 'code': 'ROOT_REFUSED'}
+    if len(sys.argv) != 2 or not sys.argv[1]:
+        return {'ok': False, 'code': 'ARGUMENT_INVALID'}
+    record_path = sys.argv[1]
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
     try:
-        with open('/proc/sys/kernel/random/boot_id', 'r', encoding='utf-8', errors='strict') as fh:
-            boot_id = fh.read().strip()
+        fd = os.open(record_path, flags)
+    except FileNotFoundError:
+        return {'ok': True, 'state': 'RECORD_ABSENT'}
     except OSError:
+        return {'ok': False, 'code': 'LAUNCH_RECORD_UNREADABLE'}
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 4096:
+            return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
+        raw = os.read(fd, 4097)
+    except OSError:
+        return {'ok': False, 'code': 'LAUNCH_RECORD_UNREADABLE'}
+    finally:
+        os.close(fd)
+    if len(raw) > 4096:
+        return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
+    if type(data) is not dict:
+        return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
+    recorded_boot_id = data.get('boot_id')
+    if not _valid_boot_id(recorded_boot_id):
+        return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
+    current_boot_id = _read_boot_id()
+    if current_boot_id is None:
         return {'ok': False, 'code': 'BOOT_ID_UNAVAILABLE'}
-    if not boot_id or len(boot_id) > 128 or any(ord(ch) < 0x21 or ord(ch) > 0x7e for ch in boot_id):
-        return {'ok': False, 'code': 'BOOT_ID_INVALID'}
-    return {'ok': True, 'boot_id': boot_id}
+    if current_boot_id == recorded_boot_id:
+        return {'ok': True, 'state': 'SAME_BOOT'}
+    try:
+        os.unlink(record_path)
+    except OSError:
+        pass
+    return {'ok': True, 'state': 'REBOOTED'}
 
 try:
     reply = main()
 except Exception:
-    reply = {'ok': False, 'code': 'BOOT_ID_FAILED'}
+    reply = {'ok': False, 'code': 'HOLD_CHECK_FAILED'}
 sys.stdout.write(json.dumps(reply, separators=(',', ':'), sort_keys=True))
 sys.stdout.flush()
 '''
@@ -281,14 +330,24 @@ def _clear_host_hold(host_key: str) -> None:
     _host_hold_path(host_key).unlink(missing_ok=True)
 
 
-def _read_host_boot_id(
+def _launch_record_path_for(effective_base: str, remote_dir: str) -> str:
+    match = _RUN_DIR_NAME_RE.search(remote_dir)
+    if match is not None:
+        run_id = match.group(1)
+    else:
+        run_id = hashlib.sha256(remote_dir.encode('utf-8')).hexdigest()[:32]
+    return f'{effective_base}/llmtool-run-launch.{run_id}'
+
+
+def _check_host_hold_clearance(
     *,
     host: str,
     user: str,
     port: int | None,
+    launch_record_path: str,
     timeout: int | float,
     process_transport: Callable[..., Any] | None,
-) -> str | None:
+) -> bool:
     ssh_argv: list[str] = [
         'ssh',
         '-F', '/dev/null',
@@ -301,33 +360,30 @@ def _read_host_boot_id(
     ]
     if port is not None:
         ssh_argv.extend(['-p', str(port)])
-    ssh_argv.extend([f'{user}@{host}', 'python3', '-I', '-X', 'utf8', '-'])
+    ssh_argv.extend([f'{user}@{host}', 'python3', '-I', '-X', 'utf8', '-', launch_record_path])
     execute_transport = process_transport if process_transport is not None else remote_run_process._ssh_transport
     try:
         result = execute_transport(
             tuple(ssh_argv),
-            _HOST_BOOT_ID_SCRIPT,
+            _HOST_HOLD_CHECK_SCRIPT,
             min(timeout, _HOST_CHECK_TIMEOUT_SECONDS),
         )
     except Exception:
-        return None
+        return False
     stdout = getattr(result, 'stdout', None)
     returncode = getattr(result, 'returncode', None)
     if (type(returncode) is not int or returncode != 0 or
             type(stdout) is not bytes or len(stdout) > _HOST_CHECK_ANSWER_LIMIT):
-        return None
+        return False
     try:
         data = json.loads(stdout.decode('utf-8'))
     except (UnicodeError, ValueError):
-        return None
+        return False
     if (type(data) is not dict or
-            set(data) != {'ok', 'boot_id'} or
+            set(data) != {'ok', 'state'} or
             data.get('ok') is not True):
-        return None
-    boot_id = data.get('boot_id')
-    if not remote_run_process._is_valid_boot_id(boot_id):
-        return None
-    return boot_id
+        return False
+    return data.get('state') in ('RECORD_ABSENT', 'REBOOTED')
 
 
 def _write_new_inode(path: Path, data: bytes, mode: int) -> None:
@@ -511,16 +567,24 @@ def run_remote_developer(
     hold_info = _read_host_hold(host_key)
     if hold_info is not None:
         cleared = False
-        recorded_hold_boot_id = hold_info.get('boot_id')
-        if remote_run_process._is_valid_boot_id(recorded_hold_boot_id):
-            current_boot_id = _read_host_boot_id(
+        launch_record_path_from_hold = hold_info.get('launch_record_path')
+        valid_hold_record_path: str | None = None
+        if type(launch_record_path_from_hold) is str:
+            try:
+                valid_hold_record_path = remote_run_process._validate_remote_path(
+                    launch_record_path_from_hold, allow_slash_only=False
+                )
+            except RouteError:
+                valid_hold_record_path = None
+        if valid_hold_record_path is not None:
+            if _check_host_hold_clearance(
                 host=entry['host'],
                 user=entry['user'],
                 port=effective_port,
+                launch_record_path=valid_hold_record_path,
                 timeout=timeout,
                 process_transport=process_transport,
-            )
-            if current_boot_id is not None and current_boot_id != recorded_hold_boot_id:
+            ):
                 try:
                     _clear_host_hold(host_key)
                     cleared = True
@@ -538,6 +602,7 @@ def run_remote_developer(
             }
 
     remote_dir: str | None = None
+    launch_record_path: str | None = None
     removed_by_step = False
     removal_state: Any = None
     removal_confirmed = False
@@ -546,7 +611,6 @@ def run_remote_developer(
     accepted_paths: tuple[str, ...] = ()
     hold_persisted = False
     cleanup_uncertain = False
-    recorded_boot_id: str | None = None
 
     try:
         prep = remote_run_dir.prepare(
@@ -566,32 +630,19 @@ def run_remote_developer(
             failure_code = prep.get('code', remote_run_dir.HOST_FAILED)
         else:
             remote_dir = prep['directory']
+            launch_record_path = _launch_record_path_for(effective_base, remote_dir)
             base_process_transport = (
                 process_transport if process_transport is not None else remote_run_process._ssh_transport
             )
 
             transport_calls = 0
-            pre_boot_id: str | None = None
 
             def tracked_process_transport(
                 ssh_argv: Sequence[str],
                 script: str,
                 call_timeout: int | float,
             ) -> Any:
-                nonlocal hold_persisted, pre_boot_id, transport_calls
-                if pre_boot_id is None:
-                    pre_boot_id = _read_host_boot_id(
-                        host=entry['host'],
-                        user=entry['user'],
-                        port=effective_port,
-                        timeout=min(timeout, call_timeout),
-                        process_transport=base_process_transport,
-                    )
-                    if pre_boot_id is None:
-                        raise RouteError(
-                            remote_run_process.REMOTE_CONNECTION_FAILED,
-                            facts={'result_known': False, 'cli_started': False},
-                        )
+                nonlocal hold_persisted, transport_calls
                 _persist_host_hold(
                     host_key,
                     {
@@ -599,7 +650,7 @@ def run_remote_developer(
                         'user': entry['user'],
                         'remote_dir': remote_dir,
                         'base': effective_base,
-                        'boot_id': pre_boot_id,
+                        'launch_record_path': launch_record_path,
                     },
                 )
                 hold_persisted = True
@@ -614,6 +665,7 @@ def run_remote_developer(
                 expected_executable=effective_expected_exe,
                 config_dir=account_config_dir,
                 port=effective_port,
+                launch_record_path=launch_record_path,
                 transport=tracked_process_transport,
             )
 
@@ -623,7 +675,7 @@ def run_remote_developer(
                 env: Mapping[str, str] | None,
                 call_timeout: int | float,
             ) -> tuple[int, bytes, bytes]:
-                nonlocal cleanup_uncertain, recorded_boot_id
+                nonlocal cleanup_uncertain
                 if cleanup_uncertain:
                     runner.last_cleanup_status = 'UNKNOWN'
                     raise RouteError(REMOTE_PROCESS_CLEANUP_UNCONFIRMED, facts={'result_known': False})
@@ -631,8 +683,6 @@ def run_remote_developer(
                 try:
                     result = raw_runner(argv, cwd, env, call_timeout)
                 except BaseException:
-                    if raw_runner.last_boot_id is not None and recorded_boot_id is None:
-                        recorded_boot_id = raw_runner.last_boot_id
                     if transport_calls > calls_before and raw_runner.last_cleanup_status != 'CONFIRMED':
                         cleanup_uncertain = True
                     runner.last_cleanup_status = (
@@ -640,8 +690,6 @@ def run_remote_developer(
                         else ('CONFIRMED' if transport_calls == calls_before else raw_runner.last_cleanup_status)
                     )
                     raise
-                if raw_runner.last_boot_id is not None and recorded_boot_id is None:
-                    recorded_boot_id = raw_runner.last_boot_id
                 if transport_calls > calls_before and raw_runner.last_cleanup_status != 'CONFIRMED':
                     cleanup_uncertain = True
                     runner.last_cleanup_status = 'UNKNOWN'
@@ -719,21 +767,19 @@ def run_remote_developer(
                         removal_confirmed = False
             if hold_persisted:
                 if cleanup_uncertain:
-                    effective_boot_id = recorded_boot_id if recorded_boot_id is not None else pre_boot_id
-                    if effective_boot_id is not None:
-                        try:
-                            _persist_host_hold(
-                                host_key,
-                                {
-                                    'host': host_key,
-                                    'user': entry['user'],
-                                    'remote_dir': remote_dir,
-                                    'base': effective_base,
-                                    'boot_id': effective_boot_id,
-                                },
-                            )
-                        except OSError:
-                            pass
+                    try:
+                        _persist_host_hold(
+                            host_key,
+                            {
+                                'host': host_key,
+                                'user': entry['user'],
+                                'remote_dir': remote_dir,
+                                'base': effective_base,
+                                'launch_record_path': launch_record_path,
+                            },
+                        )
+                    except OSError:
+                        pass
                 else:
                     try:
                         _clear_host_hold(host_key)

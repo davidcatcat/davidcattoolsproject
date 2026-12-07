@@ -1344,6 +1344,144 @@ class ConfigDirTests(unittest.TestCase):
         self.assertEqual(ctx_bad.exception.code, rrp.REMOTE_CONNECTION_LOST)
         self.assertIsNone(runner_bad.last_boot_id)
 
+    def test_launch_record_written_before_cli_and_removed_only_on_confirmed_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            launch_record = tmp_path / 'launch.json'
+            observed_file = tmp_path / 'observed_launch.json'
+            standin = _make_standin_executable(
+                tmp_path,
+                'check_launch_record.py',
+                'import pathlib, sys\n'
+                f'rec = pathlib.Path({str(launch_record)!r})\n'
+                f'out = pathlib.Path({str(observed_file)!r})\n'
+                'out.write_text(rec.read_text(encoding="utf-8"), encoding="utf-8")\n'
+                'sys.stdout.buffer.write(b"ok\\n")\n',
+            )
+
+            def boot_id_transport(argv, script, timeout):
+                with tempfile.TemporaryDirectory() as site_tmp:
+                    site_dir = Path(site_tmp)
+                    env = _prepare_standin_env(None, site_dir)
+                    site_file = site_dir / 'sitecustomize.py'
+                    existing_site = site_file.read_text(encoding='utf-8') if site_file.exists() else ''
+                    site_file.write_text(
+                        existing_site
+                        + '\nimport builtins, io\n'
+                        '_orig_open = builtins.open\n'
+                        'def _patched_open(file, *args, **kwargs):\n'
+                        '    if file == "/proc/sys/kernel/random/boot_id":\n'
+                        '        return io.StringIO("boot-local-test-1\\n")\n'
+                        '    return _orig_open(file, *args, **kwargs)\n'
+                        'builtins.open = _patched_open\n',
+                        encoding='utf-8',
+                    )
+                    existing_pp = env.get('PYTHONPATH', '')
+                    if str(site_dir) not in existing_pp.split(os.pathsep):
+                        env['PYTHONPATH'] = (
+                            f'{site_dir}{os.pathsep}{existing_pp}' if existing_pp else str(site_dir)
+                        )
+                    proc = subprocess.Popen(
+                        [sys.executable, '-'],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=env,
+                        shell=False,
+                    )
+                    out, err = proc.communicate(input=script.encode('utf-8'), timeout=timeout)
+                    return subprocess.CompletedProcess(
+                        args=list(argv),
+                        returncode=proc.returncode,
+                        stdout=out,
+                        stderr=err,
+                    )
+
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
+                launch_record_path=str(launch_record),
+                transport=boot_id_transport,
+            )
+            code, out, _ = runner(['/local/claude'], '/local/d6', {}, 10)
+            self.assertEqual(code, 0)
+            self.assertEqual(out, b'ok\n')
+            self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+            self.assertEqual(json.loads(observed_file.read_text(encoding='utf-8')), {'boot_id': 'boot-local-test-1'})
+            self.assertFalse(launch_record.exists())
+
+    def test_launch_record_refuses_cli_start_when_boot_id_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            launch_record = tmp_path / 'launch.json'
+            cli_marker = tmp_path / 'cli_ran'
+            standin = _make_standin_executable(
+                tmp_path,
+                'must_not_run.py',
+                f'open({str(cli_marker)!r}, "w", encoding="utf-8").write("ran")\n',
+            )
+
+            def no_boot_id_transport(argv, script, timeout):
+                with tempfile.TemporaryDirectory() as site_tmp:
+                    site_dir = Path(site_tmp)
+                    env = _prepare_standin_env(None, site_dir)
+                    site_file = site_dir / 'sitecustomize.py'
+                    existing_site = site_file.read_text(encoding='utf-8') if site_file.exists() else ''
+                    site_file.write_text(
+                        existing_site
+                        + '\nimport builtins\n'
+                        '_orig_open = builtins.open\n'
+                        'def _patched_open(file, *args, **kwargs):\n'
+                        '    if file == "/proc/sys/kernel/random/boot_id":\n'
+                        '        raise FileNotFoundError("no boot_id")\n'
+                        '    return _orig_open(file, *args, **kwargs)\n'
+                        'builtins.open = _patched_open\n',
+                        encoding='utf-8',
+                    )
+                    existing_pp = env.get('PYTHONPATH', '')
+                    if str(site_dir) not in existing_pp.split(os.pathsep):
+                        env['PYTHONPATH'] = (
+                            f'{site_dir}{os.pathsep}{existing_pp}' if existing_pp else str(site_dir)
+                        )
+                    proc = subprocess.Popen(
+                        [sys.executable, '-'],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=env,
+                        shell=False,
+                    )
+                    out, err = proc.communicate(input=script.encode('utf-8'), timeout=timeout)
+                    return subprocess.CompletedProcess(
+                        args=list(argv),
+                        returncode=proc.returncode,
+                        stdout=out,
+                        stderr=err,
+                    )
+
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
+                launch_record_path=str(launch_record),
+                transport=no_boot_id_transport,
+            )
+            with self.assertRaises(routes_base.RouteError) as ctx:
+                runner(['/local/claude'], '/local/d6', {}, 10)
+            self.assertEqual(ctx.exception.code, rrp.REMOTE_CONNECTION_FAILED)
+            self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+            self.assertFalse(cli_marker.exists())
+            self.assertFalse(launch_record.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

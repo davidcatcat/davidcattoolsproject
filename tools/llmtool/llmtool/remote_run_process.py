@@ -40,7 +40,7 @@ _USER_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_-]{0,31}\Z')
 _ABS_POSIX_PATH_RE = re.compile(r'/[A-Za-z0-9._/-]{1,1023}\Z')
 _STARTED_HEADER = b'LLMTOOL_RUN_V1:STARTED\n'
 
-_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, select, selectors, signal, subprocess, sys, time
+_REMOTE_SCRIPT_TEMPLATE = r'''import base64, ctypes, json, os, select, selectors, signal, subprocess, sys, tempfile, time
 
 FIXED_ENV_NAMES = (
     'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE',
@@ -276,11 +276,44 @@ def _read_boot_id():
     return value
 
 
+def _write_launch_record(path, boot_id):
+    parent = os.path.dirname(path) or '/'
+    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix='.llmtool-launch-')
+    try:
+        try:
+            handle = os.fdopen(fd, 'w', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            json.dump({'boot_id': boot_id}, handle, separators=(',', ':'), sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _remove_launch_record(path):
+    if path is None:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 def _main():
     payload = json.loads(base64.b64decode('__PAYLOAD_B64__').decode('utf-8'))
     executable = payload['executable']
     remote_dir = payload['dir']
     config_dir = payload.get('config_dir')
+    launch_record_path = payload.get('launch_record_path')
     args = payload['args']
     timeout = payload['timeout']
     max_stdout = payload['max_stdout_bytes']
@@ -313,6 +346,16 @@ def _main():
         _write_frame(b'T 1\n')
         return 0
 
+    if launch_record_path is not None:
+        if boot_id is None:
+            _write_frame(b'R BOOT_ID_UNAVAILABLE\n')
+            return 0
+        try:
+            _write_launch_record(launch_record_path, boot_id)
+        except OSError:
+            _write_frame(b'R LAUNCH_RECORD_FAILED\n')
+            return 0
+
     host_env = {name: os.environ[name] for name in FIXED_ENV_NAMES if name in os.environ}
     if config_dir is not None:
         host_env['CLAUDE_CONFIG_DIR'] = config_dir
@@ -329,6 +372,7 @@ def _main():
             start_new_session=True,
         )
     except OSError as exc:
+        _remove_launch_record(launch_record_path)
         msg = f'{type(exc).__name__}: {exc}\n'.encode('utf-8', 'replace')[:max_stderr]
         _write_frame(f'E {len(msg)}\n'.encode('ascii') + msg)
         _write_frame(b'X 127\n')
@@ -353,6 +397,8 @@ def _main():
             if remaining <= 0:
                 cleaned = _kill_process_tree(proc, timeout)
                 cleanup_done = True
+                if cleaned:
+                    _remove_launch_record(launch_record_path)
                 _write_frame(b'T 1\n' if cleaned else b'T 0\n')
                 return 0
             for key, _ in selector.select(min(remaining, 0.1)):
@@ -365,6 +411,8 @@ def _main():
                     if out_total > max_stdout:
                         cleaned = _kill_process_tree(proc, timeout)
                         cleanup_done = True
+                        if cleaned:
+                            _remove_launch_record(launch_record_path)
                         _write_frame(b'L stdout 1\n' if cleaned else b'L stdout 0\n')
                         return 0
                 else:
@@ -372,6 +420,8 @@ def _main():
                     if err_total > max_stderr:
                         cleaned = _kill_process_tree(proc, timeout)
                         cleanup_done = True
+                        if cleaned:
+                            _remove_launch_record(launch_record_path)
                         _write_frame(b'L stderr 1\n' if cleaned else b'L stderr 0\n')
                         return 0
                 _write_frame(key.data + f' {len(chunk)}\n'.encode('ascii') + chunk)
@@ -382,6 +432,8 @@ def _main():
             if remaining <= 0:
                 cleaned = _kill_process_tree(proc, timeout)
                 cleanup_done = True
+                if cleaned:
+                    _remove_launch_record(launch_record_path)
                 _write_frame(b'T 1\n' if cleaned else b'T 0\n')
                 return 0
             try:
@@ -393,6 +445,7 @@ def _main():
         cleanup_done = True
         if not cleaned:
             return 1
+        _remove_launch_record(launch_record_path)
         _write_frame(f'X {code}\n'.encode('ascii'))
         return 0
     except (BrokenPipeError, OSError):
@@ -542,6 +595,8 @@ def _parse_framed_output(
             raise _RemoteHostRefusal(REMOTE_HOST_UNSUPPORTED)
         if header == b'R SUBREAPER_FAILED':
             raise _RemoteHostRefusal(REMOTE_SUBREAPER_FAILED)
+        if header in (b'R BOOT_ID_UNAVAILABLE', b'R LAUNCH_RECORD_FAILED'):
+            raise _RemoteHostRefusal(REMOTE_CONNECTION_FAILED)
         if header.startswith(b'X '):
             if pos != total_len:
                 raise RouteError(REMOTE_CONNECTION_LOST, facts={'result_known': False})
@@ -598,6 +653,7 @@ def build_remote_runner(
     port: int | None = None,
     max_stdout_bytes: int = MAX_STDOUT_BYTES,
     max_stderr_bytes: int = MAX_STDERR_BYTES,
+    launch_record_path: str | None = None,
     transport: Callable[[Sequence[str], str, int | float], Any] | None = None,
 ) -> Callable[[Sequence[str], Any, Mapping[str, str] | None, int | float], tuple[int, bytes, bytes]]:
     """Return a runner for ``run_route`` that executes the command on a remote host via SSH."""
@@ -609,6 +665,10 @@ def build_remote_runner(
     valid_config_dir = (
         _validate_remote_path(config_dir, allow_slash_only=False)
         if config_dir is not None else None
+    )
+    valid_launch_record_path = (
+        _validate_remote_path(launch_record_path, allow_slash_only=False)
+        if launch_record_path is not None else None
     )
     valid_port = _validate_port(port)
     valid_max_stdout = _validate_byte_bound(max_stdout_bytes)
@@ -657,6 +717,8 @@ def build_remote_runner(
         }
         if valid_config_dir is not None:
             payload['config_dir'] = valid_config_dir
+        if valid_launch_record_path is not None:
+            payload['launch_record_path'] = valid_launch_record_path
         encoded_payload = base64.b64encode(
             json.dumps(payload, ensure_ascii=True, separators=(',', ':')).encode('ascii')
         ).decode('ascii')
