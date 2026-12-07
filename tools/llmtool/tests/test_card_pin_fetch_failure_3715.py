@@ -76,6 +76,13 @@ class CardPinFetchTests(unittest.TestCase):
         self.assertEqual(exc.code, NOT_ON_MAIN)
         self.assertEqual(fetch.call_count, 1)
 
+    def test_unconfirmed_fetch_result_keeps_not_on_main(self):
+        value, exc, fetch = self._run(
+            [SkillManifestError(NOT_ON_MAIN), SkillManifestError(NOT_ON_MAIN)], None)
+        self.assertIsNone(value)
+        self.assertEqual(exc.code, NOT_ON_MAIN)
+        self.assertEqual(fetch.call_count, 1)
+
     def test_successful_fetch_present_pins_the_cards(self):
         value, exc, fetch = self._run(
             [SkillManifestError(NOT_ON_MAIN), _built()], True)
@@ -116,6 +123,15 @@ class FetchHelperTests(unittest.TestCase):
             result = self._fetch(mock.Mock(return_value=process))
         self.assertIs(result, False)
         killpg.assert_called_once()
+
+    def test_no_reported_exit_code_is_not_a_failure(self):
+        process = SimpleNamespace(communicate=lambda **kwargs: ('', ''))
+        self.assertIs(self._fetch(mock.Mock(return_value=process)), True)
+
+    def test_non_integer_exit_code_is_not_a_failure(self):
+        process = mock.Mock(returncode=mock.Mock())
+        process.communicate.return_value = ('', '')
+        self.assertIs(self._fetch(mock.Mock(return_value=process)), True)
 
 
 if __name__ == '__main__':

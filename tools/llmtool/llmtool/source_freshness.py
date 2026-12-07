@@ -147,9 +147,10 @@ def _fetch_origin_main(repo_root):
         process.communicate()
         return False
     # A real Popen reports returncode once communicate() returns. An injected
-    # process object without that field reports no failure; only a reported
-    # non-zero exit is a failed fetch.
-    return getattr(process, 'returncode', 0) == 0
+    # process object without that field, or with a value that is not an exit
+    # code, reports no failure; only a reported non-zero exit is a failed fetch.
+    code = getattr(process, 'returncode', 0)
+    return not (type(code) is int and code != 0)
 
 
 def code_tree():

@@ -7390,8 +7390,11 @@ def _developer_card_prefix(task, registration, provider):
                             skill_manifest.SKILL_MANIFEST_COMMIT_NOT_LOCAL,
                             skill_manifest.SKILL_MANIFEST_COMMIT_NOT_ON_MAIN):
                         raise
-                    code = (skill_manifest.SKILL_MANIFEST_COMMIT_NOT_ON_MAIN
-                            if fetched else SKILL_MANIFEST_FETCH_FAILED)
+                    # Only the helper's exact bool False is a confirmed failed
+                    # fetch. A test double that returns no result cannot turn a
+                    # build refusal into the fetch-failure code.
+                    code = (SKILL_MANIFEST_FETCH_FAILED if fetched is False
+                            else skill_manifest.SKILL_MANIFEST_COMMIT_NOT_ON_MAIN)
                     raise _prelaunch_error(code, code) from None
             else:
                 raise
