@@ -136,10 +136,12 @@ class DiagnosisRecognisedUnchangedTests(_RecognisedMixin, unittest.TestCase):
         self.assertEqual(review_result.diagnosis_findings(task, HEAD, EXECUTOR, pr=PR),
                          ('High a.py:2 guard missing',))
 
-    def test_security_claim_is_skipped(self):
+    def test_security_claim_is_used_only_without_a_formal_candidate(self):
+        # #3783: a formal candidate always wins; a security claim alone at the
+        # head is the FAIL a Debug or an RCA explains.
         security = _formal(version=91, at=NEW, text=NEWER_TEXT, review_kind='security')
         self.assert_recognised(security, 'security')
-        self.assertIsNone(_body(_task(security)))
+        self.assertEqual(_body(_task(security)), NEWER_TEXT)
         self.assertEqual(_body(_task(_formal(), security)), TEXT)
 
     def test_earlier_formal_fail_then_newer_ruling_claim_of_any_version(self):

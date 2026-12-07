@@ -511,7 +511,7 @@ class PurityTest(unittest.TestCase):
                     continue
                 if any(name.split('.')[-1] == 'remote_run_result' for name in names):
                     importers.append(source.relative_to(package).as_posix())
-        self.assertEqual(importers, [])
+        self.assertEqual(importers, ['remote_developer_run.py'])
 
 
 if __name__ == '__main__':

@@ -1,0 +1,1047 @@
+"""Perform one complete remote Developer run using the #3718 primitives."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+import threading
+from typing import Any, Callable, Sequence
+
+from . import remote_run_dir
+from . import remote_run_process
+from . import remote_run_result
+from .developer_routes.base import RouteError
+
+REMOTE_RUN_ACCEPTED = 'REMOTE_RUN_ACCEPTED'
+REMOTE_HOST_ENTRY_INVALID = 'REMOTE_HOST_ENTRY_INVALID'
+REMOTE_ACCOUNT_MISSING = 'REMOTE_ACCOUNT_MISSING'
+REMOTE_ARGUMENT_INVALID = 'REMOTE_ARGUMENT_INVALID'
+REMOTE_HOST_BUSY = 'REMOTE_HOST_BUSY'
+REMOTE_RUN_TIMEOUT = 'REMOTE_RUN_TIMEOUT'
+REMOTE_CALLER_FAILED = 'REMOTE_CALLER_FAILED'
+REMOTE_APPLY_FAILED = 'REMOTE_APPLY_FAILED'
+REMOTE_REMOVAL_UNCONFIRMED = 'REMOTE_REMOVAL_UNCONFIRMED'
+REMOTE_PROCESS_CLEANUP_UNCONFIRMED = 'REMOTE_PROCESS_CLEANUP_UNCONFIRMED'
+REMOTE_HOST_HELD = 'REMOTE_HOST_HELD'
+
+_HOST_CHECK_TIMEOUT_SECONDS = 30
+_HOST_CHECK_ANSWER_LIMIT = 4096
+_RUN_DIR_NAME_RE = re.compile(r'/llmtool-run-dir\.([0-9a-f]{32})/files\Z')
+
+_HOST_HOLD_CHECK_SCRIPT = r'''import json, os, stat, sys
+
+def _valid_boot_id(value):
+    return (
+        type(value) is str and
+        1 <= len(value) <= 128 and
+        all(0x21 <= ord(ch) <= 0x7e for ch in value)
+    )
+
+def _read_boot_id():
+    try:
+        with open('/proc/sys/kernel/random/boot_id', 'r', encoding='utf-8', errors='strict') as fh:
+            value = fh.read().strip()
+    except OSError:
+        return None
+    return value if _valid_boot_id(value) else None
+
+def _read_json_file(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, 'LAUNCH_RECORD_ABSENT'
+    except OSError:
+        return None, 'LAUNCH_RECORD_UNREADABLE'
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 4096:
+            return None, 'LAUNCH_RECORD_INVALID'
+        raw = os.read(fd, 4097)
+    except OSError:
+        return None, 'LAUNCH_RECORD_UNREADABLE'
+    finally:
+        os.close(fd)
+    if len(raw) > 4096:
+        return None, 'LAUNCH_RECORD_INVALID'
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        return None, 'LAUNCH_RECORD_INVALID'
+    if type(data) is not dict:
+        return None, 'LAUNCH_RECORD_INVALID'
+    return data, None
+
+def _has_confirmed_termination(record_path, recorded_boot_id):
+    term_data, err = _read_json_file(record_path + '.terminated')
+    if err is not None or term_data is None:
+        return False
+    return (
+        set(term_data) == {'terminated', 'boot_id'} and
+        term_data.get('terminated') is True and
+        term_data.get('boot_id') == recorded_boot_id
+    )
+
+def _evaluate_existing_record(record_path, data):
+    decision = data.get('decision')
+    if decision == 'cancel' and set(data) == {'decision'}:
+        return {'ok': True, 'state': 'CANCELLED'}
+    if decision != 'launch' or set(data) != {'decision', 'boot_id'}:
+        return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
+    recorded_boot_id = data.get('boot_id')
+    if not _valid_boot_id(recorded_boot_id):
+        return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
+    if _has_confirmed_termination(record_path, recorded_boot_id):
+        return {'ok': True, 'state': 'TERMINATED'}
+    current_boot_id = _read_boot_id()
+    if current_boot_id is None:
+        return {'ok': False, 'code': 'BOOT_ID_UNAVAILABLE'}
+    if current_boot_id == recorded_boot_id:
+        return {'ok': True, 'state': 'SAME_BOOT'}
+    return {'ok': True, 'state': 'REBOOTED'}
+
+def main():
+    if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        return {'ok': False, 'code': 'ROOT_REFUSED'}
+    if len(sys.argv) != 2 or not sys.argv[1]:
+        return {'ok': False, 'code': 'ARGUMENT_INVALID'}
+    record_path = sys.argv[1]
+
+    data, err = _read_json_file(record_path)
+    if err == 'LAUNCH_RECORD_ABSENT':
+        return {'ok': True, 'state': 'RECORD_ABSENT'}
+    if err is not None:
+        return {'ok': False, 'code': err}
+    return _evaluate_existing_record(record_path, data)
+
+try:
+    reply = main()
+except Exception:
+    reply = {'ok': False, 'code': 'HOLD_CHECK_FAILED'}
+sys.stdout.write(json.dumps(reply, separators=(',', ':'), sort_keys=True))
+sys.stdout.flush()
+'''
+
+_HOST_CANCEL_CLAIM_SCRIPT = r'''import json, os, stat, sys, tempfile
+
+def _valid_boot_id(value):
+    return (
+        type(value) is str and
+        1 <= len(value) <= 128 and
+        all(0x21 <= ord(ch) <= 0x7e for ch in value)
+    )
+
+def _read_json_file(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, 'LAUNCH_RECORD_ABSENT'
+    except OSError:
+        return None, 'LAUNCH_RECORD_UNREADABLE'
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > 4096:
+            return None, 'LAUNCH_RECORD_INVALID'
+        raw = os.read(fd, 4097)
+    except OSError:
+        return None, 'LAUNCH_RECORD_UNREADABLE'
+    finally:
+        os.close(fd)
+    if len(raw) > 4096:
+        return None, 'LAUNCH_RECORD_INVALID'
+    try:
+        data = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        return None, 'LAUNCH_RECORD_INVALID'
+    if type(data) is not dict:
+        return None, 'LAUNCH_RECORD_INVALID'
+    return data, None
+
+def _exclusive_create_cancel(record_path):
+    parent = os.path.dirname(record_path) or '/'
+    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix='.llmtool-cancel-')
+    try:
+        try:
+            handle = os.fdopen(fd, 'w', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            json.dump({'decision': 'cancel'}, handle, separators=(',', ':'), sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        try:
+            os.link(tmp_path, record_path)
+            return True
+        except FileExistsError:
+            return False
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+def main():
+    if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        return {'ok': False, 'code': 'ROOT_REFUSED'}
+    if len(sys.argv) != 2 or not sys.argv[1]:
+        return {'ok': False, 'code': 'ARGUMENT_INVALID'}
+    record_path = sys.argv[1]
+
+    try:
+        created_cancel = _exclusive_create_cancel(record_path)
+    except OSError:
+        return {'ok': False, 'code': 'CANCEL_CREATE_FAILED'}
+    if created_cancel:
+        return {'ok': True, 'state': 'CANCELLED'}
+
+    data, err = _read_json_file(record_path)
+    if err is not None:
+        return {'ok': False, 'code': err}
+    decision = data.get('decision')
+    if decision == 'cancel' and set(data) == {'decision'}:
+        return {'ok': True, 'state': 'CANCELLED'}
+    if decision == 'launch' and set(data) == {'decision', 'boot_id'} and _valid_boot_id(data.get('boot_id')):
+        return {'ok': True, 'state': 'LAUNCHED', 'boot_id': data['boot_id']}
+    return {'ok': False, 'code': 'LAUNCH_RECORD_INVALID'}
+
+try:
+    reply = main()
+except Exception:
+    reply = {'ok': False, 'code': 'CANCEL_CLAIM_FAILED'}
+sys.stdout.write(json.dumps(reply, separators=(',', ':'), sort_keys=True))
+sys.stdout.flush()
+'''
+
+_REQUIRED_HOST_KEYS = frozenset(('host', 'user', 'repo_path', 'executable', 'config_dirs'))
+_ALLOWED_HOST_KEYS = _REQUIRED_HOST_KEYS | frozenset(('port', 'base'))
+_DEFAULT_TIMEOUT_SECONDS = 600
+_DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
+_DEFAULT_MAX_TOTAL_BYTES = 5 * 1024 * 1024
+_DEFAULT_MAX_ENTRIES = 1024
+
+_ACTIVE_HOSTS_LOCK = threading.Lock()
+_ACTIVE_HOSTS: set[str] = set()
+
+
+class _InvalidInput(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f for ch in value)
+
+
+def _validate_host_entry(host_entry: Any) -> dict[str, Any]:
+    if not isinstance(host_entry, Mapping):
+        raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
+    keys = set(host_entry.keys())
+    if not _REQUIRED_HOST_KEYS.issubset(keys) or not keys.issubset(_ALLOWED_HOST_KEYS):
+        raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
+    try:
+        valid_host = remote_run_process._validate_host(host_entry['host'])
+        valid_user = remote_run_process._validate_user(host_entry['user'])
+        if remote_run_dir._target(valid_user, valid_host) is None:
+            raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
+        valid_repo_path = remote_run_process._validate_remote_path(
+            host_entry['repo_path'], allow_slash_only=False
+        )
+        if not remote_run_dir._absolute(valid_repo_path):
+            raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
+        valid_executable = remote_run_process._validate_remote_path(
+            host_entry['executable'], allow_slash_only=False
+        )
+        if 'port' in host_entry and host_entry['port'] is not None:
+            raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
+        valid_port = None
+        valid_base = None
+        if 'base' in host_entry:
+            base_val = host_entry['base']
+            remote_run_process._validate_remote_path(base_val, allow_slash_only=False)
+            if not remote_run_dir._absolute(base_val):
+                raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
+            valid_base = base_val
+    except RouteError:
+        raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID) from None
+
+    config_dirs = host_entry['config_dirs']
+    if not isinstance(config_dirs, Mapping) or not config_dirs:
+        raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
+    validated_dirs: dict[str, str] = {}
+    for acct, cfg_dir in config_dirs.items():
+        if type(acct) is not str or not acct or _has_control_chars(acct):
+            raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
+        try:
+            validated_dir = remote_run_process._validate_remote_path(
+                cfg_dir, allow_slash_only=False
+            )
+        except RouteError:
+            raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID) from None
+        validated_dirs[acct] = validated_dir
+
+    return {
+        'host': valid_host,
+        'user': valid_user,
+        'repo_path': valid_repo_path,
+        'executable': valid_executable,
+        'config_dirs': validated_dirs,
+        'port': valid_port,
+        'base': valid_base,
+    }
+
+
+def _build_mapper(remote_dir: str) -> Callable[[Any], str | None]:
+    prefix = remote_dir + '/'
+
+    def mapper(host_path: Any) -> str | None:
+        if type(host_path) is not str or not host_path.startswith(prefix):
+            return None
+        if '\x00' in host_path or '\\' in host_path or _has_control_chars(host_path):
+            return None
+        rel = host_path[len(prefix):]
+        if not rel:
+            return None
+        try:
+            encoded = rel.encode('utf-8', 'strict')
+        except UnicodeError:
+            return None
+        if len(encoded) > remote_run_dir._PATH_LIMIT:
+            return None
+        parts = rel.split('/')
+        if any(part in ('', '.', '..') or part.casefold() == '.git' for part in parts):
+            return None
+        return rel
+
+    return mapper
+
+
+def _to_screen_entries(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    screen_entries: list[dict[str, Any]] = []
+    for entry in entries:
+        status = entry['status']
+        kind = entry['kind']
+        if status == 'removed':
+            screen_entries.append({
+                'path': entry['path'],
+                'kind': remote_run_result.KIND_REMOVAL,
+            })
+        elif kind == 'file':
+            screen_entries.append({
+                'path': entry['path'],
+                'kind': remote_run_result.KIND_FILE,
+                'size': entry['size'],
+            })
+        else:
+            screen_entries.append({
+                'path': entry['path'],
+                'kind': kind,
+            })
+    return screen_entries
+
+
+def _lock_dir() -> Path:
+    return Path(tempfile.gettempdir()) / 'llmtool-remote-host-locks'
+
+
+def _acquire_host_lock(host_key: str) -> int | None:
+    with _ACTIVE_HOSTS_LOCK:
+        if host_key in _ACTIVE_HOSTS:
+            return None
+        _ACTIVE_HOSTS.add(host_key)
+
+    fd: int | None = None
+    try:
+        lock_dir = _lock_dir()
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(host_key.encode('utf-8')).hexdigest()
+        lock_path = lock_dir / f'{digest}.lock'
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            fd = None
+            with _ACTIVE_HOSTS_LOCK:
+                _ACTIVE_HOSTS.discard(host_key)
+            return None
+        return fd
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        with _ACTIVE_HOSTS_LOCK:
+            _ACTIVE_HOSTS.discard(host_key)
+        raise
+
+
+def _release_host_lock(host_key: str, fd: int) -> None:
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    finally:
+        with _ACTIVE_HOSTS_LOCK:
+            _ACTIVE_HOSTS.discard(host_key)
+
+
+def _host_hold_path(host_key: str) -> Path:
+    digest = hashlib.sha256(host_key.encode('utf-8')).hexdigest()
+    return _lock_dir() / f'{digest}.hold'
+
+
+def _read_host_hold(host_key: str) -> dict[str, Any] | None:
+    hold_path = _host_hold_path(host_key)
+    try:
+        raw = hold_path.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _persist_host_hold(host_key: str, metadata: Mapping[str, Any]) -> None:
+    lock_dir = _lock_dir()
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    hold_path = _host_hold_path(host_key)
+    digest = hashlib.sha256(host_key.encode('utf-8')).hexdigest()
+    fd, tmp_name = tempfile.mkstemp(dir=lock_dir, prefix=f'.{digest}.hold.')
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            handle = os.fdopen(fd, 'w', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            json.dump(dict(metadata), handle, separators=(',', ':'), sort_keys=True)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, hold_path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _clear_host_hold(host_key: str) -> None:
+    _host_hold_path(host_key).unlink(missing_ok=True)
+
+
+def _launch_record_path_for(effective_base: str, remote_dir: str) -> str:
+    match = _RUN_DIR_NAME_RE.search(remote_dir)
+    if match is not None:
+        run_id = match.group(1)
+    else:
+        run_id = hashlib.sha256(remote_dir.encode('utf-8')).hexdigest()[:32]
+    return f'{effective_base}/llmtool-run-launch.{run_id}'
+
+
+def _build_host_check_ssh_argv(
+    *,
+    host: str,
+    user: str,
+    port: int | None,
+    launch_record_path: str,
+) -> tuple[str, ...]:
+    ssh_argv: list[str] = [
+        'ssh',
+        '-F', '/dev/null',
+        '-T',
+        '-o', 'BatchMode=yes',
+        '-o', 'ForwardAgent=no',
+        '-o', 'ForwardX11=no',
+        '-o', 'ClearAllForwardings=yes',
+        '-o', 'PermitLocalCommand=no',
+    ]
+    if port is not None:
+        ssh_argv.extend(['-p', str(port)])
+    ssh_argv.extend([f'{user}@{host}', 'python3', '-I', '-X', 'utf8', '-', launch_record_path])
+    return tuple(ssh_argv)
+
+
+def _run_host_check_script(
+    *,
+    host: str,
+    user: str,
+    port: int | None,
+    launch_record_path: str,
+    script: str,
+    timeout: int | float,
+    process_transport: Callable[..., Any] | None,
+) -> dict[str, Any] | None:
+    ssh_argv = _build_host_check_ssh_argv(
+        host=host,
+        user=user,
+        port=port,
+        launch_record_path=launch_record_path,
+    )
+    execute_transport = process_transport if process_transport is not None else remote_run_process._ssh_transport
+    try:
+        result = execute_transport(
+            ssh_argv,
+            script,
+            min(timeout, _HOST_CHECK_TIMEOUT_SECONDS),
+        )
+    except Exception:
+        return None
+    stdout = getattr(result, 'stdout', None)
+    returncode = getattr(result, 'returncode', None)
+    if (type(returncode) is not int or returncode != 0 or
+            type(stdout) is not bytes or len(stdout) > _HOST_CHECK_ANSWER_LIMIT):
+        return None
+    try:
+        data = json.loads(stdout.decode('utf-8'))
+    except (UnicodeError, ValueError):
+        return None
+    if type(data) is not dict or data.get('ok') is not True:
+        return None
+    return data
+
+
+def _check_host_hold_clearance(
+    *,
+    host: str,
+    user: str,
+    port: int | None,
+    launch_record_path: str,
+    timeout: int | float,
+    process_transport: Callable[..., Any] | None,
+) -> bool:
+    data = _run_host_check_script(
+        host=host,
+        user=user,
+        port=port,
+        launch_record_path=launch_record_path,
+        script=_HOST_HOLD_CHECK_SCRIPT,
+        timeout=timeout,
+        process_transport=process_transport,
+    )
+    if data is None or set(data) != {'ok', 'state'}:
+        return False
+    return data.get('state') in ('CANCELLED', 'TERMINATED', 'REBOOTED')
+
+
+def _attempt_cancel_claim(
+    *,
+    host: str,
+    user: str,
+    port: int | None,
+    launch_record_path: str,
+    timeout: int | float,
+    process_transport: Callable[..., Any] | None,
+) -> tuple[str, str | None]:
+    data = _run_host_check_script(
+        host=host,
+        user=user,
+        port=port,
+        launch_record_path=launch_record_path,
+        script=_HOST_CANCEL_CLAIM_SCRIPT,
+        timeout=timeout,
+        process_transport=process_transport,
+    )
+    if data is None:
+        return ('UNKNOWN', None)
+    if set(data) == {'ok', 'state'} and data.get('state') == 'CANCELLED':
+        return ('CANCELLED', None)
+    if (set(data) == {'ok', 'state', 'boot_id'} and
+            data.get('state') == 'LAUNCHED' and
+            remote_run_process._is_valid_boot_id(data.get('boot_id'))):
+        return ('LAUNCHED', data['boot_id'])
+    return ('UNKNOWN', None)
+
+
+def _write_new_inode(path: Path, data: bytes, mode: int) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix='.llmtool-apply-')
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            handle = os.fdopen(fd, 'wb')
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(data)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _apply_entries_to_d6(d6_root: Path, entries: Sequence[Mapping[str, Any]]) -> None:
+    resolved_root = d6_root.resolve(strict=True)
+    for entry in entries:
+        rel = entry['path']
+        parts = rel.split('/')
+        check_parts = parts[:-1] if entry['status'] == 'removed' else parts
+        current = d6_root
+        for part in check_parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError('symlink in d6 target path')
+        target = d6_root / rel
+        resolved_parent = target.parent.resolve(strict=False)
+        if resolved_parent != resolved_root and resolved_root not in resolved_parent.parents:
+            raise ValueError('target parent outside d6 root')
+
+    undo: list[tuple[Any, ...]] = []
+    try:
+        for entry in entries:
+            target = d6_root / entry['path']
+            if entry['status'] == 'removed':
+                if target.is_symlink():
+                    undo.append(('symlink', target, os.readlink(target)))
+                    target.unlink()
+                elif target.is_file():
+                    mode = stat.S_IMODE(target.stat().st_mode)
+                    data = target.read_bytes()
+                    undo.append(('file', target, data, mode))
+                    target.unlink()
+                elif target.is_dir():
+                    mode = stat.S_IMODE(target.stat().st_mode)
+                    os.rmdir(target)
+                    undo.append(('dir', target, mode))
+            else:
+                missing_dirs: list[Path] = []
+                parent = target.parent
+                while parent != d6_root and not parent.exists():
+                    missing_dirs.append(parent)
+                    parent = parent.parent
+                for missing_dir in reversed(missing_dirs):
+                    missing_dir.mkdir()
+                    undo.append(('mkdir', missing_dir))
+
+                if target.is_symlink():
+                    raise ValueError('symlink in d6 target path')
+                if target.exists():
+                    if target.is_dir():
+                        raise IsADirectoryError(target)
+                    mode = stat.S_IMODE(target.stat().st_mode)
+                    data = target.read_bytes()
+                    undo_item: tuple[Any, ...] = ('file', target, data, mode)
+                else:
+                    undo_item = ('absent', target)
+
+                _write_new_inode(
+                    target,
+                    entry['content'],
+                    0o755 if entry['executable'] else 0o644,
+                )
+                undo.append(undo_item)
+    except Exception:
+        for action in reversed(undo):
+            kind = action[0]
+            try:
+                if kind == 'file':
+                    _, path, data, mode = action
+                    _write_new_inode(path, data, mode)
+                elif kind == 'symlink':
+                    _, path, link_target = action
+                    os.symlink(link_target, path)
+                elif kind == 'dir':
+                    _, path, mode = action
+                    path.mkdir()
+                    os.chmod(path, mode)
+                elif kind == 'absent':
+                    _, path = action
+                    if path.is_symlink() or path.is_file():
+                        path.unlink()
+                elif kind == 'mkdir':
+                    _, path = action
+                    path.rmdir()
+            except OSError:
+                pass
+        raise
+
+
+def run_remote_developer(
+    *,
+    host_entry: Mapping[str, Any],
+    d6_root: str | Path,
+    head_sha: str,
+    ref: str,
+    write_paths: Sequence[str],
+    account_name: str,
+    run_fn: Callable[[Any, Callable[[Any], str | None]], Any],
+    expected_executable: str | None = None,
+    base: str | None = None,
+    port: int | None = None,
+    timeout: int = _DEFAULT_TIMEOUT_SECONDS,
+    max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
+    max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES,
+    max_entries: int = _DEFAULT_MAX_ENTRIES,
+    dir_transport: Callable[..., Any] | None = None,
+    process_transport: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run one complete remote Developer execution for ``account_name`` on ``host_entry``."""
+    try:
+        entry = _validate_host_entry(host_entry)
+    except _InvalidInput as exc:
+        return {'ok': False, 'code': exc.code, 'removal': None, 'removal_confirmed': True}
+
+    if type(account_name) is not str or account_name not in entry['config_dirs']:
+        return {'ok': False, 'code': REMOTE_ACCOUNT_MISSING, 'removal': None, 'removal_confirmed': True}
+    account_config_dir = entry['config_dirs'][account_name]
+
+    effective_base = base if base is not None else (entry['base'] or remote_run_dir._DEFAULT_BASE)
+    effective_port = port if port is not None else entry['port']
+    effective_expected_exe = expected_executable if expected_executable is not None else entry['executable']
+
+    try:
+        if not isinstance(d6_root, (str, Path)) or (type(d6_root) is str and not d6_root):
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        d6_path = Path(d6_root)
+        if not d6_path.is_dir():
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        if (type(head_sha) is not str or remote_run_dir._SHA.fullmatch(head_sha) is None or
+                type(ref) is not str or remote_run_dir._REF.fullmatch(ref) is None or
+                not callable(run_fn)):
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        if port is not None:
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        if (not remote_run_dir._absolute(effective_base) or
+                not remote_run_dir._count(timeout, 1) or
+                not remote_run_dir._count(max_file_bytes, 1) or
+                not remote_run_dir._count(max_total_bytes, 1) or
+                not remote_run_dir._count(max_entries, 1)):
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        try:
+            remote_run_process._validate_expected_executable(effective_expected_exe)
+            remote_run_process._validate_port(effective_port)
+        except RouteError:
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID) from None
+        if type(write_paths) not in (list, tuple):
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        for wp in write_paths:
+            if type(wp) is not str or any(part.casefold() == '.git' for part in wp.split('/')):
+                raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        if remote_run_result.check_returned_set([], write_paths, max_file_bytes, max_total_bytes, max_entries)[0] != remote_run_result.REMOTE_RESULT_ACCEPTED:
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+    except _InvalidInput as exc:
+        return {'ok': False, 'code': exc.code, 'removal': None, 'removal_confirmed': True}
+
+    host_key = entry['host'].casefold()
+    lock_fd = _acquire_host_lock(host_key)
+    if lock_fd is None:
+        return {'ok': False, 'code': REMOTE_HOST_BUSY, 'removal': None, 'removal_confirmed': True}
+
+    hold_info = _read_host_hold(host_key)
+    if hold_info is not None:
+        cleared = False
+        launch_record_path_from_hold = hold_info.get('launch_record_path')
+        valid_hold_record_path: str | None = None
+        if type(launch_record_path_from_hold) is str:
+            try:
+                valid_hold_record_path = remote_run_process._validate_remote_path(
+                    launch_record_path_from_hold, allow_slash_only=False
+                )
+            except RouteError:
+                valid_hold_record_path = None
+        if valid_hold_record_path is not None:
+            if _check_host_hold_clearance(
+                host=entry['host'],
+                user=entry['user'],
+                port=effective_port,
+                launch_record_path=valid_hold_record_path,
+                timeout=timeout,
+                process_transport=process_transport,
+            ):
+                try:
+                    _clear_host_hold(host_key)
+                    cleared = True
+                except OSError:
+                    cleared = False
+        if not cleared:
+            _release_host_lock(host_key, lock_fd)
+            return {
+                'ok': False,
+                'code': REMOTE_HOST_HELD,
+                'message': 'Host is held until confirmed cleanup or host restart.',
+                'removal': None,
+                'removal_confirmed': True,
+                'process_cleanup_confirmed': False,
+            }
+
+    remote_dir: str | None = None
+    launch_record_path: str | None = None
+    removed_by_step = False
+    removal_state: Any = None
+    removal_confirmed = False
+    failure_code: str | None = None
+    caller_result: Any = None
+    accepted_paths: tuple[str, ...] = ()
+    hold_persisted = False
+    cleanup_uncertain = False
+    last_runner_error_code: str | None = None
+
+    try:
+        prep = remote_run_dir.prepare(
+            user=entry['user'],
+            host=entry['host'],
+            repo_path=entry['repo_path'],
+            sha=head_sha,
+            ref=ref,
+            timeout=timeout,
+            base=effective_base,
+            transport=dir_transport,
+        )
+        if not prep.get('ok'):
+            removed_by_step = True
+            removal_state = prep.get('removal')
+            removal_confirmed = removal_state in (None, 'REMOVED', 'ALREADY_GONE')
+            failure_code = prep.get('code', remote_run_dir.HOST_FAILED)
+        else:
+            remote_dir = prep['directory']
+            launch_record_path = _launch_record_path_for(effective_base, remote_dir)
+            base_process_transport = (
+                process_transport if process_transport is not None else remote_run_process._ssh_transport
+            )
+
+            transport_calls = 0
+
+            def tracked_process_transport(
+                ssh_argv: Sequence[str],
+                script: str,
+                call_timeout: int | float,
+            ) -> Any:
+                nonlocal hold_persisted, transport_calls
+                _persist_host_hold(
+                    host_key,
+                    {
+                        'host': host_key,
+                        'user': entry['user'],
+                        'remote_dir': remote_dir,
+                        'base': effective_base,
+                        'launch_record_path': launch_record_path,
+                    },
+                )
+                hold_persisted = True
+                transport_calls += 1
+                return base_process_transport(ssh_argv, script, call_timeout)
+
+            raw_runner = remote_run_process.build_remote_runner(
+                host=entry['host'],
+                user=entry['user'],
+                remote_executable=entry['executable'],
+                remote_dir=remote_dir,
+                expected_executable=effective_expected_exe,
+                config_dir=account_config_dir,
+                port=effective_port,
+                launch_record_path=launch_record_path,
+                transport=tracked_process_transport,
+            )
+
+            def runner(
+                argv: Sequence[str],
+                cwd: Any,
+                env: Mapping[str, str] | None,
+                call_timeout: int | float,
+            ) -> tuple[int, bytes, bytes]:
+                nonlocal cleanup_uncertain, last_runner_error_code
+                if cleanup_uncertain:
+                    runner.last_cleanup_status = 'UNKNOWN'
+                    raise RouteError(REMOTE_PROCESS_CLEANUP_UNCONFIRMED, facts={'result_known': False})
+                calls_before = transport_calls
+                try:
+                    result = raw_runner(argv, cwd, env, call_timeout)
+                except BaseException as exc:
+                    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+                        last_runner_error_code = REMOTE_RUN_TIMEOUT
+                    elif isinstance(exc, RouteError):
+                        last_runner_error_code = exc.code
+                    else:
+                        last_runner_error_code = REMOTE_CALLER_FAILED
+                    if transport_calls > calls_before and raw_runner.last_cleanup_status != 'CONFIRMED':
+                        cleanup_uncertain = True
+                    runner.last_cleanup_status = (
+                        'UNKNOWN' if cleanup_uncertain
+                        else ('CONFIRMED' if transport_calls == calls_before else raw_runner.last_cleanup_status)
+                    )
+                    raise
+                if transport_calls > calls_before and raw_runner.last_cleanup_status != 'CONFIRMED':
+                    cleanup_uncertain = True
+                    runner.last_cleanup_status = 'UNKNOWN'
+                else:
+                    runner.last_cleanup_status = raw_runner.last_cleanup_status
+                return result
+
+            runner.last_cleanup_status = raw_runner.last_cleanup_status
+            mapper = _build_mapper(remote_dir)
+            try:
+                caller_result = run_fn(runner, mapper)
+            except (TimeoutError, subprocess.TimeoutExpired):
+                failure_code = REMOTE_RUN_TIMEOUT
+            except RouteError as exc:
+                failure_code = exc.code
+            except Exception:
+                failure_code = REMOTE_CALLER_FAILED
+
+            if failure_code is None and not cleanup_uncertain:
+                collected = remote_run_dir.collect(
+                    user=entry['user'],
+                    host=entry['host'],
+                    repo_path=entry['repo_path'],
+                    directory=remote_dir,
+                    sha=head_sha,
+                    max_file_bytes=max_file_bytes,
+                    max_total_bytes=max_total_bytes,
+                    max_entries=max_entries,
+                    timeout=timeout,
+                    base=effective_base,
+                    transport=dir_transport,
+                )
+                if not collected.get('ok'):
+                    removed_by_step = True
+                    removal_state = collected.get('removal')
+                    removal_confirmed = removal_state in ('REMOVED', 'ALREADY_GONE')
+                    failure_code = collected.get('code', remote_run_dir.HOST_FAILED)
+                else:
+                    entries = collected['entries']
+                    screen_code, accepted_paths = remote_run_result.check_returned_set(
+                        _to_screen_entries(entries),
+                        write_paths,
+                        max_file_bytes,
+                        max_total_bytes,
+                        max_entries,
+                    )
+                    if screen_code != remote_run_result.REMOTE_RESULT_ACCEPTED:
+                        failure_code = screen_code
+                    else:
+                        try:
+                            _apply_entries_to_d6(d6_path, entries)
+                        except Exception:
+                            failure_code = REMOTE_APPLY_FAILED
+    finally:
+        try:
+            if remote_dir is not None and not removed_by_step:
+                try:
+                    rem = remote_run_dir.remove(
+                        user=entry['user'],
+                        host=entry['host'],
+                        directory=remote_dir,
+                        timeout=timeout,
+                        base=effective_base,
+                        transport=dir_transport,
+                    )
+                except Exception:
+                    removal_state = remote_run_dir.HOST_FAILED
+                    removal_confirmed = False
+                else:
+                    if rem.get('ok') and rem.get('state') in ('REMOVED', 'ALREADY_GONE'):
+                        removal_state = rem['state']
+                        removal_confirmed = True
+                    else:
+                        removal_state = rem.get('code', remote_run_dir.HOST_FAILED)
+                        removal_confirmed = False
+            if hold_persisted:
+                if cleanup_uncertain and launch_record_path is not None:
+                    claim_state, launch_boot_id = _attempt_cancel_claim(
+                        host=entry['host'],
+                        user=entry['user'],
+                        port=effective_port,
+                        launch_record_path=launch_record_path,
+                        timeout=timeout,
+                        process_transport=process_transport,
+                    )
+                    if claim_state == 'CANCELLED':
+                        try:
+                            _clear_host_hold(host_key)
+                            cleanup_uncertain = False
+                            if failure_code is None:
+                                failure_code = last_runner_error_code or REMOTE_CALLER_FAILED
+                        except OSError:
+                            cleanup_uncertain = True
+                    else:
+                        hold_metadata: dict[str, Any] = {
+                            'host': host_key,
+                            'user': entry['user'],
+                            'remote_dir': remote_dir,
+                            'base': effective_base,
+                            'launch_record_path': launch_record_path,
+                        }
+                        if claim_state == 'LAUNCHED' and launch_boot_id is not None:
+                            hold_metadata['boot_id'] = launch_boot_id
+                        try:
+                            _persist_host_hold(host_key, hold_metadata)
+                        except OSError:
+                            pass
+                elif cleanup_uncertain:
+                    try:
+                        _persist_host_hold(
+                            host_key,
+                            {
+                                'host': host_key,
+                                'user': entry['user'],
+                                'remote_dir': remote_dir,
+                                'base': effective_base,
+                                'launch_record_path': launch_record_path,
+                            },
+                        )
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        _clear_host_hold(host_key)
+                    except OSError:
+                        cleanup_uncertain = True
+        finally:
+            _release_host_lock(host_key, lock_fd)
+
+    if cleanup_uncertain:
+        return {
+            'ok': False,
+            'code': REMOTE_PROCESS_CLEANUP_UNCONFIRMED,
+            'removal': removal_state,
+            'removal_confirmed': removal_confirmed,
+            'process_cleanup_confirmed': False,
+            'underlying_code': failure_code,
+        }
+    if not removal_confirmed:
+        return {
+            'ok': False,
+            'code': REMOTE_REMOVAL_UNCONFIRMED,
+            'removal': removal_state,
+            'removal_confirmed': False,
+            'process_cleanup_confirmed': True,
+        }
+    if failure_code is not None:
+        return {
+            'ok': False,
+            'code': failure_code,
+            'removal': removal_state,
+            'removal_confirmed': True,
+            'process_cleanup_confirmed': True,
+        }
+    return {
+        'ok': True,
+        'code': REMOTE_RUN_ACCEPTED,
+        'result': caller_result,
+        'applied_paths': accepted_paths,
+        'removal': removal_state,
+        'removal_confirmed': True,
+        'process_cleanup_confirmed': True,
+    }
