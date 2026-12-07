@@ -532,6 +532,161 @@ class BackupCreateTests(unittest.TestCase):
                 os.fstat(fd)
             self.assertEqual(caught_stat.exception.errno, errno.EBADF)
 
+    def test_restore_refuses_competing_nonempty_destination_without_deleting_it(self) -> None:
+        backup_create.create_backup(self.repo, self.backup_dir)
+        called = []
+
+        def fail_if_called(argv, env, timeout):
+            called.append(argv)
+            raise AssertionError('git must not run when reservation loses race')
+
+        real_find_git = backup_create.find_git_executable
+
+        def create_competing_dir():
+            self.restore_dir.mkdir()
+            (self.restore_dir / 'sentinel.txt').write_text('keep me\n', encoding='utf-8')
+            return real_find_git()
+
+        with mock.patch.object(
+            backup_create, 'find_git_executable', side_effect=create_competing_dir,
+        ):
+            with self.assertRaises(backup_create.BackupError) as caught:
+                backup_create.restore_backup(
+                    self.backup_dir, self.restore_dir, runner=fail_if_called,
+                )
+
+        self.assertEqual(caught.exception.reason, backup_create.REASON_RESTORE_DIR_EXISTS)
+        self.assertEqual(called, [])
+        self.assertEqual(
+            (self.restore_dir / 'sentinel.txt').read_text(encoding='utf-8'),
+            'keep me\n',
+        )
+
+    def test_restore_refuses_existing_dir_file_and_dangling_symlink_unchanged(self) -> None:
+        backup_create.create_backup(self.repo, self.backup_dir)
+        called = []
+
+        def fail_if_called(argv, env, timeout):
+            called.append(argv)
+            raise AssertionError('git must not run for existing restore_dir')
+
+        existing_dir = self.tmp_path / 'existing_dir'
+        existing_dir.mkdir()
+        (existing_dir / 'sentinel.txt').write_text('dir data\n', encoding='utf-8')
+        with self.assertRaises(backup_create.BackupError) as caught_dir:
+            backup_create.restore_backup(
+                self.backup_dir, existing_dir, runner=fail_if_called,
+            )
+        self.assertEqual(caught_dir.exception.reason, backup_create.REASON_RESTORE_DIR_EXISTS)
+        self.assertEqual(
+            (existing_dir / 'sentinel.txt').read_text(encoding='utf-8'),
+            'dir data\n',
+        )
+
+        existing_file = self.tmp_path / 'existing_file'
+        existing_file.write_text('file data\n', encoding='utf-8')
+        with self.assertRaises(backup_create.BackupError) as caught_file:
+            backup_create.restore_backup(
+                self.backup_dir, existing_file, runner=fail_if_called,
+            )
+        self.assertEqual(caught_file.exception.reason, backup_create.REASON_RESTORE_DIR_EXISTS)
+        self.assertEqual(existing_file.read_text(encoding='utf-8'), 'file data\n')
+
+        dangling_link = self.tmp_path / 'dangling_link'
+        dangling_target = self.tmp_path / 'missing_target'
+        dangling_link.symlink_to(dangling_target)
+        with self.assertRaises(backup_create.BackupError) as caught_link:
+            backup_create.restore_backup(
+                self.backup_dir, dangling_link, runner=fail_if_called,
+            )
+        self.assertEqual(caught_link.exception.reason, backup_create.REASON_RESTORE_DIR_EXISTS)
+        self.assertTrue(dangling_link.is_symlink())
+        self.assertEqual(os.readlink(dangling_link), os.fspath(dangling_target))
+        self.assertEqual(called, [])
+
+    def test_restore_clone_failure_preserves_reserved_dir_contents(self) -> None:
+        backup_create.create_backup(self.repo, self.backup_dir)
+
+        def failing_clone_runner(argv, env, timeout):
+            if 'clone' in argv:
+                (self.restore_dir / 'sentinel.txt').write_text(
+                    'partial clone data\n', encoding='utf-8',
+                )
+                return subprocess.CompletedProcess(
+                    args=list(argv), returncode=1, stdout=b'', stderr=b'clone failed',
+                )
+            raise AssertionError(f'unexpected git call: {argv}')
+
+        with self.assertRaises(backup_create.BackupError) as caught:
+            backup_create.restore_backup(
+                self.backup_dir, self.restore_dir, runner=failing_clone_runner,
+            )
+
+        self.assertEqual(caught.exception.reason, backup_create.REASON_GIT_FAILED)
+        self.assertEqual(stat.S_IMODE(os.stat(self.restore_dir).st_mode), 0o700)
+        self.assertEqual(
+            (self.restore_dir / 'sentinel.txt').read_text(encoding='utf-8'),
+            'partial clone data\n',
+        )
+
+    def test_restore_clone_timeout_and_oserror_preserve_partial_dir(self) -> None:
+        backup_create.create_backup(self.repo, self.backup_dir)
+
+        timeout_dir = self.tmp_path / 'restore_timeout'
+
+        def timeout_runner(argv, env, timeout):
+            (timeout_dir / 'partial.txt').write_text('timeout data\n', encoding='utf-8')
+            raise subprocess.TimeoutExpired(cmd=list(argv), timeout=timeout)
+
+        with self.assertRaises(backup_create.BackupError) as caught_timeout:
+            backup_create.restore_backup(
+                self.backup_dir, timeout_dir, runner=timeout_runner,
+            )
+        self.assertEqual(caught_timeout.exception.reason, backup_create.REASON_GIT_TIMEOUT)
+        self.assertEqual(
+            (timeout_dir / 'partial.txt').read_text(encoding='utf-8'),
+            'timeout data\n',
+        )
+
+        oserror_dir = self.tmp_path / 'restore_oserror'
+
+        def oserror_runner(argv, env, timeout):
+            (oserror_dir / 'partial.txt').write_text('oserror data\n', encoding='utf-8')
+            raise OSError('runner failure')
+
+        with self.assertRaises(backup_create.BackupError) as caught_oserror:
+            backup_create.restore_backup(
+                self.backup_dir, oserror_dir, runner=oserror_runner,
+            )
+        self.assertEqual(caught_oserror.exception.reason, backup_create.REASON_GIT_FAILED)
+        self.assertEqual(
+            (oserror_dir / 'partial.txt').read_text(encoding='utf-8'),
+            'oserror data\n',
+        )
+
+    def test_restore_apply_failure_preserves_cloned_output(self) -> None:
+        (self.repo / 'tracked.txt').write_text('modified for apply fail\n', encoding='utf-8')
+        backup_create.create_backup(self.repo, self.backup_dir)
+
+        def fail_on_apply(argv, env, timeout):
+            if 'apply' in argv:
+                return subprocess.CompletedProcess(
+                    args=list(argv), returncode=1, stdout=b'', stderr=b'apply failed',
+                )
+            return backup_create._default_git_runner(argv, env, timeout)
+
+        with self.assertRaises(backup_create.BackupError) as caught:
+            backup_create.restore_backup(
+                self.backup_dir, self.restore_dir, runner=fail_on_apply,
+            )
+
+        self.assertEqual(caught.exception.reason, backup_create.REASON_GIT_FAILED)
+        self.assertTrue((self.restore_dir / '.git').is_dir())
+        self.assertEqual(
+            (self.restore_dir / 'tracked.txt').read_text(encoding='utf-8'),
+            'initial text\n',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

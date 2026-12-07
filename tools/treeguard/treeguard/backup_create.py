@@ -766,6 +766,10 @@ def restore_backup(
     Refuses before writing anything to ``restore_dir`` if ``restore_dir``
     already exists, if ``manifest.json`` is missing or malformed, or if
     ``backup_manifest.verify_manifest`` reports any mismatch.
+
+    After validation, ``restore_dir`` is atomically reserved with owner-only
+    permissions (``0o700``). Failed restores preserve any partial output in
+    ``restore_dir`` for inspection rather than recursively deleting it.
     """
     src_dir = Path(os.fspath(backup_dir))
     if not src_dir.is_dir():
@@ -820,42 +824,46 @@ def restore_backup(
     dest_abs = os.path.abspath(os.fspath(dest_dir))
 
     try:
-        clone_res = _run_git(
+        os.makedirs(dest_abs, mode=0o700, exist_ok=False)
+        os.chmod(dest_abs, 0o700)
+    except FileExistsError as exc:
+        raise BackupError(REASON_RESTORE_DIR_EXISTS, os.fspath(dest_dir)) from exc
+    except OSError as exc:
+        raise BackupError(REASON_IO_ERROR, str(exc)) from exc
+
+    clone_res = _run_git(
+        git_exe,
+        ['clone', os.path.abspath(os.fspath(bundle_path)), dest_abs],
+        active_runner,
+    )
+    _require_git_ok(clone_res, 'clone bundle')
+
+    if diff_path.stat().st_size > 0:
+        apply_res = _run_git(
             git_exe,
-            ['clone', os.path.abspath(os.fspath(bundle_path)), dest_abs],
+            ['apply', '--binary', os.path.abspath(os.fspath(diff_path))],
             active_runner,
+            worktree=dest_abs,
         )
-        _require_git_ok(clone_res, 'clone bundle')
+        _require_git_ok(apply_res, 'apply diff')
 
-        if diff_path.stat().st_size > 0:
-            apply_res = _run_git(
-                git_exe,
-                ['apply', '--binary', os.path.abspath(os.fspath(diff_path))],
-                active_runner,
-                worktree=dest_abs,
-            )
-            _require_git_ok(apply_res, 'apply diff')
+    restored_untracked = _extract_validated_tar(archive_path, dest_dir)
 
-        restored_untracked = _extract_validated_tar(archive_path, dest_dir)
+    head_sha = _require_git_ok(
+        _run_git(
+            git_exe, ['rev-parse', '--verify', 'HEAD'], active_runner,
+            worktree=os.fspath(dest_dir),
+        ),
+        'rev-parse HEAD',
+    ).decode('utf-8', errors='replace').strip()
 
-        head_sha = _require_git_ok(
-            _run_git(
-                git_exe, ['rev-parse', '--verify', 'HEAD'], active_runner,
-                worktree=os.fspath(dest_dir),
-            ),
-            'rev-parse HEAD',
-        ).decode('utf-8', errors='replace').strip()
-
-        branch = _require_git_ok(
-            _run_git(
-                git_exe, ['symbolic-ref', '--short', 'HEAD'], active_runner,
-                worktree=os.fspath(dest_dir),
-            ),
-            'symbolic-ref HEAD',
-        ).decode('utf-8', errors='replace').strip()
-    except Exception:
-        shutil.rmtree(dest_dir, ignore_errors=True)
-        raise
+    branch = _require_git_ok(
+        _run_git(
+            git_exe, ['symbolic-ref', '--short', 'HEAD'], active_runner,
+            worktree=os.fspath(dest_dir),
+        ),
+        'symbolic-ref HEAD',
+    ).decode('utf-8', errors='replace').strip()
 
     return RestoreResult(
         restore_dir=dest_dir,
