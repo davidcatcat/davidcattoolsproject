@@ -8,11 +8,14 @@ nothing from the other TreeGuard modules.
 
 Notes:
 
-* A branch must be a name Git accepts (``git check-ref-format`` style):
-  slash-separated segments from ``[A-Za-z0-9._-]``, no ``..`` or ``@{``,
-  no trailing ``.`` or ``.lock``, and no empty or ``.`` segment; so a
-  slash is accepted while ``a..b`` and ``x y`` are refused with
-  ``branch-malformed``.
+* A branch must match the module's documented conservative grammar, a
+  strict subset of the ``git check-ref-format(1)`` rules (over-refusing
+  a rare valid name is acceptable; the module never calls Git): at most
+  255 characters; ``/``-separated segments made of letters, digits,
+  ``.``, ``_`` and ``-``; no empty segment; no segment beginning with
+  ``.`` or ``-``; no segment ending with ``.`` or ``.lock``; no ``..``
+  anywhere; so a slash is accepted while ``a..b``, ``-leading-dash``
+  and ``x y`` are refused with ``branch-malformed``.
 * The list inputs must be plain ``list`` objects (exact type); a tuple,
   a list subclass, a set or a string is refused with the fixed
   ``invalid-input`` reason without ever being iterated.
@@ -275,8 +278,11 @@ class TestShapeReasons(_PlanCaseBase):
         self.assert_refused(result, ['branch-malformed'])
 
     def test_git_invalid_branch_names_are_malformed(self):
-        # Names Git's check-ref-format rejects must be refused, so the
-        # first create step can always execute.
+        # The module never calls Git, so it accepts only the documented
+        # conservative grammar (a strict subset of what Git accepts);
+        # every name below is outside that grammar and must be refused,
+        # covering each git-check-ref-format(1) refusal class plus the
+        # grammar's extra leading-hyphen and length rules.
         for name in (
                 'a..b',        # consecutive dots
                 'a.b.',        # trailing dot
@@ -287,13 +293,15 @@ class TestShapeReasons(_PlanCaseBase):
                 'x//y',        # empty segment (double slash)
                 'x/.',         # dot segment
                 'x/..',        # dot-dot segment
-                '.x',          # a component that begins with a dot
-                'x/.y',        # a dot-begun component mid-name
+                '.x',          # a segment that begins with a dot
+                'x/.y',        # a dot-begun segment mid-name
+                '-x',          # a leading hyphen (Git rejects it)
+                'x/-y',        # a hyphen-begun segment mid-name
                 'a.lock',      # trailing .lock
-                'a.lock/b',    # lock component mid-name; the whole name
+                'a.lock/b',    # lock segment mid-name; the whole name
                                # does not end in .lock, yet is refused
-                'a/b.lock',    # lock component at the end of the name
-                'bad~x',       # character outside [A-Za-z0-9._-]
+                'a/b.lock',    # lock segment at the end of the name
+                'bad~x',       # character outside the segment alphabet
                 'bad^x',
                 'bad:x',
                 'bad?x',
@@ -303,6 +311,21 @@ class TestShapeReasons(_PlanCaseBase):
         ):
             self.assert_refused(self.plan(branch=name),
                                 ['branch-malformed'])
+
+    def test_branch_length_boundary(self):
+        # The documented grammar bounds the name at 255 characters;
+        # exactly 255 is accepted, 256 is refused.
+        at_limit = 'a' * 255
+        result = self.plan(branch=at_limit)
+        self.assertEqual(result['reasons'], [])
+        self.assertEqual(
+            [step['branch'] for step in result['steps']],
+            [at_limit] * 5)
+        self.assert_refused(self.plan(branch='a' * 256),
+                            ['branch-malformed'])
+        self.assert_refused(
+            self.plan(branch=('a' * 200 + '/') + ('a' * 56)),
+            ['branch-malformed'])
 
     def test_git_invalid_branch_with_existing_facts_in_order(self):
         result = self.plan(branch='a..b', branch_names=['a..b'])

@@ -55,14 +55,18 @@ Reason codes (fixed order, first to last)
 11. ``'path-used-by-worktree'`` -- ``path`` is already used by a worktree.
 12. ``'path-in-registry'`` -- ``path`` is already named by a registry record.
 13. ``'branch-exists'`` -- ``branch`` already exists as a branch name.
-14. ``'branch-malformed'`` -- ``branch`` is not a valid Git branch name,
-    checked component by component the way Git does: it contains ``..``
-    or ``@{``, or one of its ``/``-separated components is empty, is
-    ``.`` or ``..``, begins with ``.``, ends with ``.`` or ends with
-    ``.lock`` (so ``feature.lock/child`` is refused even though the whole
-    name does not end in ``.lock``), or contains a character outside
-    ``[A-Za-z0-9._-]`` (whitespace included). A ``/`` is allowed; Git
-    branch namespaces use it.
+14. ``'branch-malformed'`` -- ``branch`` does not match the documented
+    conservative grammar, a strict subset of the names Git accepts
+    (over-refusing a rare valid name is acceptable; the module never
+    calls Git): at most 255 characters; ``/``-separated segments where
+    every segment consists only of letters, digits, ``.``, ``_`` and
+    ``-``; no empty segment (no leading, trailing or doubled ``/``); no
+    segment begins with ``.`` or ``-``; no segment ends with ``.`` or
+    ``.lock`` (so ``feature.lock/child`` is refused even though the
+    whole name does not end in ``.lock``); no ``..`` anywhere. That
+    also covers the ``git check-ref-format(1)`` refusals of ``@{``,
+    ``~``, ``^``, ``:``, ``?``, ``*``, ``[``, backslash, whitespace and
+    control characters, because those are not in the segment alphabet.
 
 All reasons that apply are returned together, in the fixed order above, and
 no step is returned whenever any reason applies. Reason codes never contain
@@ -109,11 +113,15 @@ CREATE_STEP_ORDER = (
 # The characters of a full 40-character lower-case hexadecimal commit id.
 _HEX_DIGITS = '0123456789abcdef'
 
-# The characters Git allows inside a single ref-name component, and the
-# two character sequences Git forbids anywhere in a ref name.
+# The segment alphabet of the documented conservative branch-name
+# grammar, the two character sequences Git forbids anywhere in a ref
+# name, and the maximum length of an accepted branch name. The grammar
+# is a strict subset of what Git accepts, so over-refusing a rare
+# valid name is acceptable.
 _SEGMENT_CHARS = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
                      '0123456789._-')
 _FORBIDDEN_REF_SUBSTRINGS = ('..', '@{')
+_MAX_BRANCH_LENGTH = 255
 
 
 def _plain_string(value):
@@ -127,32 +135,44 @@ def _plain_string(value):
 
 
 def _is_malformed_branch(value):
-    """Return True when ``value`` is not a valid Git branch name.
+    """Return True when ``value`` is not an accepted branch name.
 
-    Checked component by component the way ``git check-ref-format`` does
-    for branch names: no ``..`` or ``@{`` anywhere; each ``/``-separated
-    component non-empty, not ``.`` or ``..``, not beginning with ``.``,
-    not ending with ``.`` (Git refuses a ref whose component ends in a
-    dot, e.g. ``a.b.``), not ending with ``.lock`` (so
-    ``feature.lock/child`` is refused although the whole name does not
-    end in ``.lock``), and every character inside the component from
-    [A-Za-z0-9._-] (which also rejects whitespace, ``~``, ``^``, ``:``,
-    ``?``, ``*``, ``[``, backslash and control characters). Only plain
-    ``str`` values are validated; anything else is malformed by
-    definition.
+    Only the documented conservative grammar is accepted; it is a
+    strict subset of the names Git accepts (over-refusing a rare
+    valid name is acceptable -- the module is pure and never calls
+    Git):
+
+    * at most 255 characters (``_MAX_BRANCH_LENGTH``);
+    * ``/``-separated segments, none empty (no leading, trailing or
+      doubled ``/``);
+    * every segment made only of letters, digits, ``.``, ``_`` or
+      ``-``;
+    * no segment beginning with ``.`` or ``-``;
+    * no segment ending with ``.`` or ``.lock`` (so
+      ``feature.lock/child`` is refused although the whole name does
+      not end in ``.lock``);
+    * no ``..`` or ``@{`` anywhere.
+
+    The segment alphabet also rejects the ``git check-ref-format(1)``
+    characters ``~``, ``^``, ``:``, ``?``, ``*``, ``[``, backslash,
+    whitespace and control characters. Only plain ``str`` values are
+    validated; anything else is malformed by definition.
     """
     if not _plain_string(value):
+        return True
+    if len(value) > _MAX_BRANCH_LENGTH:
         return True
     for substring in _FORBIDDEN_REF_SUBSTRINGS:
         if substring in value:
             return True
-    for component in value.split('/'):
-        if not component or component in ('.', '..'):
+    for segment in value.split('/'):
+        if not segment:
             return True
-        if (component.startswith('.') or component.endswith('.')
-                or component.endswith('.lock')):
+        if segment[0] in ('.', '-'):
             return True
-        if not set(component) <= _SEGMENT_CHARS:
+        if segment.endswith('.') or segment.endswith('.lock'):
+            return True
+        if not set(segment) <= _SEGMENT_CHARS:
             return True
     return False
 
