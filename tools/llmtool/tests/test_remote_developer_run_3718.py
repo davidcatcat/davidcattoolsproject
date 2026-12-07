@@ -88,13 +88,16 @@ class _ScriptedDirTransport:
         raise AssertionError(f'unexpected dir op: {op}')
 
 
-def _framed_process_transport(*, exit_code=0, stdout=b'ok\n', stderr=b'', events=None):
+def _framed_process_transport(*, exit_code=0, stdout=b'ok\n', stderr=b'', events=None, boot_id='boot-default'):
     calls = []
 
     def transport(argv, script, timeout):
         calls.append((tuple(argv), script, timeout))
         if events is not None:
             events.append(('process', tuple(argv)))
+        if script == rdr._HOST_BOOT_ID_SCRIPT:
+            payload = json.dumps({'ok': True, 'boot_id': boot_id}, separators=(',', ':')).encode('utf-8') + b'\n'
+            return subprocess.CompletedProcess(argv, 0, payload, b'')
         frames = (
             b'LLMTOOL_RUN_V1:STARTED\n'
             + f'O {len(stdout)}\n'.encode('ascii') + stdout
@@ -181,9 +184,13 @@ class FullRunOrderAndD6StateTests(unittest.TestCase):
 
             self.assertEqual(
                 [ev[0] if ev[0] == 'caller' else ev[1] for ev in events],
-                ['prepare', 'caller', ('ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes',
-                 '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes',
-                 '-o', 'PermitLocalCommand=no', 'runner@build-host.example', 'python3', '-'),
+                ['prepare', 'caller',
+                 ('ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes',
+                  '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes',
+                  '-o', 'PermitLocalCommand=no', 'runner@build-host.example', 'python3', '-I', '-X', 'utf8', '-'),
+                 ('ssh', '-F', '/dev/null', '-T', '-o', 'BatchMode=yes',
+                  '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes',
+                  '-o', 'PermitLocalCommand=no', 'runner@build-host.example', 'python3', '-'),
                  'caller', 'collect', 'remove'],
             )
             self.assertEqual([c[0] for c in dir_t.calls], ['prepare', 'collect', 'remove'])
@@ -394,8 +401,9 @@ class RunnerTargetAndConfigDirTests(unittest.TestCase):
                         process_transport=proc_t,
                     )
                     self.assertTrue(res['ok'], res)
-                    self.assertEqual(len(proc_t.calls), 1)
-                    ssh_argv, script, _timeout = proc_t.calls[0]
+                    self.assertEqual(len(proc_t.calls), 2)
+                    self.assertEqual(proc_t.calls[0][1], rdr._HOST_BOOT_ID_SCRIPT)
+                    ssh_argv, script, _timeout = proc_t.calls[1]
                     self.assertIn('runner@build-host.example', ssh_argv)
                     payload = _decode_runner_payload(script)
                     self.assertEqual(payload['dir'], dir_t.directory)
@@ -695,7 +703,9 @@ class ConcurrencyGuardTests(unittest.TestCase):
             d6 = Path(tmp) / 'd6'
             d6.mkdir()
 
-            def timeout_after_start(argv, _script, _timeout):
+            def timeout_after_start(argv, script, _timeout):
+                if script == rdr._HOST_BOOT_ID_SCRIPT:
+                    return subprocess.CompletedProcess(argv, 0, b'{"ok":true,"boot_id":"boot-uuid-1"}\n', b'')
                 raise subprocess.TimeoutExpired(
                     cmd=list(argv),
                     timeout=10,
@@ -794,7 +804,9 @@ class ConcurrencyGuardTests(unittest.TestCase):
             d6 = Path(tmp) / 'd6'
             d6.mkdir()
 
-            def timeout_after_start(argv, _script, _timeout):
+            def timeout_after_start(argv, script, _timeout):
+                if script == rdr._HOST_BOOT_ID_SCRIPT:
+                    return subprocess.CompletedProcess(argv, 0, b'{"ok":true,"boot_id":"boot-uuid-1"}\n', b'')
                 raise subprocess.TimeoutExpired(
                     cmd=list(argv),
                     timeout=10,
@@ -819,9 +831,9 @@ class ConcurrencyGuardTests(unittest.TestCase):
             dir_t2 = _ScriptedDirTransport()
             proc_calls = []
 
-            def rebooted_then_run(argv, _script, _timeout):
+            def rebooted_then_run(argv, script, _timeout):
                 proc_calls.append(tuple(argv))
-                if len(proc_calls) == 1:
+                if script == rdr._HOST_BOOT_ID_SCRIPT:
                     return subprocess.CompletedProcess(argv, 0, b'{"ok":true,"boot_id":"boot-uuid-2"}\n', b'')
                 frames = b'LLMTOOL_RUN_V1:STARTED\nB boot-uuid-2\nO 2\nokE 0\nX 0\n'
                 return subprocess.CompletedProcess(argv, 0, frames, b'')
@@ -840,7 +852,7 @@ class ConcurrencyGuardTests(unittest.TestCase):
             self.assertTrue(res2['ok'], res2)
             self.assertTrue(res2['process_cleanup_confirmed'])
             self.assertEqual([c[0] for c in dir_t2.calls], ['prepare', 'collect', 'remove'])
-            self.assertEqual(len(proc_calls), 2)
+            self.assertEqual(len(proc_calls), 3)
             self.assertFalse(hold_path.exists())
 
     def test_confirmed_termination_and_confirmed_non_launch_end_hold(self):
@@ -858,7 +870,9 @@ class ConcurrencyGuardTests(unittest.TestCase):
                     d6 = Path(tmp) / 'd6'
                     d6.mkdir()
 
-                    def proc_t1(argv, _script, _timeout, payload=frames):
+                    def proc_t1(argv, script, _timeout, payload=frames):
+                        if script == rdr._HOST_BOOT_ID_SCRIPT:
+                            return subprocess.CompletedProcess(argv, 0, b'{"ok":true,"boot_id":"boot-1"}\n', b'')
                         return subprocess.CompletedProcess(argv, 0, payload, b'')
 
                     res1 = rdr.run_remote_developer(
@@ -900,7 +914,9 @@ class ConcurrencyGuardTests(unittest.TestCase):
             d6 = Path(tmp) / 'd6'
             d6.mkdir()
 
-            def timeout_after_start(argv, _script, _timeout):
+            def timeout_after_start(argv, script, _timeout):
+                if script == rdr._HOST_BOOT_ID_SCRIPT:
+                    return subprocess.CompletedProcess(argv, 0, b'{"ok":true,"boot_id":"boot-uuid-1"}\n', b'')
                 raise subprocess.TimeoutExpired(
                     cmd=list(argv),
                     timeout=10,
@@ -951,7 +967,9 @@ class ConcurrencyGuardTests(unittest.TestCase):
             d6 = Path(tmp) / 'd6'
             d6.mkdir()
 
-            def timeout_after_start(argv, _script, _timeout):
+            def timeout_after_start(argv, script, _timeout):
+                if script == rdr._HOST_BOOT_ID_SCRIPT:
+                    return subprocess.CompletedProcess(argv, 0, b'{"ok":true,"boot_id":"boot-uuid-1"}\n', b'')
                 raise subprocess.TimeoutExpired(
                     cmd=list(argv),
                     timeout=10,
@@ -1003,6 +1021,144 @@ class ConcurrencyGuardTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f'{proc.stdout} {proc.stderr}')
             self.assertTrue(hold_path.exists())
+
+    def test_controller_exit_during_cli_run_persists_boot_id_and_recovers_on_reboot(self):
+        host = 'crash-during-ssh.example'
+        hold_path = rdr._host_hold_path(host.casefold())
+        hold_path.unlink(missing_ok=True)
+        self.addCleanup(lambda: hold_path.unlink(missing_ok=True))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+
+            child_script = (
+                "import json, os, pathlib, subprocess\n"
+                "from llmtool import remote_developer_run as rdr\n"
+                f"d6 = pathlib.Path({str(d6)!r})\n"
+                "def dir_t(argv, script, timeout):\n"
+                "    op = argv[argv.index('python3') + 5]\n"
+                "    if op == 'prepare':\n"
+                "        payload = {'ok': True, 'directory': argv[argv.index('python3') + 8], 'commit': "
+                f"{SHA!r}"
+                "}\n"
+                "    elif op == 'collect':\n"
+                "        payload = {'ok': True, 'entries': []}\n"
+                "    else:\n"
+                "        payload = {'ok': True, 'state': 'REMOVED'}\n"
+                "    return subprocess.CompletedProcess(argv, 0, json.dumps(payload).encode('utf-8'), b'')\n"
+                "def proc_t(argv, script, timeout):\n"
+                "    if script == rdr._HOST_BOOT_ID_SCRIPT:\n"
+                "        return subprocess.CompletedProcess(argv, 0, b'{\"ok\":true,\"boot_id\":\"boot-crash-1\"}\\n', b'')\n"
+                "    os._exit(1)\n"
+                f"rdr.run_remote_developer(host_entry={_host_entry(host=host)!r}, d6_root=d6, "
+                f"head_sha={SHA!r}, ref={REF!r}, write_paths=(), account_name='acct-alpha', "
+                "run_fn=lambda runner, _m: runner(['/usr/local/bin/claude', '-p', 'hi'], str(d6), {}, 10), "
+                "dir_transport=dir_t, process_transport=proc_t)\n"
+            )
+            env = dict(os.environ)
+            tools_dir = str(Path(__file__).resolve().parents[1])
+            env['PYTHONPATH'] = tools_dir + (os.pathsep + env['PYTHONPATH'] if 'PYTHONPATH' in env else '')
+            proc = subprocess.run(
+                [sys.executable, '-c', child_script],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, f'{proc.stdout} {proc.stderr}')
+            self.assertTrue(hold_path.exists())
+            self.assertEqual(json.loads(hold_path.read_text(encoding='utf-8'))['boot_id'], 'boot-crash-1')
+
+            dir_t_same = _ScriptedDirTransport()
+            res_same = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda _r, _m: AssertionError('must not launch CLI while held'),
+                dir_transport=dir_t_same,
+                process_transport=lambda argv, _s, _t: subprocess.CompletedProcess(
+                    argv, 0, b'{"ok":true,"boot_id":"boot-crash-1"}\n', b''
+                ),
+            )
+            self.assertFalse(res_same['ok'])
+            self.assertEqual(res_same['code'], rdr.REMOTE_HOST_HELD)
+            self.assertEqual(dir_t_same.calls, [])
+            self.assertTrue(hold_path.exists())
+
+            dir_t_reboot = _ScriptedDirTransport()
+            res_reboot = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda runner, _m: runner(['/usr/local/bin/claude', '-p', 'ok'], str(d6), {}, 10),
+                dir_transport=dir_t_reboot,
+                process_transport=_framed_process_transport(boot_id='boot-crash-2'),
+            )
+            self.assertTrue(res_reboot['ok'], res_reboot)
+            self.assertTrue(res_reboot['process_cleanup_confirmed'])
+            self.assertEqual([c[0] for c in dir_t_reboot.calls], ['prepare', 'collect', 'remove'])
+            self.assertFalse(hold_path.exists())
+
+    def test_prelaunch_boot_id_failure_refuses_without_cli_launch_or_hold(self):
+        host = 'prelaunch-boot-fail.example'
+        hold_path = rdr._host_hold_path(host.casefold())
+        hold_path.unlink(missing_ok=True)
+        self.addCleanup(lambda: hold_path.unlink(missing_ok=True))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            dir_t = _ScriptedDirTransport()
+            cli_calls = []
+
+            def proc_fail_boot(argv, script, _timeout):
+                if script == rdr._HOST_BOOT_ID_SCRIPT:
+                    return subprocess.CompletedProcess(
+                        argv, 0, b'{"ok":false,"code":"BOOT_ID_UNAVAILABLE"}\n', b''
+                    )
+                cli_calls.append(tuple(argv))
+                raise AssertionError('CLI must not launch without a pre-recorded boot_id')
+
+            res = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda runner, _m: runner(['/usr/local/bin/claude', '-p', 'hi'], str(d6), {}, 10),
+                dir_transport=dir_t,
+                process_transport=proc_fail_boot,
+            )
+            self.assertFalse(res['ok'])
+            self.assertEqual(res['code'], rrp.REMOTE_CONNECTION_FAILED)
+            self.assertTrue(res['process_cleanup_confirmed'])
+            self.assertTrue(res['removal_confirmed'])
+            self.assertEqual(cli_calls, [])
+            self.assertEqual([c[0] for c in dir_t.calls], ['prepare', 'remove'])
+            self.assertFalse(hold_path.exists())
+
+            res_next = rdr.run_remote_developer(
+                host_entry=_host_entry(host=host),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=(),
+                account_name='acct-alpha',
+                run_fn=lambda runner, _m: runner(['/usr/local/bin/claude', '-p', 'ok'], str(d6), {}, 10),
+                dir_transport=_ScriptedDirTransport(),
+                process_transport=_framed_process_transport(boot_id='boot-ok-next'),
+            )
+            self.assertTrue(res_next['ok'], res_next)
 
 
 class CleanupAndScreenRefusalTests(unittest.TestCase):
@@ -1188,7 +1344,9 @@ class CleanupAndScreenRefusalTests(unittest.TestCase):
             }])
             proc_calls = []
 
-            def timeout_once_then_confirm(argv, _script, _timeout):
+            def timeout_once_then_confirm(argv, script, _timeout):
+                if script == rdr._HOST_BOOT_ID_SCRIPT:
+                    return subprocess.CompletedProcess(argv, 0, b'{"ok":true,"boot_id":"boot-sticky"}\n', b'')
                 proc_calls.append(tuple(argv))
                 if len(proc_calls) == 1:
                     raise subprocess.TimeoutExpired(
@@ -1295,7 +1453,9 @@ class CleanupAndScreenRefusalTests(unittest.TestCase):
                 remove_fail=json.dumps({'ok': False, 'code': 'REMOVE_FAILED'}).encode('utf-8')
             )
 
-            def timeout_after_start(argv, _script, _timeout):
+            def timeout_after_start(argv, script, _timeout):
+                if script == rdr._HOST_BOOT_ID_SCRIPT:
+                    return subprocess.CompletedProcess(argv, 0, b'{"ok":true,"boot_id":"boot-both"}\n', b'')
                 raise subprocess.TimeoutExpired(
                     cmd=list(argv),
                     timeout=10,

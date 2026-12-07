@@ -286,7 +286,7 @@ def _read_host_boot_id(
     host: str,
     user: str,
     port: int | None,
-    timeout: int,
+    timeout: int | float,
     process_transport: Callable[..., Any] | None,
 ) -> str | None:
     ssh_argv: list[str] = [
@@ -571,13 +571,27 @@ def run_remote_developer(
             )
 
             transport_calls = 0
+            pre_boot_id: str | None = None
 
             def tracked_process_transport(
                 ssh_argv: Sequence[str],
                 script: str,
                 call_timeout: int | float,
             ) -> Any:
-                nonlocal hold_persisted, transport_calls
+                nonlocal hold_persisted, pre_boot_id, transport_calls
+                if pre_boot_id is None:
+                    pre_boot_id = _read_host_boot_id(
+                        host=entry['host'],
+                        user=entry['user'],
+                        port=effective_port,
+                        timeout=min(timeout, call_timeout),
+                        process_transport=base_process_transport,
+                    )
+                    if pre_boot_id is None:
+                        raise RouteError(
+                            remote_run_process.REMOTE_CONNECTION_FAILED,
+                            facts={'result_known': False, 'cli_started': False},
+                        )
                 _persist_host_hold(
                     host_key,
                     {
@@ -585,7 +599,7 @@ def run_remote_developer(
                         'user': entry['user'],
                         'remote_dir': remote_dir,
                         'base': effective_base,
-                        'boot_id': None,
+                        'boot_id': pre_boot_id,
                     },
                 )
                 hold_persisted = True
@@ -621,7 +635,10 @@ def run_remote_developer(
                         recorded_boot_id = raw_runner.last_boot_id
                     if transport_calls > calls_before and raw_runner.last_cleanup_status != 'CONFIRMED':
                         cleanup_uncertain = True
-                    runner.last_cleanup_status = 'UNKNOWN' if cleanup_uncertain else raw_runner.last_cleanup_status
+                    runner.last_cleanup_status = (
+                        'UNKNOWN' if cleanup_uncertain
+                        else ('CONFIRMED' if transport_calls == calls_before else raw_runner.last_cleanup_status)
+                    )
                     raise
                 if raw_runner.last_boot_id is not None and recorded_boot_id is None:
                     recorded_boot_id = raw_runner.last_boot_id
@@ -702,7 +719,8 @@ def run_remote_developer(
                         removal_confirmed = False
             if hold_persisted:
                 if cleanup_uncertain:
-                    if recorded_boot_id is not None:
+                    effective_boot_id = recorded_boot_id if recorded_boot_id is not None else pre_boot_id
+                    if effective_boot_id is not None:
                         try:
                             _persist_host_hold(
                                 host_key,
@@ -711,7 +729,7 @@ def run_remote_developer(
                                     'user': entry['user'],
                                     'remote_dir': remote_dir,
                                     'base': effective_base,
-                                    'boot_id': recorded_boot_id,
+                                    'boot_id': effective_boot_id,
                                 },
                             )
                         except OSError:
