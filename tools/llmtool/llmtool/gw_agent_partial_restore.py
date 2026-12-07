@@ -43,7 +43,7 @@ _REDACT_PATTERNS = (
 )
 _PATH_COMPONENT = r'[^\x00-\x1f\x7f\s/"\'`()\[\]{}<>,;:!?\\]+'
 _EXTERNAL_PATH = re.compile(
-    rf'(?:^|(?<=[\s"\'`(=,;:\[{<+-])|(?<=file://))/(?!/){_PATH_COMPONENT}(?:/{_PATH_COMPONENT})*/?'
+    rf'(?:^|(?<=[\s"\'`(=,;:\[{{<+-])|(?<=file://))/(?!/){_PATH_COMPONENT}(?:/{_PATH_COMPONENT})*/?'
 )
 
 
