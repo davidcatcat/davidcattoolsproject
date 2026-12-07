@@ -43,7 +43,7 @@ def _host_entry(**overrides):
 
 def _dir_words(argv):
     idx = argv.index('python3')
-    return argv[idx + 4:]
+    return argv[idx + 5:]
 
 
 class _ScriptedDirTransport:

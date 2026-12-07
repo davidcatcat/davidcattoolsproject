@@ -867,11 +867,14 @@ class RemoteRunProcessTests(unittest.TestCase):
         for forbidden in ('sudo', 'su ', 'root'):
             self.assertNotIn(forbidden, rrp._REMOTE_SCRIPT_TEMPLATE.lower())
 
+        importers = []
         for py_file in sorted(pkg_dir.rglob('*.py')):
             if py_file.name == 'remote_run_process.py':
                 continue
             text = py_file.read_text(encoding='utf-8')
-            self.assertNotIn('remote_run_process', text, f'unexpected import in {py_file}')
+            if 'remote_run_process' in text:
+                importers.append(py_file.relative_to(pkg_dir).as_posix())
+        self.assertEqual(importers, ['remote_developer_run.py'])
 
     def test_refuses_wrapped_boundary_probe_and_unrelated_executable_with_zero_transport_calls(self):
         transport_calls = 0
