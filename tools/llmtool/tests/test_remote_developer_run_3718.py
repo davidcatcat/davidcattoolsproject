@@ -845,8 +845,8 @@ class ConcurrencyGuardTests(unittest.TestCase):
 
     def test_confirmed_termination_and_confirmed_non_launch_end_hold(self):
         for case_name, frames, expected_code in (
-            ('confirmed_termination', b'LLMTOOL_RUN_V1:STARTED\nB boot-1\nT 1\n', rdr.REMOTE_RUN_TIMEOUT),
-            ('confirmed_non_launch', b'LLMTOOL_RUN_V1:STARTED\nB boot-1\nR HOST_UNSUPPORTED\n', rrp.REMOTE_HOST_UNSUPPORTED),
+            ('confirmed-termination', b'LLMTOOL_RUN_V1:STARTED\nB boot-1\nT 1\n', rdr.REMOTE_RUN_TIMEOUT),
+            ('confirmed-non-launch', b'LLMTOOL_RUN_V1:STARTED\nB boot-1\nR HOST_UNSUPPORTED\n', rrp.REMOTE_HOST_UNSUPPORTED),
         ):
             with self.subTest(case=case_name):
                 host = f'{case_name}.example'
