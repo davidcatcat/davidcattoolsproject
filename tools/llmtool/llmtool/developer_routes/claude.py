@@ -365,6 +365,8 @@ class _HostReachProbe:
 
     An exception from SSH itself (timeout, OS error) or SSH's own exit 255
     with no answer on the first call means the host could not be reached.
+    With no injected transport the public SSH call of the setting module runs,
+    so the route never reaches a remote run module other than the merged one.
     """
 
     def __init__(self, transport):
@@ -374,8 +376,8 @@ class _HostReachProbe:
     def __call__(self, argv, script, timeout):
         first = self.first is None
         if self.transport is None:
-            from .. import remote_run_dir
-            execute = remote_run_dir._ssh_transport
+            from .. import remote_route_setting
+            execute = remote_route_setting.ssh_transport
         else:
             execute = self.transport
         try:

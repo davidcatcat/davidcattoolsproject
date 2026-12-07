@@ -8,6 +8,7 @@ included).
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import importlib
@@ -59,8 +60,9 @@ def _live_module(name):
 
 
 def _clear_setting_caches():
+    # The setting module reads its file on every call; only the shared
+    # config cache is cleared so no other module's state leaks in.
     llmtool_config._YAML_CACHE.clear()
-    _live_module('remote_route_setting').llmtool_config._YAML_CACHE.clear()
 
 
 def _host_entry(**overrides):
@@ -300,6 +302,40 @@ class SettingTests(unittest.TestCase):
         with self.assertRaises(rrs.RemoteRouteSettingError):
             rrs.load_claude_route_setting(self.home)
 
+    def test_more_host_entry_shapes_refuse(self):
+        cases = (
+            _remote_setting(host=_host_entry(base='relative/base')),
+            _remote_setting(host=_host_entry(host='-bad.example')),
+            _remote_setting(host=_host_entry(executable='/opt/../claude')),
+            _remote_setting(host=_host_entry(config_dirs={})),
+            _remote_setting(host=_host_entry(config_dirs={'acct-alpha': 'relative'})),
+        )
+        for value in cases:
+            with self.subTest(value=value):
+                self.path.write_text(json.dumps(value), encoding='utf-8')
+                with self.assertRaises(rrs.RemoteRouteSettingError):
+                    rrs.load_claude_route_setting(self.home)
+
+    def test_yaml_aliases_and_duplicate_keys_refuse(self):
+        for text in ('a: &x 1\nb: *x\n', 'runs_on: mac\nruns_on: mac\n'):
+            with self.subTest(text=text):
+                self.path.write_text(text, encoding='utf-8')
+                with self.assertRaises(rrs.RemoteRouteSettingError):
+                    rrs.load_claude_route_setting(self.home)
+
+    def test_ssh_transport_passes_only_fixed_environment_and_drops_stderr(self):
+        env = {'PATH': '/usr/bin', 'HOME': str(self.home), 'OTHER_NAME': 'x'}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(rrs.subprocess, 'run',
+                                  return_value=subprocess.CompletedProcess([], 0, b'', None)) as run:
+            rrs.ssh_transport(('ssh', 'runner@' + HOST), 'print(1)', 7)
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], ['ssh', 'runner@' + HOST])
+        self.assertEqual(kwargs['input'], b'print(1)')
+        self.assertEqual(kwargs['timeout'], 7)
+        self.assertIs(kwargs['stderr'], subprocess.DEVNULL)
+        self.assertEqual(kwargs['env'], {'PATH': '/usr/bin', 'HOME': str(self.home)})
+
 
 class LocalRouteUnchangedTests(_RouteFixture):
     def test_no_setting_runs_locally_with_the_boundary_prefix(self):
@@ -455,6 +491,32 @@ class RemoteRefusalTests(_RouteFixture):
                 exc = self.assert_refused_before_provider('REMOTE_HOST_UNAVAILABLE',
                                                           dir_transport=transport)
                 self.assertIs(exc.facts['provider_called'], False)
+
+    def test_default_ssh_call_is_the_setting_modules_public_one(self):
+        self.write_setting(_remote_setting())
+        calls = []
+
+        def ssh_unreachable(argv, script, timeout):
+            calls.append(tuple(argv))
+            raise OSError('connect failed')
+
+        proc_calls = []
+
+        def proc_t(argv, script, timeout):
+            proc_calls.append(script)
+            raise AssertionError('the CLI must not be launched')
+
+        route = self.route(None, proc_t)
+        with mock.patch.object(_live_module('remote_route_setting'), 'ssh_transport',
+                               side_effect=ssh_unreachable):
+            with self.assertRaises(RouteError) as caught:
+                self.run_claude(route)
+        self.assertEqual(caught.exception.code, 'REMOTE_HOST_UNAVAILABLE')
+        self.assertGreaterEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], 'ssh')
+        self.assertIn('runner@' + HOST, calls[0])
+        self.assertEqual(proc_calls, [])
+        self.assertEqual((self.root / 'target.py').read_bytes(), b'value = 1\n')
 
     def test_busy_host_refuses_with_its_own_code(self):
         self.write_setting(_remote_setting())
@@ -617,9 +679,9 @@ class DoctorLineTests(unittest.TestCase):
     def test_doctor_output_shows_the_line_only_with_the_remote_setting(self):
         fake = self.transport()
         # The SSH transport of the setting module the doctor's lazy import uses.
-        live_dir = _live_module('remote_route_setting').remote_run_dir
+        live_setting = _live_module('remote_route_setting')
         with mock.patch.dict(os.environ, {'LLMTOOL_HOME': str(self.state)}, clear=True), \
-                mock.patch.object(live_dir, '_ssh_transport', side_effect=fake):
+                mock.patch.object(live_setting, 'ssh_transport', side_effect=fake):
             text, _degraded, _overall = doctor.doctor_output()
             self.assertNotIn('claude_route=', text)
             self.write_setting(_remote_setting())
@@ -671,6 +733,62 @@ class DoctorLineTests(unittest.TestCase):
         line = doctor.remote_claude_line(transport=local_python)
         self.assertEqual(line, 'claude_route=aws-ec2 remote_cli=present version=2.3.4 signed_in=no')
         self.assertEqual(len(self.calls), 1)
+
+
+_PACKAGE_DIR = Path(__file__).resolve().parents[1] / 'llmtool'
+_R4_SOURCES = ('developer_routes/claude.py', 'remote_route_setting.py', 'doctor.py',
+               'developer_routes/base.py')
+
+
+def _imported_llmtool_names(tree):
+    """Names bound by relative imports of llmtool modules (``from .. import x``)."""
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level > 0:
+            names.update(alias.asname or alias.name for alias in node.names)
+    return names
+
+
+class R3BoundaryTests(unittest.TestCase):
+    """The R-4 modules reach the host only through the merged remote run."""
+
+    def test_r4_modules_never_name_the_inner_remote_run_modules(self):
+        for rel in _R4_SOURCES:
+            text = (_PACKAGE_DIR / rel).read_text(encoding='utf-8')
+            for inner in ('remote_run_dir', 'remote_run_process', 'remote_run_result'):
+                with self.subTest(module=rel, inner=inner):
+                    self.assertNotIn(inner, text)
+
+    def test_claude_route_and_setting_use_no_private_name_of_another_module(self):
+        for rel in ('developer_routes/claude.py', 'remote_route_setting.py'):
+            tree = ast.parse((_PACKAGE_DIR / rel).read_text(encoding='utf-8'))
+            imported = _imported_llmtool_names(tree)
+            private = sorted(
+                node.value.id + '.' + node.attr for node in ast.walk(tree)
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and
+                node.value.id in imported and node.attr.startswith('_'))
+            private_imports = sorted(
+                alias.name for node in ast.walk(tree)
+                if isinstance(node, ast.ImportFrom) and node.level > 0
+                for alias in node.names if alias.name.startswith('_'))
+            with self.subTest(module=rel):
+                self.assertEqual(private, [])
+                self.assertEqual(private_imports, [])
+
+
+class ModuleShapeTests(unittest.TestCase):
+    def test_no_helper_takes_the_name_of_a_testcase_method(self):
+        reserved = {name for name in dir(unittest.TestCase)
+                    if not name.startswith(('test', '__'))}
+        allowed = {'setUp', 'tearDown', 'setUpClass', 'tearDownClass'}
+        module = sys.modules[__name__]
+        for name in dir(module):
+            value = getattr(module, name)
+            if not (isinstance(value, type) and issubclass(value, unittest.TestCase)):
+                continue
+            for attr in vars(value):
+                with self.subTest(cls=name, attr=attr):
+                    self.assertFalse(attr in reserved and attr not in allowed)
 
 
 if __name__ == '__main__':

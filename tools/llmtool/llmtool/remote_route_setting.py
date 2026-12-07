@@ -26,6 +26,12 @@ or to the host: the PM chooses by editing the setting.
 whether the CLI is present on the host, its version, and whether the CLI
 itself reports being signed in. Any failure gives a fixed code; host output is
 never returned.
+
+This module uses only public names of other llmtool modules. The host entry
+is checked here in the same shape the merged remote run accepts; the merged
+run still validates it again itself before any host call. ``ssh_transport``
+is the one SSH call used by the doctor check and, through the Claude route,
+as the default run-directory transport of the merged remote run.
 """
 
 from __future__ import annotations
@@ -34,13 +40,13 @@ import base64
 from dataclasses import dataclass
 import json
 import os
+from pathlib import Path
 import re
+import stat
 import subprocess
 from typing import Any, Callable, Mapping
 
 from . import config as llmtool_config
-from . import remote_developer_run
-from . import remote_run_dir
 
 SETTING_FILE_NAME = 'claude-route.yaml'
 RUNS_ON_MAC = 'mac'
@@ -56,6 +62,16 @@ _CHECK_ANSWER_LIMIT = 4096
 _ACCOUNT_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 _VERSION_RE = re.compile(r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}\Z')
 _REMOTE_KEYS = frozenset(('runs_on', 'account', 'host'))
+_SETTING_LIMIT = 64 * 1024
+# The host entry shape the merged remote run accepts (#3718 R-3).
+_REQUIRED_HOST_KEYS = frozenset(('host', 'user', 'repo_path', 'executable', 'config_dirs'))
+_ALLOWED_HOST_KEYS = _REQUIRED_HOST_KEYS | frozenset(('port', 'base'))
+_HOST_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,251}[A-Za-z0-9]?\Z')
+_USER_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_-]{0,31}\Z')
+_HOST_PATH_RE = re.compile(r'/[A-Za-z0-9._/-]{1,1023}\Z')
+_DIRECTORY_PATH_LIMIT = 513
+# Only these variables reach the local ssh process.
+_SSH_ENV_KEEP = ('PATH', 'HOME', 'USER', 'LOGNAME', 'SSH_AUTH_SOCK')
 
 _CLI_CHECK_SCRIPT = r'''import base64, json, os, re, subprocess, sys
 
@@ -134,6 +150,90 @@ def setting_path(home=None):
     return llmtool_config.user_config_path(home).parent / SETTING_FILE_NAME
 
 
+def ssh_transport(argv, script, timeout):
+    """Run one SSH call with ``script`` on standard input; ``timeout`` is the caller's.
+
+    Only a fixed set of environment variables reaches ssh; stderr is never
+    read, so no host text is kept from it.
+    """
+    env = {key: os.environ[key] for key in _SSH_ENV_KEEP if key in os.environ}
+    return subprocess.run(list(argv), input=script.encode('utf-8'), stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=timeout, check=False, env=env)
+
+
+def _host_path_ok(value: Any, limit: int | None = None) -> bool:
+    if (type(value) is not str or _HOST_PATH_RE.fullmatch(value) is None or
+            value.endswith('/') or (limit is not None and len(value) > limit)):
+        return False
+    return all(part not in ('', '.', '..') for part in value.split('/')[1:])
+
+
+def _host_entry_ok(host: Any) -> bool:
+    """True when ``host`` has the host entry shape the merged remote run accepts."""
+    if type(host) is not dict:
+        return False
+    keys = set(host)
+    if not _REQUIRED_HOST_KEYS.issubset(keys) or not keys.issubset(_ALLOWED_HOST_KEYS):
+        return False
+    name, user = host['host'], host['user']
+    if (type(name) is not str or _HOST_RE.fullmatch(name) is None or '..' in name or
+            name.startswith(('-', '.')) or name.endswith('.')):
+        return False
+    if type(user) is not str or _USER_RE.fullmatch(user) is None or user.lower() == 'root':
+        return False
+    if (not _host_path_ok(host['repo_path'], _DIRECTORY_PATH_LIMIT) or
+            not _host_path_ok(host['executable'])):
+        return False
+    if 'port' in host and host['port'] is not None:
+        return False
+    if 'base' in host and not _host_path_ok(host['base'], _DIRECTORY_PATH_LIMIT):
+        return False
+    config_dirs = host['config_dirs']
+    if type(config_dirs) is not dict or not config_dirs:
+        return False
+    return all(type(name) is str and name and
+               not any(ord(ch) < 0x20 or 0x7f <= ord(ch) <= 0x9f for ch in name) and
+               _host_path_ok(path)
+               for name, path in config_dirs.items())
+
+
+def _read_setting_file(path: Path) -> Any:
+    """Read the setting as strict YAML: a regular file of at most 64 KiB, no
+    aliases, unique string keys. Any problem raises the fixed refusal."""
+    yaml = llmtool_config.yaml_module()
+
+    class _StrictLoader(yaml.SafeLoader):
+        def compose_node(self, parent, index):
+            if self.check_event(yaml.AliasEvent):
+                raise RemoteRouteSettingError()
+            return super().compose_node(parent, index)
+
+        def construct_mapping(self, node, deep=False):
+            result = {}
+            for key_node, value_node in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                if not isinstance(key, str) or key in result:
+                    raise RemoteRouteSettingError()
+                result[key] = self.construct_object(value_node, deep=deep)
+            return result
+
+    try:
+        with path.open('rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise RemoteRouteSettingError()
+            raw = stream.read(_SETTING_LIMIT + 1)
+    except OSError:
+        raise RemoteRouteSettingError() from None
+    if len(raw) > _SETTING_LIMIT:
+        raise RemoteRouteSettingError()
+    try:
+        return yaml.load(raw.decode('utf-8'), Loader=_StrictLoader)
+    except RemoteRouteSettingError:
+        raise
+    except Exception:
+        raise RemoteRouteSettingError() from None
+
+
 def _validated(value: Any) -> RemoteClaudeSetting | None:
     if type(value) is not dict:
         raise RemoteRouteSettingError()
@@ -146,11 +246,7 @@ def _validated(value: Any) -> RemoteClaudeSetting | None:
     if type(account) is not str or _ACCOUNT_RE.fullmatch(account) is None:
         raise RemoteRouteSettingError()
     host = value['host']
-    try:
-        entry = remote_developer_run._validate_host_entry(host)
-    except Exception:
-        raise RemoteRouteSettingError() from None
-    if account not in entry['config_dirs']:
+    if not _host_entry_ok(host) or account not in host['config_dirs']:
         raise RemoteRouteSettingError()
     host_copy = json.loads(json.dumps(host))
     return RemoteClaudeSetting(runs_on=RUNS_ON_AWS_EC2, host_entry=host_copy, account=account)
@@ -163,11 +259,10 @@ def load_claude_route_setting(home=None) -> RemoteClaudeSetting | None:
     malformed, before any provider call; there is no fallback to the Mac.
     """
     try:
-        path = setting_path(home)
+        path = Path(setting_path(home))
         if not os.path.lexists(path):
             return None
-        value = llmtool_config._read_yaml(path, 'claude route setting')
-        return _validated(value)
+        return _validated(_read_setting_file(path))
     except RemoteRouteSettingError:
         raise
     except Exception:
@@ -222,11 +317,13 @@ def check_remote_cli(setting: RemoteClaudeSetting, *,
     Failure: ``{'ok': False, 'code': <fixed code>}``; no host output is kept.
     """
     try:
-        entry = remote_developer_run._validate_host_entry(setting.host_entry)
+        entry = setting.host_entry
+        if not _host_entry_ok(entry):
+            raise RemoteRouteSettingError()
         config_dir = entry['config_dirs'][setting.account]
     except Exception:
         return {'ok': False, 'code': REMOTE_ROUTE_SETTING_INVALID}
-    execute = transport if transport is not None else remote_run_dir._ssh_transport
+    execute = transport if transport is not None else ssh_transport
     try:
         result = execute(_check_argv(entry['user'], entry['host']),
                          _check_script(entry['executable'], config_dir), timeout)
