@@ -401,7 +401,10 @@ class RemoteRunProcessTests(unittest.TestCase):
                 user='runner',
                 remote_executable=str(standin),
                 remote_dir=str(remote_dir),
-                transport=_local_script_transport(env_override={'PATH': '/usr/bin'}, observed_calls=calls),
+                transport=_local_script_transport(
+                    env_override={'PATH': '/usr/bin', 'LC_CTYPE': 'C.UTF-8'},
+                    observed_calls=calls,
+                ),
             )
             mac_env = {
                 'LANG': 'en_US.UTF-8',
@@ -409,7 +412,7 @@ class RemoteRunProcessTests(unittest.TestCase):
             }
             code, out, _err = runner(['/local/claude'], '/local/d6', mac_env, 10)
             self.assertEqual(code, 0)
-            self.assertEqual(json.loads(out.decode('utf-8')), {'PATH': '/usr/bin'})
+            self.assertEqual(json.loads(out.decode('utf-8')), {'PATH': '/usr/bin', 'LC_CTYPE': 'C.UTF-8'})
             ssh_argv, script, _timeout = calls[0]
             self.assertEqual(
                 ssh_argv,
