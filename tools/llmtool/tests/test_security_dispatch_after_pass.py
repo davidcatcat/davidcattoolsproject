@@ -296,9 +296,16 @@ class SecurityDispatchAfterPassTests(unittest.TestCase):
         self.assertGreaterEqual(word_spy.call_count, 1)
 
         # If the classifier returns UNKNOWN for the newest claim, it is not treated as PASS.
+        orig_classify_stored = review_classify.classify_stored_verdict
+
+        def _unknown_for_v91(item):
+            if type(item) is dict and item.get('version') == 91:
+                return review_classify.UNKNOWN
+            return orig_classify_stored(item)
+
         with patch.object(
             review_classify, 'classify_stored_verdict',
-            return_value=review_classify.UNKNOWN,
+            side_effect=_unknown_for_v91,
         ):
             res = self._dispatch_security(version=92, verdict='PASS')
         self.assertEqual(res['state'], 'COMPLETED')
