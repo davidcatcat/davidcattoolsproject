@@ -46,18 +46,41 @@ def _env():
     return env
 
 
-def _git(*args):
+def _git(*args, data=None):
+    feed = {'input': data} if data is not None else {'stdin': subprocess.DEVNULL}
     return subprocess.run(['git', *(str(arg) for arg in args)], env=_env(), check=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, **feed
                           ).stdout.decode('utf-8').strip()
 
 
+# How the host program is started: isolated, UTF-8 mode, program on stdin.
+FLAGS = ['-I', '-X', 'utf8', '-']
+
+
 def _words(argv):
-    """The words after `python3 -I -`, i.e. the host program's argv."""
+    """The words after `python3 -I -X utf8 -`, i.e. the host program's argv."""
     index = argv.index('python3')
-    if argv[index + 1:index + 3] != ['-I', '-']:
+    if argv[index + 1:index + 1 + len(FLAGS)] != FLAGS:
         raise AssertionError(argv)
-    return argv[index + 3:]
+    return argv[index + 1 + len(FLAGS):]
+
+
+def _state(top):
+    """Every entry under top: relative path -> kind, mode and content."""
+    found = {}
+    for root, dirs, files in os.walk(top):
+        for name in dirs + files:
+            full = os.path.join(root, name)
+            info = os.lstat(full)
+            if stat.S_ISDIR(info.st_mode):
+                value = ('directory', stat.S_IMODE(info.st_mode))
+            elif stat.S_ISLNK(info.st_mode):
+                value = ('symlink', os.readlink(full))
+            else:
+                with open(full, 'rb') as handle:
+                    value = ('file', stat.S_IMODE(info.st_mode), handle.read())
+            found[os.path.relpath(full, top).replace(os.sep, '/')] = value
+    return found
 
 
 class LocalHost:
@@ -68,7 +91,7 @@ class LocalHost:
 
     def __call__(self, argv, script, timeout):
         self.calls.append((list(argv), timeout))
-        return subprocess.run([sys.executable, '-I', '-', *_words(argv)],
+        return subprocess.run([sys.executable, *FLAGS, *_words(argv)],
                               input=script.encode('utf-8'), stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=timeout, check=False,
                               env=_env())
@@ -203,9 +226,77 @@ class HostProgramTests(unittest.TestCase):
         self.assertFalse(os.lstat(directory / 'a.txt').st_mode & 0o100)
         self.assertEqual(self.host.ops(), ['prepare'])
 
+    def _odd_commit(self, path, branch):
+        """A commit on ``branch`` in origin holding a.txt and ``path`` (bytes).
+
+        Built with Git plumbing, so the path never has to exist on this
+        machine's file system."""
+        origin = self.root / 'origin'
+        blob = _git('-C', origin, 'hash-object', '-w', '--stdin', data=b'odd\n')
+        normal = _git('-C', origin, 'rev-parse', 'HEAD:a.txt')
+        listing = (b'100644 blob ' + normal.encode('ascii') + b'\ta.txt\0' +
+                   b'100644 blob ' + blob.encode('ascii') + b'\t' + path + b'\0')
+        tree = _git('-C', origin, 'mktree', '-z', data=listing)
+        commit = _git('-C', origin, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                      '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-m', 'odd')
+        _git('-C', origin, 'update-ref', 'refs/heads/' + branch, commit)
+        return commit
+
     def test_prepare_changes_no_ref_in_the_host_repository(self):
         self.prepared()
         self.assertEqual(_git('-C', self.repo, 'for-each-ref'), '')
+
+    def test_obtaining_the_commit_adds_only_objects_to_the_host_repository(self):
+        origin = self.root / 'origin'
+        _git('-C', origin, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+             '-c', 'tag.gpgsign=false', 'tag', '-a', '-m', 'one', 'v1', self.sha_one)
+        before = _state(self.repo)
+        self.prepared()
+        # A different commit, a commit already present and an annotated tag.
+        self.assertEqual(self.prepare(sha=self.sha_one)['code'], 'COMMIT_MISMATCH')
+        self.prepared()
+        tagged = self.prepare(sha=self.sha_one, ref='v1')
+        self.assertTrue(tagged['ok'], tagged)
+        self.assertEqual((Path(tagged['directory']) / 'a.txt').read_bytes(), b'alpha\n')
+        after = _state(self.repo)
+        objects = '.git/objects/'
+        self.assertEqual({path: value for path, value in after.items()
+                          if not path.startswith(objects)},
+                         {path: value for path, value in before.items()
+                          if not path.startswith(objects)})
+        for path, value in before.items():
+            if path.startswith(objects):
+                self.assertEqual(after.get(path), value, path)
+        self.assertGreater(len(after), len(before))
+        self.assertFalse(os.path.lexists(self.repo / '.git' / 'FETCH_HEAD'))
+        self.assertEqual(_git('-C', self.repo, 'for-each-ref'), '')
+
+    def test_prepare_refuses_an_unsupported_committed_path_before_creating_anything(self):
+        cases = (('not-utf8', b'bad-\xff-name.txt'), ('too-long', b'p' * 1025))
+        # A base the host program cannot write in: a prepare that tried to
+        # create its directory would fail with another code.
+        os.chmod(self.base, 0o500)
+        for branch, path in cases:
+            with self.subTest(branch=branch):
+                self.host = LocalHost()
+                commit = self._odd_commit(path, branch)
+                reply = self.prepare(sha=commit, ref=branch)
+                self.assertEqual(reply, {'ok': False, 'code': 'PATH_UNSUPPORTED',
+                                         'removal': 'ALREADY_GONE'})
+                self.assertEqual(list(self.base.iterdir()), [])
+                self.assertEqual(self.host.ops(), ['prepare', 'remove'])
+        os.chmod(self.base, 0o700)
+        self.prepared()
+
+    def test_prepare_writes_a_non_ascii_utf8_path_as_its_bytes(self):
+        name = 'café.txt'
+        commit = self._odd_commit(name.encode('utf-8'), 'unicode')
+        reply = self.prepare(sha=commit, ref='unicode')
+        self.assertTrue(reply['ok'], reply)
+        directory = Path(reply['directory'])
+        self.assertEqual(sorted(os.listdir(os.fsencode(directory))),
+                         [b'a.txt', name.encode('utf-8')])
+        self.assertEqual((directory / name).read_bytes(), b'odd\n')
 
     def test_prepare_refuses_a_different_commit_and_leaves_no_directory(self):
         reply = self.prepare(sha=self.sha_one)
@@ -285,7 +376,7 @@ class HostProgramTests(unittest.TestCase):
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
         directory = str(_run_path(self.base, '7' * 32))
-        done = subprocess.run([sys.executable, '-I', '-', 'prepare', '1', str(self.base),
+        done = subprocess.run([sys.executable, *FLAGS, 'prepare', '1', str(self.base),
                                directory, str(self.repo), self.sha_two, 'main', '8' * 32],
                               input=rrd._HOST_SCRIPT.encode('utf-8'), stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=120, check=False, env=_env())
@@ -571,7 +662,7 @@ class HostProgramTests(unittest.TestCase):
         )
         for words in cases:
             with self.subTest(words=words):
-                done = subprocess.run([sys.executable, '-I', '-', *words],
+                done = subprocess.run([sys.executable, *FLAGS, *words],
                                       input=rrd._HOST_SCRIPT.encode('utf-8'),
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       timeout=120, check=False, env=_env())

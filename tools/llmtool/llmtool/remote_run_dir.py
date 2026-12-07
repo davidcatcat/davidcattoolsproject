@@ -3,10 +3,14 @@
 Three operations, each one SSH call that sends one fixed host program on
 standard input:
 
-* ``prepare`` - the host fetches ``ref`` into its existing repository,
-  checks that it is exactly ``sha`` and writes the files of that commit
-  (from the commit's own tree, no Git metadata) into a fresh directory that
-  only the login user can enter.
+* ``prepare`` - the host asks its repository's ``origin`` which commit
+  ``ref`` names, fetches only the objects of that ref (no ``FETCH_HEAD``, no
+  ref, no reflog, no other metadata change; only objects may be added),
+  checks that the commit is exactly ``sha`` and writes the files of that
+  commit (from the commit's own tree, no Git metadata) into a fresh
+  directory that only the login user can enter. Supported committed paths
+  are UTF-8 and at most 1024 bytes long; a commit holding any other path is
+  refused with ``PATH_UNSUPPORTED`` before anything is created.
 * ``collect`` - the host reports every entry of that directory that differs
   from the commit, and returns the bytes of added and changed regular files,
   within the caller's bounds.
@@ -25,8 +29,9 @@ nonce, so it deletes only a directory made by that same prepare.
 
 Concurrent prepares on one host repository are serialised by an advisory
 ``flock`` on the repository directory (no file is created), held while the
-fetch writes and prepare reads ``FETCH_HEAD``; waiting is bounded by the
-caller's time limit.
+commit is looked up and fetched; waiting is bounded by the caller's time
+limit. The host program runs in Python's UTF-8 mode (``-X utf8``), so
+committed UTF-8 paths are written as the same bytes on any host locale.
 
 Safety pattern (as in the EC2 exact-head remote test, separate code):
 the host program is a constant; every dynamic value is validated on the Mac
@@ -70,6 +75,9 @@ _SSH_ENV_KEEP = ('PATH', 'HOME', 'USER', 'LOGNAME', 'SSH_AUTH_SOCK')
 _SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ForwardAgent=no',
                 '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes',
                 '-o', 'PermitLocalCommand=no', '-T')
+# Isolated mode, UTF-8 mode (paths are written as their UTF-8 bytes on any
+# host locale), program on standard input.
+_HOST_PYTHON_FLAGS = ('-I', '-X', 'utf8', '-')
 
 STATUSES = frozenset(('added', 'changed', 'removed'))
 KINDS = frozenset(('file', 'symlink', 'directory', 'fifo', 'socket',
@@ -88,11 +96,12 @@ ANSWER_TOO_LARGE = 'ANSWER_TOO_LARGE'
 HOST_CODES = frozenset((
     ARGUMENT_INVALID, DIRECTORY_REFUSED, HOST_FAILED, 'ROOT_REFUSED',
     'COMMIT_UNAVAILABLE', 'COMMIT_MISMATCH', 'TREE_INVALID', 'PATH_INVALID',
+    'PATH_UNSUPPORTED',
     'DIRECTORY_EXISTS', 'DIRECTORY_MISSING', 'ENTRY_LIMIT', 'FILE_LIMIT',
     'TOTAL_LIMIT', 'HOST_TIMEOUT', 'PREPARE_FAILED', 'COLLECT_FAILED',
     'REMOVE_FAILED'))
 
-# The fixed host program. Run as `python3 -I - <op> <seconds> <base>
+# The fixed host program. Run as `python3 -I -X utf8 - <op> <seconds> <base>
 # <directory> ...`; it validates every word again, prints one JSON answer
 # and uses no shell, sudo, su or root.
 _HOST_SCRIPT = r'''import base64,fcntl,hashlib,json,os,re,shutil,signal,stat,subprocess,sys,time
@@ -160,19 +169,26 @@ def tree(repo,sha):
     listed=run(GIT+[repo,"ls-tree","-r","-z","-l","--full-tree",sha])
     if listed.returncode:
         raise Fail("COMMIT_UNAVAILABLE")
+    records=[record for record in listed.stdout.split(b"\0") if record]
+    # Supported committed paths are UTF-8 and at most 1024 bytes long. Every
+    # path is checked before anything else, so a commit holding any other
+    # path always gets this one code.
+    for record in records:
+        raw=record.partition(b"\t")[2]
+        try:
+            raw.decode("utf-8")
+        except UnicodeError:
+            raise Fail("PATH_UNSUPPORTED")
+        if len(raw)>1024:
+            raise Fail("PATH_UNSUPPORTED")
     items={}
-    for record in listed.stdout.split(b"\0"):
-        if not record:
-            continue
+    for record in records:
         meta,tab,raw=record.partition(b"\t")
         parts=meta.split()
         if not tab or len(parts)!=4:
             raise Fail("TREE_INVALID")
         mode,kind,oid,size=(part.decode("ascii","replace") for part in parts)
-        try:
-            path=relative(raw.decode("utf-8"),True)
-        except UnicodeError:
-            raise Fail("PATH_INVALID")
+        path=relative(raw.decode("utf-8"),True)
         if kind=="blob" and mode in ("100644","100755","120000") and SHA.fullmatch(oid) and size.isdigit():
             items[path]=("symlink" if mode=="120000" else "file",oid,int(size),mode=="100755")
         elif kind=="commit" and mode=="160000":
@@ -286,20 +302,40 @@ def lock(fd):
 
 
 def fetch(repo,sha,ref):
-    # FETCH_HEAD is shared by every fetch in the repository: hold a lock on
-    # the repository directory (no file is created) from the fetch until it
-    # is read, so concurrent prepares each read their own fetch.
+    # Only objects may be added to the host repository: ls-remote names the
+    # object the remote ref points at, the fetch of that exact remote ref
+    # writes no FETCH_HEAD (--no-write-fetch-head) and updates no ref (empty
+    # --refmap, no destination, no tags), and the fetched object is peeled
+    # to its commit locally. A lock on the repository directory (no file is
+    # created) serialises concurrent prepares.
     try:
         fd=os.open(repo,os.O_RDONLY|getattr(os,"O_DIRECTORY",0)|CLOEXEC)
     except OSError:
         raise Fail("COMMIT_UNAVAILABLE")
     try:
         lock(fd)
-        fetched=run(GIT+[repo,"fetch","--quiet","--no-tags","--no-recurse-submodules","--refmap=",
-                         "--end-of-options","origin",ref])
-        if fetched.returncode:
+        listed=run(GIT+[repo,"ls-remote","origin",ref])
+        if listed.returncode:
             raise Fail("COMMIT_UNAVAILABLE")
-        head=run(GIT+[repo,"rev-parse","--verify","--quiet","FETCH_HEAD^{commit}"])
+        remote={}
+        for line in listed.stdout.decode("utf-8","replace").splitlines():
+            oid,tab,name=line.partition("\t")
+            if tab and SHA.fullmatch(oid):
+                remote.setdefault(name,oid)
+        # The same order in which git fetch resolves a short ref name.
+        names=(ref,"refs/"+ref,"refs/tags/"+ref,"refs/heads/"+ref,"refs/remotes/"+ref,
+               "refs/remotes/"+ref+"/HEAD")
+        chosen=next((name for name in names if name in remote),None)
+        if chosen is None:
+            raise Fail("COMMIT_UNAVAILABLE")
+        oid=remote[chosen]
+        if run(GIT+[repo,"cat-file","-e",oid]).returncode:
+            fetched=run(GIT+[repo,"fetch","--quiet","--no-tags","--no-recurse-submodules",
+                             "--no-write-fetch-head","--refmap=","--end-of-options","origin",
+                             chosen])
+            if fetched.returncode:
+                raise Fail("COMMIT_UNAVAILABLE")
+        head=run(GIT+[repo,"rev-parse","--verify","--quiet",oid+"^{commit}"])
     finally:
         os.close(fd)
     got=head.stdout.decode("ascii","replace").strip() if head.returncode==0 else ""
@@ -611,7 +647,7 @@ def _relative_ok(path):
 
 
 def _call(target, words, timeout, limit, transport):
-    argv = ['ssh', *_SSH_OPTIONS, '--', target, 'python3', '-I', '-', *words]
+    argv = ['ssh', *_SSH_OPTIONS, '--', target, 'python3', *_HOST_PYTHON_FLAGS, *words]
     try:
         result = (transport or _ssh_transport)(argv, _HOST_SCRIPT, timeout)
     except subprocess.TimeoutExpired:
