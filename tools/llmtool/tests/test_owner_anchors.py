@@ -73,6 +73,11 @@ class OwnerAnchorsTests(unittest.TestCase):
         shutil.rmtree(self.home, ignore_errors=True)
 
     def _write_raw(self, raw_bytes: bytes, mode: int = 0o600):
+        if os.path.lexists(self.anchors_path):
+            if not self.anchors_path.is_symlink():
+                os.chmod(self.anchors_path, 0o600)
+            else:
+                self.anchors_path.unlink()
         self.anchors_path.write_bytes(raw_bytes)
         os.chmod(self.anchors_path, mode)
 

@@ -8,7 +8,6 @@ load it directly by file path. Importing it performs no filesystem I/O.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -39,25 +38,86 @@ class OwnerAnchorsError(Exception):
         super().__init__(code)
 
 
-@dataclass(frozen=True)
-class GitHubLogins:
-    owner: str
-    ai: str
+class _FrozenRecord:
+    """Minimal immutable value object without dataclass import-time side effects."""
+
+    __slots__ = ()
+
+    def __setattr__(self, name: str, value) -> None:
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"{type(self).__name__} is immutable")
 
 
-@dataclass(frozen=True)
-class GwAgentPolicy:
-    issue: int
-    comment_id: Optional[int] = None
+class GitHubLogins(_FrozenRecord):
+    __slots__ = ("owner", "ai")
+
+    def __init__(self, owner: str, ai: str):
+        object.__setattr__(self, "owner", owner)
+        object.__setattr__(self, "ai", ai)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, GitHubLogins) and (self.owner, self.ai) == (other.owner, other.ai)
+
+    def __repr__(self) -> str:
+        return f"GitHubLogins(owner={self.owner!r}, ai={self.ai!r})"
 
 
-@dataclass(frozen=True)
-class OwnerAnchors:
-    schema_version: int
-    github_logins: GitHubLogins
-    gw_agent_policy: GwAgentPolicy
-    retain_release_issues: Optional[tuple[int, ...]] = None
-    sha256: str = ""
+class GwAgentPolicy(_FrozenRecord):
+    __slots__ = ("issue", "comment_id")
+
+    def __init__(self, issue: int, comment_id: Optional[int] = None):
+        object.__setattr__(self, "issue", issue)
+        object.__setattr__(self, "comment_id", comment_id)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, GwAgentPolicy) and (self.issue, self.comment_id) == (other.issue, other.comment_id)
+
+    def __repr__(self) -> str:
+        return f"GwAgentPolicy(issue={self.issue!r}, comment_id={self.comment_id!r})"
+
+
+class OwnerAnchors(_FrozenRecord):
+    __slots__ = ("schema_version", "github_logins", "gw_agent_policy", "retain_release_issues", "sha256")
+
+    def __init__(
+        self,
+        schema_version: int,
+        github_logins: GitHubLogins,
+        gw_agent_policy: GwAgentPolicy,
+        retain_release_issues: Optional[tuple[int, ...]] = None,
+        sha256: str = "",
+    ):
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "github_logins", github_logins)
+        object.__setattr__(self, "gw_agent_policy", gw_agent_policy)
+        object.__setattr__(self, "retain_release_issues", retain_release_issues)
+        object.__setattr__(self, "sha256", sha256)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, OwnerAnchors) and (
+            self.schema_version,
+            self.github_logins,
+            self.gw_agent_policy,
+            self.retain_release_issues,
+            self.sha256,
+        ) == (
+            other.schema_version,
+            other.github_logins,
+            other.gw_agent_policy,
+            other.retain_release_issues,
+            other.sha256,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"OwnerAnchors(schema_version={self.schema_version!r}, "
+            f"github_logins={self.github_logins!r}, "
+            f"gw_agent_policy={self.gw_agent_policy!r}, "
+            f"retain_release_issues={self.retain_release_issues!r}, "
+            f"sha256={self.sha256!r})"
+        )
 
 
 def _fail(code: str) -> None:
