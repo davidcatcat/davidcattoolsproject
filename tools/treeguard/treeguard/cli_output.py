@@ -64,11 +64,10 @@ the exact fixed line for it.
 
 Field values
 ------------
-``extra`` may be any flat mapping -- ``dict``, ``UserDict``,
-``MappingProxyType`` or any other ``collections.abc.Mapping`` -- from
-string keys to values that are a string, an integer, a boolean,
-``None`` or a list of strings.  Anything else yields the
-invalid-input line.
+``extra`` may be any flat mapping -- a ``dict``, a ``UserDict`` or any
+other ``collections.abc.Mapping`` implementation -- from string keys
+to values that are a string, an integer, a boolean, ``None`` or a
+list of strings.  Anything else yields the invalid-input line.
 
 Output
 ------

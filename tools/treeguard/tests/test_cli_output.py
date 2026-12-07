@@ -19,7 +19,8 @@ import ast
 import json
 import sys
 import unittest
-from collections import MappingProxyType, UserDict
+from collections import UserDict
+from collections.abc import Mapping
 from pathlib import Path
 
 _TREEGUARD_ROOT = Path(__file__).resolve().parent.parent
@@ -34,6 +35,26 @@ from treeguard.cli_output import (  # noqa: E402
     RESERVED_KEYS,
     render,
 )
+
+
+class _ReadOnlyMapping(Mapping):
+    """A minimal read-only, non-dict flat mapping.
+
+    Pins the F1 behaviour: ``render`` accepts any flat
+    ``collections.abc.Mapping`` implementation, not only ``dict``.
+    """
+
+    def __init__(self, mapping):
+        self._mapping = dict(mapping)
+
+    def __getitem__(self, key):
+        return self._mapping[key]
+
+    def __iter__(self):
+        return iter(self._mapping)
+
+    def __len__(self):
+        return len(self._mapping)
 
 
 class ExitTableTest(unittest.TestCase):
@@ -130,14 +151,15 @@ class JsonLineTest(unittest.TestCase):
 
     def test_accepts_any_flat_mapping(self):
         # The contract says "flat mapping": any Mapping implementation,
-        # not just dict -- UserDict and MappingProxyType are accepted
-        # and give the same line as the dict with the same contents.
+        # not just dict -- UserDict and a custom read-only Mapping are
+        # accepted and give the same line as the dict with the same
+        # contents.
         expected = ('{"kind":"ok","code":"OK","a":1,"m":["x"],"n":null}',
                     0)
         for extra in (
             {"a": 1, "m": ["x"], "n": None},
             UserDict({"a": 1, "m": ["x"], "n": None}),
-            MappingProxyType({"a": 1, "m": ["x"], "n": None}),
+            _ReadOnlyMapping({"a": 1, "m": ["x"], "n": None}),
         ):
             self.assertEqual(
                 render(OutcomeKind.OK, "OK", extra), expected,
