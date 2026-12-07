@@ -118,7 +118,8 @@ def run_incident_remote_test(incident_id, *, sha, modules=(), root=None,
         return _incident_denied(INCIDENT_CONFIG_INVALID, incident_id)
     try:
         timeout = _ssh_timeout()
-        module_timeout, total_timeout = _remote_test_timeouts(timeout)
+        module_timeout, total_timeout = _remote_test_timeouts(
+            timeout, module_count=len(selected))
     except LLMToolError:
         return _incident_denied(INCIDENT_CONFIG_INVALID, incident_id)
     argv = _ssh_argv(config, sha, sha, selected, module_timeout, total_timeout)
