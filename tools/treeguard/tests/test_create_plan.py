@@ -280,7 +280,7 @@ class TestNeverRaises(_PlanCaseBase):
     WEIRD_SCALARS = (None, 12345, 1.5, True, _full_40_hex(), b'/x',
                      ['nested'], object(), _EqRaises())
     WEIRD_LISTS = (None, 42, 'string', {0: 1}, [None],
-                   [12345, self.PATH, None], [_EqRaises()])
+                   [12345, '/home/dev/scratch/wt-r2', None], [_EqRaises()])
 
     def _check_result(self, result):
         self.assertIsInstance(result, dict)
