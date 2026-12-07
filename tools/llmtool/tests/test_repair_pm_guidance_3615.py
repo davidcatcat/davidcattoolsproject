@@ -35,7 +35,7 @@ from llmtool.task_verification import AcceptanceCriterion, CriterionKind, TaskCo
 
 import review_trust_fixture
 import worker_policy_fixture
-from test_review_repair import EXECUTOR, HEAD, PR, TASK, TempTaskStore, _record
+from test_review_repair import EXECUTOR, HEAD, PR, TASK, _record
 
 
 def setUpModule():
@@ -319,10 +319,11 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
             ('--recover-claim', {'recover_claim': 'b' * 32}),
         ):
             with self.subTest(conflict=flag):
-                store = TempTaskStore(str(self.store_dir), self._base_record())
+                rec = self._repair_source_record()
+                store = self._new_store(rec)
                 args = Namespace(
                     task_id=TASK, executor_task=EXECUTOR, pr=PR,
-                    pm_session=self._base_record()['pm_session_id'],
+                    pm_session=rec['pm_session_id'],
                     guidance=GUIDANCE, **extra,
                 )
                 with patch.object(pm_caller, 'check_caller'), \
@@ -339,8 +340,8 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
         )
         for name, bad_value, expected_code in bad_cases:
             with self.subTest(case=name):
-                rec = self._base_record()
-                store = TempTaskStore(str(self.store_dir), rec)
+                rec = self._repair_source_record()
+                store = self._new_store(rec)
                 with self.assertRaises(LLMToolError) as caught:
                     review_repair.repair_review(
                         store=store, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
@@ -352,8 +353,8 @@ class RepairPmGuidance3615Tests(unittest.TestCase):
                 self.assertEqual(store.get(TASK).get('review_repair_claims', []), [])
 
         # Sensitive-screen refusal (Owner #763 A: mock the screen function).
-        rec = self._base_record()
-        store = TempTaskStore(str(self.store_dir), rec)
+        rec = self._repair_source_record()
+        store = self._new_store(rec)
         with patch.object(test_output_excerpts, '_emitted_sensitive', return_value=True), \
              self.assertRaises(LLMToolError) as caught:
             review_repair.repair_review(
