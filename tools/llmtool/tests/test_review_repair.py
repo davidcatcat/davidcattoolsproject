@@ -1311,7 +1311,12 @@ class ReviewRepairTests(unittest.TestCase):
         result = self.dispatch()
         self.assertEqual(result['claim']['state'], 'UNKNOWN')
         self.assertFalse(result['replayed'])
-        self.assertTrue(result['next_action'].startswith('task delegate '))
+        # #3697 part B: an UNKNOWN claim can only be recovered, not delegated.
+        self.assertEqual(
+            result['next_action'],
+            f"llmtool task repair {TASK} --executor-task {EXECUTOR} "
+            f"--pr {PR} --recover-claim {result['repair_task_id']}")
+        self.assertNotIn('task delegate', result['next_action'])
 
     def test_pass_event_does_not_dispatch(self):
         with self.assertRaisesRegex(Exception, 'refused'):

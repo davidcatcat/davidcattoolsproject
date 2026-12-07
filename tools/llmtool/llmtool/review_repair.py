@@ -344,6 +344,29 @@ def _repair_dispatch_guard(store, repair_task_id):
     return stack
 
 
+def _replayed_next_action(*, claim, task_id, executor_task, repair_task_id,
+                          packet_version):
+    """The next action for a replayed live repair claim.
+
+    #3697 part B: an UNKNOWN claim leaves that state only through the #2475
+    recovery, which task drive names as the same ``llmtool task repair``
+    command. A DISPATCHED claim keeps its review and every other live state
+    keeps its delegate.
+    """
+    state = claim.get('state')
+    if state == 'DISPATCHED':
+        return f"review-dispatch --version {packet_version + 1}"
+    if state == 'UNKNOWN':
+        pr_number = claim.get('pr')
+        pr_token = str(pr_number) if type(pr_number) is int and pr_number > 0 else 'N'
+        repair_token = (repair_task_id
+                        if type(repair_task_id) is str and repair_task_id
+                        else 'REPAIR_TASK_ID')
+        return (f"llmtool task repair {task_id} --executor-task {executor_task} "
+                f"--pr {pr_token} --recover-claim {repair_token}")
+    return f"task delegate {repair_task_id}"
+
+
 def _replay_claimed_test_repair(*, store, task_id, existing, developer, packet,
                                 executor_task, profile, dispatch_adapter,
                                 delegate_callable, packet_version,
@@ -374,8 +397,10 @@ def _replay_claimed_test_repair(*, store, task_id, existing, developer, packet,
             dispatched = fresh.get('state') == 'DISPATCHED'
             return {'claim': fresh, 'repair_task_id': repair_task_id,
                     'attempt': fresh.get('attempt'), 'replayed': dispatched,
-                    'next_action': (f"review-dispatch --version {packet_version + 1}"
-                                    if dispatched else f"task delegate {repair_task_id}")}
+                    'next_action': _replayed_next_action(
+                        claim=fresh, task_id=task_id, executor_task=executor_task,
+                        repair_task_id=repair_task_id,
+                        packet_version=packet_version)}
         result = _invoke_claimed_adapter(
             store=store, task_id=task_id, claim=fresh, repair_task=repair_task,
             developer=developer, packet=packet, executor_task=executor_task,
@@ -1933,8 +1958,10 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         dispatched = existing.get('state') == 'DISPATCHED'
         return {'claim': existing, 'repair_task_id': task_id_for_repair,
                 'replayed': dispatched,
-                'next_action': (f"review-dispatch --version {packet_version + 1}"
-                                if dispatched else f"task delegate {task_id_for_repair}")}
+                'next_action': _replayed_next_action(
+                    claim=existing, task_id=task_id, executor_task=executor_task,
+                    repair_task_id=task_id_for_repair,
+                    packet_version=packet_version)}
     if auto:
         require_original_worker()
     # #1502 WP-D: limits from policy.json; review repairs pass the counting gate.
