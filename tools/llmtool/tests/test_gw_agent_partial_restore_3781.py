@@ -518,6 +518,147 @@ class GwAgentPartialRestoreTests(unittest.TestCase):
         self.assertNotIn('[REDACTED_SENSITIVE_DIFF]', printed)
         self.assertNotIn(str(diff_files[0]), printed)
 
+    def test_dirty_d6_keeps_dirty_cause_over_snapshot_facts(self):
+        task = self._create_task()
+
+        def runner(_route, _request, *, gate, boundary, snapshot, on_launch):
+            (self.d6_root / 'changed.py').write_text('value = 5\n', encoding='utf-8')
+            raise RouteError(
+                'GW_AGENT_D6_BINDING_INVALID',
+                facts={
+                    'snapshot_step': 'status',
+                    'inner_code': 'GIT_INSPECTION_FAILED',
+                    'git_subcommand': 'status',
+                    'git_exit_status': 128,
+                },
+            )
+
+        real_git = partial_restore._default_git_runner
+
+        def failing_checkout(root, args):
+            if args and args[0] == 'checkout':
+                return subprocess.CompletedProcess(args, 1, stdout=b'', stderr=b'checkout failed')
+            return real_git(root, args)
+
+        with patch.object(partial_restore, '_default_git_runner', side_effect=failing_checkout), \
+                redirect_stdout(io.StringIO()):
+            rc = cli.run_task_gw_agent_delegate(
+                self._delegate_args(task['task_id']), store=self.store, route_runner=runner)
+
+        self.assertEqual(rc, 1)
+        saved = self.store.get(task['task_id'])['developer']
+        self.assertEqual(saved.get('error_cause'), partial_restore.D6_DIRTY_AFTER_FAILURE)
+
+    def test_dirty_d6_keeps_dirty_cause_over_partial_usage(self):
+        task = self._create_task()
+
+        def runner(_route, _request, *, gate, boundary, snapshot, on_launch):
+            (self.d6_root / 'changed.py').write_text('value = 6\n', encoding='utf-8')
+            raise RouteError(
+                'GW_AGENT_BUDGET_EXCEEDED',
+                facts={
+                    'gateway_code': 'OUTPUT_TRUNCATED',
+                    'usage': {
+                        'prompt_tokens': 12,
+                        'completion_tokens': None,
+                        'total_tokens': None,
+                    },
+                },
+            )
+
+        real_git = partial_restore._default_git_runner
+
+        def failing_checkout(root, args):
+            if args and args[0] == 'checkout':
+                return subprocess.CompletedProcess(args, 1, stdout=b'', stderr=b'checkout failed')
+            return real_git(root, args)
+
+        with patch.object(partial_restore, '_default_git_runner', side_effect=failing_checkout), \
+                redirect_stdout(io.StringIO()):
+            rc = cli.run_task_gw_agent_delegate(
+                self._delegate_args(task['task_id']), store=self.store, route_runner=runner)
+
+        self.assertEqual(rc, 1)
+        saved = self.store.get(task['task_id'])['developer']
+        self.assertEqual(saved.get('error_cause'), partial_restore.D6_DIRTY_AFTER_FAILURE)
+        self.assertIsNone(saved.get('usage'))
+
+    def test_saved_diff_redacts_external_paths(self):
+        task = self._create_task()
+
+        def runner(_route, _request, *, gate, boundary, snapshot, on_launch):
+            (self.d6_root / 'changed.py').write_text(
+                'hosts = "/etc/hosts"\nlog_uri = "file:///var/log/app.log"\n',
+                encoding='utf-8',
+            )
+            (self.d6_root / 'created.py').write_text('created = True\n', encoding='utf-8')
+            raise RouteError('GW_AGENT_BUDGET_EXCEEDED', facts={'gateway_code': 'OUTPUT_TRUNCATED'})
+
+        with redirect_stdout(io.StringIO()):
+            rc = cli.run_task_gw_agent_delegate(
+                self._delegate_args(task['task_id']), store=self.store, route_runner=runner)
+
+        self.assertEqual(rc, 1)
+        diff_files = self._saved_diff_files()
+        self.assertEqual(len(diff_files), 1)
+        diff_text = diff_files[0].read_text(encoding='utf-8')
+        self.assertNotIn('/etc/hosts', diff_text)
+        self.assertNotIn('/var/log/app.log', diff_text)
+        self.assertIn('[REDACTED_PATH]', diff_text)
+        self.assertIn('--- /dev/null', diff_text)
+        self.assertIn('changed.py', diff_text)
+        self.assertIn('created.py', diff_text)
+
+    def test_oversized_diff_retains_writes_and_sets_dirty_cause(self):
+        task = self._create_task()
+        large_line = 'text = "' + ('x' * 300) + '"\n'
+
+        def runner(_route, _request, *, gate, boundary, snapshot, on_launch):
+            (self.d6_root / 'changed.py').write_text(large_line, encoding='utf-8')
+            (self.d6_root / 'created.py').write_text('retained = True\n', encoding='utf-8')
+            raise RouteError('GW_AGENT_BUDGET_EXCEEDED', facts={'gateway_code': 'OUTPUT_TRUNCATED'})
+
+        with patch.object(partial_restore, '_MAX_PARTIAL_DIFF_BYTES', 256), \
+                redirect_stdout(io.StringIO()):
+            rc = cli.run_task_gw_agent_delegate(
+                self._delegate_args(task['task_id']), store=self.store, route_runner=runner)
+
+        self.assertEqual(rc, 1)
+        self.assertEqual((self.d6_root / 'changed.py').read_text(encoding='utf-8'), large_line)
+        self.assertTrue((self.d6_root / 'created.py').exists())
+        self.assertEqual(self._saved_diff_files(), [])
+        saved = self.store.get(task['task_id'])['developer']
+        self.assertEqual(saved.get('error_cause'), partial_restore.D6_DIRTY_AFTER_FAILURE)
+
+    def test_ignored_created_write_path_saved_and_removed(self):
+        (self.d6_root / '.gitignore').write_text('created.py\n', encoding='utf-8')
+        _git(self.d6_root, 'add', '.gitignore')
+        _git(self.d6_root, 'commit', '-m', 'ignore created fixture')
+        self.start_head = _git(self.d6_root, 'rev-parse', '--verify', 'HEAD').strip()
+        self.registration.source_sha = self.start_head
+        self.snapshot.head = self.start_head
+
+        task = self._create_task()
+
+        def runner(_route, _request, *, gate, boundary, snapshot, on_launch):
+            (self.d6_root / 'created.py').write_text('ignored_created = True\n', encoding='utf-8')
+            raise RouteError('GW_AGENT_BUDGET_EXCEEDED', facts={'gateway_code': 'OUTPUT_TRUNCATED'})
+
+        with redirect_stdout(io.StringIO()):
+            rc = cli.run_task_gw_agent_delegate(
+                self._delegate_args(task['task_id']), store=self.store, route_runner=runner)
+
+        self.assertEqual(rc, 1)
+        self.assertFalse((self.d6_root / 'created.py').exists())
+        self.assertEqual(_git(self.d6_root, 'status', '--porcelain', '--ignored'), '')
+        diff_files = self._saved_diff_files()
+        self.assertEqual(len(diff_files), 1)
+        diff_text = diff_files[0].read_text(encoding='utf-8')
+        self.assertIn('created.py', diff_text)
+        self.assertIn('+ignored_created = True', diff_text)
+        saved = self.store.get(task['task_id'])['developer']
+        self.assertNotEqual(saved.get('error_cause'), partial_restore.D6_DIRTY_AFTER_FAILURE)
+
 
 if __name__ == '__main__':
     unittest.main()

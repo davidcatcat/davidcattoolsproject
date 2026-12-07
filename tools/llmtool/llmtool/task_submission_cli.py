@@ -9788,7 +9788,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
         )
     except Exception:
         dirty_after_failure = True
-    if dirty_after_failure and error_cause is None:
+    if dirty_after_failure:
         error_cause = gw_agent_partial_restore.D6_DIRTY_AFTER_FAILURE
     # Start from the last saved record, never the in-flight one: the refused
     # write may be what carries the fault, and the saved identity is the only
@@ -9799,34 +9799,42 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
         # #2532 follow-up: the fixed code behind a refused result write
         # (e.g. TASK_STORE_ARTIFACT_SENSITIVE); never the refused content.
         failed['error_cause'] = error_cause
+    effective_usage = usage
     partial = False
     if usage is not None:
         # #2812: only a token pair the gateway reported is kept.
-        failed['usage'] = dict(usage)
-        partial = failed['usage'].pop('partial', False)
-        if partial:
-            # #1019: these counts are not a run total; the record says so.
-            failed['error_cause'] = _GW_AGENT_USAGE_PARTIAL
-        # #1019: a failure keeps the saved model. Replacing it (say the
-        # routing alias) reads as a reassignment, and the refused write
-        # would lose the usage. The served model goes to model_provenance;
-        # usage names it only when it is the saved model.
-        served_model = usage.get('served_model')
-        if type(served_model) is str and served_model:
-            _record_provider_model(failed, served_model)
-            if served_model != failed.get('model'):
-                del failed['usage']['served_model']
+        candidate_usage = dict(usage)
+        partial = candidate_usage.pop('partial', False)
+        if partial and dirty_after_failure:
+            # #3781 + #1019: a dirty D6 must keep D6_DIRTY_AFTER_FAILURE, and
+            # partial counts are never saved without _GW_AGENT_USAGE_PARTIAL.
+            partial = False
+            effective_usage = None
+        else:
+            failed['usage'] = candidate_usage
+            if partial:
+                # #1019: these counts are not a run total; the record says so.
+                failed['error_cause'] = _GW_AGENT_USAGE_PARTIAL
+            # #1019: a failure keeps the saved model. Replacing it (say the
+            # routing alias) reads as a reassignment, and the refused write
+            # would lose the usage. The served model goes to model_provenance;
+            # usage names it only when it is the saved model.
+            served_model = usage.get('served_model')
+            if type(served_model) is str and served_model:
+                _record_provider_model(failed, served_model)
+                if served_model != failed.get('model'):
+                    del failed['usage']['served_model']
     if budget:
         # #2812: a budget result still names whether usage was reported;
         # no usage keeps the source UNKNOWN and invents no value.
-        failed['execution'] = _gw_agent_budget_execution(usage)
+        failed['execution'] = _gw_agent_budget_execution(effective_usage)
     records = [failed]
     if type(developer.get('execution')) is dict:
         # Keep what the run observed, cleanup_status above all, whenever the
         # store accepts it; the bare record stays valid whatever it held.
         observed = {**developer['execution'], 'status': 'UNKNOWN',
                     'usage_source': ('CLI_REPORTED'
-                                     if budget and usage is not None else 'UNKNOWN')}
+                                     if budget and effective_usage is not None else 'UNKNOWN')}
         if interrupted:
             # An interruption gives no provider evidence.
             observed.pop('provider_evidence', None)
@@ -9852,7 +9860,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
         # partial counts are never saved without it (#1019).
         records.append({key: value for key, value in failed.items()
                         if key != 'error_cause'})
-    if usage is not None:
+    if effective_usage is not None:
         # #2812 R6: a store that refuses the usage-carrying record must
         # still keep the failure, without usage and with an UNKNOWN source.
         # Rebuild from the stored assignment so the fallback never carries

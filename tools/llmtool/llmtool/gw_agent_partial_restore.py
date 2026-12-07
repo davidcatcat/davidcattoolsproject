@@ -41,6 +41,9 @@ _REDACT_PATTERNS = (
     ),
     re.compile(r'\b[a-z][a-z0-9+.-]*://[^\s/:]+:[^\s/@]+@[^\s/]+', re.I),
 )
+_EXTERNAL_PATH = re.compile(
+    r'(?:^|(?<=[\s"\'`(=,;:\[{<+-])|(?<=file://))/(?!/)[A-Za-z0-9._~@-]+(?:/[A-Za-z0-9._~@-]+)*'
+)
 
 
 def is_run_ended(*, state: str, error_code: str, interrupted: bool = False) -> bool:
@@ -189,7 +192,7 @@ def _exists_in_commit(root: Path, git_runner, commit: str, path: str) -> bool | 
 
 
 def _sanitize_diff_text(text: str, root: Path) -> str:
-    """Redact recognizable credentials and strip any absolute D6 root paths."""
+    """Redact recognizable credentials and strip D6 root and external absolute paths."""
     cleaned = text
     for pattern in _REDACT_PATTERNS:
         cleaned = pattern.sub('[REDACTED]', cleaned)
@@ -201,6 +204,14 @@ def _sanitize_diff_text(text: str, root: Path) -> str:
     for variant in sorted(root_variants, key=len, reverse=True):
         if variant:
             cleaned = cleaned.replace(variant + '/', '').replace(variant, '[D6_ROOT]')
+    lines = []
+    for line in cleaned.splitlines(keepends=True):
+        stripped = line.rstrip('\r\n')
+        if stripped in ('--- /dev/null', '+++ /dev/null'):
+            lines.append(line)
+        else:
+            lines.append(_EXTERNAL_PATH.sub('[REDACTED_PATH]', line))
+    cleaned = ''.join(lines)
     if _emitted_sensitive(cleaned):
         return '[REDACTED_SENSITIVE_DIFF]\n'
     return cleaned
@@ -254,9 +265,8 @@ def _collect_partial_diff(
     sanitized = _sanitize_diff_text(combined, root)
     raw = sanitized.encode('utf-8', 'replace')
     if len(raw) > _MAX_PARTIAL_DIFF_BYTES:
-        marker = b'\n[TRUNCATED]\n'
-        prefix = raw[:_MAX_PARTIAL_DIFF_BYTES - len(marker)].decode('utf-8', 'ignore').encode('utf-8')
-        raw = prefix + marker
+        # Retain writes when the complete diff cannot be saved within the cap.
+        return None
     return raw.decode('utf-8', 'replace')
 
 
@@ -352,7 +362,12 @@ def _restore_write_paths(
             except Exception:
                 return False
     remaining = _porcelain_status_paths(root, git_runner, tuple(touched_paths))
-    return remaining is not None and len(remaining) == 0
+    if remaining is None or len(remaining) != 0:
+        return False
+    for rel in touched_paths:
+        if not existed_map[rel] and os.path.lexists(root / rel):
+            return False
+    return True
 
 
 def handle_gw_agent_failure(
@@ -390,7 +405,16 @@ def handle_gw_agent_failure(
         status_paths = _porcelain_status_paths(root, git_fn)
         if status_paths is None:
             return True
-        return bool(status_paths)
+        if status_paths:
+            return True
+        if (type(source_sha) is str and _HEX40.fullmatch(source_sha) is not None and
+                write_paths):
+            for rel in write_paths:
+                if _valid_relative_write_path(root, rel) and os.path.lexists(root / rel):
+                    existed = _exists_in_commit(root, git_fn, source_sha, rel)
+                    if existed is None or not existed:
+                        return True
+        return False
 
     if (type(source_sha) is not str or _HEX40.fullmatch(source_sha) is None or
             not write_paths):
@@ -409,16 +433,23 @@ def handle_gw_agent_failure(
     touched = _porcelain_status_paths(root, git_fn, tuple(valid_writes))
     if touched is None:
         return True
-    touched_write_paths = [p for p in dict.fromkeys(touched) if p in valid_writes]
-    if not touched_write_paths:
-        return False
-
+    touched_set = set(touched)
+    touched_write_paths: list[str] = []
     existed_map: dict[str, bool] = {}
-    for rel in touched_write_paths:
+    for rel in dict.fromkeys(valid_writes):
+        in_status = rel in touched_set
+        on_disk = os.path.lexists(root / rel)
+        if not in_status and not on_disk:
+            continue
         existed = _exists_in_commit(root, git_fn, source_sha, rel)
         if existed is None:
             return True
-        existed_map[rel] = existed
+        # An ignored created file is absent from git status but exists on disk.
+        if in_status or not existed:
+            touched_write_paths.append(rel)
+            existed_map[rel] = existed
+    if not touched_write_paths:
+        return False
 
     diff_text = _collect_partial_diff(root, git_fn, source_sha, touched_write_paths, existed_map)
     if diff_text is None:
