@@ -12,6 +12,21 @@ standard input:
   within the caller's bounds.
 * ``remove`` - the host deletes the directory.
 
+Layout. ``prepare`` creates ``<base>/llmtool-run-dir.<32 hex>`` (mode 0700)
+with exactly two entries: ``marker``, a file naming this module and one
+per-prepare nonce, and ``files``, the directory (mode 0700) that holds the
+commit's files and that the answer names. ``collect`` and ``remove`` only act
+on a directory whose parent carries a valid marker and nothing else besides
+``files``, so a same-owner directory that merely has a matching name is
+refused. A host-side prepare failure removes only what that call itself
+created; the removal the Mac attempts after a failed prepare passes the
+nonce, so it deletes only a directory made by that same prepare.
+
+Concurrent prepares on one host repository are serialised by an advisory
+``flock`` on the repository directory (no file is created), held while the
+fetch writes and prepare reads ``FETCH_HEAD``; waiting is bounded by the
+caller's time limit.
+
 Safety pattern (as in the EC2 exact-head remote test, separate code):
 the host program is a constant; every dynamic value is validated on the Mac
 and again on the host and travels as one argv word made only of characters a
@@ -38,6 +53,8 @@ _ABS = re.compile(r'/[A-Za-z0-9._/-]{1,512}\Z')
 _USER = re.compile(r'[A-Za-z_][A-Za-z0-9_-]{0,31}\Z')
 _HOST = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}\Z')
 _NAME_PREFIX = 'llmtool-run-dir.'
+_FILES = 'files'
+_NONCE = re.compile(r'[0-9a-f]{32}\Z')
 _DEFAULT_BASE = '/tmp'
 _INT_CEILING = 10 ** 18
 # Answer-size bounds (bytes). A prepare or remove answer is a short JSON
@@ -77,13 +94,18 @@ HOST_CODES = frozenset((
 # The fixed host program. Run as `python3 -I - <op> <seconds> <base>
 # <directory> ...`; it validates every word again, prints one JSON answer
 # and uses no shell, sudo, su or root.
-_HOST_SCRIPT = r'''import base64,hashlib,json,os,re,shutil,stat,subprocess,sys,time
+_HOST_SCRIPT = r'''import base64,fcntl,hashlib,json,os,re,shutil,signal,stat,subprocess,sys,time
 SHA=re.compile(r"[0-9a-f]{40}\Z")
 REF=re.compile(r"(?:refs/pull/[0-9]+/head|[A-Za-z0-9][A-Za-z0-9._/-]{0,99})\Z")
 ABS=re.compile(r"/[A-Za-z0-9._/-]{1,512}\Z")
 SECONDS=re.compile(r"[1-9][0-9]{0,17}\Z")
 COUNT=re.compile(r"[0-9]{1,18}\Z")
-NAME=re.compile(r"llmtool-run-dir\.[0-9a-f]{32}\Z")
+NONCE=re.compile(r"[0-9a-f]{32}\Z")
+FILES="files"
+MARK="marker"
+MAGIC=b"llmtool-run-dir v1\n"
+NAME=re.compile(r"llmtool-run-dir\.[0-9a-f]{32}/"+FILES+r"\Z")
+CLOEXEC=getattr(os,"O_CLOEXEC",0)
 GIT=["git","-c","gc.auto=0","-c","maintenance.auto=false","-c","fetch.writeCommitGraph=false","-c","core.fsmonitor=false","-C"]
 DEADLINE=None
 
@@ -193,44 +215,128 @@ def owned(path):
     return info
 
 
-def erase(path):
+def marked(top,nonce):
+    """True when top holds this module's marker (with nonce, when given)."""
     try:
-        os.chmod(path,0o700)
-        for root,dirs,files in os.walk(path):
-            for name in dirs:
-                child=os.path.join(root,name)
-                if stat.S_ISDIR(os.lstat(child).st_mode):
-                    os.chmod(child,0o700)
-        shutil.rmtree(path)
+        fd=os.open(top+"/"+MARK,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|CLOEXEC)
+    except OSError:
+        return False
+    try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_size>256:
+            return False
+        data=os.read(fd,257)
+    finally:
+        os.close(fd)
+    if not data.startswith(MAGIC) or not data.endswith(b"\n"):
+        return False
+    got=data[len(MAGIC):-1].decode("ascii","replace")
+    return NONCE.fullmatch(got) is not None and (nonce is None or got==nonce)
+
+
+def erase(top):
+    """Delete top; the files directory goes first so the marker outlives a partial erase."""
+    files=top+"/"+FILES
+    try:
+        os.chmod(top,0o700)
+        try:
+            info=os.lstat(files)
+        except FileNotFoundError:
+            info=None
+        if info is not None and stat.S_ISDIR(info.st_mode):
+            os.chmod(files,0o700)
+            for root,dirs,names in os.walk(files):
+                for name in dirs:
+                    child=os.path.join(root,name)
+                    if stat.S_ISDIR(os.lstat(child).st_mode):
+                        os.chmod(child,0o700)
+            shutil.rmtree(files)
+        elif info is not None:
+            os.unlink(files)
+        shutil.rmtree(top)
     except OSError:
         raise Fail("REMOVE_FAILED")
-    if os.path.lexists(path):
+    if os.path.lexists(top):
         raise Fail("REMOVE_FAILED")
 
 
-def prepare(base,directory,repo,sha,ref):
-    if not absolute(repo) or not SHA.fullmatch(sha) or not REF.fullmatch(ref):
-        raise Fail("ARGUMENT_INVALID")
-    fetched=run(GIT+[repo,"fetch","--quiet","--no-tags","--no-recurse-submodules","--refmap=",
-                     "--end-of-options","origin",ref])
-    if fetched.returncode:
+def expire(signum,frame):
+    raise Fail("HOST_TIMEOUT")
+
+
+def lock(fd):
+    """Exclusive advisory lock on fd, waiting no longer than the deadline."""
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return
+    except BlockingIOError:
+        pass
+    left=DEADLINE-time.monotonic()
+    if left<=0:
+        raise Fail("HOST_TIMEOUT")
+    previous=signal.signal(signal.SIGALRM,expire)
+    try:
+        signal.setitimer(signal.ITIMER_REAL,left)
+        fcntl.flock(fd,fcntl.LOCK_EX)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL,0)
+        signal.signal(signal.SIGALRM,previous)
+
+
+def fetch(repo,sha,ref):
+    # FETCH_HEAD is shared by every fetch in the repository: hold a lock on
+    # the repository directory (no file is created) from the fetch until it
+    # is read, so concurrent prepares each read their own fetch.
+    try:
+        fd=os.open(repo,os.O_RDONLY|getattr(os,"O_DIRECTORY",0)|CLOEXEC)
+    except OSError:
         raise Fail("COMMIT_UNAVAILABLE")
-    head=run(GIT+[repo,"rev-parse","--verify","--quiet","FETCH_HEAD^{commit}"])
+    try:
+        lock(fd)
+        fetched=run(GIT+[repo,"fetch","--quiet","--no-tags","--no-recurse-submodules","--refmap=",
+                         "--end-of-options","origin",ref])
+        if fetched.returncode:
+            raise Fail("COMMIT_UNAVAILABLE")
+        head=run(GIT+[repo,"rev-parse","--verify","--quiet","FETCH_HEAD^{commit}"])
+    finally:
+        os.close(fd)
     got=head.stdout.decode("ascii","replace").strip() if head.returncode==0 else ""
     if not SHA.fullmatch(got):
         raise Fail("COMMIT_UNAVAILABLE")
     if got!=sha:
         raise Fail("COMMIT_MISMATCH")
+
+
+def prepare(base,directory,repo,sha,ref,nonce):
+    if (not absolute(repo) or not SHA.fullmatch(sha) or not REF.fullmatch(ref) or
+            not NONCE.fullmatch(nonce)):
+        raise Fail("ARGUMENT_INVALID")
+    fetch(repo,sha,ref)
     items=tree(repo,sha)
     content=blobs(repo,[entry[1] for entry in items.values() if entry[1]])
     if not stat.S_ISDIR(os.stat(base).st_mode):
         raise Fail("DIRECTORY_REFUSED")
     in_time()
+    top=os.path.dirname(directory)
     try:
-        os.mkdir(directory,0o700)
+        os.mkdir(top,0o700)
     except FileExistsError:
+        # Not made by this call: refuse and leave it exactly as it is.
         raise Fail("DIRECTORY_EXISTS")
+    # Everything under top from here on was created by this call, so a
+    # failure removes top and only top.
     try:
+        os.chmod(top,0o700)
+        if owned(top) is None or stat.S_IMODE(os.lstat(top).st_mode)!=0o700:
+            raise Fail("DIRECTORY_REFUSED")
+        fd=os.open(top+"/"+MARK,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|CLOEXEC,0o600)
+        try:
+            view=memoryview(MAGIC+nonce.encode("ascii")+b"\n")
+            while view:
+                view=view[os.write(fd,view):]
+        finally:
+            os.close(fd)
+        os.mkdir(directory,0o700)
         os.chmod(directory,0o700)
         if owned(directory) is None or stat.S_IMODE(os.lstat(directory).st_mode)!=0o700:
             raise Fail("DIRECTORY_REFUSED")
@@ -264,7 +370,7 @@ def prepare(base,directory,repo,sha,ref):
                     os.close(fd)
     except Exception as exc:
         try:
-            erase(directory)
+            erase(top)
         except Fail:
             pass
         if isinstance(exc,Fail):
@@ -312,6 +418,11 @@ def read(full,info,limit):
 def collect(directory,repo,sha,max_file,max_total,max_entries):
     if not absolute(repo) or not SHA.fullmatch(sha):
         raise Fail("ARGUMENT_INVALID")
+    top=os.path.dirname(directory)
+    if owned(top) is None:
+        raise Fail("DIRECTORY_MISSING")
+    if not marked(top,None):
+        raise Fail("DIRECTORY_REFUSED")
     if owned(directory) is None:
         raise Fail("DIRECTORY_MISSING")
     items=tree(repo,sha)
@@ -388,10 +499,16 @@ def collect(directory,repo,sha,max_file,max_total,max_entries):
     return {"ok":True,"entries":report}
 
 
-def remove(directory):
-    if owned(directory) is None:
+def remove(directory,nonce):
+    # Only a directory a prepare made: owned by the login user, holding a
+    # valid marker (with this nonce, when given) and nothing but the files
+    # directory besides it.
+    top=os.path.dirname(directory)
+    if owned(top) is None:
         return {"ok":True,"state":"ALREADY_GONE"}
-    erase(directory)
+    if not set(os.listdir(top))<={MARK,FILES} or not marked(top,nonce):
+        raise Fail("DIRECTORY_REFUSED")
+    erase(top)
     return {"ok":True,"state":"REMOVED"}
 
 
@@ -404,12 +521,12 @@ def main(args):
     if (not absolute(base) or not directory.startswith(base+"/") or
             NAME.fullmatch(directory[len(base)+1:]) is None):
         raise Fail("DIRECTORY_REFUSED")
-    if op=="prepare" and len(rest)==3:
+    if op=="prepare" and len(rest)==4:
         return prepare(base,directory,*rest)
     if op=="collect" and len(rest)==5 and all(COUNT.fullmatch(word) for word in rest[2:]):
         return collect(directory,rest[0],rest[1],*(int(word) for word in rest[2:]))
-    if op=="remove" and not rest:
-        return remove(directory)
+    if op=="remove" and len(rest)<=1 and all(NONCE.fullmatch(word) for word in rest):
+        return remove(directory,rest[0] if rest else None)
     raise Fail("ARGUMENT_INVALID")
 
 
@@ -462,10 +579,15 @@ def _target(user, host):
     return user + '@' + host
 
 
+def _token():
+    """A fresh random 32-hex word (directory name part or prepare nonce)."""
+    return os.urandom(16).hex()
+
+
 def _directory_ok(base, directory):
     return (_absolute(base) and type(directory) is str and
-            re.fullmatch(re.escape(base) + r'/llmtool-run-dir\.[0-9a-f]{32}', directory)
-            is not None)
+            re.fullmatch(re.escape(base) + r'/llmtool-run-dir\.[0-9a-f]{32}/' + _FILES,
+                         directory) is not None)
 
 
 def _relative_ok(path):
@@ -509,10 +631,12 @@ def _call(target, words, timeout, limit, transport):
     return value
 
 
-def _remove_state(target, base, directory, timeout, transport):
+def _remove_state(target, base, directory, timeout, transport, nonce=None):
+    words = ['remove', str(timeout), base, directory]
+    if nonce is not None:
+        words.append(nonce)
     try:
-        value = _call(target, ['remove', str(timeout), base, directory],
-                      timeout, _SMALL_ANSWER_LIMIT, transport)
+        value = _call(target, words, timeout, _SMALL_ANSWER_LIMIT, transport)
     except _Refused as exc:
         return {'ok': False, 'code': exc.code}
     state = value.get('state')
@@ -522,8 +646,8 @@ def _remove_state(target, base, directory, timeout, transport):
     return {'ok': True, 'state': value['state']}
 
 
-def _removal(target, base, directory, timeout, transport):
-    reply = _remove_state(target, base, directory, timeout, transport)
+def _removal(target, base, directory, timeout, transport, nonce=None):
+    reply = _remove_state(target, base, directory, timeout, transport, nonce)
     return reply['state'] if reply['ok'] else reply['code']
 
 
@@ -533,6 +657,8 @@ def prepare(*, user, host, repo_path, sha, ref, timeout, base=_DEFAULT_BASE,
 
     ``ref`` is fetched from the host repository's ``origin`` and must be
     exactly ``sha``. Success: ``{'ok': True, 'directory': ..., 'commit': sha}``.
+    On failure the removal attempted afterwards carries this call's nonce, so
+    it deletes only a directory this same call created.
     """
     target = _target(user, host)
     if (target is None or not _absolute(base) or not _absolute(repo_path) or
@@ -540,16 +666,20 @@ def prepare(*, user, host, repo_path, sha, ref, timeout, base=_DEFAULT_BASE,
             type(ref) is not str or _REF.fullmatch(ref) is None or
             not _count(timeout, 1)):
         return {'ok': False, 'code': ARGUMENT_INVALID, 'removal': None}
-    directory = base + '/' + _NAME_PREFIX + os.urandom(16).hex()
+    directory = base + '/' + _NAME_PREFIX + _token() + '/' + _FILES
+    nonce = _token()
+    if not _directory_ok(base, directory) or _NONCE.fullmatch(nonce) is None:
+        return {'ok': False, 'code': ARGUMENT_INVALID, 'removal': None}
     try:
-        value = _call(target, ['prepare', str(timeout), base, directory, repo_path, sha, ref],
+        value = _call(target, ['prepare', str(timeout), base, directory, repo_path, sha, ref,
+                               nonce],
                       timeout, _SMALL_ANSWER_LIMIT, transport)
         if (set(value) != {'ok', 'directory', 'commit'} or
                 value['directory'] != directory or value['commit'] != sha):
             raise _Refused(ANSWER_MALFORMED)
     except _Refused as exc:
         return {'ok': False, 'code': exc.code,
-                'removal': _removal(target, base, directory, timeout, transport)}
+                'removal': _removal(target, base, directory, timeout, transport, nonce)}
     return {'ok': True, 'directory': directory, 'commit': sha}
 
 
@@ -633,8 +763,10 @@ def collect(*, user, host, repo_path, directory, sha, max_file_bytes, max_total_
 
 
 def remove(*, user, host, directory, timeout, base=_DEFAULT_BASE, transport=None):
-    """Delete a directory ``prepare`` could have made.
+    """Delete a directory ``prepare`` could have made, with its parent.
 
+    The host refuses (``DIRECTORY_REFUSED``) unless the parent holds this
+    module's marker and nothing besides the marker and ``directory``.
     Success: ``{'ok': True, 'state': 'REMOVED' | 'ALREADY_GONE'}``.
     """
     target = _target(user, host)

@@ -8,6 +8,7 @@ temporary base directory.
 """
 
 import ast
+import concurrent.futures
 import json
 import os
 import re
@@ -20,12 +21,22 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None
+
 from llmtool import remote_run_dir as rrd
 
 _PACKAGE = Path(rrd.__file__).resolve().parent
 USER = 'runner'
 HOST = 'build-host.example'
 NAME = re.compile(r'llmtool-run-dir\.[0-9a-f]{32}\Z')
+
+
+def _run_path(base, hex_part):
+    """The files directory a prepare would name for this 32-hex name part."""
+    return Path(base) / ('llmtool-run-dir.' + hex_part) / 'files'
 
 
 def _env():
@@ -160,6 +171,11 @@ class HostProgramTests(unittest.TestCase):
         self.assertTrue(reply['ok'], reply)
         return Path(reply['directory'])
 
+    def prepare_with(self, *tokens, sha=None, ref='main'):
+        """Prepare with fixed name and nonce words (in that order)."""
+        with mock.patch.object(rrd, '_token', side_effect=list(tokens)):
+            return self.prepare(sha=sha, ref=ref)
+
     # Prepare -------------------------------------------------------------
 
     def test_prepare_holds_exactly_the_commit_files_in_a_private_directory(self):
@@ -167,12 +183,15 @@ class HostProgramTests(unittest.TestCase):
         self.assertEqual(set(reply), {'ok', 'directory', 'commit'})
         self.assertEqual(reply['commit'], self.sha_two)
         directory = Path(reply['directory'])
-        self.assertEqual(directory.parent, self.base)
-        self.assertRegex(directory.name, NAME)
-        info = os.lstat(directory)
-        self.assertTrue(stat.S_ISDIR(info.st_mode))
-        self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
-        self.assertEqual(info.st_uid, os.getuid())
+        self.assertEqual(directory.name, 'files')
+        self.assertEqual(directory.parent.parent, self.base)
+        self.assertRegex(directory.parent.name, NAME)
+        self.assertEqual(sorted(os.listdir(directory.parent)), ['files', 'marker'])
+        for path in (directory.parent, directory):
+            info = os.lstat(path)
+            self.assertTrue(stat.S_ISDIR(info.st_mode))
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o700)
+            self.assertEqual(info.st_uid, os.getuid())
         self.assertEqual(_listing(directory), {
             '.gitattributes', 'a.txt', 'dir', 'dir/b.txt', 'ignored.txt', 'link', 'run.sh'})
         self.assertEqual((directory / 'a.txt').read_bytes(), b'alpha two\n')
@@ -201,6 +220,80 @@ class HostProgramTests(unittest.TestCase):
                                  'removal': 'ALREADY_GONE'})
         self.assertEqual(list(self.base.iterdir()), [])
         self.assertEqual(self.host.ops(), ['prepare', 'remove'])
+
+    def test_prepare_never_removes_an_existing_directory_with_its_name(self):
+        name = '1' * 32
+        existing = _run_path(self.base, name)
+        existing.mkdir(parents=True)
+        (existing / 'keep.txt').write_bytes(b'keep\n')
+        reply = self.prepare_with(name, '2' * 32)
+        self.assertEqual(reply, {'ok': False, 'code': 'DIRECTORY_EXISTS',
+                                 'removal': 'DIRECTORY_REFUSED'})
+        self.assertEqual(_listing(existing.parent), {'files', 'files/keep.txt'})
+        self.assertEqual((existing / 'keep.txt').read_bytes(), b'keep\n')
+        self.assertEqual(self.host.ops(), ['prepare', 'remove'])
+
+    def test_prepare_cleanup_is_bound_to_the_directory_this_call_made(self):
+        name = '3' * 32
+        first = self.prepare_with(name, '4' * 32)
+        self.assertTrue(first['ok'], first)
+        directory = Path(first['directory'])
+        (directory / 'a.txt').write_bytes(b'edited\n')
+        # A second prepare that draws the same name must not remove the
+        # first one's directory, although it carries a valid marker.
+        second = self.prepare_with(name, '5' * 32)
+        self.assertEqual(second, {'ok': False, 'code': 'DIRECTORY_EXISTS',
+                                  'removal': 'DIRECTORY_REFUSED'})
+        self.assertEqual((directory / 'a.txt').read_bytes(), b'edited\n')
+        reply = self.collect(str(directory))
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual([entry['path'] for entry in reply['entries']], ['a.txt'])
+
+    def test_a_prepare_failure_after_creation_removes_what_it_made(self):
+        class Garbled(LocalHost):
+            def __call__(self, argv, script, timeout):
+                done = super().__call__(argv, script, timeout)
+                if _words(argv)[0] == 'prepare':
+                    return subprocess.CompletedProcess(argv, 0, b'not json', b'')
+                return done
+        host = Garbled()
+        reply = rrd.prepare(user=USER, host=HOST, repo_path=str(self.repo),
+                            sha=self.sha_two, ref='main', timeout=120,
+                            base=str(self.base), transport=host)
+        self.assertEqual(reply, {'ok': False, 'code': 'ANSWER_MALFORMED', 'removal': 'REMOVED'})
+        self.assertEqual(list(self.base.iterdir()), [])
+        self.assertEqual(host.ops(), ['prepare', 'remove'])
+        prepare_words, remove_words = (_words(argv) for argv, _ in host.calls)
+        # The removal carries the prepare's own nonce.
+        self.assertEqual(remove_words, ['remove', '120', str(self.base), prepare_words[3],
+                                        prepare_words[7]])
+
+    def test_concurrent_prepares_on_one_repository_each_get_their_commit(self):
+        _git('-C', self.root / 'origin', 'branch', 'older', self.sha_one)
+        jobs = [(self.sha_two, 'main'), (self.sha_one, 'older')] * 3
+        with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
+            replies = list(pool.map(lambda job: self.prepare(sha=job[0], ref=job[1]), jobs))
+        for (sha, _), reply in zip(jobs, replies):
+            with self.subTest(sha=sha):
+                self.assertTrue(reply['ok'], reply)
+                self.assertEqual(reply['commit'], sha)
+        self.assertEqual(len({reply['directory'] for reply in replies}), len(jobs))
+
+    @unittest.skipIf(fcntl is None, 'flock is required')
+    def test_prepare_waits_for_the_repository_lock_only_within_its_limit(self):
+        fd = os.open(self.repo, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        directory = str(_run_path(self.base, '7' * 32))
+        done = subprocess.run([sys.executable, '-I', '-', 'prepare', '1', str(self.base),
+                               directory, str(self.repo), self.sha_two, 'main', '8' * 32],
+                              input=rrd._HOST_SCRIPT.encode('utf-8'), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=120, check=False, env=_env())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {'ok': False, 'code': 'HOST_TIMEOUT'})
+        self.assertEqual(list(self.base.iterdir()), [])
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.prepared()
 
     # Collect -------------------------------------------------------------
 
@@ -262,7 +355,7 @@ class HostProgramTests(unittest.TestCase):
                     (directory / name).write_bytes(data)
                 reply = self.collect(str(directory), **bounds)
                 self.assertEqual(reply, {'ok': False, 'code': code, 'removal': 'REMOVED'})
-                self.assertFalse(os.path.lexists(directory))
+                self.assertFalse(os.path.lexists(directory.parent))
                 self.assertEqual(self.host.ops(), ['prepare', 'collect', 'remove'])
 
     def test_collect_at_exact_bounds_returns_everything(self):
@@ -295,7 +388,7 @@ class HostProgramTests(unittest.TestCase):
                 reply = rrd.collect(**arguments)
                 self.assertEqual(reply, {'ok': False, 'code': 'ARGUMENT_INVALID',
                                          'removal': 'REMOVED'})
-                self.assertFalse(os.path.lexists(directory))
+                self.assertFalse(os.path.lexists(directory.parent))
                 self.assertEqual(self.host.ops(), ['prepare', 'remove'])
 
     def test_collect_of_a_missing_directory_has_its_own_code(self):
@@ -311,16 +404,19 @@ class HostProgramTests(unittest.TestCase):
         directory = self.prepared()
         os.chmod(directory / 'dir', 0o500)
         self.assertEqual(self.remove(str(directory)), {'ok': True, 'state': 'REMOVED'})
-        self.assertFalse(os.path.lexists(directory))
+        self.assertFalse(os.path.lexists(directory.parent))
         self.assertEqual(self.remove(str(directory)), {'ok': True, 'state': 'ALREADY_GONE'})
 
     def test_remove_refuses_paths_prepare_could_not_have_made(self):
         base = str(self.base)
-        for directory in (base, base + '/other', base + '/llmtool-run-dir.' + 'A' * 32,
-                          base + '/llmtool-run-dir.' + 'a' * 31,
-                          base + '/sub/llmtool-run-dir.' + 'a' * 32,
-                          str(self.root) + '/llmtool-run-dir.' + 'a' * 32,
-                          base + '/../runs/llmtool-run-dir.' + 'a' * 32, None, 7):
+        for directory in (base, base + '/other', base + '/llmtool-run-dir.' + 'A' * 32 + '/files',
+                          base + '/llmtool-run-dir.' + 'a' * 31 + '/files',
+                          base + '/llmtool-run-dir.' + 'a' * 32,
+                          base + '/llmtool-run-dir.' + 'a' * 32 + '/other',
+                          base + '/llmtool-run-dir.' + 'a' * 32 + '/files/x',
+                          base + '/sub/llmtool-run-dir.' + 'a' * 32 + '/files',
+                          str(self.root) + '/llmtool-run-dir.' + 'a' * 32 + '/files',
+                          base + '/../runs/llmtool-run-dir.' + 'a' * 32 + '/files', None, 7):
             with self.subTest(directory=directory):
                 self.assertEqual(self.remove(directory),
                                  {'ok': False, 'code': 'DIRECTORY_REFUSED'})
@@ -330,29 +426,71 @@ class HostProgramTests(unittest.TestCase):
         kept = self.root / 'kept'
         kept.mkdir()
         (kept / 'keep.txt').write_bytes(b'keep\n')
+        (kept / 'files').mkdir()
         link = self.base / ('llmtool-run-dir.' + 'b' * 32)
         os.symlink(str(kept), link)
         plain = self.base / ('llmtool-run-dir.' + 'c' * 32)
         plain.write_bytes(b'plain\n')
         for path in (link, plain):
             with self.subTest(path=path.name):
-                self.assertEqual(self.remove(str(path)),
+                self.assertEqual(self.remove(str(path / 'files')),
                                  {'ok': False, 'code': 'DIRECTORY_REFUSED'})
         self.assertEqual((kept / 'keep.txt').read_bytes(), b'keep\n')
+        self.assertTrue((kept / 'files').is_dir())
         self.assertTrue(os.path.islink(link))
         self.assertEqual(plain.read_bytes(), b'plain\n')
+
+    def test_remove_of_a_prepared_directory_replaced_by_a_link_never_follows_it(self):
+        kept = self.root / 'kept'
+        kept.mkdir()
+        (kept / 'keep.txt').write_bytes(b'keep\n')
+        directory = self.prepared()
+        shutil.rmtree(directory)
+        os.symlink(str(kept), directory)
+        reply = self.collect(str(directory))
+        self.assertEqual(reply, {'ok': False, 'code': 'DIRECTORY_REFUSED', 'removal': 'REMOVED'})
+        self.assertFalse(os.path.lexists(directory.parent))
+        self.assertEqual(_listing(kept), {'keep.txt'})
+
+    def test_remove_and_collect_refuse_a_valid_name_without_a_prepare_marker(self):
+        unrelated = _run_path(self.base, '6' * 32)
+        unrelated.mkdir(parents=True)
+        (unrelated / 'keep.txt').write_bytes(b'keep\n')
+        self.assertEqual(self.remove(str(unrelated)), {'ok': False, 'code': 'DIRECTORY_REFUSED'})
+        self.assertEqual(self.collect(str(unrelated)),
+                         {'ok': False, 'code': 'DIRECTORY_REFUSED',
+                          'removal': 'DIRECTORY_REFUSED'})
+        self.assertEqual(_listing(unrelated.parent), {'files', 'files/keep.txt'})
+
+    def test_remove_refuses_a_marker_that_is_wrong_or_has_company(self):
+        extra = self.prepared()
+        (extra.parent / 'other.txt').write_bytes(b'other\n')
+        forged = self.prepared()
+        (forged.parent / 'marker').write_bytes(b'not the marker\n')
+        replaced = self.prepared()
+        (replaced.parent / 'marker').unlink()
+        os.symlink(str(extra.parent / 'marker'), replaced.parent / 'marker')
+        for directory in (extra, forged, replaced):
+            with self.subTest(directory=directory.parent.name):
+                self.assertEqual(self.remove(str(directory)),
+                                 {'ok': False, 'code': 'DIRECTORY_REFUSED'})
+                self.assertTrue((directory / 'a.txt').is_file())
 
     # Shell metacharacters on the host side --------------------------------
 
     def test_host_program_refuses_metacharacters_it_receives_directly(self):
-        directory = str(self.base) + '/llmtool-run-dir.' + 'd' * 32
-        marker = self.root / 'marker'
+        directory = str(_run_path(self.base, 'd' * 32))
+        nonce = 'f' * 32
+        marker = self.root / 'touched'
         cases = (
             ['prepare', '30', str(self.base), directory, str(self.repo), self.sha_two,
-             'main;touch ' + str(marker)],
+             'main;touch ' + str(marker), nonce],
             ['prepare', '30', str(self.base), directory, str(self.repo),
-             self.sha_two + '$(touch ' + str(marker) + ')', 'main'],
+             self.sha_two + '$(touch ' + str(marker) + ')', 'main', nonce],
+            ['prepare', '30', str(self.base), directory, str(self.repo), self.sha_two,
+             'main', nonce[:-1] + ';'],
             ['remove', '30', str(self.base), directory + '`touch ' + str(marker) + '`'],
+            ['remove', '30', str(self.base), directory, '$(touch ' + str(marker) + ')'],
         )
         for words in cases:
             with self.subTest(words=words):
@@ -364,13 +502,13 @@ class HostProgramTests(unittest.TestCase):
                 self.assertIn(json.loads(done.stdout)['code'],
                               ('ARGUMENT_INVALID', 'DIRECTORY_REFUSED'))
         self.assertFalse(os.path.lexists(marker))
-        self.assertFalse(os.path.lexists(directory))
+        self.assertEqual(list(self.base.iterdir()), [])
 
 
 class MacSideTests(unittest.TestCase):
     base = '/tmp'
     sha = '0123456789abcdef0123456789abcdef01234567'
-    directory = '/tmp/llmtool-run-dir.' + 'e' * 32
+    directory = '/tmp/llmtool-run-dir.' + 'e' * 32 + '/files'
 
     def test_metacharacters_are_refused_before_any_call(self):
         never = Scripted(lambda words: AssertionError('called'))
@@ -390,7 +528,8 @@ class MacSideTests(unittest.TestCase):
                     {'ok': False, 'code': 'ARGUMENT_INVALID', 'removal': None})
         for directory in (self.directory + ';true', self.directory + '$(true)',
                           self.directory + '`true`', self.directory + ' x',
-                          '/tmp/llmtool-run-dir.$(true)' + 'e' * 25):
+                          '/tmp/llmtool-run-dir.$(true)' + 'e' * 25 + '/files',
+                          '/tmp/llmtool-run-dir.' + 'e' * 32 + '/files;true'):
             with self.subTest(directory=directory):
                 self.assertEqual(
                     rrd.remove(user=USER, host=HOST, directory=directory, timeout=30,
@@ -422,9 +561,12 @@ class MacSideTests(unittest.TestCase):
         self.assertEqual(timeout, 45)
         self.assertEqual(argv[0], 'ssh')
         self.assertEqual(argv[argv.index('--') + 1], USER + '@' + HOST)
-        self.assertEqual(_words(argv), ['prepare', '45', '/tmp', result['directory'],
-                                        '/srv/repo-one', self.sha, 'refs/pull/12/head'])
-        self.assertRegex(result['directory'], r'\A/tmp/llmtool-run-dir\.[0-9a-f]{32}\Z')
+        words = _words(argv)
+        self.assertEqual(words[:7], ['prepare', '45', '/tmp', result['directory'],
+                                     '/srv/repo-one', self.sha, 'refs/pull/12/head'])
+        self.assertEqual(len(words), 8)
+        self.assertRegex(words[7], r'\A[0-9a-f]{32}\Z')
+        self.assertRegex(result['directory'], r'\A/tmp/llmtool-run-dir\.[0-9a-f]{32}/files\Z')
 
     def test_the_callers_timeout_is_the_only_one_and_a_timeout_has_its_own_code(self):
         host = Scripted(lambda words: subprocess.TimeoutExpired('ssh', 37))
@@ -434,6 +576,9 @@ class MacSideTests(unittest.TestCase):
         self.assertEqual(host.ops(), ['prepare', 'remove'])
         self.assertEqual([timeout for _, timeout in host.calls], [37, 37])
         self.assertEqual([_words(argv)[1] for argv, _ in host.calls], ['37', '37'])
+        prepare_words, remove_words = (_words(argv) for argv, _ in host.calls)
+        self.assertEqual(remove_words, ['remove', '37', '/tmp', prepare_words[3],
+                                        prepare_words[7]])
 
     def test_connection_failures_have_their_own_code(self):
         for failure in (OSError('no ssh'), ConnectionError('reset'), (255, b'')):
