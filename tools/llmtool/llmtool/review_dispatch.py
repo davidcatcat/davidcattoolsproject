@@ -381,7 +381,7 @@ def _select_reviewer(task, requested=None, *, store=None, kind='formal'):
         task if type(task) is dict else None, store)
     if families is None:
         _refuse('REVIEWER_FAMILY_UNSUPPORTED')
-    if kind == 'security':
+    if kind == review_classify.KIND_SECURITY:
         if requested is not None:
             if requested not in _FORMAL_REVIEWERS:
                 _refuse('REVIEWER_INVALID')
