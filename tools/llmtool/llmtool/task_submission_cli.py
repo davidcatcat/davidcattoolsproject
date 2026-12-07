@@ -7337,6 +7337,9 @@ def _require_gw_agent_served_model(route_config, served_model, role, *, owner_ov
 # gw-agent has no card delivery; each launched run records NOT_DELIVERED.
 _SKILL_CARD_ROUTES = {'agy': 'agy', 'claude': 'claude-developer',
                       'opencode': 'opencode-developer'}
+# #3715: the card pin's own fetch of origin/main failed, so the pinned main
+# commit could not be confirmed. A fixed code, with no fetch output, URL or path.
+SKILL_MANIFEST_FETCH_FAILED = 'SKILL_MANIFEST_FETCH_FAILED'
 
 
 def _developer_card_prefix(task, registration, provider):
@@ -7349,8 +7352,9 @@ def _developer_card_prefix(task, registration, provider):
     Fail closed, before any store write or provider call: a failed pin is
     <PROVIDER>_SKILL_PIN_FAILED, a card missing at the pin is
     <PROVIDER>_ROLE_CARD_MISSING, unsafe card text is
-    <PROVIDER>_SKILL_TEXT_REFUSED, and any other card build failure (not on
-    main, not a file, not UTF-8, prefix over 14 KiB) keeps its
+    <PROVIDER>_SKILL_TEXT_REFUSED, a failed fetch of origin/main that leaves
+    the pin unresolved is SKILL_MANIFEST_FETCH_FAILED, and any other card build
+    failure (not on main, not a file, not UTF-8, prefix over 14 KiB) keeps its
     SKILL_MANIFEST_* code. The legacy whole-file manifest is not used.
     """
     route = _SKILL_CARD_ROUTES[provider]
@@ -7373,9 +7377,22 @@ def _developer_card_prefix(task, registration, provider):
         except skill_manifest.SkillManifestError as exc:
             if exc.code in (skill_manifest.SKILL_MANIFEST_COMMIT_NOT_LOCAL,
                             skill_manifest.SKILL_MANIFEST_COMMIT_NOT_ON_MAIN):
-                source_freshness._fetch_origin_main(registration.root)
-                built = skill_manifest.build_role_cards(
-                    registration.root, pinned, route, main_ref=skill_manifest.DEFAULT_MAIN_REF)
+                # #3715: name a failed fetch as its own cause. A successful
+                # fetch that still cannot place the commit keeps the existing
+                # not-on-main refusal.
+                fetched = source_freshness._fetch_origin_main(registration.root)
+                try:
+                    built = skill_manifest.build_role_cards(
+                        registration.root, pinned, route,
+                        main_ref=skill_manifest.DEFAULT_MAIN_REF)
+                except skill_manifest.SkillManifestError as retry_exc:
+                    if retry_exc.code not in (
+                            skill_manifest.SKILL_MANIFEST_COMMIT_NOT_LOCAL,
+                            skill_manifest.SKILL_MANIFEST_COMMIT_NOT_ON_MAIN):
+                        raise
+                    code = (skill_manifest.SKILL_MANIFEST_COMMIT_NOT_ON_MAIN
+                            if fetched else SKILL_MANIFEST_FETCH_FAILED)
+                    raise _prelaunch_error(code, code) from None
             else:
                 raise
     except skill_manifest.SkillManifestError as exc:

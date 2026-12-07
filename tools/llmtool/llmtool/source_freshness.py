@@ -111,18 +111,19 @@ def read_pin():
 
 
 def _fetch_origin_main(repo_root):
-    """Fetch origin/main once.
+    """Fetch origin/main once and report whether it succeeded.
 
     No wall-clock limit applies unless _FETCH_TIMEOUT_SECONDS is numeric; then
     the full process group is stopped when it passes. A stalled transfer ends
-    through Git's low-speed setting. Failure is silent; callers read the
-    tracking ref or the object afterwards and refuse as before.
+    through Git's low-speed setting. Returns True only when the fetch started
+    and exited zero; a start error, a non-zero exit and a stopped fetch all
+    return False. No output text, URL or path is returned.
     """
     home = os.environ.get('HOME') or os.path.expanduser('~')
     try:
         env = github_identity.ai_github_env(os.environ, home)
     except (ValueError, TypeError):
-        return
+        return False
     env['GIT_TERMINAL_PROMPT'] = '0'
     argv = ['git',
             '-c', f'http.lowSpeedLimit={_FETCH_STALL_BYTES_PER_SECOND}',
@@ -134,7 +135,7 @@ def _fetch_origin_main(repo_root):
             text=True, env=env,
             start_new_session=True)
     except OSError:
-        return
+        return False
     try:
         process.communicate(timeout=_FETCH_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
@@ -143,6 +144,7 @@ def _fetch_origin_main(repo_root):
         except ProcessLookupError:
             pass
         process.communicate()
+    return process.returncode == 0
 
 
 def code_tree():
