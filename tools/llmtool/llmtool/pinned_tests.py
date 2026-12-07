@@ -150,12 +150,17 @@ def _name_finder(names):
 _WORD = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 
 
-def _word_finder(words):
-    """Return a function telling whether a text holds one of ``words`` whole."""
-    pattern = re.compile(
-        r'(?<![A-Za-z0-9_])(?:' + '|'.join(sorted(map(re.escape, words))) +
-        r')(?![A-Za-z0-9_])')
-    return lambda source: pattern.search(source) is not None
+# A whole word in the sense of _name_finder: a maximal run of these characters.
+# Splitting a text once into its words and testing set membership gives the
+# same answer as one whole-word pattern search per name, without reading the
+# text again for every changed name (#3735 follow-up: one search per changed
+# name over every test module took about 30 s for a Task changing many names).
+_TOKEN = re.compile(r'[A-Za-z0-9_]+')
+
+
+def _words(source):
+    """Every whole word of ``source``, as a set."""
+    return set(_TOKEN.findall(source))
 
 
 def _stem(path):
@@ -379,8 +384,7 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
         found = set()
         carriers = _carriers(files, changed_by_path, read, head, test_module,
                              check_deadline)
-        groups = [({name}, _name_finder({name}),
-                   None if carriers is None else _word_finder(carriers[path, name]))
+        groups = [(name, None if carriers is None else carriers[path, name])
                   for path, names in sorted(changed_by_path.items())
                   for name in sorted(names)]
         can_name_any = _name_finder(changed_names)
@@ -400,14 +404,18 @@ def pinned_test_modules(*, base, head, list_files, read, test_module,
             references = None
             if not can_name_any(source):
                 continue
-            for names, can_name, can_carry in groups:
-                if not can_name(source):
+            # A non-ASCII text is always parsed for a name (see _name_finder);
+            # the carrier test is a plain whole-word test for any text.
+            plain = source.isascii()
+            words = _words(source)
+            for name, carried_by in groups:
+                if plain and name not in words:
                     continue
-                if can_carry is not None and not can_carry(source):
+                if carried_by is not None and words.isdisjoint(carried_by):
                     continue
                 if references is None:
                     references = _references(source)
-                if references & names:
+                if name in references:
                     found.add(module)
                     break
         # Parsing the last test module may have reached the deadline.
