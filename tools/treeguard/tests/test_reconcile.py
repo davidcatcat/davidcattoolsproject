@@ -213,11 +213,47 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(self.items(report), ['<entry 0>'])
 
     def test_malformed_entry_does_not_make_records_silently_gone(self):
-        # The entry cannot be compared against, so the record is flagged
-        # invalid; it is never silently reported gone.
+        # Only the entry's locked field is malformed; the record matches the
+        # entry on every other valid field, so the only finding is the
+        # entry's own MALFORMED_ENTRY -- and the record is never silently
+        # reported gone.
         entry = {'path': '/tmp/wt-a', 'branch': 'main', 'head': 'a' * 40, 'locked': 1}
         report = reconcile([_record()], [entry])
         self.assertEqual(self.reasons(report), [MALFORMED_ENTRY])
+
+    def test_malformed_entry_still_compared_on_its_valid_fields(self):
+        # The entry's locked field is malformed, but its path, branch and
+        # head are valid: the record is compared against those valid fields
+        # and every mismatch is kept with its own reason; the record is
+        # never silently reported gone.
+        for bad_entry in (
+            {'path': '/tmp/wt-a', 'branch': 'feature', 'head': 'b' * 40,
+             'locked': 'yes'},
+            {'path': '/tmp/wt-a', 'branch': 'feature', 'head': 'b' * 40},
+        ):
+            with self.subTest(entry=bad_entry):
+                report = reconcile([_record()], [bad_entry])
+                self.assertFalse(report.consistent)
+                self.assertEqual(len(report.findings), 2)
+                self.assertEqual(report.findings[0].item, '/tmp/wt-a')
+                self.assertEqual(
+                    report.findings[0].reasons,
+                    (BRANCH_MISMATCH, HEAD_MISMATCH))
+                self.assertEqual(report.findings[1].item, '<entry 0>')
+                self.assertEqual(report.findings[1].reasons, (MALFORMED_ENTRY,))
+                self.assertEqual(
+                    self.reasons(report),
+                    [BRANCH_MISMATCH, HEAD_MISMATCH, MALFORMED_ENTRY])
+                self.assertNotIn(GONE, self.reasons(report))
+
+    def test_entry_without_usable_path_cannot_hide_a_gone_record(self):
+        # No usable path on the entry means no observed worktree to
+        # compare; the record is reported gone alongside the entry's own
+        # finding.
+        entry = {'branch': 'main', 'head': 'a' * 40, 'locked': True}
+        report = reconcile([_record()], [entry])
+        self.assertEqual(self.reasons(report), [GONE, MALFORMED_ENTRY])
+        self.assertEqual(self.items(report), ['/tmp/wt-a', '<entry 0>'])
 
     def test_unrecorded_worktree_reported_once_each(self):
         report = reconcile([], [_entry(path='/tmp/wt-1'), _entry(path='/tmp/wt-2')])

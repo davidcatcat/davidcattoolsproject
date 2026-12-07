@@ -19,9 +19,15 @@ The reason codes are stable, upper-case strings defined below, documented in
 their fixed order (``REASON_ORDER``).  Findings appear in the report in
 input order: registry records in the order given, then observed entries in
 the order given; a record or entry that needs several reasons is one finding
-carrying all of them, never only the first and never split across findings.  A record that matches its
-listed, locked worktree on path, branch and head produces no finding, and a
-report with no findings says the registry is consistent.
+carrying all of them, never only the first and never split across findings.
+A record is compared with the observed entry that names the same path,
+field by field: every valid field of the entry participates, so a differing
+branch or head is always reported with its own reason even when another
+field of the entry is missing or wrong-typed; such a field is left out of
+the record comparison and covered by the entry's own finding, and a record
+is reported ``GONE`` only when no entry names its path at all.  A record
+that matches its listed, locked worktree on path, branch and head produces
+no finding, and a report with no findings says the registry is consistent.
 """
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Sequence, Tuple
@@ -144,6 +150,22 @@ def _item_label(position: int, kind: str) -> str:
     return '<%s %d>' % (kind, position)
 
 
+def _valid_field(mapping: Mapping[str, Any], key: str,
+                 expected) -> Tuple[bool, Any]:
+    """Whether ``mapping[key]`` is present and of the expected kind.
+
+    Returns ``(ok, value)``; ``ok`` is false when the key is missing or the
+    value is of the wrong kind (blank strings do not count as usable), so a
+    caller can compare only the fields that are actually well-formed.
+    """
+    value = mapping.get(key)
+    if expected is bool:
+        return isinstance(value, bool), value
+    if expected is str:
+        return isinstance(value, str) and bool(value.strip()), value
+    return False, value
+
+
 def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[str, Any]]) -> ReconcileReport:
     """Compare registry records against observed worktree entries.
 
@@ -163,13 +185,13 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
     findings: list = []
 
     # Pass one: one finding per record that needs attention, carrying every
-    # reason that applies to it.  A well-formed entry is the only one a
-    # record can be compared against; if a malformed entry is the only
-    # entry for the record's path, the record cannot be compared at all
-    # (the entry's own finding covers it), so it is neither silently gone
-    # nor compared.  A usable path is always preserved as recorded, even
-    # on an invalid record, so a matching observed worktree is never
-    # falsely called unrecorded.
+    # reason that applies to it.  A record is compared against the first
+    # entry with a usable path that equals its own, field by field: the
+    # entry's valid fields participate, its malformed fields do not (the
+    # entry's own MALFORMED_ENTRY finding covers those), and only a record
+    # with no such entry at all is GONE.  A usable path is always preserved
+    # as recorded, even on an invalid record, so a matching observed
+    # worktree is never falsely called unrecorded.
     recorded_paths = set()
     for index, record in enumerate(records):
         if isinstance(record, Mapping):
@@ -184,35 +206,41 @@ def reconcile(records: Sequence[Mapping[str, Any]], entries: Sequence[Mapping[st
                 Finding(_item_label(index, 'record'), (INVALID_RECORD,), problems))
             continue
         recorded_paths.add(record['path'])
+        # The record's observed worktree is the first entry with a usable
+        # path equal to the record's.  Its valid fields are compared one by
+        # one: a field that is present and of the right kind takes part in
+        # the comparison (a differing branch or head therefore always gets
+        # its own reason), while a field that is missing or wrong-typed is
+        # left out -- the entry's own MALFORMED_ENTRY finding covers it.
         observed = None
         for entry in entries:
-            if isinstance(entry, Mapping) and not _bad_fields(entry, _ENTRY_REQUIRED):
-                if entry['path'] == record['path']:
-                    observed = entry
-                    break
+            if not isinstance(entry, Mapping):
+                continue
+            path_ok, path = _valid_field(entry, 'path', str)
+            if path_ok and path == record['path']:
+                observed = entry
+                break
         if observed is None:
-            path_anywhere = any(
-                isinstance(entry, Mapping) and entry.get('path') == record['path']
-                for entry in entries
-            )
-            if not path_anywhere:
-                findings.append(
-                    Finding(record['path'], (GONE,),
-                            (('observed', 'path absent from the worktree list'),)))
+            findings.append(
+                Finding(record['path'], (GONE,),
+                        (('observed', 'path absent from the worktree list'),)))
             continue
         reasons: list = []
         details: list = []
-        if observed['locked'] is not True:
+        locked_ok, locked = _valid_field(observed, 'locked', bool)
+        if locked_ok and locked is not True:
             reasons.append(UNLOCKED)
-            details.append(('locked', str(observed['locked'])))
-        if observed['branch'] != record['branch']:
+            details.append(('locked', str(locked)))
+        branch_ok, branch = _valid_field(observed, 'branch', str)
+        if branch_ok and branch != record['branch']:
             reasons.append(BRANCH_MISMATCH)
             details.append(('recorded', record['branch']))
-            details.append(('observed', observed['branch']))
-        if observed['head'] != record['head']:
+            details.append(('observed', branch))
+        head_ok, head = _valid_field(observed, 'head', str)
+        if head_ok and head != record['head']:
             reasons.append(HEAD_MISMATCH)
             details.append(('recorded', record['head']))
-            details.append(('observed', observed['head']))
+            details.append(('observed', head))
         if reasons:
             findings.append(
                 Finding(record['path'], tuple(reasons), tuple(details)))
