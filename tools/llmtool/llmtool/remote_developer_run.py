@@ -68,10 +68,9 @@ def _validate_host_entry(host_entry: Any) -> dict[str, Any]:
         valid_executable = remote_run_process._validate_remote_path(
             host_entry['executable'], allow_slash_only=False
         )
-        valid_port = (
-            remote_run_process._validate_port(host_entry['port'])
-            if 'port' in host_entry else None
-        )
+        if 'port' in host_entry and host_entry['port'] is not None:
+            raise _InvalidInput(REMOTE_HOST_ENTRY_INVALID)
+        valid_port = None
         valid_base = None
         if 'base' in host_entry:
             base_val = host_entry['base']
@@ -354,6 +353,8 @@ def run_remote_developer(
         if (type(head_sha) is not str or remote_run_dir._SHA.fullmatch(head_sha) is None or
                 type(ref) is not str or remote_run_dir._REF.fullmatch(ref) is None or
                 not callable(run_fn)):
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        if port is not None:
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if (not remote_run_dir._absolute(effective_base) or
                 not remote_run_dir._count(timeout, 1) or

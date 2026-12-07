@@ -443,6 +443,9 @@ class ValidationAndNoFallbackTests(unittest.TestCase):
                 _host_entry(executable='claude'),
                 _host_entry(config_dirs={}),
                 _host_entry(config_dirs={'acct-alpha': 'relative/cfg'}),
+                _host_entry(port=2222),
+                _host_entry(port=22),
+                _host_entry(port='2222'),
                 _host_entry(extra_key='unexpected'),
             )
             for bad in bad_entries:
@@ -462,6 +465,31 @@ class ValidationAndNoFallbackTests(unittest.TestCase):
                     )
                     self.assertFalse(res['ok'])
                     self.assertEqual(res['code'], rdr.REMOTE_HOST_ENTRY_INVALID)
+                    self.assertEqual(dir_t.calls, [])
+                    self.assertEqual(proc_t.calls, [])
+
+    def test_unsupported_port_argument_refused_with_zero_transport_calls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            for bad_port in (2222, 22, '2222'):
+                with self.subTest(port=bad_port):
+                    dir_t = _ScriptedDirTransport()
+                    proc_t = _framed_process_transport()
+                    res = rdr.run_remote_developer(
+                        host_entry=_host_entry(),
+                        d6_root=d6,
+                        head_sha=SHA,
+                        ref=REF,
+                        write_paths=(),
+                        account_name='acct-alpha',
+                        run_fn=lambda _r, _m: AssertionError('must not run'),
+                        port=bad_port,
+                        dir_transport=dir_t,
+                        process_transport=proc_t,
+                    )
+                    self.assertFalse(res['ok'])
+                    self.assertEqual(res['code'], rdr.REMOTE_ARGUMENT_INVALID)
                     self.assertEqual(dir_t.calls, [])
                     self.assertEqual(proc_t.calls, [])
 
