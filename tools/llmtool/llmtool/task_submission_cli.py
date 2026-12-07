@@ -75,7 +75,7 @@ from .developer_routes.gw_agent import (_GATEWAY_DATA_CLASS, _normalize_gw_agent
                                         GATEWAY_SOURCE_DIR, GATEWAY_STALE_CODE,
                                         cleanup_audit_copies, installed_gateway_stale)
 from .developer_routes.agy import _CONVERSATION as AGY_CONVERSATION
-from . import gw_agent_callsite, gw_agent_wiring
+from . import gw_agent_callsite, gw_agent_partial_restore, gw_agent_wiring
 from .task_verification import (AcceptanceCriterion, CriterionKind, TaskContract)
 from .test_data_rule import TEST_DATA_RULE
 from .test_output_excerpts import _CLOUD_KEY, _emitted_sensitive
@@ -9723,10 +9723,24 @@ def _gw_agent_write_landed(store, task, record):
         return False
 
 
+def _gw_agent_d6_root(task, developer, d6_root):
+    if d6_root is not None:
+        return d6_root
+    completion = task.get('completion') if type(task) is dict else None
+    evidence = completion.get('evidence') if type(completion) is dict else None
+    if type(evidence) is dict and type(evidence.get('root')) is str:
+        return evidence['root']
+    callback = developer.get('direct_result_callback') if type(developer) is dict else None
+    cb_evidence = callback.get('evidence') if type(callback) is dict else None
+    if type(cb_evidence) is dict and type(cb_evidence.get('root')) is str:
+        return cb_evidence['root']
+    return None
+
+
 def _persist_gw_agent_failure(store, task, developer, expected_developer, error_code, *,
                               state='DEVELOPER_UNAVAILABLE', provider_evidence=None,
                               interrupted=False, stderr=None, error_cause=None,
-                              retry_after=None, usage=None, budget=False):
+                              retry_after=None, usage=None, budget=False, d6_root=None):
     """The gw-agent delegate's failure writer (its ``persist_failure``).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, whose local
@@ -9743,6 +9757,39 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
             task_id=task.get('task_id'))
     except Exception:
         pass
+    # #3781: save partial diff and restore write_paths when the run is known
+    # to have ended; if outcome is UNKNOWN or restore fails, keep writes and
+    # record D6_DIRTY_AFTER_FAILURE when the D6 is dirty.
+    dirty_after_failure = False
+    try:
+        effective_root = _gw_agent_d6_root(task, developer, d6_root)
+        assignment_id = (
+            (developer.get('assignment_id') if type(developer) is dict else None) or
+            (expected_developer.get('assignment_id') if type(expected_developer) is dict else None)
+        )
+        source_sha = (
+            (developer.get('source_sha') if type(developer) is dict else None) or
+            (expected_developer.get('source_sha') if type(expected_developer) is dict else None)
+        )
+        write_paths = (
+            (developer.get('write_paths') if type(developer) is dict else None) or
+            (expected_developer.get('write_paths') if type(expected_developer) is dict else None)
+        )
+        dirty_after_failure = gw_agent_partial_restore.handle_gw_agent_failure(
+            store,
+            task_id=task.get('task_id'),
+            assignment_id=assignment_id,
+            d6_root=effective_root,
+            source_sha=source_sha,
+            write_paths=write_paths,
+            state=state,
+            error_code=error_code,
+            interrupted=interrupted,
+        )
+    except Exception:
+        dirty_after_failure = True
+    if dirty_after_failure and error_cause is None:
+        error_cause = gw_agent_partial_restore.D6_DIRTY_AFTER_FAILURE
     # Start from the last saved record, never the in-flight one: the refused
     # write may be what carries the fault, and the saved identity is the only
     # one the store gate lets a failure state keep. A claim refused before
@@ -9812,6 +9859,8 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
         # the served-model fields that were added only for the usage.
         without_usage = {**expected_developer, 'state': state,
                          'error_code': error_code[:64], 'usage': None}
+        if dirty_after_failure:
+            without_usage['error_cause'] = gw_agent_partial_restore.D6_DIRTY_AFTER_FAILURE
         if type(failed.get('execution')) is dict:
             without_usage['execution'] = {
                 **failed['execution'], 'usage_source': 'UNKNOWN'}
@@ -9830,7 +9879,7 @@ def _persist_gw_agent_failure(store, task, developer, expected_developer, error_
 
 
 def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, exc, *,
-                                    owner_gate_denied, route):
+                                    owner_gate_denied, route, d6_root=None):
     """The gw-agent delegate's failure write for a route refusal (RouteError).
 
     #3347: moved unchanged out of run_task_gw_agent_delegate, which calls only
@@ -9857,7 +9906,8 @@ def _persist_gw_agent_route_refusal(store, task, developer, expected_developer, 
         budget=budget,
         # #3347: the refusal's fixed snapshot facts, when it carries them.
         # A partial-usage mark set by the writer still wins.
-        error_cause=_snapshot_failure_cause(exc))
+        error_cause=_snapshot_failure_cause(exc),
+        d6_root=d6_root)
 
 
 def run_task_gw_agent_delegate(args, *, store, route_runner=None,
@@ -10152,6 +10202,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     def persist_failure(error_code, **kwargs):
         # #3347: the writer itself is _persist_gw_agent_failure; this reads the
         # last saved record (expected_developer) at call time, as before.
+        kwargs.setdefault('d6_root', registration.root)
         return _persist_gw_agent_failure(store, task, developer, expected_developer,
                                          error_code, **kwargs)
 
@@ -10294,7 +10345,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     except RouteError as exc:
         return _persist_gw_agent_route_refusal(
             store, task, developer, expected_developer, exc,
-            owner_gate_denied=owner_gate_denied, route=route)
+            owner_gate_denied=owner_gate_denied, route=route,
+            d6_root=registration.root)
     except Exception:
         return persist_failure('DEVELOPER_RESULT_UNKNOWN',
                                state='DEVELOPER_OUTCOME_UNKNOWN')
