@@ -205,12 +205,35 @@ def _release_host_lock(host_key: str, fd: int) -> None:
             _ACTIVE_HOSTS.discard(host_key)
 
 
+def _write_new_inode(path: Path, data: bytes, mode: int) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix='.llmtool-apply-')
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            handle = os.fdopen(fd, 'wb')
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(data)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _apply_entries_to_d6(d6_root: Path, entries: Sequence[Mapping[str, Any]]) -> None:
     resolved_root = d6_root.resolve(strict=True)
     for entry in entries:
         rel = entry['path']
+        parts = rel.split('/')
+        check_parts = parts[:-1] if entry['status'] == 'removed' else parts
         current = d6_root
-        for part in rel.split('/'):
+        for part in check_parts:
             current = current / part
             if current.is_symlink():
                 raise ValueError('symlink in d6 target path')
@@ -253,20 +276,23 @@ def _apply_entries_to_d6(d6_root: Path, entries: Sequence[Mapping[str, Any]]) ->
                         raise IsADirectoryError(target)
                     mode = stat.S_IMODE(target.stat().st_mode)
                     data = target.read_bytes()
-                    undo.append(('file', target, data, mode))
+                    undo_item: tuple[Any, ...] = ('file', target, data, mode)
                 else:
-                    undo.append(('absent', target))
+                    undo_item = ('absent', target)
 
-                target.write_bytes(entry['content'])
-                os.chmod(target, 0o755 if entry['executable'] else 0o644)
+                _write_new_inode(
+                    target,
+                    entry['content'],
+                    0o755 if entry['executable'] else 0o644,
+                )
+                undo.append(undo_item)
     except Exception:
         for action in reversed(undo):
             kind = action[0]
             try:
                 if kind == 'file':
                     _, path, data, mode = action
-                    path.write_bytes(data)
-                    os.chmod(path, mode)
+                    _write_new_inode(path, data, mode)
                 elif kind == 'symlink':
                     _, path, link_target = action
                     os.symlink(link_target, path)

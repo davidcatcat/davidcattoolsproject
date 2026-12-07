@@ -257,6 +257,107 @@ class FullRunOrderAndD6StateTests(unittest.TestCase):
             self.assertFalse((d6 / 'new_sub').exists())
             self.assertTrue((d6 / 'blocked_dir' / 'inside.txt').is_file())
 
+    def test_accepted_symlink_removal_applies_and_parent_symlink_still_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            (d6 / 'target.txt').write_bytes(b'keep-target\n')
+            os.symlink('target.txt', d6 / 'old_link')
+            outside_dir = Path(tmp) / 'outside_dir'
+            outside_dir.mkdir()
+            (outside_dir / 'outside.txt').write_bytes(b'untouched\n')
+            os.symlink(outside_dir, d6 / 'dir_link')
+
+            dir_t = _ScriptedDirTransport(entries=[
+                {
+                    'path': 'old_link',
+                    'status': 'removed',
+                    'kind': 'symlink',
+                },
+            ])
+            res = rdr.run_remote_developer(
+                host_entry=_host_entry(),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=('old_link',),
+                account_name='acct-alpha',
+                run_fn=lambda _r, _m: 'ok',
+                dir_transport=dir_t,
+                process_transport=_framed_process_transport(),
+            )
+            self.assertTrue(res['ok'], res)
+            self.assertEqual(res['code'], rdr.REMOTE_RUN_ACCEPTED)
+            self.assertEqual(res['applied_paths'], ('old_link',))
+            self.assertFalse((d6 / 'old_link').is_symlink())
+            self.assertFalse((d6 / 'old_link').exists())
+            self.assertEqual((d6 / 'target.txt').read_bytes(), b'keep-target\n')
+
+            dir_t_parent = _ScriptedDirTransport(entries=[
+                {
+                    'path': 'dir_link/outside.txt',
+                    'status': 'removed',
+                    'kind': 'file',
+                },
+            ])
+            res_parent = rdr.run_remote_developer(
+                host_entry=_host_entry(),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=('dir_link/outside.txt',),
+                account_name='acct-alpha',
+                run_fn=lambda _r, _m: 'ok',
+                dir_transport=dir_t_parent,
+                process_transport=_framed_process_transport(),
+            )
+            self.assertFalse(res_parent['ok'])
+            self.assertEqual(res_parent['code'], rdr.REMOTE_APPLY_FAILED)
+            self.assertEqual((outside_dir / 'outside.txt').read_bytes(), b'untouched\n')
+
+    def test_hardlinked_target_is_replaced_without_altering_outside_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / 'outside.txt'
+            outside.write_bytes(b'outside-original\n')
+            os.chmod(outside, 0o600)
+
+            d6 = Path(tmp) / 'd6'
+            d6.mkdir()
+            linked = d6 / 'linked.txt'
+            os.link(outside, linked)
+            outside_ino = outside.stat().st_ino
+            self.assertEqual(linked.stat().st_ino, outside_ino)
+
+            new_bytes = b'inside-updated\n'
+            dir_t = _ScriptedDirTransport(entries=[
+                {
+                    'path': 'linked.txt',
+                    'status': 'changed',
+                    'kind': 'file',
+                    'size': len(new_bytes),
+                    'executable': True,
+                    'content_b64': base64.b64encode(new_bytes).decode('ascii'),
+                },
+            ])
+            res = rdr.run_remote_developer(
+                host_entry=_host_entry(),
+                d6_root=d6,
+                head_sha=SHA,
+                ref=REF,
+                write_paths=('linked.txt',),
+                account_name='acct-alpha',
+                run_fn=lambda _r, _m: 'ok',
+                dir_transport=dir_t,
+                process_transport=_framed_process_transport(),
+            )
+            self.assertTrue(res['ok'], res)
+            self.assertEqual(res['code'], rdr.REMOTE_RUN_ACCEPTED)
+            self.assertEqual(linked.read_bytes(), new_bytes)
+            self.assertTrue(bool(os.stat(linked).st_mode & stat.S_IXUSR))
+            self.assertNotEqual(linked.stat().st_ino, outside_ino)
+            self.assertEqual(outside.read_bytes(), b'outside-original\n')
+            self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o600)
+
 
 class RunnerTargetAndConfigDirTests(unittest.TestCase):
     def test_runner_targets_prepared_dir_host_user_exe_and_account_config_dir(self):
