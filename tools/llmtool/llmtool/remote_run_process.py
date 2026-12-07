@@ -104,7 +104,7 @@ def _read_process_table():
         try:
             names = os.listdir('/proc')
         except OSError:
-            names = []
+            return None
         for name in names:
             if not name.isdigit():
                 continue
@@ -140,7 +140,9 @@ def _read_process_table():
             timeout=2.0,
         )
     except Exception:
-        return entries
+        return None
+    if res.returncode != 0:
+        return None
     for line in res.stdout.splitlines():
         parts = line.split(None, 4)
         if len(parts) < 5:
@@ -156,9 +158,12 @@ def _read_process_table():
 
 
 def _list_descendants(owner_pid, child_pgid=None):
+    table = _read_process_table()
+    if table is None:
+        return None
     children_by_ppid = {}
     pgid_matches = []
-    for pid, ppid, pgid, state, start_token in _read_process_table():
+    for pid, ppid, pgid, state, start_token in table:
         if state.startswith('Z'):
             continue
         children_by_ppid.setdefault(ppid, []).append((pid, start_token))
@@ -194,6 +199,18 @@ def _signal_descendants(descendants, sig, known_tokens):
             pass
 
 
+def _signal_fallback(proc, sig):
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        pass
+    if proc.poll() is None:
+        try:
+            os.kill(proc.pid, sig)
+        except OSError:
+            pass
+
+
 def _kill_process_tree(proc, timeout):
     owner_pid = os.getpid()
     term_wait = min(0.1, timeout * 0.05)
@@ -204,9 +221,12 @@ def _kill_process_tree(proc, timeout):
     while True:
         _reap_children()
         descendants = _list_descendants(owner_pid, proc.pid)
-        if not descendants and proc.poll() is not None:
+        if descendants is not None and not descendants and proc.poll() is not None:
             return True
-        _signal_descendants(descendants, signal.SIGTERM, known_tokens)
+        if descendants is None:
+            _signal_fallback(proc, signal.SIGTERM)
+        else:
+            _signal_descendants(descendants, signal.SIGTERM, known_tokens)
         if time.monotonic() >= term_deadline:
             break
         time.sleep(min(0.01, max(0.0, term_deadline - time.monotonic())))
@@ -215,15 +235,19 @@ def _kill_process_tree(proc, timeout):
     while True:
         _reap_children()
         descendants = _list_descendants(owner_pid, proc.pid)
-        if not descendants and proc.poll() is not None:
+        if descendants is not None and not descendants and proc.poll() is not None:
             return True
-        _signal_descendants(descendants, signal.SIGKILL, known_tokens)
+        if descendants is None:
+            _signal_fallback(proc, signal.SIGKILL)
+        else:
+            _signal_descendants(descendants, signal.SIGKILL, known_tokens)
         if time.monotonic() >= kill_deadline:
             break
         time.sleep(min(0.01, max(0.0, kill_deadline - time.monotonic())))
 
     _reap_children()
-    return proc.poll() is not None and not _list_descendants(owner_pid, proc.pid)
+    descendants = _list_descendants(owner_pid, proc.pid)
+    return proc.poll() is not None and descendants is not None and not descendants
 
 
 def _main():
@@ -286,7 +310,7 @@ def _main():
     if hasattr(select, 'poll'):
         poller = select.poll()
         poller.register(sys.stdout.fileno(), 0)
-    completed = False
+    cleanup_done = False
     try:
         for stream, tag in ((proc.stdout, b'O'), (proc.stderr, b'E')):
             os.set_blocking(stream.fileno(), False)
@@ -297,8 +321,8 @@ def _main():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 cleaned = _kill_process_tree(proc, timeout)
+                cleanup_done = True
                 _write_frame(b'T 1\n' if cleaned else b'T 0\n')
-                completed = True
                 return 0
             for key, _ in selector.select(min(remaining, 0.1)):
                 chunk = os.read(key.fileobj.fileno(), 8192)
@@ -309,15 +333,15 @@ def _main():
                     out_total += len(chunk)
                     if out_total > max_stdout:
                         cleaned = _kill_process_tree(proc, timeout)
+                        cleanup_done = True
                         _write_frame(b'L stdout 1\n' if cleaned else b'L stdout 0\n')
-                        completed = True
                         return 0
                 else:
                     err_total += len(chunk)
                     if err_total > max_stderr:
                         cleaned = _kill_process_tree(proc, timeout)
+                        cleanup_done = True
                         _write_frame(b'L stderr 1\n' if cleaned else b'L stderr 0\n')
-                        completed = True
                         return 0
                 _write_frame(key.data + f' {len(chunk)}\n'.encode('ascii') + chunk)
         while True:
@@ -326,21 +350,24 @@ def _main():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 cleaned = _kill_process_tree(proc, timeout)
+                cleanup_done = True
                 _write_frame(b'T 1\n' if cleaned else b'T 0\n')
-                completed = True
                 return 0
             try:
                 code = proc.wait(timeout=min(remaining, 0.1))
                 break
             except subprocess.TimeoutExpired:
                 continue
+        cleaned = _kill_process_tree(proc, timeout)
+        cleanup_done = True
+        if not cleaned:
+            return 1
         _write_frame(f'X {code}\n'.encode('ascii'))
-        completed = True
         return 0
     except (BrokenPipeError, OSError):
         return 1
     finally:
-        if not completed:
+        if not cleanup_done:
             _kill_process_tree(proc, timeout)
         selector.close()
         proc.stdout.close()

@@ -1024,6 +1024,154 @@ class RemoteRunProcessTests(unittest.TestCase):
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
 
+    def test_success_kills_detached_child_after_cli_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            pid_file = tmp_path / 'detached_pids.json'
+            standin = _make_standin_executable(
+                tmp_path,
+                'detached_ok.py',
+                'import json, os, subprocess, sys\n'
+                'child = subprocess.Popen(\n'
+                '    [sys.executable, "-c", "import time; time.sleep(30)"],\n'
+                '    stdin=subprocess.DEVNULL,\n'
+                '    stdout=subprocess.DEVNULL,\n'
+                '    stderr=subprocess.DEVNULL,\n'
+                '    start_new_session=sys.platform.startswith("linux"),\n'
+                ')\n'
+                f'open({str(pid_file)!r}, "w", encoding="utf-8").write(json.dumps([os.getpid(), child.pid]))\n'
+                'sys.stdout.buffer.write(b"done\\n")\n'
+                'sys.exit(0)\n',
+            )
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
+                transport=_local_script_transport(),
+            )
+            code, out, err = runner(['/local/claude'], '/local/d6', {}, 10)
+            self.assertEqual(code, 0)
+            self.assertEqual(out, b'done\n')
+            self.assertEqual(err, b'')
+            self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+            pids = json.loads(pid_file.read_text(encoding='utf-8'))
+            for pid in pids:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
+    def test_nonzero_exit_kills_detached_child_after_cli_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            pid_file = tmp_path / 'detached_nonzero_pids.json'
+            standin = _make_standin_executable(
+                tmp_path,
+                'detached_nonzero.py',
+                'import json, os, subprocess, sys\n'
+                'child = subprocess.Popen(\n'
+                '    [sys.executable, "-c", "import time; time.sleep(30)"],\n'
+                '    stdin=subprocess.DEVNULL,\n'
+                '    stdout=subprocess.DEVNULL,\n'
+                '    stderr=subprocess.DEVNULL,\n'
+                '    start_new_session=sys.platform.startswith("linux"),\n'
+                ')\n'
+                f'open({str(pid_file)!r}, "w", encoding="utf-8").write(json.dumps([os.getpid(), child.pid]))\n'
+                'sys.stderr.buffer.write(b"err\\n")\n'
+                'sys.exit(7)\n',
+            )
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
+                transport=_local_script_transport(),
+            )
+            code, out, err = runner(['/local/claude'], '/local/d6', {}, 10)
+            self.assertEqual(code, 7)
+            self.assertEqual(out, b'')
+            self.assertEqual(err, b'err\n')
+            self.assertEqual(runner.last_cleanup_status, 'CONFIRMED')
+            pids = json.loads(pid_file.read_text(encoding='utf-8'))
+            for pid in pids:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
+    def test_normal_exit_with_unconfirmed_cleanup_reports_unknown_and_no_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_dir = tmp_path / 'remote_work'
+            remote_dir.mkdir()
+            standin = _make_standin_executable(
+                tmp_path,
+                'ok_cmd.py',
+                'import sys\n'
+                'sys.stdout.buffer.write(b"ok\\n")\n',
+            )
+
+            def failing_proc_table_transport(argv, script, timeout):
+                with tempfile.TemporaryDirectory() as site_tmp:
+                    site_dir = Path(site_tmp)
+                    env = _prepare_standin_env(None, site_dir)
+                    site_file = site_dir / 'sitecustomize.py'
+                    existing_site = site_file.read_text(encoding='utf-8') if site_file.exists() else ''
+                    site_file.write_text(
+                        existing_site
+                        + '\nimport os, subprocess\n'
+                        '_orig_listdir = os.listdir\n'
+                        'def _failing_listdir(path="."):\n'
+                        '    if path == "/proc":\n'
+                        '        raise PermissionError("proc unavailable")\n'
+                        '    return _orig_listdir(path)\n'
+                        'os.listdir = _failing_listdir\n'
+                        '_orig_run = subprocess.run\n'
+                        'def _failing_run(cmd, *args, **kwargs):\n'
+                        '    if cmd and cmd[0] == "ps":\n'
+                        '        return subprocess.CompletedProcess(cmd, 1, "", "")\n'
+                        '    return _orig_run(cmd, *args, **kwargs)\n'
+                        'subprocess.run = _failing_run\n',
+                        encoding='utf-8',
+                    )
+                    existing_pp = env.get('PYTHONPATH', '')
+                    if str(site_dir) not in existing_pp.split(os.pathsep):
+                        env['PYTHONPATH'] = (
+                            f'{site_dir}{os.pathsep}{existing_pp}' if existing_pp else str(site_dir)
+                        )
+                    proc = subprocess.Popen(
+                        [sys.executable, '-'],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=env,
+                        shell=False,
+                    )
+                    out, err = proc.communicate(input=script.encode('utf-8'), timeout=timeout)
+                    return subprocess.CompletedProcess(
+                        args=list(argv),
+                        returncode=proc.returncode,
+                        stdout=out,
+                        stderr=err,
+                    )
+
+            runner = rrp.build_remote_runner(
+                host='host.example',
+                user='runner',
+                remote_executable=str(standin),
+                remote_dir=str(remote_dir),
+                expected_executable='/local/claude',
+                transport=failing_proc_table_transport,
+            )
+            with self.assertRaises(routes_base.RouteError) as ctx:
+                runner(['/local/claude'], '/local/d6', {}, 10)
+            self.assertEqual(ctx.exception.code, rrp.REMOTE_CONNECTION_LOST)
+            self.assertEqual(ctx.exception.facts.get('result_known'), False)
+            self.assertEqual(runner.last_cleanup_status, 'UNKNOWN')
+
 
 if __name__ == '__main__':
     unittest.main()
