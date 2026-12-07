@@ -5768,8 +5768,6 @@ def _hosted_workflow_disabled_wait(record, d6, backend, remote_status, status_re
     """True when the latest hosted attempt on this head failed because the workflow is disabled."""
     if not selfdev_test_backend.is_hosted_backend(backend):
         return False
-    if remote_status not in (None, 'TIMEOUT', 'UNREACHABLE'):
-        return False
     outcome = _latest_hosted_workflow_disabled_outcome(record, d6)
     if outcome is None:
         return False
@@ -6694,6 +6692,12 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
     """
     remote_status, _, status_receipt = ((None, None, None) if docs_only else
                                         _remote_test_status(record, d6, extra_modules))
+    if (not docs_only and
+            _latest_hosted_workflow_disabled_outcome(record, d6) is not None and
+            _hosted_workflow_disabled_wait(
+                record, d6, selfdev_test_backend.read_setting()['backend'],
+                remote_status, status_receipt)):
+        return 'WAITING_OWNER'
     # #3560 slice S1 (R3): with the hosted backend selected, a run that could
     # not be confirmed as started or stayed pending is rerun once on this
     # commit, then waits like an unreachable EC2 runner. Nothing switches. The
@@ -6702,15 +6706,11 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
     # The setting is read only once hosted outcomes reached the limit, so the
     # EC2 timeout and unreachable paths read exactly what they read before.
     if (not docs_only and remote_status in ('TIMEOUT', 'UNREACHABLE') and
-            ((_remote_test_hosted_unavailable_count(record, d6) >=
-              selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT and
-              _hosted_unavailable_wait(record, d6,
-                                       selfdev_test_backend.read_setting()['backend'],
-                                       remote_status, status_receipt)) or
-             (_latest_hosted_workflow_disabled_outcome(record, d6) is not None and
-              _hosted_workflow_disabled_wait(record, d6,
-                                             selfdev_test_backend.read_setting()['backend'],
-                                             remote_status, status_receipt)))):
+            _remote_test_hosted_unavailable_count(record, d6) >=
+            selfdev_test_backend.HOSTED_UNAVAILABLE_LIMIT and
+            _hosted_unavailable_wait(record, d6,
+                                     selfdev_test_backend.read_setting()['backend'],
+                                     remote_status, status_receipt)):
         return 'WAITING_OWNER'
     # #2602 item k: the first repeat reruns on this commit; the second waits
     # for the Owner. Neither a timeout nor an unreachable runner is a repair.
@@ -6736,10 +6736,8 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
         # #3657: trailing EC2 busy outcomes no longer stop the head; it is run
         # again below like a head with no exact-head result.
         # #3560 slice S1 (R3): the hosted wait with no older attempt on the head.
-        if (_hosted_unavailable_wait(record, d6, setting['backend'], remote_status,
-                                     status_receipt) or
-                _hosted_workflow_disabled_wait(record, d6, setting['backend'],
-                                               remote_status, status_receipt)):
+        if _hosted_unavailable_wait(record, d6, setting['backend'], remote_status,
+                                    status_receipt):
             return 'WAITING_OWNER'
     if not docs_only and remote_status not in ('PASS', 'ADMISSION_DENIED'):
         return 'RUN_REMOTE_TEST'

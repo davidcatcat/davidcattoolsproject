@@ -474,6 +474,57 @@ class HostedWorkflowDisabledAdvanceTests(unittest.TestCase):
             self.assertEqual(calls, [False])
             self.assertEqual(ec2_res['step'], 'RUN_REMOTE_TEST')
 
+    def test_disabled_after_pass_or_fail_receipt_stops_at_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hosted_cfg = _write_config(tmp, 'github-hosted')
+            for receipt_result in ('PASS', 'FAIL'):
+                with self.subTest(receipt_result=receipt_result):
+                    receipt = _receipt(
+                        receipt_result,
+                        actions={'run_id': 5},
+                        started_at='2026-12-08T04:00:00Z',
+                        ended_at='2026-12-08T04:30:00Z',
+                    )
+                    store = _FakeStore(_base_advance_record(
+                        remote_test_receipts=[receipt],
+                        remote_test_outcomes=[
+                            _outcome(
+                                remote_test.HOSTED_WORKFLOW_DISABLED,
+                                at='2026-12-08T05:00:00Z',
+                            ),
+                        ],
+                    ))
+                    res = _run_advance(store, config_path=hosted_cfg)
+                    self.assertEqual(res['step'], 'WAITING_OWNER')
+                    self.assertEqual(
+                        res['codes'],
+                        [remote_test.HOSTED_WORKFLOW_DISABLED, 'OWNER_NOTICE'],
+                    )
+                    self.assert_disabled_message(res['result'].get('message'))
+
+            # A newer PASS receipt after an older disabled outcome still proceeds to review.
+            newer_pass = _receipt(
+                'PASS',
+                actions={'run_id': 6},
+                started_at='2026-12-08T05:10:00Z',
+                ended_at='2026-12-08T05:30:00Z',
+            )
+            newer_record = _base_advance_record(
+                remote_test_receipts=[newer_pass],
+                remote_test_outcomes=[
+                    _outcome(
+                        remote_test.HOSTED_WORKFLOW_DISABLED,
+                        at='2026-12-08T05:00:00Z',
+                    ),
+                ],
+            )
+            pr = {'number': PR_NUMBER, 'head': {'sha': SHA}, 'state': 'open', 'merged': False}
+            with patch.object(selfdev_test_backend, 'default_config_path', return_value=hosted_cfg):
+                self.assertEqual(
+                    task_advance._pre_review_action(newer_record, _d6(), pr, {}, SHA),
+                    'DISPATCH_REVIEW',
+                )
+
 
 if __name__ == '__main__':
     unittest.main()
