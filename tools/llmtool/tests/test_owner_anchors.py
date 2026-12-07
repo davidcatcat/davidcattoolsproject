@@ -113,13 +113,6 @@ class OwnerAnchorsTests(unittest.TestCase):
         self.assertIsNone(loaded.gw_agent_policy.comment_id)
         self.assertIsNone(loaded.retain_release_issues)
 
-    def test_valid_file_with_null_comment_id(self):
-        payload = _valid_payload()
-        payload["gw_agent_policy"] = {"issue": 120, "comment_id": None}
-        self._write_json(payload)
-        loaded = owner_anchors.load_owner_anchors(home=self.home)
-        self.assertIsNone(loaded.gw_agent_policy.comment_id)
-
     # -- Hardening rules -------------------------------------------------
 
     def test_hardening_directory_mode_and_ancestor_mode(self):
@@ -290,7 +283,7 @@ class OwnerAnchorsTests(unittest.TestCase):
                 self._write_json(_valid_payload(gw_agent_policy={"issue": bad_issue}))
                 self._assert_error("OWNER_ANCHORS_SCHEMA_INVALID")
 
-        for bad_comment in (0, -1, True, "120", 10**15 + 1):
+        for bad_comment in (0, -1, True, "120", 10**15 + 1, None):
             with self.subTest(comment_id=bad_comment):
                 self._write_json(_valid_payload(gw_agent_policy={"issue": 120, "comment_id": bad_comment}))
                 self._assert_error("OWNER_ANCHORS_SCHEMA_INVALID")
@@ -350,6 +343,10 @@ class OwnerAnchorsTests(unittest.TestCase):
         bad_argvs = [
             ["--unknown"],
             ["-x"],
+            ["--help"],
+            ["-h"],
+            ["--help", path_arg, login_arg],
+            ["--home", self.home, "--help"],
             ["--ho", self.home],
             ["--home"],
             [path_arg, login_arg],

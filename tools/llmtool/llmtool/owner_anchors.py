@@ -289,9 +289,11 @@ def _validate_schema(value) -> OwnerAnchors:
     issue = policy["issue"]
     if type(issue) is not int or issue != 120:
         _fail("OWNER_ANCHORS_SCHEMA_INVALID")
-    comment_id = policy.get("comment_id")
-    if comment_id is not None and (type(comment_id) is not int or not 1 <= comment_id <= 10**15):
-        _fail("OWNER_ANCHORS_SCHEMA_INVALID")
+    comment_id = None
+    if "comment_id" in policy:
+        comment_id = policy["comment_id"]
+        if type(comment_id) is not int or not 1 <= comment_id <= 10**15:
+            _fail("OWNER_ANCHORS_SCHEMA_INVALID")
 
     retain_release = None
     if "retain_release_issues" in value:
@@ -377,6 +379,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = _SilentArgumentParser(
         prog="python -m llmtool.owner_anchors",
         description="Read-only preflight check for owner-anchors.json.",
+        add_help=False,
         allow_abbrev=False,
     )
     parser.add_argument("--home", default=None, help="Override home directory for preflight.")
