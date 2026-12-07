@@ -165,6 +165,23 @@ class PassTest(unittest.TestCase):
                 self.assertEqual(answer.status, 'PASS')
                 self.assertEqual(answer.binding, binding_module.GITHUB_RUN_BOUND)
 
+    def test_a_recorded_workflow_path_with_a_ref_suffix_binds(self):
+        # GitHub's workflow-run ``path`` carries the ref it ran from, shown in
+        # the REST documentation as ``.github/workflows/main.yml@main``.
+        for suffix in ('@main', '@refs/heads/main'):
+            with self.subTest(suffix=suffix):
+                def workflow(suite_id, _page_number, suffix=suffix):
+                    return _workflow_listing(
+                        _workflow_run(suite_id=suite_id,
+                                      path=WORKFLOW + suffix))
+
+                read = Read([_check_listing(_check_run(7))], workflow)
+                answer = g.read_check_result(
+                    read, REPO, HEAD, CHECK, APP, WORKFLOW)
+                self.assertEqual(answer.status, 'PASS')
+                self.assertEqual(answer.binding,
+                                 binding_module.GITHUB_RUN_BOUND)
+
 
 class PaginationTest(unittest.TestCase):
     def test_a_multi_page_listing_reads_every_page(self):
@@ -299,6 +316,18 @@ class BindingTest(unittest.TestCase):
         self.assertEqual(answer.binding,
                          binding_module.GITHUB_RUN_BINDING_INCOMPLETE)
         self.assertEqual([_page(path) for path in read.binding_paths()], [1])
+
+    def test_a_different_workflow_file_with_a_ref_suffix_still_mismatches(self):
+        def workflow(suite_id, _page_number):
+            return _workflow_listing(
+                _workflow_run(suite_id=suite_id,
+                              path=OTHER_WORKFLOW + '@main'))
+
+        read = Read([_check_listing(_check_run(7))], workflow)
+        answer = g.read_check_result(read, REPO, HEAD, CHECK, APP, WORKFLOW)
+        self.assertEqual(answer.status, 'PASS')
+        self.assertEqual(answer.binding,
+                         binding_module.GITHUB_RUN_BINDING_WORKFLOW_MISMATCH)
 
 
 class RefusalPassThroughTest(unittest.TestCase):
@@ -500,6 +529,12 @@ class ValidationTest(unittest.TestCase):
         for value in values:
             with self.subTest(value=repr(value)):
                 self.assertNoRead(repository=value)
+                self.assertNoRead(check_name=value)
+
+    def test_unicode_control_characters_in_a_check_name_make_no_read(self):
+        for value in ('name\u0085control', 'name\u200bcontrol',
+                      'name\u2028control', 'name\u2029control'):
+            with self.subTest(value=repr(value)):
                 self.assertNoRead(check_name=value)
 
     def test_valid_values_still_read(self):

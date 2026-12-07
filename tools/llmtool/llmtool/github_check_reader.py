@@ -239,14 +239,50 @@ def _is_workflow_path(value):
             and _WORKFLOW_PATH_RE.fullmatch(value) is not None)
 
 
+def _workflow_path_without_ref(path):
+    """Drop GitHub's trailing ``@ref`` from a workflow-run path.
+
+    GitHub's workflow-run object names both the file and the ref it ran from,
+    for example ``.github/workflows/ci.yml@refs/heads/main``.  The configured
+    path has no ref suffix and ``run_binding`` compares them exactly, so the
+    reader normalises the suffix only when the remainder is a valid configured
+    path.  Anything else is left unchanged so the pure judge refuses it.
+    """
+    head, separator, ref = path.rpartition('@')
+    if separator and ref and _is_workflow_path(head):
+        return head
+    return path
+
+
+def _without_ref(workflow_listing):
+    """Return a listing whose workflow-run paths drop GitHub's ``@ref``."""
+    if type(workflow_listing) is not dict:
+        return workflow_listing
+    runs = workflow_listing.get('workflow_runs')
+    if type(runs) is not list:
+        return workflow_listing
+    normalised = []
+    for run in runs:
+        if type(run) is dict:
+            path = run.get('path')
+            if type(path) is str:
+                clean = _workflow_path_without_ref(path)
+                if clean != path:
+                    run = dict(run)
+                    run['path'] = clean
+        normalised.append(run)
+    listing = dict(workflow_listing)
+    listing['workflow_runs'] = normalised
+    return listing
+
+
 def _is_check_name(value):
     if type(value) is not str or not value or len(value) > 200:
         return False
     if value != value.strip():
         return False
     for character in value:
-        order = ord(character)
-        if order < 32 or order == 127:
+        if not character.isprintable():
             return False
         if character in _CHECK_NAME_FORBIDDEN:
             return False
@@ -592,8 +628,8 @@ def _read(read, repository, head_sha, check_name, app_id, workflow_path,
     workflow_listing = _read_object(
         read, _page_path(_workflow_runs_path(repository, suite_id), 1),
         max_bytes)
-    answer = run_binding(item, workflow_listing, repository, head_sha,
-                         workflow_path, app_id)
+    answer = run_binding(item, _without_ref(workflow_listing), repository,
+                         head_sha, workflow_path, app_id)
     if (type(answer) is not str
             or (answer != GITHUB_RUN_BOUND
                 and answer not in _RUN_BINDING_REFUSALS)):
