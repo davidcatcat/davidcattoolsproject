@@ -170,16 +170,31 @@ def decide_execute_gate(approved_digest, recomputed_digest, fresh_reasons):
     fresh_count = 0
     fresh_elements_ok = False
     passthrough = ()
+    items = None
     if fresh_is_list:
         # A list subclass may raise from __len__ or __iter__, or report a
         # different length than its iterator yields. The never-raises
-        # contract and the "every refusal reason" rule require a validated
-        # snapshot of the items: the count is derived from that snapshot,
-        # never from a possibly lying __len__.
+        # contract and the "every refusal reason" rule require a
+        # validated snapshot of the items. The snapshot is built with
+        # explicit iter()/next() calls -- never with list(), which on
+        # some CPython versions routes through the argument's __len__
+        # for list subclasses, and never with __len__ itself -- so the
+        # count depends only on what the iterator yields, on every
+        # version.
         try:
-            items = list(fresh_reasons)
+            iterator = iter(fresh_reasons)
         except Exception:
-            items = None
+            iterator = None
+        if iterator is not None:
+            items = []
+            while True:
+                try:
+                    items.append(next(iterator))
+                except StopIteration:
+                    break
+                except Exception:
+                    items = None
+                    break
         if items is not None:
             fresh_count = len(items)
             fresh_elements_ok = all(
