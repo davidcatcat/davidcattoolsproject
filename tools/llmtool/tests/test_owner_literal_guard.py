@@ -16,6 +16,7 @@ import unittest
 from pathlib import Path
 
 from llmtool import github_identity
+from test_github_identity_trust_logins import use_logins
 
 
 _LLMTOOL_ROOT = Path(__file__).resolve().parent.parent
@@ -41,9 +42,8 @@ _STATIC_RULES = (
 RETAIN_RELEASE_REFS = 'RETAIN_RELEASE_REFS'
 GW_AGENT_POLICY_REFS = 'GW_AGENT_POLICY_REFS'
 TRIAGE_AUTHORIZER = 'TRIAGE_AUTHORIZER'
-GITHUB_LOGINS = 'GITHUB_LOGINS'
 LABELS = frozenset((RETAIN_RELEASE_REFS, GW_AGENT_POLICY_REFS,
-                    TRIAGE_AUTHORIZER, GITHUB_LOGINS))
+                    TRIAGE_AUTHORIZER))
 
 # Exact (repository-relative path, stripped line text) -> label.
 _TRIAGE_WORKER = 'tools/llmtool/llmtool/test_triage_worker.py'
@@ -74,9 +74,6 @@ ALLOWLIST = {
      r"r'https://github\.com/davidcatcat/davidcattoolsproject/issues/120"
      r"#issuecomment-[0-9]{1,20}')"):
         TRIAGE_AUTHORIZER,
-    (_GITHUB_IDENTITY,
-     '_GITHUB_LOGINS = ("davidcatcat", "ddavidccatssun")'):
-        GITHUB_LOGINS,
 }
 
 
@@ -150,7 +147,10 @@ class OwnerLiteralGuardTest(unittest.TestCase):
                                              'tools/llmtool/eval/',
                                              'tools/llmtool/build/')), rel)
             self.assertNotIn('/__pycache__/', rel)
-        login = github_identity.ai_login()
+        # The AI login is not in any production file: it comes from the trusted
+        # configuration, supplied here by the fixture (no trust.json is read).
+        with use_logins():
+            login = github_identity.ai_login()
         self.assertTrue(login)
         violations = []
         matched = set()

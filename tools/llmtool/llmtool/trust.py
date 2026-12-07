@@ -28,6 +28,9 @@ _HAS_DIR_FD_SUPPORT = (
 _SLUG = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}\Z")
 _WORKFLOW = re.compile(r"\.github/workflows/[A-Za-z0-9._-]{1,100}\.ya?ml\Z")
 _RUNNER = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
+_GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
+_REQUIRED_KEYS = frozenset({"schema_version", "canonical_root", "workspace_root", "tasks_root",
+                            "repository", "ci_trust", "tools"})
 
 
 class TrustError(Exception):
@@ -49,6 +52,9 @@ class TrustConfig:
     tools: object
     sha256: str
     binding_sha256: str
+    # Optional top-level ``github_logins`` ({"owner", "ai"}); None when the
+    # trust file does not provide it. Consumers must fail closed on None.
+    github_logins: object = None
 
 
 def _fail(code):
@@ -118,9 +124,24 @@ def _readonly(value):
     return value
 
 
+def _validate_github_logins(logins):
+    _exact(logins, {"owner", "ai"})
+    for key in ("owner", "ai"):
+        login = logins[key]
+        if type(login) is not str or _GITHUB_LOGIN.fullmatch(login) is None:
+            _fail("TRUST_SCHEMA_INVALID")
+    if logins["owner"] == logins["ai"]:
+        _fail("TRUST_SCHEMA_INVALID")
+
+
 def _validate_schema(value):
-    _exact(value, {"schema_version", "canonical_root", "workspace_root", "tasks_root",
-                   "repository", "ci_trust", "tools"})
+    # ``github_logins`` is the only optional top-level key, so an existing
+    # trust.json without it stays valid; its consumers fail closed when absent.
+    if type(value) is dict and "github_logins" in value:
+        _exact(value, _REQUIRED_KEYS | {"github_logins"})
+        _validate_github_logins(value["github_logins"])
+    else:
+        _exact(value, _REQUIRED_KEYS)
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         _fail("TRUST_SCHEMA_VERSION_UNSUPPORTED")
 
@@ -456,7 +477,8 @@ def load_trust(home=None, *, _allow_root=False):
     digest = hashlib.sha256(raw).hexdigest()
     result = TrustConfig(1, value["canonical_root"], value["workspace_root"], value["tasks_root"],
                          _readonly(value["repository"]), _readonly(value["ci_trust"]),
-                         _readonly(value["tools"]), digest, _binding(value))
+                         _readonly(value["tools"]), digest, _binding(value),
+                         _readonly(value.get("github_logins")))
     if use_process_cache:
         _TRUST_CACHE = result
     return result

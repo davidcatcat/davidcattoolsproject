@@ -1,7 +1,6 @@
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 import unittest
-from unittest.mock import patch
 
 from llmtool.github_identity import (
     GitHubIdentity,
@@ -12,9 +11,17 @@ from llmtool.github_identity import (
     github_identity,
     owner_login,
 )
+from test_github_identity_trust_logins import use_logins
 
 
 class GitHubIdentityTests(unittest.TestCase):
+    """This repository's trusted logins are supplied through the trust fixture."""
+
+    def setUp(self):
+        patcher = use_logins()
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_configured_values(self):
         identity = github_identity("/Users/example")
         self.assertEqual(owner_login(), "davidcatcat")
@@ -41,7 +48,7 @@ class GitHubIdentityTests(unittest.TestCase):
     def test_invalid_or_duplicate_logins_raise_coded_error(self):
         for logins in (("bad login", "ddavidccatssun"), ("same", "same")):
             with self.subTest(logins=logins):
-                with patch("llmtool.github_identity._GITHUB_LOGINS", logins):
+                with use_logins(*logins):
                     with self.assertRaises(GitHubIdentityError) as caught:
                         github_identity("/Users/example")
                 self.assertEqual(caught.exception.code, "GITHUB_IDENTITY_INVALID")
