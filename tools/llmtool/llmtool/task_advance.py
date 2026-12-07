@@ -1,6 +1,7 @@
 """Advance one durable Task by one step: publish, EC2 remote test, review, repair, completion, merge or closure."""
 
 import base64
+import fcntl
 import hashlib
 import contextlib
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from argparse import Namespace
@@ -8588,7 +8590,181 @@ def _ff_would_overwrite(root, added_paths):
     return False
 
 
-def _fast_forward_steps(root, run):
+def _ff_root_ok(root):
+    return (type(root) is str and os.path.isabs(root) and
+            os.path.isdir(os.path.join(root, '.git')))
+
+
+def _ff_is_ancestor(run, root, older, newer):
+    """True only when git confirms older is newer or an ancestor of it."""
+    if type(older) is not str or type(newer) is not str:
+        return False
+    if older == newer:
+        return True
+    try:
+        result = _ff_git(run, root, ['merge-base', '--is-ancestor', older, newer],
+                         'UNKNOWN', allowed=(0, 1))
+    except _FastForwardRefused:
+        return False
+    return getattr(result, 'returncode', None) == 0
+
+
+def _ff_main_sha(run, root):
+    try:
+        return _ff_sha(run, root, ['rev-parse', '--verify', f'{_FF_MAIN_REF}^{{commit}}'],
+                       'LOCAL_MAIN_UNKNOWN')
+    except _FastForwardRefused:
+        return None
+
+
+def _ff_observe(run, root):
+    """What the checkout shows now: (HEAD on main, main's SHA, status text).
+
+    A part that cannot be read is None. It never raises and changes nothing.
+    """
+    try:
+        on_main = _ff_head_on_main(run, root)
+    except _FastForwardRefused:
+        on_main = None
+    main = _ff_main_sha(run, root)
+    try:
+        status = _ff_text(_ff_git(run, root, ['status', '--porcelain=v1', '-z',
+                                              '--untracked-files=all'], 'DIRTY'), 'DIRTY')
+    except _FastForwardRefused:
+        status = None
+    return on_main, main, status
+
+
+def _ff_moved(run, root, before, after):
+    """True when main moved forward, or the working tree changed, between two observations.
+
+    Only a checkout still on main counts. A main that moved backwards or
+    sideways is not another fast-forward and is never a reason to try again.
+    """
+    _on_before, main_before, status_before = before
+    on_after, main_after, status_after = after
+    if on_after is not True or main_before is None or main_after is None:
+        return False
+    if main_after != main_before:
+        return _ff_is_ancestor(run, root, main_before, main_after)
+    return (status_before is not None and status_after is not None and
+            status_after != status_before)
+
+
+_FF_PROGRESS_DIR = 'llmtool-ff-progress'
+_FF_PROGRESS_MAX_BYTES = 256
+
+
+def _ff_progress_dir(root):
+    return os.path.join(root, '.git', _FF_PROGRESS_DIR)
+
+
+def _ff_progress_begin(root, local, target):
+    """Record that this fast-forward is about to update the tree from local to target.
+
+    One file per writer under .git/llmtool-ff-progress, holding only the two
+    SHAs. It is the evidence another fast-forward needs before it may take a
+    tree that differs from main as this writer's partly completed update
+    (_ff_in_progress_base); a tree without such a record stays DIRTY. Returns
+    the file path, or None when it could not be written (the update still runs;
+    another writer then only refuses DIRTY, which is safe). Never raises.
+    """
+    try:
+        folder = _ff_progress_dir(root)
+        if os.path.islink(folder):
+            return None
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f'{os.getpid()}-{os.urandom(8).hex()}')
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0),
+                     0o600)
+        try:
+            os.write(fd, f'{local} {target}\n'.encode('ascii'))
+        finally:
+            os.close(fd)
+        return path
+    except Exception:
+        return None
+
+
+def _ff_progress_end(path):
+    if path is None:
+        return
+    try:
+        os.unlink(path)
+    except Exception:
+        pass
+
+
+def _ff_progress_targets(root, local):
+    """Targets of recorded in-progress fast-forwards that start from local. Never raises."""
+    found = []
+    try:
+        folder = _ff_progress_dir(root)
+        if os.path.islink(folder) or not os.path.isdir(folder):
+            return found
+        names = sorted(os.listdir(folder))
+    except Exception:
+        return found
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            with open(path, 'rb') as handle:
+                data = handle.read(_FF_PROGRESS_MAX_BYTES + 1)
+        except Exception:
+            continue
+        if len(data) > _FF_PROGRESS_MAX_BYTES:
+            continue
+        try:
+            parts = data.decode('ascii').split()
+        except UnicodeDecodeError:
+            continue
+        if (len(parts) == 2 and parts[0] == local and _HEX40.fullmatch(parts[1]) and
+                parts[1] not in found):
+            found.append(parts[1])
+    return found
+
+
+def _ff_in_progress_base(run, root, local, target, status):
+    """The commit whose tree the index and working tree hold, mid fast-forward; else None.
+
+    Another fast-forward of this checkout updates the tree first and moves main
+    second. Between the two, main is still at local while the index and the
+    working tree hold the tree of that writer's target. That writer records the
+    pair (local, its target) before its tree update (_ff_progress_begin). Only
+    that exact, recorded state is returned: no record from local, any untracked
+    file, any working-tree change against the index, a recorded target that is
+    not on the way from local to this target, or an index that does not match
+    the recorded target gives None and the caller refuses DIRTY as before. So
+    local changes a user staged, even ones equal to a commit on origin's main,
+    are never taken for another writer's update.
+    """
+    if local == target:
+        return None
+    candidates = _ff_progress_targets(root, local)
+    if not candidates:
+        return None
+    for entry in status.split('\0'):
+        if entry.startswith('??') or entry.startswith('!!'):
+            return None
+    clean = _ff_git(run, root, ['diff-files', '--quiet'], 'DIRTY', allowed=(0, 1))
+    if getattr(clean, 'returncode', None) != 0:
+        return None
+    for sha in candidates:
+        if sha == local:
+            continue
+        if not (_ff_is_ancestor(run, root, local, sha) and
+                _ff_is_ancestor(run, root, sha, target)):
+            continue
+        same = _ff_git(run, root, ['diff-index', '--cached', '--quiet', sha], 'DIRTY',
+                       allowed=(0, 1))
+        if getattr(same, 'returncode', None) == 0:
+            return sha
+    return None
+
+
+def _fast_forward_steps(root, run, seen=None):
     """Fast-forward main of the installed checkout; raise _FastForwardRefused.
 
     The only ref this changes is refs/heads/main, only by update-ref with the
@@ -8599,9 +8775,17 @@ def _fast_forward_steps(root, run):
     after the ref update, so a branch switch by another process can never make
     a branch other than main move; the run then fails. The write order is: tree
     update (refuses, all or nothing, on any local change), then the ref CAS.
+
+    A tree another fast-forward already updated, with main not yet moved, is
+    taken as the start of the tree update only when that writer recorded the
+    update under .git/llmtool-ff-progress (_ff_in_progress_base); staged local
+    changes without such a record refuse DIRTY. Each writer keeps its own
+    record only while its tree and ref update run. Main still moves only from
+    the verified local SHA. When the ref CAS loses to a writer
+    that moved main to or past the target, the tree is not undone: it is that
+    writer's. seen['merged'] records the first fetched target.
     """
-    if (type(root) is not str or not os.path.isabs(root) or
-            not os.path.isdir(os.path.join(root, '.git'))):
+    if not _ff_root_ok(root):
         raise _FastForwardRefused('ROOT_INVALID')
     # The fetched SHA is an exact value named by the remote, fetched, then
     # required to be a commit present locally.
@@ -8612,6 +8796,8 @@ def _fast_forward_steps(root, run):
     target = listed[0]
     _ff_git(run, root, ['fetch', '--no-auto-gc', '--no-tags', 'origin', _FF_MAIN_REF], 'FETCH_FAILED')
     _ff_git(run, root, ['cat-file', '-e', f'{target}^{{commit}}'], 'FETCH_FAILED')
+    if type(seen) is dict:
+        seen.setdefault('merged', target)
 
     if not _ff_head_on_main(run, root):
         raise _FastForwardRefused('NOT_ON_MAIN')
@@ -8619,8 +8805,12 @@ def _fast_forward_steps(root, run):
                     'LOCAL_MAIN_UNKNOWN')
     status = _ff_text(_ff_git(run, root, ['status', '--porcelain=v1', '-z',
                                           '--untracked-files=all'], 'DIRTY'), 'DIRTY')
+    # base: the commit whose tree the index and working tree hold now.
+    base = local
     if status:
-        raise _FastForwardRefused('DIRTY')
+        base = _ff_in_progress_base(run, root, local, target, status)
+        if base is None:
+            raise _FastForwardRefused('DIRTY')
     if local == target:
         return
     ancestor = _ff_git(run, root, ['merge-base', '--is-ancestor', local, target],
@@ -8628,7 +8818,7 @@ def _fast_forward_steps(root, run):
     if getattr(ancestor, 'returncode', None) != 0:
         raise _FastForwardRefused('NOT_FAST_FORWARD')
     added = _ff_text(_ff_git(run, root, ['diff', '--no-renames', '--name-only', '-z',
-                                         '--diff-filter=A', local, target],
+                                         '--diff-filter=A', base, target],
                              'WOULD_OVERWRITE'), 'WOULD_OVERWRITE')
     if _ff_would_overwrite(root, [p for p in added.split('\0') if p]):
         raise _FastForwardRefused('WOULD_OVERWRITE')
@@ -8636,17 +8826,31 @@ def _fast_forward_steps(root, run):
     def undo_tree():
         # Best effort, only with HEAD on main: the index is then main's. Any
         # failure is ignored; the run already reports FAILED.
+        if base == target:
+            return
         try:
             if _ff_head_on_main(run, root):
-                _ff_git(run, root, ['read-tree', '-m', '-u', target, local], 'UNDO')
+                _ff_git(run, root, ['read-tree', '-m', '-u', target, base], 'UNDO')
         except _FastForwardRefused:
             pass
 
     if not _ff_head_on_main(run, root):
         raise _FastForwardRefused('NOT_ON_MAIN')
+    # The record that this writer's tree update from local to target is under
+    # way lives from before the tree update until the ref update is settled.
+    progress = _ff_progress_begin(root, local, target) if base != target else None
+    try:
+        _fast_forward_tree_and_ref(root, run, local, base, target, undo_tree)
+    finally:
+        _ff_progress_end(progress)
+
+
+def _fast_forward_tree_and_ref(root, run, local, base, target, undo_tree):
+    """The tree update then the ref compare-and-swap of _fast_forward_steps."""
     # Tree update between two explicit commits: independent of HEAD. It refuses
     # (changing nothing) when a local or ignored file is in the way.
-    _ff_git(run, root, ['read-tree', '-m', '-u', local, target], 'WORKTREE_UPDATE_REFUSED')
+    if base != target:
+        _ff_git(run, root, ['read-tree', '-m', '-u', base, target], 'WORKTREE_UPDATE_REFUSED')
     try:
         still_main = _ff_head_on_main(run, root)
     except _FastForwardRefused:
@@ -8658,7 +8862,10 @@ def _fast_forward_steps(root, run):
         _ff_git(run, root, ['update-ref', '-m', 'llmtool: fast-forward main to origin/main',
                             _FF_MAIN_REF, target, local], 'MAIN_MOVED')
     except _FastForwardRefused:
-        undo_tree()
+        # Lost to a writer that moved main to or past target: the tree is now
+        # that writer's and is left alone. Otherwise undo as before.
+        if not _ff_is_ancestor(run, root, target, _ff_main_sha(run, root)):
+            undo_tree()
         raise
     # Final re-verification: HEAD is still main and main is at the expected SHA.
     try:
@@ -8690,14 +8897,107 @@ def _fast_forward_installed_checkout(root, git_runner):
     NOT_ON_MAIN, DIRTY, NOT_FAST_FORWARD, WOULD_OVERWRITE,
     WORKTREE_UPDATE_REFUSED, MAIN_MOVED, HEAD_OR_MAIN_CHANGED, LOCAL_MAIN_UNKNOWN
     or UNKNOWN. It never raises.
+
+    The outcome is judged by the state left behind, because another advance
+    may fast-forward the same checkout at the same time. After a refusal the
+    checkout is read again: when HEAD is on main and main holds the first
+    fetched target (this merge's commit, or a later origin main that contains
+    it), that is success. Otherwise a new attempt runs only when main moved
+    forward or the working tree changed since the previous observation, and
+    never after ROOT_INVALID, FETCH_FAILED or UNKNOWN. There is no timer and
+    no fixed attempt count: with nothing moving, the first refusal stands.
     """
     try:
-        _fast_forward_steps(root, git_runner)
-    except _FastForwardRefused as refused:
-        return refused.reason
+        return _fast_forward_until_settled(root, git_runner)
     except (Exception, _ExternalActionRefused):
         return 'UNKNOWN'
-    return None
+
+
+_FF_REASONS = frozenset((
+    'ROOT_INVALID', 'FETCH_FAILED', 'NOT_ON_MAIN', 'DIRTY', 'NOT_FAST_FORWARD',
+    'WOULD_OVERWRITE', 'WORKTREE_UPDATE_REFUSED', 'MAIN_MOVED', 'HEAD_OR_MAIN_CHANGED',
+    'LOCAL_MAIN_UNKNOWN', 'UNKNOWN'))
+_FF_FINAL_REASONS = frozenset(('ROOT_INVALID', 'FETCH_FAILED', 'UNKNOWN'))
+INSTALLED_CHECKOUT_FAST_FORWARD_REASON = 'installed_checkout_fast_forward_reason'
+_FF_LOCK_NAME = 'llmtool-ff-lock'
+_FF_ACTIVE_LOCK = threading.Lock()
+_FF_ACTIVE_RUNS = set()
+
+
+@contextlib.contextmanager
+def _ff_writer_lock(root):
+    """Serialize concurrent fast-forward writers on the same checkout.
+
+    Separate processes (and separate threads) block on an flock under
+    .git/llmtool-ff-lock so one writer's in-progress read-tree cannot make
+    another writer observe a transient DIRTY tree and give up early. Calls
+    nested on the same thread (such as a synchronous overtaking test runner)
+    re-enter without blocking.
+    """
+    key = (os.getpid(), threading.get_ident(), os.path.realpath(root))
+    with _FF_ACTIVE_LOCK:
+        nested = key in _FF_ACTIVE_RUNS
+        if not nested:
+            _FF_ACTIVE_RUNS.add(key)
+    if nested:
+        yield
+        return
+    fd = None
+    try:
+        lock_path = os.path.join(root, '.git', _FF_LOCK_NAME)
+        if os.path.islink(lock_path):
+            raise _FastForwardRefused('UNKNOWN')
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = None
+            raise _FastForwardRefused('UNKNOWN') from None
+        yield
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        with _FF_ACTIVE_LOCK:
+            _FF_ACTIVE_RUNS.discard(key)
+
+
+def _fast_forward_until_settled(root, run):
+    if not _ff_root_ok(root):
+        return 'ROOT_INVALID'
+    try:
+        with _ff_writer_lock(root):
+            seen = {}
+            before = _ff_observe(run, root)
+            while True:
+                try:
+                    _fast_forward_steps(root, run, seen)
+                    return None
+                except _FastForwardRefused as refused:
+                    reason = refused.reason if refused.reason in _FF_REASONS else 'UNKNOWN'
+                if reason == 'ROOT_INVALID':
+                    return reason
+                after = _ff_observe(run, root)
+                on_main, main, _status = after
+                if on_main is True and _ff_is_ancestor(run, root, seen.get('merged'), main):
+                    return None
+                if reason in _FF_FINAL_REASONS or not _ff_moved(run, root, before, after):
+                    return reason
+                before = after
+    except _FastForwardRefused as refused:
+        return refused.reason if refused.reason in _FF_REASONS else 'UNKNOWN'
 
 
 def _fast_forward_after_merge(result, d6, git_runner):
@@ -8705,7 +9005,9 @@ def _fast_forward_after_merge(result, d6, git_runner):
 
     The canonical checkout is the parent of the D6 common dir. A refused or
     failed fast-forward only appends INSTALLED_CHECKOUT_FAST_FORWARD_FAILED to
-    result['codes']; the step, result and Task state are left as they are.
+    result['codes'] and its short reason, one fixed upper-case word from
+    _FF_REASONS, under result['installed_checkout_fast_forward_reason']; the
+    step, result and Task state are left as they are. A success adds nothing.
     """
     common_dir = d6.get('common_dir') if type(d6) is dict else None
     root = None
@@ -8720,6 +9022,8 @@ def _fast_forward_after_merge(result, d6, git_runner):
             result['codes'] = codes
         if INSTALLED_CHECKOUT_FAST_FORWARD_FAILED not in codes:
             codes.append(INSTALLED_CHECKOUT_FAST_FORWARD_FAILED)
+        result[INSTALLED_CHECKOUT_FAST_FORWARD_REASON] = (
+            reason if reason in _FF_REASONS else 'UNKNOWN')
     return result
 
 
