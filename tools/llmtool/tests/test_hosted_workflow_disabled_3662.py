@@ -159,9 +159,17 @@ def _receipt(result_value, **changes):
         'source_sha': SHA,
         'result': result_value,
         'modules': MODULES,
-        'ran_total': 1,
+        'ran_total': len(MODULES),
         'elapsed_s': 1.0,
     }
+    if result_value == 'PASS':
+        value['exit_code'] = 0
+        value['failures'] = []
+        value['final'] = [f'{m} ... OK' for m in MODULES]
+    elif result_value == 'FAIL':
+        value['exit_code'] = 1
+        value['failures'] = list(MODULES)
+        value['final'] = ['FAILED (failures=1)']
     value.update(changes)
     value['receipt_digest'] = hashlib.sha256(_json_bytes(value)).hexdigest()
     return value
