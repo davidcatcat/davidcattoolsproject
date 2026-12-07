@@ -2430,6 +2430,35 @@ def _listed_stop_names(record, modules, stems, d6_root):
     return [f'{stem} ({files[stem]})' if stem in files else stem for stem in stems]
 
 
+TEST_REPAIR_SCOPE_NEXT = (
+    'the PM records a PM_SPEC_CORRECTION that adds these failing test files to '
+    'read (and to write when the repair must edit them); no repair was claimed '
+    'or counted')
+
+
+def _test_repair_scope_stop(exc):
+    """#3775: (step, codes, result) for a TEST_REPAIR_SCOPE_MISSING repair refusal.
+
+    The result names the failing test files the refusal carries (at most
+    review_repair.TEST_REPAIR_SCOPE_MAX_PATHS) and the PM's next step.
+    """
+    code = review_repair.TEST_REPAIR_SCOPE_MISSING
+    raw = getattr(exc, 'review_repair_paths', None)
+    files = ([path for path in raw if type(path) is str and path]
+             [:review_repair.TEST_REPAIR_SCOPE_MAX_PATHS]
+             if type(raw) in (list, tuple) else [])
+    result = {
+        'code': code,
+        'failing_test_files': files,
+        'next_step': TEST_REPAIR_SCOPE_NEXT,
+        'message': (
+            f"The failing test files ({', '.join(files) or 'unavailable'}) are in "
+            f"neither the Task read nor write list, so no repair can answer them. "
+            f"Next step: {TEST_REPAIR_SCOPE_NEXT}."),
+    }
+    return 'STOPPED', [code], result
+
+
 def _same_failure_code(result):
     """The stop code of a repeated out-of-scope failure result."""
     if type(result) is dict and 'outside_read_files' in result:
@@ -10587,6 +10616,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             # #3202: no repair can fix it; the PM corrects the spec
                             # or the review input. Nothing was claimed or counted.
                             step, codes = 'STOPPED', [code]
+                        elif code == review_repair.TEST_REPAIR_SCOPE_MISSING:
+                            # #3775: a failing test module in neither read nor
+                            # write; nothing was claimed or counted.
+                            step, codes, result = _test_repair_scope_stop(exc)
                         else:
                             codes.append(code)
     elif step == 'RUN_TASK_COMPLETE':

@@ -1230,6 +1230,146 @@ def _read_scope_gate(task, developer, packet, executor_task, text):
         raise error from None
 
 
+# #3775: the test-repair side of #3202. A failing test module that the Task can
+# neither read nor write can never be answered by a repair (#3628, PR #3767), so
+# the repair stops before any claim or count and the PM corrects the spec.
+TEST_REPAIR_SCOPE_MISSING = 'TEST_REPAIR_SCOPE_MISSING'
+TEST_REPAIR_SCOPE_MAX_PATHS = 8
+_TEST_SCOPE_MAX_MODULES = 20
+_TEST_FILE_NAME = re.compile(r'test_[A-Za-z0-9_]{1,120}\.py')
+_DOTTED_MODULE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+')
+_LLMTOOL_SOURCE_PACKAGE = 'tools/llmtool/llmtool/'
+
+
+def _receipt_failing_modules(receipt, details):
+    """#3775: the failing module names of a FAIL receipt, in first-seen order.
+
+    They come from the receipt's own failures and failed module_results, then
+    from the failing_modules of the repair details task advance built for the
+    same receipt. Anything that is not a non-empty string is skipped; an empty
+    result means there is no usable list.
+    """
+    found = []
+
+    def add(value):
+        if type(value) is str and value.strip() and len(value) <= 256:
+            value = value.strip()
+            if value not in found and len(found) < _TEST_SCOPE_MAX_MODULES:
+                found.append(value)
+
+    if type(receipt) is dict:
+        failures = receipt.get('failures')
+        if type(failures) is list:
+            for item in failures:
+                add(item)
+        results = receipt.get('module_results')
+        if type(results) is list:
+            for entry in results:
+                if type(entry) is not dict:
+                    continue
+                final = entry.get('final')
+                if final in ('OK', None) or str(final).startswith('OK ('):
+                    continue
+                add(entry.get('module'))
+    if type(details) is dict and type(details.get('failing_modules')) is list:
+        for item in details['failing_modules']:
+            add(item)
+    return found
+
+
+def _tracked_test_files(tracked):
+    """Tracked test files (test_*.py), outside the llmtool source package."""
+    return [path for path in tracked
+            if type(path) is str and _TEST_FILE_NAME.fullmatch(path.rsplit('/', 1)[-1]) and
+            not path.startswith(_LLMTOOL_SOURCE_PACKAGE)]
+
+
+def _test_module_file(module, tests):
+    """The one tracked test file a failing module name stands for, or None.
+
+    A path (``tests/test_x.py``, ``tools/llmtool/tests/test_x.py``) or a dotted
+    name (``tests.test_x``) maps to the tracked test file it is, or to the one
+    tracked test file ending with it. A bare name (``test_x`` or ``test_x.py``)
+    maps to the one tracked test file of that file name. No match, several
+    matches or an unclear name give None, never a guess.
+    """
+    name = module.strip()
+    while name.startswith('./'):
+        name = name[2:]
+    if '/' not in name and not name.endswith('.py') and _DOTTED_MODULE.fullmatch(name):
+        name = name.replace('.', '/') + '.py'
+    if '/' in name:
+        if (not name.endswith('.py') or '..' in name.split('/') or name.startswith('/') or
+                not _TEST_FILE_NAME.fullmatch(name.rsplit('/', 1)[-1])):
+            return None
+        if name in tests:
+            return name
+        matches = [path for path in tests if path.endswith('/' + name)]
+        return matches[0] if len(matches) == 1 else None
+    if not _TEST_FILE_NAME.fullmatch(name if name.endswith('.py') else name + '.py'):
+        return None
+    file_name = name if name.endswith('.py') else name + '.py'
+    matches = [path for path in tests if path.rsplit('/', 1)[-1] == file_name]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _path_in_scope(path, scope):
+    """True when one scope entry is the file or a directory holding it. Doubt says True."""
+    for raw in scope:
+        entry = raw.strip()
+        while entry.startswith('./'):
+            entry = entry[2:]
+        entry = entry.strip('/')
+        if entry in ('', '.') or any(mark in entry for mark in '*?['):
+            return True
+        if path == entry or path.startswith(entry + '/'):
+            return True
+    return False
+
+
+def _test_scope_gate(task, developer, receipt, details, executor_task, failed_head):
+    """#3775: refuse a test repair whose failing test module is in neither read nor write.
+
+    developer is the Task's own binding, before the repair adds failing modules
+    to its read list. Each failing module of the receipt is mapped to the files
+    tracked at the failed head; a module that maps to exactly one tracked test
+    file in neither read nor write refuses TEST_REPAIR_SCOPE_MISSING before any
+    claim or count, naming at most TEST_REPAIR_SCOPE_MAX_PATHS files. A file in
+    write, or in read only, keeps the repair (a production fix may make the
+    existing test pass). No usable module list, a module that maps to no file
+    or to several, an unreadable read or write list, or a D6 whose tracked files
+    cannot be read does not refuse; the repair proceeds unchanged.
+    """
+    from . import read_scope_advice
+    modules = _receipt_failing_modules(receipt, details)
+    if not modules:
+        return
+    read_paths = developer.get('read_paths') if type(developer) is dict else None
+    write_paths = developer.get('write_paths') if type(developer) is dict else None
+    if (type(read_paths) is not list or type(write_paths) is not list or
+            any(type(path) is not str for path in read_paths + write_paths)):
+        return
+    try:
+        registration, _snapshot = _registered_d6(task, executor_task)
+        tracked = read_scope_advice.git_tracked_files(registration.root, failed_head)
+    except Exception:
+        return
+    tests = _tracked_test_files(tracked)
+    missing = []
+    for module in modules:
+        path = _test_module_file(module, tests)
+        if path is None or path in missing:
+            continue
+        if _path_in_scope(path, write_paths) or _path_in_scope(path, read_paths):
+            continue
+        missing.append(path)
+    if missing:
+        error = LLMToolError('Review repair refused; details omitted')
+        error.review_repair_code = TEST_REPAIR_SCOPE_MISSING
+        error.review_repair_paths = tuple(missing[:TEST_REPAIR_SCOPE_MAX_PATHS])
+        raise error from None
+
+
 def _review_gate(task, attempts, packet, family, policy, counts=None, *, body=None, inherited=None, debug_used=0):
     """#1502 WP-D (O2, D1, D3): admit one review repair from the valid FAILs per HEAD.
 
@@ -1658,6 +1798,8 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         # limits; the replacement writer's repair uses its own route default.
         developer = {key: value for key, value in developer.items()
                      if key != 'timeout_seconds'}
+    # #3775: the Task's own read and write, before failing modules are added to read.
+    scope_developer = developer
     if extra_read_paths is None and type(ci_failure) is dict:
         extra_read_paths = ci_failure.get('failing_modules')
     if extra_read_paths is not None:
@@ -1958,6 +2100,11 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
         # The chain is write-once, so a key that changed is a read in doubt.
         if lineage_counts.chain_key(store, task) != key:
             _refuse('REPAIR_COUNT_UNAVAILABLE')
+        if remote_test_receipt is not None:
+            # #3775: a failing test module in neither read nor write stops here,
+            # before any count is read or claim written, for a PM spec correction.
+            _test_scope_gate(task, scope_developer, remote_test_receipt,
+                             remote_test_details, executor_task, packet['failed_head'])
         if auto and not test_failure:
             # Checked only here, under the chain lock, on a fresh read of this
             # Task: a claim committed since the first read is seen.

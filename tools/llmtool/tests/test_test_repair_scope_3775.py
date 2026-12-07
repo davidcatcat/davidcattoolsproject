@@ -1,0 +1,318 @@
+"""#3775: a test repair whose failing test module is in neither read nor write stops.
+
+Before an EC2 or hosted remote-test repair, review_repair compares the
+receipt's failing modules with the Task's read and write. A module that maps to
+exactly one tracked test file in neither list refuses TEST_REPAIR_SCOPE_MISSING
+before any claim or count, naming the files; task advance turns it into a
+STOPPED step for a PM spec correction (as #3202 does for read files).
+
+The D6 registration, the tracked-file list, the Owner switch, the chain lock and
+the counts are injected; the receipt goes through the real digest check and the
+real gate. No test contains a credential-shaped string.
+"""
+
+import copy
+import hashlib
+import inspect
+import types
+import unittest
+from unittest import mock
+
+from llmtool import (direct_reassignment, lineage_counts, read_scope_advice,
+                     review_repair, task_advance)
+from llmtool.errors import LLMToolError
+from llmtool.task_store import _json_bytes
+
+TASK_ID = 'task-3775'
+RUN_ID = 'run-3775'
+EXECUTOR = 'exec-3775'
+PR = 3767
+HEAD = 'a2c3b2c5' + '0' * 32
+CODE = 'TEST_REPAIR_SCOPE_MISSING'
+RECORDER_REACHED = 'TEST_3775_RECORDER_REACHED'
+
+WRITE_SOURCE = 'tools/llmtool/llmtool/review_dispatch.py'
+WRITE_TEST = 'tools/llmtool/tests/test_review_dispatch_3628.py'
+READ_TEST = 'tools/llmtool/tests/test_review_dispatch_read_only.py'
+OUTSIDE_TEST = 'tools/llmtool/tests/test_review_dispatch_classify_2680.py'
+TRACKED = [
+    WRITE_SOURCE, WRITE_TEST, READ_TEST, OUTSIDE_TEST,
+    'tools/llmtool/tests/test_other_outside.py',
+    'tools/llmtool/tests/test_twice.py', 'scripts/test_twice.py',
+    'tools/llmtool/llmtool/test_output_excerpts.py',
+    'tools/llmtool/tests/test_output_excerpts_unit.py',
+]
+
+
+class _Store:
+    """A read-only store double; any write method is absent, so a write fails loudly."""
+
+    def __init__(self, task):
+        self.task = task
+
+    def get(self, task_id):
+        if task_id != self.task['task_id']:
+            raise KeyError(task_id)
+        return copy.deepcopy(self.task)
+
+    def task_ids(self):
+        return [self.task['task_id']]
+
+
+def _task(read_paths=None, write_paths=None):
+    return {
+        'task_id': TASK_ID, 'run_id': RUN_ID,
+        'developer': {
+            'state': 'DEVELOPER_RESPONDED', 'provider_profile': 'agy',
+            'owner_assignment_ref': 'owner-ref-3775',
+            'read_paths': list(read_paths if read_paths is not None else [READ_TEST]),
+            'write_paths': list(write_paths if write_paths is not None
+                                else [WRITE_SOURCE, WRITE_TEST]),
+        },
+        'completion': {'executor_task_id': EXECUTOR},
+        'review_repair_claims': [],
+    }
+
+
+def _receipt(failures, module_results=None):
+    receipt = {
+        'task_id': TASK_ID, 'run_id': RUN_ID, 'executor_task': EXECUTOR,
+        'result': 'FAIL', 'source_sha': HEAD,
+        'modules': ['tools/llmtool/tests'],
+        'failures': list(failures),
+        'failure_excerpt': 'FAILED (failures=1)',
+    }
+    if module_results is not None:
+        receipt['module_results'] = module_results
+    receipt['receipt_digest'] = hashlib.sha256(_json_bytes(receipt)).hexdigest()
+    return receipt
+
+
+class _Harness:
+    """Runs review_repair.repair_review for one EC2 receipt with injected seams."""
+
+    def __init__(self, testcase, task, *, tracked=TRACKED, tracked_error=None):
+        self.store = _Store(task)
+        self.recorded = []
+        self.tracked_calls = []
+        self.count_reads = []
+        self.lock_released = []
+        patches = [
+            mock.patch.object(direct_reassignment, 'authoring_route',
+                              lambda store, root, developer, executor: developer),
+            mock.patch.object(review_repair.worker_dispatch, 'evaluate',
+                              lambda *args, **kwargs: types.SimpleNamespace(
+                                  allowed=True, reason_code=None)),
+            mock.patch.object(review_repair.worker_availability, 'route_pause_code',
+                              lambda store, worker: None),
+            mock.patch.object(review_repair.worker_availability, 'fresh_quota_fail',
+                              lambda store, worker: False),
+            mock.patch.object(lineage_counts, 'chain_key', lambda store, task: TASK_ID),
+            mock.patch.object(lineage_counts, 'acquire_chain_lock',
+                              lambda store, key: lambda: self.lock_released.append(key)),
+            mock.patch.object(lineage_counts, 'lineage_counts', self._counts),
+            mock.patch.object(review_repair, '_policy',
+                              lambda: {'test_fail_max': 3, 'repair_max': 3,
+                                       'review_fail_max': 3}),
+            mock.patch.object(review_repair, '_registered_d6',
+                              lambda task, executor: (
+                                  types.SimpleNamespace(root='d6-root-3775'), None)),
+            mock.patch.object(read_scope_advice, 'git_tracked_files',
+                              self._tracked(tracked, tracked_error)),
+        ]
+        for patch in patches:
+            patch.start()
+            testcase.addCleanup(patch.stop)
+
+    def _counts(self, store, task, **kwargs):
+        self.count_reads.append(kwargs)
+        return {'test_fails': 0, 'review_repairs': 0, 'review_heads': {}}
+
+    def _tracked(self, tracked, error):
+        def read(root, commit):
+            self.tracked_calls.append((root, commit))
+            if error is not None:
+                raise error
+            return list(tracked)
+        return read
+
+    def _recorder(self, **kwargs):
+        self.recorded.append(kwargs)
+        error = LLMToolError('recorder reached')
+        error.review_repair_code = RECORDER_REACHED
+        raise error
+
+    def run(self, receipt, details=None):
+        with _Raises() as caught:
+            review_repair.repair_review(
+                store=self.store, task_id=TASK_ID, executor_task=EXECUTOR,
+                pr_number=PR, current_head=lambda task, executor: HEAD,
+                repair_task_recorder=self._recorder,
+                remote_test_receipt=receipt, remote_test_details=details)
+        return caught
+
+
+class _Raises:
+    def __enter__(self):
+        self.exception = None
+        return self
+
+    def __exit__(self, kind, value, traceback):
+        if kind is None:
+            raise AssertionError('repair_review returned without a refusal')
+        if not issubclass(kind, LLMToolError):
+            return False
+        self.exception = value
+        return True
+
+
+class TestRepairScopeGateTest(unittest.TestCase):
+    def assertStopped(self, caught, harness, paths):
+        error = caught.exception
+        self.assertEqual(error.review_repair_code, CODE)
+        self.assertEqual(error.review_repair_paths, tuple(paths))
+        # No repair Task, no count read, no claim: the store double has no
+        # write method, and the claims are as before.
+        self.assertEqual(harness.recorded, [])
+        self.assertEqual(harness.count_reads, [])
+        self.assertEqual(harness.store.get(TASK_ID)['review_repair_claims'], [])
+        self.assertEqual(harness.lock_released, [TASK_ID])
+
+    def assertRepairStarted(self, caught, harness):
+        self.assertEqual(caught.exception.review_repair_code, RECORDER_REACHED)
+        self.assertEqual(len(harness.recorded), 1)
+        self.assertEqual(len(harness.count_reads), 1)
+
+    def test_module_in_neither_read_nor_write_refuses_before_claim_or_count(self):
+        harness = _Harness(self, _task())
+        caught = harness.run(_receipt([OUTSIDE_TEST]))
+        self.assertStopped(caught, harness, [OUTSIDE_TEST])
+        self.assertEqual(harness.tracked_calls, [('d6-root-3775', HEAD)])
+
+    def test_bare_and_dotted_names_map_to_their_tracked_file(self):
+        harness = _Harness(self, _task())
+        caught = harness.run(_receipt(['test_review_dispatch_classify_2680',
+                                       'tests.test_other_outside']))
+        self.assertStopped(caught, harness, [
+            OUTSIDE_TEST, 'tools/llmtool/tests/test_other_outside.py'])
+
+    def test_failed_module_results_and_details_are_read(self):
+        harness = _Harness(self, _task())
+        results = [{'module': 'tests/test_review_dispatch_classify_2680.py',
+                    'final': 'FAILED (failures=1)'},
+                   {'module': 'tests/test_other_outside.py', 'final': 'OK'}]
+        caught = harness.run(_receipt([], module_results=results))
+        self.assertStopped(caught, harness, [OUTSIDE_TEST])
+        harness = _Harness(self, _task())
+        caught = harness.run(_receipt([]), details={'failing_modules': [OUTSIDE_TEST]})
+        self.assertStopped(caught, harness, [OUTSIDE_TEST])
+
+    def test_names_at_most_eight_files(self):
+        outside = [f'tools/llmtool/tests/test_outside_{index}.py' for index in range(10)]
+        harness = _Harness(self, _task(), tracked=TRACKED + outside)
+        caught = harness.run(_receipt(outside))
+        self.assertStopped(caught, harness, outside[:8])
+
+    def test_one_outside_module_refuses_beside_an_inside_one(self):
+        harness = _Harness(self, _task())
+        caught = harness.run(_receipt([WRITE_TEST, OUTSIDE_TEST]))
+        self.assertStopped(caught, harness, [OUTSIDE_TEST])
+
+    def test_module_in_write_starts_the_repair(self):
+        harness = _Harness(self, _task())
+        caught = harness.run(_receipt([WRITE_TEST]))
+        self.assertRepairStarted(caught, harness)
+
+    def test_module_under_a_write_directory_starts_the_repair(self):
+        harness = _Harness(self, _task(write_paths=[WRITE_SOURCE, 'tools/llmtool/tests/']))
+        caught = harness.run(_receipt([OUTSIDE_TEST]))
+        self.assertRepairStarted(caught, harness)
+
+    def test_module_in_read_only_starts_the_repair(self):
+        harness = _Harness(self, _task())
+        caught = harness.run(_receipt([READ_TEST]))
+        self.assertRepairStarted(caught, harness)
+        self.assertIn(READ_TEST, harness.recorded[0]['developer']['read_paths'])
+        self.assertNotIn(READ_TEST, harness.recorded[0]['developer']['write_paths'])
+
+    def test_receipt_without_usable_module_list_starts_the_repair(self):
+        for failures in ([], ['', 7], ['not a module']):
+            with self.subTest(failures=failures):
+                harness = _Harness(self, _task())
+                caught = harness.run(_receipt(failures))
+                self.assertRepairStarted(caught, harness)
+
+    def test_module_without_exactly_one_tracked_file_starts_the_repair(self):
+        # test_twice has two tracked test files; test_missing_3775 has none; a
+        # file in the llmtool source package is not a test module.
+        for name in ('test_twice', 'test_missing_3775',
+                     'tools/llmtool/tests/test_missing_3775.py',
+                     'tools/llmtool/llmtool/test_output_excerpts.py'):
+            with self.subTest(name=name):
+                harness = _Harness(self, _task())
+                caught = harness.run(_receipt([name]))
+                self.assertRepairStarted(caught, harness)
+
+    def test_unreadable_tracked_files_or_scope_start_the_repair(self):
+        harness = _Harness(self, _task(), tracked_error=OSError('ls-tree failed'))
+        self.assertRepairStarted(harness.run(_receipt([OUTSIDE_TEST])), harness)
+        task = _task()
+        task['developer']['read_paths'] = 'not-a-list'
+        harness = _Harness(self, task)
+        caught = harness.run(_receipt([OUTSIDE_TEST]))
+        # The gate does not decide; whatever the repair does next is unchanged.
+        self.assertNotEqual(caught.exception.review_repair_code, CODE)
+
+
+class TestModuleMappingTest(unittest.TestCase):
+    def test_mapping_is_exact_or_none(self):
+        tests = review_repair._tracked_test_files(TRACKED)
+        self.assertNotIn('tools/llmtool/llmtool/test_output_excerpts.py', tests)
+        cases = {
+            OUTSIDE_TEST: OUTSIDE_TEST,
+            'tests/test_review_dispatch_classify_2680.py': OUTSIDE_TEST,
+            './tools/llmtool/tests/test_review_dispatch_classify_2680.py': OUTSIDE_TEST,
+            'test_review_dispatch_classify_2680': OUTSIDE_TEST,
+            'test_review_dispatch_classify_2680.py': OUTSIDE_TEST,
+            'tools.llmtool.tests.test_review_dispatch_classify_2680': OUTSIDE_TEST,
+            'test_twice': None,
+            'test_missing_3775': None,
+            '../tests/test_review_dispatch_classify_2680.py': None,
+            'tools/llmtool/tests/helpers.py': None,
+            'review_dispatch': None,
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(review_repair._test_module_file(name, tests), expected)
+
+
+class TestAdvanceStopTest(unittest.TestCase):
+    def test_refusal_becomes_a_stopped_step_naming_the_code_and_files(self):
+        error = LLMToolError('Review repair refused; details omitted')
+        error.review_repair_code = CODE
+        error.review_repair_paths = tuple(
+            f'tools/llmtool/tests/test_outside_{index}.py' for index in range(10))
+        step, codes, result = task_advance._test_repair_scope_stop(error)
+        self.assertEqual(step, 'STOPPED')
+        self.assertEqual(codes, [CODE])
+        self.assertEqual(result['code'], CODE)
+        self.assertEqual(result['failing_test_files'], list(error.review_repair_paths[:8]))
+        self.assertEqual(result['next_step'], task_advance.TEST_REPAIR_SCOPE_NEXT)
+        self.assertIn('tools/llmtool/tests/test_outside_0.py', result['message'])
+
+    def test_advance_routes_the_code_to_the_stop(self):
+        # Advance maps the repair refusal next to the #3202 read-scope stop,
+        # before the generic refusal branch.
+        source = inspect.getsource(task_advance)
+        read_stop = source.index(
+            "elif code in ('REPAIR_READ_SCOPE_MISSING', 'REPAIR_NO_CODE_FINDING'):")
+        test_stop = source.index('elif code == review_repair.TEST_REPAIR_SCOPE_MISSING:')
+        self.assertLess(read_stop, test_stop)
+        self.assertLess(test_stop - read_stop, 600)
+        self.assertIn('step, codes, result = _test_repair_scope_stop(exc)',
+                      source[test_stop:test_stop + 300])
+        self.assertEqual(review_repair.TEST_REPAIR_SCOPE_MISSING, CODE)
+
+
+if __name__ == '__main__':
+    unittest.main()
