@@ -102,7 +102,7 @@ class OpenCodeRouteWiringTests(unittest.TestCase):
         }
 
     def _run(self, *, outcome=None, cards=_CARDS, git_kwargs=None, goal=None,
-             extra=(), real_ledger=False, expect_error=None):
+             extra=(), real_ledger=False, fetch_result=True, expect_error=None):
         """Run the OpenCode delegate once; return what it sent and wrote.
 
         ``outcome`` is the fake provider's return value or the exception it
@@ -164,6 +164,8 @@ class OpenCodeRouteWiringTests(unittest.TestCase):
             # Role cards go through the real build_role_cards() and
             # role_card_prefix(); only their Git object reads are in memory.
             'git': patch.object(submission_cli.skill_manifest, '_run_git', git),
+            'fetch': patch.object(submission_cli.source_freshness, '_fetch_origin_main',
+                                  return_value=fetch_result),
             'generic': patch.object(submission_cli.skill_ledger, 'record',
                                     side_effect=AssertionError('generic ledger record used')),
         }
@@ -212,8 +214,8 @@ class OpenCodeRouteWiringTests(unittest.TestCase):
                                stderr=stderr.getvalue(), rows=rows, verified=verified,
                                chain=chain, args=args)
 
-    def _assert_prewrite_refusal(self, message, **kwargs):
-        run = self._run(expect_error=message, **kwargs)
+    def _assert_prewrite_refusal(self, message, *, fetch_result=True, **kwargs):
+        run = self._run(expect_error=message, fetch_result=fetch_result, **kwargs)
         self.assertEqual(run.store.writes, [])
         self.assertIsNone(run.store.task['developer'])
         self.assertEqual(run.prompts, [])
@@ -437,6 +439,11 @@ class OpenCodeRouteWiringTests(unittest.TestCase):
         for code, git_kwargs, cards in cases:
             with self.subTest(code=code):
                 self._assert_prewrite_refusal(code, cards=cards, git_kwargs=git_kwargs)
+
+    def test_failed_off_main_fetch_refuses_before_any_write(self):
+        self._assert_prewrite_refusal(
+            submission_cli.SKILL_MANIFEST_FETCH_FAILED,
+            cards=_CARDS, git_kwargs={'main': 'e' * 40}, fetch_result=False)
 
     def test_sensitive_card_text_refuses_before_any_write(self):
         flagged = 'flagged skill rule\n'

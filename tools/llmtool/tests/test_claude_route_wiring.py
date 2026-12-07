@@ -242,9 +242,11 @@ class ClaudeRouteWiringTests(unittest.TestCase):
         return task_submission_cli, store, args, registration, evaluations, prompts, requests, patches, route_runner
 
     def _assert_prewrite_refusal(self, configure=lambda *_args: None, *,
-                                 message=None, binding_error=None):
+                                 message=None, binding_error=None, fetch_result=True):
         cli, store, args, _registration, _evaluations, _prompts, requests, patches, runner = self._setup()
         configure(cli, store, args, patches)
+        patches.append(patch.object(cli.source_freshness, '_fetch_origin_main',
+                                    return_value=fetch_result))
         if binding_error is not None:
             patches.append(patch.object(cli.task_completion, 'validate_task_binding',
                                          side_effect=binding_error))
@@ -651,6 +653,14 @@ class ClaudeRouteWiringTests(unittest.TestCase):
                     patches.append(patch.object(cli.skill_manifest, '_run_git',
                                                 _CardGit(cards, **git_kwargs)))
                 self._assert_prewrite_refusal(configure, message=code)
+
+    def test_failed_off_main_fetch_refuses_with_fetch_failure(self):
+        def configure(cli, _store, _args, patches):
+            patches.append(patch.object(cli.skill_manifest, '_run_git',
+                                        _CardGit(_CARDS, main='e' * 40)))
+        self._assert_prewrite_refusal(
+            configure, message=task_submission_cli.SKILL_MANIFEST_FETCH_FAILED,
+            fetch_result=False)
 
     def test_unsafe_card_text_refuses_before_provider_call(self):
         for text in (' \n', 'rules\x01\n'):
