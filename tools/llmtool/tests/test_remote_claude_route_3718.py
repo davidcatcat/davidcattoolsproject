@@ -235,7 +235,9 @@ class _RouteFixture(unittest.TestCase):
         self.gate_calls.append(True)
         return True
 
-    def run(self, route, boundary=None, **kwargs):
+    # Not named ``run``: unittest calls TestCase.run to execute each test, so a
+    # helper under that name would replace it and abort the test process.
+    def run_claude(self, route, boundary=None, **kwargs):
         return run_route(route, self.request(), gate=self.gate,
                          boundary=boundary or _Boundary(), snapshot=_dir_snapshot, **kwargs)
 
@@ -309,7 +311,7 @@ class LocalRouteUnchangedTests(_RouteFixture):
 
         route = self.route(_no_transport, _no_transport)
         boundary = _Boundary()
-        result = self.run(route, boundary=boundary, runner=local_runner)
+        result = self.run_claude(route, boundary=boundary, runner=local_runner)
         self.assertEqual(result.status, 'DONE')
         self.assertEqual(seen, [list(LOCAL_PREFIX) + self.expected_args()])
         self.assertIs(boundary.verify_runners[0], local_runner)
@@ -325,7 +327,7 @@ class LocalRouteUnchangedTests(_RouteFixture):
             seen.append(list(argv))
             return 0, (_result_event() + '\n').encode('utf-8'), b''
 
-        result = self.run(self.route(_no_transport, _no_transport), runner=local_runner)
+        result = self.run_claude(self.route(_no_transport, _no_transport), runner=local_runner)
         self.assertEqual(result.status, 'DONE')
         self.assertEqual(seen, [list(LOCAL_PREFIX) + self.expected_args()])
 
@@ -347,7 +349,7 @@ class RemoteRouteRunTests(_RouteFixture):
     def test_remote_run_uses_same_args_maps_stream_and_applies_through_checks(self):
         dir_t, proc_t = _DirTransport(), _ProcessTransport()
         boundary = _Boundary()
-        result = self.run(self.route(dir_t, proc_t), boundary=boundary)
+        result = self.run_claude(self.route(dir_t, proc_t), boundary=boundary)
 
         # Same CLI arguments and prompt, on the host executable, in the run directory.
         self.assertEqual(len(proc_t.calls), 1)
@@ -383,7 +385,7 @@ class RemoteRouteRunTests(_RouteFixture):
 
         with mock.patch.object(self.rdr, '_apply_entries_to_d6', side_effect=apply_with_stray):
             with self.assertRaises(RouteError) as caught:
-                self.run(self.route(_DirTransport(), _ProcessTransport()))
+                self.run_claude(self.route(_DirTransport(), _ProcessTransport()))
         self.assertEqual(caught.exception.code, 'CLAUDE_WRITE_SCOPE_VIOLATION')
         self.assertIn('stray.txt', caught.exception.facts['changed_files'])
 
@@ -393,7 +395,7 @@ class RemoteRouteRunTests(_RouteFixture):
                     'content_b64': base64.b64encode(b'x=1').decode('ascii')}]
         route = self.route(_DirTransport(entries), _ProcessTransport())
         with self.assertRaises(RouteError) as caught:
-            self.run(route)
+            self.run_claude(route)
         self.assertEqual(caught.exception.code, 'REMOTE_RESULT_PATH_OUTSIDE_WRITE_PATHS')
         self.assertIs(caught.exception.facts['provider_called'], True)
         self.assertIsNone(caught.exception.provider_evidence)
@@ -403,7 +405,7 @@ class RemoteRouteRunTests(_RouteFixture):
 
     def test_on_child_cannot_combine_with_the_remote_runner(self):
         with self.assertRaises(RouteError) as caught:
-            self.run(self.route(_no_transport, _no_transport), on_child=lambda _pid: None)
+            self.run_claude(self.route(_no_transport, _no_transport), on_child=lambda _pid: None)
         self.assertEqual(caught.exception.code, 'CLAUDE_REQUEST_INVALID')
 
 
@@ -417,7 +419,7 @@ class RemoteRefusalTests(_RouteFixture):
 
         route = self.route(dir_transport or _no_transport, proc_t)
         with self.assertRaises(RouteError) as caught:
-            self.run(route)
+            self.run_claude(route)
         self.assertEqual(caught.exception.code, code)
         self.assertEqual(proc_calls, [])
         self.assertIsNone(caught.exception.provider_evidence)
