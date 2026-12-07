@@ -501,6 +501,7 @@
   // ---- tickets ---------------------------------------------------------------
   var tickets = {}, order = [], first = true;
   var CH = { fix: "#3b2f3a", dbg: "#5b3fa8", ok: "#2f9e58", ext: "#8c7f86", late: "#d9831a" };
+  var GEAR_SAY = { ec2: "EC2 測試中", linux: "Linux CI 執行中", mac: "Mac CI 執行中" };
   function newTicket(id) {
     var t = { id: id, c: null, node: el("button", first || reduce ? "v-tk" : "v-tk fade"), x: 0, y: 0, tx: 0, ty: 0, path: [], goal: null, key: "", fresh: true,
       mode: "", slot: 0, since: 0, hidden: false, maxW: 150, arrived: true, shipped: false, room: "" };
@@ -512,7 +513,10 @@
   }
   function drawTicket(t) {
     var c = t.c, n = t.node, mini = t.mode === "ride" || t.key.indexOf("lobby") === 0;
-    var key = [label(c), mini, c.route, c.repairs, c.debugs, c.column, c.resend, c.stuck, c.ready, c.running, t.maxW, c.rca, c.debug_now].join("|");
+    // Which machines test this ticket now: EC2 (its ssh runs) and the CI checks running on its PR head.
+    var gears = c.x || c.ask || c.column === "done" ? [] : [c.running === "ec2" ? "ec2" : "",
+      c.ci && c.ci.linux === "running" ? "linux" : "", c.ci && c.ci.mac === "running" ? "mac" : ""].filter(Boolean);
+    var key = [label(c), mini, c.route, c.repairs, c.debugs, c.column, c.resend, c.stuck, c.ready, c.running, t.maxW, c.rca, c.debug_now, gears.join("+")].join("|");
     if (n._k === key) return;
     n._k = key; n.textContent = "";
     var bar = el("span", "v-stripe");
@@ -528,8 +532,14 @@
       else if (c.resend) chip("↻", CH.late);
       else if (c.stuck) chip("…", CH.late);
     }
+    gears.forEach(function (g) {
+      var box = el("span", "v-gearc " + g, null, el("i", "", "⚙"));
+      box.title = GEAR_SAY[g];
+      n.appendChild(box);
+    });
     n.classList.toggle("ask", !!c.ask);
-    n.classList.toggle("run", !!c.running);
+    // The running bar is for a Developer, repair or drive process; a test shows its gear instead.
+    n.classList.toggle("run", !!c.running && c.running !== "ec2");
     n.style.maxWidth = (t.maxW || 150) + "px";
     n.setAttribute("aria-label", label(c) + " " + (c.title || ""));
   }
