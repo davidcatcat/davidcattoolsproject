@@ -73,7 +73,7 @@ class AgyRunner:
         gate()
         on_launch()
         return SimpleNamespace(
-            model=MODEL, session_id=None, exit_code=0,
+            model=MODEL, session_id='agy-retry-3699-session', exit_code=0,
             stdout_sha256=_sha256('agy retry 3699 output'), elapsed_ms=800,
             cleanup_status='CONFIRMED', usage=None, provider_evidence=None,
             summary='Updated the retry note.', stderr_excerpt=None)
@@ -130,6 +130,7 @@ class AgyRetryBoundaryTaskStoreTests(unittest.TestCase):
                 patch.object(cli, '_developer_card_prefix',
                              return_value=(CARD, _sha256(CARD))),
                 patch.object(cli, '_record_skill_delivery', return_value=None),
+                patch.object(cli, '_bind_codex_native_session', return_value='SKIPPED'),
                 patch.object(cli, 'resolve_route_max_diff_bytes', return_value=1 << 20),
                 patch.object(cli, 'run_task_direct_result_event', return_value=0),
                 patch.object(cli, '_task_view',
@@ -208,7 +209,8 @@ class AgyRetryBoundaryTaskStoreTests(unittest.TestCase):
             'error_code': None,
             'execution': None,
             'created_at': '2026-12-08T00:00:00Z',
-            'owner_assignment_ref': failed['owner_assignment_ref'],
+            **({'owner_assignment_ref': failed['owner_assignment_ref']}
+               if 'owner_assignment_ref' in failed else {}),
             'timeout_seconds': failed['timeout_seconds'],
             'quota_basis': failed['quota_basis'],
             'direct_result_callback': failed['direct_result_callback'],
@@ -266,14 +268,15 @@ class AgyRetryBoundaryTaskStoreTests(unittest.TestCase):
         self._assert_boundary_forbidden(
             record, {'developer': replacement, 'start_failures': [entry]})
 
-    def test_refused_when_route_is_not_agy(self):
-        task = self._create_task(route='claude')
+    def _build_opencode_record(self, *, state='BLOCKED', error_code='OPENCODE_CONFIG_INVALID',
+                               dispatch_boundary='PREPARED'):
+        task = self._create_task(route='opencode')
         completion = {
             'state': 'WAITING_EXECUTOR', 'executor_task_id': D6, 'reviewer_task_id': None,
             'evidence': {
                 'task_id': task['task_id'], 'run_id': task['run_id'],
                 'contract_digest': task['task_binding']['contract_digest'],
-                'executor_identity': 'claude-developer',
+                'executor_identity': 'opencode-developer',
                 'executor_session_ref': SESSION_REF,
                 'executor_native_session_id': None,
                 'executor_native_session': 'UNKNOWN',
@@ -285,29 +288,36 @@ class AgyRetryBoundaryTaskStoreTests(unittest.TestCase):
         }
         failed = {
             'assignment_id': task_store.new_id(), 'selection_source': 'PM',
-            'state': 'BLOCKED', 'provider_profile': 'claude', 'provider_type': 'claude-cli',
-            'model': 'fixture-claude-model',
+            'state': state, 'provider_profile': 'opencode', 'provider_type': 'opencode-cli',
+            'model': 'opencode/fixture-opencode-model',
             'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
             'session_id': 'dev-' + task_store.new_id(), 'source_sha': HEAD,
             'source_sha_binding': 'D6_REGISTRY_OBSERVED',
-            'executor_task_id': D6,
             'read_paths': list(READ), 'write_paths': [WRITE],
-            'acceptance': list(ACCEPTANCE), 'context_sha256': _sha256('claude prompt'),
+            'acceptance': list(ACCEPTANCE), 'context_sha256': _sha256('opencode prompt'),
             'egress_basis': EGRESS, 'input_bytes': 1024, 'max_tokens': None,
             'artifact_format': 'unified_diff', 'artifact': None, 'artifact_sha256': None,
-            'usage': None, 'error_code': 'CLAUDE_CONFIG_INVALID', 'execution': None,
-            'created_at': '2026-12-08T00:00:00Z', 'owner_assignment_ref': None,
+            'usage': None, 'error_code': error_code,
+            'execution': {
+                'status': 'FAILED', 'native_session_id': None, 'process_exit_code': 1,
+                'stdout_sha256': None, 'elapsed_ms': 10, 'cleanup_status': 'CONFIRMED',
+                'usage_source': 'UNKNOWN', 'source_bytes': None, 'source_file_count': None,
+                'source_manifest_sha256': None},
+            'created_at': '2026-12-08T00:00:00Z',
             'timeout_seconds': 600,
-            'quota_basis': cli._unknown_quota_basis('claude'),
+            'quota_basis': cli._unknown_quota_basis('opencode'),
             'direct_result_callback': {
                 'state': 'WAITING_EXECUTOR', 'executor_task_id': D6,
                 'evidence': dict(completion['evidence'], verification_state='NOT_STARTED',
                                  test_policy='LOCAL')},
-            'dispatch_boundary': 'PREPARED',
+            'dispatch_boundary': dispatch_boundary,
         }
         stored = dict(task, developer=failed, completion=completion)
-        record = self.store._write(stored, create=False)
-        replacement = self._pending_replacement(failed)
+        return self.store._write(stored, create=False)
+
+    def test_refused_when_route_is_not_agy(self):
+        record = self._build_opencode_record()
+        replacement = self._pending_replacement(record['developer'])
         entry = self._start_failure_entry(record, replacement)
         self._assert_boundary_forbidden(
             record, {'developer': replacement, 'start_failures': [entry]})
@@ -315,10 +325,16 @@ class AgyRetryBoundaryTaskStoreTests(unittest.TestCase):
     def test_refused_when_boundary_is_starting_or_stopped(self):
         for boundary in ('STARTING', 'STOPPED'):
             with self.subTest(boundary=boundary):
-                record = self._build_prepared_blocked_agy(code='AGY_CONFIG_INVALID')
-                moved = dict(record, developer=dict(record['developer'],
-                                                    dispatch_boundary=boundary))
-                record = self.store._write(moved, create=False)
+                if boundary == 'STARTING':
+                    base = self._build_prepared_blocked_agy(code='AGY_CONFIG_INVALID')
+                    moved = dict(base, developer=dict(base['developer'],
+                                                      dispatch_boundary='STARTING'))
+                    record = self.store._write(moved, create=False)
+                else:
+                    record = self._build_opencode_record(
+                        state='DEVELOPER_OUTCOME_UNKNOWN',
+                        error_code='OPENCODE_INTERRUPTED',
+                        dispatch_boundary='STOPPED')
                 replacement = self._pending_replacement(record['developer'])
                 entry = self._start_failure_entry(record, replacement)
                 self._assert_boundary_forbidden(
