@@ -9073,15 +9073,15 @@ def _claude_committed_carry(task, store, registration, snapshot, developer, comp
         return None
 
 
-def _persist_claude_route_refusal(store, task_id, developer, exc, *, model, result, route,
-                                  prompt, prompt_packet, owner_gate_denied):
-    """The Claude delegate's failure writer for a route refusal (RouteError).
+def _claude_route_refusal_record(developer, exc, error_code, *, model, result,
+                                 owner_gate_denied):
+    """First part of the Claude delegate's route refusal (RouteError) record.
 
-    #3347: moved unchanged out of run_task_claude_delegate, which calls only
-    this, so the writer itself can be tested with a real refusal. It updates
-    ``developer`` in place and writes it with one store update.
+    #3347: moved unchanged out of run_task_claude_delegate so it can be tested
+    with a real refusal. It updates ``developer`` in place. The delegate keeps
+    the CLAUDE_NO_CHANGES reply branch itself, between this and
+    _persist_claude_route_refusal.
     """
-    error_code = ('CLAUDE_DISPATCH_DENIED' if owner_gate_denied else exc.code)
     developer.update(state='BLOCKED', provider_type='claude-cli', model=model,
                      error_code=error_code, artifact=None, artifact_sha256=None)
     # #2503: Claude's stderr (auth, quota or CLI errors) for the PM.
@@ -9099,20 +9099,16 @@ def _persist_claude_route_refusal(store, task_id, developer, exc, *, model, resu
                                       'claude', 'BLOCKED'))
         if execution is not None:
             developer['execution'] = execution
-    parsed_cli_result = getattr(route, 'parsed_cli_result', None)
-    if (result is not None and error_code == 'CLAUDE_NO_CHANGES' and
-            type(parsed_cli_result) is dict):
-        # #1824: bounded, screened diagnosis only from this run's parsed CLI result.
-        # v93: a reason that repeats the sent prompt or context is UNKNOWN.
-        developer['no_changes_diagnosis'] = _claude_no_changes_diagnosis(
-            parsed_cli_result, _claude_sent_texts(prompt, prompt_packet))
-        # #2324: the Developer's final reply (screened, bounded, unverified), so
-        # a SPEC_MISMATCH answer is not stored like a silent no-op.
-        _claude_attach_no_change_reply(developer, parsed_cli_result)
-    elif type(parsed_cli_result) is dict and not owner_gate_denied:
-        # #2503: any other failure keeps the run's final reply when the CLI
-        # produced one (output invalid, model or exit checks, scope, size ...).
-        _attach_developer_reply(developer, parsed_cli_result.get('result'))
+
+
+def _persist_claude_route_refusal(store, task_id, developer, exc, error_code, *, route,
+                                  result, owner_gate_denied):
+    """Last part of the Claude delegate's route refusal record, and its one write.
+
+    #3347: moved unchanged out of run_task_claude_delegate, plus the snapshot
+    cause, so the writer can be tested with a real refusal. It updates
+    ``developer`` in place and writes it with one store update.
+    """
     if not owner_gate_denied:
         # #2275: structured run evidence; kept only when the store accepts it.
         _claude_attach_failure_evidence(developer, route, exc, result)
@@ -9422,9 +9418,25 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     except _ClaudeCommittedCarry:
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     except RouteError as exc:
-        _persist_claude_route_refusal(store, task['task_id'], developer, exc, model=model,
-                                      result=result, route=route, prompt=prompt,
-                                      prompt_packet=prompt_packet,
+        error_code = ('CLAUDE_DISPATCH_DENIED' if owner_gate_denied else exc.code)
+        _claude_route_refusal_record(developer, exc, error_code, model=model, result=result,
+                                     owner_gate_denied=owner_gate_denied)
+        parsed_cli_result = getattr(route, 'parsed_cli_result', None)
+        if (result is not None and error_code == 'CLAUDE_NO_CHANGES' and
+                type(parsed_cli_result) is dict):
+            # #1824: bounded, screened diagnosis only from this run's parsed CLI result.
+            # v93: a reason that repeats the sent prompt or context is UNKNOWN.
+            developer['no_changes_diagnosis'] = _claude_no_changes_diagnosis(
+                parsed_cli_result, _claude_sent_texts(prompt, prompt_packet))
+            # #2324: the Developer's final reply (screened, bounded, unverified), so
+            # a SPEC_MISMATCH answer is not stored like a silent no-op.
+            _claude_attach_no_change_reply(developer, parsed_cli_result)
+        elif type(parsed_cli_result) is dict and not owner_gate_denied:
+            # #2503: any other failure keeps the run's final reply when the CLI
+            # produced one (output invalid, model or exit checks, scope, size ...).
+            _attach_developer_reply(developer, parsed_cli_result.get('result'))
+        _persist_claude_route_refusal(store, task['task_id'], developer, exc, error_code,
+                                      route=route, result=result,
                                       owner_gate_denied=owner_gate_denied)
         _print(_task_view(store.get(task['task_id'])))
         return 1

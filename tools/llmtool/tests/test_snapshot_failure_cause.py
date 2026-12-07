@@ -384,11 +384,19 @@ class DelegateFailureWriterTests(unittest.TestCase):
         store = _RecordingStore(record)
         task_id = record['task_id']
         if name == 'claude':
+            # The delegate runs these two writers in this order. Its inline
+            # CLAUDE_NO_CHANGES reply branch between them acts only on a
+            # returned route result with a parsed CLI result; these refusals
+            # come before any result (result=None), so it does nothing here.
+            route = route if route is not None else ClaudeRoute(
+                {'executable': '/usr/bin/true'})
+            self.assertIsNone(getattr(route, 'parsed_cli_result', None))
+            submission_cli._claude_route_refusal_record(
+                developer, exc, exc.code, model='claude-test-1', result=None,
+                owner_gate_denied=False)
             submission_cli._persist_claude_route_refusal(
-                store, task_id, developer, exc, model='claude-test-1', result=None,
-                route=route if route is not None else ClaudeRoute(
-                    {'executable': '/usr/bin/true'}),
-                prompt='Plain task text.', prompt_packet={}, owner_gate_denied=False)
+                store, task_id, developer, exc, exc.code, route=route, result=None,
+                owner_gate_denied=False)
         elif name == 'agy':
             submission_cli._persist_agy_route_refusal(
                 store, task_id, developer, exc, model='gemini-test-1', result=None,
@@ -479,7 +487,8 @@ class DelegateFailureWriterTests(unittest.TestCase):
 
     def test_each_delegate_calls_the_writer_tested_here(self):
         for delegate, writers in (
-                (submission_cli.run_task_claude_delegate, ('_persist_claude_route_refusal(',)),
+                (submission_cli.run_task_claude_delegate,
+                 ('_claude_route_refusal_record(', '_persist_claude_route_refusal(')),
                 (submission_cli.run_task_agy_delegate, ('_persist_agy_route_refusal(',)),
                 (submission_cli.run_task_opencode_delegate,
                  ('_persist_opencode_adapter_failure(',)),
@@ -490,6 +499,18 @@ class DelegateFailureWriterTests(unittest.TestCase):
                 with self.subTest(delegate=delegate.__name__, writer=writer):
                     self.assertIn(writer, source)
 
+    def test_claude_delegate_keeps_its_no_change_branch_between_the_writers(self):
+        # The CLAUDE_NO_CHANGES reply branch stays in the delegate, after the
+        # first writer and before the stored write.
+        source = inspect.getsource(submission_cli.run_task_claude_delegate)
+        first = source.index('_claude_route_refusal_record(')
+        branch = source.index("error_code == 'CLAUDE_NO_CHANGES'")
+        reply = source.index('_claude_attach_no_change_reply(developer, parsed_cli_result)')
+        last = source.index('_persist_claude_route_refusal(')
+        self.assertLess(first, branch)
+        self.assertLess(branch, reply)
+        self.assertLess(reply, last)
+
     def test_dispatch_lease_wraps_the_delegates_not_the_writers(self):
         # The OpenCode and AGY delegates keep their direct-dispatch lease; the
         # failure writers moved out of them are plain functions under that lease.
@@ -499,6 +520,7 @@ class DelegateFailureWriterTests(unittest.TestCase):
                 self.assertTrue(hasattr(delegate, '__wrapped__'))
         for writer in (submission_cli._persist_opencode_adapter_failure,
                        submission_cli._persist_agy_route_refusal,
+                       submission_cli._claude_route_refusal_record,
                        submission_cli._persist_claude_route_refusal,
                        submission_cli._persist_gw_agent_route_refusal):
             with self.subTest(writer=writer.__name__):
