@@ -17,8 +17,9 @@ with exactly two entries: ``marker``, a file naming this module and one
 per-prepare nonce, and ``files``, the directory (mode 0700) that holds the
 commit's files and that the answer names. ``collect`` and ``remove`` only act
 on a directory whose parent carries a valid marker and nothing else besides
-``files``, so a same-owner directory that merely has a matching name is
-refused. A host-side prepare failure removes only what that call itself
+``files``, and whose ``files`` entry (when present) is still a directory of
+the login user, so a same-owner directory that merely has a matching name,
+or a link or file put in place of ``files``, is refused. A host-side prepare failure removes only what that call itself
 created; the removal the Mac attempts after a failed prepare passes the
 nonce, so it deletes only a directory made by that same prepare.
 
@@ -235,15 +236,18 @@ def marked(top,nonce):
 
 
 def erase(top):
-    """Delete top; the files directory goes first so the marker outlives a partial erase."""
+    """Delete top; the files directory goes first so the marker outlives a partial erase.
+
+    A files entry that is not a directory owned by the login user is refused
+    before anything is changed."""
     files=top+"/"+FILES
     try:
+        info=owned(files)
+    except OSError:
+        raise Fail("REMOVE_FAILED")
+    try:
         os.chmod(top,0o700)
-        try:
-            info=os.lstat(files)
-        except FileNotFoundError:
-            info=None
-        if info is not None and stat.S_ISDIR(info.st_mode):
+        if info is not None:
             os.chmod(files,0o700)
             for root,dirs,names in os.walk(files):
                 for name in dirs:
@@ -251,8 +255,6 @@ def erase(top):
                     if stat.S_ISDIR(os.lstat(child).st_mode):
                         os.chmod(child,0o700)
             shutil.rmtree(files)
-        elif info is not None:
-            os.unlink(files)
         shutil.rmtree(top)
     except OSError:
         raise Fail("REMOVE_FAILED")
@@ -461,7 +463,9 @@ def collect(directory,repo,sha,max_file,max_total,max_entries):
             mode=info.st_mode
             expected=items.get(path)
             seen.add(path)
-            status="added" if expected is None else "changed"
+            # A path the commit has, as an entry or as a directory implied
+            # by its entries, is changed; only a path it lacks is added.
+            status="added" if expected is None and path not in implied else "changed"
             if stat.S_ISDIR(mode):
                 if expected is not None and expected[0]!="directory":
                     add(path,"changed","directory")
@@ -502,12 +506,17 @@ def collect(directory,repo,sha,max_file,max_total,max_entries):
 def remove(directory,nonce):
     # Only a directory a prepare made: owned by the login user, holding a
     # valid marker (with this nonce, when given) and nothing but the files
-    # directory besides it.
+    # directory besides it. The files entry itself, when present, must still
+    # be a directory owned by the login user: a link, regular file or other
+    # entry in its place is refused before anything is changed. A missing
+    # files entry under a valid marker is a partial prepare or erase and is
+    # still removed.
     top=os.path.dirname(directory)
     if owned(top) is None:
         return {"ok":True,"state":"ALREADY_GONE"}
     if not set(os.listdir(top))<={MARK,FILES} or not marked(top,nonce):
         raise Fail("DIRECTORY_REFUSED")
+    owned(directory)
     erase(top)
     return {"ok":True,"state":"REMOVED"}
 
@@ -765,8 +774,12 @@ def collect(*, user, host, repo_path, directory, sha, max_file_bytes, max_total_
 def remove(*, user, host, directory, timeout, base=_DEFAULT_BASE, transport=None):
     """Delete a directory ``prepare`` could have made, with its parent.
 
-    The host refuses (``DIRECTORY_REFUSED``) unless the parent holds this
-    module's marker and nothing besides the marker and ``directory``.
+    The host refuses (``DIRECTORY_REFUSED``) unless the parent is a directory
+    owned by the login user that holds this module's marker and nothing
+    besides the marker and ``directory``, and unless ``directory``, when
+    present, is itself a directory owned by the login user (not a link,
+    regular file or other entry). A refusal changes nothing. A missing
+    ``directory`` under a valid marker is still removed with its parent.
     Success: ``{'ok': True, 'state': 'REMOVED' | 'ALREADY_GONE'}``.
     """
     target = _target(user, host)

@@ -339,6 +339,37 @@ class HostProgramTests(unittest.TestCase):
             self.assertNotIn(b'outside-bytes', entry.get('content', b''))
         self.assertEqual(self.host.ops(), ['prepare', 'collect'])
 
+    def test_collect_reports_a_committed_directory_replaced_by_a_file_as_changed(self):
+        directory = self.prepared()
+        shutil.rmtree(directory / 'dir')
+        (directory / 'dir').write_bytes(b'now a file\n')
+        reply = self.collect(str(directory))
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual({entry['path']: entry for entry in reply['entries']}, {
+            'dir': {'path': 'dir', 'status': 'changed', 'kind': 'file', 'size': 11,
+                    'executable': False, 'content': b'now a file\n'},
+            'dir/b.txt': {'path': 'dir/b.txt', 'status': 'removed', 'kind': 'file', 'size': 5},
+        })
+        self.assertEqual(len(reply['entries']), 2)
+
+    def test_collect_reports_a_committed_directory_replaced_by_a_link_as_changed(self):
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (outside / 'b.txt').write_bytes(b'outside-bytes\n')
+        directory = self.prepared()
+        shutil.rmtree(directory / 'dir')
+        os.symlink(str(outside), directory / 'dir')
+        reply = self.collect(str(directory))
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual({entry['path']: entry for entry in reply['entries']}, {
+            'dir': {'path': 'dir', 'status': 'changed', 'kind': 'symlink'},
+            'dir/b.txt': {'path': 'dir/b.txt', 'status': 'removed', 'kind': 'file', 'size': 5},
+        })
+        self.assertEqual(len(reply['entries']), 2)
+        for entry in reply['entries']:
+            self.assertNotIn('content', entry)
+        self.assertEqual(_listing(outside), {'b.txt'})
+
     def test_collect_bounds_stop_with_their_own_code_and_attempt_removal(self):
         cases = (
             ('FILE_LIMIT', {'big.txt': b'x' * 100}, dict(max_file=10)),
@@ -440,17 +471,63 @@ class HostProgramTests(unittest.TestCase):
         self.assertTrue(os.path.islink(link))
         self.assertEqual(plain.read_bytes(), b'plain\n')
 
-    def test_remove_of_a_prepared_directory_replaced_by_a_link_never_follows_it(self):
-        kept = self.root / 'kept'
+    def _replace_files(self, how):
+        """A fresh prepared directory whose files entry is replaced by ``how``.
+
+        Returns (directory, marker bytes, external kept directory)."""
+        kept = self.root / ('kept-' + how)
         kept.mkdir()
         (kept / 'keep.txt').write_bytes(b'keep\n')
         directory = self.prepared()
+        marker = (directory.parent / 'marker').read_bytes()
         shutil.rmtree(directory)
-        os.symlink(str(kept), directory)
-        reply = self.collect(str(directory))
-        self.assertEqual(reply, {'ok': False, 'code': 'DIRECTORY_REFUSED', 'removal': 'REMOVED'})
-        self.assertFalse(os.path.lexists(directory.parent))
+        if how == 'link':
+            os.symlink(str(kept), directory)
+        else:
+            directory.write_bytes(b'plain\n')
+        return directory, marker, kept
+
+    def _assert_replacement_kept(self, how, directory, marker, kept):
+        self.assertTrue(directory.parent.is_dir())
+        self.assertEqual(sorted(os.listdir(directory.parent)), ['files', 'marker'])
+        self.assertEqual((directory.parent / 'marker').read_bytes(), marker)
+        if how == 'link':
+            self.assertTrue(os.path.islink(directory))
+            self.assertEqual(os.readlink(directory), str(kept))
+        else:
+            self.assertFalse(os.path.islink(directory))
+            self.assertEqual(directory.read_bytes(), b'plain\n')
         self.assertEqual(_listing(kept), {'keep.txt'})
+        self.assertEqual((kept / 'keep.txt').read_bytes(), b'keep\n')
+
+    def test_remove_refuses_a_prepared_files_entry_replaced_by_a_link_or_file(self):
+        for how in ('link', 'file'):
+            with self.subTest(how=how):
+                self.host = LocalHost()
+                directory, marker, kept = self._replace_files(how)
+                self.assertEqual(self.remove(str(directory)),
+                                 {'ok': False, 'code': 'DIRECTORY_REFUSED'})
+                self._assert_replacement_kept(how, directory, marker, kept)
+                self.assertEqual(self.host.ops(), ['prepare', 'remove'])
+
+    def test_collect_of_a_files_entry_replaced_by_a_link_or_file_refuses_both(self):
+        for how in ('link', 'file'):
+            with self.subTest(how=how):
+                self.host = LocalHost()
+                directory, marker, kept = self._replace_files(how)
+                reply = self.collect(str(directory))
+                self.assertEqual(reply, {'ok': False, 'code': 'DIRECTORY_REFUSED',
+                                         'removal': 'DIRECTORY_REFUSED'})
+                self._assert_replacement_kept(how, directory, marker, kept)
+                self.assertEqual(self.host.ops(), ['prepare', 'collect', 'remove'])
+
+    def test_remove_with_a_valid_marker_and_no_files_entry_still_cleans_up(self):
+        directory = self.prepared()
+        shutil.rmtree(directory)
+        self.assertEqual(sorted(os.listdir(directory.parent)), ['marker'])
+        self.assertEqual(self.remove(str(directory)), {'ok': True, 'state': 'REMOVED'})
+        self.assertFalse(os.path.lexists(directory.parent))
+        self.assertEqual(self.remove(str(directory)), {'ok': True, 'state': 'ALREADY_GONE'})
 
     def test_remove_and_collect_refuse_a_valid_name_without_a_prepare_marker(self):
         unrelated = _run_path(self.base, '6' * 32)
