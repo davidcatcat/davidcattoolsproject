@@ -78,6 +78,16 @@ def _render_error(*, completion_code=None, review_dispatch_code=None):
     return error
 
 
+def _no_rule_files_github_get(*, pr_number=PR, head=HEAD):
+    def _get(path):
+        if path == f'pulls/{pr_number}':
+            return {'number': pr_number, 'head': {'sha': head}, 'base': {'sha': 'e' * 40}}
+        if path == f'pulls/{pr_number}/files?per_page=100':
+            return [{'filename': 'README.md'}]
+        raise AssertionError(f'unexpected github_get path: {path}')
+    return _get
+
+
 class ReviewPromptRefusalReasonTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -138,7 +148,8 @@ class ReviewPromptRefusalReasonTests(unittest.TestCase):
             with self.assertRaises(LLMToolError) as raised:
                 review_dispatch.dispatch_review(
                     store=self.store, task_id=self.task_id, executor_task=EXECUTOR,
-                    pr_number=PR, version=version, create_d6=self.create,
+                    pr_number=PR, version=version, github_get=_no_rule_files_github_get(),
+                    create_d6=self.create,
                     dispatch_session=self.send, bind_session=binder,
                     prompt_renderer=renderer, codex_runner=runner)
         finally:

@@ -623,6 +623,210 @@ class SecurityReviewBoundDispatchTests(unittest.TestCase):
         self.assertEqual(formal_res['state'], 'COMPLETED')
         self.assertEqual(formal_res['review_kind'], 'formal')
 
+    def test_formal_dispatch_requires_security_pass_first_on_rule_file_pr_with_no_security_claim(self):
+        preflight = (TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')
+        formal_text = _verdict_text(digest=self.digest, verdict='PASS', version=1, kind='formal')
+        rule_gh_get = _fake_github_get(files=[{'filename': 'AGENTS.md'}])
+        before_record = self.store.get(TASK)
+        side_effects = []
+
+        def _dispatch_formal():
+            with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+                    patch.object(review_dispatch.worker_dispatch, 'evaluate',
+                                 return_value=SimpleNamespace(allowed=True, reason_code='ALLOWED')), \
+                    patch.object(review_dispatch, '_resolve_github_login',
+                                 return_value='reviewer-user'), \
+                    patch.object(review_dispatch, '_review_rules',
+                                 return_value=('RULES\nRULES_END\n\n', 'e' * 64)), \
+                    patch.object(review_dispatch, '_verdict_post_dir',
+                                 lambda _s: review_dispatch._private_post_dir(self.posts_dir)), \
+                    patch.object(review_dispatch.task_completion, 'read_d6_registration',
+                                 return_value=self.reviewer):
+                return review_dispatch.dispatch_review(
+                    store=self.store,
+                    task_id=TASK,
+                    executor_task=EXECUTOR,
+                    pr_number=PR,
+                    version=1,
+                    kind='formal',
+                    github_get=rule_gh_get,
+                    create_d6=lambda **_kw: side_effects.append('create_d6'),
+                    bind_session=lambda **_kw: side_effects.append('bind_session'),
+                    prompt_renderer=lambda *_a: (side_effects.append('prompt_renderer') or 'formal prompt'),
+                    codex_runner=lambda **_kw: (side_effects.append('codex_runner') or {
+                        'thread_id': '0123456789abcdef',
+                        'review_text': formal_text,
+                        'verdict': 'PASS',
+                    }),
+                )
+
+        with self.assertRaises(LLMToolError) as req_err:
+            _dispatch_formal()
+        self.assertEqual(req_err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED')
+        self.assertEqual(side_effects, [])
+        self.assertEqual(self.store.get(TASK), before_record)
+        self.assertNotIn('review_dispatch_claim', self.store.get(TASK))
+
+        # Security dispatch remains available and succeeds, then formal dispatch proceeds.
+        sec_res = self._dispatch_security(version=91, verdict='PASS', github_get=rule_gh_get)
+        self.assertEqual(sec_res['state'], 'COMPLETED')
+        self.assertEqual(sec_res['review_kind'], 'security')
+
+        formal_res = _dispatch_formal()
+        self.assertEqual(formal_res['state'], 'COMPLETED')
+        self.assertEqual(formal_res['review_kind'], 'formal')
+
+    def test_formal_dispatch_refuses_unknown_pending_fail_and_older_head_pass_and_allows_non_rule_pr(self):
+        formal_text = _verdict_text(digest=self.digest, verdict='PASS', version=1, kind='formal')
+
+        def _run_formal(store, gh_get, *, head=HEAD):
+            preflight = (TASK, self.executor, head, 'd' * 40, 'codex-reviewer')
+            side_effects = []
+            with patch.object(review_dispatch, '_preflight', side_effect=[preflight, preflight]), \
+                    patch.object(review_dispatch.worker_dispatch, 'evaluate',
+                                 return_value=SimpleNamespace(allowed=True, reason_code='ALLOWED')), \
+                    patch.object(review_dispatch, '_resolve_github_login',
+                                 return_value='reviewer-user'), \
+                    patch.object(review_dispatch, '_review_rules',
+                                 return_value=('RULES\nRULES_END\n\n', 'e' * 64)), \
+                    patch.object(review_dispatch, '_verdict_post_dir',
+                                 lambda _s: review_dispatch._private_post_dir(self.posts_dir)), \
+                    patch.object(review_dispatch.task_completion, 'read_d6_registration',
+                                 return_value=self.reviewer):
+                res = review_dispatch.dispatch_review(
+                    store=store,
+                    task_id=TASK,
+                    executor_task=EXECUTOR,
+                    pr_number=PR,
+                    version=1,
+                    kind='formal',
+                    github_get=gh_get,
+                    create_d6=lambda **_kw: side_effects.append('create_d6'),
+                    bind_session=lambda **_kw: side_effects.append('bind_session'),
+                    prompt_renderer=lambda *_a: (side_effects.append('prompt_renderer') or 'formal prompt'),
+                    codex_runner=lambda **_kw: (side_effects.append('codex_runner') or {
+                        'thread_id': '0123456789abcdef',
+                        'review_text': formal_text,
+                        'verdict': 'PASS',
+                    }),
+                )
+            return res, side_effects
+
+        with self.subTest(case='unknown_requirement'):
+            with tempfile.TemporaryDirectory() as sub_dir:
+                store = task_store.TaskStore(Path(sub_dir).resolve() / 'tasks')
+                store.create(_make_task_record(profile='claude'))
+                before = store.get(TASK)
+                with self.assertRaises(LLMToolError) as err:
+                    _run_formal(store, _fake_github_get(files=RuntimeError('github down')))
+                self.assertEqual(err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED_UNKNOWN')
+                self.assertEqual(store.get(TASK), before)
+
+        with self.subTest(case='non_rule_pr_proceeds'):
+            with tempfile.TemporaryDirectory() as sub_dir:
+                store = task_store.TaskStore(Path(sub_dir).resolve() / 'tasks')
+                store.create(_make_task_record(profile='claude'))
+                res, side_effects = _run_formal(store, _fake_github_get(files=[{'filename': 'README.md'}]))
+                self.assertEqual(res['state'], 'COMPLETED')
+                self.assertEqual(res['review_kind'], 'formal')
+                self.assertEqual(len(side_effects), 4)
+
+        for pending_state in ('CLAIMED', 'UNKNOWN'):
+            with self.subTest(case=f'pending_{pending_state}'):
+                with tempfile.TemporaryDirectory() as sub_dir:
+                    store = task_store.TaskStore(Path(sub_dir).resolve() / 'tasks')
+                    rec = store.create(_make_task_record(profile='claude'))
+                    claimed = {
+                        'executor_task': EXECUTOR, 'pr': PR, 'head_sha': HEAD,
+                        'version': 91, 'state': 'CLAIMED',
+                        'reviewer_task': 'reviewer-' + '1' * 20,
+                        'native_session_id': None, 'account_mode': 'ROLES',
+                        'claimed_at': STAMP, 'updated_at': STAMP,
+                        'review_kind': 'security',
+                    }
+                    rec = store.compare_and_update(
+                        TASK, expected={'record_sha256': rec['record_sha256']},
+                        review_dispatch_claim=[claimed])
+                    if pending_state == 'UNKNOWN':
+                        rec = store.compare_and_update(
+                            TASK, expected={'record_sha256': rec['record_sha256']},
+                            review_dispatch_claim=[dict(claimed, state='UNKNOWN',
+                                                        unknown_reason='CAUSE_NOT_ESTABLISHED')])
+                    before = store.get(TASK)
+                    with self.assertRaises(LLMToolError) as err:
+                        _run_formal(store, _fake_github_get(files=[{'filename': 'AGENTS.md'}]))
+                    self.assertEqual(err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED')
+                    self.assertEqual(store.get(TASK), before)
+
+        with self.subTest(case='security_fail'):
+            with tempfile.TemporaryDirectory() as sub_dir:
+                store = task_store.TaskStore(Path(sub_dir).resolve() / 'tasks')
+                rec = store.create(_make_task_record(profile='claude'))
+                fail_text = _verdict_text(
+                    task_id=TASK, digest=rec['task_binding']['contract_digest'],
+                    verdict='FAIL', version=91, kind='security')
+                claimed = {
+                    'executor_task': EXECUTOR, 'pr': PR, 'head_sha': HEAD,
+                    'version': 91, 'state': 'CLAIMED',
+                    'reviewer_task': 'reviewer-' + '1' * 20,
+                    'native_session_id': None, 'account_mode': 'ROLES',
+                    'claimed_at': STAMP, 'updated_at': STAMP,
+                    'review_kind': 'security',
+                }
+                rec = store.compare_and_update(
+                    TASK, expected={'record_sha256': rec['record_sha256']},
+                    review_dispatch_claim=[claimed])
+                completed = dict(
+                    claimed, state='COMPLETED', native_session_id='thread-1',
+                    review_result={
+                        'task_id': TASK, 'run_id': RUN,
+                        'contract_digest': rec['task_binding']['contract_digest'],
+                        'head': HEAD, 'verdict': 'FAIL', 'review_text': fail_text,
+                    })
+                store.compare_and_update(
+                    TASK, expected={'record_sha256': rec['record_sha256']},
+                    review_dispatch_claim=[completed])
+                before = store.get(TASK)
+                with self.assertRaises(LLMToolError) as err:
+                    _run_formal(store, _fake_github_get(files=[{'filename': 'AGENTS.md'}]))
+                self.assertEqual(err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED')
+                self.assertEqual(store.get(TASK), before)
+
+        with self.subTest(case='older_head_security_pass'):
+            with tempfile.TemporaryDirectory() as sub_dir:
+                store = task_store.TaskStore(Path(sub_dir).resolve() / 'tasks')
+                rec = store.create(_make_task_record(profile='claude'))
+                old_head = '1' * 40
+                pass_text = _verdict_text(
+                    task_id=TASK, digest=rec['task_binding']['contract_digest'],
+                    verdict='PASS', version=91, head=old_head, kind='security')
+                claimed = {
+                    'executor_task': EXECUTOR, 'pr': PR, 'head_sha': old_head,
+                    'version': 91, 'state': 'CLAIMED',
+                    'reviewer_task': 'reviewer-' + '1' * 20,
+                    'native_session_id': None, 'account_mode': 'ROLES',
+                    'claimed_at': STAMP, 'updated_at': STAMP,
+                    'review_kind': 'security',
+                }
+                rec = store.compare_and_update(
+                    TASK, expected={'record_sha256': rec['record_sha256']},
+                    review_dispatch_claim=[claimed])
+                completed = dict(
+                    claimed, state='COMPLETED', native_session_id='thread-1',
+                    review_result={
+                        'task_id': TASK, 'run_id': RUN,
+                        'contract_digest': rec['task_binding']['contract_digest'],
+                        'head': old_head, 'verdict': 'PASS', 'review_text': pass_text,
+                    })
+                store.compare_and_update(
+                    TASK, expected={'record_sha256': rec['record_sha256']},
+                    review_dispatch_claim=[completed])
+                before = store.get(TASK)
+                with self.assertRaises(LLMToolError) as err:
+                    _run_formal(store, _fake_github_get(files=[{'filename': 'README.md'}]))
+                self.assertEqual(err.exception.review_dispatch_code, 'SECURITY_REVIEW_REQUIRED')
+                self.assertEqual(store.get(TASK), before)
+
     def test_formal_shaped_verdict_rejected_for_security_dispatch_and_result(self):
         formal_text = _verdict_text(digest=self.digest, verdict='PASS', version=91, kind='formal')
         raw_jsonl = (

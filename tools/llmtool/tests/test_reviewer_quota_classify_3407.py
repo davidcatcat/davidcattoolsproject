@@ -93,6 +93,16 @@ def _make_store(root):
     return store
 
 
+def _no_rule_files_github_get(*, pr_number=PR, head=HEAD):
+    def _get(path):
+        if path == f'pulls/{pr_number}':
+            return {'number': pr_number, 'head': {'sha': head}, 'base': {'sha': 'd' * 40}}
+        if path == f'pulls/{pr_number}/files?per_page=100':
+            return [{'filename': 'README.md'}]
+        raise AssertionError(f'unexpected github_get path: {path}')
+    return _get
+
+
 class ClaudeReviewerQuotaClassifyTests(unittest.TestCase):
     """#3407: pre-session Claude Reviewer quota refusals record QUOTA_OR_USAGE_LIMIT and FAIL."""
 
@@ -126,7 +136,8 @@ class ClaudeReviewerQuotaClassifyTests(unittest.TestCase):
             with self.assertRaises(LLMToolError) as raised:
                 review_dispatch.dispatch_review(
                     store=store, task_id=TASK, executor_task=EXECUTOR,
-                    pr_number=PR, version=1, create_d6=lambda **_: None,
+                    pr_number=PR, version=1, github_get=_no_rule_files_github_get(),
+                    create_d6=lambda **_: None,
                     bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt')
         return raised.exception, store.get(TASK)['review_dispatch_claim'][0]
 
@@ -325,7 +336,8 @@ class ClaudeReviewerBridgeAndBlockTests(unittest.TestCase):
             with self.assertRaises(LLMToolError) as raised:
                 review_dispatch.dispatch_review(
                     store=store, task_id=TASK, executor_task=EXECUTOR,
-                    pr_number=PR, version=1, create_d6=lambda **_: None,
+                    pr_number=PR, version=1, github_get=_no_rule_files_github_get(),
+                    create_d6=lambda **_: None,
                     bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt')
         return raised.exception, store.get(TASK)['review_dispatch_claim'][0], bridge_outputs[0]
 
@@ -434,7 +446,7 @@ class ClaudeReviewerBridgeAndBlockTests(unittest.TestCase):
                              return_value=self._claude_role()):
             dispatched = review_dispatch.dispatch_review(
                 store=store, task_id=TASK, executor_task=EXECUTOR,
-                pr_number=PR, version=2,
+                pr_number=PR, version=2, github_get=_no_rule_files_github_get(),
                 create_d6=lambda **kw: created.append(kw),
                 dispatch_session=lambda **kw: launched.append(kw) or SESSION,
                 bind_session=lambda **_: None,

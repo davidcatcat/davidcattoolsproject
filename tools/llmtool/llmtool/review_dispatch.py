@@ -3116,19 +3116,23 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
         if required is not True:
             _refuse('SECURITY_REVIEW_REQUIRED_UNKNOWN')
     else:
-        security_claims = [
-            item for item in claims
-            if type(item) is dict and
-            item.get('pr') == pr_number and
-            item.get('head_sha') == head and
-            review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY
-        ]
-        if security_claims:
-            latest_security = security_claims[-1]
-            has_security_pass = (
-                latest_security.get('state') == 'COMPLETED' and
+        from . import review_result
+        required = review_result.security_required(
+            task, pr_number, head, github_get=github_get)
+        if required is None:
+            _refuse('SECURITY_REVIEW_REQUIRED_UNKNOWN')
+        if required:
+            security_claims = [
+                item for item in claims
+                if type(item) is dict and
+                item.get('pr') == pr_number and
+                item.get('head_sha') == head and
+                review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY
+            ]
+            has_security_pass = bool(security_claims) and (
+                security_claims[-1].get('state') == 'COMPLETED' and
                 review_classify.eligible_to_pass(
-                    review_classify.classify_stored_verdict(latest_security)))
+                    review_classify.classify_stored_verdict(security_claims[-1])))
             if not has_security_pass:
                 _refuse('SECURITY_REVIEW_REQUIRED')
     reviewer_role = _resolve_reviewer_role(reviewer_key)

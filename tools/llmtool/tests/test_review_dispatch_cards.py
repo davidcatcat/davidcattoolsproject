@@ -132,6 +132,7 @@ class _CardsCase(unittest.TestCase):
             return review_dispatch.dispatch_review(
                 store=store, task_id=TASK, executor_task='executor-d6', pr_number=42,
                 version=1, reviewer=reviewer_key,
+                github_get=dispatch_fixtures._no_rule_files_github_get(pr_number=42, head=HEAD),
                 create_d6=create or (lambda **_kw: None),
                 dispatch_session=send or (lambda **_kw: 'native-session'),
                 bind_session=bind or (lambda **_kw: None),

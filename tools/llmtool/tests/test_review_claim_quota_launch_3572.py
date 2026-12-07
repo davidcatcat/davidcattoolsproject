@@ -101,6 +101,16 @@ def _make_store(root):
     return store
 
 
+def _no_rule_files_github_get(*, pr_number=PR, head=HEAD):
+    def _get(path):
+        if path == f'pulls/{pr_number}':
+            return {'number': pr_number, 'head': {'sha': head}, 'base': {'sha': 'd' * 40}}
+        if path == f'pulls/{pr_number}/files?per_page=100':
+            return [{'filename': 'README.md'}]
+        raise AssertionError(f'unexpected github_get path: {path}')
+    return _get
+
+
 class ReviewerQuotaLaunchClaimTests(unittest.TestCase):
     """Each launch result form refused by the account limit gives the quota reason."""
 
@@ -134,7 +144,8 @@ class ReviewerQuotaLaunchClaimTests(unittest.TestCase):
             with self.assertRaises(LLMToolError) as raised:
                 review_dispatch.dispatch_review(
                     store=store, task_id=TASK, executor_task=EXECUTOR,
-                    pr_number=PR, version=1, create_d6=lambda **_: None,
+                    pr_number=PR, version=1, github_get=_no_rule_files_github_get(),
+                    create_d6=lambda **_: None,
                     bind_session=lambda **_: None, prompt_renderer=lambda *_: 'prompt')
         return raised.exception, store.get(TASK)['review_dispatch_claim'][0]
 
@@ -167,6 +178,7 @@ class ReviewerQuotaLaunchClaimTests(unittest.TestCase):
                 review_dispatch.dispatch_review(
                     store=store, task_id=TASK, executor_task=EXECUTOR,
                     pr_number=PR, version=1, reviewer=reviewer_key,
+                    github_get=_no_rule_files_github_get(),
                     create_d6=lambda **_: None, bind_session=lambda **_: None,
                     prompt_renderer=lambda *_: 'prompt')
         return store.get(TASK)['review_dispatch_claim'][0]
