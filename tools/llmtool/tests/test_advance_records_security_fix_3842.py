@@ -155,6 +155,16 @@ def _seed_late(store, *, verdict='FIX', state='COMPLETED', version=91):
     return update([formal_done, security_done])
 
 
+def _planned_record_step():
+    """The whole plan_advance answer for the result-recording step.
+
+    plan_advance always wraps the step in its advisory plan envelope
+    (``task_id``, ``plan``, ``advisory``); nothing else is expected.
+    """
+    return {'task_id': TASK, 'plan': True, 'advisory': True,
+            'step': 'RECORD_REVIEW_RESULT', 'codes': []}
+
+
 def _manual_review_result(store, version=91):
     """What the PM ran on 2026-12-08: ``task review-result --version 9N``."""
     args = Namespace(task_id=TASK, executor_task=EXECUTOR, pr=PR, version=version)
@@ -437,7 +447,7 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
         before = self._plan_before_3842(outcomes=[FORMAL_PASS_EVENT])
         self.assertEqual(before['step'], 'RUN_TASK_COMPLETE', before)
         planned = self._plan(outcomes=[FORMAL_PASS_EVENT])
-        self.assertEqual(planned, {'step': 'RECORD_REVIEW_RESULT', 'codes': []})
+        self.assertEqual(planned, _planned_record_step())
         self.assertEqual(_reviewer_events(self.real), [])
 
     def test_late_fix_at_integration_step_plans_the_result_recording_step(self):
@@ -445,7 +455,7 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
         with mock.patch.object(task_advance, 'decide',
                                return_value='READY_FOR_INTEGRATION'):
             planned = self._plan(outcomes=[FORMAL_PASS_EVENT])
-        self.assertEqual(planned, {'step': 'RECORD_REVIEW_RESULT', 'codes': []})
+        self.assertEqual(planned, _planned_record_step())
         self.assertEqual(_reviewer_events(self.real), [])
 
     def test_late_fix_after_formal_pass_is_recorded_then_repaired(self):
