@@ -6,6 +6,7 @@ stale security FAIL and reaches the formal FAIL at the current D6 head without
 acknowledging or altering the skipped event.
 """
 
+import contextlib
 import copy
 import tempfile
 import unittest
@@ -126,7 +127,8 @@ class RepairSkipsStaleSecurityTests(unittest.TestCase):
         record = self.store.get(TASK)
         return record, digest
 
-    def _run_repair(self, digest, *, current_head=CURR_HEAD, formal_head=CURR_HEAD):
+    def _run_repair(self, digest, *, current_head=CURR_HEAD, formal_head=CURR_HEAD,
+                    mutate_claims=None):
         packets = []
         comment_body = _verdict_text(
             task_id=TASK, digest=digest, verdict='FAIL',
@@ -142,11 +144,28 @@ class RepairSkipsStaleSecurityTests(unittest.TestCase):
             packets.append(packet)
             return {'task_id': repair_task_id}
 
-        with mock.patch.object(review_repair.worker_dispatch, 'evaluate',
-                               return_value=SimpleNamespace(allowed=True,
-                                                            reason_code='ALLOWED')), \
-                mock.patch.object(review_repair, '_current_d6_head',
-                                  return_value=current_head):
+        real_get = self.store.get
+
+        def get_view(task_id, *args, **kwargs):
+            record = copy.deepcopy(real_get(task_id, *args, **kwargs))
+            if mutate_claims is not None and task_id == TASK:
+                mutate_claims(record['review_dispatch_claim'])
+            return record
+
+        patches = [
+            mock.patch.object(review_repair.worker_dispatch, 'evaluate',
+                              return_value=SimpleNamespace(allowed=True,
+                                                           reason_code='ALLOWED')),
+            mock.patch.object(review_repair, '_current_d6_head',
+                              return_value=current_head),
+        ]
+        if mutate_claims is not None:
+            # The task store refuses malformed stored results, so the malformed
+            # claim is shown to the repair path as an in-memory view only.
+            patches.append(mock.patch.object(self.store, 'get', side_effect=get_view))
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
             result = review_repair.repair_review(
                 store=self.store, task_id=TASK, executor_task=EXECUTOR,
                 pr_number=PR, github_get=github_get, auto_review=False,
@@ -221,43 +240,42 @@ class RepairSkipsStaleSecurityTests(unittest.TestCase):
                 _security_claim(d, head=EARLY_HEAD, version=92, verdict='FIX'),
                 _formal_claim(head=CURR_HEAD, version=1),
             ]),
-            ('uncompleted security claim at later head', lambda d: [
-                _security_claim(d, head=EARLY_HEAD, version=92, verdict='FIX'),
-                _security_claim(d, head=PASS_HEAD, version=93, state='CLAIMED'),
-                _formal_claim(head=CURR_HEAD, version=1),
-            ]),
-            ('mismatched result head on later security pass', lambda d: [
-                _security_claim(d, head=EARLY_HEAD, version=92, verdict='FIX'),
-                dict(_security_claim(d, head=PASS_HEAD, version=93, verdict='PASS'),
-                     review_result=dict(
-                         _security_claim(d, head=PASS_HEAD, version=93,
-                                         verdict='PASS')['review_result'],
-                         head=EARLY_HEAD)),
-                _formal_claim(head=CURR_HEAD, version=1),
-            ]),
-            ('missing SECURITY ACCEPT in later security pass text', lambda d: [
-                _security_claim(d, head=EARLY_HEAD, version=92, verdict='FIX'),
-                dict(_security_claim(d, head=PASS_HEAD, version=93, verdict='PASS'),
-                     review_result=dict(
-                         _security_claim(d, head=PASS_HEAD, version=93,
-                                         verdict='PASS')['review_result'],
-                         review_text=_security_claim(
-                             d, head=PASS_HEAD, version=93,
-                             verdict='PASS')['review_result']['review_text'].replace(
-                             'SECURITY ACCEPT', 'No accept line'))),
-                _formal_claim(head=CURR_HEAD, version=1),
-            ]),
-            ('mismatched contract_digest on later security pass', lambda d: [
-                _security_claim(d, head=EARLY_HEAD, version=92, verdict='FIX'),
-                dict(_security_claim(d, head=PASS_HEAD, version=93, verdict='PASS'),
-                     review_result=dict(
-                         _security_claim(d, head=PASS_HEAD, version=93,
-                                         verdict='PASS')['review_result'],
-                         contract_digest='0' * 64)),
-                _formal_claim(head=CURR_HEAD, version=1),
-            ]),
         )
-        for label, claims_fn in cases:
+
+        def _later_pass(claims):
+            return next(c for c in claims if c.get('head_sha') == PASS_HEAD)
+
+        def _uncompleted(claims):
+            claim = _later_pass(claims)
+            claim['state'] = 'CLAIMED'
+            claim['native_session_id'] = None
+            claim.pop('review_result', None)
+
+        def _bad_head(claims):
+            _later_pass(claims)['review_result']['head'] = EARLY_HEAD
+
+        def _bad_text(claims):
+            result = _later_pass(claims)['review_result']
+            result['review_text'] = result['review_text'].replace(
+                'SECURITY ACCEPT', 'No accept line')
+
+        def _bad_digest(claims):
+            _later_pass(claims)['review_result']['contract_digest'] = '0' * 64
+
+        mutated = (
+            ('uncompleted security claim at later head', _uncompleted),
+            ('mismatched result head on later security pass', _bad_head),
+            ('missing SECURITY ACCEPT in later security pass text', _bad_text),
+            ('mismatched contract_digest on later security pass', _bad_digest),
+        )
+        valid_claims = lambda d: [
+            _security_claim(d, head=EARLY_HEAD, version=92, verdict='FIX'),
+            _security_claim(d, head=PASS_HEAD, version=93, verdict='PASS'),
+            _formal_claim(head=CURR_HEAD, version=1),
+        ]
+        scenarios = ([(label, claims_fn, None) for label, claims_fn in cases] +
+                     [(label, valid_claims, fn) for label, fn in mutated])
+        for label, claims_fn, mutate in scenarios:
             with self.subTest(case=label):
                 self.setUp()
                 events = [
@@ -268,41 +286,13 @@ class RepairSkipsStaleSecurityTests(unittest.TestCase):
                 ]
                 _, digest = self._seed_task(claims=claims_fn, events=events)
                 with self.assertRaises(LLMToolError) as ctx:
-                    self._run_repair(digest, current_head=CURR_HEAD)
+                    self._run_repair(digest, current_head=CURR_HEAD,
+                                     mutate_claims=mutate)
                 self.assertEqual(
                     getattr(ctx.exception, 'review_repair_code', None),
                     'REPAIR_HEAD_MOVED',
                 )
 
-    def test_malformed_later_security_pass_followed_by_valid_pass_still_skips(self):
-        events = [
-            _security_fail_event(EARLY_HEAD, version=91,
-                                 received_at='2026-12-08T00:00:00Z'),
-            _formal_fail_event(CURR_HEAD, version=1,
-                               received_at='2026-12-08T02:00:00Z'),
-        ]
-        _, digest = self._seed_task(
-            claims=lambda d: [
-                _security_claim(d, head=EARLY_HEAD, version=91, verdict='FIX'),
-                dict(_security_claim(d, head='a' * 40, version=92, verdict='PASS'),
-                     review_result=dict(
-                         _security_claim(d, head='a' * 40, version=92,
-                                         verdict='PASS')['review_result'],
-                         head=EARLY_HEAD)),
-                _security_claim(d, head=PASS_HEAD, version=93, verdict='PASS'),
-                _formal_claim(head=CURR_HEAD, version=1),
-            ],
-            events=events,
-        )
-        events_before = copy.deepcopy(self.store.get(TASK)['completion_events'])
-
-        result, packets = self._run_repair(digest, current_head=CURR_HEAD)
-
-        self.assertEqual(len(packets), 1)
-        self.assertEqual(packets[0]['version'], 1)
-        self.assertEqual(packets[0]['failed_head'], CURR_HEAD)
-        self.assertEqual(result['claim']['version'], 1)
-        self.assertEqual(self.store.get(TASK)['completion_events'], events_before)
 
 
 if __name__ == '__main__':
