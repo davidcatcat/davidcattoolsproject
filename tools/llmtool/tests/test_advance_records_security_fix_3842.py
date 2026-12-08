@@ -1,0 +1,331 @@
+"""#3842: advance records a COMPLETED security FIX claim itself.
+
+PRs #3819 (v95), #3831 (v91) and #3807 (v94) on 2026-12-08: the bound security
+claim ended COMPLETED with verdict FIX, task advance and task drive stopped
+REVIEW_SECURITY_NOT_PASS, and task repair refused REVIEW_FAIL_EVENT_MISSING
+until a manual ``task review-result --version 9N`` wrote the REVIEWER event.
+
+Every id, digest and head is a placeholder. GitHub reads are injected, the
+Task store lives in a temporary directory, and no Reviewer or Developer is
+started.
+"""
+
+import contextlib
+import io
+import tempfile
+import unittest
+from argparse import Namespace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from llmtool import (
+    review_repair,
+    review_result,
+    task_advance,
+    task_store,
+    task_submission_cli,
+)
+from llmtool.errors import LLMToolError
+
+try:
+    from tests.test_security_review_bound_dispatch_3628 import (  # noqa: F401
+        EXECUTOR, HEAD, NEW_HEAD, PR, RUN, STAMP, TASK, _make_task_record,
+        _verdict_text, setUpModule, tearDownModule)
+except ImportError:
+    from test_security_review_bound_dispatch_3628 import (  # noqa: F401
+        EXECUTOR, HEAD, NEW_HEAD, PR, RUN, STAMP, TASK, _make_task_record,
+        _verdict_text, setUpModule, tearDownModule)
+
+
+NOT_PASS = task_advance.REVIEW_SECURITY_NOT_PASS
+PR_SNAPSHOT = {'number': PR, 'head': {'sha': HEAD}, 'state': 'open', 'merged': False}
+D6 = {'root': '/repo/worktree', 'task_id': EXECUTOR, 'result_head': HEAD,
+      'recorded_result_head': HEAD, 'registered_result_head': HEAD, 'dirty': False}
+
+
+def _github_get(path):
+    """Exact-head GitHub reads for this PR; anything else is a test error."""
+    if path == f'commits/{HEAD}/check-runs?per_page=100':
+        return {'total_count': 1, 'check_runs': [{
+            'id': 1, 'name': 'check (Linux 3.14)', 'head_sha': HEAD,
+            'status': 'completed', 'conclusion': 'success'}]}
+    if path == f'pulls/{PR}/files?per_page=100':
+        return [{'filename': 'tools/llmtool/llmtool/review_dispatch.py'}]
+    if path.startswith(f'issues/{PR}/comments'):
+        return []
+    raise AssertionError(f'unexpected read: {path}')
+
+
+def _no_github(path):
+    raise AssertionError(f'a security result must not read GitHub: {path}')
+
+
+class _AdvanceStore:
+    """The real temporary TaskStore, seen through the narrow advance test surface."""
+
+    def __init__(self, real):
+        self.real = real
+        self.root = real.root
+
+    def get(self, task_id):
+        return self.real.get(task_id)
+
+    def record_completion_event(self, *args, **kwargs):
+        return self.real.record_completion_event(*args, **kwargs)
+
+
+def _seed(store, *, verdict='FIX', state='COMPLETED', version=91, executor=EXECUTOR):
+    """Create the Task and one bound security claim at HEAD."""
+    record = store.create(_make_task_record(profile='agy'))
+    digest = record['task_binding']['contract_digest']
+    claimed = {
+        'executor_task': executor, 'pr': PR, 'head_sha': HEAD,
+        'version': version, 'state': 'CLAIMED',
+        'reviewer_task': 'reviewer-' + '1' * 20,
+        'native_session_id': None, 'account_mode': 'ROLES',
+        'claimed_at': STAMP, 'updated_at': STAMP,
+        'review_kind': 'security',
+    }
+    record = store.compare_and_update(
+        TASK, expected={'record_sha256': record['record_sha256']},
+        review_dispatch_claim=[claimed])
+    if state == 'CLAIMED':
+        return record
+    text = _verdict_text(task_id=TASK, digest=digest,
+                         verdict='PASS' if verdict == 'PASS' else 'FAIL',
+                         version=version, kind='security')
+    completed = dict(
+        claimed, state='COMPLETED', native_session_id='thread-1',
+        review_result={'task_id': TASK, 'run_id': RUN, 'contract_digest': digest,
+                       'head': HEAD, 'verdict': verdict, 'review_text': text})
+    return store.compare_and_update(
+        TASK, expected={'record_sha256': record['record_sha256']},
+        review_dispatch_claim=[completed])
+
+
+def _manual_review_result(store, version=91):
+    """What the PM ran on 2026-12-08: ``task review-result --version 9N``."""
+    args = Namespace(task_id=TASK, executor_task=EXECUTOR, pr=PR, version=version)
+    with contextlib.redirect_stdout(io.StringIO()):
+        task_submission_cli.run_task_review_result(args, store=store, github_get=_no_github)
+
+
+def _reviewer_events(store):
+    return [event for event in store.get(TASK).get('completion_events', [])
+            if type(event) is dict and event.get('source') == 'REVIEWER']
+
+
+def _without_times(event):
+    return {key: value for key, value in event.items() if not key.endswith('_at')}
+
+
+def _snapshots():
+    stack = contextlib.ExitStack()
+    stack.enter_context(mock.patch.object(task_advance, '_d6_snapshot',
+                                          return_value=dict(D6)))
+    stack.enter_context(mock.patch.object(task_advance, '_pr_snapshot',
+                                          return_value=dict(PR_SNAPSHOT)))
+    stack.enter_context(mock.patch.object(task_advance, '_review_outcomes',
+                                          return_value=[]))
+    # The exact-head test gate is not under test here: the head is ready for review.
+    stack.enter_context(mock.patch.object(task_advance, '_pre_review_action',
+                                          return_value='DISPATCH_REVIEW'))
+    return stack
+
+
+class AdvanceRecordsSecurityFixTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.real = task_store.TaskStore(Path(self.temp.name).resolve() / 'tasks')
+        self.store = _AdvanceStore(self.real)
+
+    def _other_store(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        return task_store.TaskStore(Path(temp.name).resolve() / 'tasks')
+
+    def _advance(self):
+        dispatched = []
+
+        def dispatch(**kwargs):
+            dispatched.append(kwargs)
+            return {'state': 'DISPATCHED'}
+
+        with _snapshots():
+            result = task_advance.advance(
+                task_id=TASK, store=self.store, pr_number=PR, github_get=_github_get,
+                dispatch_review_call=dispatch)
+        self.assertEqual(dispatched, [])
+        return result
+
+    def _plan(self):
+        with _snapshots():
+            return task_advance.plan_advance(
+                task_id=TASK, store=self.store, pr_number=PR, github_get=_github_get)
+
+    def _plan_before_3842(self):
+        """The plan with the #3842 recording turned off (the behaviour on main)."""
+        with mock.patch.object(task_advance, '_unrecorded_security_fix_claim',
+                               return_value=None):
+            return self._plan()
+
+    def _repair(self, *, head_side_effect):
+        packets = []
+
+        def recorder(*, task, developer, packet, attempt, store, repair_task_id):
+            packets.append(packet)
+            return {'task_id': repair_task_id}
+
+        with mock.patch.object(review_repair.worker_dispatch, 'evaluate',
+                               return_value=SimpleNamespace(allowed=True,
+                                                            reason_code='ALLOWED')), \
+                mock.patch.object(review_repair, '_current_d6_head',
+                                  side_effect=head_side_effect):
+            result = review_repair.repair_review(
+                store=self.real, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
+                current_head=HEAD, auto_review=True,
+                review_dispatcher=lambda **kwargs: {'state': 'COMPLETED',
+                                                    'version': kwargs['version']},
+                repair_task_recorder=recorder,
+                dispatch_adapter=lambda **_kw: {'state': 'DISPATCHED'})
+        return result, packets
+
+    # A1: the plan and the real advance take the result-recording step.
+
+    def test_plan_names_the_result_recording_step(self):
+        for verdict in ('FIX', 'FAIL'):
+            with self.subTest(verdict=verdict):
+                self.real = self._other_store()
+                self.store = _AdvanceStore(self.real)
+                _seed(self.real, verdict=verdict)
+                self.assertEqual(self._plan_before_3842()['step'], NOT_PASS)
+                planned = self._plan()
+                self.assertEqual(planned['step'], 'RECORD_REVIEW_RESULT', planned)
+                self.assertEqual(planned['codes'], [])
+                self.assertEqual(_reviewer_events(self.real), [])
+
+    def test_advance_records_the_fix_and_names_the_review_repair_next(self):
+        _seed(self.real)
+        result = self._advance()
+        self.assertEqual(result['step'], 'RECORD_REVIEW_RESULT', result)
+        self.assertEqual(result['next'], 'REPAIR_REVIEW')
+        self.assertEqual(result['codes'], [])
+        self.assertEqual(result['result']['state'], 'REVIEW_FAIL')
+        self.assertIs(result['result']['created'], True)
+        self.assertEqual(result['result']['version'], 91)
+        events = _reviewer_events(self.real)
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event['event_id'], result['result']['event_id'])
+        self.assertEqual(event['review_kind'], 'security')
+        self.assertEqual(event['session_id'], 'secreview-' + event['event_id'])
+        self.assertEqual(event['source_sha'], HEAD)
+        self.assertEqual(event['state'], 'PENDING')
+
+    # A2: the recorded event equals the manual task review-result event.
+
+    def test_recorded_event_equals_the_manual_review_result_event(self):
+        _seed(self.real)
+        self._advance()
+        manual_store = self._other_store()
+        _seed(manual_store)
+        _manual_review_result(manual_store)
+        by_advance = _reviewer_events(self.real)
+        by_manual = _reviewer_events(manual_store)
+        self.assertEqual(len(by_advance), 1)
+        self.assertEqual(len(by_manual), 1)
+        self.assertEqual(_without_times(by_advance[0]), _without_times(by_manual[0]))
+        # The manual command after advance finds the same event and adds none.
+        recorded = review_result.record_review_result(
+            store=self.real, task_id=TASK, executor_task=EXECUTOR, pr_number=PR,
+            version=91, github_get=_no_github)
+        self.assertIs(recorded['created'], False)
+        self.assertEqual(recorded['event_id'], by_advance[0]['event_id'])
+        self.assertEqual(len(_reviewer_events(self.real)), 1)
+
+    # A3: task repair no longer refuses REVIEW_FAIL_EVENT_MISSING.
+
+    def test_repair_is_refused_before_and_accepted_after_advance_records(self):
+        _seed(self.real)
+        with self.assertRaises(LLMToolError) as before:
+            self._repair(head_side_effect=lambda *_a, **_k: HEAD)
+        self.assertEqual(getattr(before.exception, 'review_repair_code', None),
+                         'REVIEW_FAIL_EVENT_MISSING')
+        self.assertEqual(self._advance()['next'], 'REPAIR_REVIEW')
+        packet, _event = review_repair._failed_security_event(
+            self.real.get(TASK), executor_task=EXECUTOR, pr_number=PR, store=self.real)
+        self.assertEqual(packet['version'], 91)
+        self.assertEqual(packet['failed_head'], HEAD)
+        result, packets = self._repair(head_side_effect=[HEAD, NEW_HEAD])
+        self.assertEqual(result['attempt'], 1)
+        self.assertEqual(packets[0]['version'], 91)
+
+    # A4: the other security claims plan exactly as before.
+
+    def test_pass_claim_plans_as_before(self):
+        _seed(self.real, verdict='PASS')
+        before = self._plan_before_3842()
+        self.assertEqual(self._plan(), before)
+        self.assertEqual(before['step'], 'DISPATCH_REVIEW')
+        self.assertEqual(_reviewer_events(self.real), [])
+
+    def test_claim_that_is_not_completed_plans_as_before(self):
+        _seed(self.real, state='CLAIMED')
+        before = self._plan_before_3842()
+        self.assertEqual(self._plan(), before)
+        self.assertEqual(before['step'], NOT_PASS)
+        self.assertEqual(_reviewer_events(self.real), [])
+
+    def test_fix_claim_with_a_recorded_result_plans_as_before(self):
+        _seed(self.real)
+        _manual_review_result(self.real)
+        events = _reviewer_events(self.real)
+        self.assertEqual(len(events), 1)
+        before = self._plan_before_3842()
+        self.assertEqual(self._plan(), before)
+        self.assertEqual(before['step'], NOT_PASS)
+        result = self._advance()
+        self.assertEqual(result['step'], NOT_PASS, result)
+        self.assertEqual(result['codes'][0], NOT_PASS)
+        self.assertEqual(len(_reviewer_events(self.real)), 1)
+        self.assertEqual(_reviewer_events(self.real)[0]['event_id'], events[0]['event_id'])
+
+    # The helper fails closed on any doubt.
+
+    def test_helper_returns_the_claim_only_for_an_unrecorded_bound_fix(self):
+        record = _seed(self.real)
+        claim = record['review_dispatch_claim'][0]
+        found = task_advance._unrecorded_security_fix_claim(
+            record, PR, HEAD, [], self.real, EXECUTOR)
+        self.assertEqual(found, claim)
+        for label, args in (
+                ('other executor', (record, PR, HEAD, [], self.real, 'executor-other')),
+                ('other head', (record, PR, NEW_HEAD, [], self.real, EXECUTOR)),
+                ('other PR', (record, PR + 1, HEAD, [], self.real, EXECUTOR)),
+                ('unreadable events', (record, PR, HEAD, None, self.real, EXECUTOR)),
+                ('no record', (None, PR, HEAD, [], self.real, EXECUTOR))):
+            with self.subTest(case=label):
+                self.assertIsNone(task_advance._unrecorded_security_fix_claim(*args))
+
+    def test_helper_refuses_a_claim_recording_would_refuse(self):
+        record = _seed(self.real)
+        claim = dict(record['review_dispatch_claim'][0])
+        claim['review_result'] = dict(claim['review_result'], review_text='not a verdict')
+        tampered = dict(record, review_dispatch_claim=[claim])
+        self.assertIsNone(task_advance._unrecorded_security_fix_claim(
+            tampered, PR, HEAD, [], self.real, EXECUTOR))
+
+    def test_newest_security_claim_decides(self):
+        record = _seed(self.real)
+        fix = record['review_dispatch_claim'][0]
+        newer = dict(fix, version=92, state='CLAIMED')
+        newer.pop('review_result')
+        with_newer = dict(record, review_dispatch_claim=[fix, newer])
+        self.assertIsNone(task_advance._unrecorded_security_fix_claim(
+            with_newer, PR, HEAD, [], self.real, EXECUTOR))
+
+
+if __name__ == '__main__':
+    unittest.main()
