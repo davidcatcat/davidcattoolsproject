@@ -17,9 +17,9 @@ implicit default" (2026-11-28, #289 comment 7238827457); `claude-reviewer` and
 
 **Verified against: main commit `3c090b49f1a154fdfa538450571f5a0c61c49399`.**
 Every code location in this note (file and line) is at that commit. The D6
-worktree this note was repaired in is at `e413f7e0` (Task `source_sha`), whose
-three commits above `3c090b49` (`4436a08f`, `ca09f06e`, `e413f7e0`) change only
-this note,
+worktree this note was repaired in is at `02c3c3ea` (Task `source_sha`), whose
+four commits above `3c090b49` (`4436a08f`, `ca09f06e`, `e413f7e0`, `02c3c3ea`)
+change only this note,
 so the code read is the code of `3c090b49`. Git was not used; the commit
 identity comes from the Task statement. Behaviour is read from the code, not
 observed at run time. No test was run.
@@ -55,6 +55,28 @@ security-specific no-fallback rule for both, including the race in which the
 selected security Reviewer becomes unavailable between advance's selection and
 `dispatch_review`'s recheck; sections 5.3 and 8 and Task 3 (goal, acceptance
 7 and 8, pinning tests) carry it.
+
+Repair 4 (review v2, findings F1 and F2) changed:
+
+- F1, transcript extraction. `review_transcript.verdict_blocks` splits the
+  transcript only on the formal marker (`_MARKER`, `review_transcript.py:14`,
+  split at 202), and `unposted_verdict` extracts before it selects (328-332),
+  so changing the selector alone could never see a security block. S8 now
+  covers `_MARKER`, `verdict_blocks`, `select_verdict`, `_exact_header`,
+  `unposted_verdict` and `truncated_fail_repost`; section 6.2 defines
+  kind-aware extraction and passes the claim kind from extraction through
+  selection; Task 1 acceptance 5 checks it through real extraction from a
+  transcript file, and Task 2 acceptance 1 checks that such a block reaches the
+  collector.
+- F2, withheld result. A screened result is stored as `verdict='BLOCKED'`,
+  `review_text=''` (`review_dispatch.py:3342-3346`), but
+  `_completed_claim_result` sends that empty text to `_security_verdict`, which
+  returns `None` (`review_result.py:97-99`), so recording refuses
+  `REVIEW_RESULT_INVALID` (787-788) and advance would pick the same step again.
+  This is S22 (it already affects a withheld Codex security result). Section
+  5.1 now handles the `REVIEWER_VERDICT_WITHHELD` code explicitly, section 5.4
+  defines one terminal withheld path, and sections 5.2, 5.3 and 8 and Tasks 1
+  to 3 carry it.
 
 ## 1. Principle: no reviewer or model fixed in code
 
@@ -112,7 +134,7 @@ reply shape, or a synchronous COMPLETED result for security.
 | S5 | `task_advance._verdict_marker_status`, `task_advance.py:3792-3805`, used by `_security_comment_code` (`task_advance.py:3808-3885`) | Reads the security marker through S2, so a security comment with another actor has no marker; at 3866-3869 a `PASS` then gives `MERGE_SECURITY_REVIEW_UNKNOWN` and `FIX`/`FAIL`/`BLOCKED` give `MERGE_SECURITY_REVIEW_NOT_PASS`. |
 | S6 | `review_result.record_review_result`, `review_result.py:1082-1102` | Only a COMPLETED claim (the Codex and AGY shape) or a formal claim (comment read, 1085) yields a verdict. A DISPATCHED security claim reads nothing: `NOT_READY`, or `REVIEW_BLOCKED` once `reviewer_session_done` is true. |
 | S7 | `review_dispatch.dispatch_review`, `review_dispatch.py:3328-3335` | The Claude Reviewer path ends `DISPATCHED`; only structured routes (Codex, AGY) end `COMPLETED` with `review_result` (3336-3359). Nothing later turns a DISPATCHED security claim into COMPLETED. |
-| S8 | `review_transcript.select_verdict` and `_exact_header`, `review_transcript.py:250-298` | `unposted_verdict` admits security claims (305) but the block selection requires the formal marker (`task_completion._VERDICT_MARKER`) and the formal `LLMTOOL-REVIEW-BINDING` line, so a Claude security block is never selected. |
+| S8 | `review_transcript._MARKER` (`review_transcript.py:14`), `verdict_blocks` (186-205), `unposted_verdict` (301-339), `select_verdict` and `_exact_header` (250-298), `_ACCEPT` (15), `truncated_fail_repost` (353-413) | Formal-only at every stage. **Extraction:** `verdict_blocks` splits each assistant text only on `_MARKER` (`type=review_verdict`, split at 202-204), so a block that starts with the security marker is never extracted. `unposted_verdict` admits security claims (305) but calls `verdict_blocks` (328) before `select_verdict` (331) and passes no kind to either. **Selection:** `select_verdict` builds the formal binding (`task_completion._review_binding_line`, 278-279) and classifies with the formal `_comment_verdict` (286-288); `_exact_header` requires the formal marker (`task_completion._VERDICT_MARKER`, 253), the formal `LLMTOOL-REVIEW-BINDING` prefix (256) and the formal accept line `_ACCEPT` (257). `truncated_fail_repost` admits security claims too (369) and reads PR comments with the formal `_comment_verdict` (397). So a Claude security verdict cannot reach the collector whatever the selector does. `_MARKER`, `_verdict_lines` and `_opens_fence` are also imported by `dispute_arbiter.py:312-324` (found by a content search for `review_transcript.` over `tools/llmtool/llmtool/`; that module was not otherwise read), so `_MARKER` must keep its formal value. |
 | S9 | `review_dispatch._parse_agy_review`, `review_dispatch.py:1745-1830` | No `kind` parameter; the AGY reply must carry the formal marker `type=review_verdict actor=AGY` (1808-1809) and the formal binding (1811-1812), and is classified with the formal `_comment_verdict` (1821-1825). |
 | S10 | `review_dispatch._dispatch_agy`, `review_dispatch.py:1833-1835`, and its call in `dispatch_review`, `review_dispatch.py:3312-3320` | No `kind` is passed to the AGY adapter (the Codex call passes `kind=kind` at 3290), so an AGY security run is parsed as formal and refused `REVIEW_HEADER_MISMATCH`. The injected `agy_runner` call (3317-3320) takes no `kind` either. |
 | S11 | `review_dispatch._reviewer_key_from_text`, `review_dispatch.py:321-335`, via `_claim_reviewer_key` (338-344), used by the post guard `allowed()` in `task_advance.py:3415-3422` | Reads only the formal marker (`task_completion._VERDICT_MARKER`). A security text gives no key, so the key comes from `account_mode` alone: `CODEX_CLI` gives `codex-reviewer`; every other mode (`ROLES`, `EXPLICIT` for AGY and Claude) gives `None`, and the post guard refuses. Posting a stored security result works today only for a Codex claim in `CODEX_CLI` mode. |
@@ -125,12 +147,12 @@ reply shape, or a synchronous COMPLETED result for security.
 | S18 | `task_store.py:7631-7652`, `7653-7676`, `7677-7691` | The only `DISPATCHED -> COMPLETED` transition is for a `dispute_ruling` claim of `claude-reviewer` with source kind `CLAUDE_TRANSCRIPT` (7631-7652); none exists for a security claim. `UNKNOWN -> DISPATCHED` (7665-7666) and the `DISPATCHED` usage add (7686-7687) exclude security. So no store path can finish a DISPATCHED security claim. The ruling transition is the precedent Task 2 copies. |
 | S19 | `review_session_stop.stop_reviewer_session`, `review_session_stop.py:87`, `97` | Stops only a `claude-reviewer` background session and skips `CODEX_CLI`. Not a security choice: it describes which route has a session to stop, reads no kind, and works for a Claude security claim unchanged (used by section 5.1 step 6). |
 | S21 | `task_advance._reviewer_fallback` (P1, `task_advance.py:7106-7149`, called at 10385-10411) and `task_advance._blocked_fallback_reviewer` (P2, 7152-7189, used at 10125-10131) | Both pick an alternate Reviewer with the formal selection `review_dispatch._select_reviewer(record, alternate)` (7145, 7185) from `formal_reviewer_order` or the legacy other-family pair (7096-7103), whatever the version, and pass it to `dispatch_review` as an explicit `reviewer=` (10397-10400; P2 through `reviewer_kwargs`, 10369-10370). P1 runs when the first `dispatch_review` call refuses with a route-unavailable code (`_REVIEWER_ROUTE_UNAVAILABLE`, 6968-6969: `ROLE_MODEL_NOT_ALLOWED`, `REVIEWER_ACCOUNT_UNCONFIGURED`, `REVIEWER_NOT_ALLOWED`). So if advance selects a Reviewer at 10371-10378 and that Reviewer is paused or loses its account before `dispatch_review` rechecks it, advance dispatches the alternate in the same step. For a security version that would replace the configured security Reviewer (an OpenCode Task mapped to `claude-reviewer` would get `codex-reviewer`), and an explicit request passes section 4 step 2, so `dispatch_review` alone cannot stop it. Section 4.1 removes both fallbacks for security. |
+| S22 | `review_result._completed_claim_result`, `review_result.py:750-801`, with `_security_verdict` (97-99) | Assumes every COMPLETED security claim holds verdict text. The structured routes store a screen-refused result as `verdict='BLOCKED'`, `review_text=''` ("its durable, non-PASS withheld representation", `review_dispatch.py:3342-3346`). For a security claim `_completed_claim_result` passes that empty text to `_security_verdict` (779-781), which returns `None` for fewer than three lines (97-99), so it refuses `REVIEW_RESULT_INVALID` (787-788). `record_review_result` therefore can never record a withheld security result (1082-1083). It is a Codex-shape assumption already reachable for a withheld Codex security result; a Claude result withheld by the transcript screen (`review_transcript.py:333-338`) would hit it the same way. Callers: `record_review_result` (1083); `review_dispatch.py:3142` (only for a stored PASS, so never for BLOCKED); `review_repair._failed_security_event` (`review_repair.py:738-741`, refusal becomes `REVIEW_FAIL_EVENT_MISSING`); `task_advance._record_completed_codex_result` (`task_advance.py:3607`, after a post); `_completed_result_unrecordable` (5653, formal lookup only, `_claim_for` default kind `review_result.py:611`); `_review_outcomes` (8276, formal only, 8268). Section 5.4 defines the terminal path. |
 | S20 | `task_review_part1.REVIEWER_ROLES` and the `ReviewCallBinding` check, `task_review_part1.py:27`, `175`; `task_review.run_review`, `task_review.py:177` | The separate `task review` packet review (one combined `security` and `functional` decision, `task_review._parse_verdict`, `task_review.py:50-61`, and `run_review`, `255-262`) accepts only the provider `claude-cli`. It names one Reviewer provider for a review that includes a security decision. It is not the v91 security gate: no claim, no `KIND_SECURITY`, no merge-gate reader uses it. Not changed by the Tasks here; a follow-up for the PM if the Owner's c7505596682 is to cover it. |
 
 Places in the read list that are already reviewer-neutral and stay as they are:
 `task_advance._merge_security_claim` (`task_advance.py:3892-3982`, reads
-claim state and stored verdict only), `review_result._completed_claim_result`
-(`review_result.py:750-801`, delegates to S4), `review_repair._failed_security_event`
+claim state and stored verdict only), `review_repair._failed_security_event`
 (`review_repair.py:701-769`, reads the COMPLETED claim), `review_result.is_lost_security_attempt`
 (`review_result.py:169-205`), `review_result.security_required`
 (`review_result.py:208-282`), the security binding line
@@ -156,6 +178,16 @@ security template does not name the dispatched Reviewer's actor (Task 4
 acceptance 8). A hit that needs any other edit makes Task 4 return BLOCKED
 naming the function.
 
+Repair 4 also ran content searches over `tools/llmtool/llmtool/` for the
+callers of `review_transcript.verdict_blocks`, `unposted_verdict`,
+`truncated_fail_repost` and `review_transcript.` and of
+`_completed_claim_result`. Outside the read list they found only
+`dispute_arbiter.py:243-522` (uses `_MARKER`, `_verdict_lines`,
+`_opens_fence`, `_transcript_path`, `_REVIEWER`, `_UUID`, `session_state`,
+`claim_usage`, formal and ruling only;
+S8) and `task_submission_cli.py:3768` (`truncated_fail_repost`; section 6.2
+item 5). Neither module was otherwise read.
+
 Every other module of `tools/llmtool/llmtool/` that is in neither the read
 list nor 2.2 is searched by the Task 1 Developer with the patterns of 2.1
 (file tools, no Git). Task 1 reports each hit in its hand-back; a hit that
@@ -174,8 +206,8 @@ claim, verdict, selection or gate.
 | Module or file | Names one Reviewer for security? | Locations |
 | --- | --- | --- |
 | `review_dispatch.py` | Yes | S1, S7, S9, S10, S11, S13, S14 (2.1). Also `_REVIEWER_FAMILIES` (`review_dispatch.py:40-41`), a second family table, route description only (section 7). |
-| `review_result.py` | Yes | S2, S3, S4, S6. Neutral: `_completed_claim_result`, `is_lost_security_attempt`, `security_required`, `_SECURITY_BINDING`, `_record_claude_claim_usage` (2.1). |
-| `review_transcript.py` | Yes | S8 (formal marker and binding only). |
+| `review_result.py` | Yes | S2, S3, S4, S6, S22 (`_completed_claim_result` has no withheld path). Neutral: `is_lost_security_attempt`, `security_required`, `_SECURITY_BINDING`, `_record_claude_claim_usage`, `verdict_event_id` (426-434) (2.1). |
+| `review_transcript.py` | Yes | S8: formal-only marker constant `_MARKER` (14) and accept line `_ACCEPT` (15), extraction `verdict_blocks` (186-205), selection `select_verdict` / `_exact_header` (250-298), `unposted_verdict` passing no kind (301-339), `truncated_fail_repost` (353-413). Neutral: `session_state`, `_turn_state`, `turn_complete`, `transcript_usage`, `claim_usage`, `_claim_config_dir`, `_verdict_lines`, `_opens_fence` (route and session reads, no marker). |
 | `task_advance.py` | Yes | S5, S12, S21. Neutral: `_merge_security_claim` (3892-3982), `_review_claim_reviewer` (6981-7005, reads the Reviewer key from the D6 registration for any route; reused in section 8). |
 | `task_store.py` | Yes | S17, S18. Neutral: kind validators `task_store.py:1356`, `3180-3182`, `5859` (`formal` or `security`, no Reviewer); `create` refuses any security claim on a new Task (`4973-4977`, no Reviewer); the #2970 comment result excludes security (`1755-1764`, `1786-1789`, `1824-1827`). Ruling only, not security: `REVIEW_DISPUTE_REVIEWERS` (`2035`), source kind per ruling Reviewer (`3264-3272`), Codex ruling completion (`7613-7620`). |
 | `review_repair.py` | No | `_failed_security_event` (701-769) reads the COMPLETED claim and is Reviewer-neutral. `ARBITER_REVIEWERS` (188), `_REVIEW_ACCOUNT_MODES` (193-195), `_VERDICT_ACTOR` (196) and `claim_reviewer` (249-265) read only the formal marker and serve the dispute arbiter, not security. The security repair packet text (537-548) names no Reviewer. |
@@ -215,7 +247,7 @@ open are:
    (`task_advance.py:5518-5533`) returns one above every version unless the
    head has a COMPLETED security PASS (`_security_pass_at_head`, 5505-5515).
    An open DISPATCHED claim is never a PASS, so each new attempt is 92, 93, ...
-4. **The open claim is never collected** (S6, S7, S8), so it never becomes
+4. **The open claim is never collected** (S6, S7, S8, S22), so it never becomes
    the PASS that would end condition 3.
 5. **The stop advance shows is misleading.** At DISPATCH_REVIEW the merge-gate
    reader runs (`task_advance.py:10196-10212`); a non-COMPLETED security claim
@@ -400,25 +432,48 @@ baseline row):
    `review_result.py:713-729`), and the registration's agent id (the Reviewer
    key `_create_d6` registers, `review_dispatch.py:570`) must name a route that
    ends DISPATCHED. Anything else: `NOT_APPLICABLE`, nothing written.
-2. Read the session state through `review_transcript.unposted_verdict`
-   (`review_transcript.py:301-339`) after Task 1 makes its block selection
-   kind-aware (section 6.2). Not ENDED: return `NOT_READY` (the hold in 5.2
-   continues). BLOCKED waiting on approval: return the existing
-   `REVIEWER_WAITING_APPROVAL` code, nothing written.
-3. ENDED with exactly one bound security block: classify it with the
-   generalised `_security_verdict` (section 7). Screen the text with the same
-   screen `dispatch_review` uses (`task_submission_cli._screen_text`,
-   `review_dispatch.py:3339-3346`); a screen refusal stores `BLOCKED` with
-   empty text, the existing withheld form. Store the verdict word the block's
-   status line carries (`PASS`, `FIX`, `FAIL`, `BLOCKED`) and require the
-   stored word and the classifier to agree on PASS versus not-PASS, the check
+2. Call `review_transcript.unposted_verdict(claim, task)`
+   (`review_transcript.py:301-339`) after Task 1 makes its extraction and
+   selection kind-aware (section 6.2): for a security claim it extracts
+   security-marker blocks from the transcript and selects the one bound
+   security block. It returns `(state, code, block)` and already screens the
+   selected block (333-338); the collector does not screen again and never
+   reads the transcript itself. Each return is handled explicitly:
+
+   | `unposted_verdict` returns | Collector | Claim after |
+   | --- | --- | --- |
+   | state not `ENDED`, not `BLOCKED`, code `None` (`RUNNING`) | `NOT_READY`, nothing written | open |
+   | `BLOCKED`, `REVIEWER_WAITING_APPROVAL` (324) | that code, nothing written | open |
+   | `UNKNOWN`, `REVIEWER_SESSION_UNKNOWN` (327), or an account code from `_claim_config_dir` (315, 318) | that code, nothing written | open |
+   | `ENDED`, `REVIEWER_TRANSCRIPT_UNAVAILABLE` (330) | that code, nothing written | open |
+   | `ENDED`, code `None`, one block | step 3 | COMPLETED |
+   | `ENDED`, `REVIEWER_VERDICT_WITHHELD` (338), no block | step 3a | COMPLETED (withheld) |
+   | `ENDED`, `REVIEWER_VERDICT_MISSING` / `_AMBIGUOUS` / `_NOT_EXACT` / `_BINDING_MISMATCH` / `_NO_FINDINGS` (277, 290-292, 297) | step 4 | UNKNOWN with `failure_reason` |
+   | `NOT_APPLICABLE` (307, 311) | `NOT_APPLICABLE`, nothing written | unchanged |
+
+3. ENDED with exactly one bound, screened security block: classify it with the
+   generalised `_security_verdict` (section 7). Store the verdict word the
+   block's status line carries (`PASS`, `FIX`, `FAIL`, `BLOCKED`) and the
+   block unedited as `review_text`, and require the stored word and the
+   classifier to agree on PASS versus not-PASS, the check
    `_completed_claim_result` applies later (`review_result.py:789-794`).
-4. ENDED with no bound block or several: write `UNKNOWN` with a fixed
+
+   Step 3a, `REVIEWER_VERDICT_WITHHELD`: store the existing withheld form,
+   `verdict='BLOCKED'`, `review_text=''` (the representation
+   `dispatch_review` writes, `review_dispatch.py:3342-3346`). The collector
+   does not reread the transcript, retry the screen, rephrase or summarise
+   the text, or store any replacement text; it reports the refusal as
+   metadata only (code, Task, version). Section 5.4 makes this result
+   terminal.
+4. ENDED with no exact, bound block: write `UNKNOWN` with a fixed
    `failure_reason` from the existing closed set
-   (`review_dispatch.REVIEW_FAILURE_REASONS`, `review_dispatch.py:66-76`:
-   `NO_FINAL_MESSAGE` for none, `VERDICT_AMBIGUOUS` for several,
-   `REVIEW_BINDING_LINE_MISSING` for a block that names the binding but is not
-   exact). Never write a verdict the transcript does not hold.
+   (`review_dispatch.REVIEW_FAILURE_REASONS`, `review_dispatch.py:66-76`):
+   `REVIEWER_VERDICT_MISSING` gives `NO_FINAL_MESSAGE`,
+   `REVIEWER_VERDICT_AMBIGUOUS` gives `VERDICT_AMBIGUOUS`,
+   `REVIEWER_VERDICT_NOT_EXACT` gives `REVIEW_HEADER_MISMATCH`,
+   `REVIEWER_VERDICT_BINDING_MISMATCH` gives `VERDICT_BINDING_MISMATCH`,
+   `REVIEWER_VERDICT_NO_FINDINGS` gives `VERDICT_TEXT_INVALID`. Any other
+   code writes nothing. Never write a verdict the transcript does not hold.
 5. Write with `compare_and_update` against the record's
    `review_dispatch_claim` (the pattern at `review_dispatch.py:3360-3362`); a
    lost race re-reads and returns the stored state, so the write happens at
@@ -473,7 +528,19 @@ Steps chosen from security claims at the head:
   collector. `NOT_READY` becomes `SECURITY_REVIEW_PENDING` (a stop that
   dispatches nothing);
 - any other open claim: `SECURITY_REVIEW_PENDING`;
-- a `COMPLETED` security claim whose REVIEWER event is not stored:
+- a `COMPLETED` security claim whose stored result `_completed_claim_result`
+  (after Task 1, section 5.4) still refuses `REVIEW_RESULT_INVALID`: the
+  existing #3270 stop `REVIEW_UNUSABLE_STOPPED` with
+  `COMPLETED_REVIEW_RESULT_UNRECORDABLE` (`task_advance.py:5607-5610`), checked
+  before `RECORD_SECURITY_RESULT` as `_completed_result_unrecordable`
+  (5613-5656) does for formal claims, but looked up with
+  `kind=KIND_SECURITY`. So a result that can never be recorded is a stop,
+  never a step that repeats;
+- a `COMPLETED` security claim holding the withheld form of 5.4 whose event
+  is not stored: `RECORD_SECURITY_RESULT` **without any post** (there is no
+  text to post, and no replacement text is posted); it calls only
+  `record_review_result(kind=KIND_SECURITY, version=N)`;
+- any other `COMPLETED` security claim whose REVIEWER event is not stored:
   `RECORD_SECURITY_RESULT`. It posts the stored text once through the existing
   receipt path (`review_dispatch._ensure_verdict_posted`,
   `review_dispatch.py:2679`, the replay path at 3066-3071; the security binding
@@ -538,6 +605,57 @@ the file.
    `dispatch_review` at most once, so a refusal cannot be followed by a
    dispatch of another Reviewer in the same step, and the next step repeats
    the same selection.
+8. Every COMPLETED security claim is either recordable or a stop. A withheld
+   result is recordable by section 5.4, so its `RECORD_SECURITY_RESULT` step
+   stores one event and is not chosen again; any other unrecordable stored
+   result picks the #3270 stop instead of `RECORD_SECURITY_RESULT` (5.2), so
+   no step re-runs a recording that must refuse (F2 of review v2).
+
+### 5.4 The withheld result is terminal
+
+The withheld form is a COMPLETED security claim whose `review_result` passes
+the identity checks of `_completed_claim_result` (`review_result.py:764-773`:
+task, run, contract, head, `review_text` a string), whose stored word is
+exactly `BLOCKED` (`review_classify.classify_held_verdict` gives
+`WORD_BLOCKED`, `review_classify.py:113`, `140`) and whose `review_text` is
+exactly `''`. It is written by `dispatch_review` for a structured route
+(`review_dispatch.py:3342-3346`) and by the collector for a Claude route
+(5.1 step 3a).
+
+Rule (Task 1, `review_result.py`): in `_completed_claim_result`, after the
+identity checks and the claim stamp check (774-778), and only for
+`KIND_SECURITY`, the withheld form returns
+`latest = (claim_stamp, None, 'REVIEW_BLOCKED', 0)` without calling
+`_security_verdict` and without reading any text. Its event id is the same
+identity hash with `outcome='REVIEW_BLOCKED'`, `comment_id=None` and
+`kind='security'` (the form of `verdict_event_id`, `review_result.py:426-434`,
+and of the identity at 795-800), so it is deterministic and
+`record_completion_event` replays it. Everything else is unchanged: empty
+text with any other word (`PASS`, `FIX`, `FAIL`) still refuses
+`REVIEW_RESULT_INVALID`; non-empty text is still classified; a formal claim's
+withheld form keeps today's handling (#3270 stop); `REVIEW_BLOCKED` is never
+PASS.
+
+Effects on every caller (S22):
+
+- `record_review_result` (1082-1084) records one `secreview-` REVIEWER event
+  with outcome `REVIEW_BLOCKED`, `comment_id` `None`, `findings_count` 0. No
+  text is posted, screened again or published.
+- The merge gate (`task_advance._merge_security_claim`, 3892-3982) reads the
+  stored word `BLOCKED` as non-PASS, unchanged: `MERGE_SECURITY_REVIEW_NOT_PASS`
+  at that head. No security PASS is granted.
+- `review_repair._failed_security_event` gets outcome `REVIEW_BLOCKED` and
+  `comment_id` `None` and refuses `REVIEW_FAIL_EVENT_MISSING`
+  (`review_repair.py:742-749`), unchanged: no repair packet is built from a
+  withheld text, so nothing withheld reaches a Developer.
+- `review_dispatch.py:3142` reads only a stored PASS; unchanged.
+- Advance (Task 3) stops at the existing `REVIEW_SECURITY_NOT_PASS` step for
+  that head; the PM handles it as a sensitive-screen refusal (BLOCKED,
+  metadata only) and the work moves only through a new head. Advance never
+  dispatches a new security version for the withheld head by itself.
+
+This also gives the already reachable withheld Codex security result a
+recordable, terminal form.
 
 ## 6. (c) Security prompt and verdict format for any Reviewer
 
@@ -588,13 +706,44 @@ non-capturing; a separate helper returns the actor), so
   formal prompt plus one line. The refusal diagnostics (S13) learn the
   security prefixes in the same Task.
 - Claude (Task 1, Task 2): no JSON envelope. The Reviewer is read-only and
-  cannot post; its verdict is the one block in its transcript.
-  `review_transcript.select_verdict` and `_exact_header` become kind-aware:
-  for a security claim they require the security marker and the security
-  binding line (instead of the formal ones at `review_transcript.py:253-256`,
-  `278-288`) and classify with the generalised `_security_verdict`. The
-  "FAIL needs findings" rule (`review_transcript.py:294-297`) applies to
-  security too. The collector (5.1) stores the result.
+  cannot post; its verdict is the one block in its transcript. The claim kind
+  is carried through every stage of `review_transcript` (S8), producer to
+  consumer:
+  1. **Extraction.** A new constant `_SECURITY_MARKER =
+     '<!-- activity: type=security_review_verdict actor='` sits next to
+     `_MARKER`, which keeps its formal value (it is imported by
+     `dispute_arbiter.py`, S8). `verdict_blocks(session_id, config_dir,
+     reviewer_task, *, kind=KIND_FORMAL)` splits on `_MARKER` for formal and
+     on `_SECURITY_MARKER` for security, with the same `_verdict_lines` and
+     `_opens_fence` handling (`review_transcript.py:203-222`): a block is the
+     whole text from its marker, findings and evidence included, and a block
+     opened in a code fence ends at the closing fence. The default keeps every
+     existing caller formal.
+  2. **Propagation.** `unposted_verdict` passes the kind it already reads
+     (`review_transcript.py:303`) to `verdict_blocks` (328) and to
+     `select_verdict` (331). So a security claim yields only security-marker
+     blocks and a formal claim only formal ones.
+  3. **Selection.** `select_verdict(blocks, *, task, head, version,
+     kind=KIND_FORMAL)` and `_exact_header(block, binding, *, kind)`: for a
+     security claim the binding is the exact
+     `LLMTOOL-SECURITY-REVIEW-BINDING v1 task=... run=... contract=...
+     head=...` line (the `_SECURITY_BINDING` form), the first line must match
+     the generalised security marker (section 6.1), the counted binding prefix
+     is `LLMTOOL-SECURITY-REVIEW-BINDING`, a formal binding line in the block
+     refuses, the accept line is `SECURITY ACCEPT`, and the classifier is the
+     generalised `_security_verdict` (section 7) instead of `_comment_verdict`.
+     Exact binding, "exactly one bound block" (ambiguity refusal, 289-292),
+     the actor check of section 7 and the "FAIL needs findings" rule
+     (294-297) apply unchanged.
+  4. **Screen.** Unchanged (333-338): the selected block is screened; a
+     refusal returns `REVIEWER_VERDICT_WITHHELD` with no block, which the
+     collector handles by 5.1 step 3a.
+  5. **Repost.** `truncated_fail_repost` (353-413) refuses a security claim
+     with `REPOST_NOT_CLAUDE_REVIEWER` before any account, transcript or
+     comment read (its formal `_comment_verdict` comment read does not apply
+     to security; no pre-#2536 truncated security relay exists). Its caller
+     `task_submission_cli.py:3768` needs no change.
+  The collector (5.1) stores the result.
 
 ## 7. (d) Reader eligibility by family, in general terms
 
@@ -651,6 +800,8 @@ bearing attempt.
 | `CLAIMED` left by a crash | Open; advance stops `SECURITY_REVIEW_PENDING` and names the same version. A same-version dispatch turns it `UNKNOWN` with `CAUSE_NOT_ESTABLISHED`. | `review_dispatch.py:3073-3086` |
 | `UNKNOWN` without session, failure or result, and no PASS at the head | Ended. Advance stops with the existing security-unknown step and names the next security version; the PM dispatches. `_unknown_claim_next_dispatch` keeps excluding security (`task_advance.py:5572`), so advance never auto-dispatches it. | `task_advance.py:5555-5604` |
 | Session ended with no verdict, or an ambiguous one | Collector writes `UNKNOWN` with a fixed `failure_reason`. Ended; non-PASS at that head (merge gate unchanged). | section 5.1 step 4 |
+| Verdict withheld by the screen (any route) | COMPLETED `BLOCKED` with empty text; one `REVIEW_BLOCKED` event recorded without any post; ended, non-PASS at that head; advance stops `REVIEW_SECURITY_NOT_PASS`; the PM reports metadata only. Not a lost attempt (it holds `review_result`, `review_result.py:164-166`). Never retried or reworded. | section 5.4; `review_dispatch.py:3342-3346`; `review_transcript.py:333-338` |
+| Stored COMPLETED result unrecordable for any other reason | #3270 stop `COMPLETED_REVIEW_RESULT_UNRECORDABLE`, never a repeated recording step | section 5.2; `task_advance.py:5607-5656` |
 | Session state cannot be read | Collector returns the existing `REVIEWER_SESSION_UNKNOWN` (`review_transcript.py:326-327`); the claim stays open; advance stops `SECURITY_REVIEW_PENDING`. A stall that is reported, never a re-dispatch. | |
 
 A long Claude quota window therefore stalls OpenCode security review rather
@@ -674,8 +825,9 @@ state can create a DISPATCHED security claim without the hold.
 
 ### Task 1: actor-neutral security verdict reader, transcript selection, package search
 
-- Goal: sections 6.1, 6.2 (Claude transcript part), 7, the shared open-claim
-  function of 5.2, and the package search of section 2.2.
+- Goal: sections 6.1, 6.2 (Claude transcript part: extraction, propagation,
+  selection, repost refusal), 7, the withheld rule of 5.4, the shared
+  open-claim function of 5.2, and the package search of section 2.2.
 - Observable acceptance:
   1. A bound security text with `actor=Claude` for an OpenCode-authored Task
      classifies `REVIEW_PASS` through `_security_verdict` exactly when it has
@@ -689,11 +841,35 @@ state can create a DISPATCHED security claim without the hold.
   4. `task_advance._security_comment_code` reads a Claude security PASS
      comment as PASS and a Claude security FIX as NOT_PASS, with no edit to
      `task_advance.py`.
-  5. `review_transcript.unposted_verdict` on a security claim selects the one
-     security block; a formal block in a security session is not selected.
-  6. `review_result.security_claim_open(claims, claim)` returns the table of
+  5. Through real extraction, not pre-extracted blocks: with a transcript
+     `.jsonl` fixture file in a temporary config directory, an injected
+     session-state runner reporting the session ended, and the screen
+     function monkeypatched (test data rule), `unposted_verdict` on a
+     security claim returns `('ENDED', None, block)` where `block` is the
+     whole Claude security block from its marker, findings included, and a
+     fenced block ends at its fence. A transcript holding only a formal block
+     gives `REVIEWER_VERDICT_MISSING` for a security claim; two bound security
+     blocks give `REVIEWER_VERDICT_AMBIGUOUS`; a security block with the
+     formal binding or the wrong actor for the claim is not selected. A formal
+     claim on a transcript holding only a security block gives
+     `REVIEWER_VERDICT_MISSING`, and existing formal extraction and selection
+     results are unchanged (`test_review_transcript.py` passes, only extended).
+     With the monkeypatched screen refusing, a security claim returns
+     `REVIEWER_VERDICT_WITHHELD` with no block.
+  6. `truncated_fail_repost` refuses a security claim with
+     `REPOST_NOT_CLAUDE_REVIEWER` before any transcript or comment read.
+  7. Withheld (5.4): `_completed_claim_result` on a COMPLETED security claim
+     with `verdict='BLOCKED'`, `review_text=''` returns outcome
+     `REVIEW_BLOCKED`, `comment_id` `None`, findings 0, and the event id of
+     the identity of 5.4; `record_review_result(kind=security)` records one
+     `secreview-` event and a second call creates none. Empty text with
+     `PASS`, `FIX` or `FAIL`, an identity mismatch, and the formal withheld
+     form still refuse `REVIEW_RESULT_INVALID`.
+     `review_repair._failed_security_event` for that event still refuses
+     `REVIEW_FAIL_EVENT_MISSING`.
+  8. `review_result.security_claim_open(claims, claim)` returns the table of
      5.2 for each row.
-  7. The hand-back lists every hit of the section 2.2 search outside the
+  9. The hand-back lists every hit of the section 2.2 search outside the
      modules of section 2.3 and `task_submission_cli.py`, each with "names one
      Reviewer for security: yes/no"; none is UNKNOWN, and any yes outside
      every write list of section 9 is a BLOCKED naming the file.
@@ -704,6 +880,9 @@ state can create a DISPATCHED security claim without the hold.
   `tools/llmtool/llmtool/review_dispatch.py`,
   `tools/llmtool/llmtool/task_completion.py`,
   `tools/llmtool/llmtool/task_advance.py` (lines 3680-3990 and 5400-5610),
+  `tools/llmtool/llmtool/review_repair.py` (lines 700-770),
+  `tools/llmtool/llmtool/dispute_arbiter.py` (its `review_transcript` uses,
+  which must keep working unchanged),
   and for the search every module under `tools/llmtool/llmtool/` except
   `task_submission_cli.py` (Task 4 reads it);
   `.claude/skills/ai-team-delivery/formal-verdict.md`,
@@ -719,19 +898,32 @@ state can create a DISPATCHED security claim without the hold.
   `test_review_result_classify_2680.py`, `test_review_transcript.py`,
   `test_lost_security_attempt.py`,
   `test_review_classify_guard_2680.py` (new code reads kinds and words only
-  through `review_classify`).
+  through `review_classify`), `test_empty_review_text_3270.py` (empty stored
+  text; the formal case must stay refused; named from a file-name search,
+  contents not read; if it pins the security case as refused, the Task
+  returns BLOCKED naming it). Tests that use `dispute_arbiter`'s transcript
+  reading must pass unchanged; if one must change, the Task returns BLOCKED
+  naming it.
 
 ### Task 2: collector and store transitions
 
 - Goal: section 5.1.
 - Observable acceptance:
-  1. For an injected DISPATCHED security claim whose (mocked) transcript holds
-     one bound Claude security PASS, `collect_security_claim` writes COMPLETED
-     with exactly the `review_result` keys of the Codex path, and
-     `_completed_claim_result` on the stored claim returns `REVIEW_PASS`.
-  2. A bound FIX gives COMPLETED with a non-PASS word; a screened text gives
-     `BLOCKED` with empty text; no block or several give UNKNOWN with the named
-     fixed `failure_reason`.
+  1. End to end through the real `review_transcript.unposted_verdict` (not a
+     mocked block): for a DISPATCHED security claim whose transcript `.jsonl`
+     fixture holds one bound Claude security PASS (session state runner
+     injected, screen monkeypatched to accept), `collect_security_claim`
+     writes COMPLETED with exactly the `review_result` keys of the Codex path
+     and the block unedited as `review_text`, and `_completed_claim_result`
+     on the stored claim returns `REVIEW_PASS`.
+  2. A bound FIX gives COMPLETED with a non-PASS word. With the monkeypatched
+     screen refusing, the collector stores `verdict='BLOCKED'`,
+     `review_text=''`, calls the screen once, does not read the transcript
+     again, and `record_review_result(kind=security)` on the stored claim
+     records one `REVIEW_BLOCKED` event (Task 1 acceptance 7). Each
+     `REVIEWER_VERDICT_*` code of the 5.1 table gives UNKNOWN with its mapped
+     `failure_reason`; each "nothing written" row writes nothing and leaves
+     the claim DISPATCHED.
   3. A session not ENDED returns `NOT_READY` and writes nothing; a second call
      after the write writes nothing.
   4. A claim whose Reviewer registration names another Reviewer, a claim of a
@@ -752,7 +944,8 @@ state can create a DISPATCHED security claim without the hold.
   `tools/llmtool/llmtool/review_classify.py`,
   `tools/llmtool/llmtool/review_session_stop.py`,
   `tools/llmtool/llmtool/task_completion.py`,
-  `tools/llmtool/llmtool/task_submission_cli.py` (`_screen_text` only),
+  `tools/llmtool/llmtool/task_submission_cli.py` (`_screen_text` only, to
+  know what the test monkeypatches; the collector does not call it),
   `docs/design/review-reader-inventory-2680.md`, this note, and the pinning
   tests below.
 - Write: `tools/llmtool/llmtool/review_security_collect.py` (new),
@@ -760,12 +953,14 @@ state can create a DISPATCHED security claim without the hold.
   `tools/llmtool/tests/test_security_collect_289.py` (new),
   `tools/llmtool/tests/test_task_store.py`.
 - Pins current behaviour: `test_task_store.py`, `test_lost_security_attempt.py`,
-  `test_review_result_usage_classify_2680.py`, `test_review_result.py`.
+  `test_review_result_usage_classify_2680.py`, `test_review_result.py`,
+  `test_review_transcript.py` (as extended by Task 1).
 
 ### Task 3: advance steps, hold stop and quota wait
 
 - Goal: section 4.1 (no Reviewer fallback for a security dispatch, S21),
-  section 5.2 (advance side), 5.3, section 8 (advance side), and S12.
+  section 5.2 (advance side, including the withheld and unrecordable steps),
+  5.3, 5.4 (advance side), section 8 (advance side), and S12.
 - Observable acceptance:
   1. With a DISPATCHED security claim at the head, `advance` calls the
      collector (injected) and, on `NOT_READY`, stops `SECURITY_REVIEW_PENDING`
@@ -800,6 +995,17 @@ state can create a DISPATCHED security claim without the hold.
      claim (`REVIEW_BLOCKED`/`REVIEWER_FALLBACK` not added, no explicit
      `reviewer=` from `_blocked_fallback_reviewer`). For a formal version P1
      and P2 behave exactly as before (existing fallback tests pass unchanged).
+  9. Withheld (5.4): with a COMPLETED security claim `verdict='BLOCKED'`,
+     `review_text=''` and no stored event, the first advance records one
+     `REVIEW_BLOCKED` `secreview-` event and the injected poster is never
+     called; the next advance does not choose `RECORD_SECURITY_RESULT`, stops
+     `REVIEW_SECURITY_NOT_PASS` and calls neither the collector nor
+     `dispatch_review`. Repeating advance changes nothing.
+  10. A COMPLETED security claim whose stored result is otherwise unrecordable
+     (for example a bound text for another head) stops
+     `REVIEW_UNUSABLE_STOPPED` with `COMPLETED_REVIEW_RESULT_UNRECORDABLE`,
+     never calls `record_review_result` or `dispatch_review`, and a repeated
+     advance gives the same stop.
 - Read: `tools/llmtool/llmtool/task_advance.py`,
   `tools/llmtool/llmtool/review_security_collect.py` (from Task 2),
   `tools/llmtool/llmtool/review_result.py`,
@@ -822,6 +1028,9 @@ state can create a DISPATCHED security claim without the hold.
   `test_task_advance_security_dispatch_2602.py`,
   `test_security_merge_gate_2199.py`, `test_lost_security_attempt.py`,
   `test_review_claim_unknown_next_3253.py`, `test_task_advance.py`,
+  `test_completed_unrecordable_next_3270.py` and
+  `test_empty_review_text_3270.py` (the #3270 formal stop; named from a
+  file-name search, contents not read; they pass unchanged),
   `test_review_classify_guard_2680.py`, and for the formal fallbacks
   `test_review_blocked_fallback.py` (P2) and `test_reviewer_order_289.py`
   (order-based P1/P2; named from a file-name search, contents not read). If
@@ -970,8 +1179,11 @@ refusal does not apply. A cross-family formal Reviewer reviews each as usual.
   `task_submission_cli.py`, and assigns it to Task 4.
 - Verified commit: `3c090b49f1a154fdfa538450571f5a0c61c49399` (header).
 - Collecting a dispatched claim, the hold, and why it cannot loop: sections 5.1
-  to 5.3 (with the loop conditions, including the store refusal, in
-  section 3).
+  to 5.4 (with the loop conditions, including the store refusal, in
+  section 3). The collection path is specified at every boundary: transcript
+  extraction, kind propagation and selection (6.2, S8), screen and withheld
+  handling (5.1 step 3a, 5.4, S22), store transition (5.1), recording and
+  advance step (5.2, 5.3 item 8).
 - Ordered Tasks with goal, acceptance, read and write lists, pinning tests,
   and no overlap between write lists: section 9. This note is in no write
   list.
