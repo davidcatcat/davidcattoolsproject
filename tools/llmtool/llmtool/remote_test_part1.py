@@ -155,13 +155,15 @@ def failure_excerpt(outputs,work,home):
             for output in pair:
                 lines.extend(output.decode("utf8","replace").splitlines())
             module_tails.append(tail_lines(lines))
-    # #3811 F1: divide the excerpt budget across aborted modules so an early
-    # long tail cannot consume the whole excerpt and hide a later module's
-    # traceback. Each module keeps its newest lines, as tail_lines did.
+    # #3811 F1: divide the excerpt budget across aborted modules and any
+    # report blocks so an early report block or long tail cannot consume the
+    # whole excerpt and hide a later module's traceback. Each module keeps its
+    # newest lines, as tail_lines did.
     tails=[]
     nonempty=[tail for tail in module_tails if tail]
-    if len(nonempty)>1:
-        line_cap=max(1,40//len(nonempty)); byte_cap=max(1,4096//len(nonempty))
+    if nonempty:
+        participants=len(nonempty)+(1 if blocks else 0)
+        line_cap=max(1,40//participants); byte_cap=max(1,4096//participants)
         for tail in nonempty:
             kept_tail=[]; size=0
             for line in reversed(tail):
@@ -175,13 +177,26 @@ def failure_excerpt(outputs,work,home):
                     break
                 kept_tail.append(line); size+=len(encoded)
             kept_tail.reverse(); tails.extend(kept_tail)
-    else:
-        for tail in module_tails: tails.extend(tail)
+    # #3811 F1: reserve the aborted tails' space before adding report blocks so
+    # a block that fills the shared budget cannot crowd out a later traceback.
+    tail_bytes=sum(len(line.encode("utf8"))+1 for line in tails)
+    block_line_cap=max(0,40-len(tails))
+    block_byte_cap=max(0,4096-tail_bytes)
     kept=[]; size=0
-    for line in blocks+tails:
+    for line in blocks:
         encoded=(line+"\n").encode("utf8")
-        if len(kept)>=40 or size+len(encoded)>4096: break
+        if len(kept)>=block_line_cap or size+len(encoded)>block_byte_cap: break
         kept.append(line); size+=len(encoded)
+    kept.extend(tails)
+    # #3811 F1: keep the hard excerpt bounds even when many aborted modules each
+    # retain their minimum line.
+    if len(kept)>40 or sum(len(line.encode("utf8"))+1 for line in kept)>4096:
+        bounded=[]; size=0
+        for line in kept:
+            encoded=(line+"\n").encode("utf8")
+            if len(bounded)>=40 or size+len(encoded)>4096: break
+            bounded.append(line); size+=len(encoded)
+        kept=bounded
     return "\n".join(kept)
 def run(argv,limit=None,cleanup=False,**kw):
     end=deadline if cleanup else work_deadline
