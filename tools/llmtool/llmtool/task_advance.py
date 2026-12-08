@@ -6847,7 +6847,13 @@ def _events_for_claim(events, claim, head, *, only_claim):
             # A versionless event is a legacy first verdict. It can belong only
             # to the sole version-1 claim at the head; for any newer claim it is
             # an older result and must not stand in for it (#2782).
-            if only_claim and type(version) is int and version == 1:
+            # A security REVIEWER event is also stored without a version. Since
+            # #3801 a security claim no longer counts at the head, so a formal
+            # v1 after a security review is the sole claim; the security
+            # event is never its verdict.
+            if (only_claim and type(version) is int and version == 1 and
+                    review_classify.classify_item_kind(event) !=
+                    review_classify.KIND_SECURITY):
                 selected.append(event)
             continue
         event_version = event.get('version')
