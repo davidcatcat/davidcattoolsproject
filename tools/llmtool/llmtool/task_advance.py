@@ -5516,7 +5516,9 @@ def _security_pass_at_head(record, head):
 
 
 _SECURITY_FIX_WORDS = (review_classify.WORD_FIX, review_classify.WORD_FAIL)
-# #3842: the step named after advance records a security FIX itself.
+# #3842: the step advance continues to, in the same call, once it has recorded
+# a security FIX itself (security v91 F1: a later advance never reaches it,
+# because decide() never picks a step from a security claim).
 SECURITY_FIX_RECORDED_NEXT = 'REPAIR_REVIEW'
 
 
@@ -10251,7 +10253,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             # #3842: a COMPLETED security FIX claim whose result is not yet
             # recorded is recorded by advance itself, with the same recording
             # step and call the formal path and `task review-result` use; the
-            # review repair comes next. Nothing else about the refusal changes.
+            # review repair then runs in the same call (security v91 F1).
+            # Nothing else about the refusal changes.
             security_record_claim = _unrecorded_security_fix_claim(
                 record, number, d6['result_head'], related['events'], store,
                 executor_task)
@@ -10391,6 +10394,30 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             except Exception as exc:
                 ack_context['failed'] = True
                 codes.append(_refusal(exc, 'remote_test_code'))
+    security_recorded = None     # #3842: the security result this call recorded
+    if (step == 'RECORD_REVIEW_RESULT' and security_record_claim is not None and
+            not ci_routed and not unrecordable_stop):
+        # #3842: the same call `task review-result --version 9N` makes, so the
+        # recorded REVIEWER event is the one the manual command records.
+        invoke = record_review_result_call or review_result.record_review_result
+        try:
+            result = invoke(store=store, task_id=task_id, executor_task=executor_task,
+                            pr_number=number, version=security_record_claim['version'],
+                            reviewer_session_done=False, github_get=get)
+        except Exception as exc:
+            ack_context['failed'] = True
+            codes.append(_refusal(exc, 'review_dispatch_code'))
+        else:
+            if type(result) is dict and result.get('state') == 'REVIEW_FAIL':
+                # Security v91 F1: decide() never picks a step from a security
+                # claim, so a later advance (and task drive) would reach the
+                # unchanged REVIEW_SECURITY_NOT_PASS stop. The review repair
+                # therefore runs now, through the same REPAIR_REVIEW branch
+                # below (same checks, same guarded repair call). A FIX recorded
+                # before this call keeps its previous plan.
+                security_recorded = result
+                step = SECURITY_FIX_RECORDED_NEXT
+                result = None
     if ci_routed:
         pass   # _route_ci_failure already set the step, codes and result.
     elif unrecordable_stop:
@@ -10493,19 +10520,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 result = dict(result)
                 result.pop('review_text', None)
     elif step == 'RECORD_REVIEW_RESULT' and security_record_claim is not None:
-        # #3842: the same call `task review-result --version 9N` makes, so the
-        # recorded REVIEWER event is the one the manual command records.
-        invoke = record_review_result_call or review_result.record_review_result
-        try:
-            result = invoke(store=store, task_id=task_id, executor_task=executor_task,
-                            pr_number=number, version=security_record_claim['version'],
-                            reviewer_session_done=False, github_get=get)
-        except Exception as exc:
-            ack_context['failed'] = True
-            codes.append(_refusal(exc, 'review_dispatch_code'))
-        else:
-            if type(result) is dict and result.get('state') == 'REVIEW_FAIL':
-                review_unknown_next = SECURITY_FIX_RECORDED_NEXT
+        pass   # #3842: recorded above; a recording that did not end REVIEW_FAIL stops here.
     elif (step == 'RECORD_REVIEW_RESULT' and
           _completed_codex_claim(_head_record_claim(record, number, d6['result_head']))):
         # #2769 B1: post the stored Codex verdict before recording its result.
@@ -11001,6 +11016,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                       'next': next_action, 'codes': codes}
     if refusal_dict is not None:
         advance_result['review_refusal'] = refusal_dict
+    if security_recorded is not None:
+        # #3842: the security result this call recorded before its review repair.
+        advance_result['security_review_result'] = security_recorded
     if redispatch_info is not None and redispatch_reason is not None:
         advance_result['redispatch'] = _redispatch_attribution(
             redispatch_from, redispatch_reason, redispatch_info[1],

@@ -146,17 +146,31 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         return task_store.TaskStore(Path(temp.name).resolve() / 'tasks')
 
-    def _advance(self):
+    def _advance(self, repair_call=None, **options):
+        """One real advance; the Reviewer dispatch and the review repair are injected.
+
+        Every review repair advance starts is kept in ``self.repairs`` with the
+        recorded REVIEWER events visible at the moment it starts.
+        """
         dispatched = []
+        if not hasattr(self, 'repairs'):
+            self.repairs = []
 
         def dispatch(**kwargs):
             dispatched.append(kwargs)
             return {'state': 'DISPATCHED'}
 
+        def repair(**kwargs):
+            self.repairs.append({'kwargs': kwargs,
+                                 'events': _reviewer_events(self.real)})
+            if repair_call is not None:
+                return repair_call(**kwargs)
+            return {'attempt': 1, 'repair_task_id': 'repair-placeholder'}
+
         with _snapshots():
             result = task_advance.advance(
                 task_id=TASK, store=self.store, pr_number=PR, github_get=_github_get,
-                dispatch_review_call=dispatch)
+                dispatch_review_call=dispatch, repair_review_call=repair, **options)
         self.assertEqual(dispatched, [])
         return result
 
@@ -206,23 +220,82 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
                 self.assertEqual(planned['codes'], [])
                 self.assertEqual(_reviewer_events(self.real), [])
 
-    def test_advance_records_the_fix_and_names_the_review_repair_next(self):
+    def test_advance_records_the_fix_then_runs_the_review_repair(self):
         _seed(self.real)
         result = self._advance()
-        self.assertEqual(result['step'], 'RECORD_REVIEW_RESULT', result)
+        self.assertEqual(result['step'], 'REPAIR_REVIEW', result)
         self.assertEqual(result['next'], 'REPAIR_REVIEW')
         self.assertEqual(result['codes'], [])
-        self.assertEqual(result['result']['state'], 'REVIEW_FAIL')
-        self.assertIs(result['result']['created'], True)
-        self.assertEqual(result['result']['version'], 91)
+        self.assertEqual(result['result'],
+                         {'attempt': 1, 'repair_task_id': 'repair-placeholder'})
+        recorded = result['security_review_result']
+        self.assertEqual(recorded['state'], 'REVIEW_FAIL')
+        self.assertIs(recorded['created'], True)
+        self.assertEqual(recorded['version'], 91)
         events = _reviewer_events(self.real)
         self.assertEqual(len(events), 1)
         event = events[0]
-        self.assertEqual(event['event_id'], result['result']['event_id'])
+        self.assertEqual(event['event_id'], recorded['event_id'])
         self.assertEqual(event['review_kind'], 'security')
         self.assertEqual(event['session_id'], 'secreview-' + event['event_id'])
         self.assertEqual(event['source_sha'], HEAD)
         self.assertEqual(event['state'], 'PENDING')
+        # The review repair ran in the same call, after the event was recorded,
+        # with the arguments of the formal REPAIR_REVIEW step.
+        self.assertEqual(len(self.repairs), 1)
+        started = self.repairs[0]
+        self.assertEqual([item['event_id'] for item in started['events']],
+                         [event['event_id']])
+        kwargs = started['kwargs']
+        self.assertEqual((kwargs['task_id'], kwargs['executor_task'], kwargs['pr_number']),
+                         (TASK, EXECUTOR, PR))
+        self.assertIs(kwargs['auto'], True)
+        self.assertIs(kwargs['auto_review'], False)
+        self.assertIsNone(kwargs['retry_claim_id'])
+
+    def test_drive_continuation_starts_the_repair_once(self):
+        """Security v91 F1: two advance calls (what task drive makes) start the repair.
+
+        The first call records the FIX and starts the repair. The second sees
+        the recorded FIX, which plans as before, so it neither records again
+        nor starts a second repair.
+        """
+        _seed(self.real)
+        first = self._advance()
+        self.assertEqual(first['step'], 'REPAIR_REVIEW', first)
+        second = self._advance()
+        self.assertEqual(second['step'], NOT_PASS, second)
+        self.assertEqual(len(self.repairs), 1)
+        self.assertEqual(len(_reviewer_events(self.real)), 1)
+
+    def test_repair_refusal_after_recording_keeps_the_repair_stop(self):
+        _seed(self.real)
+
+        def refuse(**_kwargs):
+            error = LLMToolError('REVIEW_REPAIR_PM_REQUIRED: placeholder refusal')
+            error.review_repair_code = 'REVIEW_REPAIR_PM_REQUIRED'
+            raise error
+
+        result = self._advance(repair_call=refuse)
+        self.assertEqual(result['step'], 'STOPPED', result)
+        self.assertEqual(result['codes'], ['REVIEW_REPAIR_PM_REQUIRED'])
+        self.assertEqual(result['security_review_result']['state'], 'REVIEW_FAIL')
+        self.assertEqual(len(_reviewer_events(self.real)), 1)
+
+    def test_recording_refusal_starts_no_repair(self):
+        _seed(self.real)
+
+        def refuse(**_kwargs):
+            error = LLMToolError('REVIEW_RESULT_INVALID: placeholder refusal')
+            error.review_dispatch_code = 'REVIEW_RESULT_INVALID'
+            raise error
+
+        result = self._advance(record_review_result_call=refuse)
+        self.assertEqual(result['step'], 'RECORD_REVIEW_RESULT', result)
+        self.assertEqual(result['codes'], ['REVIEW_RESULT_INVALID'])
+        self.assertNotIn('security_review_result', result)
+        self.assertEqual(self.repairs, [])
+        self.assertEqual(_reviewer_events(self.real), [])
 
     # A2: the recorded event equals the manual task review-result event.
 
@@ -253,14 +326,26 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
             self._repair(head_side_effect=lambda *_a, **_k: HEAD)
         self.assertEqual(getattr(before.exception, 'review_repair_code', None),
                          'REVIEW_FAIL_EVENT_MISSING')
-        self.assertEqual(self._advance()['next'], 'REPAIR_REVIEW')
-        packet, _event = review_repair._failed_security_event(
-            self.real.get(TASK), executor_task=EXECUTOR, pr_number=PR, store=self.real)
-        self.assertEqual(packet['version'], 91)
-        self.assertEqual(packet['failed_head'], HEAD)
-        result, packets = self._repair(head_side_effect=[HEAD, NEW_HEAD])
-        self.assertEqual(result['attempt'], 1)
-        self.assertEqual(packets[0]['version'], 91)
+        handed_off = []
+
+        def real_repair(**_kwargs):
+            # The repair advance starts is accepted: the real repair_review runs
+            # against the same temporary store (provider and recorder injected).
+            packet, _event = review_repair._failed_security_event(
+                self.real.get(TASK), executor_task=EXECUTOR, pr_number=PR,
+                store=self.real)
+            self.assertEqual(packet['version'], 91)
+            self.assertEqual(packet['failed_head'], HEAD)
+            outcome, packets = self._repair(head_side_effect=[HEAD, NEW_HEAD])
+            handed_off.append(packets)
+            return {'attempt': outcome['attempt'],
+                    'repair_task_id': outcome['repair_task_id']}
+
+        result = self._advance(repair_call=real_repair)
+        self.assertEqual(result['step'], 'REPAIR_REVIEW', result)
+        self.assertEqual(result['result']['attempt'], 1)
+        self.assertEqual(len(handed_off), 1)
+        self.assertEqual(handed_off[0][0]['version'], 91)
 
     # A4: the other security claims plan exactly as before.
 
@@ -289,6 +374,8 @@ class AdvanceRecordsSecurityFixTests(unittest.TestCase):
         result = self._advance()
         self.assertEqual(result['step'], NOT_PASS, result)
         self.assertEqual(result['codes'][0], NOT_PASS)
+        self.assertNotIn('security_review_result', result)
+        self.assertEqual(self.repairs, [])
         self.assertEqual(len(_reviewer_events(self.real)), 1)
         self.assertEqual(_reviewer_events(self.real)[0]['event_id'], events[0]['event_id'])
 
