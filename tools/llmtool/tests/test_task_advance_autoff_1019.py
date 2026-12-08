@@ -467,10 +467,22 @@ class FastForwardOverlapTests(_Base):
         it (the tree holds the target, main has not moved, so the tree differs
         from main). Writer B starts there and must block on the writer lock
         until A is done, then both succeed. Nothing here writes to the working
-        tree on A's behalf: an earlier version rewrote a.txt to fake a partial
-        update, which left a stale index stat entry so that A's own real
-        read-tree refused "not uptodate" whenever a second boundary fell in
-        between (#3834). That was a test artefact, not product behaviour.
+        tree on A's behalf.
+
+        Cause of #3834 (test timing, not a product defect): an earlier version
+        rewrote a.txt itself to fake a partial update. That left the index
+        entry for a.txt with stat data that no longer matched the file, so A's
+        own real `read-tree -m -u` refused it as "not uptodate"
+        (WORKTREE_UPDATE_REFUSED). Whether git noticed depended on git's
+        racy-timestamp check, that is on whether a timestamp boundary fell
+        between the index write and the test's file write, which is why the
+        test failed only on some runs (Mac FULL run 47977840040, PR 3831 Linux
+        CI). The product is not at fault: every real writer runs under the
+        writer lock (_ff_writer_lock), so a second writer in another thread or
+        process blocks until the first is done instead of acting on its partial
+        tree. This test
+        pins that by observing B on the lock (flock hook) while A is paused,
+        with no sleep and no write to the tree.
         """
         for pause in ('before read-tree', 'after read-tree'):
             with self.subTest(pause):
