@@ -9182,7 +9182,17 @@ def _persist_claude_route_refusal(store, task_id, developer, exc, error_code, *,
     #3347: moved unchanged out of run_task_claude_delegate, plus the snapshot
     cause, so the writer can be tested with a real refusal. It updates
     ``developer`` in place and writes it with one store update.
+
+    #3718 security v91: a refusal of the remote Claude route is stored with
+    the developer outcome its cause means, as the merged remote run reported
+    it: DEVELOPER_UNAVAILABLE (host unavailable, busy or held) or
+    DEVELOPER_OUTCOME_UNKNOWN (launch, result or cleanup uncertain), under its
+    own REMOTE_ code. A local route refusal keeps the BLOCKED state.
     """
+    from .developer_routes.claude import remote_refusal_outcome
+    remote_state = None if owner_gate_denied else remote_refusal_outcome(exc)
+    if remote_state is not None:
+        developer['state'] = remote_state
     if not owner_gate_denied:
         # #2275: structured run evidence; kept only when the store accepts it.
         _claude_attach_failure_evidence(developer, route, exc, result)

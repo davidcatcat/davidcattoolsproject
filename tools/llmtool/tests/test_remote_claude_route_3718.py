@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import copy
 import hashlib
 import importlib
 import json
@@ -555,6 +556,186 @@ class RemoteRefusalTests(_RouteFixture):
         self.assertEqual(claude_module._remote_route_code(None), 'REMOTE_RUN_FAILED')
 
 
+class _RecordingStore:
+    """Keeps a copy of each Task store update the refusal writer makes."""
+
+    def __init__(self):
+        self.updates = []
+
+    def update(self, task_id, **changes):
+        self.updates.append((task_id, copy.deepcopy(changes)))
+        return changes
+
+
+class _RemoveUnconfirmedDirTransport(_DirTransport):
+    """The run succeeds, but the host cannot confirm the run directory's removal."""
+
+    def __call__(self, argv, script, timeout):
+        words = _dir_words(argv)
+        if words[0] == 'remove':
+            self.ops.append('remove')
+            answer = {'ok': False, 'code': 'REMOVE_FAILED'}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(answer).encode('utf-8'), b'')
+        return super().__call__(argv, script, timeout)
+
+
+class DelegateRefusalStateTests(_RouteFixture):
+    """The Claude delegate's refusal writers store the outcome a remote cause means."""
+
+    def refused(self, route, **kwargs):
+        with self.assertRaises(RouteError) as caught:
+            self.run_claude(route, **kwargs)
+        return caught.exception
+
+    def record_refusal(self, exc, route):
+        """Run the delegate's two refusal writers as run_task_claude_delegate does."""
+        store = _RecordingStore()
+        developer = {'provider_profile': 'claude', 'state': 'DEVELOPER_DISPATCHING',
+                     'execution': None, 'usage': None}
+        task_submission_cli._claude_route_refusal_record(
+            developer, exc, exc.code, model=MODEL_ID, result=None, owner_gate_denied=False)
+        task_submission_cli._persist_claude_route_refusal(
+            store, 'task-r4', developer, exc, exc.code, route=route, result=None,
+            owner_gate_denied=False)
+        self.assertEqual(len(store.updates), 1)
+        task_id, changes = store.updates[0]
+        self.assertEqual(task_id, 'task-r4')
+        self.assertEqual(set(changes), {'developer'})
+        return changes['developer']
+
+    def assert_no_provider_result(self, stored):
+        self.assertEqual(stored['provider_type'], 'claude-cli')
+        self.assertIsNone(stored['artifact'])
+        self.assertIsNone(stored['artifact_sha256'])
+        self.assertIsNone(stored['usage'])
+        self.assertIsNone(stored['execution'])
+        self.assertNotIn('blocked_reason', stored)
+        self.assertNotIn('progress', stored)
+
+    def test_unavailable_host_is_stored_as_an_unavailable_outcome(self):
+        self.write_setting(_remote_setting())
+
+        def ssh_unreachable(argv, script, timeout):
+            raise OSError('connect failed')
+
+        route = self.route(ssh_unreachable, _no_transport)
+        exc = self.refused(route)
+        self.assertEqual(exc.code, 'REMOTE_HOST_UNAVAILABLE')
+        stored = self.record_refusal(exc, route)
+        self.assertEqual(stored['state'], 'DEVELOPER_UNAVAILABLE')
+        self.assertEqual(stored['error_code'], 'REMOTE_HOST_UNAVAILABLE')
+        self.assert_no_provider_result(stored)
+
+    def test_busy_and_held_hosts_are_stored_as_unavailable_outcomes(self):
+        self.write_setting(_remote_setting())
+        fd = self.rdr._acquire_host_lock(HOST)
+        try:
+            route = self.route(_no_transport, _no_transport)
+            busy = self.refused(route)
+        finally:
+            self.rdr._release_host_lock(HOST, fd)
+        self.assertEqual(busy.code, 'REMOTE_HOST_BUSY')
+        stored = self.record_refusal(busy, route)
+        self.assertEqual(stored['state'], 'DEVELOPER_UNAVAILABLE')
+        self.assertEqual(stored['error_code'], 'REMOTE_HOST_BUSY')
+
+        self.rdr._persist_host_hold(HOST, {'host': HOST})
+        route = self.route(_no_transport, _no_transport)
+        held = self.refused(route)
+        self.assertEqual(held.code, 'REMOTE_HOST_HELD')
+        stored = self.record_refusal(held, route)
+        self.assertEqual(stored['state'], 'DEVELOPER_UNAVAILABLE')
+        self.assertEqual(stored['error_code'], 'REMOTE_HOST_HELD')
+        self.assert_no_provider_result(stored)
+
+    def test_unconfirmed_cleanup_is_stored_as_an_unknown_outcome(self):
+        self.write_setting(_remote_setting())
+        dir_t = _RemoveUnconfirmedDirTransport()
+        route = self.route(dir_t, _ProcessTransport())
+        exc = self.refused(route)
+        self.assertEqual(exc.code, 'REMOTE_REMOVAL_UNCONFIRMED')
+        self.assertEqual(dir_t.ops, ['prepare', 'collect', 'remove'])
+        self.assertIs(exc.facts['provider_called'], True)
+        stored = self.record_refusal(exc, route)
+        self.assertEqual(stored['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(stored['error_code'], 'REMOTE_REMOVAL_UNCONFIRMED')
+        self.assert_no_provider_result(stored)
+
+    def test_uncertain_remote_run_is_stored_as_an_unknown_outcome(self):
+        self.write_setting(_remote_setting())
+        route = self.route(_no_transport, _no_transport)
+        with mock.patch.object(self.rdr, 'run_remote_developer',
+                               side_effect=RuntimeError('lost')):
+            exc = self.refused(route)
+        self.assertEqual(exc.code, 'REMOTE_RUN_RESULT_UNKNOWN')
+        stored = self.record_refusal(exc, route)
+        self.assertEqual(stored['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(stored['error_code'], 'REMOTE_RUN_RESULT_UNKNOWN')
+        self.assert_no_provider_result(stored)
+
+    def test_local_route_refusal_keeps_the_blocked_state(self):
+        def local_runner(argv, cwd, env, timeout):
+            return 0, b'not stream json\n', b''
+
+        route = self.route(_no_transport, _no_transport)
+        exc = self.refused(route, runner=local_runner)
+        self.assertTrue(exc.code.startswith('CLAUDE_'))
+        self.assertIsNone(claude_module.remote_refusal_outcome(exc))
+        stored = self.record_refusal(exc, route)
+        self.assertEqual(stored['state'], 'BLOCKED')
+        self.assertEqual(stored['error_code'], exc.code)
+
+    def test_owner_gate_denial_keeps_the_blocked_state(self):
+        self.write_setting(_remote_setting())
+
+        def ssh_unreachable(argv, script, timeout):
+            raise OSError('connect failed')
+
+        route = self.route(ssh_unreachable, _no_transport)
+        exc = self.refused(route)
+        store = _RecordingStore()
+        developer = {'provider_profile': 'claude', 'state': 'DEVELOPER_DISPATCHING',
+                     'execution': None, 'usage': None}
+        task_submission_cli._claude_route_refusal_record(
+            developer, exc, 'CLAUDE_DISPATCH_DENIED', model=MODEL_ID, result=None,
+            owner_gate_denied=True)
+        task_submission_cli._persist_claude_route_refusal(
+            store, 'task-r4', developer, exc, 'CLAUDE_DISPATCH_DENIED', route=route,
+            result=None, owner_gate_denied=True)
+        self.assertEqual(store.updates[0][1]['developer']['state'], 'BLOCKED')
+
+    def test_outcome_needs_a_remote_code_and_the_remote_fact(self):
+        unavailable = claude_module.REMOTE_OUTCOME_UNAVAILABLE
+        cases = (
+            (RouteError('REMOTE_HOST_BUSY', facts={'remote_outcome': unavailable}), unavailable),
+            (RouteError('CLAUDE_OUTPUT_INVALID', facts={'remote_outcome': unavailable}), None),
+            (RouteError('REMOTE_HOST_BUSY'), None),
+            (RouteError('REMOTE_HOST_BUSY', facts={'remote_outcome': 'BLOCKED'}), None),
+            (ValueError('REMOTE_HOST_BUSY'), None),
+        )
+        for exc, expected in cases:
+            with self.subTest(exc=repr(exc)):
+                self.assertEqual(claude_module.remote_refusal_outcome(exc), expected)
+
+    def test_outcome_classification_of_the_merged_run_codes(self):
+        unavailable = claude_module.REMOTE_OUTCOME_UNAVAILABLE
+        unknown = claude_module.REMOTE_OUTCOME_UNKNOWN
+        clean = {'provider_called': False, 'cleanup_confirmed': True, 'removal_confirmed': True}
+        cases = (
+            ('REMOTE_HOST_UNAVAILABLE', clean, unavailable),
+            ('REMOTE_HOST_BUSY', clean, unavailable),
+            ('REMOTE_HOST_HELD', dict(clean, cleanup_confirmed=False), unavailable),
+            ('REMOTE_HOST_ENTRY_INVALID', clean, unavailable),
+            ('REMOTE_PROCESS_CLEANUP_UNCONFIRMED', dict(clean, cleanup_confirmed=False), unknown),
+            ('REMOTE_REMOVAL_UNCONFIRMED', dict(clean, removal_confirmed=False), unknown),
+            ('REMOTE_RUN_RESULT_UNKNOWN', clean, unknown),
+            ('REMOTE_RUN_TIMEOUT', dict(clean, provider_called=True), unknown),
+        )
+        for code, flags, expected in cases:
+            with self.subTest(code=code):
+                self.assertEqual(claude_module._remote_outcome(code, **flags), expected)
+
+
 class StreamMappingTests(unittest.TestCase):
     def test_only_read_tool_paths_are_mapped(self):
         remote = '/tmp/llmtool-run-dir.' + '0' * 32 + '/files'
@@ -692,11 +873,12 @@ class DoctorLineTests(unittest.TestCase):
             self.assertNotIn('claude_route=', text)
         self.assertEqual(len(self.calls), 1)
 
-    @unittest.skipIf(os.name != 'posix' or os.geteuid() == 0, 'needs a non-root POSIX user')
-    def test_check_script_reads_the_cli_report_locally(self):
-        # A POSIX shell stand-in: the check script starts the CLI with only its
-        # fixed environment names, which a Python interpreter may not run under.
-        fake_cli = self.base / 'fake-claude'
+    def check_line_with_local_cli(self, logged_in, auth_exit):
+        """The doctor line from the real check script, run locally against a
+        POSIX shell stand-in whose ``auth status`` prints ``logged_in`` and exits
+        with ``auth_exit``. The check script starts the CLI with only its fixed
+        environment names, which a Python interpreter may not run under."""
+        fake_cli = self.base / ('fake-claude-%s-%d' % (str(logged_in).lower(), auth_exit))
         fake_cli.write_text(
             '#!/bin/sh\n'
             'if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then\n'
@@ -704,15 +886,16 @@ class DoctorLineTests(unittest.TestCase):
             '    exit 0\n'
             'fi\n'
             'if [ "$#" -eq 2 ] && [ "$1" = "auth" ] && [ "$2" = "status" ]; then\n'
-            "    echo '{\"loggedIn\": false}'\n"
-            '    exit 1\n'
+            "    echo '{\"loggedIn\": %s}'\n"
+            '    exit %d\n'
             'fi\n'
-            'exit 2\n', encoding='utf-8')
+            'exit 2\n' % (str(logged_in).lower(), auth_exit), encoding='utf-8')
         os.chmod(fake_cli, 0o755)
         config_dir = self.base / 'claude-config'
-        config_dir.mkdir()
+        config_dir.mkdir(exist_ok=True)
         self.write_setting(_remote_setting())
         marker = "base64.b64decode('"
+        self.calls.clear()
 
         def local_python(argv, script, timeout):
             # The setting names host paths; the payload is checked, then pointed
@@ -731,8 +914,23 @@ class DoctorLineTests(unittest.TestCase):
                                   timeout=timeout, check=False)
 
         line = doctor.remote_claude_line(transport=local_python)
-        self.assertEqual(line, 'claude_route=aws-ec2 remote_cli=present version=2.3.4 signed_in=no')
         self.assertEqual(len(self.calls), 1)
+        return line
+
+    @unittest.skipIf(os.name != 'posix' or os.geteuid() == 0, 'needs a non-root POSIX user')
+    def test_check_script_counts_a_sign_in_report_only_from_a_successful_exit(self):
+        prefix = 'claude_route=aws-ec2 remote_cli=present version=2.3.4 signed_in='
+        cases = (
+            (True, 0, 'yes'),
+            (False, 0, 'no'),
+            # A non-zero exit gives unknown, even when the output claims a sign-in.
+            (True, 1, 'unknown'),
+            (False, 1, 'unknown'),
+        )
+        for logged_in, auth_exit, expected in cases:
+            with self.subTest(logged_in=logged_in, auth_exit=auth_exit):
+                self.assertEqual(self.check_line_with_local_cli(logged_in, auth_exit),
+                                 prefix + expected)
 
 
 _PACKAGE_DIR = Path(__file__).resolve().parents[1] / 'llmtool'

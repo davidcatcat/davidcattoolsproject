@@ -290,6 +290,44 @@ REMOTE_HOST_UNAVAILABLE = 'REMOTE_HOST_UNAVAILABLE'
 REMOTE_RUN_RESULT_UNKNOWN = 'REMOTE_RUN_RESULT_UNKNOWN'
 REMOTE_RUN_FAILED = 'REMOTE_RUN_FAILED'
 _FIXED_CODE = re.compile(r'[A-Z0-9_]{1,64}\Z')
+# #3718 security v91: the developer outcome a remote refusal means.
+REMOTE_OUTCOME_UNAVAILABLE = 'DEVELOPER_UNAVAILABLE'
+REMOTE_OUTCOME_UNKNOWN = 'DEVELOPER_OUTCOME_UNKNOWN'
+REMOTE_OUTCOME_FACT = 'remote_outcome'
+# The host could not take this run: nothing was launched for it.
+_REMOTE_UNAVAILABLE_CODES = frozenset((REMOTE_HOST_UNAVAILABLE, 'REMOTE_HOST_BUSY',
+                                       'REMOTE_HOST_HELD'))
+# The merged remote run could not confirm the launch, the run's result or its cleanup.
+_REMOTE_UNKNOWN_CODES = frozenset((REMOTE_RUN_RESULT_UNKNOWN,
+                                   'REMOTE_PROCESS_CLEANUP_UNCONFIRMED',
+                                   'REMOTE_REMOVAL_UNCONFIRMED'))
+
+
+def _remote_outcome(code, *, provider_called, cleanup_confirmed, removal_confirmed):
+    """#3718: UNAVAILABLE when the host never ran the CLI and everything is confirmed
+    clean, else UNKNOWN (launch, result or cleanup uncertain)."""
+    if code in _REMOTE_UNAVAILABLE_CODES:
+        return REMOTE_OUTCOME_UNAVAILABLE
+    if (code in _REMOTE_UNKNOWN_CODES or provider_called is not False or
+            cleanup_confirmed is not True or removal_confirmed is not True):
+        return REMOTE_OUTCOME_UNKNOWN
+    return REMOTE_OUTCOME_UNAVAILABLE
+
+
+def remote_refusal_outcome(exc):
+    """#3718: the developer state a remote Claude route refusal means, else None.
+
+    Only a RouteError the remote runner raised carries the fact, under a
+    REMOTE_ code; a local refusal, or anything else, gives None and keeps the
+    caller's current state. The caller has already caught the RouteError, so
+    only its code and facts are read here.
+    """
+    code = getattr(exc, 'code', None)
+    facts = getattr(exc, 'observed_facts', None)
+    if type(code) is not str or not code.startswith('REMOTE_') or not isinstance(facts, dict):
+        return None
+    value = facts.get(REMOTE_OUTCOME_FACT)
+    return value if value in (REMOTE_OUTCOME_UNAVAILABLE, REMOTE_OUTCOME_UNKNOWN) else None
 
 
 def _remote_route_code(code):
@@ -494,7 +532,9 @@ class ClaudeRoute(DeveloperRoute):
         to the existing collector, and run_route's second snapshot and
         write-scope check then judge the applied files. Every remote refusal
         ends with a RouteError under its own REMOTE_ code and carries no
-        provider result. None (the Mac) keeps the local runner.
+        provider result; its ``remote_outcome`` fact names the developer
+        outcome it means (see ``remote_refusal_outcome``). None (the Mac)
+        keeps the local runner.
         """
         setting = self._remote_setting
         if setting is None:
@@ -526,11 +566,13 @@ class ClaudeRoute(DeveloperRoute):
             except Exception:
                 raise RouteError(REMOTE_RUN_RESULT_UNKNOWN,
                                  facts={'provider_called': state['called'],
-                                        'result_known': False}) from None
+                                        'result_known': False,
+                                        REMOTE_OUTCOME_FACT: REMOTE_OUTCOME_UNKNOWN}) from None
             if type(outcome) is not dict:
                 raise RouteError(REMOTE_RUN_RESULT_UNKNOWN,
                                  facts={'provider_called': state['called'],
-                                        'result_known': False})
+                                        'result_known': False,
+                                        REMOTE_OUTCOME_FACT: REMOTE_OUTCOME_UNKNOWN})
             cleanup_confirmed = outcome.get('process_cleanup_confirmed', True) is True
             runner.last_cleanup_status = 'CONFIRMED' if cleanup_confirmed else 'UNKNOWN'
             if outcome.get('ok') is True:
@@ -538,16 +580,22 @@ class ClaudeRoute(DeveloperRoute):
                 if type(result) is not tuple or len(result) != 3:
                     raise RouteError(REMOTE_RUN_RESULT_UNKNOWN,
                                      facts={'provider_called': state['called'],
-                                            'result_known': False})
+                                            'result_known': False,
+                                            REMOTE_OUTCOME_FACT: REMOTE_OUTCOME_UNKNOWN})
                 return result
             raw_code = outcome.get('code')
             if not state['called'] and probe.first == 'UNAVAILABLE':
                 code = REMOTE_HOST_UNAVAILABLE
             else:
                 code = _remote_route_code(raw_code)
+            removal_confirmed = outcome.get('removal_confirmed') is True
             facts = {'provider_called': state['called'],
-                     'removal_confirmed': outcome.get('removal_confirmed') is True,
-                     'process_cleanup_confirmed': cleanup_confirmed}
+                     'removal_confirmed': removal_confirmed,
+                     'process_cleanup_confirmed': cleanup_confirmed,
+                     REMOTE_OUTCOME_FACT: _remote_outcome(
+                         code, provider_called=state['called'],
+                         cleanup_confirmed=cleanup_confirmed,
+                         removal_confirmed=removal_confirmed)}
             if type(raw_code) is str and _FIXED_CODE.match(raw_code) is not None:
                 facts['remote_code'] = raw_code
             underlying = outcome.get('underlying_code')

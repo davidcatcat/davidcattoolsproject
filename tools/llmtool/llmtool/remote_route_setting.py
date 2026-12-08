@@ -24,7 +24,9 @@ or to the host: the PM chooses by editing the setting.
 
 ``check_remote_cli`` is the doctor's one bounded, read-only call: it reports
 whether the CLI is present on the host, its version, and whether the CLI
-itself reports being signed in. Any failure gives a fixed code; host output is
+itself reports being signed in. A sign-in report counts only when the CLI's
+status call exited successfully; a non-zero exit gives unknown, whatever its
+output claims. Any failure gives a fixed code; host output is
 never returned.
 
 This module uses only public names of other llmtool modules. The host entry
@@ -109,7 +111,8 @@ def main():
             version = match.group(1)
     signed_in = None
     answer = _run(executable, ['auth', 'status'], env, 20)
-    if answer is not None:
+    # A sign-in report counts only from a successful exit; otherwise unknown.
+    if answer is not None and answer[0] == 0:
         try:
             data = json.loads(answer[1].decode('utf-8'))
         except (UnicodeError, ValueError):
