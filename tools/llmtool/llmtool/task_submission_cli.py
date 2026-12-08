@@ -5400,6 +5400,145 @@ def _revision_sources(root, source_sha):
     return read
 
 
+def _has_invalid_text_char(text):
+    return any((ord(char) < 32 and char not in '\t\n\r') or
+               127 <= ord(char) <= 159 or unicodedata.category(char) == 'Cf'
+               for char in text)
+
+
+def _strip_cr(line):
+    return line[:-1] if line.endswith('\r') else line
+
+
+def _invalid_hunk_text(lines, index, *, new_file, deleted_file):
+    hunk_raw = lines[index]
+    hunk = _HUNK_HEADER.fullmatch(_strip_cr(hunk_raw))
+    if _has_invalid_text_char(hunk_raw) or hunk is None:
+        return index, None
+    old_remaining = int(hunk.group(2) or '1')
+    new_remaining = int(hunk.group(4) or '1')
+    if (new_file and old_remaining != 0) or (deleted_file and new_remaining != 0):
+        return index, None
+    index += 1
+    old_seen = new_seen = 0
+    while index < len(lines) and (old_seen < old_remaining or new_seen < new_remaining):
+        body_raw = lines[index]
+        body_line = _strip_cr(body_raw)
+        if body_line.startswith('\\ No newline at end of file'):
+            if _has_invalid_text_char(body_raw):
+                return index, True
+            index += 1
+            continue
+        if body_line.startswith(' '):
+            old_seen += 1
+            new_seen += 1
+        elif body_line.startswith('-') and not new_file:
+            old_seen += 1
+        elif body_line.startswith('+') and not deleted_file:
+            if _has_invalid_text_char(body_raw):
+                return index, True
+            new_seen += 1
+        else:
+            return index, None
+        if old_seen > old_remaining or new_seen > new_remaining:
+            return index, None
+        index += 1
+    if old_seen != old_remaining or new_seen != new_remaining:
+        return index, None
+    while index < len(lines) and _strip_cr(lines[index]).startswith('\\ No newline at end of file'):
+        if _has_invalid_text_char(lines[index]):
+            return index, True
+        index += 1
+    return index, False
+
+
+def _invalid_developer_text(value):
+    """Return True when any screened line of ``value`` has a control or Cf char.
+
+    Context (' ') and removed ('-') lines inside a valid unified-diff hunk
+    are left unscreened for these characters so repository files containing
+    existing format characters (e.g. U+200B) can still be edited nearby.
+    Every other line—file headers, path lines, hunk headers, added lines,
+    no-newline markers, and any line outside a hunk—is screened.
+    """
+    lines = value.split('\n')
+    if value.endswith('\n'):
+        lines.pop()
+    index = 0
+    while index < len(lines):
+        raw_line = lines[index]
+        match = _DIFF_HEADER.fullmatch(_strip_cr(raw_line))
+        if match is None:
+            break
+        left, right = match.groups()
+        if (_has_invalid_text_char(raw_line) or
+                left.startswith('"') or right.startswith('"') or left != right or
+                left == 'dev/null' or right == 'dev/null' or
+                not left or left.startswith('/') or '\\' in left or
+                any(part in ('', '.', '..') for part in left.split('/'))):
+            break
+        path = left
+        index += 1
+
+        new_file = deleted_file = False
+        if index < len(lines):
+            mode_raw = lines[index]
+            mode_line = _strip_cr(mode_raw)
+            if mode_line.startswith('new file mode '):
+                if _has_invalid_text_char(mode_raw) or mode_line != 'new file mode 100644':
+                    break
+                new_file = True
+                index += 1
+            elif mode_line.startswith('deleted file mode '):
+                if _has_invalid_text_char(mode_raw) or mode_line != 'deleted file mode 100644':
+                    break
+                deleted_file = True
+                index += 1
+            elif mode_line.startswith(_MODE_METADATA):
+                break
+
+        index_count = 0
+        while index < len(lines) and _strip_cr(lines[index]).startswith(_INDEX_METADATA):
+            if _has_invalid_text_char(lines[index]):
+                return True
+            index_count += 1
+            index += 1
+
+        if ((new_file or deleted_file) and
+                (index == len(lines) or _strip_cr(lines[index]).startswith('diff --git ')) and
+                index_count == 1):
+            if re.fullmatch(r'index [0-9a-f]+\.\.[0-9a-f]+(?: 100644)?',
+                            _strip_cr(lines[index - 1])):
+                continue
+            break
+
+        if index + 2 >= len(lines):
+            break
+        old_raw, new_raw = lines[index], lines[index + 1]
+        expected_old = '--- /dev/null' if new_file else '--- a/' + path
+        if _has_invalid_text_char(old_raw) or _strip_cr(old_raw) != expected_old:
+            break
+        if not new_file and _strip_cr(new_raw) == '+++ /dev/null':
+            deleted_file = True
+        expected_new = '+++ /dev/null' if deleted_file else '+++ b/' + path
+        if _has_invalid_text_char(new_raw) or _strip_cr(new_raw) != expected_new:
+            break
+        index += 2
+
+        aborted = False
+        while index < len(lines) and not _strip_cr(lines[index]).startswith('diff --git '):
+            index, invalid = _invalid_hunk_text(
+                lines, index, new_file=new_file, deleted_file=deleted_file)
+            if invalid is True:
+                return True
+            if invalid is None:
+                aborted = True
+                break
+        if aborted:
+            break
+    return any(_has_invalid_text_char(item) for item in lines[index:])
+
+
 def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=True,
                                        sources=None):
     """Apply the unchanged envelope, strict diff, and write-scope checks.
@@ -5415,9 +5554,7 @@ def _strict_developer_output_rejection(value, write_paths, *, allow_new_files=Tr
         return 'DEVELOPER_OUTPUT_INVALID_TEXT'
     if len(raw) > RESPONSE_LIMIT:
         return 'DEVELOPER_OUTPUT_TOO_LARGE'
-    if any((ord(char) < 32 and char not in '\t\n\r') or
-           127 <= ord(char) <= 159 or unicodedata.category(char) == 'Cf'
-           for char in value):
+    if _invalid_developer_text(value):
         return 'DEVELOPER_OUTPUT_INVALID_TEXT'
     if developer_diff_sensitive(value, _added_diff_content(value), _patch_paths, sources):
         return 'DEVELOPER_OUTPUT_SENSITIVE'
