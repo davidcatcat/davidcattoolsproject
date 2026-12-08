@@ -3222,6 +3222,60 @@ def _post_caller_verdict(store, args, result):
         os.close(fd)
 
 
+def _repair_root_task_refusal(store, task_id):
+    """Refuse a repair Task ID before review-dispatch, advance or drive (#3843).
+
+    Uses the same rule as ``review_repair.repair_review``: a Task that appears
+    as ``repair_task_id`` in another record's ``review_repair_claims`` is
+    refused with ``REPAIR_ROOT_TASK_REQUIRED`` naming the ROOT Task ID.
+    Any read failure while scanning to decide the question fails closed with
+    ``REPAIR_COUNT_UNAVAILABLE``.
+    """
+    if not callable(getattr(store, 'task_ids', None)):
+        return None
+    try:
+        candidate_ids = list(store.task_ids())
+    except Exception:
+        return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+                'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
+    for other_id in candidate_ids:
+        if other_id == task_id:
+            continue
+        try:
+            other_record = store.get(other_id)
+        except Exception:
+            return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+                    'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
+        if type(other_record) is not dict:
+            return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+                    'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
+        if other_record.get('task_id') == task_id:
+            continue
+        other_claims = other_record.get('review_repair_claims')
+        if other_claims is None:
+            continue
+        if (type(other_claims) is not list or
+                any(type(item) is not dict for item in other_claims)):
+            return {'task_id': task_id, 'step': 'REFUSED', 'result': None,
+                    'next': 'REFUSED', 'codes': ['REPAIR_COUNT_UNAVAILABLE'], 'acked': []}
+        if any(item.get('repair_task_id') == task_id for item in other_claims):
+            root_id = other_record.get('task_id')
+            if type(root_id) is not str or not root_id:
+                root_id = other_id
+            return {
+                'task_id': task_id,
+                'root_task_id': root_id,
+                'step': 'REFUSED',
+                'result': None,
+                'next': 'REFUSED',
+                'codes': ['REPAIR_ROOT_TASK_REQUIRED'],
+                'acked': [],
+                'message': (f'REPAIR_ROOT_TASK_REQUIRED: Task {task_id} is a repair Task; '
+                            f'use ROOT Task {root_id}'),
+            }
+    return None
+
+
 def run_task_review_dispatch(args, *, store=None):
     """Thin CLI adapter for the one-shot Reviewer dispatcher.
 
@@ -3241,6 +3295,10 @@ def run_task_review_dispatch(args, *, store=None):
         pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
         _print(pm_caller.refusal(args.task_id, exc.code))
+        return 1
+    refusal = _repair_root_task_refusal(store, args.task_id)
+    if refusal is not None:
+        _print(refusal)
         return 1
     from . import review_dispatch
     if not review_dispatch.cli_test_gate_allows(
@@ -3354,6 +3412,10 @@ def run_task_advance(args, *, store=None, **adapters):
     pending = _pending_split_refusal(store, args.task_id)
     if pending is not None:
         _print(pending)
+        return 1
+    refusal = _repair_root_task_refusal(store, args.task_id)
+    if refusal is not None:
+        _print(refusal)
         return 1
     if owner_acceptance is not None:
         adapters = dict(adapters, owner_acceptance=owner_acceptance)
@@ -3490,6 +3552,9 @@ def run_task_drive(args, *, store=None, sleep=None, advance_call=None,
                                             getattr(args, 'pm_session', None))
     except pm_caller.PMCallerRefused as exc:
         return emit(1, pm_caller.refusal(args.task_id, exc.code))
+    refusal = _repair_root_task_refusal(store, args.task_id)
+    if refusal is not None:
+        return emit(1, refusal)
     read_tree = source_freshness.code_tree if code_tree_read is None else code_tree_read
     tree_reads = []
 
