@@ -98,10 +98,32 @@ class RepairSkipsStaleSecurityTests(unittest.TestCase):
         record = self.store.create(_make_task_record(profile='agy'))
         digest = record['task_binding']['contract_digest']
         built_claims = claims(digest)
-        record = self.store.compare_and_update(
-            TASK, expected={'record_sha256': record['record_sha256']},
-            review_dispatch_claim=built_claims,
-            completion_events=events)
+        written_claims = []
+        for claim in built_claims:
+            claimed = dict(claim, state='CLAIMED', native_session_id=None)
+            claimed.pop('review_result', None)
+            written_claims.append(claimed)
+            record = self.store.compare_and_update(
+                TASK, expected={'record_sha256': record['record_sha256']},
+                review_dispatch_claim=list(written_claims))
+            if claim['state'] != 'CLAIMED':
+                written_claims[-1] = claim
+                record = self.store.compare_and_update(
+                    TASK, expected={'record_sha256': record['record_sha256']},
+                    review_dispatch_claim=list(written_claims))
+        for event in events:
+            self.store.record_completion_event(
+                TASK,
+                event_id=event['event_id'],
+                run_id=event['run_id'],
+                session_id=event['session_id'],
+                source=event['source'],
+                source_sha=event['source_sha'],
+                sequence=event['sequence'],
+                payload_sha256='0' * 64,
+                review_kind=event.get('review_kind'),
+            )
+        record = self.store.get(TASK)
         return record, digest
 
     def _run_repair(self, digest, *, current_head=CURR_HEAD, formal_head=CURR_HEAD):
