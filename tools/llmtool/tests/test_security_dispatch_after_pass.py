@@ -255,6 +255,62 @@ class SecurityDispatchAfterPassTests(unittest.TestCase):
         self.assertEqual(runner_calls, [])
         self.assertEqual(self.store.get(TASK)['review_dispatch_claim'], before_claims)
 
+    def test_same_version_security_dispatch_after_pass_is_refused_without_writes(self):
+        first = self._dispatch_security(version=91, verdict='PASS')
+        self.assertEqual(first['state'], 'COMPLETED')
+        before_claims = self.store.get(TASK)['review_dispatch_claim']
+
+        d6_calls = []
+        bind_calls = []
+        runner_calls = []
+        with patch.object(self.store, 'compare_and_update', wraps=self.store.compare_and_update) as write_spy, \
+                patch.object(review_dispatch, '_ensure_verdict_posted') as post_spy:
+            with self.assertRaises(LLMToolError) as err:
+                self._dispatch_security(
+                    version=91,
+                    verdict='PASS',
+                    create_d6=lambda **kw: d6_calls.append(kw),
+                    bind_session=lambda **kw: bind_calls.append(kw),
+                    codex_runner=lambda **kw: runner_calls.append(kw),
+                )
+        self.assertEqual(err.exception.review_dispatch_code, 'SECURITY_REVIEW_ALREADY_PASSED')
+        message = str(err.exception).lower()
+        self.assertIn('formal review', message)
+        self.assertIn('already passed', message)
+        write_spy.assert_not_called()
+        post_spy.assert_not_called()
+        self.assertEqual(d6_calls, [])
+        self.assertEqual(bind_calls, [])
+        self.assertEqual(runner_calls, [])
+        self.assertEqual(self.store.get(TASK)['review_dispatch_claim'], before_claims)
+
+    def test_unsettled_claimed_security_claim_keeps_unknown_transition(self):
+        claimed = {
+            'executor_task': EXECUTOR,
+            'pr': PR,
+            'head_sha': HEAD,
+            'version': 91,
+            'state': 'CLAIMED',
+            'reviewer_task': 'reviewer-claimed-91',
+            'native_session_id': None,
+            'account_mode': 'ROLES',
+            'claimed_at': STAMP,
+            'updated_at': STAMP,
+            'rules_sha256': 'e' * 64,
+            'review_kind': 'security',
+        }
+        stored = self.store.get(TASK)
+        self.store.compare_and_update(
+            TASK,
+            expected={'record_sha256': stored['record_sha256']},
+            review_dispatch_claim=[claimed],
+        )
+
+        result = self._dispatch_security(version=91, verdict='PASS')
+        self.assertEqual(result['state'], 'UNKNOWN')
+        self.assertEqual(result['unknown_reason'], 'CAUSE_NOT_ESTABLISHED')
+        self.assertEqual(self.store.get(TASK)['review_dispatch_claim'][0]['state'], 'UNKNOWN')
+
     def test_security_dispatch_after_fix_or_fail_at_same_head_is_admitted(self):
         for idx, verdict in enumerate(('FIX', 'FAIL')):
             with self.subTest(verdict=verdict):

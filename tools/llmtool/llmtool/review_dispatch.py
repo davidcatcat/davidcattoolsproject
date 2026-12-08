@@ -3032,6 +3032,15 @@ def _head_has_security_pass(task, claims, pr_number, head):
     return outcome_word == review_classify.WORD_PASS
 
 
+def _refuse_if_security_already_passed(task, claims, pr_number, head):
+    """Refuse a security review request when this head already has a completed PASS."""
+    if _head_has_security_pass(task, claims, pr_number, head):
+        _refuse(
+            'SECURITY_REVIEW_ALREADY_PASSED',
+            'Security review for this head already passed; the next step is the formal review.',
+        )
+
+
 def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
                     create_d6=None, dispatch_session=None, bind_session=None,
                     prompt_renderer=None, codex_runner=None, agy_runner=None,
@@ -3086,6 +3095,8 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
         from . import review_result
         if prior.get('executor_task') != executor_task or review_result.review_kind(prior) != kind:
             _refuse('REVIEW_DISPATCH_CLAIM_MISMATCH')
+        if kind == review_classify.KIND_SECURITY:
+            _refuse_if_security_already_passed(task, claims, pr_number, head)
         if prior.get('state') == 'COMPLETED':
             result = prior.get('review_result')
             output = _review_return(prior)
@@ -3147,11 +3158,7 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             _refuse('SECURITY_REVIEW_NOT_REQUIRED')
         if required is not True:
             _refuse('SECURITY_REVIEW_REQUIRED_UNKNOWN')
-        if _head_has_security_pass(task, claims, pr_number, head):
-            _refuse(
-                'SECURITY_REVIEW_ALREADY_PASSED',
-                'Security review for this head already passed; the next step is the formal review.',
-            )
+        _refuse_if_security_already_passed(task, claims, pr_number, head)
     else:
         from . import review_result
         required = review_result.security_required(
