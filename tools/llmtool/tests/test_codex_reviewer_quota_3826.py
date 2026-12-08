@@ -155,10 +155,12 @@ class CodexReviewerQuotaTests(unittest.TestCase):
         tempdir.start()
         self.addCleanup(tempdir.stop)
         _install_worker_policy(self)
-        # The Owner policy allows every Reviewer here, so only the quota layer
-        # decides; the shipped policy.json order and route map are fixed too.
+        # The shipped policy.json order and route map are fixed. The Owner
+        # policy stub that allows every Reviewer is applied only around
+        # dispatch and selection (``_policy_allows_reviewers``), never while
+        # ``_make_store`` creates the Task: TaskStore.create audits the real
+        # policy decision, which the stub cannot stand in for.
         for target, attribute, value in (
-                (worker_dispatch, 'evaluate', _ALLOWED),
                 (review_dispatch.repair_policy, 'formal_reviewer_order',
                  ['codex-reviewer', 'claude-reviewer']),
                 (review_dispatch.repair_policy, 'formal_reviewer_by_author_route', {})):
@@ -166,6 +168,16 @@ class CodexReviewerQuotaTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.executor = SimpleNamespace(root='/repo/executor', common_dir='/repo/.git')
+
+    @staticmethod
+    def _policy_allows_reviewers():
+        """The Owner policy allows every Reviewer, so only the quota layer decides."""
+        return patch.object(worker_dispatch, 'evaluate', return_value=_ALLOWED)
+
+    def _select(self, task, store, kind):
+        """The real implicit Reviewer choice for ``task`` against ``store``."""
+        with self._policy_allows_reviewers():
+            return review_dispatch._select_reviewer(task, store=store, kind=kind)
 
     def _role_for(self, reviewer_key):
         return {
@@ -209,6 +221,7 @@ class CodexReviewerQuotaTests(unittest.TestCase):
 
         result = error = None
         with patch.object(review_dispatch, '_preflight', side_effect=self._preflight_for(author)), \
+                self._policy_allows_reviewers(), \
                 patch('llmtool.review_result.security_required',
                       return_value=(kind == 'security')), \
                 patch.object(review_dispatch, '_resolve_github_login',
@@ -277,9 +290,7 @@ class CodexReviewerQuotaTests(unittest.TestCase):
         self.assertFalse(worker_availability.fresh_quota_fail(store, 'claude-reviewer'))
 
         task = _author(store.get(TASK), 'non_claude')
-        self.assertEqual(
-            review_dispatch._select_reviewer(task, store=store, kind='formal'),
-            'claude-reviewer')
+        self.assertEqual(self._select(task, store, 'formal'), 'claude-reviewer')
 
         result, error, created, launched = self._dispatch(
             store, version=2, kind='formal', dispatch_session=lambda **_: SESSION)
@@ -296,7 +307,7 @@ class CodexReviewerQuotaTests(unittest.TestCase):
 
         task = _author(store.get(TASK), 'claude')
         with self.assertRaises(LLMToolError) as raised:
-            review_dispatch._select_reviewer(task, store=store, kind='formal')
+            self._select(task, store, 'formal')
         self.assertEqual(raised.exception.review_dispatch_code,
                          worker_availability.REFUSAL_CODE)
 
@@ -315,7 +326,7 @@ class CodexReviewerQuotaTests(unittest.TestCase):
 
         task = _author(store.get(TASK), 'non_claude')
         with self.assertRaises(LLMToolError) as raised:
-            review_dispatch._select_reviewer(task, store=store, kind='security')
+            self._select(task, store, 'security')
         self.assertEqual(raised.exception.review_dispatch_code,
                          worker_availability.REFUSAL_CODE)
 
