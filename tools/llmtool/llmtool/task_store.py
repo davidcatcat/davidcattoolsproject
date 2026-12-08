@@ -58,44 +58,17 @@ def _added_diff_content(value):
     return '\n'.join(added)
 
 
-_ARTIFACT_DIFF_HEADER = re.compile(r'diff --git a/([^\r\n]+) b/([^\r\n]+)')
-
-
-def _artifact_diff_paths(value):
-    """Return the path map the diff screen needs, or raise on a bad shape.
-
-    The artifact screen needs each added line's file type and whether the file
-    is new, so the pre-image rule matches the Developer route. A malformed
-    header makes the screen fail closed.
-    """
-    if type(value) is not str:
-        raise ValueError
-    paths, path = {}, None
-    for line in value.splitlines():
-        if line.startswith('diff --git '):
-            match = _ARTIFACT_DIFF_HEADER.fullmatch(line)
-            if match is None or match[1] != match[2]:
-                raise ValueError
-            path = match[1]
-            if (not path or path.startswith('/') or '\\' in path or
-                    any(part in ('', '.', '..') for part in path.split('/'))):
-                raise ValueError
-            paths[path] = 'modified'
-        elif path is not None and (line.startswith('new file mode ') or
-                                   line == '--- /dev/null'):
-            paths[path] = 'new'
-        elif path is not None and (line.startswith('deleted file mode ') or
-                                   line == '+++ /dev/null'):
-            paths[path] = 'deleted'
-    if not paths:
-        raise ValueError
-    return paths
-
-
 def _artifact_diff_sensitive(value):
-    """True when a stored Developer artifact is sensitive under the diff screen."""
+    """True when a stored Developer artifact is sensitive under the diff screen.
+
+    The artifact is judged with the Developer route's own strict diff parser,
+    so both screens classify every file operation, including a new file, the
+    same way. The parser is imported here rather than at module load because
+    the route package imports this store.
+    """
+    from .task_submission_cli import _patch_paths
     added = _added_diff_content(value)
-    return developer_diff_sensitive(value, added, _artifact_diff_paths,
+    return developer_diff_sensitive(value, added, _patch_paths,
                                     screen=_emitted_sensitive)
 
 

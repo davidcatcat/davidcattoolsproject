@@ -75,6 +75,19 @@ _SOURCE = (
 )
 
 
+def _full_context_diff(path, line):
+    """A modified-file diff whose hunk carries every earlier unchanged line."""
+    context = ''.join(' ' + item + '\n' for item in _SOURCE.splitlines())
+    return (
+        f'diff --git a/{path} b/{path}\n'
+        f'--- a/{path}\n'
+        f'+++ b/{path}\n'
+        '@@ -1,8 +1,9 @@\n'
+        + context +
+        f'+{line}\n'
+    )
+
+
 def _developer(artifact, path):
     return {
         'assignment_id': new_id(), 'selection_source': 'PM',
@@ -150,17 +163,29 @@ class PythonValueReleaseTests(unittest.TestCase):
         self.assertFalse(_route_refuses(artifact, 'src.py'))
 
     def test_later_python_assignment_without_pre_image_is_refused(self):
-        # F1: the hunk starts below line 1, so no pre-image supplies the lines
-        # above it. An earlier string cannot be ruled out, so the store and the
-        # route both keep the refusal and therefore agree.
+        # F1: the hunk starts below line 1, so the artifact carries no lines
+        # above it. Neither screen is given a pre-image, an earlier string
+        # cannot be ruled out, and both keep the refusal and agree.
         line = f'{KW} = load_value(other)'
         artifact = _later_diff('src.py', line)
         self.assertTrue(_emitted_sensitive(line))
         self.assertTrue(_store_refuses(artifact, 'src.py'))
         self.assertTrue(_route_refuses(artifact, 'src.py'))
-        # A matching pre-image that proves the block is code admits the line.
-        self.assertFalse(_strict_developer_output_rejection(
-            artifact, ['src.py'], sources=lambda path: _SOURCE))
+
+    def test_modified_python_with_earlier_context_lines_is_admitted(self):
+        # A modified .py file is releasable when the diff itself carries every
+        # earlier unchanged line, so no external pre-image is needed.
+        cases = (
+            ('call', f'{KW} = load_value(other)'),
+            ('name', f'{PW} = other'),
+            ('attribute', f'{SC} = config.value'),
+        )
+        for name, line in cases:
+            with self.subTest(value=name):
+                artifact = _full_context_diff('src.py', line)
+                self.assertTrue(_emitted_sensitive(line))
+                self.assertFalse(_store_refuses(artifact, 'src.py'))
+                self.assertFalse(_route_refuses(artifact, 'src.py'))
 
     def test_string_opened_above_the_first_hunk_is_refused(self):
         # F1: the string opens above the hunk, so the diff's parseable context
@@ -226,6 +251,23 @@ class StoreAndRouteAgreementTests(unittest.TestCase):
                 artifact = _diff(path, line)
                 self.assertEqual(_store_refuses(artifact, path),
                                  _route_refuses(artifact, path))
+
+    def test_unvalidated_new_file_shape_is_refused_by_both_screens(self):
+        # F2: only a fully validated new-file operation may release the line.
+        line = f'{KW} = load_value()'
+        for name, artifact in (
+                ('wrong mode',
+                 _new_file_diff('src.py', line).replace(
+                     'new file mode 100644', 'new file mode 100755')),
+                ('mode after headers',
+                 _diff('src.py', line).replace(
+                     '+++ b/src.py\n', '+++ b/src.py\nnew file mode 100644\n')),
+                ('no file headers',
+                 'diff --git a/src.py b/src.py\nnew file mode 100644\n'
+                 '@@ -0,0 +1 @@\n+' + line + '\n')):
+            with self.subTest(shape=name):
+                self.assertTrue(_store_refuses(artifact, 'src.py'))
+                self.assertTrue(_route_refuses(artifact, 'src.py'))
 
     def test_store_and_route_agree_after_omitted_lines(self):
         cases = (
