@@ -41,6 +41,11 @@ OUTSIDE_REPO_PLACEHOLDER = '[outside-repo]'
 MAX_OUTSIDE_READ_TARGETS = 64
 MAX_OUTSIDE_READ_TARGET_CHARS = 256
 _OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
+# #3840: a CLI error result whose structured api_error_status is one of these
+# is a login refusal (expired or invalid login). Only that integer field
+# decides; result text, stderr and any other provider text are never read.
+AUTH_REFUSAL_CODE = 'CLAUDE_AUTH_REFUSED'
+AUTH_API_ERROR_STATUSES = frozenset((401, 403))
 
 
 def cli_run_fields(obj):
@@ -470,7 +475,32 @@ class ClaudeRoute(DeveloperRoute):
             # fixed code is kept.
             if _is_quota_fallback(parsed):
                 raise RouteError('CLAUDE_QUOTA_EXHAUSTED')
+            if self.provider_auth_refused(parsed):
+                # #3840: only the fixed code is kept. The provider reply is
+                # dropped from what the delegate keeps (developer.reported),
+                # and the empty stderr excerpt stops run_route from attaching
+                # the stderr tail, so no reply text reaches the record.
+                self.parsed_cli_result = None
+                error = RouteError(AUTH_REFUSAL_CODE)
+                error.stderr_excerpt = ''
+                raise error
             raise RouteError('CLAUDE_STATUS_FAILED')
+
+    def provider_auth_refused(self, parsed):
+        """#3840: True only for a parsed CLI error result with api_error_status 401 or 403.
+
+        The same provenance rule as provider_quota_reported: the run's own
+        parsed result object with a canonical session, and an int status (bool
+        is not an int). The quota-fallback result, stderr and result text are
+        never evidence.
+        """
+        raw = parsed.get('raw')
+        return (type(raw) is dict and raw.get('type') == 'result' and
+                raw.get('is_error') is True and
+                _is_canonical_uuid(raw.get('session_id')) and
+                parsed.get('session_id') == raw['session_id'] and
+                type(raw.get('api_error_status')) is int and
+                raw['api_error_status'] in AUTH_API_ERROR_STATUSES)
 
     def provider_basis(self, parsed):
         """CLI_USAGE only for a parsed Claude CLI JSON result reporting token usage."""

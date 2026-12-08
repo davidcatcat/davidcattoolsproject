@@ -17,8 +17,12 @@ _BASES = {'claude': 'CLI_USAGE', 'opencode': 'STEP_USAGE', 'agy': 'AGY_STATUS',
           'gw-agent': 'GATEWAY_USAGE'}
 _CONDITIONS = frozenset((_m.QUOTA_EXHAUSTED, _m.RATE_LIMITED))
 # Exact codes each route stores; no prefix or suffix matching.
+# #3840: a Claude login refusal is a FAIL held until a recorded recovery
+# (record_owner_recovery), bounded by MAX_RESET_WINDOW, not FRESH_FOR.
+AUTH_HOLD_CODES = frozenset(('CLAUDE_AUTH_REFUSED',))
 _ROUTE_CODES = {
-    'claude': {'CLAUDE_QUOTA_EXHAUSTED': _m.QUOTA_EXHAUSTED},
+    'claude': {'CLAUDE_QUOTA_EXHAUSTED': _m.QUOTA_EXHAUSTED,
+               'CLAUDE_AUTH_REFUSED': _m.QUOTA_EXHAUSTED},
     'agy': {'AGY_QUOTA_EXHAUSTED': _m.QUOTA_EXHAUSTED},
     'gw-agent': {'DEVELOPER_GW_AGENT_QUOTA_EXHAUSTED': _m.QUOTA_EXHAUSTED,
                  'DEVELOPER_GW_AGENT_QUOTA_EXHAUSTED_HTTP_429': _m.QUOTA_EXHAUSTED},
@@ -92,8 +96,10 @@ def observe(store, record, *, now=None, reset_at=None):
     if result is not None:
         status = 'PASS' if result == _m.AVAILABLE else 'FAIL'
         reset = _m._reset_time(reset_at, observed) if status == 'FAIL' else None
-        fresh_until = reset if reset is not None else observed + _m.FRESH_FOR
         developer = record['developer']
+        if status == 'FAIL' and developer.get('error_code') in AUTH_HOLD_CODES:
+            reset = observed + _m.MAX_RESET_WINDOW
+        fresh_until = reset if reset is not None else observed + _m.FRESH_FOR
         digest = hashlib.sha256(json.dumps({
             'task_id': record.get('task_id'),
             'assignment_id': developer.get('assignment_id'),

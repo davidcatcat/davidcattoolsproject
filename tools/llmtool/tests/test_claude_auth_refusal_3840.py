@@ -1,0 +1,337 @@
+"""#3840: a Claude login refusal gets its own code and holds the worker.
+
+A Claude CLI error result whose structured api_error_status is 401 or 403 is
+recorded as CLAUDE_AUTH_REFUSED, not CLAUDE_STATUS_FAILED. Its quota-layer FAIL
+holds claude-developer until a recovery is recorded through the existing
+worker recovery command (record_owner_recovery), bounded by MAX_RESET_WINDOW,
+instead of the 30-minute FRESH_FOR of a quota stop. Any other or no status, and
+a quota stop, are recorded and gated as before. No provider reply text is kept.
+
+The record cases drive the real path of test_claude_failure_evidence: a fake
+CLI process output through the real run_route, ClaudeRoute and
+run_task_claude_delegate into a real TaskStore in a temporary directory. The
+gate cases use a real TaskStore in a temporary directory; only the Owner policy
+read and the GitHub comment read of the recovery are injected.
+
+Test data rule (Owner #763 A): no password-, API-key-, token- or other
+credential-shaped string. The provider text is a plain marker word. No screen
+function is touched and no production check is disabled.
+"""
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from llmtool import start_failure
+from llmtool import task_completion
+from llmtool import task_store
+from llmtool import task_submission_cli
+from llmtool import worker_availability as wa
+from llmtool import worker_dispatch
+from llmtool.developer_routes import RouteError
+from llmtool.developer_routes import claude as claude_module
+
+try:
+    import test_claude_failure_evidence as harness
+except ImportError:
+    from tests import test_claude_failure_evidence as harness
+
+AUTH = 'CLAUDE_AUTH_REFUSED'
+WORKER = 'claude-developer'
+PROSE = harness._PROSE
+TASK = '1' * 32
+SLUG = 'davidcatcat/davidcattoolsproject'
+RELAY_URL = ('https://github.com/davidcatcat/davidcattoolsproject/'
+             'issues/3840#issuecomment-6894474079')
+MARKER = '<!-- activity: type=pm_progress actor=PM target=Owner status=ANSWERED -->'
+ALLOWED = worker_dispatch.PolicyDecision(
+    WORKER, True, 'OWNER_POLICY_ALLOWED', hashlib.sha256(b'policy fixture').hexdigest())
+
+
+def setUpModule():
+    harness.setUpModule()
+
+
+def tearDownModule():
+    harness.tearDownModule()
+
+
+def _cli_error(status, **fields):
+    """A Claude CLI error result after one turn; status harness._DROP omits it."""
+    values = {'subtype': 'success', 'is_error': True, 'num_turns': 1,
+              'duration_ms': 3323, 'api_error_status': status}
+    values.update(fields)
+    return harness._cli(**values)
+
+
+def _now():
+    return datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=1)
+
+
+class RouteAuthDecisionTests(unittest.TestCase):
+    """ClaudeRoute decides the code from the structured status field only."""
+
+    def setUp(self):
+        self.route = claude_module.ClaudeRoute({'executable': 'claude'})
+
+    def refusal(self, stdout, stderr=b''):
+        parsed = self.route.parse_output(stdout, stderr, '')
+        self.assertFalse(self.route.quota_exhausted(parsed, stderr))
+        with self.assertRaises(RouteError) as raised:
+            self.route.validate_status(parsed)
+        return raised.exception
+
+    def test_401_and_403_give_the_auth_code(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                error = self.refusal(_cli_error(status), f'{PROSE} stderr'.encode())
+                self.assertEqual(error.code, AUTH)
+                self.assertEqual(error.code, claude_module.AUTH_REFUSAL_CODE)
+                self.assertEqual(error.code, start_failure.AUTH_REFUSAL_CODE)
+                # The empty excerpt keeps run_route from attaching the stderr tail.
+                self.assertEqual(error.stderr_excerpt, '')
+                self.assertNotIn(PROSE, str(error))
+                self.assertNotIn(PROSE, repr(vars(error)))
+
+    def test_the_kept_reply_is_dropped_for_an_auth_refusal(self):
+        self.route.parsed_cli_result = {'type': 'result', 'result': PROSE}
+        self.refusal(_cli_error(401))
+        self.assertIsNone(self.route.parsed_cli_result)
+
+    def test_any_other_or_no_status_stays_status_failed(self):
+        cases = {
+            'absent': _cli_error(harness._DROP),
+            'null': _cli_error(None),
+            '400': _cli_error(400),
+            '404': _cli_error(404),
+            '500': _cli_error(500),
+            '529': _cli_error(529),
+            'text 401': _cli_error('401'),
+            'float 401': _cli_error(401.0),
+            'bool': _cli_error(True),
+            'list': _cli_error([401]),
+            'not an error': _cli_error(401, subtype='error_during_execution',
+                                       is_error=False),
+        }
+        for name, stdout in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.refusal(stdout).code, 'CLAUDE_STATUS_FAILED')
+
+    def test_auth_words_in_provider_text_never_decide(self):
+        stdout = _cli_error(500, result='login expired, authentication failed 401')
+        error = self.refusal(stdout, b'HTTP 401 login expired, authentication failed')
+        self.assertEqual(error.code, 'CLAUDE_STATUS_FAILED')
+
+    def test_quota_stops_are_unchanged(self):
+        # A 429 result is a quota stop in run_route, before validate_status.
+        parsed = self.route.parse_output(_cli_error(429), b'', '')
+        self.assertTrue(self.route.quota_exhausted(parsed, b''))
+        self.assertFalse(self.route.provider_auth_refused(parsed))
+        # A 401 result whose text names a usage limit is still a quota stop.
+        parsed = self.route.parse_output(
+            _cli_error(401, result='usage limit reached'), b'', '')
+        self.assertTrue(self.route.quota_exhausted(parsed, b''))
+        # The quota-fallback result keeps its own code.
+        parsed = self.route.parse_output(b'not json', b'usage limit reached', '')
+        self.assertFalse(self.route.provider_auth_refused(parsed))
+        with self.assertRaises(RouteError) as raised:
+            self.route.validate_status(parsed)
+        self.assertEqual(raised.exception.code, 'CLAUDE_QUOTA_EXHAUSTED')
+
+    def test_a_successful_result_is_not_refused(self):
+        parsed = self.route.parse_output(harness._cli(api_error_status=401), b'', '')
+        self.assertIsNone(self.route.validate_status(parsed))
+
+
+class AuthRefusalRecordTests(harness.ClaudeFailureEvidenceTests):
+    """The real delegate records the auth code with structured evidence only."""
+
+    EVIDENCE = {'subtype': 'SUCCESS', 'is_error': True, 'num_turns': 1,
+                'duration_ms': 3323, 'process_exit_code': 1}
+
+    def run_reply(self, status):
+        return self._run(harness._process(1, _cli_error(status),
+                                          f'{PROSE} stderr'.encode()))
+
+    def test_a_401_or_403_reply_is_recorded_with_the_auth_code(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                code, store, printed = self.run_reply(status)
+                self.assertEqual(code, 1)
+                record = store.get(harness._TASK_ID)
+                developer = record['developer']
+                self.assertEqual((developer['state'], developer['error_code']),
+                                 ('BLOCKED', AUTH))
+                self.assertEqual(developer['execution']['status'], 'BLOCKED')
+                self.assertIsNone(developer['execution']['native_session_id'])
+                self.assertEqual(developer.get(harness._EVIDENCE), self.EVIDENCE)
+                # No provider reply text or stderr tail is kept or printed.
+                self.assertNotIn('reported', developer)
+                self.assertNotIn('stderr_excerpt', developer)
+                shown = io.StringIO()
+                self.assertEqual(task_submission_cli.run_task_show(
+                    SimpleNamespace(task_id=harness._TASK_ID), store=store,
+                    stdout=shown), 0)
+                for text in (json.dumps(record), printed, shown.getvalue()):
+                    self.assertNotIn(PROSE, text)
+                # It counts as account-side, so a retry never uses up an attempt.
+                self.assertTrue(start_failure.is_account_side_failure(developer))
+
+    def test_the_auth_record_holds_the_worker_without_reply_text(self):
+        _code, store, _printed = self.run_reply(401)
+        record = store.get(harness._TASK_ID)
+        now = _now()
+        self.assertEqual(wa.observe(store, record, now=now), wa.QUOTA_EXHAUSTED)
+        entry = store.get_worker_observations()[WORKER][wa.QUOTA_LAYER]
+        self.assertEqual(entry['status'], 'FAIL')
+        self.assertEqual(entry['source'], 'LOCAL_OBSERVATION')
+        self.assertEqual(entry['fresh_until'], wa._stamp(now + wa.MAX_RESET_WINDOW))
+        self.assertNotIn(PROSE, json.dumps(entry))
+        self.assertTrue(wa.fresh_quota_fail(store, WORKER))
+        self.assertNotIn(PROSE, json.dumps(store.get_worker_observations()))
+
+    def test_other_status_failures_are_recorded_as_before(self):
+        for status in (500, harness._DROP):
+            with self.subTest(status=status):
+                code, store, _printed = self.run_reply(status)
+                self.assertEqual(code, 1)
+                developer = store.get(harness._TASK_ID)['developer']
+                self.assertEqual((developer['state'], developer['error_code']),
+                                 ('BLOCKED', 'CLAUDE_STATUS_FAILED'))
+                self.assertEqual(developer.get(harness._EVIDENCE), self.EVIDENCE)
+                # #2503: the final reply and stderr tail are still kept for the PM.
+                self.assertIn(PROSE, developer['reported']['summary'])
+                self.assertIn(PROSE, developer['stderr_excerpt'])
+                # A status failure writes no quota observation, as before.
+                self.assertIsNone(wa.observe(store, store.get(harness._TASK_ID),
+                                             now=_now()))
+                self.assertFalse(wa.fresh_quota_fail(store, WORKER))
+
+
+def _developer(code, **extra):
+    developer = {
+        'assignment_id': '2' * 32, 'provider_profile': 'claude', 'state': 'BLOCKED',
+        'error_code': code, 'usage': None, 'artifact': None,
+        'reported': {'summary': f'Provider prose {PROSE}.'},
+        'execution': {
+            'status': 'BLOCKED', 'native_session_id': None, 'process_exit_code': 1,
+            'stdout_sha256': 'e' * 64, 'elapsed_ms': 3700,
+            'cleanup_status': 'CONFIRMED', 'usage_source': 'UNKNOWN',
+            'source_bytes': None, 'source_file_count': None,
+            'source_manifest_sha256': None},
+    }
+    developer.update(extra)
+    return developer
+
+
+def _comment(created):
+    return {
+        'id': 6894474079, 'html_url': RELAY_URL,
+        'issue_url': f'https://api.github.com/repos/{SLUG}/issues/3840',
+        'created_at': created, 'updated_at': created,
+        'body': MARKER + '\n' + WORKER,
+    }
+
+
+class AuthHoldGateTests(unittest.TestCase):
+    """The worker quota gate refuses after an auth record until a recovery."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve() / 'tasks'
+        os.mkdir(root, 0o700)
+        self.store = task_store.TaskStore(root)
+        for patcher in (
+                mock.patch.object(worker_dispatch, 'evaluate', return_value=ALLOWED),
+                mock.patch.object(task_completion, '_trusted_slug', return_value=SLUG)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.now = _now()
+
+    def observe(self, code, now):
+        record = {'task_id': TASK, 'state': 'PM_RESPONDED', 'developer': _developer(code)}
+        return wa.observe(self.store, record, now=now)
+
+    def quota(self):
+        return self.store.get_worker_observations()[WORKER][wa.QUOTA_LAYER]
+
+    def refusals(self):
+        return (wa.quota_refusal(self.store, WORKER),
+                task_submission_cli._quota_gate(self.store, 'claude')[0])
+
+    def test_auth_refusal_blocks_dispatch_past_the_quota_window(self):
+        observed = self.now - timedelta(minutes=40)
+        self.assertEqual(self.observe(AUTH, observed), wa.QUOTA_EXHAUSTED)
+        self.assertEqual(self.quota()['status'], 'FAIL')
+        self.assertEqual(self.quota()['fresh_until'],
+                         wa._stamp(observed + wa.MAX_RESET_WINDOW))
+        self.assertEqual(self.refusals(), (wa.REFUSAL_CODE, wa.REFUSAL_CODE))
+
+    def test_recovery_releases_the_hold(self):
+        self.observe(AUTH, self.now - timedelta(minutes=10))
+        self.assertEqual(self.refusals(), (wa.REFUSAL_CODE, wa.REFUSAL_CODE))
+        github_get = mock.Mock(return_value=_comment(
+            wa._stamp(self.now - timedelta(minutes=2))))
+        result = wa.record_owner_recovery(self.store, WORKER, RELAY_URL, now=self.now,
+                                          github_get=github_get)
+        github_get.assert_called_once_with('issues/comments/6894474079')
+        self.assertEqual((result['before']['status'], result['after']['status']),
+                         ('FAIL', 'PASS'))
+        self.assertEqual(self.quota()['source'], 'AUTHORIZED_OPERATION')
+        self.assertEqual(self.refusals(), (None, None))
+
+    def test_observation_keeps_no_reply_text(self):
+        self.observe(AUTH, self.now)
+        entry = self.quota()
+        self.assertNotIn(PROSE, json.dumps(entry))
+        expected = hashlib.sha256(json.dumps({
+            'task_id': TASK, 'assignment_id': '2' * 32, 'worker_key': WORKER,
+            'result': wa.QUOTA_EXHAUSTED}, sort_keys=True,
+            separators=(',', ':')).encode('utf-8')).hexdigest()
+        self.assertEqual(entry['evidence_sha256'], expected)
+
+    def test_quota_stop_expires_and_is_held_as_before(self):
+        # 40 minutes ago: past FRESH_FOR, reads UNKNOWN and does not refuse.
+        self.observe('CLAUDE_QUOTA_EXHAUSTED', self.now - timedelta(minutes=40))
+        self.assertEqual(self.quota()['status'], 'UNKNOWN')
+        self.assertEqual(self.refusals(), (None, None))
+        # Now: held for FRESH_FOR only.
+        self.assertEqual(self.observe('CLAUDE_QUOTA_EXHAUSTED', self.now),
+                         wa.QUOTA_EXHAUSTED)
+        self.assertEqual(self.quota()['fresh_until'], wa._stamp(self.now + wa.FRESH_FOR))
+        self.assertEqual(self.refusals(), (wa.REFUSAL_CODE, wa.REFUSAL_CODE))
+
+    def test_status_failure_never_blocks_dispatch(self):
+        self.assertIsNone(self.observe('CLAUDE_STATUS_FAILED', self.now))
+        self.assertEqual(self.quota()['status'], 'UNKNOWN')
+        self.assertEqual(self.refusals(), (None, None))
+
+    def test_the_auth_code_is_classified_on_the_claude_route_only(self):
+        for profile in ('agy', 'opencode', 'gw-agent', 'codex'):
+            with self.subTest(profile=profile):
+                record = {'task_id': TASK, 'developer': _developer(
+                    AUTH, provider_profile=profile)}
+                self.assertIsNone(wa.classify(record))
+
+
+def load_tests(loader, tests, pattern):
+    # Run only this module's own tests, not the inherited evidence tests.
+    suite = unittest.TestSuite()
+    for case in (RouteAuthDecisionTests, AuthHoldGateTests):
+        suite.addTests(loader.loadTestsFromTestCase(case))
+    for name in loader.getTestCaseNames(AuthRefusalRecordTests):
+        if name in AuthRefusalRecordTests.__dict__:
+            suite.addTest(AuthRefusalRecordTests(name))
+    return suite
+
+
+if __name__ == '__main__':
+    unittest.main()

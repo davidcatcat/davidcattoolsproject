@@ -108,6 +108,13 @@ NEVER_START_FAILURE_CODES = frozenset((
 # that answered at all has more turns than this.
 STATUS_FAILURE_CODE = 'CLAUDE_STATUS_FAILED'
 STATUS_FAILURE_MAX_TURNS = 1
+# #3840: a login refusal (ClaudeRoute AUTH_REFUSAL_CODE, CLI api_error_status
+# 401 or 403) is a status failure the account caused. task retry-start admits
+# it with the same empty-run evidence, and it never uses up a start retry
+# (is_account_side_failure). It is not listed in NEVER_START_FAILURE_CODES so
+# that set keeps its #3232 meaning; record_checks still refuses it (check 2).
+AUTH_REFUSAL_CODE = 'CLAUDE_AUTH_REFUSED'
+_STATUS_FAILURE_RETRY_CODES = frozenset((STATUS_FAILURE_CODE, AUTH_REFUSAL_CODE))
 
 # #2367 P0-B: the quota stop each progress-recording route writes (AGY and
 # Claude; task_store gates 'progress' to these two profiles), and the exact
@@ -346,7 +353,7 @@ def _status_failure_evidence_check(developer):
         return 1
     evidence = developer.get('claude_failure_evidence')
     turns = evidence.get('num_turns') if type(evidence) is dict else None
-    if (developer.get('error_code') != STATUS_FAILURE_CODE or
+    if (developer.get('error_code') not in _STATUS_FAILURE_RETRY_CODES or
             type(evidence) is not dict or evidence.get('is_error') is not True or
             type(turns) is not int or not 0 <= turns <= STATUS_FAILURE_MAX_TURNS):
         return 2
@@ -368,7 +375,8 @@ def is_account_side_failure(developer):
 
     #3662: accepts exactly the two shapes retry_checks admits beyond a true
     start failure (a no-change quota stop on any route in QUOTA_STOP_CODES, or
-    an empty status failure), with the same evidence those checks require.
+    an empty status failure, including a #3840 login refusal), with the same
+    evidence those checks require.
     Fails closed on any missing, malformed or unreadable record.
     """
     try:
@@ -586,7 +594,7 @@ def retry_checks(record):
     verdict = record_checks(record)
     if verdict.start_failure or verdict.failed_check != 2:
         return verdict
-    if record['developer'].get('error_code') == STATUS_FAILURE_CODE:
+    if record['developer'].get('error_code') in _STATUS_FAILURE_RETRY_CODES:
         return _status_failure_retry_checks(record)
     return _quota_retry_checks(record)
 
