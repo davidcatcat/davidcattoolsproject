@@ -155,15 +155,27 @@ def failure_excerpt(outputs,work,home):
             for output in pair:
                 lines.extend(output.decode("utf8","replace").splitlines())
             module_tails.append(tail_lines(lines))
-    # #3811 F1: divide the excerpt budget across aborted modules and any
-    # report blocks so an early report block or long tail cannot consume the
-    # whole excerpt and hide a later module's traceback. Each module keeps its
-    # newest lines, as tail_lines did.
+    # #3811 F1 (v4): select the report-block excerpt exactly as a report-only
+    # run does, then give aborted-module tails the remaining budget. This keeps
+    # the pre-#3811 excerpt byte for byte whenever a failed module prints a
+    # unittest failure/error block, while a bare traceback still keeps its
+    # newest filtered lines when no report block is present.
+    report_kept=[]; report_size=0
+    for line in blocks:
+        encoded=(line+"\n").encode("utf8")
+        if len(report_kept)>=40 or report_size+len(encoded)>4096: break
+        report_kept.append(line); report_size+=len(encoded)
     tails=[]
     nonempty=[tail for tail in module_tails if tail]
-    if nonempty:
-        participants=len(nonempty)+(1 if blocks else 0)
-        line_cap=max(1,40//participants); byte_cap=max(1,4096//participants)
+    remaining_lines=40-len(report_kept)
+    remaining_bytes=4096-report_size
+    if nonempty and remaining_lines>0 and remaining_bytes>1:
+        # #3811 F1: divide the remaining excerpt budget across aborted modules
+        # so an early long tail cannot consume it and hide a later traceback.
+        # Each module keeps its newest lines, as tail_lines did.
+        participants=len(nonempty)
+        line_cap=max(1,remaining_lines//participants)
+        byte_cap=max(1,remaining_bytes//participants)
         for tail in nonempty:
             kept_tail=[]; size=0
             for line in reversed(tail):
@@ -177,17 +189,7 @@ def failure_excerpt(outputs,work,home):
                     break
                 kept_tail.append(line); size+=len(encoded)
             kept_tail.reverse(); tails.extend(kept_tail)
-    # #3811 F1: reserve the aborted tails' space before adding report blocks so
-    # a block that fills the shared budget cannot crowd out a later traceback.
-    tail_bytes=sum(len(line.encode("utf8"))+1 for line in tails)
-    block_line_cap=max(0,40-len(tails))
-    block_byte_cap=max(0,4096-tail_bytes)
-    kept=[]; size=0
-    for line in blocks:
-        encoded=(line+"\n").encode("utf8")
-        if len(kept)>=block_line_cap or size+len(encoded)>block_byte_cap: break
-        kept.append(line); size+=len(encoded)
-    kept.extend(tails)
+    kept=report_kept+tails
     # #3811 F1: keep the hard excerpt bounds even when many aborted modules each
     # retain their minimum line.
     if len(kept)>40 or sum(len(line.encode("utf8"))+1 for line in kept)>4096:

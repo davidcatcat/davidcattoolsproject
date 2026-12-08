@@ -161,15 +161,20 @@ class AbortedModuleExcerptTests(unittest.TestCase):
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed['failure_excerpt'], excerpt)
 
-    def test_report_block_before_aborted_module_does_not_hide_its_tail(self):
+    def test_report_block_is_preserved_before_aborted_module_tail(self):
+        # #3811 F1 (v4): a 39-line unittest report block must survive byte for
+        # byte; the aborted module keeps the one remaining line (its final
+        # traceback line) instead of shrinking the report.
+        report_lines = (
+            ['FAIL: test_first (test_first.Case.test_first)',
+             'Traceback (most recent call last):',
+             '  File "test_first.py", line 9, in test_first',
+             'AssertionError: first']
+            + [f'  report detail {index:03d}' for index in range(35)])
+        separator = '-' * 70
         report = (
-            'FAIL: test_first (test_first.Case.test_first)\n'
-            '----------------------------------------------------------------------\n'
-            'Traceback (most recent call last):\n'
-            '  File "test_first.py", line 9, in test_first\n'
-            'AssertionError: first\n'
-            + ''.join(f'  report detail {index:03d}\n' for index in range(36))
-            + '----------------------------------------------------------------------\n'
+            report_lines[0] + '\n' + separator + '\n'
+            + '\n'.join(report_lines[1:]) + '\n' + separator + '\n'
         )
         aborted = (
             'Traceback (most recent call last):\n'
@@ -180,11 +185,15 @@ class AbortedModuleExcerptTests(unittest.TestCase):
         namespace = excerpt_namespace()
         excerpt = namespace['failure_excerpt'](
             [report.encode('utf-8'), b'', aborted.encode('utf-8'), b''], WORK, HOME)
-        self.assertIn('FAIL: test_first (test_first.Case.test_first)', excerpt)
-        self.assertIn('ValueError: second boom', excerpt)
-        self.assertIn(
-            '<REMOTE_WORKDIR>/tests/test_second_module.py', excerpt)
-        self.assertLessEqual(len(excerpt.splitlines()), 40)
+        expected_report = '\n'.join(report_lines)
+        # The report-only excerpt is unchanged, and the mixed excerpt starts
+        # with that exact report prefix.
+        self.assertEqual(failure_excerpt(report), expected_report)
+        self.assertTrue(excerpt.startswith(expected_report + '\n'))
+        self.assertEqual(
+            excerpt.splitlines()[len(report_lines):],
+            ['ValueError: second boom'])
+        self.assertEqual(len(excerpt.splitlines()), 40)
         self.assertLessEqual(len(excerpt.encode('utf-8')), 4096)
         parsed = remote_test._validate_remote_receipt(
             receipt_bytes(excerpt), sha=SHA, modules=(MODULE,))
