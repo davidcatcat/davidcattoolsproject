@@ -46,6 +46,7 @@ LOCAL_EXECUTABLE = '/usr/bin/claude'
 STARTED = b'LLMTOOL_RUN_V1:STARTED\n'
 ORIGINAL = b'original line\n'
 CHANGED = b'changed line\n'
+LOCAL_EDIT = b'local edit line\n'
 _CARDS = {skill_manifest.COMMON_CORE_CARD_PATH: 'Common core rules.\n',
           skill_manifest.DEVELOPER_CARD_PATH: 'Developer card rules.\n'}
 
@@ -349,10 +350,13 @@ class _Run:
 
 
 def _local_runner(requests, *, error=None):
+    """A stand-in for the local run_route: it edits the in-scope file in the D6,
+    as a real Claude run would, so the delegate's own diff has a change to judge."""
     def runner(route, request, *, gate, **kwargs):
         requests.append((request, kwargs))
         if error is not None:
             raise error
+        (Path(request['root']) / 'src.py').write_bytes(LOCAL_EDIT)
         return SimpleNamespace(session_id=SESSION, exit_code=0, stdout_sha256='e' * 64,
                                elapsed_ms=42, cleanup_status='CONFIRMED',
                                usage={'prompt_tokens': 3, 'completion_tokens': 2,
@@ -381,8 +385,13 @@ class MacRouteTests(_TmpCase):
         self.assertNotIn('runner', kwargs)
         run.for_platform.assert_called_once_with(denied_dirs=['.claude'], allow_claude_tmp=True)
         self.assertEqual(run.which.call_args_list.count(mock.call('claude')), 1)
-        self.assertEqual(run.developer['state'], 'DEVELOPER_RESPONDED')
-        self.assertEqual((run.d6 / 'src.py').read_bytes(), ORIGINAL)
+        developer = run.developer
+        self.assertEqual(developer['state'], 'DEVELOPER_RESPONDED')
+        # The local run's own edit is what the delegate judged; nothing came
+        # from a remote host.
+        self.assertEqual(developer['artifact'], 'diff --git a/src.py b/src.py\n')
+        self.assertEqual(developer['execution']['native_session_id'], SESSION)
+        self.assertEqual((run.d6 / 'src.py').read_bytes(), LOCAL_EDIT)
         return request
 
     def test_no_setting_file_runs_on_the_mac_as_before(self):
