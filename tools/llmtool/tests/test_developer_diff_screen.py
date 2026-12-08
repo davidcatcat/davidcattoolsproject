@@ -341,15 +341,19 @@ class UnchangedLinesTests(unittest.TestCase):
 
     def test_unavailable_unchanged_lines_keep_the_refusal(self):
         source = _module_source()
-        # A literal value stays refused whatever the pre-image is. Without a
-        # pre-image the earlier string state is unknown, so a later hunk keeps
-        # the refusal even for a call or name value.
-        value = _insert_diff(source, 12, [f'    {KW} = "{VALUE}"'])
-        self.assertEqual(_strict_developer_output_rejection(value, [PY]), CODE)
+        # A literal value stays refused whatever the pre-image is.
+        literal = _insert_diff(source, 12, [f'    {KW} = "{VALUE}"'])
+        self.assertEqual(_strict_developer_output_rejection(literal, [PY]), CODE)
+        # A call, name or attribute value needs the pre-image; the route admits
+        # it with that evidence, while the store or a missing source refuses it.
+        call = _insert_diff(source, 12, [f'    {KW} = load(first)'])
+        self.assertIsNone(_strict_developer_output_rejection(
+            call, [PY], sources=lambda path: source))
+        self.assertEqual(_strict_developer_output_rejection(call, [PY]), CODE)
 
         def missing(path):
             raise KeyError(path)
-        self.assertEqual(_strict_developer_output_rejection(value, [PY], sources=missing), CODE)
+        self.assertEqual(_strict_developer_output_rejection(call, [PY], sources=missing), CODE)
 
     def test_source_that_does_not_match_the_diff_keeps_the_refusal(self):
         source = _module_source()

@@ -9,10 +9,12 @@ import hashlib
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from llmtool import task_store as task_store_module
+from llmtool import task_submission_cli
 from llmtool.errors import LLMToolError
 from llmtool.task_store import new_id
 from llmtool.task_submission_cli import _record, _strict_developer_output_rejection
@@ -282,6 +284,75 @@ class StoreAndRouteAgreementTests(unittest.TestCase):
                 artifact = _later_diff(path, line)
                 self.assertEqual(_store_refuses(artifact, path),
                                  _route_refuses(artifact, path))
+
+    def test_store_uses_the_route_pre_image_evidence(self):
+        line = f'{KW} = load_value(other)'
+        artifact = _later_diff('src.py', line)
+        record = {
+            'developer': {'source_sha': 'a' * 40,
+                          'source_sha_binding': 'D6_REGISTRY_OBSERVED'},
+            'completion': {'evidence': {'execution_mode': 'DIRECT_D6',
+                                        'root': '/registered/d6',
+                                        'source_sha': 'a' * 40}},
+        }
+        with patch.object(task_submission_cli.task_completion, '_git',
+                          return_value=_SOURCE.encode('utf-8')) as git:
+            self.assertFalse(task_store_module._artifact_diff_sensitive(artifact, record))
+        git.assert_called_once_with(
+            '/registered/d6', ('show', 'a' * 40 + ':src.py'),
+            limit=8 * 1024 * 1024)
+        self.assertIsNone(_strict_developer_output_rejection(
+            artifact, ['src.py'], sources=lambda path: _SOURCE))
+        # The same evidence cannot release a non-Python target.
+        stub = _later_diff('pkg/mod.pyi', line)
+        with patch.object(task_submission_cli.task_completion, '_git',
+                          return_value=_SOURCE.encode('utf-8')):
+            self.assertTrue(task_store_module._artifact_diff_sensitive(stub, record))
+        self.assertEqual(_strict_developer_output_rejection(
+            stub, ['pkg/mod.pyi'], sources=lambda path: _SOURCE), CODE)
+
+    def test_store_ignores_unbound_or_missing_pre_image_evidence(self):
+        line = f'{KW} = load_value(other)'
+        artifact = _later_diff('src.py', line)
+        cases = (
+            ('no completion', {}),
+            ('other base', {'completion': {'evidence': {
+                'execution_mode': 'DIRECT_D6', 'root': '/registered/d6',
+                'source_sha': 'b' * 40}}}),
+            ('relative root', {'completion': {'evidence': {
+                'execution_mode': 'DIRECT_D6', 'root': 'd6',
+                'source_sha': 'a' * 40}}}),
+        )
+        for name, extra in cases:
+            with self.subTest(case=name):
+                record = {
+                    'developer': {'source_sha': 'a' * 40,
+                                  'source_sha_binding': 'D6_REGISTRY_OBSERVED'},
+                    **extra,
+                }
+                with patch.object(task_submission_cli.task_completion, '_git',
+                                  return_value=_SOURCE.encode('utf-8')) as git:
+                    self.assertTrue(
+                        task_store_module._artifact_diff_sensitive(artifact, record))
+                git.assert_not_called()
+
+    def test_store_refuses_when_the_bound_pre_image_is_unreadable(self):
+        line = f'{KW} = load_value(other)'
+        artifact = _later_diff('src.py', line)
+        record = {
+            'developer': {'source_sha': 'a' * 40,
+                          'source_sha_binding': 'D6_REGISTRY_OBSERVED'},
+            'completion': {'evidence': {'root': '/registered/d6',
+                                        'source_sha': 'a' * 40}},
+        }
+        with patch.object(task_submission_cli.task_completion, '_git',
+                          side_effect=OSError):
+            self.assertTrue(task_store_module._artifact_diff_sensitive(artifact, record))
+
+        def missing(path):
+            raise OSError(path)
+        self.assertEqual(_strict_developer_output_rejection(
+            artifact, ['src.py'], sources=missing), CODE)
 
 
 if __name__ == '__main__':

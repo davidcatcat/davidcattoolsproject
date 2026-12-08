@@ -208,11 +208,11 @@ def _old_lines(path, operation, sources):
 def _new_side_prefix(events, upto, old):
     """Rebuild the new-side lines before a block, or None if they are unknown.
 
-    ``old`` is the pre-image as lines. When it is None, lines above the first
-    hunk are unavailable, so the rebuild starts at that hunk and the caller is
-    told the prefix is incomplete.
+    ``old`` is the pre-image as lines. Lines above the first hunk come from it.
+    Without it their content is unknown, so the prefix cannot be rebuilt and
+    the caller keeps the refusal.
     """
-    new, cursor, incomplete = [], 0, False
+    new, cursor = [], 0
     for kind, item in events[:upto]:
         if kind == '@':
             if item is None:
@@ -221,17 +221,11 @@ def _new_side_prefix(events, upto, old):
             if old_before < cursor:
                 return None
             if old_before > cursor:
-                if old is None:
-                    # Without a pre-image the lines above this hunk are unknown.
-                    # Keep the lines the diff itself carries and report the gap.
-                    incomplete = True
-                    cursor = old_before
-                else:
-                    if old_before > len(old):
-                        return None
-                    new.extend(old[cursor:old_before])
-                    cursor = old_before
-            if not incomplete and len(new) != new_before:
+                if old is None or old_before > len(old):
+                    return None
+                new.extend(old[cursor:old_before])
+                cursor = old_before
+            if len(new) != new_before:
                 return None
         elif kind in (' ', '-'):
             if old is not None and (cursor >= len(old) or old[cursor] != item):
@@ -243,7 +237,7 @@ def _new_side_prefix(events, upto, old):
             new.append(item)
         else:
             return None
-    return new, incomplete
+    return new
 
 
 def _opens_nothing(head, origins):
@@ -255,13 +249,8 @@ def _opens_nothing(head, origins):
     old = cache[path]
     if sources is not None and old is None and paths.get(path) != 'new':
         return False  # A source was promised for this file and is unavailable.
-    result = _new_side_prefix(events, upto, old)
-    if result is None:
-        return False
-    prefix, incomplete = result
-    if incomplete:
-        # Without a pre-image the lines above the first hunk are unknown. A
-        # string opened there could cover the block, so no release is possible.
+    prefix = _new_side_prefix(events, upto, old)
+    if prefix is None:
         return False
     if not prefix:
         return True

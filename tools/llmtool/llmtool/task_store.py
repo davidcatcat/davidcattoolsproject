@@ -58,17 +58,48 @@ def _added_diff_content(value):
     return '\n'.join(added)
 
 
-def _artifact_diff_sensitive(value):
+def _artifact_sources(record):
+    """Return the artifact's pre-image reader from its bound D6 evidence.
+
+    The Developer route judges a modified ``.py`` diff against the file's
+    pre-image. The store must use the same evidence, or a later-hunk Python
+    release accepted by the route would be refused at persistence. The reader
+    is built only from a record whose D6 evidence names the same base revision
+    the developer was dispatched from; anything else leaves the proof absent
+    and the screen keeps its refusal.
+    """
+    if type(record) is not dict:
+        return None
+    developer = record.get('developer')
+    completion = record.get('completion')
+    if type(developer) is not dict or type(completion) is not dict:
+        return None
+    evidence = completion.get('evidence')
+    if type(evidence) is not dict:
+        return None
+    root, source_sha = evidence.get('root'), evidence.get('source_sha')
+    if (type(root) is not str or not os.path.isabs(root) or
+            type(source_sha) is not str or
+            re.fullmatch(r'[0-9a-f]{40}', source_sha) is None or
+            source_sha != developer.get('source_sha') or
+            developer.get('source_sha_binding') != 'D6_REGISTRY_OBSERVED'):
+        return None
+    from .task_submission_cli import _revision_sources
+    return _revision_sources(root, source_sha)
+
+
+def _artifact_diff_sensitive(value, record=None):
     """True when a stored Developer artifact is sensitive under the diff screen.
 
-    The artifact is judged with the Developer route's own strict diff parser,
-    so both screens classify every file operation, including a new file, the
-    same way. The parser is imported here rather than at module load because
-    the route package imports this store.
+    The artifact is judged with the Developer route's own strict diff parser
+    and pre-image evidence, so both screens classify every file operation,
+    including a new file, the same way. The parser is imported here rather
+    than at module load because the route package imports this store.
     """
     from .task_submission_cli import _patch_paths
     added = _added_diff_content(value)
     return developer_diff_sensitive(value, added, _patch_paths,
+                                    sources=_artifact_sources(record),
                                     screen=_emitted_sensitive)
 
 
@@ -4053,7 +4084,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                         type(artifact_sha) is not str or
                         hashlib.sha256(artifact.encode('utf-8')).hexdigest() != artifact_sha):
                     _fail()
-                if _artifact_diff_sensitive(artifact):
+                if _artifact_diff_sensitive(artifact, record):
                     # #2532 follow-up: name the refusal (a fixed code, never the
                     # content) so a Developer route can record why it was refused.
                     _fail('TASK_STORE_ARTIFACT_SENSITIVE')
