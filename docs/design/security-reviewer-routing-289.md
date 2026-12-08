@@ -15,16 +15,19 @@ Earlier Owner decisions this note keeps (from `tools/llmtool/worker-dispatch.jso
 implicit default" (2026-11-28, #289 comment 7238827457); `claude-reviewer` and
 `codex-reviewer` are ALLOWED.
 
-Source state read: the D6 worktree at the Task's `source_sha` `4436a08f`
-(the previous revision of this note on top of `3c090b49`; it changed no code).
-Git was not used, so "verified against main" means: read at that SHA as the
-Task states it. Line numbers below are at that SHA. Behaviour is read from the
-code, not observed at run time. No test was run.
+**Verified against: main commit `3c090b49f1a154fdfa538450571f5a0c61c49399`.**
+Every code location in this note (file and line) is at that commit. The D6
+worktree this note was written in is at `ca09f06e` (Task `source_sha`), whose
+two commits above `3c090b49` (`4436a08f`, `ca09f06e`) change only this note,
+so the code read is the code of `3c090b49`. Git was not used; the commit
+identity comes from the Task statement. Behaviour is read from the code, not
+observed at run time. No test was run.
 
-Read limits: this note read only the Task `read_paths`. Section 2.2 names every
-module outside them that may still hold a security-Reviewer assumption, says
-why, and gives the Task that must read it. Test files are named from a
-file-name search only; their contents were not read.
+Read limits: this note read only the Task `read_paths`. The one module it
+relies on that is outside them is `tools/llmtool/llmtool/task_submission_cli.py`
+(787,945 bytes, measured by the Reviewer on the PR; section 10); what it may
+hold is named in section 2.2 and assigned to Task 4. Test files are named from
+a file-name search only; their contents were not read.
 
 Repair 1 (review v1, findings F1 to F5) changed: AGY gets a security adapter
 and is no longer refused for security (sections 4, 6.2, Task 4); a mapped
@@ -32,6 +35,17 @@ security Reviewer is binding and never falls back to another Reviewer when it
 is quota-blocked or not allowed (sections 4, 8); the inventory is split into a
 verified part and a named, assigned remainder (section 2); file sizes are
 measured where the read list allowed (section 10).
+
+Repair 2 (findings F1 to F3) changed: the exact verified commit is stated
+above (F1); section 2.3 now lists, module by module, every location in the
+read list that names one Reviewer or one Reviewer shape for security, or
+states that the module has none (F2), which found that `task_store.py` refuses
+a DISPATCHED security claim today (S17, used in sections 3, 5.1 and Task 2)
+and that `AGENTS.md:60` names `codex-reviewer` for OpenCode security (S16);
+section 10 now gives every relied-on file over 512 KiB and, per Developer
+route, whether it can read it, with no UNKNOWN (F3), which moved the
+`.claude/` rule-file edit out of Task 4 (the Claude Developer route refuses
+`.claude/` writes).
 
 ## 1. Principle: no reviewer or model fixed in code
 
@@ -96,8 +110,12 @@ reply shape, or a synchronous COMPLETED result for security.
 | S12 | `task_advance` DISPATCH step, `task_advance.py:10368-10378` | Selects the Reviewer with `review_dispatch._select_reviewer(record)`, i.e. the formal kind, and passes it as `reviewer=` whatever the version. For a security version (91+) a formal choice of `claude-reviewer` hits S1. |
 | S13 | `review_dispatch._binding_diagnostic` and `_reply_diagnostic`, `review_dispatch.py:958-961`, `995`, `1057-1096` | The refusal diagnostics look only for the formal marker and the formal binding prefix. A refused security reply gets a diagnostic that reports no binding line. Diagnostics only; no verdict depends on them. |
 | S14 | `review_dispatch._parse_codex_review_inner`, `review_dispatch.py:775-809` | Writes `actor=Codex` into the security marker and classifies with a synthetic Claude-family Task (794-799). This is the Codex adapter writing its own actor and stays; listed for completeness. |
-| S15 | `.claude/skills/ai-team-delivery/formal-verdict.md:63-65` | Rule text still says security verdicts are not dispatchable (stale since #3628). Rule file; changed only in Task 4 with approval. |
-| S16 | `AGENTS.md:60`, `AGENTS.md:64` | Name `codex-reviewer` as the usual formal Reviewer for non-Claude work. General formal rule, not security-specific; no change proposed here. |
+| S15 | `.claude/skills/ai-team-delivery/formal-verdict.md:63-65` | Rule text still says security verdicts are not dispatchable (stale since #3628). Rule file; changed by the PM as an approved rule change (section 9, "Rule-file changes"), not by a Developer Task. |
+| S16 | `AGENTS.md:60` | Names `codex-reviewer` as "the usual formal Security/Functional/QA Reviewer" for non-Claude Developer changes, OpenCode included, with Claude as fallback. This conflicts with c7505501223 for OpenCode security. `AGENTS.md:64` describes the bound Codex PASS evidence and says "Claude PASS handling is unchanged"; it names no security choice. Rule file; changed by the PM as an approved rule change (section 9), not by a Developer Task. |
+| S17 | `task_store.TaskStore._update_record` claim transition check, `task_store.py:7602-7607` | A security claim may move from `CLAIMED` only to `UNKNOWN` or `COMPLETED`, never to `DISPATCHED` (7606-7607). This is the synchronous Codex shape written into the store: a Claude security dispatch reaches `send` (`review_dispatch.py:3330`) and then its `DISPATCHED` write (3361-3362) is refused `REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID` (`task_store.py:7697`) after the Reviewer session has started. Today S1 keeps every Claude security dispatch from getting there. |
+| S18 | `task_store.py:7631-7652`, `7653-7676`, `7677-7691` | The only `DISPATCHED -> COMPLETED` transition is for a `dispute_ruling` claim of `claude-reviewer` with source kind `CLAUDE_TRANSCRIPT` (7631-7652); none exists for a security claim. `UNKNOWN -> DISPATCHED` (7665-7666) and the `DISPATCHED` usage add (7686-7687) exclude security. So no store path can finish a DISPATCHED security claim. The ruling transition is the precedent Task 2 copies. |
+| S19 | `review_session_stop.stop_reviewer_session`, `review_session_stop.py:87`, `97` | Stops only a `claude-reviewer` background session and skips `CODEX_CLI`. Not a security choice: it describes which route has a session to stop, reads no kind, and works for a Claude security claim unchanged (used by section 5.1 step 6). |
+| S20 | `task_review_part1.REVIEWER_ROLES` and the `ReviewCallBinding` check, `task_review_part1.py:27`, `175`; `task_review.run_review`, `task_review.py:177` | The separate `task review` packet review (one combined `security` and `functional` decision, `task_review._parse_verdict`, `task_review.py:50-61`, and `run_review`, `255-262`) accepts only the provider `claude-cli`. It names one Reviewer provider for a review that includes a security decision. It is not the v91 security gate: no claim, no `KIND_SECURITY`, no merge-gate reader uses it. Not changed by the Tasks here; a follow-up for the PM if the Owner's c7505596682 is to cover it. |
 
 Places in the read list that are already reviewer-neutral and stay as they are:
 `task_advance._merge_security_claim` (`task_advance.py:3892-3982`, reads
@@ -112,34 +130,62 @@ rewrites marker type, accept line and binding for any route), and
 `review_result._record_claude_claim_usage` (`review_result.py:859-861`, skips
 Codex claims by route, which describes the route's usage source).
 
-### 2.2 Outside the read list: named, not verified, assigned
+### 2.2 Outside the read list: one module, assigned
 
-The #2680 reader inventory (`docs/design/review-reader-inventory-2680.md`,
-sections 2, 7 and 11, written at an older SHA) covers 34 modules and is kept
-current by the guard test `test_review_classify_guard_2680.py`. Its rows show
-the following modules outside this note's read list touch security claims,
-the security marker or the Reviewer choice. Whether each names one Reviewer
-for security is **not verified here**; the column "Read by" gives the Task
-that must read it and record the answer in section 2.3 of this note.
+`tools/llmtool/llmtool/task_submission_cli.py` is not in this note's read list
+because of its size (787,945 bytes, section 10). From call sites inside the
+read list it holds: `run_task_review_prompt` (the prompt and marker template
+that `_render_review_prompt` rewrites; the actor it writes is not visible
+here, `review_dispatch.py:2982`), `_screen_text` (`review_dispatch.py:3339`),
+`result_head_admitted` (`review_dispatch.py:526`), and uses of
+`review_repair.claim_reviewer` at `task_submission_cli.py:4087`, `4128`,
+`4240-4242` (arbiter choice; found by a name search, not read). Task 4 reads
+these functions in line ranges, records in its hand-back whether each assumes
+one Reviewer for security, and edits only `run_task_review_prompt` if its
+security template does not name the dispatched Reviewer's actor (Task 4
+acceptance 8). A hit that needs any other edit makes Task 4 return BLOCKED
+naming the function.
 
-| Module | Why it may matter (source) | Read by |
+Every other module of `tools/llmtool/llmtool/` that is in neither the read
+list nor 2.2 is searched by the Task 1 Developer with the patterns of 2.1
+(file tools, no Git). Task 1 reports each hit in its hand-back; a hit that
+names one Reviewer for security in a file outside every write list of
+section 9 makes Task 1 return BLOCKED naming the file. This note is not
+edited by any Task.
+
+### 2.3 Completed inventory of the read list
+
+Every module and rule file in the read list, searched with the patterns of 2.1
+plus `security`, `reviewer` and `review_kind`, with each hit's function read.
+"Names one Reviewer for security" means: a literal Reviewer key, actor, route
+or route shape (synchronous COMPLETED, Codex JSON) that decides a security
+claim, verdict, selection or gate.
+
+| Module or file | Names one Reviewer for security? | Locations |
 | --- | --- | --- |
-| `task_submission_cli.run_task_review_prompt` | Builds the prompt and marker template that `_render_review_prompt` rewrites; the actor it writes is not visible here (`review_dispatch.py:2982`) | Task 1 |
-| `task_submission_cli` `task review-result` command, `_claude_review_claim_matches`, `_post_caller_verdict`, `_formal_reviewed_heads` | Read claims without a kind test (#2680 section 7) | Task 1 |
-| `task_store._validate`, `_update_record`, `create` | Claim word sets and the allowed claim transitions (#2680 sections 4.4, 7) | Task 2 |
-| `task_review.run_review`, `task_review_part2.HostServices` | Reviewer route registry (#2680 section 12) | Task 1 |
-| `active_pm_inbox._higher_formal_claim` | Counts claims by `review_kind` with a formal default (#2680 section 7) | Task 1 |
-| `review_session_stop.stop_reviewer_session` | Stops the Reviewer session after recording (`review_result.py:1172`) | Task 2 |
-
-Search the Task 1 Developer repeats over the whole of `tools/llmtool/llmtool`
-(file tools, no Git): the patterns of section 2.1. Every hit outside 2.1 gets a
-row in section 2.3 with "assumes one Reviewer for security: yes/no" and, for
-yes, the Task (1 to 4) whose write list holds the file, or BLOCKED if none.
-
-### 2.3 Completed inventory
-
-Empty until Task 1 fills it (see 2.2). Until then acceptance item A2 of this
-design is met only for the read list (2.1).
+| `review_dispatch.py` | Yes | S1, S7, S9, S10, S11, S13, S14 (2.1). Also `_REVIEWER_FAMILIES` (`review_dispatch.py:40-41`), a second family table, route description only (section 7). |
+| `review_result.py` | Yes | S2, S3, S4, S6. Neutral: `_completed_claim_result`, `is_lost_security_attempt`, `security_required`, `_SECURITY_BINDING`, `_record_claude_claim_usage` (2.1). |
+| `review_transcript.py` | Yes | S8 (formal marker and binding only). |
+| `task_advance.py` | Yes | S5, S12. Neutral: `_merge_security_claim` (3892-3982), `_review_claim_reviewer` (6981-7005, reads the Reviewer key from the D6 registration for any route; reused in section 8). |
+| `task_store.py` | Yes | S17, S18. Neutral: kind validators `task_store.py:1356`, `3180-3182`, `5859` (`formal` or `security`, no Reviewer); `create` refuses any security claim on a new Task (`4973-4977`, no Reviewer); the #2970 comment result excludes security (`1755-1764`, `1786-1789`, `1824-1827`). Ruling only, not security: `REVIEW_DISPUTE_REVIEWERS` (`2035`), source kind per ruling Reviewer (`3264-3272`), Codex ruling completion (`7613-7620`). |
+| `review_repair.py` | No | `_failed_security_event` (701-769) reads the COMPLETED claim and is Reviewer-neutral. `ARBITER_REVIEWERS` (188), `_REVIEW_ACCOUNT_MODES` (193-195), `_VERDICT_ACTOR` (196) and `claim_reviewer` (249-265) read only the formal marker and serve the dispute arbiter, not security. The security repair packet text (537-548) names no Reviewer. |
+| `review_session_stop.py` | No (route description) | S19. |
+| `review_classify.py` | No | `KIND_SECURITY` (107), item kind (228-229), version space (385) are Reviewer-neutral. `_RULING_REVIEWERS` (135) is for rulings only. |
+| `reviewer_families.py` | No | Family table (6-11) and `reviewer_allowed_for_families` (182-194) are the general rule section 7 uses. |
+| `repair_policy.py` | No | `FORMAL_REVIEWER_KEYS` (40), `AUTHOR_ROUTE_NAMES` (47), `SAME_FAMILY_ROUTE_REVIEWERS` (48-50): closed lists of routes, no security choice. |
+| `repair_policy_limits.py` | No | No security key exists yet (section 4 adds one). |
+| `task_completion.py` | No | `_review_family_compatible` (1198-1203, a third family table) and the structured actor check (1429-1435) read only the formal marker `type=review_verdict`; no security path. |
+| `active_pm_inbox.py` | No | Hits are PM runtime names (`codex` at 256-257, 926-987) and the `-reviewer` worker key suffix (426); `_review_digest` (433-442) takes the version from `review_classify`. No `review_kind` test and no security Reviewer. (The #2680 inventory's `_higher_formal_claim` is not in this module at `3c090b49`.) |
+| `task_review.py`, `task_review_part1.py`, `task_review_part2.py`, `task_review_cli.py`, `task_review_collector.py` | Yes, for the separate packet review only | S20. `task_review_part2.HostServices` route (89-113) and `task_review_cli.py:60` are route bindings of that packet review; no v91 security path. |
+| `worker_dispatch.py` | No | Worker key list (29) and Developer route handling (572, 971, 1053); no security choice. |
+| `worker_availability.py` | No | `observe_reviewer` (re-exported at 140), `fresh_quota_fail` and `REFUSAL_CODE` (53) take a Reviewer key and no kind. |
+| `developer_routes/agy.py`, `base.py`, `claude.py`, `gw_agent.py`, `write_boundary.py`, `opencode_direct_developer.py` | No | Developer routes; no review kind or security Reviewer. |
+| `tools/llmtool/policy.json` | No | `formal_reviewer_order` (19) and `formal_reviewer_by_author_route` (20) have no security key. |
+| `tools/llmtool/worker-dispatch.json` | No | No security entry. |
+| `tools/llmtool/developer-routes.json` | No | Reviewer role models (68-74) only. |
+| `AGENTS.md` | Yes | S16. |
+| `.claude/skills/ai-team-delivery/formal-verdict.md` | Yes (stale text) | S15. |
+| `docs/design/review-reader-inventory-2680.md` | No | Design record; read for the #2680 guard, holds no rule. |
 
 ## 3. Why only changing the choice would loop (#3821)
 
@@ -168,7 +214,17 @@ open are:
    meanwhile refuses `SECURITY_REVIEW_REQUIRED` (`review_dispatch.py:3150-3151`).
    Both invite another security dispatch by hand or by any other caller.
 
-The design removes conditions 1, 2 and 4 (sections 5 and 8) and keeps 3 and 5
+Condition 0 comes before all of these: the store refuses a security claim's
+`CLAIMED -> DISPATCHED` write (S17, `task_store.py:7606-7607`), after the
+Claude Reviewer session has already been sent the prompt
+(`review_dispatch.py:3330`). So changing only the choice would not even reach
+a DISPATCHED claim; it would start a Reviewer session whose claim write is
+refused, and how that refusal leaves the claim is decided by the error path of
+`dispatch_review`, which Task 4 must check against the hold table of 5.2.
+Task 2 allows the write, and only Task 4, which also adds the hold, makes a
+Claude security dispatch reachable.
+
+The design removes conditions 0, 1, 2 and 4 (sections 5 and 8) and keeps 3 and 5
 harmless: no new security version can be written at a head while one is open.
 The AGY route does not hit conditions 1 and 4 because it ends COMPLETED in the
 same call, like Codex.
@@ -305,11 +361,23 @@ baseline row):
 6. After the write, stop the Reviewer background session as
    `record_review_result` does (`review_result.py:1169-1177`).
 
-The store must accept `DISPATCHED -> COMPLETED` (with the `review_result`
-shape above) and `DISPATCHED -> UNKNOWN` (with a fixed `failure_reason`) for a
-security claim. `task_store.py` is outside this note's read list, so whether it
-refuses them today is UNKNOWN; Task 2 reads and owns it, and its acceptance
-item 5 makes the answer observable.
+The store refuses all three security transitions this needs today (S17, S18):
+`CLAIMED -> DISPATCHED` (`task_store.py:7606-7607`), `DISPATCHED -> COMPLETED`
+(only the `dispute_ruling` case at 7631-7652 exists) and `DISPATCHED ->
+UNKNOWN` (no case). Task 2 adds, for a claim with `review_kind == 'security'`
+and no `purpose`, and only for an account mode other than `CODEX_CLI` (the
+DISPATCHED-ending route; Codex keeps its CLAIMED-to-COMPLETED-only rule):
+
+- `CLAIMED -> DISPATCHED` with the same field rules as the formal case
+  (7602-7630);
+- `DISPATCHED -> COMPLETED`, copying the ruling rule at 7631-7652: every field
+  of `before` kept, `native_session_id` a string, `review_result` added (the
+  Codex shape above, which the COMPLETED validator at 3253-3263 checks), and
+  `usage` or `usage_unknown` added at most once;
+- `DISPATCHED -> UNKNOWN` with exactly a `failure_reason` from the closed set
+  (validator 3150-3151) added, and nothing else changed.
+
+Every other security transition stays refused.
 
 ### 5.2 The step that collects, and the hold
 
@@ -370,10 +438,13 @@ Writers of new claims: in the read list, new claims are appended only in
 `dispatch_arbiter` (`review_dispatch.py:3637`, ruling claims). The callers of
 `dispatch_review` in the read list are advance (`task_advance.py:10359-10400`)
 and the repair auto-review (`review_repair.py:2127-2138`, a new head only);
-the CLI calls it from `task_submission_cli` (outside the read list). Whether
-any other module appends a security claim is checked by Task 1 (section 2.2)
-and Task 2 (`task_store` transitions); if one does, it must call the same hold
-function, and the Task that finds it returns BLOCKED naming the file.
+the CLI calls it from `task_submission_cli` (outside the read list). The store
+accepts an appended claim only in state `CLAIMED` (`task_store.py:7569-7575`)
+and refuses any security claim on a new Task (`4973-4977`), so every new
+security claim is a store append that a writer must check first. Whether any
+other module appends one is part of the Task 1 search (section 2.2); if one
+does, it must call the same hold function, and Task 1 returns BLOCKED naming
+the file.
 
 ### 5.3 Why this cannot loop
 
@@ -428,8 +499,8 @@ non-capturing; a separate helper returns the actor), so
   (`review_dispatch.py:2972-3000`) rewrites the formal prompt into the
   security marker type, binding and accept line and adds the security focus.
   The actor in the marker template comes from
-  `task_submission_cli.run_task_review_prompt` (outside the read list). Task 1
-  reads it and records which actor it writes (section 2.3); Task 4 makes the
+  `task_submission_cli.run_task_review_prompt` (outside the read list,
+  section 2.2). Task 4 reads it, reports which actor it writes, and makes the
   security template name the dispatched Reviewer's actor if it does not.
 - Codex: unchanged (JSON reply, `_parse_codex_review_inner` with `kind`).
 - AGY (Task 4): `_parse_agy_review` gains `kind` as
@@ -503,7 +574,7 @@ bearing attempt.
 | Case | What happens | Code relied on |
 | --- | --- | --- |
 | Selected Reviewer quota-blocked before the claim | Mapped or explicit key: refuse `WORKER_QUOTA_UNAVAILABLE`, no claim, no version used; advance stops `REVIEW_QUOTA_WAITING` until the availability record clears, then names the same security version. **No fallback** to another Reviewer (section 4 step 3). Unmapped route: the order skips the blocked key, as the formal path does. | `worker_availability.fresh_quota_fail`, `REFUSAL_CODE` (`worker_availability.py:53`, `138`); `review_dispatch.py:3038-3039`, `3226-3227`, `3269-3270` |
-| Quota during the run, no session recorded | Claim `UNKNOWN`, `unknown_reason` `QUOTA_OR_USAGE_LIMIT`, observation written for the Reviewer. Ended, so the hold releases. Advance: `REVIEW_QUOTA_WAITING` while the availability record blocks (generalise `_head_quota_review_claim`, today formal only at `task_advance.py:7036`), then a stop that names the next security version with the same selection (so the same mapped Reviewer). No automatic dispatch. If a later version at the head PASSes, this claim is a lost attempt and the merge gate skips it. | `review_dispatch.py:3368-3412`; `task_advance.py:7016-7082`, `10070-10088` |
+| Quota during the run, no session recorded | Claim `UNKNOWN`, `unknown_reason` `QUOTA_OR_USAGE_LIMIT`, observation written for the Reviewer. Ended, so the hold releases. Advance: `REVIEW_QUOTA_WAITING` while the availability record blocks (generalise `_head_quota_review_claim`, today formal only at `task_advance.py:7036`; the blocked Reviewer comes from the claim's D6 registration through `_review_claim_reviewer`, `task_advance.py:6981-7005`, which already works for any route), then a stop that names the next security version with the same selection (so the same mapped Reviewer). No automatic dispatch. If a later version at the head PASSes, this claim is a lost attempt and the merge gate skips it. | `review_dispatch.py:3368-3412`; `task_advance.py:7016-7082`, `10070-10088` |
 | Quota during the run, session recorded (Claude) | Open by the table in 5.2 until the collector sees the session ENDED; then UNKNOWN with `failure_reason` (no verdict block) or COMPLETED (a block). Not a lost attempt (#3825 requires no session), so a non-PASS result blocks that head until a new head is published. | `review_result.py:182-188` |
 | Quota during the run (Codex, AGY) | The adapter refuses in the same call; the claim is written `UNKNOWN` as today (no `review_result`), ended. Same advance handling as the row above it. | `review_dispatch.py:3368-3412`, `1881-1889` |
 | `CLAIMED` left by a crash | Open; advance stops `SECURITY_REVIEW_PENDING` and names the same version. A same-version dispatch turns it `UNKNOWN` with `CAUSE_NOT_ESTABLISHED`. | `review_dispatch.py:3073-3086` |
@@ -530,10 +601,10 @@ reader (Task 1), collector (Task 2) and advance steps (Task 3) exist, and Task
 4 lands the dispatch hold together with the selection change. No intermediate
 state can create a DISPATCHED security claim without the hold.
 
-### Task 1: actor-neutral security verdict reader, transcript selection, inventory
+### Task 1: actor-neutral security verdict reader, transcript selection, package search
 
 - Goal: sections 6.1, 6.2 (Claude transcript part), 7, the shared open-claim
-  function of 5.2, and section 2.3.
+  function of 5.2, and the package search of section 2.2.
 - Observable acceptance:
   1. A bound security text with `actor=Claude` for an OpenCode-authored Task
      classifies `REVIEW_PASS` through `_security_verdict` exactly when it has
@@ -551,8 +622,10 @@ state can create a DISPATCHED security claim without the hold.
      security block; a formal block in a security session is not selected.
   6. `review_result.security_claim_open(claims, claim)` returns the table of
      5.2 for each row.
-  7. Section 2.3 of this note lists every hit of the 2.2 search with
-     yes/no and the owning Task; no row is UNKNOWN.
+  7. The hand-back lists every hit of the section 2.2 search outside the
+     modules of section 2.3 and `task_submission_cli.py`, each with "names one
+     Reviewer for security: yes/no"; none is UNKNOWN, and any yes outside
+     every write list of section 9 is a BLOCKED naming the file.
 - Read: `tools/llmtool/llmtool/review_result.py`,
   `tools/llmtool/llmtool/review_transcript.py`,
   `tools/llmtool/llmtool/review_classify.py`,
@@ -560,17 +633,13 @@ state can create a DISPATCHED security claim without the hold.
   `tools/llmtool/llmtool/review_dispatch.py`,
   `tools/llmtool/llmtool/task_completion.py`,
   `tools/llmtool/llmtool/task_advance.py` (lines 3680-3990 and 5400-5610),
-  `tools/llmtool/llmtool/task_submission_cli.py`,
-  `tools/llmtool/llmtool/task_review.py`,
-  `tools/llmtool/llmtool/task_review_part2.py`,
-  `tools/llmtool/llmtool/active_pm_inbox.py`, and for the search every other
-  module under `tools/llmtool/llmtool/`;
+  and for the search every module under `tools/llmtool/llmtool/` except
+  `task_submission_cli.py` (Task 4 reads it);
   `.claude/skills/ai-team-delivery/formal-verdict.md`,
   `docs/design/review-reader-inventory-2680.md`, this note, and the pinning
   tests below.
 - Write: `tools/llmtool/llmtool/review_result.py`,
   `tools/llmtool/llmtool/review_transcript.py`,
-  `docs/design/security-reviewer-routing-289.md` (section 2.3 only),
   `tools/llmtool/tests/test_security_verdict_any_reviewer_289.py` (new),
   `tools/llmtool/tests/test_security_comment_marker_3806.py`,
   `tools/llmtool/tests/test_review_transcript.py`.
@@ -597,9 +666,14 @@ state can create a DISPATCHED security claim without the hold.
   4. A claim whose Reviewer registration names another Reviewer, a claim of a
      route that ends COMPLETED (Codex, AGY), or a formal, ruling or
      unknown-kind claim, is refused with nothing written.
-  5. The store accepts exactly these two security transitions and still
-     refuses every other new security transition; the Task states whether the
-     store refused them before (from reading `task_store.py`).
+  5. The store accepts exactly the three security transitions of 5.1
+     (`CLAIMED -> DISPATCHED`, `DISPATCHED -> COMPLETED`, `DISPATCHED ->
+     UNKNOWN` with a fixed `failure_reason`) for a non-`CODEX_CLI` security
+     claim, and still refuses them for a `CODEX_CLI` security claim and every
+     other security transition with `REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID`.
+     Before this Task all three were refused (S17, S18).
+  6. Formal and ruling claim transitions are unchanged (the existing
+     `test_task_store.py` cases pass unchanged).
 - Read: `tools/llmtool/llmtool/task_store.py`,
   `tools/llmtool/llmtool/review_result.py`,
   `tools/llmtool/llmtool/review_transcript.py`,
@@ -666,10 +740,10 @@ state can create a DISPATCHED security claim without the hold.
 ### Task 4: dispatch hold, configured security Reviewer, AGY security adapter
 
 - Goal: section 4, the dispatch hold of 5.2, the AGY part of 6.2, S10, S11,
-  S13, the prompt actor of 6.2, and S15. Rule-file parts (`policy.json`,
-  `formal-verdict.md`) need the approval the PM records for rule changes;
-  without it the Task delivers the code with the key absent, and the
-  rule-file edits wait.
+  S13, the prompt actor of 6.2, and the reading of `task_submission_cli.py`
+  in section 2.2. The `policy.json` value needs the approval the PM records
+  for rule changes; without it the Task delivers the code with the key
+  absent, and the value waits.
 - Observable acceptance:
   1. `dispatch_review(kind=security)` refuses `SECURITY_REVIEW_IN_PROGRESS`,
      writing nothing, while another security claim at the PR and head is open
@@ -702,6 +776,11 @@ state can create a DISPATCHED security claim without the hold.
      claim from its marker, so the advance post guard allows it.
   8. The security prompt sent to a Claude or AGY Reviewer names that
      Reviewer's actor in its marker template.
+  9. When the store refuses a security claim write after the Reviewer session
+     started, the claim the error path leaves is open by the table of 5.2
+     (so the hold applies), never ended without a session id.
+  10. The hand-back states, for each `task_submission_cli.py` function named in
+     section 2.2, whether it names one Reviewer for security.
 - Read: `tools/llmtool/llmtool/review_dispatch.py`,
   `tools/llmtool/llmtool/review_result.py`,
   `tools/llmtool/llmtool/repair_policy.py`,
@@ -711,15 +790,18 @@ state can create a DISPATCHED security claim without the hold.
   `tools/llmtool/llmtool/task_completion.py`,
   `tools/llmtool/llmtool/worker_dispatch.py`,
   `tools/llmtool/llmtool/worker_availability.py`,
-  `tools/llmtool/llmtool/task_submission_cli.py` (`run_task_review_prompt`),
+  `tools/llmtool/llmtool/task_submission_cli.py` (the functions of section
+  2.2, in line ranges),
+  `tools/llmtool/llmtool/task_store.py` (lines 7560-7700, read only),
   `tools/llmtool/llmtool/task_advance.py` (lines 3395-3440 only),
   `AGENTS.md`, `.claude/skills/ai-team-delivery/formal-verdict.md`, this
   note, and the pinning tests below.
 - Write: `tools/llmtool/llmtool/review_dispatch.py`,
   `tools/llmtool/llmtool/repair_policy.py`,
   `tools/llmtool/llmtool/repair_policy_limits.py`,
+  `tools/llmtool/llmtool/task_submission_cli.py` (`run_task_review_prompt`
+  only, and only if acceptance 8 needs it),
   `tools/llmtool/policy.json`,
-  `.claude/skills/ai-team-delivery/formal-verdict.md`,
   `tools/llmtool/tests/test_security_reviewer_selection_289.py` (new),
   `tools/llmtool/tests/test_security_review_bound_dispatch_3628.py`,
   `tools/llmtool/tests/test_review_dispatch.py`,
@@ -736,47 +818,69 @@ state can create a DISPATCHED security claim without the hold.
   naming it so the PM adds it to the write list (file contents were not read
   here).
 
+### Rule-file changes (PM, not a Developer Task)
+
+S15 (`.claude/skills/ai-team-delivery/formal-verdict.md:63-65`) and S16
+(`AGENTS.md:60`, the "usual formal Security ... Reviewer" sentence for
+OpenCode) are rule-file text. They are changed by the PM as an approved rule
+change after Task 4 lands, not by a Developer Task: they need the approval
+the PM records for rule changes, and the Claude Developer route refuses any
+write under `.claude/` before it starts (`developer_routes/claude.py:83-89`,
+`339-340`, `CLAUDE_PROTECTED_WRITE`, #3236). Neither file is in any write list
+above.
+
 ## 10. Files over 512 KiB a later Task must read
 
-Measured with the Read tool, which reports a file's size when it is over its
-256 KB single-read cap; no shell was used.
+Sizes: `task_submission_cli.py` was measured by the Reviewer on the PR. The
+others were measured here with the Read tool, which refuses a whole-file read
+over 256 KB and reports the size; a file it returns without that refusal is
+under 256 KB. No shell was used.
 
-| File | Measured | Over 512 KiB? | Needed by |
+| File | Size | Over 512 KiB (524,288 bytes)? | Needed by |
 | --- | --- | --- | --- |
-| `tools/llmtool/llmtool/task_advance.py` | 505.9 KB (Read tool report) | No: about 518,100 bytes even if KB means KiB, below 524,288 | Task 1 (ranges), Task 3 (read and write), Task 4 (range) |
-| `tools/llmtool/llmtool/review_dispatch.py`, `task_completion.py`, `review_result.py`, the other `read_paths` files | read without a size report, so under 256 KB | No | Tasks 1 to 4 |
-| `tools/llmtool/llmtool/task_submission_cli.py` (15,335 lines by file search) | not measured: outside this note's read list | UNKNOWN; likely over 512 KiB at that line count | Task 1, Task 2 (`_screen_text`), Task 4 (`run_task_review_prompt`) |
-| `tools/llmtool/llmtool/task_store.py` (7,888 lines by file search) | not measured: outside this note's read list | UNKNOWN | Task 2 (read and write) |
+| `tools/llmtool/llmtool/task_submission_cli.py` | 787,945 bytes (Reviewer, on the PR) | **Yes** | Task 2 (`_screen_text`, range), Task 4 (section 2.2 functions, ranges; may edit `run_task_review_prompt`) |
+| `tools/llmtool/llmtool/task_advance.py` | 505.9 KB (Read tool) | No: at most 518,042 bytes even if KB means KiB | Task 1 (ranges), Task 3 (read and write), Task 4 (range) |
+| `tools/llmtool/llmtool/task_store.py` | 414.1 KB (Read tool) | No | Task 2 (read and write), Task 4 (range) |
+| `tools/llmtool/llmtool/review_dispatch.py` | under 256 KB (returned by the Read tool without the size refusal; 3,953 lines) | No | Tasks 1 to 4 |
+| Every other file in this note's read list | not measured in bytes; line counts by file search: code files at most 2,141 lines (`review_repair.py`), rule and JSON files at most 626 lines (`review-reader-inventory-2680.md`); over 512 KiB would need an average above 245 bytes per line, and no file was refused by the Read tool for size where it was read | No | Tasks 1 to 4 |
 
-`task_advance.py` is close to the bound; Task 3 adds code to it, so after Task
-3 it is likely over 512 KiB, and any later Task that reads it must be on a
-route that can.
+`task_advance.py` is between about 6,200 bytes (if KB means KiB) and 18,400
+bytes (if KB means 1,000 bytes) below the bound; Task 3 adds code to
+it, so after Task 3 it is likely over 512 KiB, and the table below then
+applies to it too.
 
-Which Developer routes can read a file over 512 KiB: the Claude Developer
-route can read any file in line ranges (this run read `task_advance.py` and
-`review_dispatch.py` that way). For AGY, OpenCode and `gw-agent` the per-file
-read limits are in route code and configuration
-(`tools/llmtool/llmtool/developer_routes/`, `opencode_direct_developer.py`,
-`developer-routes.json`) outside this note's read list: UNKNOWN.
-Recommendation: dispatch Task 1, Task 2 and Task 3, which read or write
-`task_submission_cli.py`, `task_store.py` or `task_advance.py`, to the Claude
-Developer, with a cross-family formal Reviewer as usual. Before dispatching any
-of them to another route the PM measures the file and checks that route's
-limit.
+Which Developer routes can read `task_submission_cli.py` (and any file over
+512 KiB):
+
+| Route | Can read it? | Evidence |
+| --- | --- | --- |
+| Claude Developer | **Yes**, in line ranges | The route sets no per-file read size limit: `ClaudeRoute.validate_request` (`developer_routes/claude.py:334-358`) checks only the prompt size (`max_prompt_bytes` 5,242,880, `developer-routes.json:26`) and `.claude/` writes, and binds the read scope to `read_paths` (356-357). Its Read tool reads up to 256 KB per call by line range; this run read `task_store.py` (414.1 KB) and `task_advance.py` (505.9 KB) that way. |
+| AGY | **Yes** as far as llmtool goes | `AgyRoute` checks only the prompt size (`developer_routes/agy.py:65-66`); `developer-routes.json:4-15` sets no per-file limit. The AGY CLI reads the file with its own tools in the worktree. |
+| OpenCode | **Yes** as far as llmtool goes | `_screen_sources` reads every `read_paths` file whole with no size cap (`opencode_direct_developer.py:490-567`, 65,536-byte chunks to end of file), and the permission envelope allows `read` on each path (582-583). Auto compaction is off (610), so a whole-file read of this size stays in the model's context; prefer ranged reads or another route. |
+| `gw-agent` | **No** | Each tool result is capped at 262,144 bytes (`max_tool_result_bytes`, `developer-routes.json:51`; bound 1,048,576 at `developer_routes/gw_agent.py:42`), and the model context cap is 32,768 tokens (`context_cap_tokens`, `developer-routes.json:38`). A 787,945-byte file cannot be read whole or held in that context. |
+
+Recommendation: dispatch Task 2 and Task 4, which read
+`task_submission_cli.py`, to the Claude Developer; Task 1 and Task 3 also to
+the Claude Developer because of `review_dispatch.py` and `task_advance.py`
+size and ranged reading. None of the four Tasks writes under `.claude/`
+(section 9, "Rule-file changes"), so the Claude route's protected-write
+refusal does not apply. A cross-family formal Reviewer reviews each as usual.
 
 ## 11. Self-check against the Task acceptance
 
 - (a) to (e): sections 5, 4, 6, 7 and 8, each with code locations.
 - No reviewer or model fixed in code, family separation kept, every formal
   Reviewer route (Claude, Codex, AGY) can do security: sections 1, 4, 6.2.
-- Every place that names one security Reviewer: section 2.1 for the read list;
-  section 2.2 names the remaining modules and assigns them to Task 1, which
-  completes 2.3. Not met in full by this note: the modules in 2.2 were outside
-  its read list.
+- Every place that names one security Reviewer: sections 2.1 and 2.3 for every
+  module and rule file in the read list (each either has locations or is
+  stated to have none); section 2.2 names the one module outside it,
+  `task_submission_cli.py`, and assigns it to Task 4.
+- Verified commit: `3c090b49f1a154fdfa538450571f5a0c61c49399` (header).
 - Collecting a dispatched claim, the hold, and why it cannot loop: sections 5.1
-  to 5.3 (with the loop conditions in section 3).
+  to 5.3 (with the loop conditions, including the store refusal, in
+  section 3).
 - Ordered Tasks with goal, acceptance, read and write lists, pinning tests,
-  and no overlap between write lists: section 9.
-- Files over 512 KiB and routes: section 10. Two sizes and the non-Claude
-  route limits are UNKNOWN because those files were outside the read list.
+  and no overlap between write lists: section 9. This note is in no write
+  list.
+- Files over 512 KiB and routes: section 10, with no UNKNOWN.
 - Only this note is written.
