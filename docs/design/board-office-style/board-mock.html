@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>任務白板・辦公室風格草圖</title>
+<style>
+/* VOICE: the same pixel office, flattened into a board you can read fast
+   IDEA: each column is one room of the office, seen from the front, with its resident on the name plate
+   PICTURE: the board itself; tickets are the office's paper tickets, enlarged
+   COLOUR and TYPE: the office room colours; system monospace, 3px ink borders, hard shadows
+   LAYOUT: bar, wall strip, blocked board, waiting-outside lane, then columns that scroll sideways */
+:root { --ink: #3b2f3a; --muted: #6b5f66; --paper: #faf6f0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+* { box-sizing: border-box; min-width: 0; }
+body { margin: 0; background: #efe6da; color: var(--ink); overflow-x: clip;
+  font: 13px/1.45 ui-monospace, "SF Mono", Menlo, "PingFang TC", "Noto Sans TC", monospace; }
+button { font: inherit; color: inherit; cursor: pointer; }
+button:focus-visible, select:focus-visible { outline: 3px solid #5b61d6; outline-offset: 2px; }
+.spr { image-rendering: pixelated; display: block; flex: none; }
+/* bar */
+.top { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 8px 14px; background: var(--ink); color: #fff; }
+.top h1 { font-size: 16px; margin: 0; display: flex; align-items: center; gap: 8px; }
+.top h1 i { width: 14px; height: 14px; background: #ffd76b; border: 3px solid #fff; display: inline-block; }
+.tabs { display: flex; gap: 4px; }
+.tabs a { color: #fff; text-decoration: none; padding: 3px 10px; border: 3px solid transparent; }
+.tabs a.on { background: #fff; color: var(--ink); border-color: #fff; }
+.sample { margin-left: auto; background: #fff3c4; color: var(--ink); border: 3px solid #fff; padding: 1px 8px; font-size: 12px; }
+.filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 14px; background: #f7e6d6; border-bottom: 6px solid #c9a27a; }
+.filters label { display: flex; align-items: center; gap: 6px; background: #fff; border: 3px solid var(--ink); padding: 2px 8px; min-height: 36px; }
+.filters select { font: inherit; border: 0; background: none; color: var(--ink); min-height: 28px; }
+.pill { background: #fff; border: 3px solid var(--ink); padding: 2px 10px; min-height: 36px; }
+.pill.on { background: var(--ink); color: #fff; }
+.wall { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 14px 0; }
+.wall div { background: #fff; border: 3px solid var(--ink); padding: 1px 10px; box-shadow: 3px 3px 0 rgba(59,47,58,.2); }
+.wall b { font-size: 16px; }
+/* lanes */
+.lane { margin: 10px 14px 0; border: 4px solid var(--ink); box-shadow: 4px 4px 0 rgba(59,47,58,.25); padding: 8px 10px 10px;
+  background-image: linear-gradient(rgba(255,255,255,.28) 2px, transparent 2px), linear-gradient(90deg, rgba(255,255,255,.28) 2px, transparent 2px); background-size: 32px 32px; }
+.lane .cards { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-start; }
+.lane .cards .tk { width: 240px; }
+.plate { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.plate .name { background: #fff; border: 3px solid var(--ink); padding: 0 8px; font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 6px; }
+.plate .name i { width: 10px; height: 10px; display: inline-block; }
+.plate .cnt { background: var(--ink); color: #fff; padding: 1px 8px; font-size: 12px; }
+.plate .hint { color: var(--muted); font-size: 12px; }
+/* columns */
+.cols { display: flex; gap: 12px; padding: 12px 14px 18px; overflow-x: auto; scroll-snap-type: x proximity; align-items: flex-start; }
+.col { flex: none; width: 248px; scroll-snap-align: start; border: 4px solid var(--ink); box-shadow: 4px 4px 0 rgba(59,47,58,.25);
+  background-image: linear-gradient(rgba(255,255,255,.28) 2px, transparent 2px), linear-gradient(90deg, rgba(255,255,255,.28) 2px, transparent 2px); background-size: 32px 32px; }
+.col .head { padding: 8px 8px 0; }
+.scene { height: 58px; display: flex; align-items: flex-end; gap: 6px; padding: 0 8px; border-bottom: 4px solid rgba(59,47,58,.25); position: relative; overflow: hidden; }
+.scene .say { font-size: 11px; color: var(--muted); align-self: center; background: rgba(255,255,255,.65); padding: 0 4px; }
+.col .cards { display: flex; flex-direction: column; gap: 8px; padding: 8px; }
+/* ticket */
+.tk { display: flex; align-items: stretch; background: #fff; border: 3px solid var(--ink); box-shadow: 3px 3px 0 rgba(59,47,58,.28); padding: 0; text-align: left; width: 100%; }
+.tk:hover { background: #fff8e2; }
+.tk.sel { outline: 3px solid #5b61d6; }
+.tk .bar { width: 8px; flex: none; }
+.tk .in { padding: 4px 6px 5px; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.tk .l1 { display: flex; align-items: baseline; gap: 6px; }
+.tk .l1 b { font-size: 14px; white-space: nowrap; }
+.tk .l1 small { color: var(--muted); font-size: 11px; margin-left: auto; white-space: nowrap; }
+.tk .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tk .now { font-size: 12px; color: var(--muted); }
+.tk .now.bad { color: #b3261e; } .tk .now.good { color: #1f7a3d; } .tk .now.wait { color: #9a5a00; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-top: 2px; }
+.chip { font-size: 11px; padding: 0 4px; border: 2px solid var(--ink); background: #fff; white-space: nowrap; line-height: 16px; }
+.chip.fix { background: var(--ink); color: #fff; } .chip.dbg { background: #5b3fa8; color: #fff; border-color: #5b3fa8; }
+.chip.run { background: #fff3c4; } .chip.stuck { background: #ffd9b0; } .chip.ok { background: #2f9e58; color: #fff; border-color: #2f9e58; }
+.who { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; white-space: nowrap; }
+.who.busy canvas { animation: hop .55s steps(4) infinite; }
+@keyframes hop { 0%,100% { transform: translateY(0) scale(1.06,.94); } 40% { transform: translateY(-3px) scale(.96,1.04); } }
+.spark { color: #e8a12d; animation: tw .7s steps(2) infinite; }
+@keyframes tw { 50% { opacity: .2; } }
+.fold { background: #fff; border: 3px solid var(--ink); padding: 3px 8px; text-align: left; width: calc(100% - 6px);
+  box-shadow: 3px 3px 0 #fff, 3px 3px 0 3px var(--ink), 6px 6px 0 #fff, 6px 6px 0 3px var(--ink); margin-bottom: 6px; }
+.fold.open { box-shadow: none; background: var(--ink); color: #fff; width: 100%; margin-bottom: 0; }
+/* robots, truck */
+.bot.work { animation: jig .3s steps(2) infinite; }
+@keyframes jig { 50% { transform: translateY(-2px) rotate(-2deg); } }
+.belt { position: absolute; left: 0; right: 0; bottom: 0; height: 6px; background: repeating-linear-gradient(90deg, #6b7890 0 10px, #9aa6bb 10px 20px); animation: belt .6s linear infinite; }
+@keyframes belt { to { background-position: 20px 0; } }
+/* detail */
+#detail { position: fixed; right: 12px; bottom: 12px; width: min(400px, calc(100vw - 24px)); max-height: min(76vh, 620px); overflow: auto; z-index: 20;
+  background: #fffdf6; border: 4px solid var(--ink); box-shadow: 6px 6px 0 rgba(59,47,58,.35); padding: 0 12px 12px; display: none; }
+#detail.open { display: block; }
+#detail .clip { position: sticky; top: 0; margin: 0 -12px 8px; padding: 6px 44px 6px 12px; background: #c9955e; border-bottom: 4px solid var(--ink); font-weight: 700; }
+#detail .x { position: absolute; right: 6px; top: 4px; border: 3px solid var(--ink); background: #fff; min-height: 30px; padding: 0 8px; z-index: 2; }
+#detail .kv { display: grid; grid-template-columns: 6.5em minmax(0,1fr); gap: 3px 8px; font-size: 12px; }
+#detail .kv div:nth-child(odd) { color: var(--muted); }
+#detail h3 { font-size: 12px; margin: 10px 0 4px; border-bottom: 3px solid var(--ink); }
+#detail ul { margin: 0; padding-left: 16px; font-size: 12px; }
+.foot { padding: 0 14px 20px; color: var(--muted); font-size: 12px; }
+.foot summary { cursor: pointer; font-weight: 700; color: var(--ink); }
+@media (max-width: 600px) {
+  .col { width: 78vw; } .lane .cards .tk { width: 100%; } .sample { margin-left: 0; } .top h1 { font-size: 15px; }
+  .cols { scroll-snap-type: x mandatory; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="top">
+  <h1><i></i>llmtool 任務白板</h1>
+  <nav class="tabs" aria-label="頁面"><a href="#">主頁</a><a href="#">辦公室</a><a href="#" class="on">任務白板</a><a href="#">終端機 ↗</a></nav>
+  <span class="sample">草圖・假資料，單號都是假的</span>
+</div>
+<div class="filters">
+  <label>專案 <select id="fProj"><option value="">全部</option><option>llmtool</option><option>antempire</option></select></label>
+  <label>Agent <select id="fAgent"><option value="">全部</option></select></label>
+  <button class="pill" id="fRun" aria-pressed="false">✦ 只看正在跑的</button>
+  <button class="pill" id="fDense" aria-pressed="false">精簡卡片</button>
+</div>
+<div class="wall" id="wall"></div>
+<section class="lane" id="blocked" style="background-color:#ff9f9f"></section>
+<section class="lane" id="external" style="background-color:#d8d0c8"></section>
+<div class="cols" id="cols"></div>
+<div class="foot">
+  <details>
+    <summary>這張草圖怎麼對到現在的白板</summary>
+    <ul>
+      <li>欄位和順序跟現在的白板一樣：待建任務、待派工、開發中、測試中、審查中、修復中、等待合併、已完成；上面的阻塞和等外部也一樣。</li>
+      <li>每一欄用辦公室同一間房間的底色，名牌下面是那間房間的住戶：PM、開發小圓球、測試機器人、審查員、貨車。</li>
+      <li>卡片就是辦公室的單子放大：左邊色條是誰寫的；「修×N」「D×N」「⚙」跟辦公室同一套標記。</li>
+      <li>卡片上的小圓球是負責的開發 AI，正在跑的會跳、旁邊有 ✦。</li>
+      <li>一欄超過 6 張會摺成「▤ +N」，點一下攤開、再點收回。點卡片看詳細。</li>
+      <li>「只看正在跑的」和「精簡卡片」是這張草圖新加的想法，現在的白板沒有。</li>
+    </ul>
+  </details>
+</div>
+<div id="detail" role="dialog" aria-label="單子詳細"></div>
+
+<script>
+{
+  const INK = "#3b2f3a";
+  const el = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
+  function shade(c, f) {
+    const r = parseInt(c.slice(1, 3), 16), g = parseInt(c.slice(3, 5), 16), b = parseInt(c.slice(5, 7), 16);
+    const m = v => f >= 1 ? Math.round(v + (255 - v) * Math.min(f - 1, 1) * 0.6) : Math.round(v * f);
+    return "rgb(" + m(r) + "," + m(g) + "," + m(b) + ")";
+  }
+  const pal = c => ({ b: c, h: shade(c, 1.55), s: shade(c, 0.82), e: INK, c: "#ff8fa3", w: "#fff", l: "#fff", k: "#ff6b81", d: "#8fd3ff" });
+  function sprite(rows, p, px) {
+    let w = 0; for (const r of rows) w = Math.max(w, r.length);
+    const c = document.createElement("canvas"); c.width = w; c.height = rows.length; c.className = "spr";
+    c.style.width = w * px + "px"; c.style.height = rows.length * px + "px"; c.setAttribute("aria-hidden", "true");
+    const g = c.getContext("2d");
+    rows.forEach((row, y) => { for (let x = 0; x < row.length; x++) { const ch = row[x]; if (ch === ".") continue; g.fillStyle = ch === "o" ? INK : (p[ch] || INK); g.fillRect(x, y, 1, 1); } });
+    return c;
+  }
+  const BODY = ["....oooooooo....", "..oobbbbbbbboo..", ".obhhhbbbbbbbbo.", ".obhhbbbbbbbbbo.", "obhbbbbbbbbbbbbo", "obbbbbbbbbbbbbbo",
+    "obbbbbbbbbbbbbbo", "obbbbbbbbbbbbbbo", "obbbbbbbbbbbbbso", "obbbbbbbbbbbbsso", ".obbbbbbbbbbsso.", "..oosssssssoo...", "....ooooooo....."];
+  const FACE = {
+    normal: { 5: "....we....we....", 6: "....ee....ee....", 7: "....ee....ee....", 8: "..cc........cc.." },
+    focus: { 3: "...e........e...", 4: "....ee....ee....", 6: "....we....we....", 7: "....ee....ee....", 8: "..cc........cc.." },
+    worry: { 2: ".............d..", 3: ".....e....e.dd..", 4: "...ee......ee...", 6: "....we....we....", 7: "....ee....ee....", 8: "..cc........cc.." },
+    sleep: { 6: "...e..e..e..e...", 7: "....ee....ee....", 8: "..cc........cc.." },
+    happy: { 5: "....ee....ee....", 6: "...e..e..e..e...", 8: ".ccc........ccc.", 9: "..c..........c.." }
+  };
+  function blob(color, face, px) {
+    const rows = BODY.map((r, i) => {
+      const f = (FACE[face] || FACE.normal)[i]; if (!f) return r;
+      return r.split("").map((ch, x) => f[x] !== "." ? f[x] : ch).join("");
+    });
+    return sprite(rows, pal(color), px);
+  }
+  const ROBOT = ["..oooooooooo..", ".obbbbbbbbbbo.", ".obwwwwwwwwbo.", ".obwkwwwwkwbo.", ".obwwwwwwwwbo.", ".obbbbbbbbbbo.", ".obbllllllbbo.", ".obbbbbbbbbbo.", ".obssssssssbo.", "..oooooooooo..", "...oo....oo..."];
+  const ART = {
+    shelf: [["oooooooooooo", "owwwwwwwwwwo", "orrbyygbbrro", "orrbyygbbrro", "owwwwwwwwwwo", "obbgrryyggbo", "obbgrryyggbo", "oooooooooooo"], { w: "#c9955e", r: "#ff8fa3", b: "#7fb7ff", y: "#ffd76b", g: "#8ddba0" }],
+    desk: [["oooooooooooooooo", "owwwwwwwwwwwwwwo", "oooooooooooooooo", ".o............o."], { w: "#f1c98f" }],
+    truck: [["......oooooo..", "......owwwbbo.", "ooooooowwwbbbo", "occccccwwwwwwo", "occccccwwwwwwo", "oooooooooooooo", ".okko....okko.", "..oo......oo.."], { c: "#ffd76b", w: "#fff", b: "#8fd3ff", k: "#8b93a6" }],
+    boxes: [["..oooooo..", "..obbbbo..", "..obddbo..", "oooooooooo", "obbbbobbbo", "obddbobddo", "oooooooooo"], { b: "#e0b36a", d: "#c48d43" }],
+    hammer: [[".ooooooo.", "obbbbbbbo", "obbssssso", ".ooohooo.", "...oho...", "...oho...", "...ooo..."], { b: "#cfd3dc", s: "#a4a9b6", h: "#c98f5a" }],
+    stamp: [["..oo..", ".oooo.", "..oo..", "oooooo", "orrrro", "oooooo"], { r: "#8a55e0" }],
+    mailbox: [["oooooooo..", "owwwwwwo..", "orrrrrrooo", "orrrrrrokk", "orrrrrrooo", "oooooooo..", "...oo.....", "..oooo...."], { w: "#fff", r: "#ff8fa3", k: "#ffd76b" }],
+    sign: [["oooooooooo", "oyyyyyyyyo", "oyyyyyyyyo", "oooooooooo", "....oo....", "...oooo..."], { y: "#ffe08a" }]
+  };
+  const art = (n, px) => sprite(ART[n][0], ART[n][1], px || 3);
+
+  const ROUTE = { claude: ["Claude", "#ff9a5a"], agy: ["AGY", "#5aa9ff"], opencode: ["OpenCode", "#5fcf9a"], "gw-agent": ["家用 LLM", "#a98bff"] };
+  const COLS = [
+    ["issues", "待建任務", "#e3d3b3", "#c08a2b", "GitHub 開著、還沒建任務"],
+    ["queued", "待派工", "#ffc48c", "#f2643c", "PM 建好任務，等派人"],
+    ["developing", "開發中", "#a6d6ff", "#2f8fe0", "開發 AI 正在寫"],
+    ["testing", "測試中", "#c5cede", "#169e8e", "EC2 和 CI 在跑"],
+    ["reviewing", "審查中", "#d2b5ff", "#8a55e0", "另一家 AI 正式審查"],
+    ["repairing", "修復中", "#ffe066", "#d9920f", "審查沒過，原作者修"],
+    ["merging", "等待合併", "#9be3a0", "#3c9a3c", "PASS，等上車"],
+    ["done", "已完成", "#e9e4dc", "#6b5f66", "24 小時內出貨"]
+  ];
+  const STEP = {
+    ISSUE: "Issue 開著", QUEUED: "已建立，尚未派工", DEVELOPER_RUNNING: "Developer 執行中", RUN_REMOTE_TEST: "待 EC2／CI 測試",
+    DISPATCH_REVIEW: "待派審查", RECORD_REVIEW_RESULT: "審查中", REPAIR_REVIEW: "審查沒過，待修復", WAITING_REPAIR: "修復執行中",
+    READY_FOR_INTEGRATION: "審查 PASS，待合併", DONE: "已合併", WAITING_OWNER: "等你決定", DEVELOPER_FAILED: "Developer 沒成功，等 PM"
+  };
+  const TITLES = ["監控頁加 Debug 診所", "EC2 測試逾時重試", "白板欄位對齊終端", "派工檔格式檢查", "審查紀錄去重", "D6 工作樹清理", "Telegram 通知精簡",
+    "Mac CI 標籤等待", "PM 收件匣排序", "額度用完自動暫停", "合併列車上限檢查", "診斷書欄位驗證", "lineage 計數修正", "Owner 信箱摘要", "敏感路徑掃描", "測試輸出節錄長度"];
+  let n = 3700;
+  const card = (column, step, route, o) => { n++; return Object.assign({ id: n, column, step, route, issue: n, pr: null, title: TITLES[n % TITLES.length],
+    mins: 3 + (n * 7) % 40, repairs: 0, debugs: 0, running: "", project: n % 9 ? "llmtool" : "antempire" }, o || {}); };
+  const cards = [];
+  for (let i = 0; i < 9; i++) cards.push(card("issues", "ISSUE", ""));
+  for (let i = 0; i < 4; i++) cards.push(card("queued", "QUEUED", ""));
+  cards.push(card("developing", "DEVELOPER_RUNNING", "claude", { running: "developer" }), card("developing", "DEVELOPER_RUNNING", "claude", { running: "developer" }),
+    card("developing", "DEVELOPER_RUNNING", "agy", { running: "developer" }), card("developing", "DEVELOPER_RUNNING", "gw-agent"), card("developing", "DEVELOPER_RUNNING", "opencode", { running: "developer" }));
+  cards.push(card("testing", "RUN_REMOTE_TEST", "agy", { pr: 3781, running: "ec2", mach: "EC2" }), card("testing", "RUN_REMOTE_TEST", "claude", { pr: 3782, running: "ci", mach: "Linux CI" }),
+    card("testing", "RUN_REMOTE_TEST", "opencode", { pr: 3784, repairs: 1 }));
+  cards.push(card("reviewing", "RECORD_REVIEW_RESULT", "agy", { pr: 3771, running: "reviewer", rev: "codex 審查" }), card("reviewing", "RECORD_REVIEW_RESULT", "gw-agent", { pr: 3772, running: "reviewer", rev: "claude 審查" }),
+    card("reviewing", "DISPATCH_REVIEW", "claude", { pr: 3773 }), card("reviewing", "DISPATCH_REVIEW", "agy", { pr: 3775, stuck: true, mins: 47 }));
+  cards.push(card("repairing", "WAITING_REPAIR", "agy", { pr: 3761, repairs: 2, running: "developer" }), card("repairing", "REPAIR_REVIEW", "claude", { pr: 3762, repairs: 1 }),
+    card("repairing", "REPAIR_REVIEW", "gw-agent", { pr: 3763, repairs: 3, debugs: 1, rca: true }), card("repairing", "REPAIR_REVIEW", "agy", { pr: 3751, repairs: 3, debugNow: "codex-debug" }));
+  cards.push(card("merging", "READY_FOR_INTEGRATION", "claude", { pr: 3741, pass: true }), card("merging", "READY_FOR_INTEGRATION", "gw-agent", { pr: 3742, pass: true }));
+  for (let i = 0; i < 8; i++) cards.push(card("done", "DONE", ["claude", "agy", "opencode", "gw-agent"][i % 4], { pr: 3720 + i, pass: true, repairs: i % 3 }));
+  cards.push(card("blocked", "WAITING_OWNER", "claude", { pr: 3732, mins: 62 }), card("blocked", "DEVELOPER_FAILED", "gw-agent", { mins: 18 }));
+  cards.push(card("external", "RUN_REMOTE_TEST", "agy", { pr: 3731, wait: "等 EC2 時段", stage: "測試中" }));
+
+  const label = c => c.pr ? "PR #" + c.pr : "#" + c.issue;
+  const state = { proj: "", agent: "", run: false, dense: false, open: {} };
+  const show = c => (!state.proj || c.project === state.proj) && (!state.agent || c.route === state.agent) && (!state.run || c.running || c.debugNow);
+
+  function ticket(c) {
+    const b = el("button", "tk"); b.type = "button";
+    const bar = el("span", "bar"); bar.style.background = c.route ? ROUTE[c.route][1] : "#b9aec0"; b.appendChild(bar);
+    const inn = el("span", "in");
+    const l1 = el("span", "l1"); l1.appendChild(el("b", null, label(c)));
+    if (c.pr) l1.appendChild(el("small", null, "#" + c.issue));
+    inn.appendChild(l1);
+    inn.appendChild(el("span", "title", c.title));
+    if (!state.dense) {
+      const cls = c.column === "blocked" ? "bad" : c.column === "external" ? "wait" : c.pass ? "good" : "";
+      inn.appendChild(el("span", "now " + cls, c.debugNow ? "AI Debug 診斷中（" + c.debugNow + "）" : c.wait ? "⏳ " + c.wait : STEP[c.step] || c.step));
+    }
+    const ch = el("span", "chips");
+    if (c.route) {
+      const w = el("span", "who" + (c.running === "developer" ? " busy" : ""));
+      w.appendChild(blob(ROUTE[c.route][1], c.running === "developer" ? (c.column === "repairing" ? "worry" : "focus") : c.column === "done" ? "happy" : "normal", 1));
+      w.appendChild(document.createTextNode(ROUTE[c.route][0]));
+      if (c.running === "developer") w.appendChild(el("span", "spark", "✦"));
+      ch.appendChild(w);
+    }
+    if (c.mach) ch.appendChild(el("span", "chip run", "⚙ " + c.mach));
+    if (c.rev) ch.appendChild(el("span", "chip run", "✦ " + c.rev));
+    if (c.repairs) ch.appendChild(el("span", "chip fix", "修×" + c.repairs));
+    if (c.debugs || c.debugNow) ch.appendChild(el("span", "chip dbg", "D×" + (c.debugs || 0) + (c.rca ? " ✓" : "") + (c.debugNow ? " 看診中" : "")));
+    if (c.pass) ch.appendChild(el("span", "chip ok", "PASS"));
+    ch.appendChild(el("span", "chip" + (c.stuck ? " stuck" : ""), (c.stuck ? "… " : "") + "在此區 " + c.mins + " 分"));
+    inn.appendChild(ch); b.appendChild(inn);
+    b.setAttribute("aria-label", label(c) + " " + c.title);
+    b.addEventListener("click", () => detail(c, b));
+    return b;
+  }
+  function plate(name, tag, count, hint) {
+    const p = el("div", "plate"), nm = el("span", "name"), sq = el("i"); sq.style.background = tag;
+    nm.appendChild(sq); nm.appendChild(document.createTextNode(name)); p.appendChild(nm);
+    p.appendChild(el("span", "cnt", String(count))); if (hint) p.appendChild(el("span", "hint", hint));
+    return p;
+  }
+  function scene(key, list) {
+    const s = el("div", "scene");
+    const busy = list.some(c => c.running);
+    const add = (node, cls) => { if (cls) node.classList.add(cls); s.appendChild(node); return node; };
+    if (key === "issues") { add(art("shelf", 4)); }
+    if (key === "queued") { const w = el("span", "who" + (list.length ? " busy" : "")); w.appendChild(blob("#f7a07a", list.length ? "focus" : "normal", 3)); add(w); add(art("desk", 3)); }
+    if (key === "developing") { const seen = {}; list.forEach(c => { if (seen[c.route]) return; seen[c.route] = 1; const w = el("span", "who" + (c.running ? " busy" : "")); w.appendChild(blob(ROUTE[c.route][1], c.running ? "focus" : "normal", 2)); add(w); }); }
+    if (key === "testing") { [["#8fd3ff", "EC2"], ["#c9f0a0", "Linux CI"], ["#e2d4ff", "Mac CI"]].forEach(m => { const r = sprite(ROBOT, pal(m[0]), 3); r.classList.add("bot"); if (list.some(c => c.mach === m[1])) r.classList.add("work"); add(r); }); if (busy) s.appendChild(el("div", "belt")); }
+    if (key === "reviewing") { [["#9aa3b5", "codex 審查"], ["#c7b6ff", "claude 審查"]].forEach(r => { const on = list.some(c => c.rev === r[1]); const w = el("span", "who" + (on ? " busy" : "")); w.appendChild(blob(r[0], on ? "focus" : "normal", 3)); add(w); }); add(art("stamp", 3)); }
+    if (key === "repairing") { const w = el("span", "who" + (busy ? " busy" : "")); w.appendChild(blob("#5aa9ff", busy ? "worry" : "normal", 3)); add(w); add(art("hammer", 3)); }
+    if (key === "merging") { add(art("truck", 4)); }
+    if (key === "done") { add(art("boxes", 4)); add(art("boxes", 3)); }
+    const say = { issues: "還沒有人接", queued: list.length ? "PM 派工中" : "沒有待派", developing: busy ? "寫程式中" : "等開工", testing: busy ? "測試在跑" : "機器閒置",
+      reviewing: busy ? "審查中" : "等審查員", repairing: busy ? "修復中" : "等原作者", merging: "等上車", done: "已出貨" }[key];
+    s.appendChild(el("span", "say", say));
+    return s;
+  }
+  function render() {
+    const cols = document.getElementById("cols"); cols.textContent = "";
+    const vis = cards.filter(show);
+    COLS.forEach(([key, name, bg, tag, hint]) => {
+      const list = vis.filter(c => c.column === key);
+      const col = el("section", "col"); col.style.backgroundColor = bg;
+      const head = el("div", "head"); head.appendChild(plate(name, tag, list.length, "")); col.appendChild(head);
+      col.appendChild(scene(key, list));
+      const body = el("div", "cards");
+      const cap = 6, folded = list.length > cap && !state.open[key];
+      (folded ? list.slice(0, cap - 1) : list).forEach(c => body.appendChild(ticket(c)));
+      if (list.length > cap) {
+        const f = el("button", "fold" + (state.open[key] ? " open" : ""), state.open[key] ? "▲ 摺回" : "▤ 還有 " + (list.length - cap + 1) + " 張");
+        f.type = "button"; f.setAttribute("aria-expanded", state.open[key] ? "true" : "false");
+        f.addEventListener("click", () => { state.open[key] = !state.open[key]; render(); });
+        body.appendChild(f);
+      }
+      if (!list.length) body.appendChild(el("div", "hint", "（空的）" + hint));
+      col.appendChild(body); cols.appendChild(col);
+    });
+    const lane = (id, key, name, tag, hint, icon) => {
+      const box = document.getElementById(id); box.textContent = "";
+      const list = vis.filter(c => c.column === key);
+      const p = plate(name, tag, list.length, hint); p.insertBefore(art(icon, 3), p.firstChild); box.appendChild(p);
+      const cs = el("div", "cards"); list.forEach(c => cs.appendChild(ticket(c)));
+      if (!list.length) cs.appendChild(el("span", "hint", "沒有 ✓"));
+      box.appendChild(cs);
+    };
+    lane("blocked", "blocked", "阻塞公告板", "#e0466e", "要有人動手的單", "mailbox");
+    lane("external", "external", "等外部", "#7a7a7a", "CI、EC2、AI 額度：會自己往下走，不用處理", "sign");
+    const wall = document.getElementById("wall"); wall.textContent = "";
+    const cnt = k => vis.filter(c => c.column === k).length;
+    [["待建", cnt("issues")], ["待派工", cnt("queued")], ["開發", cnt("developing")], ["測試", cnt("testing")], ["審查", cnt("reviewing")], ["修復", cnt("repairing")],
+      ["等合併", cnt("merging")], ["正在跑", vis.filter(c => c.running || c.debugNow).length], ["阻塞", cnt("blocked")]]
+      .forEach(([k, v]) => { const d = el("div", null, k + " "); d.appendChild(el("b", null, String(v))); wall.appendChild(d); });
+  }
+  const box = document.getElementById("detail"); let selNode = null;
+  function closeDetail() { box.classList.remove("open"); if (selNode) selNode.classList.remove("sel"); selNode = null; }
+  function detail(c, node) {
+    if (selNode) selNode.classList.remove("sel"); selNode = node; node.classList.add("sel");
+    box.textContent = "";
+    const x = el("button", "x", "✕"); x.type = "button"; x.setAttribute("aria-label", "關閉"); x.addEventListener("click", closeDetail); box.appendChild(x);
+    box.appendChild(el("div", "clip", label(c) + "　" + c.title));
+    const kv = el("div", "kv");
+    const col = COLS.find(k => k[0] === c.column);
+    [["位置", col ? col[1] : c.column === "blocked" ? "阻塞公告板" : "等外部"], ["下一步", (STEP[c.step] || c.step) + "（" + c.step + "）"],
+      ["Issue", "#" + c.issue], ["PR", c.pr ? "#" + c.pr : "尚未發布"], ["專案", c.project], ["Developer", c.route ? ROUTE[c.route][0] : "還沒派"],
+      ["執行中", c.debugNow ? "AI Debug（" + c.debugNow + "）" : c.mach ? "測試：" + c.mach : c.rev || (c.running ? "Developer" : "未觀察到")],
+      ["在此區", c.mins + " 分" + (c.stuck ? "（超過 30 分）" : "")], ["修復次數", String(c.repairs)], ["Debug 次數", String(c.debugs) + (c.rca ? "（病因已確認）" : "")]]
+      .forEach(([k, v]) => { kv.appendChild(el("div", null, k)); kv.appendChild(el("div", null, v)); });
+    box.appendChild(kv);
+    box.appendChild(el("h3", null, "工作紀錄（示意）"));
+    const ul = el("ul"); ["PM 建任務", c.route ? "派給 " + ROUTE[c.route][0] : null, c.pr ? "開 PR #" + c.pr : null, c.repairs ? "審查沒過，修了 " + c.repairs + " 次" : null, c.pass ? "審查 PASS" : null]
+      .filter(Boolean).reverse().forEach(t => ul.appendChild(el("li", null, t)));
+    box.appendChild(ul); box.classList.add("open");
+  }
+  document.addEventListener("keydown", e => { if (e.key === "Escape") closeDetail(); });
+  const fa = document.getElementById("fAgent");
+  Object.keys(ROUTE).forEach(k => { const o = el("option", null, ROUTE[k][0]); o.value = k; fa.appendChild(o); });
+  fa.addEventListener("change", () => { state.agent = fa.value; render(); });
+  document.getElementById("fProj").addEventListener("change", e => { state.proj = e.target.value; render(); });
+  const tog = (id, key) => { const b = document.getElementById(id); b.addEventListener("click", () => { state[key] = !state[key]; b.classList.toggle("on", state[key]); b.setAttribute("aria-pressed", state[key] ? "true" : "false"); render(); }); };
+  tog("fRun", "run"); tog("fDense", "dense");
+  render();
+}
+</script>
+</body>
+</html>
