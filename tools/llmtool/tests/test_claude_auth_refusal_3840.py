@@ -3,11 +3,13 @@
 A Claude CLI error result whose structured api_error_status is 401 or 403 is
 recorded as CLAUDE_AUTH_REFUSED, not CLAUDE_STATUS_FAILED. Its quota-layer FAIL
 holds claude-developer until a recovery is recorded through the existing
-worker recovery command (record_owner_recovery), bounded by MAX_RESET_WINDOW,
-instead of the 30-minute FRESH_FOR of a quota stop. Any other or no status, and
-a quota stop, are recorded and gated as before. No provider reply text is kept.
-A structured 401/403 wins over quota words in the reply or stderr (v91 F1), and
-an ordinary PASS or quota FAIL never replaces a live auth hold (v91 F2).
+worker recovery command (record_owner_recovery), instead of the 30-minute
+FRESH_FOR of a quota stop. Any other or no status, and a quota stop, are
+recorded and gated as before. No provider reply text is kept. A structured
+401/403 wins over quota words in the reply or stderr (v91 F1), and an ordinary
+PASS or quota FAIL never replaces a live auth hold (v91 F2), also when the
+auth refusal is recorded between its check and its write (v93 F1). The hold
+keeps the gate closed after its stored observation ages out (v93 F2).
 
 The record cases drive the real path of test_claude_failure_evidence: a fake
 CLI process output through the real run_route, ClaudeRoute and
@@ -39,6 +41,7 @@ from llmtool import worker_availability as wa
 from llmtool import worker_availability_quota as waq
 from llmtool import worker_dispatch
 from llmtool.developer_routes import RouteError
+from llmtool.errors import LLMToolError
 from llmtool.developer_routes import claude as claude_module
 
 try:
@@ -409,6 +412,105 @@ class AuthHoldGateTests(unittest.TestCase):
         store.record_worker_observation.assert_called_once()
         self.assertEqual(store.record_worker_observation.call_args.kwargs['evidence_sha256'],
                          waq.auth_hold_digest(WORKER))
+
+    def race_ordinary_pass(self, prior_observed):
+        """v93 F1: an auth refusal is recorded between the check and the write.
+
+        A prior ordinary quota FAIL is stored at ``prior_observed``. The first
+        read of the ordinary observation returns that view, but before the
+        observation writes, the auth refusal is recorded through the real
+        observe path. Returns the result, the read count and the held entry.
+        """
+        self.observe('CLAUDE_QUOTA_EXHAUSTED', prior_observed)
+        real_read = self.store.get_worker_observations
+        reads = []
+        injecting = []
+
+        def read():
+            view = real_read()
+            if injecting:
+                return view  # a read made by the injected auth record itself
+            reads.append(view[WORKER][wa.QUOTA_LAYER]['status'])
+            if len(reads) == 1:
+                injecting.append(True)
+                try:
+                    self.assertEqual(self.observe(AUTH, self.now), wa.QUOTA_EXHAUSTED)
+                finally:
+                    injecting.clear()
+            return view
+
+        passed = _developer(None, assignment_id='3' * 32, state='DEVELOPER_RESPONDED')
+        passed['execution']['provider_evidence'] = {'basis': 'CLI_USAGE', 'accepted': True}
+        record = {'task_id': '5' * 32, 'state': 'PM_RESPONDED', 'developer': passed}
+        with mock.patch.object(self.store, 'get_worker_observations', side_effect=read):
+            result = wa.observe(self.store, record, now=self.now + timedelta(seconds=1))
+        return result, reads, self.quota()
+
+    def assert_auth_hold(self, entry, observed):
+        self.assertEqual(entry['evidence_sha256'], waq.auth_hold_digest(WORKER))
+        self.assertEqual(entry['observed_at'], wa._stamp(observed))
+        self.assertEqual(entry['fresh_until'], wa._stamp(observed + wa.MAX_RESET_WINDOW))
+        self.assertEqual(self.refusals(), (wa.REFUSAL_CODE, wa.REFUSAL_CODE))
+
+    def test_an_auth_refusal_between_the_check_and_the_write_is_kept(self):
+        # The prior entry is fresh: the guarded write expects its FAIL.
+        result, reads, held = self.race_ordinary_pass(self.now - timedelta(minutes=5))
+        self.assertEqual(result, wa.AVAILABLE)
+        # The stale check read FAIL; the refused write read again and saw the hold.
+        self.assertEqual(reads, ['FAIL', 'FAIL'])
+        self.assertEqual(held['status'], 'FAIL')
+        self.assert_auth_hold(held, self.now)
+
+    def test_an_auth_refusal_raced_over_an_aged_out_entry_is_kept(self):
+        # The prior entry has aged out (the view reads UNKNOWN): every stored
+        # status is tried against it and each is refused once the hold is in.
+        result, reads, held = self.race_ordinary_pass(self.now - timedelta(minutes=40))
+        self.assertEqual(result, wa.AVAILABLE)
+        self.assertEqual(reads, ['UNKNOWN', 'FAIL'])
+        self.assert_auth_hold(held, self.now)
+
+    def test_the_hold_freshness_stays_within_the_store_maximum_age(self):
+        self.observe(AUTH, self.now)
+        entry = self.quota()
+        stored = (datetime.strptime(entry['fresh_until'], '%Y-%m-%dT%H:%M:%SZ') -
+                  datetime.strptime(entry['observed_at'], '%Y-%m-%dT%H:%M:%SZ'))
+        self.assertLessEqual(stored, timedelta(days=task_store.WORKER_AVAILABILITY_MAX_AGE_DAYS))
+        self.assertEqual(stored, wa.MAX_RESET_WINDOW)
+
+    def test_an_aged_out_auth_hold_still_blocks_until_recovery(self):
+        # v93 F2: the stored observation ages out; the gate stays closed.
+        observed = self.now - wa.MAX_RESET_WINDOW - timedelta(days=1)
+        self.assertEqual(self.observe(AUTH, observed), wa.QUOTA_EXHAUSTED)
+        held = self.quota()
+        self.assertEqual(held['status'], 'UNKNOWN')  # the store view aged it out
+        self.assertTrue(waq.live_auth_hold(self.store, WORKER))
+        self.assertTrue(wa.fresh_quota_fail(self.store, WORKER))
+        self.assertEqual(self.refusals(), (wa.REFUSAL_CODE, wa.REFUSAL_CODE))
+        # Ordinary observations still never replace it.
+        self.assertEqual(self.observe_ordinary(self.now),
+                         [wa.AVAILABLE, wa.QUOTA_EXHAUSTED])
+        self.assertEqual(self.quota(), held)
+        self.assertEqual(self.refusals(), (wa.REFUSAL_CODE, wa.REFUSAL_CODE))
+        # The existing recovery command releases it.
+        github_get = mock.Mock(return_value=_comment(
+            wa._stamp(self.now - timedelta(minutes=2))))
+        result = wa.record_owner_recovery(self.store, WORKER, RELAY_URL, now=self.now,
+                                          github_get=github_get)
+        self.assertEqual(result['after']['status'], 'PASS')
+        self.assertEqual(self.quota()['source'], 'AUTHORIZED_OPERATION')
+        self.assertFalse(waq.live_auth_hold(self.store, WORKER))
+        self.assertEqual(self.refusals(), (None, None))
+
+    def test_an_aged_out_ordinary_quota_stop_is_not_recoverable_as_a_hold(self):
+        # Only an auth hold is read as held after ageing out.
+        self.observe('CLAUDE_QUOTA_EXHAUSTED', self.now - timedelta(minutes=40))
+        github_get = mock.Mock(return_value=_comment(
+            wa._stamp(self.now - timedelta(minutes=2))))
+        with self.assertRaises(LLMToolError) as raised:
+            wa.record_owner_recovery(self.store, WORKER, RELAY_URL, now=self.now,
+                                     github_get=github_get)
+        self.assertEqual(str(raised.exception), 'WORKER_QUOTA_RECOVERY_NO_FAIL')
+        github_get.assert_not_called()
 
     def test_quota_stop_expires_and_is_held_as_before(self):
         # 40 minutes ago: past FRESH_FOR, reads UNKNOWN and does not refuse.

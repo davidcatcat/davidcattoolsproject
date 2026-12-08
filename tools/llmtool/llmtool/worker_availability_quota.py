@@ -1,6 +1,6 @@
 """#1816 part 2: quota-layer classification, observation, recovery and gates."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
@@ -13,7 +13,7 @@ _BASES = {'claude': 'CLI_USAGE', 'opencode': 'STEP_USAGE', 'agy': 'AGY_STATUS',
 _CONDITIONS = frozenset((_m.QUOTA_EXHAUSTED, _m.RATE_LIMITED))
 # Exact codes each route stores; no prefix or suffix matching.
 # #3840: a Claude login refusal is a FAIL held until record_owner_recovery,
-# bounded by MAX_RESET_WINDOW.
+# also after its stored freshness (_auth_hold_window) ages out (v93 F2).
 AUTH_HOLD_CODES = frozenset(('CLAUDE_AUTH_REFUSED',))
 AUTH_HOLD_WORKERS = frozenset(('claude-developer',))
 
@@ -28,8 +28,30 @@ def auth_hold_digest(worker):
     return _digest({'hold': 'CLAUDE_AUTH_REFUSED', 'worker_key': worker})
 
 
+def _auth_hold_window():
+    """#3840 v93 F2: the hold's stored freshness, computed here within the
+    TaskStore maximum observation age (fresh_until - observed_at); the store is
+    never relied on to clamp it."""
+    from .task_store import WORKER_AVAILABILITY_MAX_AGE_DAYS
+    return min(_m.MAX_RESET_WINDOW, timedelta(days=WORKER_AVAILABILITY_MAX_AGE_DAYS))
+
+
+def _is_auth_hold(entry, worker):
+    """Whether one quota-layer view entry is a recorded auth hold.
+
+    #3840 v93 F2: the store view turns an aged-out entry's status into UNKNOWN
+    but keeps its observed_at and evidence_sha256. Only an auth refusal FAIL
+    ever carries auth_hold_digest(), so an aged-out one still holds; only
+    record_owner_recovery (or a newer auth refusal) replaces it.
+    """
+    return (worker in AUTH_HOLD_WORKERS and type(entry) is dict and
+            entry.get('evidence_sha256') == auth_hold_digest(worker) and
+            entry.get('status') in ('FAIL', 'UNKNOWN') and
+            _m._parse_strict_utc(entry.get('observed_at')) is not None)
+
+
 def live_auth_hold(store, worker):
-    """Whether the quota layer holds an auth-hold FAIL; a failing reader is a hold."""
+    """Whether the quota layer holds an auth hold; a failing reader is a hold."""
     if worker not in AUTH_HOLD_WORKERS:
         return False
     reader = getattr(store, 'get_worker_observations', None)
@@ -43,8 +65,61 @@ def live_auth_hold(store, worker):
         entry = view[worker][_m.QUOTA_LAYER]
     except Exception:
         return False
-    return (type(entry) is dict and entry.get('status') == 'FAIL' and
-            entry.get('evidence_sha256') == auth_hold_digest(worker))
+    return _is_auth_hold(entry, worker)
+
+
+def _availability_changed(exc):
+    return (str(exc) == 'WORKER_AVAILABILITY_CHANGED' or
+            getattr(exc, 'task_store_error_code', None) == 'WORKER_AVAILABILITY_CHANGED')
+
+
+_GUARD_FIELDS = ('status', 'observed_at', 'fresh_until', 'source', 'evidence_sha256')
+_GUARD_READS = 3
+
+
+def _write_unless_auth_hold(store, worker, observation):
+    """#3840 v93 F1: write an ordinary quota observation of an auth-hold worker.
+
+    The hold check and the write are one guarded write: the write carries the
+    entry just read as the store's ``expected`` condition, so an auth refusal
+    recorded after the read makes the store refuse it (WORKER_AVAILABILITY_
+    CHANGED) and the next read sees the hold and writes nothing. The view
+    reports an aged-out entry's status as UNKNOWN, so for that entry each
+    stored status is tried; the other four fields still bind the exact entry.
+    A failing reader writes nothing. A store without a reader, or with no
+    stored entry, is written as before: the store has no create-if-absent
+    condition. Returns whether the observation was written.
+    """
+    reader = getattr(store, 'get_worker_observations', None)
+    if not callable(reader):
+        store.record_worker_observation(**observation)
+        return True
+    for _attempt in range(_GUARD_READS):
+        try:
+            view = reader()
+        except Exception:
+            return False
+        try:
+            entry = view[worker][_m.QUOTA_LAYER]
+        except Exception:
+            entry = None
+        if _is_auth_hold(entry, worker):
+            return False
+        if type(entry) is not dict or entry.get('observed_at') is None:
+            store.record_worker_observation(**observation)
+            return True
+        status = entry.get('status')
+        statuses = (status,) if status != 'UNKNOWN' else ('PASS', 'FAIL', 'UNKNOWN')
+        for stored_status in statuses:
+            expected = {name: entry.get(name) for name in _GUARD_FIELDS}
+            expected['status'] = stored_status
+            try:
+                store.record_worker_observation(expected=expected, **observation)
+                return True
+            except LLMToolError as exc:
+                if not _availability_changed(exc):
+                    raise
+    return False
 
 
 _ROUTE_CODES = {
@@ -110,9 +185,11 @@ def observe(store, record, *, now=None, reset_at=None):
     (30 min). PASS stays observed + FRESH_FOR. PAUSED codex-developer and
     retired company-gw are never written.
 
-    #3840: a Claude auth refusal FAIL carries auth_hold_digest(), lasts
-    MAX_RESET_WINDOW and is never replaced by an ordinary PASS or FAIL;
-    record_owner_recovery clears it.
+    #3840: a Claude auth refusal FAIL carries auth_hold_digest() and a stored
+    freshness of _auth_hold_window(). It holds dispatch until
+    record_owner_recovery clears it, also after it ages out (v93 F2). An
+    ordinary PASS or FAIL never replaces it: its write is guarded against the
+    entry it checked (v93 F1, _write_unless_auth_hold).
 
     #2622: AGY and OpenCode also record their route-failure streak. A result
     that reached the route resets it; route-level failures increment it and
@@ -132,7 +209,7 @@ def observe(store, record, *, now=None, reset_at=None):
         auth_hold = (status == 'FAIL' and type(code) is str and code in AUTH_HOLD_CODES
                      and worker in AUTH_HOLD_WORKERS)
         if auth_hold:
-            reset = observed + _m.MAX_RESET_WINDOW
+            reset = observed + _auth_hold_window()
             digest = auth_hold_digest(worker)
         else:
             digest = _digest({
@@ -141,11 +218,14 @@ def observe(store, record, *, now=None, reset_at=None):
                 'worker_key': worker, 'result': result,
             })
         fresh_until = reset if reset is not None else observed + _m.FRESH_FOR
-        if auth_hold or not live_auth_hold(store, worker):
-            store.record_worker_observation(
-                worker_key=worker, layer=_m.QUOTA_LAYER, status=status,
-                observed_at=_m._stamp(observed), fresh_until=_m._stamp(fresh_until),
-                source='LOCAL_OBSERVATION', evidence_sha256=digest)
+        observation = dict(
+            worker_key=worker, layer=_m.QUOTA_LAYER, status=status,
+            observed_at=_m._stamp(observed), fresh_until=_m._stamp(fresh_until),
+            source='LOCAL_OBSERVATION', evidence_sha256=digest)
+        if auth_hold or worker not in AUTH_HOLD_WORKERS:
+            store.record_worker_observation(**observation)
+        else:
+            _write_unless_auth_hold(store, worker, observation)
     route_result = _m._observe_route(store, record, worker, observed)
     return result if result is not None else route_result
 
@@ -221,8 +301,12 @@ def record_owner_recovery(store, worker, owner_relay_url, *, now=None, github_ge
     if worker not in observations:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_WORKER_INVALID')
     before = observations[worker][_m.QUOTA_LAYER]
-    if before.get('status') != 'FAIL':
+    # #3840 v93 F2: an aged-out auth hold reads UNKNOWN but is stored as FAIL
+    # and still holds; it is recovered against its stored status.
+    held = _is_auth_hold(before, worker)
+    if before.get('status') != 'FAIL' and not held:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_NO_FAIL')
+    expected = dict(before, status='FAIL') if held else before
 
     if github_get is None:
         from . import task_completion
@@ -274,9 +358,9 @@ def record_owner_recovery(store, worker, owner_relay_url, *, now=None, github_ge
             observed_at=_m._stamp(current_time),
             fresh_until=_m._stamp(current_time + _m.FRESH_FOR),
             source='AUTHORIZED_OPERATION', evidence_sha256=evidence_sha256,
-            expected=before)
+            expected=expected)
     except LLMToolError as exc:
-        if str(exc) == 'WORKER_AVAILABILITY_CHANGED' or getattr(exc, 'task_store_error_code', None) == 'WORKER_AVAILABILITY_CHANGED':
+        if _availability_changed(exc):
             raise LLMToolError('WORKER_QUOTA_RECOVERY_CHANGED') from None
         raise
     after = store.get_worker_observations()[worker][_m.QUOTA_LAYER]
@@ -313,7 +397,9 @@ def _fresh_availability(store, worker):
         paused = bool(_m._route_pause_count(
             route_worker, entry if type(entry) is dict else None))
     try:
-        quota_fail = view[worker][_m.QUOTA_LAYER]['status'] == 'FAIL'
+        entry = view[worker][_m.QUOTA_LAYER]
+        # #3840 v93 F2: an auth hold stays a FAIL after it ages out.
+        quota_fail = entry['status'] == 'FAIL' or _is_auth_hold(entry, worker)
     except Exception:
         quota_fail = False
     return paused, quota_fail
