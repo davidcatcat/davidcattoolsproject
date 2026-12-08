@@ -195,7 +195,8 @@ class AuthRunRouteTests(route_tests.ClaudeRouteTests):
         stored = json.dumps(writes[0], default=str)
         self.assertNotIn(REPLY, stored)
         self.assertNotIn(STDERR.decode(), stored)
-        self.assertNotIn('lapsed', stored)
+        # Not bare 'lapsed': the structured execution field elapsed_ms contains it.
+        self.assertNotIn('login has lapsed', stored)
 
 
 class _StoreCase(unittest.TestCase):
@@ -273,7 +274,7 @@ class AuthObservationTests(_StoreCase):
                          wa._stamp(self.now + waq.AUTH_HOLD_FOR))
         stored = json.dumps(self.store.get_worker_observations(), default=str)
         self.assertNotIn(REPLY, stored)
-        self.assertNotIn('lapsed', stored)
+        self.assertNotIn('login has lapsed', stored)
 
     def test_dispatch_is_refused_before_launch_until_recovery(self):
         self.assertIsNone(self.gate())
