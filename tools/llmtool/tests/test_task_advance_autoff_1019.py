@@ -459,8 +459,56 @@ class FastForwardOverlapTests(_Base):
         self.assertEqual(repos.heads(), before)
         self.assertEqual(repos.read(repos.canon, 'a.txt'), 'local edit\n')
 
+    @staticmethod
+    def restat(repos, name, checked):
+        """Give a tracked file a modification time in another second than the index holds.
+
+        checked is the file's os.stat from before it was rewritten, which is
+        what the index recorded. Rewriting a file, even with its own content,
+        changes its stat data; whether git sees that depends on the clock
+        second and on the git build. Moving mtime 7 s from the checked value
+        makes the change certain, so a test never depends on timing.
+        """
+        path = os.path.join(repos.canon, name)
+        os.utime(path, ns=(checked.st_atime_ns, checked.st_mtime_ns - 7 * 10 ** 9))
+
+    def test_a_tracked_file_touched_after_the_check_refuses_the_tree_update(self):
+        """Issue #3834 cause: a stat change after the check fails closed, content unchanged.
+
+        read-tree -m -u refuses an index entry whose file stat no longer
+        matches, without comparing content. With nothing else moving, the
+        refusal stands. The #3768 overlap test once rewrote a.txt this way
+        inside writer A's own runner and so failed when the clock crossed a
+        second; a real second writer never does, it waits on the writer lock.
+        """
+        repos = self.repos()
+        repos.publish_c2()
+        touched = []
+
+        def runner(root, args):
+            if args and args[0] == 'read-tree' and not touched:
+                checked = os.stat(os.path.join(repos.canon, 'a.txt'))
+                original = repos.read(repos.canon, 'a.txt')
+                repos.write(repos.canon, 'a.txt', original)
+                self.restat(repos, 'a.txt', checked)
+                touched.append(original)
+            return repos.run(root, args)
+        before = repos.heads()
+        self.assertEqual(repos.fast_forward(runner), 'WORKTREE_UPDATE_REFUSED')
+        self.assertEqual(touched, ['a0\n'])
+        self.assertEqual(repos.heads(), before)
+        self.assertEqual(repos.read(repos.canon, 'a.txt'), 'a0\n')
+        folder = task_advance._ff_progress_dir(repos.canon)
+        self.assertEqual(os.listdir(folder) if os.path.isdir(folder) else [], [])
+
     def test_concurrent_writer_mid_read_tree_dirty_tree_still_succeeds(self):
-        """Review #3768 v2 F1: a second writer arriving mid-read-tree waits and succeeds."""
+        """Review #3768 v2 F1: a second writer arriving mid-read-tree waits and succeeds.
+
+        Issue #3834: the simulated partial update is undone in full, content
+        and the index's stat data, before A's real read-tree runs. The stat
+        change is made certain (restat), so without the refresh A refuses
+        WORKTREE_UPDATE_REFUSED every time instead of only across a clock second.
+        """
         repos = self.repos()
         self.merge(repos, 'm1', self.FIRST)
         second = {'b.txt': 'b-m2\n', 'two.txt': 't2\n'}
@@ -471,14 +519,22 @@ class FastForwardOverlapTests(_Base):
         orig_flock = fcntl.flock
 
         def runner_a(root, args):
-            if args and args[0] == 'read-tree':
+            if args and args[0] == 'read-tree' and not a_mid_read_tree.is_set():
                 # Simulate read-tree having modified a working-tree file while
                 # .git/llmtool-ff-progress is active and read-tree has not finished.
+                checked = os.stat(os.path.join(repos.canon, 'a.txt'))
+                original = repos.read(repos.canon, 'a.txt')
                 repos.write(repos.canon, 'a.txt', 'partial-update\n')
                 a_mid_read_tree.set()
                 self.assertTrue(b_waiting_on_lock.wait(timeout=10),
                                 'writer B must reach the writer lock while A is mid-read-tree')
-                repos.write(repos.canon, 'a.txt', 'a0\n')
+                # Undo the simulation completely: content, then the index's
+                # stat data for it, so the real read-tree starts from A's own
+                # checked state.
+                repos.write(repos.canon, 'a.txt', original)
+                self.restat(repos, 'a.txt', checked)
+                repos.git(repos.canon, 'update-index', '-q', '--refresh')
+                self.assertEqual(repos.status(), '')
             return repos.run(root, args)
 
         b_thread = threading.Thread(
