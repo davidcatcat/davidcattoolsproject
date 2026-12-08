@@ -79,6 +79,7 @@ if not R.fullmatch(sha) or not F.fullmatch(ref) or not mods or any(not M.fullmat
 started=datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00","Z"); begin=time.monotonic(); work_deadline=begin+int(tl)-60; deadline=begin+int(tl); log=b""; result="FAIL"; code=1; tree=None; fetch=None; finals=[]; failures=[]; ran=0; uid=None; log_path=None; work=None
 module_results=[]
 def failure_excerpt(outputs,work,home):
+    max_lines=40; max_bytes=4096
     blocks=[]
     def safe_line(line):
         line=line.replace(work,"<REMOTE_WORKDIR>").replace(home,"<REMOTE_HOME>")
@@ -118,12 +119,12 @@ def failure_excerpt(outputs,work,home):
             safe=safe_line(line)
             if safe is None: continue
             encoded=(safe+"\n").encode("utf8")
-            if len(kept)>=40 or size+len(encoded)>4096:
+            if len(kept)>=max_lines or size+len(encoded)>max_bytes:
                 if kept: break
                 # #3811 F2: a single final line larger than the whole excerpt
                 # must still leave a bounded, filtered representation instead
                 # of producing an empty excerpt.
-                room=4096-size-1
+                room=max_bytes-size-1
                 if room<=0: break
                 safe=safe.encode("utf8")[:room].decode("utf8","ignore")
                 if not safe: break
@@ -163,12 +164,12 @@ def failure_excerpt(outputs,work,home):
     report_kept=[]; report_size=0
     for line in blocks:
         encoded=(line+"\n").encode("utf8")
-        if len(report_kept)>=40 or report_size+len(encoded)>4096: break
+        if len(report_kept)>=max_lines or report_size+len(encoded)>max_bytes: break
         report_kept.append(line); report_size+=len(encoded)
     tails=[]
     nonempty=[tail for tail in module_tails if tail]
-    remaining_lines=40-len(report_kept)
-    remaining_bytes=4096-report_size
+    remaining_lines=max_lines-len(report_kept)
+    remaining_bytes=max_bytes-report_size
     if nonempty and remaining_lines>0 and remaining_bytes>1:
         # #3811 F1: divide the remaining excerpt budget across aborted modules
         # so an early long tail cannot consume it and hide a later traceback.
@@ -192,11 +193,11 @@ def failure_excerpt(outputs,work,home):
     kept=report_kept+tails
     # #3811 F1: keep the hard excerpt bounds even when many aborted modules each
     # retain their minimum line.
-    if len(kept)>40 or sum(len(line.encode("utf8"))+1 for line in kept)>4096:
+    if len(kept)>max_lines or sum(len(line.encode("utf8"))+1 for line in kept)>max_bytes:
         bounded=[]; size=0
         for line in kept:
             encoded=(line+"\n").encode("utf8")
-            if len(bounded)>=40 or size+len(encoded)>4096: break
+            if len(bounded)>=max_lines or size+len(encoded)>max_bytes: break
             bounded.append(line); size+=len(encoded)
         kept=bounded
     return "\n".join(kept)
