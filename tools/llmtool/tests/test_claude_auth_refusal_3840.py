@@ -6,6 +6,8 @@ holds claude-developer until a recovery is recorded through the existing
 worker recovery command (record_owner_recovery), bounded by MAX_RESET_WINDOW,
 instead of the 30-minute FRESH_FOR of a quota stop. Any other or no status, and
 a quota stop, are recorded and gated as before. No provider reply text is kept.
+A structured 401/403 wins over quota words in the reply or stderr (v91 F1), and
+an ordinary PASS or quota FAIL never replaces a live auth hold (v91 F2).
 
 The record cases drive the real path of test_claude_failure_evidence: a fake
 CLI process output through the real run_route, ClaudeRoute and
@@ -34,6 +36,7 @@ from llmtool import task_completion
 from llmtool import task_store
 from llmtool import task_submission_cli
 from llmtool import worker_availability as wa
+from llmtool import worker_availability_quota as waq
 from llmtool import worker_dispatch
 from llmtool.developer_routes import RouteError
 from llmtool.developer_routes import claude as claude_module
@@ -129,15 +132,36 @@ class RouteAuthDecisionTests(unittest.TestCase):
         error = self.refusal(stdout, b'HTTP 401 login expired, authentication failed')
         self.assertEqual(error.code, 'CLAUDE_STATUS_FAILED')
 
+    def test_structured_401_or_403_wins_over_quota_words(self):
+        # v91 F1: free provider text naming a quota never turns a structured
+        # 401 or 403 into a quota stop; the auth code and suppression hold.
+        texts = ('usage limit reached', 'rate limit hit', 'quota exceeded',
+                 'service overloaded', 'spend limit reached')
+        for status in (401, 403):
+            for text in texts:
+                for where in ('result', 'stderr', 'both'):
+                    with self.subTest(status=status, text=text, where=where):
+                        result = f'{PROSE} {text}' if where != 'stderr' else PROSE
+                        stderr = (f'{PROSE} {text}'.encode() if where != 'result'
+                                  else b'')
+                        error = self.refusal(_cli_error(status, result=result), stderr)
+                        self.assertEqual(error.code, AUTH)
+                        self.assertEqual(error.stderr_excerpt, '')
+                        self.assertNotIn(PROSE, repr(vars(error)))
+
     def test_quota_stops_are_unchanged(self):
         # A 429 result is a quota stop in run_route, before validate_status.
         parsed = self.route.parse_output(_cli_error(429), b'', '')
         self.assertTrue(self.route.quota_exhausted(parsed, b''))
         self.assertFalse(self.route.provider_auth_refused(parsed))
-        # A 401 result whose text names a usage limit is still a quota stop.
-        parsed = self.route.parse_output(
-            _cli_error(401, result='usage limit reached'), b'', '')
-        self.assertTrue(self.route.quota_exhausted(parsed, b''))
+        # Any other status whose text names a usage limit is still a quota stop.
+        for status in (500, None, harness._DROP):
+            with self.subTest(status=status):
+                parsed = self.route.parse_output(
+                    _cli_error(status, result='usage limit reached'), b'', '')
+                self.assertTrue(self.route.quota_exhausted(parsed, b''))
+                parsed = self.route.parse_output(_cli_error(status), b'', '')
+                self.assertTrue(self.route.quota_exhausted(parsed, b'rate limit hit'))
         # The quota-fallback result keeps its own code.
         parsed = self.route.parse_output(b'not json', b'usage limit reached', '')
         self.assertFalse(self.route.provider_auth_refused(parsed))
@@ -183,6 +207,22 @@ class AuthRefusalRecordTests(harness.ClaudeFailureEvidenceTests):
                     self.assertNotIn(PROSE, text)
                 # It counts as account-side, so a retry never uses up an attempt.
                 self.assertTrue(start_failure.is_account_side_failure(developer))
+
+    def test_quota_words_in_a_401_reply_still_record_the_auth_code(self):
+        # v91 F1 through the real run_route: quota words in the reply and in
+        # stderr never decide the code, and no reply text is kept.
+        stdout = _cli_error(401, result=f'{PROSE} usage limit reached')
+        code, store, printed = self._run(harness._process(
+            1, stdout, f'{PROSE} rate limit hit'.encode()))
+        self.assertEqual(code, 1)
+        record = store.get(harness._TASK_ID)
+        developer = record['developer']
+        self.assertEqual((developer['state'], developer['error_code']), ('BLOCKED', AUTH))
+        self.assertNotIn('reported', developer)
+        self.assertNotIn('stderr_excerpt', developer)
+        self.assertNotIn('progress', developer)
+        for text in (json.dumps(record), printed):
+            self.assertNotIn(PROSE, text)
 
     def test_the_auth_record_holds_the_worker_without_reply_text(self):
         _code, store, _printed = self.run_reply(401)
@@ -293,10 +333,82 @@ class AuthHoldGateTests(unittest.TestCase):
         entry = self.quota()
         self.assertNotIn(PROSE, json.dumps(entry))
         expected = hashlib.sha256(json.dumps({
-            'task_id': TASK, 'assignment_id': '2' * 32, 'worker_key': WORKER,
-            'result': wa.QUOTA_EXHAUSTED}, sort_keys=True,
+            'hold': AUTH, 'worker_key': WORKER}, sort_keys=True,
             separators=(',', ':')).encode('utf-8')).hexdigest()
         self.assertEqual(entry['evidence_sha256'], expected)
+        self.assertEqual(entry['evidence_sha256'], waq.auth_hold_digest(WORKER))
+
+    def observe_ordinary(self, now):
+        """A later PASS and a later quota FAIL of another claude Task."""
+        passed = _developer(None, assignment_id='3' * 32, state='DEVELOPER_RESPONDED')
+        passed['execution']['provider_evidence'] = {'basis': 'CLI_USAGE', 'accepted': True}
+        results = []
+        for offset, developer in enumerate((passed, _developer(
+                'CLAUDE_QUOTA_EXHAUSTED', assignment_id='4' * 32))):
+            record = {'task_id': '5' * 32, 'state': 'PM_RESPONDED',
+                      'developer': developer}
+            results.append(wa.observe(self.store, record,
+                                      now=now + timedelta(seconds=offset)))
+        return results
+
+    def test_ordinary_observations_never_replace_a_live_auth_hold(self):
+        # v91 F2: a later result of a Claude Task that was already running.
+        self.observe(AUTH, self.now - timedelta(minutes=5))
+        held = self.quota()
+        self.assertEqual(self.observe_ordinary(self.now),
+                         [wa.AVAILABLE, wa.QUOTA_EXHAUSTED])
+        self.assertEqual(self.quota(), held)
+        self.assertTrue(waq.live_auth_hold(self.store, WORKER))
+        self.assertEqual(self.refusals(), (wa.REFUSAL_CODE, wa.REFUSAL_CODE))
+
+    def test_a_newer_auth_refusal_renews_the_hold(self):
+        self.observe(AUTH, self.now - timedelta(minutes=5))
+        self.observe(AUTH, self.now)
+        self.assertEqual(self.quota()['fresh_until'],
+                         wa._stamp(self.now + wa.MAX_RESET_WINDOW))
+        self.assertEqual(self.refusals(), (wa.REFUSAL_CODE, wa.REFUSAL_CODE))
+
+    def test_ordinary_observations_resume_after_recovery(self):
+        self.observe(AUTH, self.now - timedelta(minutes=10))
+        github_get = mock.Mock(return_value=_comment(
+            wa._stamp(self.now - timedelta(minutes=2))))
+        wa.record_owner_recovery(self.store, WORKER, RELAY_URL, now=self.now,
+                                 github_get=github_get)
+        self.assertFalse(waq.live_auth_hold(self.store, WORKER))
+        later = self.now + timedelta(seconds=10)
+        self.observe_ordinary(later)
+        entry = self.quota()
+        self.assertEqual((entry['status'], entry['source']), ('FAIL', 'LOCAL_OBSERVATION'))
+        self.assertEqual(entry['fresh_until'],
+                         wa._stamp(later + timedelta(seconds=1) + wa.FRESH_FOR))
+        self.assertNotEqual(entry['evidence_sha256'], waq.auth_hold_digest(WORKER))
+
+    def test_an_ordinary_quota_fail_is_not_an_auth_hold(self):
+        self.observe('CLAUDE_QUOTA_EXHAUSTED', self.now - timedelta(minutes=1))
+        self.assertEqual(self.quota()['status'], 'FAIL')
+        self.assertFalse(waq.live_auth_hold(self.store, WORKER))
+        # So a later PASS replaces it exactly as before.
+        passed = _developer(None, state='DEVELOPER_RESPONDED')
+        passed['execution']['provider_evidence'] = {'basis': 'CLI_USAGE', 'accepted': True}
+        wa.observe(self.store, {'task_id': TASK, 'developer': passed}, now=self.now)
+        self.assertEqual(self.quota()['status'], 'PASS')
+        self.assertEqual(self.refusals(), (None, None))
+
+    def test_an_unreadable_layer_is_not_overwritten_by_an_ordinary_observation(self):
+        store = mock.Mock(spec=['get_worker_observations', 'record_worker_observation'])
+        store.get_worker_observations.side_effect = OSError('fixture')
+        passed = _developer(None, state='DEVELOPER_RESPONDED')
+        passed['execution']['provider_evidence'] = {'basis': 'CLI_USAGE', 'accepted': True}
+        with mock.patch.object(wa, '_observe_route', return_value=None):
+            self.assertEqual(wa.observe(store, {'task_id': TASK, 'developer': passed},
+                                        now=self.now), wa.AVAILABLE)
+            store.record_worker_observation.assert_not_called()
+            # The auth refusal itself is still written.
+            record = {'task_id': TASK, 'developer': _developer(AUTH)}
+            self.assertEqual(wa.observe(store, record, now=self.now), wa.QUOTA_EXHAUSTED)
+        store.record_worker_observation.assert_called_once()
+        self.assertEqual(store.record_worker_observation.call_args.kwargs['evidence_sha256'],
+                         waq.auth_hold_digest(WORKER))
 
     def test_quota_stop_expires_and_is_held_as_before(self):
         # 40 minutes ago: past FRESH_FOR, reads UNKNOWN and does not refuse.

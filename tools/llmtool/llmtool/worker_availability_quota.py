@@ -20,6 +20,46 @@ _CONDITIONS = frozenset((_m.QUOTA_EXHAUSTED, _m.RATE_LIMITED))
 # #3840: a Claude login refusal is a FAIL held until a recorded recovery
 # (record_owner_recovery), bounded by MAX_RESET_WINDOW, not FRESH_FOR.
 AUTH_HOLD_CODES = frozenset(('CLAUDE_AUTH_REFUSED',))
+# The workers whose quota layer can carry an auth hold.
+AUTH_HOLD_WORKERS = frozenset(('claude-developer',))
+
+
+def auth_hold_digest(worker):
+    """#3840 (v91 F2): the fixed evidence digest that marks an auth-hold FAIL.
+
+    It names only the hold and the worker, so a stored FAIL is recognised as
+    an auth hold without any Task text. Every other quota observation digests
+    its own task_id and assignment_id, so it never equals this value.
+    """
+    return hashlib.sha256(json.dumps({
+        'hold': 'CLAUDE_AUTH_REFUSED', 'worker_key': worker,
+    }, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def live_auth_hold(store, worker):
+    """Whether the worker's quota layer holds a fresh auth-hold FAIL.
+
+    A worker that cannot carry a hold, or a store without the observation
+    reader, has none. A reader that fails is treated as a hold (fail closed),
+    so an unreadable layer is never overwritten by an ordinary observation.
+    """
+    if worker not in AUTH_HOLD_WORKERS:
+        return False
+    reader = getattr(store, 'get_worker_observations', None)
+    if not callable(reader):
+        return False
+    try:
+        view = reader()
+    except Exception:
+        return True
+    try:
+        entry = view[worker][_m.QUOTA_LAYER]
+    except Exception:
+        return False
+    return (type(entry) is dict and entry.get('status') == 'FAIL' and
+            entry.get('evidence_sha256') == auth_hold_digest(worker))
+
+
 _ROUTE_CODES = {
     'claude': {'CLAUDE_QUOTA_EXHAUSTED': _m.QUOTA_EXHAUSTED,
                'CLAUDE_AUTH_REFUSED': _m.QUOTA_EXHAUSTED},
@@ -83,6 +123,10 @@ def observe(store, record, *, now=None, reset_at=None):
     (30 min). PASS stays observed + FRESH_FOR. PAUSED codex-developer and
     retired company-gw are never written.
 
+    #3840: a Claude auth refusal FAIL carries auth_hold_digest() and lasts
+    MAX_RESET_WINDOW. While it is fresh, an ordinary PASS or FAIL for the same
+    worker is not written (live_auth_hold); record_owner_recovery clears it.
+
     #2622: AGY and OpenCode also record their route-failure streak. A result
     that reached the route resets it; route-level failures increment it and
     pause at route_failure_pause_after. A pause is never cleared here.
@@ -97,18 +141,27 @@ def observe(store, record, *, now=None, reset_at=None):
         status = 'PASS' if result == _m.AVAILABLE else 'FAIL'
         reset = _m._reset_time(reset_at, observed) if status == 'FAIL' else None
         developer = record['developer']
-        if status == 'FAIL' and developer.get('error_code') in AUTH_HOLD_CODES:
+        code = developer.get('error_code')
+        auth_hold = (status == 'FAIL' and type(code) is str and code in AUTH_HOLD_CODES
+                     and worker in AUTH_HOLD_WORKERS)
+        if auth_hold:
             reset = observed + _m.MAX_RESET_WINDOW
+            digest = auth_hold_digest(worker)
+        else:
+            digest = hashlib.sha256(json.dumps({
+                'task_id': record.get('task_id'),
+                'assignment_id': developer.get('assignment_id'),
+                'worker_key': worker, 'result': result,
+            }, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
         fresh_until = reset if reset is not None else observed + _m.FRESH_FOR
-        digest = hashlib.sha256(json.dumps({
-            'task_id': record.get('task_id'),
-            'assignment_id': developer.get('assignment_id'),
-            'worker_key': worker, 'result': result,
-        }, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
-        store.record_worker_observation(
-            worker_key=worker, layer=_m.QUOTA_LAYER, status=status,
-            observed_at=_m._stamp(observed), fresh_until=_m._stamp(fresh_until),
-            source='LOCAL_OBSERVATION', evidence_sha256=digest)
+        # #3840 (v91 F2): an ordinary PASS or quota FAIL (for example a later
+        # result of a Claude Task already running) never replaces a live auth
+        # hold; only record_owner_recovery or a newer auth refusal does.
+        if auth_hold or not live_auth_hold(store, worker):
+            store.record_worker_observation(
+                worker_key=worker, layer=_m.QUOTA_LAYER, status=status,
+                observed_at=_m._stamp(observed), fresh_until=_m._stamp(fresh_until),
+                source='LOCAL_OBSERVATION', evidence_sha256=digest)
     route_result = _m._observe_route(store, record, worker, observed)
     return result if result is not None else route_result
 

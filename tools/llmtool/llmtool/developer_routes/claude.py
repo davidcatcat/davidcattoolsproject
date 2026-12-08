@@ -530,6 +530,12 @@ class ClaudeRoute(DeveloperRoute):
     def quota_exhausted(self, parsed, stderr):
         if parsed.get('status') == 'DONE':
             return False
+        # #3840 (v91 F1): a structured 401/403 is a login refusal whatever the
+        # reply or stderr text says, so free provider text naming a quota can
+        # never turn it into a quota stop and skip the auth code, the auth
+        # hold and the reply suppression of validate_status.
+        if self.provider_auth_refused(parsed):
+            return False
         raw = parsed.get('raw')
         if type(raw) is not dict:
             raw = {}
