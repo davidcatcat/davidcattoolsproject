@@ -2086,6 +2086,8 @@ STATIC = {
     "office.js": "text/javascript; charset=utf-8",
     "office.css": "text/css; charset=utf-8",
     "nav.js": "text/javascript; charset=utf-8",
+    "pixel.js": "text/javascript; charset=utf-8",
+    "board_view.js": "text/javascript; charset=utf-8",
 }
 # The monitor's policy, except that a page of this same server may frame the board.
 BOARD_CSP = ("default-src 'none'; frame-ancestors 'none'; form-action 'none'; "

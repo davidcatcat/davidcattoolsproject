@@ -1390,6 +1390,30 @@ class ServerTests(unittest.TestCase):
         self.assertIn("javascript", kind)
         self.assertIn(b"BoardCheck", body)
 
+    def test_board_offers_both_styles_and_shares_the_office_pixel_art(self):
+        # #3867: office style by default, the plain style as an option; one board.js.
+        t = self.token
+        body = self.get(f"/{t}/board")[2]
+        pixel = body.index(b'src="pixel.js"')
+        view = body.index(b'src="board_view.js"')
+        own = body.index(b'src="board.js"')
+        self.assertLess(pixel, own)
+        self.assertLess(view, own)
+        self.assertEqual(body.count(b'src="board.js"'), 1)
+        select = body[body.index(b'id="f-style"'):]
+        select = select[:select.index(b"</select>")]
+        self.assertLess(select.index(b'value="office"'), select.index(b'value="plain"'))
+        for control in (b'id="f-running"', b'id="f-dense"', b'id="wall"', b'id="theme"'):
+            self.assertIn(control, body)
+        office = self.get(f"/{t}/office")[2]
+        self.assertLess(office.index(b'src="pixel.js"'), office.index(b'src="office.js"'))
+        for name in ("pixel.js", "board_view.js"):
+            status, kind, js = self.get(f"/{t}/{name}")
+            self.assertEqual(status, 200, name)
+            self.assertIn("javascript", kind)
+        self.assertIn(b"window.Pixel", self.get(f"/{t}/pixel.js")[2])
+        self.assertIn(b"BoardView", self.get(f"/{t}/board_view.js")[2])
+
     def test_read_only_and_loopback_host(self):
         self.assertEqual(self.get(f"/{self.token}/board.json", method="POST")[0], 405)
         self.assertEqual(self.get(f"/{self.token}/board.json", host="example.test")[0], 403)
