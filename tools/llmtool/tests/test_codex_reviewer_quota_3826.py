@@ -108,6 +108,8 @@ def _make_store(root, *, provider_profile='agy', model='gemini-2.5-pro'):
             'evidence': {'common_dir': '/repo/.git'},
         },
     }
+    if provider_profile in ('agy', 'claude'):
+        record['developer']['owner_assignment_ref'] = None
     store = task_store.TaskStore(Path(root).resolve())
     store.create(record)
     return store
