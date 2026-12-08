@@ -30,6 +30,7 @@ __all__ = [
     'CONFIGURED',
     'NOT_TESTED',
     'PROJECT_CHECKS_INVALID',
+    'PROJECT_CHECKS_REFUSAL_CODES',
     'PROJECT_CHECK_COMMAND_INVALID',
     'PROJECT_CHECK_CONFLICTING_TARGET',
     'PROJECT_CHECK_FIELD_MODE_MISMATCH',
@@ -63,7 +64,7 @@ PROJECT_CHECK_COMMAND_INVALID = 'PROJECT_CHECK_COMMAND_INVALID'
 PROJECT_CHECK_GITHUB_CHECK_INVALID = 'PROJECT_CHECK_GITHUB_CHECK_INVALID'
 PROJECT_CHECK_GITHUB_UNTRUSTED = 'PROJECT_CHECK_GITHUB_UNTRUSTED'
 
-_REFUSAL_CODES = frozenset((
+PROJECT_CHECKS_REFUSAL_CODES = frozenset((
     PROJECT_CHECKS_INVALID,
     PROJECT_CHECK_INVALID,
     PROJECT_CHECK_NAME_MISSING,
@@ -80,6 +81,7 @@ _REFUSAL_CODES = frozenset((
     EXECUTION_MODE_MULTIPLE,
     EXECUTION_MODE_INVALID,
 ))
+_REFUSAL_CODES = PROJECT_CHECKS_REFUSAL_CODES
 
 _ALLOWED_ENTRY_KEYS = frozenset(('name', 'mode', 'command', 'github_check', 'required'))
 _CI_TRUST_KEYS = frozenset(('mode', 'github_actions_app_id', 'workflows', 'not_run_checks'))
@@ -99,7 +101,7 @@ class ProjectChecksError(ValueError):
     """
 
     def __init__(self, code):
-        if type(code) is not str or code not in _REFUSAL_CODES:
+        if type(code) is not str or code not in PROJECT_CHECKS_REFUSAL_CODES:
             code = PROJECT_CHECK_INVALID
         self.code = code
         super().__init__(code)
