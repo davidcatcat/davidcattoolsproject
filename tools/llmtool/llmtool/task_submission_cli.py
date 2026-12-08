@@ -8197,8 +8197,39 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None):
                 # Parsed step usage travels with the session refusal.
                 execution={**_direct_execution(result, status='UNKNOWN', evidence=True),
                            'usage_source': 'UNKNOWN'})
-        saved = store.compare_and_update(
-            task['task_id'], expected={'developer': expected_developer}, **final_write)
+        try:
+            saved = store.compare_and_update(
+                task['task_id'], expected={'developer': expected_developer}, **final_write)
+        except (KeyboardInterrupt, CLIHostTermination):
+            raise
+        except Exception as exc:
+            if not (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
+                    type(developer.get('artifact')) is str):
+                raise
+            # #3839: mirror #3450 (Claude route). When the store refuses the
+            # diff's added lines as sensitive, record DEVELOPER_OUTPUT_SENSITIVE
+            # plus the text-free screen record so the #981 disposition applies.
+            # The refused text is kept nowhere: the screen record is written
+            # from it in memory, and no diagnostic capture is made.
+            refused = developer['artifact']
+            observed = copy.deepcopy(developer)
+            try:
+                developer.update(artifact=None, artifact_sha256=None)
+                saved = _persist_developer_output_rejection(
+                    store, task['task_id'], developer, 'DEVELOPER_OUTPUT_SENSITIVE',
+                    developer.get('usage'), refused, provider_type='opencode-cli',
+                    model=model,
+                    max_tokens=opencode_direct_developer.MAX_OUTPUT_TOKENS,
+                    expected_developer=expected_developer, capture_output=False)
+            except (KeyboardInterrupt, CLIHostTermination):
+                raise
+            except Exception:
+                # The refusal could not be saved; keep the prior Task record.
+                developer.clear()
+                developer.update(observed)
+                refused = observed = None
+                raise
+            refused = observed = None
     except (KeyboardInterrupt, CLIHostTermination) as exc:
         saved = _persist_opencode_interruption(
             store, task['task_id'], developer, exc, model=model,
