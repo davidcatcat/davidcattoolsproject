@@ -113,6 +113,54 @@ def mutate(name, value):
     raise AssertionError('no known mutation for fact ' + name)
 
 
+# Every method call on a "tripwire" value is recorded here (and raises), so
+# a test can prove that the evaluator never called a method of a
+# wrong-typed value.
+_TRIPWIRE_CALLS = []
+
+_TRIPWIRE_METHODS = (
+    '__eq__', '__ne__', '__lt__', '__le__', '__gt__', '__ge__', '__hash__',
+    '__repr__', '__str__', '__format__', '__bool__', '__len__', '__iter__',
+    '__contains__', '__getitem__', '__index__', '__int__', '__float__',
+    '__reduce__', '__reduce_ex__', '__getattribute__', '__getattr__',
+    '__setattr__', '__delattr__', '__dir__', '__sizeof__', '__copy__',
+    '__deepcopy__', '__round__', '__bytes__', '__fspath__',
+)
+
+
+def _tripwire_method(name):
+    def method(self, *args, **kwargs):
+        _TRIPWIRE_CALLS.append(name)
+        raise AssertionError('method called on a wrong-typed fact: ' + name)
+    method.__name__ = name
+    return method
+
+
+def _tripwire_class(name, bases):
+    """A class whose instances record and refuse every listed method."""
+    return type(name, bases,
+                {method: _tripwire_method(method)
+                 for method in _TRIPWIRE_METHODS})
+
+
+Tripwire = _tripwire_class('Tripwire', ())
+TripwireStr = _tripwire_class('TripwireStr', (str,))
+TripwireList = _tripwire_class('TripwireList', (list,))
+
+
+class SameText:
+    """Synthetic object whose text form is identical for every instance."""
+
+    def __repr__(self):
+        return 'synthetic-same-text'
+
+    __str__ = __repr__
+
+
+class PlainStr(str):
+    """A str subclass with no overrides: same text, different type."""
+
+
 class ShapeAndCatalogTests(unittest.TestCase):
     """One function, a result with the reasons list and the digest."""
 
@@ -507,6 +555,138 @@ class DigestTests(unittest.TestCase):
                             evaluate_retire_plan(everything_wrong()).digest)
 
 
+class WrongTypedDigestTests(unittest.TestCase):
+    """Digests of distinct wrong-typed facts never collide (A8)."""
+
+    def _refused_digest(self, name, value):
+        result = evaluate_retire_plan(one_wrong_type(name, value))
+        self.assertEqual(result.refusal_reasons,
+                         ['FACT_WRONG_TYPE_' + name.upper()])
+        self.assertRegex(result.digest, _HEX64)
+        return result.digest
+
+    def test_distinct_objects_with_the_same_text_form_never_collide(self):
+        first, second = SameText(), SameText()
+        self.assertIsNot(first, second)
+        self.assertEqual(repr(first), repr(second))
+        self.assertEqual(str(first), str(second))
+        for name in FACT_NAMES:
+            with self.subTest(fact=name):
+                self.assertNotEqual(self._refused_digest(name, first),
+                                    self._refused_digest(name, second))
+        # Inside a container as well.
+        self.assertNotEqual(
+            self._refused_digest('process_holder_result', [first]),
+            self._refused_digest('process_holder_result', [second]))
+
+    def test_the_same_object_always_gives_the_same_digest(self):
+        value = SameText()
+        self.assertEqual(self._refused_digest('identity_match', value),
+                         self._refused_digest('identity_match', value))
+        facts = one_wrong_type('worktree_clean', value)
+        reordered = dict(reversed(list(facts.items())))
+        self.assertEqual(evaluate_retire_plan(facts).digest,
+                         evaluate_retire_plan(reordered).digest)
+
+    def test_equal_built_in_wrong_values_give_equal_digests(self):
+        # Two distinct but equal built-in values are equal facts.
+        self.assertEqual(
+            self._refused_digest('identity_match', [1, 'a', (2.5, None)]),
+            self._refused_digest('identity_match', [1, 'a', (2.5, None)]))
+        self.assertEqual(
+            self._refused_digest('lease_state', {'b': 1, 'a': 2}),
+            self._refused_digest('lease_state', {'a': 2, 'b': 1}))
+
+    def test_wrong_values_alike_in_text_or_json_never_collide(self):
+        cyclic = []
+        cyclic.append(cyclic)
+        values = [
+            1, 1.0, '1', b'1', bytearray(b'1'), [1], (1,), {1}, frozenset({1}),
+            {1: 2}, {'1': 2}, 'x', PlainStr('x'), ['a'], ('a',),
+            [('a',)], [['a']], [PlainStr('a')], None, 'None', 0, -0.0, 0.0,
+            '', [], (), {}, cyclic, [[]], [cyclic],
+            SameText(), SameText(), Tripwire(), Tripwire(),
+        ]
+        # An exact list of exact strings is a well-typed holder result, so
+        # those values are wrong-typed only for the boolean fact.
+        holder_values = [
+            value for value in values
+            if not (type(value) is list
+                    and all(type(item) is str for item in value))]
+        self.assertEqual(len(holder_values), len(values) - 2)
+        for name, candidates in (('identity_match', values),
+                                 ('process_holder_result', holder_values)):
+            with self.subTest(fact=name):
+                digests = [self._refused_digest(name, value)
+                           for value in candidates]
+                self.assertEqual(len(set(digests)), len(candidates))
+
+    def test_deep_and_self_containing_values_are_refused_with_a_digest(self):
+        deep = 'leaf'
+        for _ in range(500):
+            deep = [deep]
+        other = 'leaf'
+        for _ in range(500):
+            other = [other]
+        self.assertNotEqual(self._refused_digest('identity_match', deep),
+                            self._refused_digest('identity_match', other))
+        cyclic = {}
+        cyclic['self'] = cyclic
+        self.assertEqual(self._refused_digest('worktree_clean', cyclic),
+                         self._refused_digest('worktree_clean', cyclic))
+
+
+class NoMethodCallTests(unittest.TestCase):
+    """A wrong-typed fact is refused without calling its methods (A9)."""
+
+    def setUp(self):
+        del _TRIPWIRE_CALLS[:]
+        self.addCleanup(_TRIPWIRE_CALLS.clear)
+
+    def _assert_refused_without_calls(self, name, value):
+        facts = one_wrong_type(name, value)
+        del _TRIPWIRE_CALLS[:]
+        result = evaluate_retire_plan(facts)
+        self.assertEqual(_TRIPWIRE_CALLS, [])
+        self.assertEqual(result.refusal_reasons,
+                         ['FACT_WRONG_TYPE_' + name.upper()])
+        self.assertRegex(result.digest, _HEX64)
+        self.assertEqual(
+            result.digest,
+            hashlib.sha256(canonical_facts(facts).encode('utf-8')).hexdigest())
+        self.assertEqual(_TRIPWIRE_CALLS, [])
+
+    def test_tripwire_really_trips(self):
+        # Guard against a tripwire that records nothing.
+        with self.assertRaises(AssertionError):
+            bool(Tripwire())
+        self.assertEqual(_TRIPWIRE_CALLS, ['__bool__'])
+
+    def test_opaque_value_methods_are_never_called(self):
+        for name in FACT_NAMES:
+            with self.subTest(fact=name):
+                self._assert_refused_without_calls(name, Tripwire())
+
+    def test_str_subclass_is_wrong_type_without_comparison(self):
+        for word in ('none', 'held', UNKNOWN, 'synthetic'):
+            for name in ('lease_state', 'process_holder_result'):
+                with self.subTest(fact=name, word=word):
+                    self._assert_refused_without_calls(
+                        name, TripwireStr(word))
+
+    def test_list_subclass_is_wrong_type_without_iteration(self):
+        for items in ([], ['retire-harness-worker']):
+            with self.subTest(items=len(items)):
+                self._assert_refused_without_calls(
+                    'process_holder_result', TripwireList(items))
+
+    def test_methods_of_nested_values_are_never_called(self):
+        self._assert_refused_without_calls(
+            'process_holder_result', ['retire-harness-worker', Tripwire()])
+        self._assert_refused_without_calls(
+            'identity_match', {'nested': (Tripwire(), [TripwireStr('a')])})
+
+
 class PurityTests(unittest.TestCase):
     """No processes, no file access, no environment, no writes anywhere."""
 
@@ -559,12 +739,14 @@ class PurityTests(unittest.TestCase):
 
     def test_cwd_independence(self):
         original = os.getcwd()
+        expected = evaluate_retire_plan(clean_facts()).digest
         with tempfile.TemporaryDirectory() as tmp:
             os.chdir(tmp)
-            digest = evaluate_retire_plan(clean_facts()).digest
-            self.assertEqual(evaluate_retire_plan(clean_facts()).digest,
-                             digest)
-            os.chdir(original)
+            try:
+                digest = evaluate_retire_plan(clean_facts()).digest
+            finally:
+                os.chdir(original)
+            self.assertEqual(digest, expected)
         self.assertFalse(Path(tmp).exists())
 
     def test_sources_contain_no_bytecode_write_switch(self):
@@ -603,9 +785,9 @@ class DependencyTests(unittest.TestCase):
         # Fallback for interpreters before 3.10: builtins plus the
         # standard-library modules these two files import.
         return set(sys.builtin_module_names) | {
-            'ast', 'dataclasses', 'hashlib', 'importlib', 'inspect',
-            'json', 'os', 'pathlib', 'subprocess', 'sys', 'tempfile',
-            'unittest',
+            'ast', 'collections', 'contextlib', 'dataclasses', 'hashlib',
+            'importlib', 'inspect', 'itertools', 'json', 'os', 'pathlib',
+            'subprocess', 'sys', 'tempfile', 'threading', 'unittest',
         }
 
     def test_module_imports_only_the_standard_library(self):
