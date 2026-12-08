@@ -55,9 +55,11 @@ def parse_account_signin_result(raw: Optional[str]) -> AccountSigninResult:
     ``raw`` is the final JSON result text of one minimal Claude CLI probe
     call, or ``None`` when the call produced no output. Inputs that do not
     yield the shape the Claude route reads -- text that is not one JSON
-    object, a missing or non-boolean ``is_error``, or a non-integer
-    ``api_error_status`` on an error -- return an unreadable result. The
-    facts are never guessed.
+    object, a missing or non-boolean ``is_error``, a missing or
+    non-string ``subtype``, a ``subtype`` that contradicts ``is_error``
+    (``"success"`` is a good run), or a non-integer ``api_error_status``
+    on an error -- return an unreadable result. The facts are never
+    guessed.
     """
     if not isinstance(raw, str):
         return AccountSigninResult(is_error=None, auth_error=False)
@@ -73,10 +75,24 @@ def parse_account_signin_result(raw: Optional[str]) -> AccountSigninResult:
         # is_error must be a real boolean; 0/1, strings and lists are not
         # the shape the Claude route reads.
         return AccountSigninResult(is_error=None, auth_error=False)
+    subtype = result.get("subtype")
+    if type(subtype) is not str:
+        # A missing or non-string subtype is not the shape the Claude
+        # route reads; do not guess.
+        return AccountSigninResult(is_error=None, auth_error=False)
     if is_error is False:
+        if subtype != "success":
+            # A non-error result reporting any other subtype is a
+            # contradictory shape the route classifies as an error; do
+            # not guess.
+            return AccountSigninResult(is_error=None, auth_error=False)
         # A success result reads as no error; api_error_status does not
         # apply to one.
         return AccountSigninResult(is_error=False, auth_error=False)
+    if subtype == "success":
+        # An error result reporting the "success" subtype (a good run)
+        # is a contradictory shape; do not guess.
+        return AccountSigninResult(is_error=None, auth_error=False)
     if "api_error_status" not in result:
         # An error whose result object has no status field at all reads
         # as an error that is not an authentication error.

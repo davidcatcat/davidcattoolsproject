@@ -27,10 +27,12 @@ class ParseSuccessTests(unittest.TestCase):
         self.assertFalse(parsed.is_error)
         self.assertFalse(parsed.auth_error)
 
-    def test_success_result_without_extra_fields_reads_as_no_error(self):
-        # A good run carrying only the is_error fact the module relies on
-        # still reads as no error; the subtype field is not needed for it.
-        parsed = parse_account_signin_result(json.dumps({"is_error": False}))
+    def test_success_result_with_only_required_fields_reads_as_no_error(self):
+        # A good run carrying exactly the fields the module relies on
+        # (is_error plus the "success" subtype) reads as no error.
+        parsed = parse_account_signin_result(
+            json.dumps({"is_error": False, "subtype": "success"})
+        )
         self.assertEqual(parsed, AccountSigninResult(is_error=False,
                                                       auth_error=False))
 
@@ -138,6 +140,45 @@ class UnreadableTests(unittest.TestCase):
     def test_missing_is_error_is_unreadable(self):
         self._assert_unreadable(
             _success_result(subtype="success")
+        )
+
+    def test_missing_subtype_is_unreadable(self):
+        # A result object without the subtype field is not the shape the
+        # Claude route reads, even if is_error is present and boolean.
+        self._assert_unreadable(json.dumps({"is_error": False}))
+
+    def test_non_string_subtype_integer_is_unreadable(self):
+        # A wrongly typed subtype must not turn a 401/403 status into an
+        # authentication error.
+        self._assert_unreadable(
+            json.dumps({"is_error": True, "subtype": 23,
+                        "api_error_status": 401})
+        )
+
+    def test_non_string_subtype_list_is_unreadable(self):
+        self._assert_unreadable(
+            json.dumps({"is_error": False, "subtype": []})
+        )
+
+    def test_non_error_with_api_error_subtype_is_unreadable(self):
+        # is_error false with an "api_error" subtype is a contradictory
+        # combination the route classifies as an error; do not guess.
+        self._assert_unreadable(
+            json.dumps({"is_error": False, "subtype": "api_error"})
+        )
+
+    def test_non_error_with_other_subtype_is_unreadable(self):
+        self._assert_unreadable(
+            json.dumps({"is_error": False,
+                        "subtype": "error_during_execution"})
+        )
+
+    def test_error_with_success_subtype_is_unreadable(self):
+        # An error result reporting the "success" subtype (a good run)
+        # is a contradictory shape.
+        self._assert_unreadable(
+            json.dumps({"is_error": True, "subtype": "success",
+                        "api_error_status": 401})
         )
 
     def test_non_boolean_is_error_string_is_unreadable(self):
