@@ -1,9 +1,5 @@
-"""#1816 part 2: quota-layer classification, observation, recovery and gates.
-
-Holds the quota classification constants and `classify()`, `observe()`,
-`observe_reviewer()`, `record_owner_recovery()`, `_fresh_availability()`,
-`fresh_quota_fail()`, and `quota_refusal()` from `worker_availability.py`.
-"""
+"""#1816 part 2: quota-layer classification, observation, recovery and gates
+split from `worker_availability.py` (#2793 size bound)."""
 
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -30,10 +26,8 @@ _ROUTE_CODES = {
 _LEGACY_USAGE_ROUTES = frozenset(('claude', 'opencode', 'gw-agent'))
 _TOKEN_FIELDS = ('total_tokens', 'prompt_tokens', 'completion_tokens',
                  'input_tokens', 'output_tokens')
-# #3840: the exact auth refusal code each route stores. It is not a quota
-# result (classify() is unchanged); observe() records it as a quota-layer FAIL
-# that holds until a recovery is recorded (record_owner_recovery), bounded
-# only by the store's longest observation window.
+# #3840: exact auth refusal code per route; not a quota result. Held as a
+# quota-layer FAIL until record_owner_recovery records a PASS.
 AUTH_FAILED = 'AUTH_FAILED'
 _AUTH_CODES = {'claude': frozenset(('CLAUDE_AUTH_FAILED',))}
 AUTH_HOLD_FOR = _m.MAX_RESET_WINDOW - timedelta(hours=1)
@@ -75,8 +69,7 @@ def classify(record):
 
 
 def auth_failed(record):
-    """#3840: True only when a Task record's Developer stores its route's exact
-    auth refusal code. No state, text or code family is read."""
+    """#3840: True only for the route's exact stored auth refusal code."""
     profile, developer = _m._profile(record)
     codes = _AUTH_CODES.get(profile)
     code = developer.get('error_code') if type(developer) is dict else None
@@ -84,18 +77,15 @@ def auth_failed(record):
 
 
 def _auth_hold_digest(worker, observed_at):
-    """#3840: the fixed evidence digest of an auth hold, recomputable from the
-    stored entry alone (worker key and observed_at), so a reader can tell an
-    auth hold from a quota FAIL without any provider text."""
+    """#3840: fixed auth hold digest from worker key and observed_at only."""
     return hashlib.sha256(json.dumps({
         'hold': AUTH_FAILED, 'observed_at': observed_at, 'worker_key': worker,
     }, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
 def is_auth_hold(entry, worker):
-    """#3840: True only for a fresh quota-layer FAIL that observe() wrote for an
-    auth refusal: LOCAL_OBSERVATION, held exactly AUTH_HOLD_FOR, and carrying
-    the auth hold digest for this worker and observed_at."""
+    """#3840: True only for a LOCAL_OBSERVATION FAIL held exactly
+    AUTH_HOLD_FOR with this worker's auth hold digest."""
     if (type(entry) is not dict or entry.get('status') != 'FAIL' or
             entry.get('source') != 'LOCAL_OBSERVATION'):
         return False
@@ -108,8 +98,7 @@ def is_auth_hold(entry, worker):
 
 
 def _auth_held(store, worker):
-    """Whether the worker's stored quota entry is a fresh auth hold. A missing
-    or unreadable reader is False (the dispatch gate reads it the same way)."""
+    """Whether the stored quota entry is an auth hold; unreadable is False."""
     reader = getattr(store, 'get_worker_observations', None)
     if not callable(reader):
         return False
@@ -123,28 +112,15 @@ def _auth_held(store, worker):
 def observe(store, record, *, now=None, reset_at=None):
     """Record one outcome as quota and route observations.
 
-    Returns the quota result (AVAILABLE, QUOTA_EXHAUSTED or RATE_LIMITED), else
-    the route outcome ('PAUSE', 'COUNT', 'RESET', 'PAUSED') or None.
-
-    FAIL for QUOTA_EXHAUSTED/RATE_LIMITED, PASS for AVAILABLE, nothing for None.
-    fresh_until is reset for a FAIL with a valid provider reset (earlier or
-    later than FRESH_FOR, within MAX_RESET_WINDOW), else observed + FRESH_FOR
-    (30 min). PASS stays observed + FRESH_FOR. PAUSED codex-developer and
-    retired company-gw are never written.
-
-    #2622: AGY and OpenCode also record their route-failure streak. A result
-    that reached the route resets it; route-level failures increment it and
-    pause at route_failure_pause_after. A pause is never cleared here.
-
-    #3840: a record with its route's exact auth refusal code (auth_failed)
-    returns AUTH_FAILED and writes a FAIL fresh for AUTH_HOLD_FOR, so dispatch
-    to the worker stays refused until record_owner_recovery records a PASS.
-    No provider text is read or written; the auth evidence digest names only
-    the fixed hold, the worker and observed_at (is_auth_hold recomputes it).
-    While that hold is fresh, a later ordinary result for the worker (PASS,
-    quota or rate FAIL, for example from a run already in flight) writes no
-    quota observation, so only record_owner_recovery or a newer auth refusal
-    replaces the hold. The returned result is unchanged.
+    Returns the quota result, else the route outcome ('PAUSE', 'COUNT',
+    'RESET', 'PAUSED') or None. FAIL for QUOTA_EXHAUSTED/RATE_LIMITED, PASS for
+    AVAILABLE. A FAIL is fresh until a valid provider reset (within
+    MAX_RESET_WINDOW), else observed + FRESH_FOR; a PASS for FRESH_FOR.
+    #2622: AGY and OpenCode also record their route-failure streak.
+    #3840: an auth refusal returns AUTH_FAILED and writes a FAIL fresh for
+    AUTH_HOLD_FOR with no provider text. While that hold is fresh, later
+    ordinary results write no quota observation; only record_owner_recovery
+    or a newer auth refusal replaces it.
     """
     worker = _m.worker_key(record)
     auth = auth_failed(record)
@@ -175,13 +151,8 @@ def observe(store, record, *, now=None, reset_at=None):
 
 def observe_reviewer(store, worker, *, task_id=None, reviewer_task=None,
                      reason=None, now=None, reset_at=None):
-    """Record one formal Reviewer quota observation (#3407).
-
-    Writes a FAIL observation in the quota layer only when ``worker`` is an
-    eligible reviewer worker and ``reason == 'QUOTA_OR_USAGE_LIMIT'``, so the
-    existing 30-minute quota block (``fresh_quota_fail`` / ``quota_refusal``)
-    applies to the next reviewer choice. Never stores CLI text.
-    """
+    """#3407: record a quota FAIL for an eligible reviewer worker on
+    QUOTA_OR_USAGE_LIMIT only. Never stores CLI text."""
     if (type(worker) is not str or worker not in _m._REVIEWER_QUOTA_WORKERS or
             worker in _m.NO_WRITE_WORKERS or reason != 'QUOTA_OR_USAGE_LIMIT'):
         return None
@@ -220,14 +191,9 @@ def _parse_strict_utc(value):
 
 
 def record_owner_recovery(store, worker, owner_relay_url, *, now=None, github_get=None):
-    """Record an Owner recovery observation clearing a worker quota refusal.
-
-    Clears a fresh quota FAIL by recording an AUTHORIZED_OPERATION PASS in the
-    TaskStore quota layer, verified against an Owner relay comment URL.
-    Observations are evidence only: this never reads or writes
-    worker-dispatch.json and never overrides PAUSED. All agents share the same
-    GitHub login (#926/S2), so the marker check is an accident guard, not proof
-    of Owner authorship.
+    """Clear a fresh quota FAIL with an AUTHORIZED_OPERATION PASS, verified
+    against an Owner relay comment URL. Never touches worker-dispatch.json or
+    PAUSED. The marker is an accident guard, not proof of Owner authorship.
     """
     if worker not in _m.worker_dispatch.WORKERS or worker in _m.NO_WRITE_WORKERS:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_WORKER_INVALID')
@@ -349,14 +315,10 @@ def _fresh_availability(store, worker):
 
 
 def fresh_quota_fail(store, worker):
-    """Whether the worker's quota layer holds a fresh FAIL; refuses a paused route.
+    """Whether the worker's quota layer holds a fresh FAIL.
 
-    Expired, absent or unreadable observations read UNKNOWN and never refuse;
-    a store without the observation reader has none. #2622: a paused AGY or
-    OpenCode route is refused here too, because this is the delegate gate's
-    read of the worker availability record. The refusal is raised (not returned)
-    so the message can name the explicit PM resume step. One read serves both
-    layers.
+    Expired, absent or unreadable observations never refuse. #2622: a paused
+    AGY or OpenCode route raises a refusal naming the PM resume step.
     """
     paused, quota_fail = _m._fresh_availability(store, worker)
     if paused:
@@ -368,11 +330,7 @@ def fresh_quota_fail(store, worker):
 
 
 def quota_hold_until(store, worker):
-    """Return when a fresh quota FAIL hold ends (UTC Z timestamp), else None.
-
-    Reads only the stored quota observation's ``fresh_until`` field and reports
-    nothing about whether the end time was stated by the provider.
-    """
+    """The stored fresh quota FAIL's ``fresh_until`` (UTC Z), else None."""
     if type(worker) is not str or worker in _m.NO_WRITE_WORKERS:
         return None
     reader = getattr(store, 'get_worker_observations', None)
@@ -390,13 +348,11 @@ def quota_hold_until(store, worker):
 
 
 def quota_refusal(store, worker, *, owner_assignment_ref=None, policy_task_id=None):
-    """REFUSAL_CODE on a fresh quota FAIL, a pause refusal message on a pause.
+    """REFUSAL_CODE on a fresh quota FAIL, the pause message on a pause.
 
-    Owner policy comes first: when the Owner policy refuses the worker this
-    returns None, so the route's own Owner refusal is the one reported. The
-    pause case returns the message (it starts with ROUTE_PAUSE_REFUSAL_CODE and
-    names the resume command), so the delegate and reassign gates that raise
-    the returned value carry the code and the resume step.
+    None when Owner policy refuses the worker, so the route's own Owner
+    refusal is reported. The pause message starts with ROUTE_PAUSE_REFUSAL_CODE
+    and names the resume command.
     """
     paused, quota_fail = _m._fresh_availability(store, worker)
     if not paused and not quota_fail:
