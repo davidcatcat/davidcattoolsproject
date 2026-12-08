@@ -9607,9 +9607,11 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             planned['next'] = result['next']
             planned['result'] = result.get('result')
         if (('REMOTE_TEST_UNREACHABLE' in planned['codes'] or
-                REMOTE_TEST_HOSTED_UNAVAILABLE in planned['codes']) and
+                REMOTE_TEST_HOSTED_UNAVAILABLE in planned['codes'] or
+                HOSTED_WORKFLOW_DISABLED in planned['codes']) and
                 type(result.get('next')) is str):
-            # #3560 slice S1: the stop/wait names the explicit switch instruction.
+            # #3560 slice S1, #3662: the stop/wait names the explicit switch
+            # instruction or disabled-workflow Owner message.
             planned['next'] = result['next']
             planned['result'] = result.get('result')
         if ('DEVELOPER_START_FAILED' in planned['codes'] and

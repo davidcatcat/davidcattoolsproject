@@ -533,6 +533,31 @@ class HostedWorkflowDisabledAdvanceTests(unittest.TestCase):
                     'DISPATCH_REVIEW',
                 )
 
+    def test_plan_advance_preserves_disabled_workflow_message(self):
+        runner = lambda _root, _args: SimpleNamespace(returncode=0, stdout=b'')
+        with tempfile.TemporaryDirectory() as tmp:
+            hosted_cfg = _write_config(tmp, 'github-hosted')
+            store = _FakeStore(_base_advance_record(remote_test_outcomes=[
+                _outcome(remote_test.HOSTED_WORKFLOW_DISABLED),
+            ]))
+            with patch.object(selfdev_test_backend, 'default_config_path', return_value=hosted_cfg), \
+                 patch.object(task_advance, '_d6_snapshot', return_value=_d6()), \
+                 patch.object(task_advance, '_review_outcomes', return_value=[]), \
+                 patch.object(merge_train_store, 'find_by_pr', return_value=None), \
+                 patch.object(task_submission_cli, 'run_task_remote_test',
+                              side_effect=AssertionError('a plan runs no test')), \
+                 redirect_stdout(io.StringIO()):
+                planned = task_advance.plan_advance(
+                    task_id=TASK_ID, store=store, pr_number=PR_NUMBER,
+                    cwd='/repo/task', github_get=_github(),
+                    publish_git_runner=runner, publish_gh_runner=runner,
+                    merge_gh_runner=runner,
+                )
+            self.assertEqual(planned['step'], 'WAITING_OWNER')
+            self.assertEqual(planned['codes'], [remote_test.HOSTED_WORKFLOW_DISABLED, 'OWNER_NOTICE'])
+            self.assert_disabled_message(planned.get('next'))
+            self.assert_disabled_message((planned.get('result') or {}).get('message'))
+
 
 if __name__ == '__main__':
     unittest.main()
