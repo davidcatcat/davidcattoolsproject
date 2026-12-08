@@ -62,17 +62,23 @@ def _artifact_sources(record):
     """Return the artifact's pre-image reader from its bound D6 evidence.
 
     The Developer route judges a modified ``.py`` diff against the file's
-    pre-image. The store must use the same evidence, or a later-hunk Python
-    release accepted by the route would be refused at persistence. The reader
-    is built only from a record whose D6 evidence names the same base revision
-    the developer was dispatched from; anything else leaves the proof absent
-    and the screen keeps its refusal.
+    pre-image. The store must use the same evidence the producing route used,
+    or a later-hunk Python release accepted by the route would be refused at
+    persistence, while one the route refused could be admitted. The AGY route
+    screens without a pre-image, so an AGY record supplies none here either.
+    For the other routes the reader is built only from a record whose D6
+    evidence names the same base revision the developer was dispatched from;
+    anything else leaves the proof absent and the screen keeps its refusal.
     """
     if type(record) is not dict:
         return None
     developer = record.get('developer')
     completion = record.get('completion')
     if type(developer) is not dict or type(completion) is not dict:
+        return None
+    if developer.get('provider_profile') == 'agy':
+        # The AGY route calls the diff screen without a pre-image. Supplying
+        # one only at persistence would admit a later-hunk release it refused.
         return None
     evidence = completion.get('evidence')
     if type(evidence) is not dict:

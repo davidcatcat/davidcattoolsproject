@@ -285,6 +285,52 @@ class StoreAndRouteAgreementTests(unittest.TestCase):
                 self.assertEqual(_store_refuses(artifact, path),
                                  _route_refuses(artifact, path))
 
+    def test_agy_store_uses_no_pre_image_and_agrees_with_its_route(self):
+        # F1: the AGY route screens without a pre-image, so the store must not
+        # use the bound D6 pre-image to admit a later-hunk release it refused.
+        line = f'{KW} = load_value(other)'
+        artifact = _later_diff('src.py', line)
+        record = {
+            'developer': {'source_sha': 'a' * 40,
+                          'source_sha_binding': 'D6_REGISTRY_OBSERVED',
+                          'provider_profile': 'agy'},
+            'completion': {'evidence': {'execution_mode': 'DIRECT_D6',
+                                        'root': '/registered/d6',
+                                        'source_sha': 'a' * 40}},
+        }
+        with patch.object(task_submission_cli.task_completion, '_git',
+                          return_value=_SOURCE.encode('utf-8')) as git:
+            self.assertTrue(task_store_module._artifact_diff_sensitive(artifact, record))
+        git.assert_not_called()
+        self.assertEqual(
+            _strict_developer_output_rejection(artifact, ['src.py']), CODE)
+        # A non-.py target keeps the shared refusal on both screens.
+        stub = _later_diff('pkg/mod.pyi', line)
+        with patch.object(task_submission_cli.task_completion, '_git',
+                          return_value=_SOURCE.encode('utf-8')):
+            self.assertTrue(task_store_module._artifact_diff_sensitive(stub, record))
+        self.assertEqual(
+            _strict_developer_output_rejection(stub, ['pkg/mod.pyi']), CODE)
+
+    def test_store_and_route_agree_for_a_route_that_uses_pre_image(self):
+        # A route that passes the bound pre-image keeps the later-hunk release,
+        # and the store mirrors that same evidence for the same diff.
+        line = f'{KW} = load_value(other)'
+        artifact = _later_diff('src.py', line)
+        record = {
+            'developer': {'source_sha': 'a' * 40,
+                          'source_sha_binding': 'D6_REGISTRY_OBSERVED',
+                          'provider_profile': 'opencode'},
+            'completion': {'evidence': {'execution_mode': 'DIRECT_D6',
+                                        'root': '/registered/d6',
+                                        'source_sha': 'a' * 40}},
+        }
+        with patch.object(task_submission_cli.task_completion, '_git',
+                          return_value=_SOURCE.encode('utf-8')):
+            self.assertFalse(task_store_module._artifact_diff_sensitive(artifact, record))
+        self.assertIsNone(_strict_developer_output_rejection(
+            artifact, ['src.py'], sources=lambda path: _SOURCE))
+
     def test_store_uses_the_route_pre_image_evidence(self):
         line = f'{KW} = load_value(other)'
         artifact = _later_diff('src.py', line)
