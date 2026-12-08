@@ -186,6 +186,45 @@ def _no_transport(*_args, **_kwargs):
     raise AssertionError('no transport call expected')
 
 
+def _ssh_not_started(argv, script, timeout):
+    """The local ssh process cannot be started: nothing ever reaches the host."""
+    raise FileNotFoundError('ssh')
+
+
+def _removal_answer(argv, confirmed):
+    answer = ({'ok': True, 'state': 'ALREADY_GONE'} if confirmed
+              else {'ok': False, 'code': 'REMOVE_FAILED'})
+    return subprocess.CompletedProcess(argv, 0, json.dumps(answer).encode('utf-8'), b'')
+
+
+def _uncertain_prepare(kind, removal):
+    """A run-directory transport whose first prepare call ends uncertainly.
+
+    ``kind`` is how the prepare call ends: ``exit_255`` (SSH's own exit with
+    no answer: the connection may have dropped after the host ran it),
+    ``timeout`` or ``os_error`` (any OS error other than a failed start).
+    ``removal`` is ``confirmed``, ``failed`` (the host answers that it could
+    not remove) or the same as the prepare call (``same``).
+    """
+    def prepare_end(argv, timeout):
+        if kind == 'exit_255':
+            return subprocess.CompletedProcess(argv, 255, b'', b'')
+        if kind == 'timeout':
+            raise subprocess.TimeoutExpired(argv, timeout)
+        raise OSError('connection reset')
+
+    def transport(argv, script, timeout):
+        operation = _dir_words(argv)[0]
+        transport.ops.append(operation)
+        if operation == 'prepare' or removal == 'same':
+            return prepare_end(argv, timeout)
+        return _removal_answer(argv, removal == 'confirmed')
+
+    transport.ops = []
+    transport.__name__ = kind + '_then_removal_' + removal
+    return transport
+
+
 class _RouteFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -476,60 +515,64 @@ class RemoteRefusalTests(_RouteFixture):
                                                     gate_called=False)
 
     def test_unavailable_host_refuses_with_its_own_code(self):
+        """A first call that never started, or an uncertain first call whose
+        removal the merged run confirmed, is an unavailable host."""
         self.write_setting(_remote_setting())
-
-        def ssh_os_error(argv, script, timeout):
-            raise OSError('connect failed')
-
-        def ssh_exit_255(argv, script, timeout):
-            return subprocess.CompletedProcess(argv, 255, b'', b'')
-
-        def ssh_timeout_then_removed(argv, script, timeout):
-            # A first-call timeout counts as an unavailable host only once the
-            # removal is confirmed (review v1 F1).
-            if _dir_words(argv)[0] == 'prepare':
-                raise subprocess.TimeoutExpired(argv, timeout)
-            answer = {'ok': True, 'state': 'ALREADY_GONE'}
-            return subprocess.CompletedProcess(argv, 0, json.dumps(answer).encode('utf-8'), b'')
-
-        for transport in (ssh_os_error, ssh_exit_255, ssh_timeout_then_removed):
+        transports = [_ssh_not_started]
+        transports += [_uncertain_prepare(kind, 'confirmed')
+                       for kind in ('exit_255', 'timeout', 'os_error')]
+        for transport in transports:
             with self.subTest(transport=transport.__name__):
                 self.gate_calls.clear()
                 exc = self.assert_refused_before_provider('REMOTE_HOST_UNAVAILABLE',
                                                           dir_transport=transport)
                 self.assertIs(exc.facts['provider_called'], False)
                 self.assertEqual(exc.facts['remote_outcome'], 'DEVELOPER_UNAVAILABLE')
-
-    def test_first_call_timeout_with_unconfirmed_removal_keeps_the_cleanup_code(self):
-        """Review v1 F1: a first prepare call that timed out may have created the
-        run directory; when its removal cannot be confirmed the cleanup-uncertain
-        code stays and the outcome is unknown, never an unavailable host."""
-        self.write_setting(_remote_setting())
-        ops = []
-
-        def ssh_timeout_remove_failed(argv, script, timeout):
-            ops.append(_dir_words(argv)[0])
-            if ops[-1] == 'prepare':
-                raise subprocess.TimeoutExpired(argv, timeout)
-            answer = {'ok': False, 'code': 'REMOVE_FAILED'}
-            return subprocess.CompletedProcess(argv, 0, json.dumps(answer).encode('utf-8'), b'')
-
-        def ssh_always_times_out(argv, script, timeout):
-            ops.append(_dir_words(argv)[0])
-            raise subprocess.TimeoutExpired(argv, timeout)
-
-        for transport in (ssh_timeout_remove_failed, ssh_always_times_out):
-            with self.subTest(transport=transport.__name__):
-                self.gate_calls.clear()
-                ops.clear()
-                exc = self.assert_refused_before_provider('REMOTE_REMOVAL_UNCONFIRMED',
-                                                          dir_transport=transport)
-                self.assertEqual(ops, ['prepare', 'remove'])
-                self.assertIs(exc.facts['provider_called'], False)
-                self.assertIs(exc.facts['removal_confirmed'], False)
-                self.assertEqual(exc.facts['remote_outcome'], 'DEVELOPER_OUTCOME_UNKNOWN')
                 self.assertEqual(claude_module.remote_refusal_outcome(exc),
-                                 'DEVELOPER_OUTCOME_UNKNOWN')
+                                 'DEVELOPER_UNAVAILABLE')
+                if transport is not _ssh_not_started:
+                    self.assertEqual(transport.ops, ['prepare', 'remove'])
+                    self.assertIs(exc.facts['removal_confirmed'], True)
+
+    def test_uncertain_first_call_with_unconfirmed_removal_keeps_the_cleanup_code(self):
+        """Review v1 F1 and security v94 F1: a first prepare call that timed out,
+        ended with SSH's exit 255 and no answer, or failed with any OS error
+        other than a failed start may have created the run directory on the
+        host; when its removal cannot be confirmed the cleanup-uncertain code
+        stays and the outcome is unknown, never an unavailable host."""
+        self.write_setting(_remote_setting())
+        for kind in ('exit_255', 'timeout', 'os_error'):
+            for removal in ('failed', 'same'):
+                transport = _uncertain_prepare(kind, removal)
+                with self.subTest(transport=transport.__name__):
+                    self.gate_calls.clear()
+                    exc = self.assert_refused_before_provider('REMOTE_REMOVAL_UNCONFIRMED',
+                                                              dir_transport=transport)
+                    self.assertEqual(transport.ops, ['prepare', 'remove'])
+                    self.assertIs(exc.facts['provider_called'], False)
+                    self.assertIs(exc.facts['removal_confirmed'], False)
+                    self.assertIs(exc.facts['process_cleanup_confirmed'], True)
+                    self.assertEqual(exc.facts['remote_code'], 'REMOTE_REMOVAL_UNCONFIRMED')
+                    self.assertEqual(exc.facts['remote_outcome'], 'DEVELOPER_OUTCOME_UNKNOWN')
+                    self.assertEqual(claude_module.remote_refusal_outcome(exc),
+                                     'DEVELOPER_OUTCOME_UNKNOWN')
+
+    def test_exit_255_probe_is_uncertain_and_only_a_failed_start_is_not_started(self):
+        cases = (
+            (lambda a, s, t: subprocess.CompletedProcess(a, 255, b'', b''), 'UNCERTAIN'),
+            (lambda a, s, t: subprocess.CompletedProcess(a, 255, b'{}', b''), 'REACHED'),
+            (lambda a, s, t: subprocess.CompletedProcess(a, 0, b'{}', b''), 'REACHED'),
+            (_uncertain_prepare('timeout', 'same'), 'UNCERTAIN'),
+            (_uncertain_prepare('os_error', 'same'), 'UNCERTAIN'),
+            (_ssh_not_started, 'NOT_STARTED'),
+        )
+        argv = ['ssh', '--', 'runner@' + HOST, 'python3', '-I', '-S', '-E', '-', 'prepare']
+        for transport, expected in cases:
+            with self.subTest(expected=expected):
+                probe = claude_module._HostReachProbe(transport)
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    probe(argv, 'print(1)', 5)
+                self.assertEqual(probe.first, expected)
 
     def test_default_ssh_call_is_the_setting_modules_public_one(self):
         self.write_setting(_remote_setting())
@@ -537,7 +580,7 @@ class RemoteRefusalTests(_RouteFixture):
 
         def ssh_unreachable(argv, script, timeout):
             calls.append(tuple(argv))
-            raise OSError('connect failed')
+            raise FileNotFoundError('ssh')
 
         proc_calls = []
 
@@ -652,17 +695,34 @@ class DelegateRefusalStateTests(_RouteFixture):
 
     def test_unavailable_host_is_stored_as_an_unavailable_outcome(self):
         self.write_setting(_remote_setting())
+        transports = (_ssh_not_started, _uncertain_prepare('exit_255', 'confirmed'),
+                      _uncertain_prepare('timeout', 'confirmed'))
+        for transport in transports:
+            with self.subTest(transport=transport.__name__):
+                route = self.route(transport, _no_transport)
+                exc = self.refused(route)
+                self.assertEqual(exc.code, 'REMOTE_HOST_UNAVAILABLE')
+                stored = self.record_refusal(exc, route)
+                self.assertEqual(stored['state'], 'DEVELOPER_UNAVAILABLE')
+                self.assertEqual(stored['error_code'], 'REMOTE_HOST_UNAVAILABLE')
+                self.assert_no_provider_result(stored)
 
-        def ssh_unreachable(argv, script, timeout):
-            raise OSError('connect failed')
-
-        route = self.route(ssh_unreachable, _no_transport)
-        exc = self.refused(route)
-        self.assertEqual(exc.code, 'REMOTE_HOST_UNAVAILABLE')
-        stored = self.record_refusal(exc, route)
-        self.assertEqual(stored['state'], 'DEVELOPER_UNAVAILABLE')
-        self.assertEqual(stored['error_code'], 'REMOTE_HOST_UNAVAILABLE')
-        self.assert_no_provider_result(stored)
+    def test_exit_255_with_unconfirmed_removal_is_stored_as_unknown(self):
+        """Security v94 F1, through the delegate's refusal writers: SSH's exit
+        255 with no answer on the first prepare call, then a removal that is
+        not confirmed, is an unknown outcome, never an unavailable host."""
+        self.write_setting(_remote_setting())
+        for removal in ('failed', 'same'):
+            transport = _uncertain_prepare('exit_255', removal)
+            with self.subTest(transport=transport.__name__):
+                route = self.route(transport, _no_transport)
+                exc = self.refused(route)
+                self.assertEqual(exc.code, 'REMOTE_REMOVAL_UNCONFIRMED')
+                self.assertEqual(transport.ops, ['prepare', 'remove'])
+                stored = self.record_refusal(exc, route)
+                self.assertEqual(stored['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+                self.assertEqual(stored['error_code'], 'REMOTE_REMOVAL_UNCONFIRMED')
+                self.assert_no_provider_result(stored)
 
     def test_busy_and_held_hosts_are_stored_as_unavailable_outcomes(self):
         self.write_setting(_remote_setting())
@@ -743,11 +803,7 @@ class DelegateRefusalStateTests(_RouteFixture):
 
     def test_owner_gate_denial_keeps_the_blocked_state(self):
         self.write_setting(_remote_setting())
-
-        def ssh_unreachable(argv, script, timeout):
-            raise OSError('connect failed')
-
-        route = self.route(ssh_unreachable, _no_transport)
+        route = self.route(_ssh_not_started, _no_transport)
         exc = self.refused(route)
         store = _RecordingStore()
         developer = {'provider_profile': 'claude', 'state': 'DEVELOPER_DISPATCHING',
@@ -965,11 +1021,7 @@ class PinnedSettingTests(_RouteFixture):
 
     def test_matching_remote_pin_runs_remotely(self):
         self.write_setting(_remote_setting())
-
-        def ssh_unreachable(argv, script, timeout):
-            raise OSError('connect failed')
-
-        route = self.route(ssh_unreachable, _no_transport)
+        route = self.route(_ssh_not_started, _no_transport)
         # The setting module the route's lazy import uses, so both reads compare.
         route.pinned_remote_setting = (
             _live_module('remote_route_setting').load_claude_route_setting())

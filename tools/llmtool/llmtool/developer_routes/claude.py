@@ -406,14 +406,21 @@ def _map_remote_stream(stdout, mapper, root):
 _SETTING_NOT_PINNED = object()
 
 
-class _HostReachProbe:
-    """#3718: wraps the run-directory transport to see whether the first host call connected.
+# The local ssh process could not be started at all (no executable, no
+# permission): no byte left the Mac, so this run created nothing on the host.
+_SSH_NOT_STARTED_ERRORS = (FileNotFoundError, PermissionError)
 
-    An OS error or SSH's own exit 255 with no answer on the first call means
-    the host was not reached (``UNREACHED``). A timeout on the first call is
-    uncertain (``TIMEOUT``): the call may have reached the host and created the
-    run directory, so it counts as an unavailable host only when the merged run
-    confirms removal and cleanup (#3718 review v1 F1).
+
+class _HostReachProbe:
+    """#3718: wraps the run-directory transport to see how the first host call ended.
+
+    Only positive evidence that the first call never left the Mac counts as
+    ``NOT_STARTED``: the local ssh process could not be started. Every other
+    failed first call is ``UNCERTAIN``: a timeout, any other OS error, or
+    SSH's exit 255 with no answer (the connection may have dropped after the
+    host ran the prepare step and created the run directory). An uncertain
+    first call counts as an unavailable host only when the merged run confirms
+    removal and process cleanup (#3718 review v1 F1, security v94 F1).
     With no injected transport the public SSH call of the setting module runs,
     so the route never reaches a remote run module other than the merged one.
     """
@@ -431,16 +438,16 @@ class _HostReachProbe:
             execute = self.transport
         try:
             result = execute(argv, script, timeout)
-        except subprocess.TimeoutExpired:
+        except _SSH_NOT_STARTED_ERRORS:
             if first:
-                self.first = 'TIMEOUT'
+                self.first = 'NOT_STARTED'
             raise
-        except OSError:
+        except Exception:
             if first:
-                self.first = 'UNREACHED'
+                self.first = 'UNCERTAIN'
             raise
         if first:
-            self.first = ('UNREACHED' if getattr(result, 'returncode', None) == 255 and
+            self.first = ('UNCERTAIN' if getattr(result, 'returncode', None) == 255 and
                           not getattr(result, 'stdout', b'') else 'REACHED')
         return result
 
@@ -611,18 +618,23 @@ class ClaudeRoute(DeveloperRoute):
             removal_confirmed = outcome.get('removal_confirmed') is True
             code = _remote_route_code(raw_code)
             not_launched = not state['called'] and cleanup_confirmed
-            if not_launched and probe.first == 'UNREACHED':
-                # The first SSH call never reached the host, so this run created
-                # nothing there; a removal that also cannot connect is moot.
+            if (not_launched and probe.first == 'NOT_STARTED' and
+                    code not in _REMOTE_ADMISSION_CODES):
+                # The local ssh process of the first call never started, so no
+                # byte reached the host and this run created nothing there; a
+                # removal that also cannot start is moot.
                 code = REMOTE_HOST_UNAVAILABLE
                 remote_outcome = REMOTE_OUTCOME_UNAVAILABLE
             else:
-                # A first-call timeout may have created the run directory: the
-                # host-unavailable code replaces the runner's code only when the
-                # runner confirmed removal; otherwise the cleanup-uncertain code
-                # stays and the outcome is UNKNOWN (review v1 F1).
-                if (not_launched and probe.first == 'TIMEOUT' and removal_confirmed and
-                        code not in _REMOTE_UNKNOWN_CODES):
+                # Any other failed first call (timeout, exit 255 with no answer,
+                # other OS error) may have run the prepare step on the host and
+                # created the run directory: the host-unavailable code replaces
+                # the runner's code only when the runner confirmed removal and
+                # cleanup; otherwise the cleanup-uncertain code stays and the
+                # outcome is UNKNOWN (review v1 F1, security v94 F1).
+                if (not_launched and probe.first == 'UNCERTAIN' and removal_confirmed and
+                        code not in _REMOTE_UNKNOWN_CODES and
+                        code not in _REMOTE_ADMISSION_CODES):
                     code = REMOTE_HOST_UNAVAILABLE
                 remote_outcome = _remote_outcome(
                     code, provider_called=state['called'],
