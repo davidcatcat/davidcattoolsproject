@@ -1414,6 +1414,21 @@ class ServerTests(unittest.TestCase):
         self.assertIn(b"window.Pixel", self.get(f"/{t}/pixel.js")[2])
         self.assertIn(b"BoardView", self.get(f"/{t}/board_view.js")[2])
 
+    def test_office_has_the_pet_cat_and_the_board_does_not(self):
+        # #3877: the cat is office decoration only; the board page has none.
+        t = self.token
+        office = self.get(f"/{t}/office")[2]
+        self.assertLess(office.index(b'src="pixel.js"'), office.index(b'src="office_cat.js"'))
+        self.assertLess(office.index(b'src="office_cat.js"'), office.index(b'src="office.js"'))
+        self.assertNotIn(b"office_cat.js", self.get(f"/{t}/board")[2])
+        status, kind, js = self.get(f"/{t}/office_cat.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", kind)
+        self.assertIn(b"OfficeCat", js)
+        # it reads and sends nothing
+        for word in (b"fetch(", b"XMLHttpRequest", b"board.json", b"localStorage"):
+            self.assertNotIn(word, js)
+
     def test_read_only_and_loopback_host(self):
         self.assertEqual(self.get(f"/{self.token}/board.json", method="POST")[0], 405)
         self.assertEqual(self.get(f"/{self.token}/board.json", host="example.test")[0], 403)
