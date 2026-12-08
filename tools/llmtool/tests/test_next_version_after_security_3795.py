@@ -39,14 +39,26 @@ class NextVersionRuleTests(unittest.TestCase):
         self.assertEqual(task_advance._next_version([1, 3, 91, 92], False), 93)
         self.assertEqual(task_advance._next_version([], False), 1)
 
-    def test_security_claim_at_head_reader(self):
+    def test_security_pass_at_head_reader(self):
         record = base_record(review_dispatch_claim=[security_claim(head=OTHER)])
-        self.assertFalse(task_advance._security_claim_at_head(record, HEAD))
-        self.assertTrue(task_advance._security_claim_at_head(record, OTHER))
+        self.assertFalse(task_advance._security_pass_at_head(record, HEAD))
+        self.assertTrue(task_advance._security_pass_at_head(record, OTHER))
         ruling = {'pr': 17, 'head_sha': HEAD, 'version': 92, 'state': 'COMPLETED',
                   'purpose': 'dispute_ruling'}
-        self.assertFalse(task_advance._security_claim_at_head(
+        self.assertFalse(task_advance._security_pass_at_head(
             base_record(review_dispatch_claim=[ruling]), HEAD))
+
+    def test_unsettled_security_claim_keeps_the_security_range(self):
+        # 0ac29ff4 (PR 3819): v92 at the new head stopped UNKNOWN on a quota
+        # limit; the head still needs its security review.
+        unsettled = dict(security_claim(92), state='UNKNOWN')
+        del unsettled['review_result']
+        for claim in (unsettled, security_claim(92, verdict='FIX')):
+            with self.subTest(state=claim['state']):
+                record = base_record(review_dispatch_claim=[
+                    security_claim(91, verdict='FIX', head=OTHER), claim])
+                self.assertFalse(task_advance._security_pass_at_head(record, HEAD))
+                self.assertEqual(task_advance._next_review_version(record, None, HEAD), 93)
 
     def test_next_review_version_uses_the_head(self):
         record = base_record(review_dispatch_claim=[unknown_claim(1), security_claim(91)])

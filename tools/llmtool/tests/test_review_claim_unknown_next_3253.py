@@ -255,7 +255,8 @@ class UnknownClaimVersionRangeTests(unittest.TestCase):
     def test_security_claim_at_91_names_the_next_formal_version(self):
         # #3795: a security claim at the head no longer lifts the next version into
         # the security range (92 was dispatched as a second security review).
-        security = dict(unusable_claim(91, None), state='COMPLETED', review_kind='security')
+        security = dict(unusable_claim(91, None), state='COMPLETED', review_kind='security',
+                        review_result={'verdict': 'PASS', 'head': HEAD})
         claim = unknown_claim(1)
         record = base_record(review_dispatch_claim=[claim, security])
         named = task_advance._unknown_claim_next_dispatch(record, claim)
