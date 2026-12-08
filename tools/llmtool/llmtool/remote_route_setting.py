@@ -1,0 +1,207 @@
+"""Read the Claude Developer route setting from the user configuration (#3718 R-4).
+
+The setting is one small JSON file whose path the caller passes in. This
+module has no caller yet.
+
+* No file at the path means the Mac.
+* ``{"route": "mac"}`` means the Mac.
+* ``{"route": "remote", "host_entry": {...}}`` selects one host entry. The
+  entry must pass the same check the merged remote run applies
+  (``remote_developer_run._validate_host_entry``).
+
+Anything else is refused with a fixed code and never falls back to the Mac:
+a malformed setting (including the Mac together with an extra key), an
+unreadable file, a file that is too large, a file owned by another user, or
+a path that is not a regular file (a FIFO, a symlink to anything, a
+directory, a socket or a device). The file is opened with ``O_NOFOLLOW`` and
+``O_NONBLOCK`` after an ``lstat`` check, so a FIFO with no writer never
+blocks the reader.
+
+The reader never raises for a bad setting; it returns a dict with ``ok``,
+``code``, ``route`` and ``host_entry``. It writes nothing and starts no
+process or network connection.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+from typing import Any
+
+from . import remote_developer_run
+
+ROUTE_MAC = 'mac'
+ROUTE_REMOTE = 'remote'
+
+ROUTE_SETTING_MAC = 'ROUTE_SETTING_MAC'
+ROUTE_SETTING_REMOTE = 'ROUTE_SETTING_REMOTE'
+
+ROUTE_SETTING_PATH_INVALID = 'ROUTE_SETTING_PATH_INVALID'
+ROUTE_SETTING_NOT_REGULAR = 'ROUTE_SETTING_NOT_REGULAR'
+ROUTE_SETTING_CHANGED = 'ROUTE_SETTING_CHANGED'
+ROUTE_SETTING_NOT_OWNED = 'ROUTE_SETTING_NOT_OWNED'
+ROUTE_SETTING_UNREADABLE = 'ROUTE_SETTING_UNREADABLE'
+ROUTE_SETTING_TOO_LARGE = 'ROUTE_SETTING_TOO_LARGE'
+ROUTE_SETTING_JSON_INVALID = 'ROUTE_SETTING_JSON_INVALID'
+ROUTE_SETTING_SHAPE_INVALID = 'ROUTE_SETTING_SHAPE_INVALID'
+ROUTE_SETTING_HOST_ENTRY_INVALID = 'ROUTE_SETTING_HOST_ENTRY_INVALID'
+
+REFUSAL_CODES = frozenset((
+    ROUTE_SETTING_PATH_INVALID,
+    ROUTE_SETTING_NOT_REGULAR,
+    ROUTE_SETTING_CHANGED,
+    ROUTE_SETTING_NOT_OWNED,
+    ROUTE_SETTING_UNREADABLE,
+    ROUTE_SETTING_TOO_LARGE,
+    ROUTE_SETTING_JSON_INVALID,
+    ROUTE_SETTING_SHAPE_INVALID,
+    ROUTE_SETTING_HOST_ENTRY_INVALID,
+))
+
+MAX_SETTING_BYTES = 64 * 1024
+
+_MAC_KEYS = frozenset(('route',))
+_REMOTE_KEYS = frozenset(('route', 'host_entry'))
+
+
+class _Refused(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _mac() -> dict[str, Any]:
+    return {'ok': True, 'code': ROUTE_SETTING_MAC, 'route': ROUTE_MAC, 'host_entry': None}
+
+
+def _refusal(code: str) -> dict[str, Any]:
+    return {'ok': False, 'code': code, 'route': None, 'host_entry': None}
+
+
+def _checked_path(path: Any) -> str:
+    if isinstance(path, Path):
+        path = str(path)
+    if type(path) is not str or not path or '\x00' in path or not os.path.isabs(path):
+        raise _Refused(ROUTE_SETTING_PATH_INVALID)
+    return path
+
+
+def _read_bytes(path: str) -> bytes | None:
+    """Return the file bytes, or ``None`` when nothing is at ``path``."""
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise _Refused(ROUTE_SETTING_UNREADABLE) from None
+    # A symlink (to a FIFO or to anything else), a FIFO, a directory, a
+    # socket or a device is refused before any open, so nothing can block.
+    if not stat.S_ISREG(before.st_mode):
+        raise _Refused(ROUTE_SETTING_NOT_REGULAR)
+
+    flags = (os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
+             getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NOCTTY', 0))
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        # The path was a regular file at lstat time; whatever is there now
+        # (gone, swapped for a symlink, permission refused) is not read and
+        # never treated as "no setting".
+        raise _Refused(ROUTE_SETTING_UNREADABLE) from None
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            raise _Refused(ROUTE_SETTING_UNREADABLE) from None
+        if not stat.S_ISREG(info.st_mode):
+            raise _Refused(ROUTE_SETTING_NOT_REGULAR)
+        if (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+            raise _Refused(ROUTE_SETTING_CHANGED)
+        if info.st_uid != os.getuid():
+            raise _Refused(ROUTE_SETTING_NOT_OWNED)
+        if info.st_size > MAX_SETTING_BYTES:
+            raise _Refused(ROUTE_SETTING_TOO_LARGE)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            try:
+                chunk = os.read(fd, MAX_SETTING_BYTES + 1 - total)
+            except OSError:
+                raise _Refused(ROUTE_SETTING_UNREADABLE) from None
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_SETTING_BYTES:
+                raise _Refused(ROUTE_SETTING_TOO_LARGE)
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate key')
+        result[key] = value
+    return result
+
+
+def _reject_constant(_name: str) -> Any:
+    raise ValueError('non-finite number')
+
+
+def _parse(raw: bytes) -> Any:
+    try:
+        text = raw.decode('utf-8', errors='strict')
+        return json.loads(text, object_pairs_hook=_unique_object,
+                          parse_constant=_reject_constant)
+    except (UnicodeError, ValueError, RecursionError):
+        raise _Refused(ROUTE_SETTING_JSON_INVALID) from None
+
+
+def _selection(data: Any) -> dict[str, Any]:
+    if type(data) is not dict:
+        raise _Refused(ROUTE_SETTING_SHAPE_INVALID)
+    keys = frozenset(data)
+    route = data.get('route')
+    if route == ROUTE_MAC and type(route) is str and keys == _MAC_KEYS:
+        return _mac()
+    if route == ROUTE_REMOTE and type(route) is str and keys == _REMOTE_KEYS:
+        entry = data['host_entry']
+        try:
+            remote_developer_run._validate_host_entry(entry)
+        except remote_developer_run._InvalidInput:
+            raise _Refused(ROUTE_SETTING_HOST_ENTRY_INVALID) from None
+        # Return the entry as written (a fresh copy), so it can be handed to
+        # run_remote_developer, which validates it again.
+        copied = {key: value for key, value in entry.items()}
+        copied['config_dirs'] = dict(entry['config_dirs'])
+        return {
+            'ok': True,
+            'code': ROUTE_SETTING_REMOTE,
+            'route': ROUTE_REMOTE,
+            'host_entry': copied,
+        }
+    raise _Refused(ROUTE_SETTING_SHAPE_INVALID)
+
+
+def read_route_setting(path: str | Path) -> dict[str, Any]:
+    """Read the route setting at the absolute ``path``.
+
+    Returns ``{'ok', 'code', 'route', 'host_entry'}``. ``ok`` is True only
+    for ``ROUTE_SETTING_MAC`` (no file, or an exact Mac selection) and
+    ``ROUTE_SETTING_REMOTE`` (one valid host entry). Every refusal has
+    ``ok`` False, a code from ``REFUSAL_CODES`` and ``route`` None.
+    """
+    try:
+        checked = _checked_path(path)
+        raw = _read_bytes(checked)
+        if raw is None:
+            return _mac()
+        return _selection(_parse(raw))
+    except _Refused as exc:
+        return _refusal(exc.code)
