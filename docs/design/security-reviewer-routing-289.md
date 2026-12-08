@@ -17,8 +17,9 @@ implicit default" (2026-11-28, #289 comment 7238827457); `claude-reviewer` and
 
 **Verified against: main commit `3c090b49f1a154fdfa538450571f5a0c61c49399`.**
 Every code location in this note (file and line) is at that commit. The D6
-worktree this note was written in is at `ca09f06e` (Task `source_sha`), whose
-two commits above `3c090b49` (`4436a08f`, `ca09f06e`) change only this note,
+worktree this note was repaired in is at `e413f7e0` (Task `source_sha`), whose
+three commits above `3c090b49` (`4436a08f`, `ca09f06e`, `e413f7e0`) change only
+this note,
 so the code read is the code of `3c090b49`. Git was not used; the commit
 identity comes from the Task statement. Behaviour is read from the code, not
 observed at run time. No test was run.
@@ -46,6 +47,14 @@ section 10 now gives every relied-on file over 512 KiB and, per Developer
 route, whether it can read it, with no UNKNOWN (F3), which moved the
 `.claude/` rule-file edit out of Task 4 (the Claude Developer route refuses
 `.claude/` writes).
+
+Repair 3 (finding F1: the advance Reviewer fallback) changed: the two
+existing advance fallbacks, P1 (`_reviewer_fallback`) and P2
+(`_blocked_fallback_reviewer`), are listed as S21; section 4.1 adds a
+security-specific no-fallback rule for both, including the race in which the
+selected security Reviewer becomes unavailable between advance's selection and
+`dispatch_review`'s recheck; sections 5.3 and 8 and Task 3 (goal, acceptance
+7 and 8, pinning tests) carry it.
 
 ## 1. Principle: no reviewer or model fixed in code
 
@@ -115,6 +124,7 @@ reply shape, or a synchronous COMPLETED result for security.
 | S17 | `task_store.TaskStore._update_record` claim transition check, `task_store.py:7602-7607` | A security claim may move from `CLAIMED` only to `UNKNOWN` or `COMPLETED`, never to `DISPATCHED` (7606-7607). This is the synchronous Codex shape written into the store: a Claude security dispatch reaches `send` (`review_dispatch.py:3330`) and then its `DISPATCHED` write (3361-3362) is refused `REVIEW_DISPATCH_CLAIM_TRANSITION_INVALID` (`task_store.py:7697`) after the Reviewer session has started. Today S1 keeps every Claude security dispatch from getting there. |
 | S18 | `task_store.py:7631-7652`, `7653-7676`, `7677-7691` | The only `DISPATCHED -> COMPLETED` transition is for a `dispute_ruling` claim of `claude-reviewer` with source kind `CLAUDE_TRANSCRIPT` (7631-7652); none exists for a security claim. `UNKNOWN -> DISPATCHED` (7665-7666) and the `DISPATCHED` usage add (7686-7687) exclude security. So no store path can finish a DISPATCHED security claim. The ruling transition is the precedent Task 2 copies. |
 | S19 | `review_session_stop.stop_reviewer_session`, `review_session_stop.py:87`, `97` | Stops only a `claude-reviewer` background session and skips `CODEX_CLI`. Not a security choice: it describes which route has a session to stop, reads no kind, and works for a Claude security claim unchanged (used by section 5.1 step 6). |
+| S21 | `task_advance._reviewer_fallback` (P1, `task_advance.py:7106-7149`, called at 10385-10411) and `task_advance._blocked_fallback_reviewer` (P2, 7152-7189, used at 10125-10131) | Both pick an alternate Reviewer with the formal selection `review_dispatch._select_reviewer(record, alternate)` (7145, 7185) from `formal_reviewer_order` or the legacy other-family pair (7096-7103), whatever the version, and pass it to `dispatch_review` as an explicit `reviewer=` (10397-10400; P2 through `reviewer_kwargs`, 10369-10370). P1 runs when the first `dispatch_review` call refuses with a route-unavailable code (`_REVIEWER_ROUTE_UNAVAILABLE`, 6968-6969: `ROLE_MODEL_NOT_ALLOWED`, `REVIEWER_ACCOUNT_UNCONFIGURED`, `REVIEWER_NOT_ALLOWED`). So if advance selects a Reviewer at 10371-10378 and that Reviewer is paused or loses its account before `dispatch_review` rechecks it, advance dispatches the alternate in the same step. For a security version that would replace the configured security Reviewer (an OpenCode Task mapped to `claude-reviewer` would get `codex-reviewer`), and an explicit request passes section 4 step 2, so `dispatch_review` alone cannot stop it. Section 4.1 removes both fallbacks for security. |
 | S20 | `task_review_part1.REVIEWER_ROLES` and the `ReviewCallBinding` check, `task_review_part1.py:27`, `175`; `task_review.run_review`, `task_review.py:177` | The separate `task review` packet review (one combined `security` and `functional` decision, `task_review._parse_verdict`, `task_review.py:50-61`, and `run_review`, `255-262`) accepts only the provider `claude-cli`. It names one Reviewer provider for a review that includes a security decision. It is not the v91 security gate: no claim, no `KIND_SECURITY`, no merge-gate reader uses it. Not changed by the Tasks here; a follow-up for the PM if the Owner's c7505596682 is to cover it. |
 
 Places in the read list that are already reviewer-neutral and stay as they are:
@@ -166,7 +176,7 @@ claim, verdict, selection or gate.
 | `review_dispatch.py` | Yes | S1, S7, S9, S10, S11, S13, S14 (2.1). Also `_REVIEWER_FAMILIES` (`review_dispatch.py:40-41`), a second family table, route description only (section 7). |
 | `review_result.py` | Yes | S2, S3, S4, S6. Neutral: `_completed_claim_result`, `is_lost_security_attempt`, `security_required`, `_SECURITY_BINDING`, `_record_claude_claim_usage` (2.1). |
 | `review_transcript.py` | Yes | S8 (formal marker and binding only). |
-| `task_advance.py` | Yes | S5, S12. Neutral: `_merge_security_claim` (3892-3982), `_review_claim_reviewer` (6981-7005, reads the Reviewer key from the D6 registration for any route; reused in section 8). |
+| `task_advance.py` | Yes | S5, S12, S21. Neutral: `_merge_security_claim` (3892-3982), `_review_claim_reviewer` (6981-7005, reads the Reviewer key from the D6 registration for any route; reused in section 8). |
 | `task_store.py` | Yes | S17, S18. Neutral: kind validators `task_store.py:1356`, `3180-3182`, `5859` (`formal` or `security`, no Reviewer); `create` refuses any security claim on a new Task (`4973-4977`, no Reviewer); the #2970 comment result excludes security (`1755-1764`, `1786-1789`, `1824-1827`). Ruling only, not security: `REVIEW_DISPUTE_REVIEWERS` (`2035`), source kind per ruling Reviewer (`3264-3272`), Codex ruling completion (`7613-7620`). |
 | `review_repair.py` | No | `_failed_security_event` (701-769) reads the COMPLETED claim and is Reviewer-neutral. `ARBITER_REVIEWERS` (188), `_REVIEW_ACCOUNT_MODES` (193-195), `_VERDICT_ACTOR` (196) and `claim_reviewer` (249-265) read only the formal marker and serve the dispute arbiter, not security. The security repair packet text (537-548) names no Reviewer. |
 | `review_session_stop.py` | No (route description) | S19. |
@@ -301,6 +311,62 @@ configuration can never yield an accepted verdict.
 (S12): it selects with `kind` derived from the version it is about to use
 (`review_classify.classify_version_space`, the rule `dispatch_review` uses at
 `review_dispatch.py:3020-3024`).
+
+### 4.1 No Reviewer fallback for a security dispatch
+
+The "never falls through" rule of step 3 must also hold in advance, not only
+in `_select_reviewer`. Advance has two fallbacks today (S21), and both would
+otherwise replace the configured security Reviewer:
+
+- **P1, the race.** Advance selects the Reviewer once (`task_advance.py:10371-10378`)
+  and passes it explicitly; `dispatch_review` rechecks it against policy and
+  availability. If the selected Reviewer is paused, loses its account or is no
+  longer allowed in between, `dispatch_review` refuses with a route-unavailable
+  code and advance calls `_reviewer_fallback` (10385-10388), which dispatches
+  the other key from the order as an explicit request (10396-10400). For an
+  OpenCode Task mapped to `claude-reviewer` that is `codex-reviewer`, against
+  c7505501223 and against section 8.
+- **P2, the blocked redispatch.** On `REVIEWER_ATTENTION`,
+  `_blocked_fallback_reviewer` (10125-10131) picks the other eligible key for
+  version N+1 with the formal selection.
+
+Rule (Task 3): advance derives the kind of the version it is about to
+dispatch first (`review_classify.classify_version_space`, the S12 change
+above; for a refusal re-run, the kind of `rerun_version`). When that kind is
+`KIND_SECURITY`:
+
+1. P2 is not offered: `blocked_reviewer` stays `None`, so neither
+   `REVIEW_BLOCKED`/`REVIEWER_FALLBACK` codes are added nor a key is passed
+   from `_blocked_fallback_reviewer`. P2 is also not offered when the one claim
+   it counts at the head (7160-7163) is a security claim.
+2. P1 is not offered: on any refusal of the first `dispatch_review` call,
+   `_reviewer_fallback` is not called. A route-unavailable refusal
+   (`_REVIEWER_ROUTE_UNAVAILABLE`) ends the step `REVIEWER_UNAVAILABLE` with the
+   refusal code and `REVIEWER_UNAVAILABLE` (the existing stop at 10409-10411),
+   with no `REVIEWER_FALLBACK` code; `WORKER_QUOTA_UNAVAILABLE` takes the quota
+   wait of section 8. Either way `dispatch_review` is called **once**, refused
+   before it writes a claim, so no version is used and no other Reviewer is
+   started.
+3. The only key advance passes as `reviewer=` for a security version is the
+   one the security selection of section 4 returned for that version. Advance
+   never turns a formal alternate into an explicit security request.
+4. The next advance runs the same security selection again, so it names the
+   same mapped Reviewer or stops with its refusal again. Leaving the mapped
+   Reviewer stays the explicit PM request of step 2, with the Owner decision
+   that needs; no code path makes that choice.
+
+Formal versions keep P1 and P2 unchanged (#1831, #289 order).
+
+Other callers: the repair auto-review calls `dispatch_review`
+(`review_repair.py:2127-2138`, `kind='security'` for a security packet at
+2136-2137) without an explicit `reviewer=` and with no fallback, so it always
+gets the section 4 selection and the writer hold of 5.2. `dispatch_review` itself has no fallback; it refuses.
+The two functions of S21 are the only Reviewer fallbacks in the read list
+(file search for `_reviewer_fallback`, `_blocked_fallback_reviewer` and
+`REVIEWER_FALLBACK` over `tools/llmtool/llmtool/` finds only
+`task_advance.py`). The CLI in `task_submission_cli.py` passes the PM's
+explicit request; Task 4 records in its hand-back whether it adds any
+fallback of its own (section 2.2).
 
 ## 5. (a) Collecting a finished dispatched security claim, and the hold
 
@@ -468,6 +534,10 @@ the file.
    names "fix the findings" (condition 5 of section 3).
 6. A refused selection (mapped Reviewer quota-blocked or not allowed) writes no
    claim and uses no version, so waiting on it cannot climb versions either.
+7. No fallback starts a second Reviewer (section 4.1): a security step calls
+   `dispatch_review` at most once, so a refusal cannot be followed by a
+   dispatch of another Reviewer in the same step, and the next step repeats
+   the same selection.
 
 ## 6. (c) Security prompt and verdict format for any Reviewer
 
@@ -573,7 +643,8 @@ bearing attempt.
 
 | Case | What happens | Code relied on |
 | --- | --- | --- |
-| Selected Reviewer quota-blocked before the claim | Mapped or explicit key: refuse `WORKER_QUOTA_UNAVAILABLE`, no claim, no version used; advance stops `REVIEW_QUOTA_WAITING` until the availability record clears, then names the same security version. **No fallback** to another Reviewer (section 4 step 3). Unmapped route: the order skips the blocked key, as the formal path does. | `worker_availability.fresh_quota_fail`, `REFUSAL_CODE` (`worker_availability.py:53`, `138`); `review_dispatch.py:3038-3039`, `3226-3227`, `3269-3270` |
+| Selected Reviewer quota-blocked before the claim | Mapped or explicit key: refuse `WORKER_QUOTA_UNAVAILABLE`, no claim, no version used; advance stops `REVIEW_QUOTA_WAITING` until the availability record clears, then names the same security version. **No fallback** to another Reviewer (section 4 step 3; in advance, section 4.1). Unmapped route: the order skips the blocked key, as the formal path does. | `worker_availability.fresh_quota_fail`, `REFUSAL_CODE` (`worker_availability.py:53`, `138`); `review_dispatch.py:3038-3039`, `3226-3227`, `3269-3270` |
+| Selected Reviewer paused, unconfigured or no longer allowed between advance's selection and `dispatch_review`'s recheck | `dispatch_review` refuses with a route-unavailable code before writing a claim; advance offers no fallback (section 4.1) and stops `REVIEWER_UNAVAILABLE` naming that code. No claim, no version used, no other Reviewer started; the next advance selects again. | `task_advance.py:6968-6969`, `10371-10411`, `7106-7149` |
 | Quota during the run, no session recorded | Claim `UNKNOWN`, `unknown_reason` `QUOTA_OR_USAGE_LIMIT`, observation written for the Reviewer. Ended, so the hold releases. Advance: `REVIEW_QUOTA_WAITING` while the availability record blocks (generalise `_head_quota_review_claim`, today formal only at `task_advance.py:7036`; the blocked Reviewer comes from the claim's D6 registration through `_review_claim_reviewer`, `task_advance.py:6981-7005`, which already works for any route), then a stop that names the next security version with the same selection (so the same mapped Reviewer). No automatic dispatch. If a later version at the head PASSes, this claim is a lost attempt and the merge gate skips it. | `review_dispatch.py:3368-3412`; `task_advance.py:7016-7082`, `10070-10088` |
 | Quota during the run, session recorded (Claude) | Open by the table in 5.2 until the collector sees the session ENDED; then UNKNOWN with `failure_reason` (no verdict block) or COMPLETED (a block). Not a lost attempt (#3825 requires no session), so a non-PASS result blocks that head until a new head is published. | `review_result.py:182-188` |
 | Quota during the run (Codex, AGY) | The adapter refuses in the same call; the claim is written `UNKNOWN` as today (no `review_result`), ended. Same advance handling as the row above it. | `review_dispatch.py:3368-3412`, `1881-1889` |
@@ -693,7 +764,8 @@ state can create a DISPATCHED security claim without the hold.
 
 ### Task 3: advance steps, hold stop and quota wait
 
-- Goal: section 5.2 (advance side), 5.3, section 8 (advance side), and S12.
+- Goal: section 4.1 (no Reviewer fallback for a security dispatch, S21),
+  section 5.2 (advance side), 5.3, section 8 (advance side), and S12.
 - Observable acceptance:
   1. With a DISPATCHED security claim at the head, `advance` calls the
      collector (injected) and, on `NOT_READY`, stops `SECURITY_REVIEW_PENDING`
@@ -713,6 +785,21 @@ state can create a DISPATCHED security claim without the hold.
      dispatches.
   6. A security claim still never picks a formal step (#3801 tests pass
      unchanged).
+  7. The race of section 4.1: for an OpenCode Task whose security selection
+     (injected) returns `claude-reviewer`, an injected `dispatch_review` that
+     refuses the first call with each code of `_REVIEWER_ROUTE_UNAVAILABLE`
+     (`ROLE_MODEL_NOT_ALLOWED`, `REVIEWER_ACCOUNT_UNCONFIGURED`,
+     `REVIEWER_NOT_ALLOWED`) for a security version is called exactly once,
+     never with `reviewer='codex-reviewer'` (or any key other than the
+     selected one); `_reviewer_fallback` is not called; the step is
+     `REVIEWER_UNAVAILABLE` with the refusal code and no `REVIEWER_FALLBACK`
+     code; no claim is written. The same holds with `formal_reviewer_order`
+     present and absent (legacy branch).
+  8. On `REVIEWER_ATTENTION`, no P2 alternate is offered when the version to
+     dispatch is security kind or the one claim at the head is a security
+     claim (`REVIEW_BLOCKED`/`REVIEWER_FALLBACK` not added, no explicit
+     `reviewer=` from `_blocked_fallback_reviewer`). For a formal version P1
+     and P2 behave exactly as before (existing fallback tests pass unchanged).
 - Read: `tools/llmtool/llmtool/task_advance.py`,
   `tools/llmtool/llmtool/review_security_collect.py` (from Task 2),
   `tools/llmtool/llmtool/review_result.py`,
@@ -735,7 +822,11 @@ state can create a DISPATCHED security claim without the hold.
   `test_task_advance_security_dispatch_2602.py`,
   `test_security_merge_gate_2199.py`, `test_lost_security_attempt.py`,
   `test_review_claim_unknown_next_3253.py`, `test_task_advance.py`,
-  `test_review_classify_guard_2680.py`.
+  `test_review_classify_guard_2680.py`, and for the formal fallbacks
+  `test_review_blocked_fallback.py` (P2) and `test_reviewer_order_289.py`
+  (order-based P1/P2; named from a file-name search, contents not read). If
+  a P1 or P2 pinning test must change for the security case, the Task returns
+  BLOCKED naming it.
 
 ### Task 4: dispatch hold, configured security Reviewer, AGY security adapter
 
@@ -868,7 +959,9 @@ refusal does not apply. A cross-family formal Reviewer reviews each as usual.
 
 ## 11. Self-check against the Task acceptance
 
-- (a) to (e): sections 5, 4, 6, 7 and 8, each with code locations.
+- (a) to (e): sections 5, 4, 6, 7 and 8, each with code locations. For (b),
+  the configured security choice cannot be replaced by an advance fallback
+  (section 4.1, S21, Task 3 acceptance 7 and 8).
 - No reviewer or model fixed in code, family separation kept, every formal
   Reviewer route (Claude, Codex, AGY) can do security: sections 1, 4, 6.2.
 - Every place that names one security Reviewer: sections 2.1 and 2.3 for every
