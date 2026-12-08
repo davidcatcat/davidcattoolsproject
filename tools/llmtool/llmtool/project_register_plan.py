@@ -67,9 +67,16 @@ from .legacy_operation_separation import (
     RegisteredProjectData,
     check_legacy_operation_separation,
 )
+from .project_files_read import READER_REFUSAL_CODES
 from .project_github_permissions import GITHUB_PERMISSIONS_UNVERIFIABLE, PASS
 from .project_identity import check_identity_uniqueness
-from .project_key import check_key, check_key_collision
+from .project_key import (
+    PROJECT_KEY_COLLISION,
+    PROJECT_KEY_INVALID,
+    PROJECT_REGISTRY_INVALID,
+    check_key,
+    check_key_collision,
+)
 from .project_legacy_separation import (
     ProjectRoots,
     RepositoryIdentity,
@@ -81,7 +88,7 @@ from .project_registration_draft import build_registration_draft
 from .project_root_stat import observe_root_identity
 from .project_selection import check_project_selection
 from .project_trust_schema import validate_project_trust
-from .trust import TrustError
+from .trust import TRUST_REFUSAL_CODES, TrustError
 
 PLAN_CONFIG_INVALID = "PLAN_CONFIG_INVALID"
 PROJECT_SELECTION_REQUIRED = "PROJECT_SELECTION_REQUIRED"
@@ -113,9 +120,27 @@ DEFAULT_PERMISSION_PROBES = {}
 _GITHUB_HOST = "github.com"
 _COMMAND = "project register"
 _TRUST_SCHEMA_INVALID = "TRUST_SCHEMA_INVALID"
+_TRUST_ANCESTOR_INVALID = "TRUST_ANCESTOR_INVALID"
 _LEGACY_MIGRATION_REQUIRED = "PROJECT_LEGACY_MIGRATION_REQUIRED"
 _DEFAULT_GIT = "/usr/bin/git"
 _REF_FORMAT_TIMEOUT = 10
+
+REGISTER_PLAN_REFUSAL_CODES = frozenset({
+    PLAN_CONFIG_INVALID,
+    PROJECT_SELECTION_REQUIRED,
+    PROJECT_KEY_INVALID,
+    PROJECT_KEY_COLLISION,
+    PROJECT_REGISTRY_MISSING,
+    PROJECT_REGISTRY_INVALID,
+    "PROJECT_INPUT_REQUIRED",
+    PROJECT_IDENTITY_UNVERIFIED,
+    PROJECT_IDENTITY_COLLISION,
+    PROJECT_UNIQUENESS_UNVERIFIED,
+    _LEGACY_MIGRATION_REQUIRED,
+    "PROJECT_ROOT_STALE",
+    "PROJECT_IDENTITY_STALE",
+    "PROJECT_GITHUB_IDENTITY_MISMATCH",
+}) | TRUST_REFUSAL_CODES | READER_REFUSAL_CODES | PERMISSION_REFUSAL_CODES
 
 
 class RegisterPlanError(TrustError):
@@ -364,13 +389,13 @@ def _list_project_entries(home):
         for index, part in enumerate(parts):
             fd = os.open(part, files._FLAGS_DIR, dir_fd=fd)
             open_fds.append(fd)
-            trust._check_directory(fd, uid, "TRUST_ANCESTOR_INVALID",
+            trust._check_directory(fd, uid, _TRUST_ANCESTOR_INVALID,
                                    private=index >= first_private)
         return tuple(os.listdir(fd))
     except TrustError:
         raise
     except (OSError, ValueError, TypeError, NotImplementedError):
-        raise TrustError("TRUST_ANCESTOR_INVALID") from None
+        raise TrustError(_TRUST_ANCESTOR_INVALID) from None
     finally:
         for item in reversed(open_fds):
             try:
@@ -771,6 +796,7 @@ __all__ = [
     "CONFIG_FIELDS",
     "DEFAULT_PERMISSION_PROBES",
     "PLAN_CONFIG_INVALID",
+    "REGISTER_PLAN_REFUSAL_CODES",
     "RegisterPlan",
     "RegisterPlanError",
     "build_register_plan",
