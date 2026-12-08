@@ -398,6 +398,9 @@ def _map_remote_stream(stdout, mapper, root):
     return b'\n'.join(lines)
 
 
+_SETTING_NOT_PINNED = object()
+
+
 class _HostReachProbe:
     """#3718: wraps the run-directory transport to see whether the first host call connected.
 
@@ -441,6 +444,9 @@ class ClaudeRoute(DeveloperRoute):
     _outside_reads = None
     # #3718: the validated remote setting of the current request; None is the Mac.
     _remote_setting = None
+    # #3718: the setting a caller read when it chose the executable (None is the
+    # Mac); unpinned routes read the setting alone, as before.
+    pinned_remote_setting = _SETTING_NOT_PINNED
     # #3718: injected run-directory and process transports (tests); None is SSH.
     remote_dir_transport = None
     remote_process_transport = None
@@ -516,6 +522,12 @@ class ClaudeRoute(DeveloperRoute):
             raise RouteError(exc.code) from None
         except Exception:
             raise RouteError(remote_route_setting.REMOTE_ROUTE_SETTING_INVALID) from None
+        # A caller that chose the executable from its own read of the setting
+        # pins that read; a different setting now refuses, never runs the other way.
+        pinned = self.pinned_remote_setting
+        if pinned is not _SETTING_NOT_PINNED and self._remote_setting != pinned:
+            self._remote_setting = None
+            raise RouteError(remote_route_setting.REMOTE_ROUTE_SETTING_INVALID)
         return value
 
     def launch_prefix(self, prefix):

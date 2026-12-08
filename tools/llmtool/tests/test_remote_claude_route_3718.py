@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import copy
 import hashlib
 import importlib
@@ -734,6 +735,205 @@ class DelegateRefusalStateTests(_RouteFixture):
         for code, flags, expected in cases:
             with self.subTest(code=code):
                 self.assertEqual(claude_module._remote_outcome(code, **flags), expected)
+
+
+class _DelegateStore:
+    """A Task store stand-in that refuses every write; the tests below end before one."""
+
+    def __init__(self, task):
+        self.task = task
+        self.writes = []
+
+    def get(self, _task_id):
+        return copy.deepcopy(self.task)
+
+    def _write(self, *args, **kwargs):
+        self.writes.append((args, kwargs))
+        raise AssertionError('no Task write expected')
+
+    update = compare_and_update = d6_bind_compare_and_update = _write
+
+
+class DelegateSettingOrderTests(_RouteFixture):
+    """F1 (security review v92): the delegate reads the setting before any Mac CLI lookup."""
+
+    ACCEPTANCE = ['record the bounded result']
+
+    def delegate_until_route(self, which_answer=None):
+        """Run the real delegate with its pre-setting gates stubbed; the write
+        isolation step is made to fail, so the run ends before any Task write
+        and any provider call. ``which_answer`` is what the Mac CLI lookup
+        returns (None: no Mac CLI). Returns (error, store, routes, boundary
+        calls, Mac CLI lookups)."""
+        which_calls = []
+
+        def which(name, *args, **kwargs):
+            which_calls.append(name)
+            return which_answer
+
+        task = {
+            'schema_version': 2, 'task_id': 'c' * 32, 'run_id': 'd' * 32,
+            'state': 'PM_RESPONDED', 'response': 'PM response', 'request': 'Claude request',
+            'task_binding': {'contract_digest': 'e' * 64},
+            'pm_assignment': {'route': 'claude', 'risk': 'LOW', 'goal': 'Claude goal',
+                              'acceptance': list(self.ACCEPTANCE)},
+            'developer': None, 'completion': None,
+        }
+        store = _DelegateStore(task)
+        registration = SimpleNamespace(task_id='executor-d6', root=str(self.root),
+                                       trusted_agent_id='claude-developer')
+        snapshot = SimpleNamespace(head=HEAD_SHA)
+        args = SimpleNamespace(
+            task_id=task['task_id'], owner_ref=None, mode='direct', context_stdin=False,
+            selection_source='PM', acceptance=list(self.ACCEPTANCE),
+            egress_basis='Approved non-sensitive Task context.',
+            read_path=['target.py'], write_path=['target.py'], repair_packet=None)
+        routes = []
+        real_route = task_submission_cli._DiagnosedClaudeRoute
+
+        def make_route(route_config):
+            route = real_route(route_config)
+            routes.append(route)
+            return route
+
+        boundary_calls = []
+
+        def no_boundary(**kwargs):
+            boundary_calls.append(kwargs)
+            raise RuntimeError('stop before the run')
+
+        allowed = SimpleNamespace(allowed=True, reason_code='OWNER_POLICY_ALLOWED')
+        cli = task_submission_cli
+        patches = (
+            mock.patch.object(cli, '_delegate_timeout', return_value=30),
+            mock.patch.object(cli.task_completion, 'validate_task_binding'),
+            mock.patch.object(cli, '_delegate_d6_binding', return_value=(registration, snapshot)),
+            mock.patch.object(cli.worker_dispatch, 'evaluate', return_value=allowed),
+            mock.patch.object(cli, '_assignment_paths',
+                              return_value=(['target.py'], ['target.py'])),
+            mock.patch.object(cli, '_validate_delegate_workflow_grants'),
+            mock.patch.object(cli, 'load_route_config', return_value={
+                'routes': {'claude': {'denied_dirs': ['.claude']}}}),
+            mock.patch.object(cli, '_claude_developer_profile',
+                              return_value=(MODEL_ID, 'medium', str(self.home / 'claude-cfg'))),
+            mock.patch.object(cli, '_DiagnosedClaudeRoute', side_effect=make_route),
+            mock.patch.object(cli, 'for_platform', side_effect=no_boundary),
+            mock.patch.object(cli.shutil, 'which', side_effect=which),
+        )
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            with self.assertRaises(task_submission_cli.LLMToolError) as caught:
+                task_submission_cli.run_task_claude_delegate(args, store=store)
+        return caught.exception, store, routes, boundary_calls, which_calls
+
+    def test_remote_selection_needs_no_mac_cli_and_uses_the_host_cli(self):
+        self.write_setting(_remote_setting())
+        error, store, routes, boundary_calls, which_calls = self.delegate_until_route()
+        self.assertEqual(str(error), 'BLOCKED_WRITE_ISOLATION')
+        self.assertEqual(which_calls, [])
+        self.assertEqual(len(routes), 1)
+        self.assertEqual(routes[0].config['executable'], HOST_EXE)
+        pinned = routes[0].pinned_remote_setting
+        self.assertEqual(pinned.host_entry, _host_entry())
+        self.assertEqual(pinned.account, 'acct-alpha')
+        self.assertEqual(len(boundary_calls), 1)
+        self.assertEqual(store.writes, [])
+
+    def test_malformed_setting_refuses_with_its_code_without_a_mac_cli(self):
+        for text in ('runs_on: aws-ec2\n', 'runs_on: [unclosed\n',
+                     json.dumps(_remote_setting(account='acct-missing'))):
+            with self.subTest(text=text):
+                self.write_setting(text)
+                error, store, routes, boundary_calls, which_calls = self.delegate_until_route()
+                self.assertEqual(str(error), 'REMOTE_ROUTE_SETTING_INVALID')
+                self.assertEqual(which_calls, [])
+                self.assertEqual(routes, [])
+                self.assertEqual(boundary_calls, [])
+                self.assertEqual(store.writes, [])
+
+    def test_absent_setting_keeps_the_mac_cli_lookup_and_its_refusal(self):
+        error, store, routes, boundary_calls, which_calls = self.delegate_until_route()
+        self.assertEqual(str(error), 'Claude executable is unavailable')
+        self.assertEqual(which_calls, ['claude'])
+        self.assertEqual(routes, [])
+        self.assertEqual(boundary_calls, [])
+        self.assertEqual(store.writes, [])
+
+    def test_absent_setting_uses_the_mac_cli_and_pins_the_mac(self):
+        error, store, routes, _boundary, which_calls = self.delegate_until_route(
+            which_answer=self.local_exe)
+        self.assertEqual(which_calls, ['claude'])
+        self.assertEqual(str(error), 'BLOCKED_WRITE_ISOLATION')
+        self.assertEqual(routes[0].config['executable'], self.local_exe)
+        self.assertIsNone(routes[0].pinned_remote_setting)
+        self.assertEqual(store.writes, [])
+
+    def test_explicit_mac_setting_keeps_the_mac_cli_lookup(self):
+        self.write_setting({'runs_on': 'mac'})
+        error, _store, routes, _boundary, which_calls = self.delegate_until_route()
+        self.assertEqual(str(error), 'Claude executable is unavailable')
+        self.assertEqual(which_calls, ['claude'])
+        self.assertEqual(routes, [])
+
+
+class PinnedSettingTests(_RouteFixture):
+    """The route refuses when the setting changed after the delegate chose the executable."""
+
+    def test_remote_setting_after_a_mac_choice_refuses_before_the_gate(self):
+        self.write_setting(_remote_setting())
+        route = self.route(_no_transport, _no_transport)
+        route.pinned_remote_setting = None
+        with self.assertRaises(RouteError) as caught:
+            self.run_claude(route)
+        self.assertEqual(caught.exception.code, 'REMOTE_ROUTE_SETTING_INVALID')
+        self.assertEqual(self.gate_calls, [])
+        self.assertEqual((self.root / 'target.py').read_bytes(), b'value = 1\n')
+
+    def test_mac_setting_after_a_remote_choice_refuses_before_the_gate(self):
+        self.write_setting(_remote_setting())
+        pinned = _live_module('remote_route_setting').load_claude_route_setting()
+        self.assertIsNotNone(pinned)
+        (self.home / '.config/llmtool' / rrs.SETTING_FILE_NAME).unlink()
+
+        def local_runner(argv, cwd, env, timeout):
+            raise AssertionError('no local run expected')
+
+        route = self.route(_no_transport, _no_transport)
+        route.pinned_remote_setting = pinned
+        with self.assertRaises(RouteError) as caught:
+            self.run_claude(route, runner=local_runner)
+        self.assertEqual(caught.exception.code, 'REMOTE_ROUTE_SETTING_INVALID')
+        self.assertEqual(self.gate_calls, [])
+
+    def test_matching_remote_pin_runs_remotely(self):
+        self.write_setting(_remote_setting())
+
+        def ssh_unreachable(argv, script, timeout):
+            raise OSError('connect failed')
+
+        route = self.route(ssh_unreachable, _no_transport)
+        # The setting module the route's lazy import uses, so both reads compare.
+        route.pinned_remote_setting = (
+            _live_module('remote_route_setting').load_claude_route_setting())
+        self.assertIsNotNone(route.pinned_remote_setting)
+        with self.assertRaises(RouteError) as caught:
+            self.run_claude(route)
+        self.assertEqual(caught.exception.code, 'REMOTE_HOST_UNAVAILABLE')
+
+    def test_matching_mac_pin_runs_locally(self):
+        local_calls = []
+
+        def local_runner(argv, cwd, env, timeout):
+            local_calls.append(argv)
+            return 0, b'not stream json\n', b''
+
+        route = self.route(_no_transport, _no_transport)
+        route.pinned_remote_setting = None
+        with self.assertRaises(RouteError) as caught:
+            self.run_claude(route, runner=local_runner)
+        self.assertEqual(caught.exception.code, 'CLAUDE_OUTPUT_INVALID')
+        self.assertEqual(len(local_calls), 1)
 
 
 class StreamMappingTests(unittest.TestCase):

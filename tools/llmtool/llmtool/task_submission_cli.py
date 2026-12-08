@@ -9208,6 +9208,35 @@ def _persist_claude_route_refusal(store, task_id, developer, exc, error_code, *,
     store.update(task_id, developer=developer)
 
 
+def _claude_delegate_executable():
+    """#3718: the executable the Claude delegate gives its route, and the setting behind it.
+
+    The explicit route setting is read first, before any local CLI lookup. A
+    malformed setting refuses with REMOTE_ROUTE_SETTING_INVALID before any
+    Task write or provider call and never falls back to the Mac. A remote
+    selection uses the host CLI path of its host entry, so no Mac CLI is
+    needed; the merged remote run checks argv[0] against it and runs the
+    host CLI. With the setting absent (the Mac) the local lookup and its
+    refusal stay exactly as before. Returns ``(executable, setting)``;
+    ``setting`` is None for the Mac.
+    """
+    from . import remote_route_setting
+    try:
+        setting = remote_route_setting.load_claude_route_setting()
+    except Exception:
+        raise LLMToolError(remote_route_setting.REMOTE_ROUTE_SETTING_INVALID) from None
+    if setting is not None:
+        entry = getattr(setting, 'host_entry', None)
+        executable = entry.get('executable') if isinstance(entry, dict) else None
+        if type(executable) is not str or not os.path.isabs(executable):
+            raise LLMToolError(remote_route_setting.REMOTE_ROUTE_SETTING_INVALID)
+        return executable, setting
+    executable = shutil.which('claude')
+    if executable is None:
+        raise LLMToolError('Claude executable is unavailable')
+    return executable, None
+
+
 def run_task_claude_delegate(args, *, store, route_runner=None,
                              expected_failed_developer=None, d6_unchanged=None):
     """Run Claude CLI in its Owner-assigned, registered D6 worktree.
@@ -9281,11 +9310,12 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     route_config = dict(route_value)
     claude_profile = _claude_developer_profile(route_config)
     model, effort, config_dir = claude_profile
-    executable = shutil.which('claude')
-    if executable is None:
-        raise LLMToolError('Claude executable is unavailable')
+    executable, remote_setting = _claude_delegate_executable()
     route_config.update(executable=executable, config_dir=config_dir)
     route = _DiagnosedClaudeRoute(route_config)
+    # #3718: the route's own read of the setting must match the one that chose
+    # the executable above; a change in between refuses before any provider call.
+    route.pinned_remote_setting = remote_setting
     try:
         # #1002's kernel log observed Claude writing <target>.tmp.<pid>.<12 hex>.
         boundary_impl = for_platform(denied_dirs=route_config['denied_dirs'],
