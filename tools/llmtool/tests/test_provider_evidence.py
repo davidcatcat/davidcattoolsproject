@@ -1,8 +1,8 @@
 """Design c6876861575 items 1-2: provider_evidence from parsed provider output.
 
 v92 F1/RCA: evidence provenance is separate from quota classification. Stderr
-text, a synthetic or unrelated result keep the route's quota refusal code but
-give no evidence.
+text, a synthetic or unrelated result give no evidence; since #3881 a
+free-text-only AGY quota mention is AGY_QUOTA_TEXT_UNCONFIRMED, not a quota stop.
 
 Fixtures are scrubbed shapes of real provider output: fixed ids, digests and
 counts only. No credential-shaped value appears anywhere (Owner #763 A).
@@ -31,7 +31,8 @@ from llmtool import opencode_direct_developer as opencode  # noqa: E402
 from llmtool import task_store  # noqa: E402
 from llmtool import task_submission_cli as cli  # noqa: E402
 from llmtool.developer_routes import base  # noqa: E402
-from llmtool.developer_routes.agy import AgyRoute  # noqa: E402
+from llmtool.developer_routes.agy import (  # noqa: E402
+    AGY_QUOTA_TEXT_UNCONFIRMED, AgyRoute)
 from llmtool.developer_routes.base import RouteError, run_route  # noqa: E402
 from llmtool.developer_routes.claude import ClaudeRoute  # noqa: E402
 from llmtool.developer_routes.gw_agent import GwAgentRoute  # noqa: E402
@@ -359,9 +360,9 @@ class AgyEvidenceTest(_RouteRunCase):
         self.assertEqual(caught.exception.code, 'AGY_QUOTA_EXHAUSTED')
         self.assertIsNone(caught.exception.provider_evidence)
 
-    def test_rca_rows_keep_quota_code_but_give_no_evidence(self):
-        # v92 F1/RCA: each row is still refused AGY_QUOTA_EXHAUSTED by the
-        # unchanged classifier, but carries no evidence.
+    def test_free_text_quota_rows_are_unconfirmed_and_give_no_evidence(self):
+        # #3881: free text alone is not a quota stop; each row is refused
+        # AGY_QUOTA_TEXT_UNCONFIRMED and carries no evidence.
         rows = (
             ('stderr-only quota text, empty stdout', b'', b'RESOURCE_EXHAUSTED'),
             ('invalid stdout', b'not json', b'quota exceeded'),
@@ -376,14 +377,15 @@ class AgyEvidenceTest(_RouteRunCase):
                 with self.assertRaises(RouteError) as caught:
                     self.run_route(self.route(), _runner(0, stdout, stderr, log=self.LOG),
                                    model=AGY_MODEL, log_path='agy.log')
-                self.assertEqual(caught.exception.code, 'AGY_QUOTA_EXHAUSTED')
+                self.assertEqual(caught.exception.code, AGY_QUOTA_TEXT_UNCONFIRMED)
                 self.assertIsNone(caught.exception.provider_evidence)
 
     def test_synthetic_fallback_result_gives_no_condition(self):
         route = self.route()
         parsed = route.parse_output(b'', b'RESOURCE_EXHAUSTED', '')
         self.assertEqual(parsed['raw'], {})
-        self.assertTrue(route.quota_exhausted(parsed, b'RESOURCE_EXHAUSTED'))
+        # #3881: a synthetic stderr fallback is not quota evidence.
+        self.assertFalse(route.quota_exhausted(parsed, b'RESOURCE_EXHAUSTED'))
         self.assertFalse(route.provider_quota_reported(parsed))
         self.assertIsNone(base._quota_evidence(route, parsed))
         self.assertFalse(route.provider_quota_reported(

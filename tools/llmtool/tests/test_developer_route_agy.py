@@ -8,7 +8,8 @@ import unittest
 from unittest import mock
 
 from llmtool.developer_routes import AgyRoute, RouteError, load_route_config
-from llmtool.developer_routes.agy import MAX_PROMPT_BYTES
+from llmtool.developer_routes.agy import (AGY_QUOTA_TEXT_UNCONFIRMED,
+                                          MAX_PROMPT_BYTES)
 from llmtool.developer_routes.base import capture_snapshot, run_route
 
 # #1502 WP-E: derive the AGY model from the route config instead of hard-coding it.
@@ -148,12 +149,19 @@ class AgyRouteTests(unittest.TestCase):
         for raw, error in ((b'not-json', 'AGY_OUTPUT_INVALID'),
             (b'{"status":"ok","status":"bad"}', 'AGY_OUTPUT_INVALID'),
             (json.dumps({'status': 'x', 'conversation_id': 'conv_12345678',
-                         'error': 'RESOURCE_EXHAUSTED'}).encode(), 'AGY_QUOTA_EXHAUSTED')):
+                         'error': 'RESOURCE_EXHAUSTED'}).encode(),
+             AGY_QUOTA_TEXT_UNCONFIRMED)):
             with self.assertRaises(RouteError) as caught:
                 self.run_case(stdout=raw)
             self.assertEqual(caught.exception.code, error)
         with self.assertRaises(RouteError) as caught:
             self.run_case(stdout=b'broken', stderr=b'rate limit')
+        self.assertEqual(caught.exception.code, AGY_QUOTA_TEXT_UNCONFIRMED)
+        # #3881: the parsed structured quota result is still a quota stop.
+        with self.assertRaises(RouteError) as caught:
+            self.run_case(stdout=json.dumps({
+                'status': 'RESOURCE_EXHAUSTED',
+                'conversation_id': 'conv_12345678'}).encode())
         self.assertEqual(caught.exception.code, 'AGY_QUOTA_EXHAUSTED')
 
     def test_missing_and_mismatched_model_are_typed(self):
