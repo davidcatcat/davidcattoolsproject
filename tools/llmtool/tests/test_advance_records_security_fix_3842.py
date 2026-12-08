@@ -111,7 +111,11 @@ FORMAL_PASS_EVENT = {
 
 
 def _seed_late(store, *, verdict='FIX', state='COMPLETED', version=91):
-    """Security v92 F1: a formal v1 PASS at HEAD, then a later security claim."""
+    """Security v92 F1: a formal v1 PASS at HEAD, then a later security claim.
+
+    The store accepts one claim change per update (append one CLAIMED claim, or
+    move one CLAIMED claim on), so the claims are written in their real order.
+    """
     record = store.create(_make_task_record(profile='agy'))
     digest = record['task_binding']['contract_digest']
     base = {'executor_task': EXECUTOR, 'pr': PR, 'head_sha': HEAD,
@@ -121,9 +125,15 @@ def _seed_late(store, *, verdict='FIX', state='COMPLETED', version=91):
                   review_kind='formal')
     security = dict(base, version=version, reviewer_task='reviewer-' + '1' * 20,
                     review_kind='security')
-    record = store.compare_and_update(
-        TASK, expected={'record_sha256': record['record_sha256']},
-        review_dispatch_claim=[formal, security])
+
+    def update(claims):
+        nonlocal record
+        record = store.compare_and_update(
+            TASK, expected={'record_sha256': record['record_sha256']},
+            review_dispatch_claim=claims)
+        return record
+
+    update([formal])
     formal_done = dict(
         formal, state='COMPLETED', native_session_id='thread-0',
         review_result={'task_id': TASK, 'run_id': RUN, 'contract_digest': digest,
@@ -131,17 +141,18 @@ def _seed_late(store, *, verdict='FIX', state='COMPLETED', version=91):
                        'review_text': _verdict_text(task_id=TASK, digest=digest,
                                                     verdict='PASS', version=1,
                                                     kind='formal')})
-    if state == 'COMPLETED':
-        text = _verdict_text(task_id=TASK, digest=digest,
-                             verdict='PASS' if verdict == 'PASS' else 'FAIL',
-                             version=version, kind='security')
-        security = dict(
-            security, state='COMPLETED', native_session_id='thread-1',
-            review_result={'task_id': TASK, 'run_id': RUN, 'contract_digest': digest,
-                           'head': HEAD, 'verdict': verdict, 'review_text': text})
-    return store.compare_and_update(
-        TASK, expected={'record_sha256': record['record_sha256']},
-        review_dispatch_claim=[formal_done, security])
+    update([formal_done])
+    update([formal_done, security])
+    if state != 'COMPLETED':
+        return record
+    text = _verdict_text(task_id=TASK, digest=digest,
+                         verdict='PASS' if verdict == 'PASS' else 'FAIL',
+                         version=version, kind='security')
+    security_done = dict(
+        security, state='COMPLETED', native_session_id='thread-1',
+        review_result={'task_id': TASK, 'run_id': RUN, 'contract_digest': digest,
+                       'head': HEAD, 'verdict': verdict, 'review_text': text})
+    return update([formal_done, security_done])
 
 
 def _manual_review_result(store, version=91):
