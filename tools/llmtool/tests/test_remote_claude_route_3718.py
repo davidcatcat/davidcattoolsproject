@@ -484,15 +484,52 @@ class RemoteRefusalTests(_RouteFixture):
         def ssh_exit_255(argv, script, timeout):
             return subprocess.CompletedProcess(argv, 255, b'', b'')
 
-        def ssh_timeout(argv, script, timeout):
-            raise subprocess.TimeoutExpired(argv, timeout)
+        def ssh_timeout_then_removed(argv, script, timeout):
+            # A first-call timeout counts as an unavailable host only once the
+            # removal is confirmed (review v1 F1).
+            if _dir_words(argv)[0] == 'prepare':
+                raise subprocess.TimeoutExpired(argv, timeout)
+            answer = {'ok': True, 'state': 'ALREADY_GONE'}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(answer).encode('utf-8'), b'')
 
-        for transport in (ssh_os_error, ssh_exit_255, ssh_timeout):
+        for transport in (ssh_os_error, ssh_exit_255, ssh_timeout_then_removed):
             with self.subTest(transport=transport.__name__):
                 self.gate_calls.clear()
                 exc = self.assert_refused_before_provider('REMOTE_HOST_UNAVAILABLE',
                                                           dir_transport=transport)
                 self.assertIs(exc.facts['provider_called'], False)
+                self.assertEqual(exc.facts['remote_outcome'], 'DEVELOPER_UNAVAILABLE')
+
+    def test_first_call_timeout_with_unconfirmed_removal_keeps_the_cleanup_code(self):
+        """Review v1 F1: a first prepare call that timed out may have created the
+        run directory; when its removal cannot be confirmed the cleanup-uncertain
+        code stays and the outcome is unknown, never an unavailable host."""
+        self.write_setting(_remote_setting())
+        ops = []
+
+        def ssh_timeout_remove_failed(argv, script, timeout):
+            ops.append(_dir_words(argv)[0])
+            if ops[-1] == 'prepare':
+                raise subprocess.TimeoutExpired(argv, timeout)
+            answer = {'ok': False, 'code': 'REMOVE_FAILED'}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(answer).encode('utf-8'), b'')
+
+        def ssh_always_times_out(argv, script, timeout):
+            ops.append(_dir_words(argv)[0])
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        for transport in (ssh_timeout_remove_failed, ssh_always_times_out):
+            with self.subTest(transport=transport.__name__):
+                self.gate_calls.clear()
+                ops.clear()
+                exc = self.assert_refused_before_provider('REMOTE_REMOVAL_UNCONFIRMED',
+                                                          dir_transport=transport)
+                self.assertEqual(ops, ['prepare', 'remove'])
+                self.assertIs(exc.facts['provider_called'], False)
+                self.assertIs(exc.facts['removal_confirmed'], False)
+                self.assertEqual(exc.facts['remote_outcome'], 'DEVELOPER_OUTCOME_UNKNOWN')
+                self.assertEqual(claude_module.remote_refusal_outcome(exc),
+                                 'DEVELOPER_OUTCOME_UNKNOWN')
 
     def test_default_ssh_call_is_the_setting_modules_public_one(self):
         self.write_setting(_remote_setting())
@@ -662,6 +699,24 @@ class DelegateRefusalStateTests(_RouteFixture):
         self.assertEqual(stored['error_code'], 'REMOTE_REMOVAL_UNCONFIRMED')
         self.assert_no_provider_result(stored)
 
+    def test_first_call_timeout_with_unconfirmed_removal_is_stored_as_unknown(self):
+        """Review v1 F1, through the delegate's refusal writers."""
+        self.write_setting(_remote_setting())
+
+        def ssh_timeout_remove_failed(argv, script, timeout):
+            if _dir_words(argv)[0] == 'prepare':
+                raise subprocess.TimeoutExpired(argv, timeout)
+            answer = {'ok': False, 'code': 'REMOVE_FAILED'}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(answer).encode('utf-8'), b'')
+
+        route = self.route(ssh_timeout_remove_failed, _no_transport)
+        exc = self.refused(route)
+        self.assertEqual(exc.code, 'REMOTE_REMOVAL_UNCONFIRMED')
+        stored = self.record_refusal(exc, route)
+        self.assertEqual(stored['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(stored['error_code'], 'REMOTE_REMOVAL_UNCONFIRMED')
+        self.assert_no_provider_result(stored)
+
     def test_uncertain_remote_run_is_stored_as_an_unknown_outcome(self):
         self.write_setting(_remote_setting())
         route = self.route(_no_transport, _no_transport)
@@ -724,6 +779,8 @@ class DelegateRefusalStateTests(_RouteFixture):
         clean = {'provider_called': False, 'cleanup_confirmed': True, 'removal_confirmed': True}
         cases = (
             ('REMOTE_HOST_UNAVAILABLE', clean, unavailable),
+            ('REMOTE_HOST_UNAVAILABLE', dict(clean, removal_confirmed=False), unknown),
+            ('REMOTE_HOST_UNAVAILABLE', dict(clean, cleanup_confirmed=False), unknown),
             ('REMOTE_HOST_BUSY', clean, unavailable),
             ('REMOTE_HOST_HELD', dict(clean, cleanup_confirmed=False), unavailable),
             ('REMOTE_HOST_ENTRY_INVALID', clean, unavailable),

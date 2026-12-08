@@ -294,9 +294,8 @@ _FIXED_CODE = re.compile(r'[A-Z0-9_]{1,64}\Z')
 REMOTE_OUTCOME_UNAVAILABLE = 'DEVELOPER_UNAVAILABLE'
 REMOTE_OUTCOME_UNKNOWN = 'DEVELOPER_OUTCOME_UNKNOWN'
 REMOTE_OUTCOME_FACT = 'remote_outcome'
-# The host could not take this run: nothing was launched for it.
-_REMOTE_UNAVAILABLE_CODES = frozenset((REMOTE_HOST_UNAVAILABLE, 'REMOTE_HOST_BUSY',
-                                       'REMOTE_HOST_HELD'))
+# The host refused admission before this run prepared or launched anything on it.
+_REMOTE_ADMISSION_CODES = frozenset(('REMOTE_HOST_BUSY', 'REMOTE_HOST_HELD'))
 # The merged remote run could not confirm the launch, the run's result or its cleanup.
 _REMOTE_UNKNOWN_CODES = frozenset((REMOTE_RUN_RESULT_UNKNOWN,
                                    'REMOTE_PROCESS_CLEANUP_UNCONFIRMED',
@@ -305,8 +304,14 @@ _REMOTE_UNKNOWN_CODES = frozenset((REMOTE_RUN_RESULT_UNKNOWN,
 
 def _remote_outcome(code, *, provider_called, cleanup_confirmed, removal_confirmed):
     """#3718: UNAVAILABLE when the host never ran the CLI and everything is confirmed
-    clean, else UNKNOWN (launch, result or cleanup uncertain)."""
-    if code in _REMOTE_UNAVAILABLE_CODES:
+    clean, else UNKNOWN (launch, result or cleanup uncertain).
+
+    An uncertain launch or cleanup always wins: even a host-unavailable code
+    gives UNKNOWN when the removal or process cleanup was not confirmed (#3718
+    review v1 F1). Busy and held are admission refusals: this run launched and
+    prepared nothing on the host (a held host's unconfirmed cleanup belongs to
+    an earlier run), so they stay UNAVAILABLE."""
+    if code in _REMOTE_ADMISSION_CODES:
         return REMOTE_OUTCOME_UNAVAILABLE
     if (code in _REMOTE_UNKNOWN_CODES or provider_called is not False or
             cleanup_confirmed is not True or removal_confirmed is not True):
@@ -404,8 +409,11 @@ _SETTING_NOT_PINNED = object()
 class _HostReachProbe:
     """#3718: wraps the run-directory transport to see whether the first host call connected.
 
-    An exception from SSH itself (timeout, OS error) or SSH's own exit 255
-    with no answer on the first call means the host could not be reached.
+    An OS error or SSH's own exit 255 with no answer on the first call means
+    the host was not reached (``UNREACHED``). A timeout on the first call is
+    uncertain (``TIMEOUT``): the call may have reached the host and created the
+    run directory, so it counts as an unavailable host only when the merged run
+    confirms removal and cleanup (#3718 review v1 F1).
     With no injected transport the public SSH call of the setting module runs,
     so the route never reaches a remote run module other than the merged one.
     """
@@ -423,12 +431,16 @@ class _HostReachProbe:
             execute = self.transport
         try:
             result = execute(argv, script, timeout)
-        except (subprocess.TimeoutExpired, OSError):
+        except subprocess.TimeoutExpired:
             if first:
-                self.first = 'UNAVAILABLE'
+                self.first = 'TIMEOUT'
+            raise
+        except OSError:
+            if first:
+                self.first = 'UNREACHED'
             raise
         if first:
-            self.first = ('UNAVAILABLE' if getattr(result, 'returncode', None) == 255 and
+            self.first = ('UNREACHED' if getattr(result, 'returncode', None) == 255 and
                           not getattr(result, 'stdout', b'') else 'REACHED')
         return result
 
@@ -596,18 +608,30 @@ class ClaudeRoute(DeveloperRoute):
                                             REMOTE_OUTCOME_FACT: REMOTE_OUTCOME_UNKNOWN})
                 return result
             raw_code = outcome.get('code')
-            if not state['called'] and probe.first == 'UNAVAILABLE':
-                code = REMOTE_HOST_UNAVAILABLE
-            else:
-                code = _remote_route_code(raw_code)
             removal_confirmed = outcome.get('removal_confirmed') is True
+            code = _remote_route_code(raw_code)
+            not_launched = not state['called'] and cleanup_confirmed
+            if not_launched and probe.first == 'UNREACHED':
+                # The first SSH call never reached the host, so this run created
+                # nothing there; a removal that also cannot connect is moot.
+                code = REMOTE_HOST_UNAVAILABLE
+                remote_outcome = REMOTE_OUTCOME_UNAVAILABLE
+            else:
+                # A first-call timeout may have created the run directory: the
+                # host-unavailable code replaces the runner's code only when the
+                # runner confirmed removal; otherwise the cleanup-uncertain code
+                # stays and the outcome is UNKNOWN (review v1 F1).
+                if (not_launched and probe.first == 'TIMEOUT' and removal_confirmed and
+                        code not in _REMOTE_UNKNOWN_CODES):
+                    code = REMOTE_HOST_UNAVAILABLE
+                remote_outcome = _remote_outcome(
+                    code, provider_called=state['called'],
+                    cleanup_confirmed=cleanup_confirmed,
+                    removal_confirmed=removal_confirmed)
             facts = {'provider_called': state['called'],
                      'removal_confirmed': removal_confirmed,
                      'process_cleanup_confirmed': cleanup_confirmed,
-                     REMOTE_OUTCOME_FACT: _remote_outcome(
-                         code, provider_called=state['called'],
-                         cleanup_confirmed=cleanup_confirmed,
-                         removal_confirmed=removal_confirmed)}
+                     REMOTE_OUTCOME_FACT: remote_outcome}
             if type(raw_code) is str and _FIXED_CODE.match(raw_code) is not None:
                 facts['remote_code'] = raw_code
             underlying = outcome.get('underlying_code')
