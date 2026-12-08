@@ -31,7 +31,7 @@ _LEGACY_USAGE_ROUTES = frozenset(('claude', 'opencode', 'gw-agent'))
 _TOKEN_FIELDS = ('total_tokens', 'prompt_tokens', 'completion_tokens',
                  'input_tokens', 'output_tokens')
 
-_REVIEWER_QUOTA_WORKERS = frozenset(('claude-reviewer',))
+_REVIEWER_QUOTA_WORKERS = frozenset(('claude-reviewer', 'codex-reviewer'))
 _SLUG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$')
 _OWNER_RECOVERY_MARKER = '<!-- activity: type=pm_progress actor=PM target=Owner status=ANSWERED -->'
 
@@ -109,7 +109,7 @@ def observe(store, record, *, now=None, reset_at=None):
 
 def observe_reviewer(store, worker, *, task_id=None, reviewer_task=None,
                      reason=None, now=None, reset_at=None):
-    """Record one formal Reviewer quota observation (#3407).
+    """Record one formal Reviewer quota observation (#3407, #3826).
 
     Writes a FAIL observation in the quota layer only when ``worker`` is an
     eligible reviewer worker and ``reason == 'QUOTA_OR_USAGE_LIMIT'``, so the

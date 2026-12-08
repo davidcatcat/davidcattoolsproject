@@ -2430,6 +2430,104 @@ def _listed_stop_names(record, modules, stems, d6_root):
     return [f'{stem} ({files[stem]})' if stem in files else stem for stem in stems]
 
 
+TEST_REPAIR_SCOPE_NEXT = (
+    'the PM records a PM_SPEC_CORRECTION that adds these failing test files to '
+    'read (and to write when the repair must edit them); no repair was claimed '
+    'or counted')
+
+
+def _test_repair_scope_stop(exc):
+    """#3775: (step, codes, result) for a TEST_REPAIR_SCOPE_MISSING repair refusal.
+
+    The result names the failing test files the refusal carries (at most
+    review_repair.TEST_REPAIR_SCOPE_MAX_PATHS) and the PM's next step.
+    """
+    return _test_repair_scope_result(getattr(exc, 'review_repair_paths', None))
+
+
+def _test_repair_scope_precheck(record, executor_task, d6, failure_receipt):
+    """#3775 security v93 F1: the scope stop, judged before advance's shortcuts.
+
+    For a new test repair on a FAIL receipt, a failing test module in neither
+    the Task read nor write stops with TEST_REPAIR_SCOPE_MISSING before the
+    same-failure (#3319) and repair-limit (TEST_FAIL_LIMIT_REACHED) shortcuts,
+    so those older codes never hide it. A live repair claim on the head is left
+    to review_repair, which replays it before its own gate. Returns the
+    (step, codes, result) stop, or None when the repair path is unchanged.
+    """
+    head = d6.get('result_head') if type(d6) is dict else None
+    if type(record) is not dict or type(head) is not str or _live_repair_claim(record, head):
+        return None
+    try:
+        details, _extra_read = _remote_test_failure_details(
+            failure_receipt, executor_task, d6.get('root'))
+    except Exception:
+        # The receipt's own failing modules still decide (review_repair reads both).
+        details = None
+    try:
+        missing = review_repair.test_repair_scope_missing(
+            record, record.get('developer'), failure_receipt, details,
+            executor_task, head)
+    except Exception:
+        return None
+    if not missing:
+        return None
+    return _test_repair_scope_result(missing)
+
+
+def _ci_test_repair_scope_precheck(record, executor_task, d6, failing_modules, run):
+    """#3775: the scope stop for a hosted workflow job failure, before the shortcuts.
+
+    failing_modules are the failing test modules advance read from the failed
+    check. As for a FAIL receipt, a module that maps to exactly one tracked test
+    file in neither the Task read nor write stops with TEST_REPAIR_SCOPE_MISSING
+    before the same-failure and repair-limit shortcuts; a live repair claim on
+    the head is left to review_repair's replay. Returns the (step, codes,
+    result) stop naming the check, or None when the repair path is unchanged.
+    """
+    head = d6.get('result_head') if type(d6) is dict else None
+    if (type(record) is not dict or type(head) is not str or
+            type(failing_modules) is not list or not failing_modules or
+            _live_repair_claim(record, head)):
+        return None
+    try:
+        missing = review_repair.test_repair_scope_missing(
+            record, record.get('developer'), None,
+            review_repair.ci_failure_scope_details({'failing_modules': failing_modules}),
+            executor_task, head)
+    except Exception:
+        return None
+    if not missing:
+        return None
+    return _ci_test_repair_scope_result(_test_repair_scope_result(missing), run, head)
+
+
+def _ci_test_repair_scope_result(stop, run, head):
+    """A CI TEST_REPAIR_SCOPE_MISSING stop whose result also names the check and head."""
+    step, codes, result = stop
+    if type(run) is dict:
+        result = dict(result, check=run.get('name'), check_run_id=run.get('id'), head=head)
+    return step, codes, result
+
+
+def _test_repair_scope_result(raw):
+    """(step, codes, result) of a TEST_REPAIR_SCOPE_MISSING stop naming raw's files."""
+    code = review_repair.TEST_REPAIR_SCOPE_MISSING
+    files = ([path for path in raw if type(path) is str and path]
+             [:review_repair.TEST_REPAIR_SCOPE_MAX_PATHS]
+             if type(raw) in (list, tuple) else [])
+    result = {
+        'code': code,
+        'failing_test_files': files,
+        'next_step': TEST_REPAIR_SCOPE_NEXT,
+        'message': (
+            f"The failing test files ({', '.join(files) or 'unavailable'}) are in "
+            f"neither the Task read nor write list, so no repair can answer them. "
+            f"Next step: {TEST_REPAIR_SCOPE_NEXT}."),
+    }
+    return 'STOPPED', [code], result
+
+
 def _same_failure_code(result):
     """The stop code of a repeated out-of-scope failure result."""
     if type(result) is dict and 'outside_read_files' in result:
@@ -2815,6 +2913,12 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                     ),
                 },
             )
+        # #3775: a failing test module in neither read nor write stops before the
+        # same-failure and repair-limit shortcuts below; nothing is claimed or counted.
+        scope_stop = _ci_test_repair_scope_precheck(
+            record, executor_task, d6, failing_modules, run)
+        if scope_stop is not None:
+            return scope_stop
         # #3319: the same failing set outside write as after the last counted repair.
         # The earlier failure may be on this check, the other CI check, or an EC2 or
         # hosted remote-test receipt, so all three are read. It is judged before the
@@ -2881,6 +2985,10 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         code = _refusal(exc, 'review_repair_code')
         if code == 'REPAIR_LIMIT_REACHED':
             return 'STOPPED', ['TEST_FAIL_LIMIT_REACHED'], None
+        if code == review_repair.TEST_REPAIR_SCOPE_MISSING:
+            # #3775: a failing test module in neither read nor write; nothing
+            # was claimed or counted.
+            return _ci_test_repair_scope_result(_test_repair_scope_stop(exc), run, head)
         return 'CI_FAILED', [fail_code, code], None
     # No codes: task drive goes on to WAITING_REPAIR like the EC2 repair path.
     return 'CI_FAILED', [], result
@@ -3789,6 +3897,22 @@ def _is_ruling_comment(comment, body):
         return False
 
 
+def _verdict_marker_status(line):
+    """The status of a verdict marker line, or None when it is not one.
+
+    #3806: a security verdict comment posted by the #3628 flow starts with the
+    security marker (type=security_review_verdict) instead of the formal
+    review_verdict marker; both name the verdict status.
+    """
+    formal = task_completion._VERDICT_MARKER.fullmatch(line)
+    if formal is not None:
+        return formal.group(2)
+    security = review_result._SECURITY_VERDICT_MARKER.fullmatch(line)
+    if security is not None:
+        return security.group(1)
+    return None
+
+
 def _security_comment_code(comments, head):
     """Refuse when any security verdict comment (v91+) at head is not PASS, failing closed.
 
@@ -3810,7 +3934,7 @@ def _security_comment_code(comments, head):
         if _is_ruling_comment(comment, body):
             continue
         raw_lines = [line.strip() for line in body.splitlines() if line.strip()]
-        marker = task_completion._VERDICT_MARKER.fullmatch(raw_lines[0]) if raw_lines else None
+        marker = _verdict_marker_status(raw_lines[0]) if raw_lines else None
         has_verdict_prefix = any(line.startswith('Verdict:') for line in raw_lines)
         has_binding_prefix = any(line.startswith('LLMTOOL-REVIEW-BINDING ') for line in raw_lines)
         ver_nums = [int(v) for v in _VERDICT_VERSION_RE.findall(body)]
@@ -3839,9 +3963,15 @@ def _security_comment_code(comments, head):
             continue
         if binding is not None and binding.group(4) != raw_head:
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
+        # #3806: a security verdict carries its own binding line (#3628).
+        security_binding = next(
+            (m for line in raw_lines
+             if (m := review_result._SECURITY_BINDING.fullmatch(line)) is not None), None)
+        if security_binding is not None and security_binding.group(4) != raw_head:
+            return 'MERGE_SECURITY_REVIEW_UNKNOWN'
         if raw_head != head:
             continue
-        if len(raw_lines) < 2 or status_line is None or marker is None or marker.group(2) != status:
+        if len(raw_lines) < 2 or status_line is None or marker is None or marker != status:
             if status in ('FIX', 'FAIL', 'BLOCKED'):
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
@@ -3863,8 +3993,18 @@ def _security_comment_code(comments, head):
     return None
 
 
+# #3795: TaskStore inbox states of a persisted completion event (task_store).
+_INBOX_EVENT_STATES = frozenset(('PENDING', 'PM_CONSUMED', 'ACKED'))
+
+
 def _merge_security_claim(record, number, head, events, github_get=None):
-    """Refuse when any security verdict at (number, head) is not PASS, failing closed."""
+    """Refuse when any security verdict at (number, head) is not PASS, failing closed.
+
+    A persisted security REVIEWER event has no outcome (only its inbox state).
+    It is skipped only when a COMPLETED security claim at this head recorded
+    PASS; without such a claim it still fails closed (#3795).
+    """
+    security_pass_claim = False
     try:
         if type(record) is not dict:
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
@@ -3891,6 +4031,9 @@ def _merge_security_claim(record, number, head, events, github_get=None):
                 continue
             if claim.get('pr') != number or claim.get('head_sha') != head:
                 continue
+            if review_result.is_lost_security_attempt(claims, claim):
+                # A lost duplicate attempt after a bound PASS recorded nothing.
+                continue
             kind = review_result.review_kind(claim)
             if kind is None:
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
@@ -3905,6 +4048,7 @@ def _merge_security_claim(record, number, head, events, github_get=None):
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
             verdict = result.get('verdict')
             if verdict == 'PASS':
+                security_pass_claim = True
                 continue
             if verdict in ('FIX', 'FAIL', 'BLOCKED'):
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
@@ -3921,6 +4065,12 @@ def _merge_security_claim(record, number, head, events, github_get=None):
             if type(session_id) is str and session_id.startswith('secreview-') and kind != 'security':
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
             if kind != 'security':
+                continue
+            if (security_pass_claim and 'outcome' not in event and
+                    event.get('state') in _INBOX_EVENT_STATES):
+                # #3795: a persisted security REVIEWER event is the inbox
+                # delivery record; it never carries a verdict. Its verdict is
+                # the bound security claim at this head, checked PASS above.
                 continue
             outcome = event.get('outcome') or event.get('state')
             if outcome == 'REVIEW_PASS':
@@ -5365,9 +5515,23 @@ def _well_formed_review_refusal(refusal):
     return refusal
 
 
+def _is_security_claim(claim):
+    """#3801: True for a bound security review claim (version 91 and up).
+
+    A security claim follows its own path: its REVIEWER event carries no
+    version, ``task review-result --version 9N`` records it, review_repair
+    reads its FAIL, and the merge gate reads it through _claims. The formal
+    dispatch gate refuses until security passes. So a step that picks the
+    head's review claim never picks it; otherwise its higher version hides
+    every formal claim and the step re-records the security verdict forever.
+    """
+    return review_classify.classify_item_kind(claim) == review_classify.KIND_SECURITY
+
+
 def _head_review_claim(record, number, head):
-    """Return the highest-version claim for one PR and head, if any."""
+    """Return the highest-version formal claim for one PR and head, if any."""
     matching = [claim for claim in _non_ruling_claims(record) if type(claim) is dict and
+                not _is_security_claim(claim) and
                 claim.get('pr') == number and claim.get('head_sha') == head]
     return max(matching, key=lambda item: item.get('version', 0), default=None)
 
@@ -5439,11 +5603,42 @@ def _review_refusal_rerun(record, claim, d6, pr, store, github_get):
     versions = [item.get('version') for item in _claims(record)
                 if type(item) is dict and type(item.get('version')) is int and
                 not isinstance(item.get('version'), bool)]
-    return max(versions, default=0) + 1, None
+    return _next_version(versions, _security_pass_at_head(record, head)), None
 
 
 # #3253: a formal review version runs 1 to 90; 91 and up belong to security and ruling claims.
 FORMAL_REVIEW_MAX_VERSION = 90
+
+
+def _security_pass_at_head(record, head):
+    """#3795: True when a security review claim at this head is COMPLETED with PASS.
+
+    An unsettled security claim (UNKNOWN after a quota stop, say) does not
+    count: the head still needs its security review, so the next dispatch
+    stays in the security range.
+    """
+    return any(type(item) is dict and item.get('head_sha') == head and
+               _is_security_claim(item) and item.get('state') == 'COMPLETED' and
+               review_classify.eligible_to_pass(review_classify.classify_stored_verdict(item))
+               for item in _claims(record))
+
+
+def _next_version(versions, security_pass_at_head):
+    """The version of the next review dispatch at a head.
+
+    #3795: dispatch_review derives the review kind from the version. Once the
+    head has a security PASS, its security review is settled,
+    so the next dispatch is the formal review: one above the highest formal
+    version (1..90), never above a security version. Without a security claim
+    at the head the rule is unchanged (one above every version).
+    """
+    if security_pass_at_head:
+        # The same version-space rule dispatch_review uses to derive the kind.
+        versions = [v for v in versions
+                    if review_classify.classify_version_space(
+                        {'review_kind': review_classify.KIND_FORMAL, 'version': v})
+                    == review_classify.KIND_FORMAL]
+    return max(versions, default=0) + 1
 REVIEW_VERSION_RANGE_EXHAUSTED = 'REVIEW_VERSION_RANGE_EXHAUSTED'
 
 
@@ -5511,7 +5706,7 @@ def _named_next_review_dispatch(record, claim):
         if (item is not claim and item.get('head_sha') == head and
                 _older_attempt_may_be_live(item)):
             return None
-    next_version = max(versions, default=0) + 1
+    next_version = _next_version(versions, _security_pass_at_head(record, head))
     if next_version > FORMAL_REVIEW_MAX_VERSION:
         return {'range_stop': True, 'version': next_version}
     return {'version': next_version}
@@ -5715,6 +5910,53 @@ _UNREACHABLE_OUTCOME_CODES = frozenset(('SSH_UNAVAILABLE', 'SSH_FAILED'))
 # stayed pending; the wait names the explicit switch back to EC2.
 _HOSTED_UNAVAILABLE_STATUS = 'HOSTED_UNAVAILABLE'
 REMOTE_TEST_HOSTED_UNAVAILABLE = 'REMOTE_TEST_HOSTED_UNAVAILABLE'
+_HOSTED_WORKFLOW_DISABLED_STATUS = 'HOSTED_WORKFLOW_DISABLED'
+HOSTED_WORKFLOW_DISABLED = remote_test.HOSTED_WORKFLOW_DISABLED
+
+
+def _hosted_workflow_disabled_message():
+    """Return the fixed Owner-facing message for a disabled hosted workflow."""
+    return (
+        f'The GitHub-hosted test workflow ({remote_test._HOSTED_WORKFLOW_PATH}) is '
+        f'disabled on GitHub and must be enabled by the Owner before hosted '
+        f'remote tests can run.'
+    )
+
+
+def _latest_hosted_workflow_disabled_outcome(record, d6):
+    """Return the latest exact-head outcome if it is HOSTED_WORKFLOW_DISABLED, else None."""
+    head = d6.get('result_head') if type(d6) is dict else None
+    completion = record.get('completion') if type(record) is dict else None
+    executor_task = completion.get('executor_task_id') if type(completion) is dict else None
+    if type(head) is not str or type(executor_task) is not str:
+        return None
+    outcomes = record.get('remote_test_outcomes', [])
+    if type(outcomes) is not list:
+        return None
+    for outcome in reversed(outcomes):
+        if (type(outcome) is not dict or
+                outcome.get('executor_task') != executor_task or
+                outcome.get('sha') != head):
+            continue
+        if (outcome.get('result') == 'UNAVAILABLE' and
+                outcome.get('code') == HOSTED_WORKFLOW_DISABLED):
+            return outcome
+        return None
+    return None
+
+
+def _hosted_workflow_disabled_wait(record, d6, backend, remote_status, status_receipt):
+    """True when the latest hosted attempt on this head failed because the workflow is disabled."""
+    if not selfdev_test_backend.is_hosted_backend(backend):
+        return False
+    outcome = _latest_hosted_workflow_disabled_outcome(record, d6)
+    if outcome is None:
+        return False
+    if status_receipt is not None:
+        ended = _parse_stamp(status_receipt.get('ended_at') if type(status_receipt) is dict else None)
+        at = _parse_stamp(outcome.get('at'))
+        return ended is not None and at is not None and at > ended
+    return True
 
 
 def _remote_test_hosted_unavailable_count(record, d6):
@@ -6038,6 +6280,110 @@ def _agy_blocked_run_ended(developer):
     return type(execution) is dict and execution.get('cleanup_status') == 'CONFIRMED'
 
 
+_D6_UNSET = object()
+
+
+def _d6_clean_at_head(head, d6, record):
+    """True when d6 (or the live D6 read from record) is clean at head."""
+    if d6 is _D6_UNSET:
+        # The record-only read must still check the live D6, never trust the
+        # record's own fields alone.
+        completion = record.get('completion') if type(record) is dict else None
+        executor_task = (completion.get('executor_task_id')
+                         if type(completion) is dict else None)
+        if type(executor_task) is not str:
+            return False
+        try:
+            d6 = _d6_snapshot(record, executor_task)
+        except Exception:
+            return False
+    if type(d6) is not dict:
+        return False
+    return (d6.get('dirty') is False and d6.get('state') != 'DIRTY' and
+            d6.get('result_head') == head and d6.get('recorded_result_head') == head)
+
+
+def _agy_exit_nonzero_run_ended(developer, d6=_D6_UNSET, record=None):
+    """#3794: True only for an AGY non-zero exit whose run ended and left nothing.
+
+    task_submission_cli records state BLOCKED with error code AGY_EXIT_NONZERO
+    when the AGY route refuses after its process exited non-zero. With a
+    recorded non-zero process exit code, a confirmed cleanup, no committed
+    artifact and no recorded partial work, the run is a no-change result like
+    AGY_BLOCKED (#3190), so it may be retried. The working tree must also be
+    clean at the run's claim head (the recorded source head), with both the
+    observed and recorded result heads on that head; otherwise the outcome
+    stays unknown. When the caller supplies no snapshot, the record's own
+    completion evidence is read for the live D6. A missing snapshot, a missing,
+    zero or unconfirmed exit code or cleanup, another route, a committed result
+    or any recorded leftover edit is never this outcome.
+    """
+    if (type(developer) is not dict or developer.get('provider_profile') != 'agy' or
+            developer.get('state') != 'BLOCKED' or
+            developer.get('error_code') != 'AGY_EXIT_NONZERO'):
+        return False
+    execution = developer.get('execution')
+    if (type(execution) is not dict or
+            execution.get('cleanup_status') != 'CONFIRMED'):
+        return False
+    exit_code = execution.get('process_exit_code')
+    if type(exit_code) is not int or exit_code == 0:
+        # The rule is for a recorded non-zero exit; a missing or zero code is a
+        # different outcome and keeps its former UNKNOWN state.
+        return False
+    if developer.get('artifact') is not None or developer.get('artifact_sha256') is not None:
+        return False
+    if (developer.get('changed_files') not in (None, []) or
+            developer.get('progress') is not None or
+            developer.get('partial_work') is not None):
+        return False
+    head = developer.get('source_sha')
+    if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
+        return False
+    return _d6_clean_at_head(head, d6, record)
+
+
+def _claude_quota_partial_run_ended(developer, d6=_D6_UNSET, record=None):
+    """#3828: True only for a Claude quota stop after partial work with a clean D6.
+
+    When a Claude Developer run hits CLAUDE_QUOTA_EXHAUSTED after changing
+    files, it records state BLOCKED with error_code CLAUDE_QUOTA_EXHAUSTED,
+    no artifact, execution status BLOCKED with cleanup CONFIRMED, and
+    progress with state QUOTA_EXHAUSTED and non-empty changed_files. Unlike
+    a no-change quota stop (which passes start_failure.retry_checks), this
+    run did work and cannot use task retry-start. Once the live D6 is clean
+    at the run's claim head (source_sha, with both observed and recorded
+    result heads on that head), it derives BLOCKED so advance offers
+    REPAIR_RETRY and the manual review repair retry admits it. A dirty or
+    moved D6, missing or unconfirmed cleanup, a committed result, a no-change
+    quota stop, or another route keeps its former outcome.
+    """
+    if (type(developer) is not dict or developer.get('provider_profile') != 'claude' or
+            developer.get('state') != 'BLOCKED' or
+            developer.get('error_code') != 'CLAUDE_QUOTA_EXHAUSTED'):
+        return False
+    if developer.get('artifact') is not None or developer.get('artifact_sha256') is not None:
+        return False
+    execution = developer.get('execution')
+    if (type(execution) is not dict or
+            execution.get('status') != 'BLOCKED' or
+            execution.get('cleanup_status') != 'CONFIRMED'):
+        return False
+    head = developer.get('source_sha')
+    if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
+        return False
+    progress = developer.get('progress')
+    if (type(progress) is not dict or
+            progress.get('state') != 'QUOTA_EXHAUSTED' or
+            progress.get('head_sha') != head):
+        return False
+    changed = progress.get('changed_files')
+    if (type(changed) is not list or not changed or
+            any(type(path) is not str or not path for path in changed)):
+        return False
+    return _d6_clean_at_head(head, d6, record)
+
+
 def _empty_direct_diff(developer):
     """#2974: True when a Developer's recorded diff is empty (the one definition).
 
@@ -6057,7 +6403,7 @@ _START_FAILURE_ROUTE_CHECKS = {
 }
 
 
-def derive_repair_state(repair_record):
+def derive_repair_state(repair_record, *, d6=_D6_UNSET):
     """Normalize a repair Task record into the state used by the advance loop.
 
     START_FAILED (#2188 section 2 checks 1-5, record only; #3495 B3): the
@@ -6065,6 +6411,13 @@ def derive_repair_state(repair_record):
     started under that route's own classification. The PM decides whether to
     run `task retry-start`; advance never retries it and never spends a repair
     on it.
+
+    #3794: an AGY non-zero exit with a confirmed cleanup and no committed
+    result is a no-change answer only when the live D6 is clean at its claim
+    head, so it derives BLOCKED and the existing manual retry admits it. When
+    d6 is not given, the record's own completion evidence is read for that live
+    snapshot; without a readable clean snapshot the outcome stays UNKNOWN. Any
+    other outcome keeps its former state.
     """
     if type(repair_record) is not dict:
         return 'UNKNOWN'
@@ -6075,6 +6428,10 @@ def derive_repair_state(repair_record):
     if state == 'BLOCKED' and developer.get('error_code') == 'CLAUDE_NO_CHANGES':
         return 'BLOCKED'
     if _agy_blocked_run_ended(developer):
+        return 'BLOCKED'
+    if _agy_exit_nonzero_run_ended(developer, d6, repair_record):
+        return 'BLOCKED'
+    if _claude_quota_partial_run_ended(developer, d6, repair_record):
         return 'BLOCKED'
     profile = developer.get('provider_profile') if type(developer) is dict else None
     route_check = _START_FAILURE_ROUTE_CHECKS.get(profile)
@@ -6109,7 +6466,7 @@ def derive_repair_state(repair_record):
     return 'UNKNOWN'
 
 
-def derive_advance_repair_state(repair_record):
+def derive_advance_repair_state(repair_record, *, d6=_D6_UNSET):
     """Advance's reading of a repair Task: retry-start runs stop like a start failure.
 
     #3258: `task retry-start` also admits a no-change quota stop and a status
@@ -6118,11 +6475,14 @@ def derive_advance_repair_state(repair_record):
     stops at DEVELOPER_START_FAILED for it too. Every other caller keeps the
     narrower derive_repair_state reading, which still admits only a start
     failure (start_failure.record_checks).
+
+    #3794: d6 is advance's live D6 snapshot, so the AGY non-zero exit retry
+    needs a clean working tree at the claim head.
     """
     if (type(repair_record) is dict and
             start_failure.retry_checks(repair_record).start_failure):
         return 'START_FAILED'
-    return derive_repair_state(repair_record)
+    return derive_repair_state(repair_record, d6=d6)
 
 
 def unknown_repair_reason(repair_record, claim, d6, pr):
@@ -6591,6 +6951,8 @@ def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=N
         reason = 'REMOTE_TEST_UNREACHABLE'
     elif remote_status == _HOSTED_UNAVAILABLE_STATUS:
         reason = REMOTE_TEST_HOSTED_UNAVAILABLE
+    elif remote_status == _HOSTED_WORKFLOW_DISABLED_STATUS:
+        reason = HOSTED_WORKFLOW_DISABLED
     else:
         reason = 'REMOTE_TEST_TIMEOUT'
     selected = selfdev_test_backend.DEFAULT_BACKEND if backend is None else backend
@@ -6611,6 +6973,9 @@ def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=N
             selfdev_test_backend.is_hosted_backend(selected)):
         # No automatic failover: the wait only names the explicit setting change.
         result['instruction'] = selfdev_test_backend.switch_to_ec2_instruction()
+    elif (remote_status == _HOSTED_WORKFLOW_DISABLED_STATUS and
+            selfdev_test_backend.is_hosted_backend(selected)):
+        result['message'] = _hosted_workflow_disabled_message()
     return [reason, 'OWNER_NOTICE'], result
 
 
@@ -6626,6 +6991,12 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
     """
     remote_status, _, status_receipt = ((None, None, None) if docs_only else
                                         _remote_test_status(record, d6, extra_modules))
+    if (not docs_only and
+            _latest_hosted_workflow_disabled_outcome(record, d6) is not None and
+            _hosted_workflow_disabled_wait(
+                record, d6, selfdev_test_backend.read_setting()['backend'],
+                remote_status, status_receipt)):
+        return 'WAITING_OWNER'
     # #3560 slice S1 (R3): with the hosted backend selected, a run that could
     # not be confirmed as started or stayed pending is rerun once on this
     # commit, then waits like an unreachable EC2 runner. Nothing switches. The
@@ -6690,7 +7061,13 @@ def _events_for_claim(events, claim, head, *, only_claim):
             # A versionless event is a legacy first verdict. It can belong only
             # to the sole version-1 claim at the head; for any newer claim it is
             # an older result and must not stand in for it (#2782).
-            if only_claim and type(version) is int and version == 1:
+            # A security REVIEWER event is also stored without a version. Since
+            # #3801 a security claim no longer counts at the head, so a formal
+            # v1 after a security review is the sole claim; the security
+            # event is never its verdict.
+            if (only_claim and type(version) is int and version == 1 and
+                    review_classify.classify_item_kind(event) !=
+                    review_classify.KIND_SECURITY):
                 selected.append(event)
             continue
         event_version = event.get('version')
@@ -6729,7 +7106,9 @@ def decide(record, d6, pr, related, docs_only=False, extra_modules=()):
             published.get('head_sha') != result_head):
         return 'PUBLISH'
 
+    # #3801: a security claim never picks the step (see _is_security_claim).
     matching = [claim for claim in claims if type(claim) is dict and
+                not _is_security_claim(claim) and
                 claim.get('pr') == chosen_pr and claim.get('head_sha') == result_head]
     if not matching:
         return _pre_review_action(record, d6, pr, related, result_head, docs_only,
@@ -9460,12 +9839,13 @@ def _claim_version(claim):
     return version if type(version) is int and not isinstance(version, bool) else None
 
 
-def _next_review_version(record, rerun_version):
+def _next_review_version(record, rerun_version, head=None):
     """The version the next review dispatch will use (the dispatch rule)."""
     if rerun_version is not None:
         return rerun_version
     versions = [_claim_version(c) for c in _claims(record)]
-    return max((v for v in versions if v is not None), default=0) + 1
+    return _next_version([v for v in versions if v is not None],
+                         head is not None and _security_pass_at_head(record, head))
 
 
 def _redispatch_attribution(from_version, reason, to_version, to_codes=None):
@@ -9533,9 +9913,11 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             planned['next'] = result['next']
             planned['result'] = result.get('result')
         if (('REMOTE_TEST_UNREACHABLE' in planned['codes'] or
-                REMOTE_TEST_HOSTED_UNAVAILABLE in planned['codes']) and
+                REMOTE_TEST_HOSTED_UNAVAILABLE in planned['codes'] or
+                HOSTED_WORKFLOW_DISABLED in planned['codes']) and
                 type(result.get('next')) is str):
-            # #3560 slice S1: the stop/wait names the explicit switch instruction.
+            # #3560 slice S1, #3662: the stop/wait names the explicit switch
+            # instruction or disabled-workflow Owner message.
             planned['next'] = result['next']
             planned['result'] = result.get('result')
         if ('DEVELOPER_START_FAILED' in planned['codes'] and
@@ -9706,7 +10088,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         repair_record = None
         try:
             repair_record = store.get(claim['repair_task_id'])
-            repair_state = (derive_advance_repair_state(repair_record)
+            repair_state = (derive_advance_repair_state(repair_record, d6=d6)
                             if type(repair_record) is dict else 'RECORD_UNAVAILABLE')
         except Exception:
             repair_state = 'RECORD_UNAVAILABLE'
@@ -10086,7 +10468,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 planned.get('step') == 'DISPATCH_REVIEW'):
             planned['redispatch'] = _redispatch_attribution(
                 redispatch_from, redispatch_reason,
-                _next_review_version(record, rerun_version))
+                _next_review_version(record, rerun_version, d6.get('result_head')))
         return planned
     if step == 'RUN_REMOTE_TEST':
         guard()  # #1781: an EC2 run is an external action
@@ -10128,13 +10510,14 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 # outcome, never that older receipt.
                 hosted_unavailable = (hosted and code in
                                       selfdev_test_backend.HOSTED_UNAVAILABLE_CODES)
+                hosted_disabled = hosted and code == HOSTED_WORKFLOW_DISABLED
                 # #3560 slice S2 (R5): likewise a local attempt that ended
                 # without a receipt reports its own outcome, never an older
                 # receipt on the head.
                 local_no_receipt = local and not (
                     type(remote_result) is dict and
                     type(remote_result.get('receipt_digest')) is str)
-                summary = (None if hosted_unavailable or local_no_receipt else
+                summary = (None if hosted_unavailable or hosted_disabled or local_no_receipt else
                            _remote_test_receipt_summary(fresh_record, d6['result_head']))
                 if summary is not None:
                     result['remote_test'] = summary
@@ -10164,6 +10547,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     instruction = selfdev_test_backend.switch_to_ec2_instruction()
                     result['instruction'] = instruction
                     review_unknown_next = instruction
+                elif hosted_disabled:
+                    message = _hosted_workflow_disabled_message()
+                    result['message'] = message
+                    review_unknown_next = message
             except Exception as exc:
                 ack_context['failed'] = True
                 codes.append(_refusal(exc, 'remote_test_code'))
@@ -10188,7 +10575,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             versions = [c.get('version', 0) for c in claims if type(c) is dict and
                         type(c.get('version')) is int]
             version = (rerun_version if rerun_version is not None
-                       else max(versions, default=0) + 1)
+                       else _next_version(
+                           versions, _security_pass_at_head(record, d6['result_head'])))
             invoke = dispatch_review_call or review_dispatch.dispatch_review
             redispatch_codes_start = None
             if redispatch_reason is not None:
@@ -10391,17 +10779,28 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         step, codes = 'REFUSED', ['REPAIR_CLAIM_UNAVAILABLE']
                 remote_status, _, failure_receipt = _remote_test_status(record, d6)
                 if step == 'REPAIR_REVIEW' and remote_status == 'FAIL':
+                    # #3775 security v93 F1: a failing test module in neither
+                    # read nor write stops first, before the same-failure and
+                    # repair-limit shortcuts below; nothing is claimed or counted.
+                    scope_stop = _test_repair_scope_precheck(
+                        record, executor_task, d6, failure_receipt)
                     # #3319: the same failing set outside write as after the last
                     # counted repair; no further counted repair is opened. It is
                     # judged before the repair-count limit, so the last counted
                     # repair's repeat still names the module set and next step.
-                    same_failure = _same_out_of_write_remote_failure(
+                    same_failure = (None if scope_stop is not None else
+                                    _same_out_of_write_remote_failure(
                         record, related, number, executor_task, d6, failure_receipt,
-                        profile=ci, github_get=get, job_log_fetch=ci_job_log_fetch)
+                        profile=ci, github_get=get, job_log_fetch=ci_job_log_fetch))
                     # #3560 slice S1 (R3): a stop on a hosted FAIL receipt names
                     # its backend; the EC2 stop results keep their keys.
                     failure_backend = selfdev_test_backend.attempt_backend(failure_receipt)
-                    if same_failure is not None:
+                    if scope_stop is not None:
+                        step, codes, result = scope_stop
+                        if (selfdev_test_backend.is_hosted_backend(failure_backend) or
+                                selfdev_test_backend.is_local_backend(failure_backend)):
+                            result = dict(result, backend=failure_backend)
+                    elif same_failure is not None:
                         # #3610: outside read gives its own code.
                         step, codes = 'STOPPED', [_same_failure_code(same_failure)]
                         result = same_failure
@@ -10462,6 +10861,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                             # #3202: no repair can fix it; the PM corrects the spec
                             # or the review input. Nothing was claimed or counted.
                             step, codes = 'STOPPED', [code]
+                        elif code == review_repair.TEST_REPAIR_SCOPE_MISSING:
+                            # #3775: a failing test module in neither read nor
+                            # write; nothing was claimed or counted.
+                            step, codes, result = _test_repair_scope_stop(exc)
                         else:
                             codes.append(code)
     elif step == 'RUN_TASK_COMPLETE':
@@ -10694,7 +11097,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             ack_context['failed'] = True
             return _advance_refused(task_id, exc.code)
         remote_status, _, status_receipt = _remote_test_status(record, d6)
-        if _hosted_unavailable_wait(record, d6, backend, remote_status, status_receipt):
+        if _hosted_workflow_disabled_wait(record, d6, backend, remote_status, status_receipt):
+            remote_status = _HOSTED_WORKFLOW_DISABLED_STATUS
+            ran_on = selfdev_test_backend.BACKEND_GITHUB_HOSTED
+        elif _hosted_unavailable_wait(record, d6, backend, remote_status, status_receipt):
             # #3560 slice S1 (R3): the hosted run could not start or stayed pending,
             # also when an older timeout or unreachable attempt is on the head.
             remote_status = _HOSTED_UNAVAILABLE_STATUS
@@ -10704,8 +11110,11 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         waiting_codes, result = _remote_test_waiting_result(
             task_id, number, d6, remote_status, backend=backend, attempt_backend=ran_on)
         codes.extend(waiting_codes)
-        if type(result) is dict and type(result.get('instruction')) is str:
-            review_unknown_next = result['instruction']
+        if type(result) is dict:
+            if type(result.get('instruction')) is str:
+                review_unknown_next = result['instruction']
+            elif type(result.get('message')) is str:
+                review_unknown_next = result['message']
     elif step == 'NEEDS_ATTENTION':
         remote_status, _, _ = _remote_test_status(record, d6)
         if remote_status == 'NOT_EXECUTED':
