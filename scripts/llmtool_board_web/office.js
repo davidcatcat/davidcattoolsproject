@@ -595,6 +595,8 @@
           if (q.length && (oldest === null || q[0].since < oldest)) { oldest = q[0].since; of = f; }
         });
         if (of !== null && of !== c.floor) c.target = of;
+        // the cat calls the car only when no ticket wants it: tickets always go first
+        else if (of === null && cat.call !== null && cat.call !== c.floor) c.target = cat.call;
       }
       return;
     }
@@ -610,7 +612,7 @@
   }
   var TICK = 140, acc = 0, last = 0;
   function busyNow() {
-    if (lift.riders.length || lift.target !== null || lift.doors) return true;
+    if (lift.riders.length || lift.target !== null || lift.doors || cat.call !== null) return true;
     return order.some(function (t) { return !t.shipped && (t.path.length || t.since); });
   }
   function move(dt) {
@@ -651,7 +653,101 @@
         move(Math.min(dt, 100));
       }
     }
+    if (cat.el) catUpdate(Math.min(dt, 100));
     requestAnimationFrame(loop);
+  }
+
+  // ---- the office cat (#3877): decoration only, no task data -----------------
+  // It sits, naps, lies about, grooms, scratches, strolls its floor in any
+  // direction and now and then rides the lift. A click makes it happy (no words).
+  var OC = window.OfficeCat;
+  var cat = { el: null, x: 0, y: 0, floor: 2, state: "sit", until: 0, clock: 0, path: [], dir: 1, run: false,
+    call: null, dest: 0, from: 0, happyUntil: 0 };
+  // Where a cat may walk on a floor: the rooms' width, from under the room heads down to the belt.
+  function catBox(f) {
+    var top = 1e9;
+    Object.keys(R).forEach(function (k) { if (R[k].f === f) top = Math.min(top, R[k].y); });
+    return [170, 1420, top + 70, FLOORS[f].belt - 8];
+  }
+  function catLobby(f) { return [118, CAR_Y[f] + 88]; }
+  function buildCat() {
+    var c = el("div", "v-cat"), inn = el("span", "v-cin"), flip = el("span", "v-cflip");
+    c.setAttribute("role", "img"); c.setAttribute("aria-label", "小虎紋貓");
+    Object.keys(OC.POSES).forEach(function (k) { flip.appendChild(sprite(OC.POSES[k], OC.PAL, OC.PX, "cp-" + k)); });
+    inn.appendChild(flip); c.appendChild(inn);
+    var zz = el("span", "v-czz", "z"); zz.setAttribute("aria-hidden", "true"); c.appendChild(zz);
+    var h = el("span", "v-chearts"); h.setAttribute("aria-hidden", "true");
+    for (var i = 0; i < 3; i++) h.appendChild(el("i", "", "♥"));
+    c.appendChild(h);
+    c.addEventListener("click", function (e) {
+      e.stopPropagation(); tip.hidden = true;
+      cat.happyUntil = cat.clock + OC.PET;
+      c.classList.remove("pet"); void c.offsetWidth; c.classList.add("pet");
+      if (cat.state === "sleep" || cat.state === "lie") { cat.state = "sit"; cat.until = cat.clock + OC.PET + 1500; }
+    });
+    bldg.appendChild(c);
+    cat.el = c;
+    cat.x = R.rest.x + 150; cat.y = R.rest.y + R.rest.h - 18; cat.floor = 2;
+    cat.state = "sit"; cat.until = 5000 + Math.random() * 6000;
+  }
+  function catStroll(far) {
+    var to = OC.strollTo(cat.x, cat.y, catBox(cat.floor), far, Math.random(), Math.random(), Math.random(), Math.random());
+    cat.path = [[to.x, to.y]]; cat.goal = "spot"; cat.state = "walk"; cat.run = to.run;
+  }
+  function catGoLift() {
+    cat.dest = OC.otherFloor(cat.floor, Math.random());
+    cat.path = [catLobby(cat.floor)]; cat.goal = "lobby"; cat.state = "walk"; cat.run = false;
+  }
+  function catIdle() {
+    var here = regionOf(cat.x, cat.y - 6);
+    var s = OC.pickIdle(Math.random(), Math.random(), bldg._tod === "n", !!here && here.id === "rest");
+    cat.state = s.state; cat.until = cat.clock + s.ms;
+  }
+  function catUpdate(dt) {
+    cat.clock += dt;
+    var c = lift, happy = cat.clock < cat.happyUntil;
+    if (reduce) {
+      // motion off: the cat stays sitting in the rest room; a click only shows the happy frame
+      cat.state = "sit"; cat.call = null;
+    } else if (cat.state === "ride") {
+      cat.x = 40; cat.y = c.shown + 88;
+      if (c.target === null && c.floor !== cat.from && c.floor <= 3 && Math.abs(c.y - c.shown) < 1) {
+        var out = catLobby(c.floor);
+        cat.floor = c.floor; cat.call = null; cat.x = out[0]; cat.y = out[1]; catStroll(true);
+      }
+    } else if (!happy) {
+      if (cat.state === "walk") {
+        var budget = (cat.run ? OC.RUN : OC.WALK) * dt;
+        while (budget > 0 && cat.path.length) {
+          var px = cat.path[0][0], py = cat.path[0][1], dx = px - cat.x, dy = py - cat.y, dist = Math.sqrt(dx * dx + dy * dy);
+          if (Math.abs(dx) > 6) cat.dir = dx > 0 ? 1 : -1;
+          if (dist <= budget) { cat.x = px; cat.y = py; budget -= dist; cat.path.shift(); }
+          else { cat.x += dx / dist * budget; cat.y += dy / dist * budget; budget = 0; }
+        }
+        if (!cat.path.length) {
+          if (cat.goal === "lobby") { cat.state = "wait"; cat.until = cat.clock + OC.WAIT_LIFT; cat.call = cat.floor; cat.dir = -1; }
+          else catIdle();
+        }
+      } else if (cat.state === "wait") {
+        if (c.floor === cat.floor && c.target === null && !c.doors && Math.abs(c.y - c.shown) < 1) {
+          cat.state = "ride"; cat.from = cat.floor; cat.call = cat.dest;
+        } else if (cat.clock > cat.until) { cat.call = null; catStroll(true); }
+      } else if (cat.clock > cat.until) {
+        if (cat.state === "sleep") { cat.state = "stretch"; cat.until = cat.clock + OC.STRETCH; }
+        else {
+          var next = OC.afterStop(Math.random());
+          if (next === "stroll") catStroll(Math.random() < 0.2); else if (next === "lift") catGoLift(); else catIdle();
+        }
+      }
+    }
+    var pose = happy ? "happy" : OC.SHOW[cat.state] ? cat.state : "sit";
+    var n = cat.el;
+    if (n.getAttribute("data-pose") !== pose) n.setAttribute("data-pose", pose);
+    if (!happy && n.classList.contains("pet")) n.classList.remove("pet");
+    if (n._dir !== cat.dir) { n.style.setProperty("--dir", String(cat.dir)); n._dir = cat.dir; }
+    n.classList.toggle("run", cat.state === "walk" && cat.run);
+    n.classList.toggle("riding", cat.state === "ride");
+    place(n, cat.x, cat.y);
   }
 
   // ---- drawing one answer of the board -----------------------------------------
@@ -1073,8 +1169,10 @@
     }).then(function () { setTimeout(poll, away ? POLL_MS * 4 : POLL_MS); });
   }
   // for checks: the route rule can be tried without a browser window
-  window.__office = { regionOf: regionOf, pathTo: pathTo, rooms: R, floors: FLOORS, tickets: function () { return order; } };
+  window.__office = { regionOf: regionOf, pathTo: pathTo, rooms: R, floors: FLOORS, tickets: function () { return order; },
+    cat: function () { return cat; }, lift: function () { return lift; } };
   build();
+  buildCat();
   drawClock();
   setInterval(drawClock, 20000);
   last = performance.now();
