@@ -80,13 +80,47 @@ _AGENT_CLI_NAMES = ('claude', 'codex', 'agy', 'opencode')
 _GH_AUTH_TIMEOUT_SECONDS = 10
 
 
-def doctor_output():
+def _which(name, environ=None):
+    """Look up an executable on PATH from the supplied environment, never invoking it.
+
+    With no supplied environment this is exactly ``shutil.which(name)`` (the
+    process PATH). With one, only that mapping's PATH is searched; a missing
+    PATH uses ``os.defpath``. Nothing process-wide is read or changed.
+    """
+    if environ is None:
+        return shutil.which(name)
+    path = environ.get('PATH')
+    return shutil.which(name, path=os.defpath if path is None else path)
+
+
+def _diagnostics_reader(environ=None):
+    """Return a read-only diagnostics reader for the supplied environment.
+
+    With no supplied environment the reader resolves its location from the
+    process environment, as before. With one, the location is resolved from
+    that mapping only, so the process environment is never consulted or set.
+    """
+    if environ is None or not persistence_supported():
+        # An unsupported platform reports without resolving any location.
+        return DiagnosticsReader()
+    from .diagnostics_settings import resolve_diagnostics_home
+    try:
+        path = resolve_diagnostics_home(environ=environ)
+    except LLMToolError:
+        # Same fixed code the reader uses for an unusable location.
+        raise ReaderError('STORE_UNSAFE') from None
+    return DiagnosticsReader(home=path)
+
+
+def doctor_output(*, environ=None, cwd=None, home=None):
     """Buffer the complete safe projection before touching stdout.
 
     Returns the rendered report and whether diagnostics metadata is degraded.
+    ``environ``, ``cwd`` and ``home`` default to the process values; supplied
+    values are used instead, without changing any process-wide state.
     """
     try:
-        view = inspect_config()
+        view = inspect_config(environ=environ, cwd=cwd, home=home)
     except LLMToolError:
         # Do not render foreign/config strings, even if normally safe to show.
         raise LLMToolError('code=CONFIG_INVALID offline configuration invalid; details omitted') from None
@@ -94,10 +128,10 @@ def doctor_output():
     executable = 'not-applicable'
     if kind in ('claude-cli', 'codex-cli'):
         # Same lookup/absolute-path requirement as complete(); never invoke it.
-        found = shutil.which('claude' if kind == 'claude-cli' else 'codex')
+        found = _which('claude' if kind == 'claude-cli' else 'codex', environ)
         executable = 'available' if found is not None and os.path.isabs(found) else 'missing'
     supported = persistence_supported()
-    store = DiagnosticsReader().inspect_store()
+    store = _diagnostics_reader(environ).inspect_store()
     degraded = store['metadata'] == 'degraded'
     settings = view['settings']
     lines = ['Offline checks only; authentication and inference unverified.',
@@ -169,8 +203,8 @@ def _component(name, code, status, details=None, requiredness=None, remediation=
     return entry
 
 
-def _has_abs_executable(name):
-    found = shutil.which(name)
+def _has_abs_executable(name, environ=None):
+    found = _which(name, environ)
     return found is not None and os.path.isabs(found), found
 
 
@@ -252,19 +286,24 @@ def _check_install_mode():
     return _component('install_mode', code, 'PASS', {'mode': decision.mode.value})
 
 
-def _check_git():
+def _check_git(environ=None):
     """Check git executable presence without invoking it."""
-    available, _ = _has_abs_executable('git')
+    available, _ = _has_abs_executable('git', environ)
     if available:
         return _component('git', 'GIT_AVAILABLE', 'PASS', {'available': True})
     return _component('git', 'GIT_MISSING', 'FAIL', {'available': False})
 
 
-def _check_gh():
-    """Check gh executable presence and read-only gh auth status."""
-    available, found = _has_abs_executable('gh')
+def _check_gh(environ=None):
+    """Check gh executable presence and read-only gh auth status.
+
+    With a supplied environment the child gets that environment (a copy),
+    exactly as it would inherit the process environment otherwise.
+    """
+    available, found = _has_abs_executable('gh', environ)
     if not available:
         return _component('gh', 'GH_CLI_MISSING', 'SKIPPED', {'available': False})
+    options = {} if environ is None else {'env': {key: environ[key] for key in environ}}
     try:
         proc = subprocess.run(
             [found, 'auth', 'status'],
@@ -273,6 +312,7 @@ def _check_gh():
             stdin=subprocess.DEVNULL,
             timeout=_GH_AUTH_TIMEOUT_SECONDS,
             check=False,
+            **options,
         )
     except subprocess.TimeoutExpired:
         return _component('gh', 'GH_AUTH_TIMEOUT', 'FAIL', {'available': True})
@@ -288,9 +328,9 @@ def _check_gh():
     )
 
 
-def _check_agent_clis():
+def _check_agent_clis(environ=None):
     """Check agent CLI executables by presence only; never invoke them."""
-    presence = {name: _has_abs_executable(name)[0] for name in _AGENT_CLI_NAMES}
+    presence = {name: _has_abs_executable(name, environ)[0] for name in _AGENT_CLI_NAMES}
     present_count = sum(1 for available in presence.values() if available)
     if present_count == len(_AGENT_CLI_NAMES):
         return _component('agent_clis', 'AGENT_CLIS_ALL_AVAILABLE', 'PASS', presence)
@@ -365,13 +405,16 @@ def _check_provider_probe():
     )
 
 
-def _check_project_registry():
-    """Validate the A13.1 project registry and per-project trust files read-only."""
+def _check_project_registry(home=None):
+    """Validate the A13.1 project registry and per-project trust files read-only.
+
+    ``home`` defaults to the process home; a supplied home is used instead.
+    """
     from . import project_cli, project_files_read, project_listing
     from .project_key import ProjectKeyError
     from .trust import TrustError
 
-    home = Path.home()
+    home = Path.home() if home is None else Path(home)
     try:
         registry_read = project_files_read.read_registry(home)
         if registry_read is None:
@@ -425,31 +468,38 @@ def _check_project_registry():
     )
 
 
-def collect_doctor_components():
-    """Collect read-only readiness checks for all doctor components."""
+def collect_doctor_components(*, home=None, environ=None):
+    """Collect read-only readiness checks for all doctor components.
+
+    ``home`` and ``environ`` default to the process values. Supplied values
+    reach the executable lookups (PATH), the gh child environment and the
+    project registry. The developer route and dispatch policy loaders take no
+    home or environment parameter, so those two checks still read the process
+    values.
+    """
     return [
         _check_runtime(),
         _check_platform(),
         _check_install_mode(),
-        _check_git(),
-        _check_gh(),
-        _check_agent_clis(),
+        _check_git(environ),
+        _check_gh(environ),
+        _check_agent_clis(environ),
         _check_developer_routes(),
         _check_dispatch_policy(),
         _check_provider_probe(),
-        _check_project_registry(),
+        _check_project_registry(home),
     ]
 
 
-def _doctor_json_report():
-    """Build the JSON readiness report and return (json_text, degraded, overall, any_fail, store_error)."""
+def _readiness_report(*, home=None, environ=None, cwd=None):
+    """Build the complete readiness report dict (see doctor_readiness)."""
     config_component = None
     store_component = None
     store_error = False
     degraded = False
     overall = 'not-ready'
     try:
-        _, degraded, overall = doctor_output()
+        _, degraded, overall = doctor_output(environ=environ, cwd=cwd, home=home)
     except ReaderError as exc:
         store_error = True
         code = getattr(exc, 'code', None) or 'STORE_UNAVAILABLE'
@@ -457,7 +507,7 @@ def _doctor_json_report():
     except LLMToolError:
         config_component = _component('config', 'CONFIG_INVALID', 'FAIL')
         try:
-            store = DiagnosticsReader().inspect_store()
+            store = _diagnostics_reader(environ).inspect_store()
             degraded = store['metadata'] == 'degraded'
         except ReaderError as exc:
             store_error = True
@@ -473,7 +523,7 @@ def _doctor_json_report():
     except (OSError, ValueError, TypeError, KeyError):
         store_error = True
         store_component = _component('diagnostics_store', 'STORE_UNAVAILABLE', 'FAIL')
-    components = list(collect_doctor_components())
+    components = list(collect_doctor_components(home=home, environ=environ))
     if config_component is not None:
         components.append(config_component)
     if store_component is not None:
@@ -494,7 +544,37 @@ def _doctor_json_report():
             'skipped': sum(1 for item in components if item['status'] == 'SKIPPED'),
         },
     }
-    return json.dumps(report, ensure_ascii=True, indent=2) + '\n', degraded, overall, any_fail, store_error
+    return report
+
+
+def doctor_readiness(*, home=None, environ=None, cwd=None):
+    """Return the complete doctor readiness result as a dict.
+
+    This is the same report ``doctor --json`` prints (``doctor --json`` is
+    built from it): every component, including the required ``config`` and
+    ``diagnostics_store`` entries when they fail, with the same overall
+    result. ``home`` (user home for config and the project registry),
+    ``environ`` (environment mapping for configuration, PATH lookups, the gh
+    child and the diagnostics location) and ``cwd`` (project config
+    directory) default to the process values. Supplied values are used
+    directly: no environment variable, working directory or other
+    process-wide state is changed, so concurrent calls do not interfere.
+
+    Limit: the developer route and dispatch policy checks use loaders without
+    a home or environment parameter, so they still read the process values.
+    """
+    return _readiness_report(home=home, environ=environ, cwd=cwd)
+
+
+def _doctor_json_report():
+    """Build the JSON readiness report and return (json_text, degraded, overall, any_fail, store_error)."""
+    report = doctor_readiness()
+    components = report['components']
+    any_fail = any(item['status'] == 'FAIL' for item in components)
+    # Only a diagnostics store failure adds this component to the report.
+    store_error = any(item['name'] == 'diagnostics_store' for item in components)
+    return (json.dumps(report, ensure_ascii=True, indent=2) + '\n', report['degraded'],
+            report['overall'], any_fail, store_error)
 
 
 def doctor_json_output():
