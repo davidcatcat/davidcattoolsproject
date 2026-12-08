@@ -178,9 +178,10 @@ def _test_repair_no_change(store, claim):
     """True only when claim's stored repair Task proves a BLOCKED no-change run.
 
     Fails closed (returns False, so the claim still counts toward test_fails)
-    whenever the store or repair Task is missing/unreadable, the derived repair
-    state is not 'BLOCKED', any diff or changed file is recorded, cleanup is
-    unconfirmed, or any committed result head is present.
+    whenever the store or repair Task is missing/unreadable, developer.state or
+    the derived repair state is not 'BLOCKED', any diff or changed file is
+    recorded, execution is missing or not BLOCKED with CONFIRMED cleanup, or any
+    committed result head is present.
     """
     if store is None or type(claim) is not dict:
         return False
@@ -194,7 +195,7 @@ def _test_repair_no_change(store, claim):
     if type(record) is not dict or record.get('task_id') != repair_task_id:
         return False
     developer = record.get('developer')
-    if type(developer) is not dict:
+    if type(developer) is not dict or developer.get('state') != 'BLOCKED':
         return False
     if developer.get('artifact') not in (None, ''):
         return False
@@ -215,9 +216,10 @@ def _test_repair_no_change(store, claim):
         if p_head is not None and p_head != source_sha:
             return False
     execution = developer.get('execution')
-    if type(execution) is dict:
-        if execution.get('cleanup_status') not in (None, 'CONFIRMED'):
-            return False
+    if (type(execution) is not dict or
+            execution.get('status') != 'BLOCKED' or
+            execution.get('cleanup_status') != 'CONFIRMED'):
+        return False
     heads = recorded_result_heads(record)
     if heads is None or heads:
         return False

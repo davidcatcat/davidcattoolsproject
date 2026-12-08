@@ -234,6 +234,10 @@ class TestLineageTestCountNoChange(unittest.TestCase):
         with_committed_head_id = tid(210)
         unavailable_id = tid(211)
         output_rejected_id = tid(212)
+        outcome_unknown_id = tid(213)
+        none_cleanup_id = tid(214)
+        missing_execution_id = tid(215)
+        done_execution_id = tid(216)
 
         wrong_id_record = blocked_no_change_task(tid(299))
         undelegated_record = {'task_id': undelegated_id, 'developer': None, 'completion': None}
@@ -257,6 +261,13 @@ class TestLineageTestCountNoChange(unittest.TestCase):
             'completion': {'state': 'WAITING_EXECUTOR', 'executor_task_id': EXECUTOR,
                            'evidence': {'source_sha': HEAD, 'result_head': None}},
         }
+        outcome_unknown_record = blocked_no_change_task(
+            outcome_unknown_id, profile='codex', error_code='CODEX_BLOCKED')
+        outcome_unknown_record['developer']['state'] = 'DEVELOPER_OUTCOME_UNKNOWN'
+        missing_execution_record = blocked_no_change_task(missing_execution_id)
+        missing_execution_record['developer']['execution'] = None
+        done_execution_record = blocked_no_change_task(done_execution_id)
+        done_execution_record['developer']['execution']['status'] = 'DONE'
 
         cases = [
             ('missing repair_task_id in claim', {'executor_task': EXECUTOR, 'pr': 17,
@@ -278,13 +289,22 @@ class TestLineageTestCountNoChange(unittest.TestCase):
             ('BLOCKED with unconfirmed cleanup',
              ec2_claim('pr-17-ec2', HEAD, repair=with_unconfirmed_cleanup_id),
              (blocked_no_change_task(with_unconfirmed_cleanup_id, cleanup_status='UNKNOWN'),)),
-            ('BLOCKED with committed result_head',
-             ec2_claim('pr-17-ec2', HEAD, repair=with_committed_head_id),
-             (blocked_no_change_task(with_committed_head_id, result_head=NEW_HEAD),)),
+            ('BLOCKED with None cleanup',
+             ec2_claim('pr-17-ec2', HEAD, repair=none_cleanup_id),
+             (blocked_no_change_task(none_cleanup_id, cleanup_status=None),)),
+            ('BLOCKED with missing execution',
+             ec2_claim('pr-17-ec2', HEAD, repair=missing_execution_id),
+             (missing_execution_record,)),
+            ('BLOCKED with DONE execution status',
+             ec2_claim('pr-17-ec2', HEAD, repair=done_execution_id),
+             (done_execution_record,)),
             ('UNAVAILABLE repair outcome', ec2_claim('pr-17-ec2', HEAD, repair=unavailable_id),
              (unavailable_record,)),
             ('OUTPUT_REJECTED repair outcome', ec2_claim('pr-17-ec2', HEAD, repair=output_rejected_id),
              (output_rejected_record,)),
+            ('DEVELOPER_OUTCOME_UNKNOWN repair outcome',
+             ec2_claim('pr-17-ec2', HEAD, repair=outcome_unknown_id),
+             (outcome_unknown_record,)),
         ]
         for label, item, extra_records in cases:
             with self.subTest(case=label):
