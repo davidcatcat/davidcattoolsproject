@@ -75,6 +75,10 @@ from .developer_routes.gw_agent import (_GATEWAY_DATA_CLASS, _normalize_gw_agent
                                         GATEWAY_SOURCE_DIR, GATEWAY_STALE_CODE,
                                         cleanup_audit_copies, installed_gateway_stale)
 from .developer_routes.agy import _CONVERSATION as AGY_CONVERSATION
+from .developer_routes.claude import (CLAUDE_ROUTE_MAC, CLAUDE_ROUTE_REMOTE,
+                                      REMOTE_OUTCOME_ACCEPTED, REMOTE_OUTCOME_FAILED,
+                                      REMOTE_OUTCOME_UNKNOWN, claude_route_setting_path,
+                                      run_remote_claude, select_claude_route)
 from . import gw_agent_callsite, gw_agent_wiring
 from .task_verification import (AcceptanceCriterion, CriterionKind, TaskContract)
 from .test_data_rule import TEST_DATA_RULE
@@ -7369,6 +7373,9 @@ class _DeveloperProfile(tuple):
     """
     requested_model = None
     model_source = None
+    # #3718 R-4: the Claude role's account name; a remote run selects that
+    # account's config directory on the host. None when the role names none.
+    account = None
 
 
 def _developer_model_source(role):
@@ -7474,7 +7481,10 @@ def _claude_developer_profile(route_config, *, owner_override=None, repository=N
     except RouteError:
         raise LLMToolError('claude-developer role model or effort is invalid') from None
     _require_developer_model('claude-developer', 'claude', route_config, model, role)
-    return _profile_with_provenance((model, effort, config_dir), role, requested)
+    profile = _profile_with_provenance((model, effort, config_dir), role, requested)
+    account = role.get('account')
+    profile.account = account if type(account) is str and account else None
+    return profile
 
 
 _GW_AGENT_EFFORTS = ('minimal', 'low', 'medium', 'high')
@@ -9431,8 +9441,24 @@ def _persist_claude_route_refusal(store, task_id, developer, exc, error_code, *,
     store.update(task_id, developer=developer)
 
 
+def _record_claude_remote_outcome(store, task_id, developer, model, state, code):
+    """#3718 R-4: store a Claude run that ended unavailable or with an unknown outcome.
+
+    ``state`` is DEVELOPER_UNAVAILABLE or DEVELOPER_OUTCOME_UNKNOWN and
+    ``code`` the fixed code of the setting refusal or of the remote run's own
+    result. No artifact, usage or execution facts are invented.
+    """
+    developer.update(state=state, provider_type='claude-cli', model=model,
+                     error_code=code, artifact=None, artifact_sha256=None)
+    store.update(task_id, developer=developer)
+    _print(_task_view(store.get(task_id)))
+    return 1
+
+
 def run_task_claude_delegate(args, *, store, route_runner=None,
-                             expected_failed_developer=None, d6_unchanged=None):
+                             expected_failed_developer=None, d6_unchanged=None,
+                             route_setting_path=None, remote_dir_transport=None,
+                             remote_process_transport=None):
     """Run Claude CLI in its Owner-assigned, registered D6 worktree.
 
     #2188 design section 3: with ``expected_failed_developer`` D (only from
@@ -9443,6 +9469,15 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     entry. ``d6_unchanged`` is the live D6 probe of check 6 (default
     _d6_unchanged_probe). Without D the delegate is unchanged, except that a
     repair packet is also persisted as ``repair_packet`` at the first CAS.
+
+    #3718 R-4: the user setting at ``route_setting_path`` (default
+    claude_route_setting_path()) chooses where the run executes. No setting,
+    or the Mac, runs locally exactly as before. A remote host entry runs the
+    same request through run_remote_claude (``remote_dir_transport`` and
+    ``remote_process_transport`` are the remote run's transports, for tests).
+    A setting refusal is stored as DEVELOPER_UNAVAILABLE under its own code
+    before any provider call; a remote result is stored under the remote
+    run's own code (remote_outcome). There is never a fallback to the Mac.
     """
     retry = expected_failed_developer is not None
     owner_ref = getattr(args, 'owner_ref', None)
@@ -9504,25 +9539,35 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     route_config = dict(route_value)
     claude_profile = _claude_developer_profile(route_config)
     model, effort, config_dir = claude_profile
-    executable = shutil.which('claude')
-    if executable is None:
-        raise LLMToolError('Claude executable is unavailable')
+    # #3718 R-4: the explicit route setting; no file means the Mac.
+    claude_route, remote_entry, setting_refusal = select_claude_route(
+        claude_route_setting_path() if route_setting_path is None else route_setting_path)
+    if claude_route == CLAUDE_ROUTE_MAC:
+        executable = shutil.which('claude')
+        if executable is None:
+            raise LLMToolError('Claude executable is unavailable')
+    elif claude_route == CLAUDE_ROUTE_REMOTE:
+        # The host's own executable; the remote runner accepts only that one.
+        executable = remote_entry['executable']
+    else:
+        executable = None
     route_config.update(executable=executable, config_dir=config_dir)
     route = _DiagnosedClaudeRoute(route_config)
-    try:
-        # #1002's kernel log observed Claude writing <target>.tmp.<pid>.<12 hex>.
-        boundary_impl = for_platform(denied_dirs=route_config['denied_dirs'],
-                                     allow_claude_tmp=True)
-    except Exception:
-        raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
-    if isinstance(boundary_impl, UnsupportedBoundary):
-        raise LLMToolError('BLOCKED_WRITE_ISOLATION')
-    try:
-        prepared = boundary_impl.prepare(registration.root, write_paths, ())
-    except Exception:
-        raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
-    if type(prepared) is not tuple or len(prepared) != 2 or not prepared[1]:
-        raise LLMToolError('BLOCKED_WRITE_ISOLATION')
+    if claude_route == CLAUDE_ROUTE_MAC:
+        try:
+            # #1002's kernel log observed Claude writing <target>.tmp.<pid>.<12 hex>.
+            boundary_impl = for_platform(denied_dirs=route_config['denied_dirs'],
+                                         allow_claude_tmp=True)
+        except Exception:
+            raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
+        if isinstance(boundary_impl, UnsupportedBoundary):
+            raise LLMToolError('BLOCKED_WRITE_ISOLATION')
+        try:
+            prepared = boundary_impl.prepare(registration.root, write_paths, ())
+        except Exception:
+            raise LLMToolError('BLOCKED_WRITE_ISOLATION') from None
+        if type(prepared) is not tuple or len(prepared) != 2 or not prepared[1]:
+            raise LLMToolError('BLOCKED_WRITE_ISOLATION')
     pm_goal = _screen_text(assignment.get('goal'), REQUEST_LIMIT)
     prompt_packet = {
         'task_id': task['task_id'], 'run_id': task['run_id'],
@@ -9621,6 +9666,11 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             raise LLMToolError('START_RETRY_CONFLICT: the Task changed before the retry '
                                'write; nothing was written') from None
         raise LLMToolError('developer assignment already exists; duplicate dispatch refused') from None
+    if setting_refusal is not None:
+        # #3718 R-4: a refused route setting ends the run before any provider
+        # call, with no local run, as an unavailable outcome under its own code.
+        return _record_claude_remote_outcome(store, task['task_id'], developer, model,
+                                             'DEVELOPER_UNAVAILABLE', setting_refusal)
     owner_gate_denied = False
     # Bound before the try: every failure handler asks whether a result returned.
     result = None
@@ -9663,13 +9713,40 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                             'policy_sha256': proof.get('policy_sha256')
                             if hasattr(proof, 'get') else None}
                 return proof
-        execute = run_route if route_runner is None else route_runner
-        result = execute(route, {
+        route_request = {
             'root': registration.root, 'model': model, 'effort': effort,
             'expected_branch': registration.branch, 'expected_head': snapshot.head,
             'read_paths': read_paths, 'write_paths': write_paths, 'executable': executable,
             'prompt': prompt, 'timeout': timeout, 'state_dirs': (),
-        }, gate=route_gate, boundary=GatedBoundary(), snapshot=capture_snapshot)
+        }
+        if claude_route == CLAUDE_ROUTE_MAC:
+            execute = run_route if route_runner is None else route_runner
+            result = execute(route, route_request, gate=route_gate, boundary=GatedBoundary(),
+                             snapshot=capture_snapshot)
+        else:
+            # #3718 R-4: the same request on the remote host. The outcome kind
+            # and code come from the remote run's own result, never re-derived.
+            remote_run = run_remote_claude(
+                route, route_request, host_entry=remote_entry,
+                account_name=getattr(claude_profile, 'account', None), gate=route_gate,
+                snapshot=capture_snapshot, run_route_fn=route_runner,
+                dir_transport=remote_dir_transport,
+                process_transport=remote_process_transport)
+            if remote_run['kind'] == REMOTE_OUTCOME_FAILED:
+                # Launched, ended with a known failure and confirmed cleanup:
+                # the existing Claude refusal record, under the remote run's code.
+                result = remote_run['result']
+                error = remote_run['error']
+                if error is None or error.code != remote_run['code']:
+                    error = RouteError(remote_run['code'])
+                raise error
+            if remote_run['kind'] != REMOTE_OUTCOME_ACCEPTED:
+                return _record_claude_remote_outcome(
+                    store, task['task_id'], developer, model,
+                    'DEVELOPER_OUTCOME_UNKNOWN'
+                    if remote_run['kind'] == REMOTE_OUTCOME_UNKNOWN
+                    else 'DEVELOPER_UNAVAILABLE', remote_run['code'])
+            result = remote_run['result']
         _record_skill_delivery(task, registration, snapshot, 'claude', model,
                                card_prefix_sha256, result)
         after_registration = task_completion.read_d6_registration(

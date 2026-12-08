@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ from .base import (
     MAX_STDOUT_BYTES,
     RouteError,
     resolve_route_max_prompt_bytes,
+    run_route,
     usage_reported,
 )
 from .. import github_identity
@@ -507,3 +509,242 @@ class ClaudeRoute(DeveloperRoute):
         return (type(status) is int and status == 429 or
                 (type(raw.get('result')) is str and bool(_QUOTA.search(raw['result']))) or
                 bool(_QUOTA.search(stderr.decode('utf-8', 'replace'))))
+
+
+# #3718 R-4: where a Claude Developer run executes.
+#
+# The explicit user setting (read by remote_route_setting) answers the Mac, one
+# remote host entry, or a fixed refusal. No setting file means the Mac. A refusal
+# ends the run under its own code; nothing here ever falls back to the Mac.
+CLAUDE_ROUTE_SETTING_RELATIVE = '.config/llmtool/claude-route.json'
+CLAUDE_ROUTE_MAC = 'MAC'
+CLAUDE_ROUTE_REMOTE = 'REMOTE'
+CLAUDE_ROUTE_REFUSED = 'REFUSED'
+# The setting reader never raises; an unexpected failure still refuses.
+CLAUDE_ROUTE_SETTING_UNREADABLE = 'ROUTE_SETTING_UNREADABLE'
+
+# Outcome kinds of one remote Claude run, taken from the remote run's own result.
+REMOTE_OUTCOME_ACCEPTED = 'ACCEPTED'
+REMOTE_OUTCOME_FAILED = 'FAILED'
+REMOTE_OUTCOME_UNAVAILABLE = 'UNAVAILABLE'
+REMOTE_OUTCOME_UNKNOWN = 'UNKNOWN'
+# Only for a remote result whose own code is not a fixed code (never expected).
+REMOTE_OUTCOME_CODE_INVALID = 'CLAUDE_RESULT_UNKNOWN'
+_FIXED_CODE = re.compile(r'[A-Z0-9_]{1,64}\Z')
+_REMOTE_BOUNDARY_POLICY = 'llmtool-remote-run-boundary-v1'
+
+
+def claude_route_setting_path(home=None):
+    """The user setting file that chooses where a Claude Developer run executes."""
+    return (Path(home) if home is not None else Path.home()) / CLAUDE_ROUTE_SETTING_RELATIVE
+
+
+def select_claude_route(path):
+    """Return ``(route, host_entry, refusal_code)`` from the setting at ``path``.
+
+    ``route`` is CLAUDE_ROUTE_MAC (no file, or an exact Mac selection),
+    CLAUDE_ROUTE_REMOTE (``host_entry`` is the one validated host entry) or
+    CLAUDE_ROUTE_REFUSED (``refusal_code`` is the reader's fixed code). The
+    reader writes nothing and starts no process or connection.
+    """
+    from .. import remote_route_setting
+    try:
+        setting = remote_route_setting.read_route_setting(path)
+    except Exception:
+        return CLAUDE_ROUTE_REFUSED, None, CLAUDE_ROUTE_SETTING_UNREADABLE
+    if type(setting) is not dict:
+        return CLAUDE_ROUTE_REFUSED, None, CLAUDE_ROUTE_SETTING_UNREADABLE
+    code = setting.get('code')
+    if setting.get('ok') is not True:
+        if type(code) is not str or _FIXED_CODE.fullmatch(code) is None:
+            code = CLAUDE_ROUTE_SETTING_UNREADABLE
+        return CLAUDE_ROUTE_REFUSED, None, code
+    if (setting.get('route') == remote_route_setting.ROUTE_REMOTE and
+            code == remote_route_setting.ROUTE_SETTING_REMOTE and
+            type(setting.get('host_entry')) is dict):
+        return CLAUDE_ROUTE_REMOTE, setting['host_entry'], None
+    if (setting.get('route') == remote_route_setting.ROUTE_MAC and
+            code == remote_route_setting.ROUTE_SETTING_MAC):
+        return CLAUDE_ROUTE_MAC, None, None
+    return CLAUDE_ROUTE_REFUSED, None, CLAUDE_ROUTE_SETTING_UNREADABLE
+
+
+class RemoteRunBoundary:
+    """Write boundary for a Claude run on the remote host.
+
+    The CLI runs on the host in the remote run's private directory, so no local
+    command prefix applies (the remote runner refuses a wrapped command). What
+    may reach the D6 is limited by the remote run's result screen against the
+    Task write paths, and the applied result is judged afterwards by the
+    delegate's own snapshot and write-scope checks. ``verify`` never starts a
+    probe through the host runner; it re-asks the dispatch gate, as the local
+    gated boundary does, and is verified only when the gate allows.
+    """
+
+    def __init__(self, gate):
+        self._gate = gate
+        self._policy_sha256 = None
+
+    def prepare(self, root, paths, state_dirs=()):
+        policy = json.dumps({'policy': _REMOTE_BOUNDARY_POLICY,
+                             'write_paths': sorted(paths)},
+                            sort_keys=True, separators=(',', ':'))
+        self._policy_sha256 = hashlib.sha256(policy.encode('utf-8')).hexdigest()
+        return (), self._policy_sha256
+
+    def verify(self, root, paths, state_dirs=(), *, runner):
+        del runner
+        if self._policy_sha256 is None or not self._gate():
+            return {'verified': False, 'policy_sha256': self._policy_sha256}
+        return {'verified': True, 'policy_sha256': self._policy_sha256}
+
+
+def _mapped_read_value(value, mapper, root):
+    """A host path of a read tool call as the matching D6 path, else outside."""
+    try:
+        rel = mapper(value)
+    except Exception:
+        rel = None
+    if type(rel) is not str or not rel:
+        return OUTSIDE_REPO_PLACEHOLDER
+    return str(Path(root) / rel)
+
+
+def _mapped_stream_line(raw, mapper, root):
+    stripped = raw.rstrip(b'\r')
+    if not stripped.strip() or _DISCARDABLE_LINE_PREFIX.match(stripped):
+        return raw
+    try:
+        item = json.loads(stripped.decode('utf-8'), object_pairs_hook=_unique_pairs,
+                          parse_constant=_reject_constant)
+    except (UnicodeError, ValueError, TypeError, RecursionError):
+        return raw
+    if type(item) is not dict or item.get('type') != 'assistant':
+        return raw
+    message = item.get('message')
+    content = message.get('content') if type(message) is dict else None
+    if type(content) is not list:
+        return raw
+    changed = False
+    for block in content:
+        if (type(block) is not dict or block.get('type') != 'tool_use' or
+                block.get('name') not in _OBSERVED_READ_TOOLS or
+                type(block.get('input')) is not dict):
+            continue
+        tool_input = block['input']
+        for key in ('file_path', 'path'):
+            value = tool_input.get(key)
+            if type(value) is str and value.startswith('/'):
+                tool_input[key] = _mapped_read_value(value, mapper, root)
+                changed = True
+    if not changed:
+        return raw
+    return json.dumps(item, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+
+def map_remote_stream(stdout, mapper, root):
+    """Map host paths of read tool calls in a remote stream-json to D6 paths.
+
+    ``mapper`` is the remote run's path mapper (host path to D6-relative path
+    or None). Only absolute ``file_path``/``path`` inputs of Read, Glob and
+    Grep calls change: a mapped one becomes the same path under ``root``, any
+    other one the fixed outside-repo placeholder. Every other line is kept
+    byte for byte, so the existing collector and parser judge it unchanged.
+    """
+    if type(stdout) is not bytes or not callable(mapper):
+        return stdout
+    return b'\n'.join(_mapped_stream_line(line, mapper, root)
+                      for line in stdout.split(b'\n'))
+
+
+def remote_outcome(remote, *, launched):
+    """Return ``(kind, code)`` of a remote Claude run from the remote run's result.
+
+    ``code`` is always the remote run's own code. ``kind`` is:
+
+    * REMOTE_OUTCOME_ACCEPTED for an accepted run with confirmed removal and
+      confirmed process cleanup;
+    * REMOTE_OUTCOME_UNKNOWN for every uncertain launch or removal the result
+      reports (process cleanup or removal unconfirmed);
+    * REMOTE_OUTCOME_UNAVAILABLE when the result reports confirmed cleanup and
+      the CLI was never launched (``launched`` is whether the route runner
+      reached its launch point). A held host is unavailable: this run launched
+      nothing, and its cleanup flag is the earlier holding run's;
+    * REMOTE_OUTCOME_FAILED for a launched run that ended with a known
+      failure and confirmed cleanup.
+    """
+    from .. import remote_developer_run as remote_run
+    if type(remote) is not dict:
+        return REMOTE_OUTCOME_UNKNOWN, REMOTE_OUTCOME_CODE_INVALID
+    code = remote.get('code')
+    if type(code) is not str or _FIXED_CODE.fullmatch(code) is None:
+        return REMOTE_OUTCOME_UNKNOWN, REMOTE_OUTCOME_CODE_INVALID
+    if (remote.get('ok') is True and code == remote_run.REMOTE_RUN_ACCEPTED and
+            remote.get('removal_confirmed') is True and
+            remote.get('process_cleanup_confirmed') is True):
+        return REMOTE_OUTCOME_ACCEPTED, code
+    if code in (remote_run.REMOTE_PROCESS_CLEANUP_UNCONFIRMED,
+                remote_run.REMOTE_REMOVAL_UNCONFIRMED):
+        return REMOTE_OUTCOME_UNKNOWN, code
+    if remote.get('ok') is not False or remote.get('removal_confirmed') is not True:
+        return REMOTE_OUTCOME_UNKNOWN, code
+    if code == remote_run.REMOTE_HOST_HELD:
+        return REMOTE_OUTCOME_UNAVAILABLE, code
+    if remote.get('process_cleanup_confirmed') is False:
+        return REMOTE_OUTCOME_UNKNOWN, code
+    if launched:
+        return REMOTE_OUTCOME_FAILED, code
+    return REMOTE_OUTCOME_UNAVAILABLE, code
+
+
+def run_remote_claude(route, request, *, host_entry, account_name, gate, snapshot,
+                      run_route_fn=None, dir_transport=None, process_transport=None):
+    """Run one Claude Developer request on the remote host (#3718 R-4).
+
+    The same request (so the same CLI arguments and prompt) goes through
+    ``run_route`` with the remote run's runner, under RemoteRunBoundary. The
+    runner's stream-json has its host paths mapped (map_remote_stream) before
+    run_route feeds it to the route's existing collector. The remote run
+    admits the host, holds it for one run at a time, screens and applies the
+    returned files to the D6 and removes its directory.
+
+    Returns a dict: ``remote`` (the remote run's result), ``kind`` and ``code``
+    (remote_outcome), ``result`` (the RouteResult when run_route returned
+    one), ``error`` (the RouteError run_route raised, else None) and
+    ``launched`` (whether run_route reached its launch point).
+    """
+    from .. import remote_developer_run as remote_run
+    execute = run_route if run_route_fn is None else run_route_fn
+    observed = {'launched': False, 'result': None, 'error': None}
+    boundary = RemoteRunBoundary(gate)
+
+    def on_launch():
+        observed['launched'] = True
+
+    def run_fn(runner, mapper):
+        def mapped_runner(argv, cwd, env, timeout):
+            try:
+                code, stdout, stderr = runner(argv, cwd, env, timeout)
+            finally:
+                mapped_runner.last_cleanup_status = getattr(
+                    runner, 'last_cleanup_status', 'UNKNOWN')
+            return code, map_remote_stream(stdout, mapper, cwd), stderr
+
+        mapped_runner.last_cleanup_status = getattr(runner, 'last_cleanup_status', 'UNKNOWN')
+        try:
+            result = execute(route, request, gate=gate, runner=mapped_runner,
+                             boundary=boundary, snapshot=snapshot, on_launch=on_launch)
+        except RouteError as exc:
+            observed['error'] = exc
+            raise
+        observed['result'] = result
+        return result
+
+    remote = remote_run.run_remote_developer(
+        host_entry=host_entry, d6_root=request['root'], head_sha=request['expected_head'],
+        ref=request['expected_branch'], write_paths=tuple(request['write_paths']),
+        account_name=account_name, run_fn=run_fn, timeout=request['timeout'],
+        dir_transport=dir_transport, process_transport=process_transport)
+    kind, code = remote_outcome(remote, launched=observed['launched'])
+    return {'remote': remote, 'kind': kind, 'code': code, 'result': observed['result'],
+            'error': observed['error'], 'launched': observed['launched']}
