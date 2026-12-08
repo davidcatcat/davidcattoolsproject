@@ -4,6 +4,7 @@ COMPLETE describes known failure-ID coverage in one supported captured report.
 It neither authenticates the capture nor establishes that the tests passed.
 """
 
+import ast
 import hashlib
 import json
 import os
@@ -61,6 +62,13 @@ _SENSITIVE = re.compile(
 _SENSITIVE_JSON = re.compile(
     _SENSITIVE_PREFIX + r'(?!(?:\s|\\[nrt])*(?:none|null|true|false)(?: |\\t)*(?:\\r\\n|\\n|$))',
     re.IGNORECASE)
+# The keyword-assignment alternative of the shared pattern, alone. Only a match
+# whose whole text is this form may be released for a plain (literal-free) value.
+_KEYWORD_ASSIGN = re.compile(
+    r'["\']?(?<![A-Za-z0-9_])(?:api[_-]?key|password|passwd|token|secret|access[_-]?token|'
+    r'client[_-]?secret|aws_secret_access_key)["\']?\s*[:=]',
+    re.IGNORECASE)
+_STRING_NODES = frozenset(('JoinedStr', 'TemplateStr', 'Interpolation'))
 # Stdlib logging's default `LEVEL:logger:message` form, plus pytest's
 # captured-log `LEVEL    logger:file:line message` form; never failure headers.
 _LOG_ERROR = re.compile(r'ERROR:[\w.-]+:')
@@ -117,11 +125,87 @@ def _sensitive(text):
     return bool(_SENSITIVE.search(text) or _sensitive_jwt(text) or _sensitive_url(text))
 
 
+def _literal_free(node):
+    for item in ast.walk(node):
+        if type(item).__name__ in _STRING_NODES:
+            return False
+        if isinstance(item, ast.Constant) and isinstance(item.value, (str, bytes)):
+            return False
+    return True
+
+
+def _plain_value(node):
+    return isinstance(node, (ast.Name, ast.Attribute, ast.Call)) and _literal_free(node)
+
+
+def _plain_assignment_value(text, match):
+    """Whether a keyword-assignment match has a plain, literal-free value.
+
+    The value is a call, name or attribute expression. Quoted strings, numbers
+    and every other literal are not plain and keep the match sensitive. An
+    annotated target is released only when its annotation is literal-free and
+    its value is absent or plain.
+    """
+    end = text.find('\n', match.end())
+    if end == -1:
+        end = len(text)
+    value = text[match.end():end].rstrip('\r').strip()
+    if value:
+        try:
+            node = ast.parse(value, mode='eval').body
+        except Exception:
+            node = None
+        if node is not None and _plain_value(node):
+            return True
+    end = text.find('\n', match.start())
+    if end == -1:
+        end = len(text)
+    statement = text[match.start():end].rstrip('\r').strip()
+    if not statement:
+        return False
+    try:
+        body = ast.parse(statement).body
+    except Exception:
+        return False
+    if len(body) != 1:
+        return False
+    node = body[0]
+    if isinstance(node, ast.Assign):
+        return _plain_value(node.value)
+    if isinstance(node, ast.AnnAssign):
+        return (_literal_free(node.annotation)
+                and (node.value is None or _plain_value(node.value)))
+    return False
+
+
+def _emitted_text_sensitive(text):
+    """Emitted-output screen that releases plain keyword assignments.
+
+    A keyword assignment is released only when the whole match is the keyword
+    form and its value is a call, name or attribute expression with no string
+    or bytes literal. Every other shared match, and every literal value, stays
+    sensitive.
+    """
+    if _sensitive_jwt(text) or _sensitive_url(text):
+        return True
+    position = 0
+    while True:
+        match = _SENSITIVE.search(text, position)
+        if match is None:
+            return False
+        if not (_KEYWORD_ASSIGN.fullmatch(match.group(0))
+                and _plain_assignment_value(text, match)):
+            return True
+        position = match.start() + 1
+
+
 def _emitted_sensitive(text):
     # The CLI prints ensure_ascii JSON. Its backslash escape of a non-ASCII word
     # character can add a word boundary that the Unicode-aware string lacks.
     # Escape only non-ASCII here: escaping LF/TAB would merge separate tokens.
-    return _sensitive(text) or _sensitive(text.encode('ascii', 'backslashreplace').decode('ascii'))
+    return (_emitted_text_sensitive(text)
+            or _emitted_text_sensitive(
+                text.encode('ascii', 'backslashreplace').decode('ascii')))
 
 
 def _emitted_json_sensitive(text):
