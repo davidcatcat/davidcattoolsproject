@@ -161,6 +161,50 @@ def _is_security_rule_file(path):
     return None
 
 
+_LOST_ATTEMPT_FAILURE_FIELDS = ('failure_reason', 'bind_failure_reason',
+                                'binding_mismatch_keys', 'review_result',
+                                'comment_result')
+
+
+def is_lost_security_attempt(claims, claim):
+    """True when a security claim is a lost duplicate after a bound PASS (#3820 follow-up).
+
+    The claim is a security claim in state UNKNOWN that never bound a
+    Reviewer session (``native_session_id`` None) and holds no failure or
+    result field, and another security claim at the same PR and head (of any
+    version) is COMPLETED with a stored PASS. Such an attempt recorded nothing:
+    a dispatch that lost its process before the reviewer returned. It is not a
+    verdict, so it neither refuses nor passes. A CLAIMED claim may still be
+    running and is never lost; the same-version review dispatch turns a
+    CLAIMED claim with no process into UNKNOWN. A verdict comment a lost run
+    did post is still read by the exact-head comment check.
+    """
+    try:
+        if (type(claim) is not dict or
+                review_classify.classify_item_kind(claim) != review_classify.KIND_SECURITY or
+                claim.get('state') != 'UNKNOWN' or
+                claim.get('native_session_id') is not None or
+                any(field in claim for field in _LOST_ATTEMPT_FAILURE_FIELDS)):
+            return False
+        version = review_classify.classify_item_version(claim)
+        if version == review_classify.UNKNOWN or type(claims) is not list:
+            return False
+        for item in claims:
+            if (type(item) is dict and item is not claim and
+                    item.get('pr') == claim.get('pr') and
+                    item.get('head_sha') == claim.get('head_sha') and
+                    review_classify.classify_item_kind(item) == review_classify.KIND_SECURITY and
+                    item.get('state') == 'COMPLETED'):
+                item_version = review_classify.classify_item_version(item)
+                if (item_version != review_classify.UNKNOWN and item_version != version and
+                        review_classify.eligible_to_pass(
+                            review_classify.classify_stored_verdict(item))):
+                    return True
+        return False
+    except Exception:
+        return False
+
+
 def security_required(record, number, head, github_get=None):
     """Return True if (number, head) requires security review, False if not, or None if unknown."""
     if type(record) is not dict or type(number) is not int or type(head) is not str:

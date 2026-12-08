@@ -3789,6 +3789,22 @@ def _is_ruling_comment(comment, body):
         return False
 
 
+def _verdict_marker_status(line):
+    """The status of a verdict marker line, or None when it is not one.
+
+    #3806: a security verdict comment posted by the #3628 flow starts with the
+    security marker (type=security_review_verdict) instead of the formal
+    review_verdict marker; both name the verdict status.
+    """
+    formal = task_completion._VERDICT_MARKER.fullmatch(line)
+    if formal is not None:
+        return formal.group(2)
+    security = review_result._SECURITY_VERDICT_MARKER.fullmatch(line)
+    if security is not None:
+        return security.group(1)
+    return None
+
+
 def _security_comment_code(comments, head):
     """Refuse when any security verdict comment (v91+) at head is not PASS, failing closed.
 
@@ -3810,7 +3826,7 @@ def _security_comment_code(comments, head):
         if _is_ruling_comment(comment, body):
             continue
         raw_lines = [line.strip() for line in body.splitlines() if line.strip()]
-        marker = task_completion._VERDICT_MARKER.fullmatch(raw_lines[0]) if raw_lines else None
+        marker = _verdict_marker_status(raw_lines[0]) if raw_lines else None
         has_verdict_prefix = any(line.startswith('Verdict:') for line in raw_lines)
         has_binding_prefix = any(line.startswith('LLMTOOL-REVIEW-BINDING ') for line in raw_lines)
         ver_nums = [int(v) for v in _VERDICT_VERSION_RE.findall(body)]
@@ -3839,9 +3855,15 @@ def _security_comment_code(comments, head):
             continue
         if binding is not None and binding.group(4) != raw_head:
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
+        # #3806: a security verdict carries its own binding line (#3628).
+        security_binding = next(
+            (m for line in raw_lines
+             if (m := review_result._SECURITY_BINDING.fullmatch(line)) is not None), None)
+        if security_binding is not None and security_binding.group(4) != raw_head:
+            return 'MERGE_SECURITY_REVIEW_UNKNOWN'
         if raw_head != head:
             continue
-        if len(raw_lines) < 2 or status_line is None or marker is None or marker.group(2) != status:
+        if len(raw_lines) < 2 or status_line is None or marker is None or marker != status:
             if status in ('FIX', 'FAIL', 'BLOCKED'):
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
@@ -3863,8 +3885,18 @@ def _security_comment_code(comments, head):
     return None
 
 
+# #3795: TaskStore inbox states of a persisted completion event (task_store).
+_INBOX_EVENT_STATES = frozenset(('PENDING', 'PM_CONSUMED', 'ACKED'))
+
+
 def _merge_security_claim(record, number, head, events, github_get=None):
-    """Refuse when any security verdict at (number, head) is not PASS, failing closed."""
+    """Refuse when any security verdict at (number, head) is not PASS, failing closed.
+
+    A persisted security REVIEWER event has no outcome (only its inbox state).
+    It is skipped only when a COMPLETED security claim at this head recorded
+    PASS; without such a claim it still fails closed (#3795).
+    """
+    security_pass_claim = False
     try:
         if type(record) is not dict:
             return 'MERGE_SECURITY_REVIEW_UNKNOWN'
@@ -3891,6 +3923,9 @@ def _merge_security_claim(record, number, head, events, github_get=None):
                 continue
             if claim.get('pr') != number or claim.get('head_sha') != head:
                 continue
+            if review_result.is_lost_security_attempt(claims, claim):
+                # A lost duplicate attempt after a bound PASS recorded nothing.
+                continue
             kind = review_result.review_kind(claim)
             if kind is None:
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
@@ -3905,6 +3940,7 @@ def _merge_security_claim(record, number, head, events, github_get=None):
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
             verdict = result.get('verdict')
             if verdict == 'PASS':
+                security_pass_claim = True
                 continue
             if verdict in ('FIX', 'FAIL', 'BLOCKED'):
                 return 'MERGE_SECURITY_REVIEW_NOT_PASS'
@@ -3921,6 +3957,12 @@ def _merge_security_claim(record, number, head, events, github_get=None):
             if type(session_id) is str and session_id.startswith('secreview-') and kind != 'security':
                 return 'MERGE_SECURITY_REVIEW_UNKNOWN'
             if kind != 'security':
+                continue
+            if (security_pass_claim and 'outcome' not in event and
+                    event.get('state') in _INBOX_EVENT_STATES):
+                # #3795: a persisted security REVIEWER event is the inbox
+                # delivery record; it never carries a verdict. Its verdict is
+                # the bound security claim at this head, checked PASS above.
                 continue
             outcome = event.get('outcome') or event.get('state')
             if outcome == 'REVIEW_PASS':
@@ -5453,11 +5495,42 @@ def _review_refusal_rerun(record, claim, d6, pr, store, github_get):
     versions = [item.get('version') for item in _claims(record)
                 if type(item) is dict and type(item.get('version')) is int and
                 not isinstance(item.get('version'), bool)]
-    return max(versions, default=0) + 1, None
+    return _next_version(versions, _security_pass_at_head(record, head)), None
 
 
 # #3253: a formal review version runs 1 to 90; 91 and up belong to security and ruling claims.
 FORMAL_REVIEW_MAX_VERSION = 90
+
+
+def _security_pass_at_head(record, head):
+    """#3795: True when a security review claim at this head is COMPLETED with PASS.
+
+    An unsettled security claim (UNKNOWN after a quota stop, say) does not
+    count: the head still needs its security review, so the next dispatch
+    stays in the security range.
+    """
+    return any(type(item) is dict and item.get('head_sha') == head and
+               _is_security_claim(item) and item.get('state') == 'COMPLETED' and
+               review_classify.eligible_to_pass(review_classify.classify_stored_verdict(item))
+               for item in _claims(record))
+
+
+def _next_version(versions, security_pass_at_head):
+    """The version of the next review dispatch at a head.
+
+    #3795: dispatch_review derives the review kind from the version. Once the
+    head has a security PASS, its security review is settled,
+    so the next dispatch is the formal review: one above the highest formal
+    version (1..90), never above a security version. Without a security claim
+    at the head the rule is unchanged (one above every version).
+    """
+    if security_pass_at_head:
+        # The same version-space rule dispatch_review uses to derive the kind.
+        versions = [v for v in versions
+                    if review_classify.classify_version_space(
+                        {'review_kind': review_classify.KIND_FORMAL, 'version': v})
+                    == review_classify.KIND_FORMAL]
+    return max(versions, default=0) + 1
 REVIEW_VERSION_RANGE_EXHAUSTED = 'REVIEW_VERSION_RANGE_EXHAUSTED'
 
 
@@ -5525,7 +5598,7 @@ def _named_next_review_dispatch(record, claim):
         if (item is not claim and item.get('head_sha') == head and
                 _older_attempt_may_be_live(item)):
             return None
-    next_version = max(versions, default=0) + 1
+    next_version = _next_version(versions, _security_pass_at_head(record, head))
     if next_version > FORMAL_REVIEW_MAX_VERSION:
         return {'range_stop': True, 'version': next_version}
     return {'version': next_version}
@@ -6052,6 +6125,64 @@ def _agy_blocked_run_ended(developer):
     return type(execution) is dict and execution.get('cleanup_status') == 'CONFIRMED'
 
 
+_D6_UNSET = object()
+
+
+def _agy_exit_nonzero_run_ended(developer, d6=_D6_UNSET, record=None):
+    """#3794: True only for an AGY non-zero exit whose run ended and left nothing.
+
+    task_submission_cli records state BLOCKED with error code AGY_EXIT_NONZERO
+    when the AGY route refuses after its process exited non-zero. With a
+    recorded non-zero process exit code, a confirmed cleanup, no committed
+    artifact and no recorded partial work, the run is a no-change result like
+    AGY_BLOCKED (#3190), so it may be retried. The working tree must also be
+    clean at the run's claim head (the recorded source head), with both the
+    observed and recorded result heads on that head; otherwise the outcome
+    stays unknown. When the caller supplies no snapshot, the record's own
+    completion evidence is read for the live D6. A missing snapshot, a missing,
+    zero or unconfirmed exit code or cleanup, another route, a committed result
+    or any recorded leftover edit is never this outcome.
+    """
+    if (type(developer) is not dict or developer.get('provider_profile') != 'agy' or
+            developer.get('state') != 'BLOCKED' or
+            developer.get('error_code') != 'AGY_EXIT_NONZERO'):
+        return False
+    execution = developer.get('execution')
+    if (type(execution) is not dict or
+            execution.get('cleanup_status') != 'CONFIRMED'):
+        return False
+    exit_code = execution.get('process_exit_code')
+    if type(exit_code) is not int or exit_code == 0:
+        # The rule is for a recorded non-zero exit; a missing or zero code is a
+        # different outcome and keeps its former UNKNOWN state.
+        return False
+    if developer.get('artifact') is not None or developer.get('artifact_sha256') is not None:
+        return False
+    if (developer.get('changed_files') not in (None, []) or
+            developer.get('progress') is not None or
+            developer.get('partial_work') is not None):
+        return False
+    head = developer.get('source_sha')
+    if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
+        return False
+    if d6 is _D6_UNSET:
+        # The record-only read must still check the live D6, never trust the
+        # record's own fields alone.
+        completion = record.get('completion') if type(record) is dict else None
+        executor_task = (completion.get('executor_task_id')
+                         if type(completion) is dict else None)
+        if type(executor_task) is not str:
+            return False
+        try:
+            d6 = _d6_snapshot(record, executor_task)
+        except Exception:
+            return False
+    if type(d6) is not dict:
+        return False
+    return (d6.get('dirty') is False and d6.get('state') != 'DIRTY' and
+            d6.get('result_head') == head and d6.get('recorded_result_head') == head)
+
+
 def _empty_direct_diff(developer):
     """#2974: True when a Developer's recorded diff is empty (the one definition).
 
@@ -6071,7 +6202,7 @@ _START_FAILURE_ROUTE_CHECKS = {
 }
 
 
-def derive_repair_state(repair_record):
+def derive_repair_state(repair_record, *, d6=_D6_UNSET):
     """Normalize a repair Task record into the state used by the advance loop.
 
     START_FAILED (#2188 section 2 checks 1-5, record only; #3495 B3): the
@@ -6079,6 +6210,13 @@ def derive_repair_state(repair_record):
     started under that route's own classification. The PM decides whether to
     run `task retry-start`; advance never retries it and never spends a repair
     on it.
+
+    #3794: an AGY non-zero exit with a confirmed cleanup and no committed
+    result is a no-change answer only when the live D6 is clean at its claim
+    head, so it derives BLOCKED and the existing manual retry admits it. When
+    d6 is not given, the record's own completion evidence is read for that live
+    snapshot; without a readable clean snapshot the outcome stays UNKNOWN. Any
+    other outcome keeps its former state.
     """
     if type(repair_record) is not dict:
         return 'UNKNOWN'
@@ -6089,6 +6227,8 @@ def derive_repair_state(repair_record):
     if state == 'BLOCKED' and developer.get('error_code') == 'CLAUDE_NO_CHANGES':
         return 'BLOCKED'
     if _agy_blocked_run_ended(developer):
+        return 'BLOCKED'
+    if _agy_exit_nonzero_run_ended(developer, d6, repair_record):
         return 'BLOCKED'
     profile = developer.get('provider_profile') if type(developer) is dict else None
     route_check = _START_FAILURE_ROUTE_CHECKS.get(profile)
@@ -6123,7 +6263,7 @@ def derive_repair_state(repair_record):
     return 'UNKNOWN'
 
 
-def derive_advance_repair_state(repair_record):
+def derive_advance_repair_state(repair_record, *, d6=_D6_UNSET):
     """Advance's reading of a repair Task: retry-start runs stop like a start failure.
 
     #3258: `task retry-start` also admits a no-change quota stop and a status
@@ -6132,11 +6272,14 @@ def derive_advance_repair_state(repair_record):
     stops at DEVELOPER_START_FAILED for it too. Every other caller keeps the
     narrower derive_repair_state reading, which still admits only a start
     failure (start_failure.record_checks).
+
+    #3794: d6 is advance's live D6 snapshot, so the AGY non-zero exit retry
+    needs a clean working tree at the claim head.
     """
     if (type(repair_record) is dict and
             start_failure.retry_checks(repair_record).start_failure):
         return 'START_FAILED'
-    return derive_repair_state(repair_record)
+    return derive_repair_state(repair_record, d6=d6)
 
 
 def unknown_repair_reason(repair_record, claim, d6, pr):
@@ -6704,7 +6847,13 @@ def _events_for_claim(events, claim, head, *, only_claim):
             # A versionless event is a legacy first verdict. It can belong only
             # to the sole version-1 claim at the head; for any newer claim it is
             # an older result and must not stand in for it (#2782).
-            if only_claim and type(version) is int and version == 1:
+            # A security REVIEWER event is also stored without a version. Since
+            # #3801 a security claim no longer counts at the head, so a formal
+            # v1 after a security review is the sole claim; the security
+            # event is never its verdict.
+            if (only_claim and type(version) is int and version == 1 and
+                    review_classify.classify_item_kind(event) !=
+                    review_classify.KIND_SECURITY):
                 selected.append(event)
             continue
         event_version = event.get('version')
@@ -9476,12 +9625,13 @@ def _claim_version(claim):
     return version if type(version) is int and not isinstance(version, bool) else None
 
 
-def _next_review_version(record, rerun_version):
+def _next_review_version(record, rerun_version, head=None):
     """The version the next review dispatch will use (the dispatch rule)."""
     if rerun_version is not None:
         return rerun_version
     versions = [_claim_version(c) for c in _claims(record)]
-    return max((v for v in versions if v is not None), default=0) + 1
+    return _next_version([v for v in versions if v is not None],
+                         head is not None and _security_pass_at_head(record, head))
 
 
 def _redispatch_attribution(from_version, reason, to_version, to_codes=None):
@@ -9722,7 +9872,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         repair_record = None
         try:
             repair_record = store.get(claim['repair_task_id'])
-            repair_state = (derive_advance_repair_state(repair_record)
+            repair_state = (derive_advance_repair_state(repair_record, d6=d6)
                             if type(repair_record) is dict else 'RECORD_UNAVAILABLE')
         except Exception:
             repair_state = 'RECORD_UNAVAILABLE'
@@ -10102,7 +10252,7 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 planned.get('step') == 'DISPATCH_REVIEW'):
             planned['redispatch'] = _redispatch_attribution(
                 redispatch_from, redispatch_reason,
-                _next_review_version(record, rerun_version))
+                _next_review_version(record, rerun_version, d6.get('result_head')))
         return planned
     if step == 'RUN_REMOTE_TEST':
         guard()  # #1781: an EC2 run is an external action
@@ -10204,7 +10354,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             versions = [c.get('version', 0) for c in claims if type(c) is dict and
                         type(c.get('version')) is int]
             version = (rerun_version if rerun_version is not None
-                       else max(versions, default=0) + 1)
+                       else _next_version(
+                           versions, _security_pass_at_head(record, d6['result_head'])))
             invoke = dispatch_review_call or review_dispatch.dispatch_review
             redispatch_codes_start = None
             if redispatch_reason is not None:
