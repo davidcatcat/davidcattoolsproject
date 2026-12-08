@@ -11,7 +11,8 @@ The shape of Task 71488b36 (PR 3722): a formal v2 FAIL with two findings, then
 a v3 ruling claim at the same head that withdrew one of them. When the rulings
 withdraw every blocking finding of the FAIL, ``diagnosis_findings`` gives None
 and the AI Debug FAIL requirement is not met, as the repair gate refuses such a
-FAIL REPAIR_NO_BLOCKING_FINDING.
+FAIL REPAIR_NO_BLOCKING_FINDING. That withdrawal rule binds a current read only;
+a historical read (``before`` set) keeps the findings that stood at that time.
 
 The fixtures are synthetic claim shapes held in memory; nothing is written.
 No string here is credential-shaped: the IDs are readable labels and the hex
@@ -253,6 +254,34 @@ class EveryFindingWithdrawnTests(_Base):
         self.assertTrue(high_debug._review_fail_at_head(task, HEAD, EXECUTOR, PR))
         self.assertEqual(_read(task), (NEWER_TEXT, NEWER_FINDINGS))
         self.assertEqual(_read(task, version=2), (FORMAL_TEXT, None))
+
+
+class HistoricalReadTests(_Base):
+    """A read bounded by ``before`` keeps the findings that stood at that time.
+
+    review_repair, start_failure.inherited_rca and task_submission_cli read the
+    findings an RCA explained with ``before=<RCA recorded_at>``. A withdrawal
+    recorded later must not change that historical result (security v91 F1).
+    """
+
+    RCA_AT = '2026-12-02T12:00:00Z'
+
+    def test_a_historical_read_ignores_the_withdrawals(self):
+        for version in RULING_VERSIONS:
+            with self.subTest(version=version):
+                bare = _task(_formal(), self.ruling(version))
+                withdrawn = _task(_formal(), self.ruling(version),
+                                  disputes=(_dispute('F1'), _dispute('F2')))
+                prior = _read(bare, before=self.RCA_AT)
+                self.assertEqual(prior, (FORMAL_TEXT, FORMAL_FINDINGS))
+                self.assertEqual(_read(withdrawn, before=self.RCA_AT), prior)
+                self.assertEqual(_read(withdrawn, before=self.RCA_AT, version=2), prior)
+                # The current read still applies the withdrawals.
+                self.assertEqual(_read(withdrawn), (FORMAL_TEXT, None))
+
+    def test_a_historical_read_before_the_fail_has_no_text(self):
+        task = _task(_formal(), self.ruling(3), disputes=(_dispute('F1'), _dispute('F2')))
+        self.assertEqual(_read(task, before='2026-11-30T00:00:00Z'), (None, None))
 
 
 if __name__ == '__main__':

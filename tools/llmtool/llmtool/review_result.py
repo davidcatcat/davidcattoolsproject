@@ -619,13 +619,19 @@ def diagnosis_findings(task, head, executor, *, before=None, pr=None, version=No
     #3812: a FAIL whose every blocking finding a dispute ruling withdrew is no
     FAIL to explain, as the repair gate refuses it REPAIR_NO_BLOCKING_FINDING:
     None. A FAIL with a standing blocking finding keeps all its findings.
+
+    The withdrawal rule applies to a current read only (``before`` is None).
+    A historical read (``before`` set) gives the findings that stood at that
+    time, as before #3812: review_repair, start_failure.inherited_rca and
+    task_submission_cli compare an RCA's recorded findings through it, and a
+    later withdrawal must not change what that RCA explained.
     """
     claim, text = _diagnosis_choice(task, head, executor, before=before, pr=pr,
                                     version=version, excerpt=excerpt)
     blocking = blocking_findings(text)
     if not blocking:
         return None
-    if _every_blocking_finding_withdrawn(task, claim, head, text):
+    if before is None and _every_blocking_finding_withdrawn(task, claim, head, text):
         return None
     descriptions = []
     for line in text.splitlines():
