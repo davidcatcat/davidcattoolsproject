@@ -1,9 +1,10 @@
 """Hold new Developer dispatches while this machine's load is high.
 
-Owner rule (2026-12-07, PM-relayed): when the 1-minute load average (the
-leftmost load figure) reads 60 or more, no new dispatch starts; new dispatches
-start again only after it reads below 20. Between the two figures the state
-stays as it was. Only the Owner changes the two figures.
+Owner rule (2026-12-07, PM-relayed; hold figure changed to 50 by the Owner
+2026-12-08, #289 c7506521945, relay link in AGENTS.md): when the 1-minute load average (the leftmost load figure) reads 50 or more, no
+new dispatch starts; new dispatches start again only after it reads below 20.
+Between the two figures the state stays as it was. Only the Owner changes the
+two figures.
 
 Scope: the ``task delegate`` CLI entry only. Repairs, drives, advances, reviews
 and merges are not held. A held call is refused before any Task or D6 write, so
@@ -23,7 +24,7 @@ __all__ = (
     'decide', 'refusal', 'state_path',
 )
 
-HOLD_AT = 60.0
+HOLD_AT = 50.0
 RELEASE_BELOW = 20.0
 REFUSAL = 'DISPATCH_LOAD_HOLD'
 STATE_NAME = 'load-hold.state'
