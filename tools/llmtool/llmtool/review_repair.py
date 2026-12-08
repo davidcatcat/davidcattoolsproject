@@ -723,9 +723,9 @@ def _failed_event(task, *, executor_task, pr_number, github_get, body_holder=Non
     return packet, event
 
 
-def _has_later_security_pass(claims, *, executor_task, pr_number, failed_head,
-                             failed_version):
-    """True when a COMPLETED security PASS exists at a later head of the same PR."""
+def _has_later_security_pass(task, claims, *, executor_task, pr_number, failed_head,
+                             failed_version, store=None):
+    """True when a valid COMPLETED security PASS exists at a later head of the same PR."""
     for item in claims:
         if type(item) is not dict:
             continue
@@ -741,7 +741,15 @@ def _has_later_security_pass(claims, *, executor_task, pr_number, failed_head,
                 item.get('head_sha') != failed_head and
                 review_classify.eligible_to_pass(
                     review_classify.classify_stored_verdict(item))):
-            return True
+            try:
+                latest, _event_id = review_result._completed_claim_result(
+                    task, item, version=item_version, store=store)
+            except LLMToolError:
+                continue
+            outcome_word = review_classify.classify_verdict_word(
+                latest[2], review_classify.PLACE_EVENT_OUTCOME)
+            if review_classify.eligible_to_pass(outcome_word):
+                return True
     return False
 
 
@@ -796,8 +804,9 @@ def _failed_security_event(task, *, executor_task, pr_number, body_holder=None,
             failed_head = claim.get('head_sha')
             if (current_head is not None and version is None and
                     _has_later_security_pass(
-                        claims, executor_task=executor_task, pr_number=pr_number,
-                        failed_head=failed_head, failed_version=claim_version) and
+                        task, claims, executor_task=executor_task,
+                        pr_number=pr_number, failed_head=failed_head,
+                        failed_version=claim_version, store=store) and
                     failed_head != _d6_head()):
                 continue
             candidates.append((event.get('received_at', ''), event, claim_version, claim))
