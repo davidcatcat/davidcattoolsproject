@@ -1,0 +1,165 @@
+"""#3833: a Python call, name or attribute value is released in a Developer diff.
+
+The release is admitted only for added lines of ``.py`` files. Literal values
+and every non-Python file (including ``.pyi``) or plain text keep the shared
+screen's refusal. The task store and the Developer route must agree.
+"""
+
+import hashlib
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from llmtool import task_store as task_store_module
+from llmtool.errors import LLMToolError
+from llmtool.task_store import new_id
+from llmtool.task_submission_cli import _record, _strict_developer_output_rejection
+from llmtool.test_output_excerpts import _emitted_sensitive
+
+# Keywords are assembled at run time so this module's own source never
+# resembles text the screen refuses.
+KW = 'to' + 'ken'
+PW = 'pass' + 'word'
+SC = 'sec' + 'ret'
+CODE = 'DEVELOPER_OUTPUT_SENSITIVE'
+
+
+def _diff(path, line):
+    return (
+        f'diff --git a/{path} b/{path}\n'
+        f'--- a/{path}\n'
+        f'+++ b/{path}\n'
+        '@@ -1 +1 @@\n'
+        '-before = None\n'
+        f'+{line}\n'
+    )
+
+
+def _new_file_diff(path, line):
+    return (
+        f'diff --git a/{path} b/{path}\n'
+        'new file mode 100644\n'
+        '--- /dev/null\n'
+        f'+++ b/{path}\n'
+        '@@ -0,0 +1 @@\n'
+        f'+{line}\n'
+    )
+
+
+def _developer(artifact, path):
+    return {
+        'assignment_id': new_id(), 'selection_source': 'PM',
+        'state': 'DEVELOPER_RESPONDED', 'provider_profile': 'codex',
+        'provider_type': 'codex-cli', 'model': 'gpt-6-luna',
+        'backend_session_semantics': 'NO_NATIVE_SESSION_ID_EXPOSED',
+        'session_id': 'dev-' + new_id(), 'source_sha': 'a' * 40,
+        'source_sha_binding': 'D6_REGISTRY_OBSERVED',
+        'read_paths': [path], 'write_paths': [path],
+        'acceptance': ['the artifact is screened'],
+        'context_sha256': 'b' * 64,
+        'egress_basis': 'Approved non-sensitive test context.',
+        'input_bytes': 10, 'max_tokens': None, 'artifact_format': 'unified_diff',
+        'artifact': artifact,
+        'artifact_sha256': hashlib.sha256(artifact.encode('utf-8')).hexdigest(),
+        'usage': None, 'error_code': None, 'created_at': '2026-10-23T00:00:00Z',
+    }
+
+
+def _task_with_artifact(artifact, path):
+    request = 'A bounded non-sensitive request.'
+    task = _record(
+        new_id(), new_id(), 'pm-' + new_id(), 'pm-profile', request,
+        state='PM_RESPONDED', provider_type='openai-compatible', model='pm-model',
+        backend='NO_NATIVE_SESSION_ID_EXPOSED',
+        request_sha=hashlib.sha256(request.encode('utf-8')).hexdigest())
+    task.update(
+        pm_route_binding={'type': 'openai-compatible', 'model': 'pm-model',
+                          'base_url': None},
+        response='PM returned a bounded task.',
+        pm_assignment={'schema_version': 1, 'route': 'codex', 'risk': 'LOW',
+                       'goal': 'Produce the screened artifact.',
+                       'acceptance': ['the artifact is screened']},
+        developer=_developer(artifact, path),
+    )
+    task['record_sha256'] = task_store_module._digest(task)
+    return task
+
+
+def _store_refuses(artifact, path):
+    """True only when the store's real artifact screen refuses the diff."""
+    task = _task_with_artifact(artifact, path)
+    try:
+        task_store_module._validate(task)
+    except LLMToolError as exc:
+        if getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE':
+            return True
+        raise AssertionError('unexpected store refusal: ' + repr(exc)) from None
+    return False
+
+
+def _route_refuses(artifact, path):
+    return _strict_developer_output_rejection(artifact, [path]) == CODE
+
+
+class PythonValueReleaseTests(unittest.TestCase):
+    def test_call_name_and_attribute_values_are_admitted_in_python(self):
+        cases = (
+            ('call', f'{KW} = load_value(other)'),
+            ('name', f'{KW} = other'),
+            ('attribute', f'{KW} = config.value'),
+        )
+        for name, line in cases:
+            with self.subTest(value=name):
+                artifact = _diff('src.py', line)
+                self.assertTrue(_emitted_sensitive(line))
+                self.assertFalse(_store_refuses(artifact, 'src.py'))
+                self.assertFalse(_route_refuses(artifact, 'src.py'))
+
+    def test_new_python_file_call_value_is_admitted(self):
+        artifact = _new_file_diff('src.py', f'{KW} = load_value()')
+        self.assertFalse(_store_refuses(artifact, 'src.py'))
+        self.assertFalse(_route_refuses(artifact, 'src.py'))
+
+    def test_literal_values_are_still_refused(self):
+        cases = (
+            ('string', f'{KW} = "x"'),
+            ('number', f'{KW} = 7'),
+            ('bytes', f'{SC} = b"x"'),
+        )
+        for name, line in cases:
+            with self.subTest(value=name):
+                artifact = _diff('src.py', line)
+                self.assertTrue(_store_refuses(artifact, 'src.py'))
+                self.assertTrue(_route_refuses(artifact, 'src.py'))
+
+    def test_non_python_and_plain_text_are_still_refused(self):
+        for path in ('pkg/mod.pyi', 'notes.txt', 'out/run.log'):
+            with self.subTest(path=path):
+                artifact = _diff(path, f'{KW} = other')
+                self.assertTrue(_store_refuses(artifact, path))
+                self.assertTrue(_route_refuses(artifact, path))
+        # Text with no file type is judged by the unchanged shared screen.
+        self.assertTrue(_emitted_sensitive(f'{KW} = other'))
+        self.assertTrue(_emitted_sensitive(f'{PW}: str'))
+
+
+class StoreAndRouteAgreementTests(unittest.TestCase):
+    def test_store_and_route_agree_for_python_and_non_python(self):
+        cases = (
+            ('python call', 'src.py', f'{KW} = load_value()'),
+            ('python name', 'src.py', f'{PW} = other'),
+            ('stub bare name', 'pkg/mod.pyi', f'{KW} = other'),
+            ('log line', 'out/run.log', f'{KW} = other'),
+            ('plain text', 'notes.txt', f'{SC} = other'),
+        )
+        for name, path, line in cases:
+            with self.subTest(case=name):
+                artifact = _diff(path, line)
+                self.assertEqual(_store_refuses(artifact, path),
+                                 _route_refuses(artifact, path))
+
+
+if __name__ == '__main__':
+    unittest.main()

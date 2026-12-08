@@ -67,7 +67,7 @@ _STRING_ENDS = frozenset(getattr(tokenize, name) for name in ('FSTRING_END', 'TS
                          if hasattr(tokenize, name))
 
 
-def developer_diff_sensitive(value, added, patch_paths, sources=None):
+def developer_diff_sensitive(value, added, patch_paths, sources=None, screen=None):
     """Return True when the Developer diff must be refused as sensitive.
 
     ``added`` is the exact added-line text the shared screen sees, and
@@ -75,9 +75,10 @@ def developer_diff_sensitive(value, added, patch_paths, sources=None):
     callable returning one path's pre-image text. It is called only when a
     release needs proof and only for ``.py`` files the diff modifies. The
     result is the shared screen result unless every shared match is a proven
-    Python release.
+    Python release. ``screen`` is the shared added-text screen; callers that
+    keep their own screened name pass it so an injected screen is honoured.
     """
-    if not _emitted_sensitive(added):
+    if not (_emitted_sensitive if screen is None else screen)(added):
         return False
     try:
         return not _all_released(value, added, patch_paths, sources)
@@ -105,6 +106,7 @@ def _all_released(value, added, patch_paths, sources=None):
         if _sensitive_jwt(text) or _sensitive_url(text):
             return False
     proofs = {}
+    matched = False
     # Pre-image lines per path, read at most once and only when a proof needs them.
     origins = (paths, sources, {})
     for text, mapping in texts:
@@ -114,10 +116,13 @@ def _all_released(value, added, patch_paths, sources=None):
             match = _SENSITIVE.search(text, position)
             if match is None:
                 break
+            matched = True
             if not _released(layout, proofs, added, match, mapping, origins):
                 return False
             position = match.start() + 1
-    return True
+    # A positive screen with no shared pattern match came from an injected
+    # screen; with nothing to release, keep its refusal.
+    return matched
 
 
 def _layout(value, paths):
