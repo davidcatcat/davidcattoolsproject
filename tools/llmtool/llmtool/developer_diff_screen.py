@@ -31,10 +31,10 @@ lines come from the diff alone only when no unchanged line comes before the
 block's hunk (the file's first lines or a new file). Otherwise they come from
 the caller's pre-image source, and every context and removed line must match
 that source at its stated position. If a promised source is unavailable or
-does not match, the match stays refused. When no source is available at all,
-the lines above the first hunk cannot be checked: the diff's own new-side
-fragment must still parse as code, and string text that only looks like an
-assignment is not released on that path.
+does not match, the match stays refused. When no source is available and the
+block does not begin at the file's first line, the lines above the first hunk
+cannot be checked, so the match stays refused: a string opened there could
+cover the added line.
 
 Fail closed: a malformed diff, an unknown file type, a block that does not
 parse, a prefix that is unknown or does not tokenize, any parser error, or any
@@ -259,48 +259,25 @@ def _opens_nothing(head, origins):
     if result is None:
         return False
     prefix, incomplete = result
+    if incomplete:
+        # Without a pre-image the lines above the first hunk are unknown. A
+        # string opened there could cover the block, so no release is possible.
+        return False
     if not prefix:
-        return not incomplete or _incomplete_prefix_ok(prefix, '')
+        return True
     source = ''.join(line + '\n' for line in prefix)
     if '\r' in source or '\0' in source:
         return False
     stack = []
     state = _tokens_close(source, stack)
-    closers = ''
     if state is not False:
-        safe = state is True
-    elif not stack:
+        return state is True
+    if not stack:
         return False
-    else:
-        # The prefix may end inside open brackets. Close them and tokenize again.
-        # A string still open would absorb the closers and still be unterminated.
-        closers = ''.join(_OPENERS[opener] for opener in reversed(stack))
-        safe = _tokens_close(source + closers + '\n', []) is True
-    # When the pre-image is unavailable, the lines above the first hunk cannot
-    # be checked. The known fragment must still parse as code, so string text
-    # that happens to look like an assignment is not released on that path.
-    return safe and (not incomplete or _incomplete_prefix_ok(prefix, closers))
-
-
-def _incomplete_prefix_ok(prefix, closers):
-    """True when the known part of a prefix is code, not string text.
-
-    Only used when no pre-image is available. The common indentation is
-    removed so a fragment from inside a block parses on its own; open brackets
-    are closed first. Anything that does not parse keeps the shared refusal.
-    """
-    indents = [line[:len(line) - len(line.lstrip(' \t'))]
-               for line in prefix if line.strip(' \t')]
-    common = os.path.commonprefix(indents) if indents else ''
-    text = '\n'.join(line[len(common):] if line.strip(' \t') else ''
-                     for line in prefix)
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')
-            ast.parse(text + closers + '\n')
-    except Exception:
-        return False
-    return True
+    # The prefix may end inside open brackets. Close them and tokenize again.
+    # A string still open would absorb the closers and still be unterminated.
+    closers = ''.join(_OPENERS[opener] for opener in reversed(stack))
+    return _tokens_close(source + closers + '\n', []) is True
 
 
 def _tokens_close(source, stack):

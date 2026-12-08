@@ -341,8 +341,9 @@ class UnchangedLinesTests(unittest.TestCase):
 
     def test_unavailable_unchanged_lines_keep_the_refusal(self):
         source = _module_source()
-        # A literal value stays refused whatever the pre-image is; the call and
-        # name forms are released by the .py rule even when no source is read.
+        # A literal value stays refused whatever the pre-image is. Without a
+        # pre-image the earlier string state is unknown, so a later hunk keeps
+        # the refusal even for a call or name value.
         value = _insert_diff(source, 12, [f'    {KW} = "{VALUE}"'])
         self.assertEqual(_strict_developer_output_rejection(value, [PY]), CODE)
 

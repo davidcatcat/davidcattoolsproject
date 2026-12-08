@@ -149,16 +149,40 @@ class PythonValueReleaseTests(unittest.TestCase):
         self.assertFalse(_store_refuses(artifact, 'src.py'))
         self.assertFalse(_route_refuses(artifact, 'src.py'))
 
-    def test_later_python_assignment_after_omitted_lines_is_admitted(self):
+    def test_later_python_assignment_without_pre_image_is_refused(self):
         # F1: the hunk starts below line 1, so no pre-image supplies the lines
-        # above it. The store and the route must still reach the same decision.
+        # above it. An earlier string cannot be ruled out, so the store and the
+        # route both keep the refusal and therefore agree.
         line = f'{KW} = load_value(other)'
         artifact = _later_diff('src.py', line)
         self.assertTrue(_emitted_sensitive(line))
-        self.assertFalse(_store_refuses(artifact, 'src.py'))
-        self.assertFalse(_route_refuses(artifact, 'src.py'))
+        self.assertTrue(_store_refuses(artifact, 'src.py'))
+        self.assertTrue(_route_refuses(artifact, 'src.py'))
+        # A matching pre-image that proves the block is code admits the line.
         self.assertFalse(_strict_developer_output_rejection(
             artifact, ['src.py'], sources=lambda path: _SOURCE))
+
+    def test_string_opened_above_the_first_hunk_is_refused(self):
+        # F1: the string opens above the hunk, so the diff's parseable context
+        # lines are string text. Without a pre-image the earlier state is
+        # unknown and the store must refuse; a route given the pre-image
+        # refuses for the same reason.
+        artifact = _later_diff('src.py', f'{KW} = other')
+        self.assertNotIn('"""', artifact)
+        source = ('header = 1\n'
+                  'NOTE = """\n'
+                  'inside text\n'
+                  'more text\n'
+                  'def run():\n'
+                  '    first = load(other)\n'
+                  '    second = load(first)\n'
+                  '    return second\n'
+                  '"""\n'
+                  'after = 1\n')
+        self.assertTrue(_store_refuses(artifact, 'src.py'))
+        self.assertTrue(_route_refuses(artifact, 'src.py'))
+        self.assertEqual(_strict_developer_output_rejection(
+            artifact, ['src.py'], sources=lambda path: source), CODE)
 
     def test_literal_values_are_still_refused(self):
         cases = (
