@@ -19,8 +19,10 @@ directory the run uses::
 
 ``runs_on: mac`` alone is also accepted and means the Mac. Anything else, a
 file that cannot be read, or a malformed host entry refuses with
-REMOTE_ROUTE_SETTING_INVALID. There is never an automatic fallback to the Mac
-or to the host: the PM chooses by editing the setting.
+REMOTE_ROUTE_SETTING_INVALID. The file is opened without blocking and must be
+a regular file, so a FIFO or other special file refuses at once. There is
+never an automatic fallback to the Mac or to the host: the PM chooses by
+editing the setting.
 
 ``check_remote_cli`` is the doctor's one bounded, read-only call: it reports
 whether the CLI is present on the host, its version, and whether the CLI
@@ -132,11 +134,19 @@ sys.stdout.flush()
 
 
 class RemoteRouteSettingError(Exception):
-    """Fixed-code refusal of the Claude route setting; never carries setting text."""
+    """Fixed-code refusal of the Claude route setting; never carries setting text.
 
-    def __init__(self, code: str = REMOTE_ROUTE_SETTING_INVALID) -> None:
+    ``remote_selected`` is True only when the file was read and strictly parsed
+    into a mapping whose ``runs_on`` names the remote host, so the doctor can
+    tell a malformed remote selection from a malformed Mac or unidentified one.
+    It is a boolean, never setting text.
+    """
+
+    def __init__(self, code: str = REMOTE_ROUTE_SETTING_INVALID, *,
+                 remote_selected: bool = False) -> None:
         super().__init__(code)
         self.code = code
+        self.remote_selected = remote_selected is True
 
 
 @dataclass(frozen=True)
@@ -220,13 +230,32 @@ def _read_setting_file(path: Path) -> Any:
                 result[key] = self.construct_object(value_node, deep=deep)
             return result
 
+    # Open without blocking: a FIFO (directly or through a symlink) would
+    # otherwise wait for a writer before its type could be checked. The type is
+    # then checked on the opened descriptor, so a path swapped after any
+    # earlier look cannot slip past it.
+    flags = (os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOCTTY', 0) |
+             getattr(os, 'O_CLOEXEC', 0))
     try:
-        with path.open('rb') as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise RemoteRouteSettingError()
-            raw = stream.read(_SETTING_LIMIT + 1)
+        descriptor = os.open(path, flags)
     except OSError:
         raise RemoteRouteSettingError() from None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise RemoteRouteSettingError()
+        chunks = []
+        remaining = _SETTING_LIMIT + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b''.join(chunks)
+    except OSError:
+        raise RemoteRouteSettingError() from None
+    finally:
+        os.close(descriptor)
     if len(raw) > _SETTING_LIMIT:
         raise RemoteRouteSettingError()
     try:
@@ -243,14 +272,17 @@ def _validated(value: Any) -> RemoteClaudeSetting | None:
     runs_on = value.get('runs_on')
     if runs_on == RUNS_ON_MAC and set(value) == {'runs_on'}:
         return None
-    if runs_on != RUNS_ON_AWS_EC2 or set(value) != _REMOTE_KEYS:
-        raise RemoteRouteSettingError()
+    # Only a strictly parsed mapping naming the remote host counts as a remote
+    # selection; a malformed Mac or unknown value does not.
+    remote = type(runs_on) is str and runs_on == RUNS_ON_AWS_EC2
+    if not remote or set(value) != _REMOTE_KEYS:
+        raise RemoteRouteSettingError(remote_selected=remote)
     account = value['account']
     if type(account) is not str or _ACCOUNT_RE.fullmatch(account) is None:
-        raise RemoteRouteSettingError()
+        raise RemoteRouteSettingError(remote_selected=True)
     host = value['host']
     if not _host_entry_ok(host) or account not in host['config_dirs']:
-        raise RemoteRouteSettingError()
+        raise RemoteRouteSettingError(remote_selected=True)
     host_copy = json.loads(json.dumps(host))
     return RemoteClaudeSetting(runs_on=RUNS_ON_AWS_EC2, host_entry=host_copy, account=account)
 

@@ -20,6 +20,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -342,6 +343,82 @@ class SettingTests(unittest.TestCase):
         os.symlink(self.home / 'missing.yaml', self.path)
         with self.assertRaises(rrs.RemoteRouteSettingError):
             rrs.load_claude_route_setting(self.home)
+
+    def load_in_bounded_thread(self, fifo):
+        """Load the setting in a thread bounded to a few seconds; return the outcome.
+
+        If the load blocks on the FIFO, a writer is opened without blocking so
+        the stuck reader returns and nothing outlives the test.
+        """
+        outcome = {}
+
+        def target():
+            try:
+                outcome['value'] = rrs.load_claude_route_setting(self.home)
+            except BaseException as exc:  # recorded, checked by the caller
+                outcome['error'] = exc
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        thread.join(5)
+        blocked = thread.is_alive()
+        if blocked:
+            with contextlib.suppress(OSError):
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            thread.join(5)
+        return blocked, outcome
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'requires POSIX FIFO')
+    def test_fifo_setting_refuses_promptly_with_the_fixed_code(self):
+        os.mkfifo(self.path, 0o600)
+        blocked, outcome = self.load_in_bounded_thread(self.path)
+        self.assertFalse(blocked, 'loading a FIFO setting blocked')
+        self.assertIsInstance(outcome.get('error'), rrs.RemoteRouteSettingError)
+        self.assertEqual(outcome['error'].code, 'REMOTE_ROUTE_SETTING_INVALID')
+        self.assertFalse(outcome['error'].remote_selected)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'requires POSIX FIFO')
+    def test_symlink_to_fifo_setting_refuses_promptly_with_the_fixed_code(self):
+        fifo = self.home / 'pipe'
+        os.mkfifo(fifo, 0o600)
+        os.symlink(fifo, self.path)
+        blocked, outcome = self.load_in_bounded_thread(fifo)
+        self.assertFalse(blocked, 'loading a symlink-to-FIFO setting blocked')
+        self.assertIsInstance(outcome.get('error'), rrs.RemoteRouteSettingError)
+        self.assertEqual(outcome['error'].code, 'REMOTE_ROUTE_SETTING_INVALID')
+
+    def test_directory_setting_refuses(self):
+        self.path.mkdir()
+        with self.assertRaises(rrs.RemoteRouteSettingError) as caught:
+            rrs.load_claude_route_setting(self.home)
+        self.assertFalse(caught.exception.remote_selected)
+
+    def test_oversized_setting_refuses(self):
+        self.path.write_bytes(b'#' * (64 * 1024 + 1))
+        with self.assertRaises(rrs.RemoteRouteSettingError):
+            rrs.load_claude_route_setting(self.home)
+
+    def test_refusal_marks_remote_selection_only_from_a_parsed_remote_setting(self):
+        cases = (
+            ('runs_on: aws-ec2\n', True),
+            (json.dumps(_remote_setting(extra='x')), True),
+            (json.dumps(_remote_setting(account='acct-missing')), True),
+            (json.dumps(_remote_setting(host=_host_entry(user='root'))), True),
+            ('runs_on: mac\naccount: acct-alpha\n', False),
+            (json.dumps(_remote_setting(runs_on='ec2')), False),
+            ('runs_on: [unclosed\n', False),
+            ('- runs_on\n- aws-ec2\n', False),
+            ('', False),
+            ('runs_on: aws-ec2\nruns_on: aws-ec2\n', False),
+        )
+        for text, remote in cases:
+            with self.subTest(text=text):
+                llmtool_config._YAML_CACHE.clear()
+                self.path.write_text(text, encoding='utf-8')
+                with self.assertRaises(rrs.RemoteRouteSettingError) as caught:
+                    rrs.load_claude_route_setting(self.home)
+                self.assertIs(caught.exception.remote_selected, remote)
+                self.assertEqual(str(caught.exception), 'REMOTE_ROUTE_SETTING_INVALID')
 
     def test_more_host_entry_shapes_refuse(self):
         cases = (
@@ -1164,6 +1241,50 @@ class DoctorLineTests(unittest.TestCase):
         self.write_setting('runs_on: aws-ec2\n')
         line = doctor.remote_claude_line(transport=self.transport())
         self.assertEqual(line, 'claude_route=invalid code=REMOTE_ROUTE_SETTING_INVALID')
+        self.assertEqual(self.calls, [])
+
+    def test_malformed_remote_settings_show_the_invalid_line_and_make_no_call(self):
+        for value in (_remote_setting(extra='x'), _remote_setting(account='acct-missing'),
+                      _remote_setting(host=_host_entry(user='root'))):
+            with self.subTest(value=value):
+                self.write_setting(value)
+                line = doctor.remote_claude_line(transport=self.transport())
+                self.assertEqual(line, 'claude_route=invalid code=REMOTE_ROUTE_SETTING_INVALID')
+        self.assertEqual(self.calls, [])
+
+    def test_malformed_mac_setting_shows_no_line_and_makes_no_call(self):
+        for text in ('runs_on: mac\naccount: acct-alpha\n', 'runs_on: mac\nextra: x\n'):
+            with self.subTest(text=text):
+                self.write_setting(text)
+                self.assertIsNone(doctor.remote_claude_line(transport=self.transport()))
+                # Dispatch still refuses it; the doctor only hides the line.
+                with self.assertRaises(rrs.RemoteRouteSettingError):
+                    rrs.load_claude_route_setting()
+        self.assertEqual(self.calls, [])
+
+    def test_unidentified_selection_shows_no_line_and_makes_no_call(self):
+        for text in ('', 'runs_on: [unclosed\n', '- runs_on\n- aws-ec2\n',
+                     json.dumps(_remote_setting(runs_on='ec2')), 'a: &x 1\nb: *x\n'):
+            with self.subTest(text=text):
+                self.write_setting(text)
+                self.assertIsNone(doctor.remote_claude_line(transport=self.transport()))
+        self.assertEqual(self.calls, [])
+
+    def test_doctor_output_shows_the_invalid_line_only_for_a_malformed_remote_setting(self):
+        fake = self.transport()
+        live_setting = _live_module('remote_route_setting')
+        with mock.patch.dict(os.environ, {'LLMTOOL_HOME': str(self.state)}, clear=True), \
+                mock.patch.object(live_setting, 'ssh_transport', side_effect=fake):
+            self.write_setting('runs_on: mac\naccount: acct-alpha\n')
+            text, _degraded, _overall = doctor.doctor_output()
+            self.assertNotIn('claude_route=', text)
+            self.write_setting('runs_on: [unclosed\n')
+            text, _degraded, _overall = doctor.doctor_output()
+            self.assertNotIn('claude_route=', text)
+            self.write_setting(_remote_setting(extra='x'))
+            text, _degraded, _overall = doctor.doctor_output()
+            self.assertEqual(text.splitlines()[-1],
+                             'claude_route=invalid code=REMOTE_ROUTE_SETTING_INVALID')
         self.assertEqual(self.calls, [])
 
     def test_doctor_output_shows_the_line_only_with_the_remote_setting(self):

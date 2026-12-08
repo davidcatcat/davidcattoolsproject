@@ -83,8 +83,11 @@ _GH_AUTH_TIMEOUT_SECONDS = 10
 def remote_claude_line(*, transport=None):
     """#3718: the doctor line for the Claude route host, or None on the Mac.
 
-    Shown only when the explicit setting selects a remote host (or is
-    malformed, so the PM sees that dispatch will refuse). It reports whether
+    Shown only when the explicit setting selects a remote host. A malformed
+    setting shows the fixed invalid line only when the strictly parsed setting
+    names the remote host (so the PM sees that dispatch will refuse it, with
+    no host call); a malformed Mac setting, or one whose selection cannot be
+    identified, shows no line (dispatch still refuses it). It reports whether
     the CLI is present on the host, its version, and whether the CLI itself
     reports being signed in, from one bounded read-only call. A failure shows
     a fixed code and never host output.
@@ -92,10 +95,13 @@ def remote_claude_line(*, transport=None):
     from . import remote_route_setting
     try:
         setting = remote_route_setting.load_claude_route_setting()
-    except remote_route_setting.RemoteRouteSettingError:
-        return 'claude_route=invalid code=' + remote_route_setting.REMOTE_ROUTE_SETTING_INVALID
+    except remote_route_setting.RemoteRouteSettingError as exc:
+        if getattr(exc, 'remote_selected', False) is True:
+            return ('claude_route=invalid code=' +
+                    remote_route_setting.REMOTE_ROUTE_SETTING_INVALID)
+        return None
     except Exception:
-        return 'claude_route=invalid code=' + remote_route_setting.REMOTE_ROUTE_SETTING_INVALID
+        return None
     if setting is None:
         return None
     prefix = 'claude_route=' + remote_route_setting.RUNS_ON_AWS_EC2
