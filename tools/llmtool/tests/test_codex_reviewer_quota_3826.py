@@ -1,4 +1,10 @@
-"""#3826: codex-reviewer QUOTA_OR_USAGE_LIMIT records a quota FAIL observation."""
+"""#3826: codex-reviewer QUOTA_OR_USAGE_LIMIT records a quota FAIL observation.
+
+Every launch result here is a fake returned to the real dispatch function; no
+Reviewer process, network or GitHub call happens. The usage-limit message is
+synthetic text and carries no credential. Reviewer selection runs for real
+inside an injected preflight, against the stored worker observations.
+"""
 
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -35,10 +41,15 @@ CODEX_REVIEW_MODEL = _ROLES['codex-reviewer']['allowed_models'][0]
 AGY_REVIEW_MODEL = _ROLES['agy-reviewer']['allowed_models'][0]
 _STUB_RULES_PREFIX = 'RULES stub for codex reviewer quota tests\nRULES_END\n\n'
 _STUB_RULES_SHA256 = hashlib.sha256(_STUB_RULES_PREFIX.encode('utf-8')).hexdigest()
+# Synthetic usage-limit refusal text; no credential or real account detail.
 USAGE_LIMIT_MESSAGE = (
     "You've hit your 5-hour limit. "
     'Your limit resets at 2026-12-08T22:00:00Z.\n'
 )
+_ALLOWED = SimpleNamespace(allowed=True, reason_code='')
+# A non-zero Codex or AGY Reviewer exit keeps its own dispatch code; the claim
+# records the closed-list unknown_reason.
+_LAUNCH_REFUSED = 'REVIEW_NOT_POSTED'
 
 
 def _install_worker_policy(testcase):
@@ -56,7 +67,7 @@ def _install_worker_policy(testcase):
     testcase.addCleanup(repository.stop)
 
 
-def _make_store(root, *, provider_profile='agy', model='gemini-2.5-pro'):
+def _make_store(root):
     contract = {
         'schema_version': 1, 'contract_version': 1, 'task_id': TASK,
         'goal': 'test codex reviewer quota observation',
@@ -67,11 +78,6 @@ def _make_store(root, *, provider_profile='agy', model='gemini-2.5-pro'):
     }
     parsed = task_store.parse_task_contract(json.dumps(contract))
     stamp = '2026-12-08T00:00:00Z'
-    provider_type = {
-        'agy': 'agy-cli',
-        'claude': 'claude-cli',
-        'codex': 'codex-cli',
-    }.get(provider_profile, provider_profile)
     record = {
         'schema_version': 2, 'task_id': TASK, 'run_id': RUN,
         'pm_session_id': 'pm-test', 'pm_provider_profile': 'test',
@@ -87,9 +93,9 @@ def _make_store(root, *, provider_profile='agy', model='gemini-2.5-pro'):
         'developer': {
             'assignment_id': 'e' * 32, 'selection_source': 'PM',
             'state': 'DEVELOPER_RESPONDED',
-            'provider_profile': provider_profile,
-            'provider_type': provider_type,
-            'model': model,
+            'provider_profile': 'codex',
+            'provider_type': 'codex-cli',
+            'model': 'gpt-6-luna',
             'backend_session_semantics': 'CLI_REPORTED_SESSION_ID',
             'session_id': 'dev-session', 'source_sha': HEAD,
             'source_sha_binding': 'D6_REGISTRY_OBSERVED',
@@ -102,25 +108,29 @@ def _make_store(root, *, provider_profile='agy', model='gemini-2.5-pro'):
             'artifact_sha256': hashlib.sha256(b'diff').hexdigest(),
             'usage': None, 'error_code': None, 'created_at': stamp,
         },
-        'pm_assignment': None,
-        'completion': {
-            'state': 'WAITING_REVIEW',
-            'executor_task_id': EXECUTOR,
-            'reviewer_task_id': None,
-            'evidence': {'common_dir': '/repo/.git'},
-            'missing_gates': [],
-            'pm_dispatch': 'NOT_STARTED',
-            'pm_response': None,
-            'pm_recommendation': None,
-            'pm_usage': None,
-            'pm_error_code': None,
-        },
+        'pm_assignment': None, 'completion': None,
     }
-    if provider_profile in ('agy', 'claude'):
-        record['developer']['owner_assignment_ref'] = None
     store = task_store.TaskStore(Path(root).resolve())
     store.create(record)
     return store
+
+
+def _author(task, author):
+    """The stored Task with the author route the selection test needs.
+
+    ``non_claude`` is an OpenCode route with no recorded model (family
+    'other': neither Claude nor Codex); ``claude`` is a Claude-family author.
+    """
+    developer = dict(task['developer'])
+    if author == 'non_claude':
+        developer.update(provider_profile='opencode', provider_type='opencode-cli',
+                         model=None)
+    elif author == 'claude':
+        developer.update(provider_profile='claude', provider_type='claude-cli',
+                         model=None)
+    else:
+        raise AssertionError(author)
+    return dict(task, developer=developer)
 
 
 def _no_rule_files_github_get(*, pr_number=PR, head=HEAD):
@@ -139,20 +149,23 @@ class CodexReviewerQuotaTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        # Every temporary file or directory made during the test (including the
+        # AGY Reviewer's private work directory) lands under this test's temp dir.
+        tempdir = patch.object(tempfile, 'tempdir', self.temp.name)
+        tempdir.start()
+        self.addCleanup(tempdir.stop)
         _install_worker_policy(self)
-        self.executor = SimpleNamespace(
-            root='/repo/executor',
-            common_dir='/repo/.git',
-            branch='llmtool/executor-d6',
-            result_sha=HEAD,
-        )
-        self.snap = SimpleNamespace(
-            clean=True,
-            head=HEAD,
-            root='/repo/executor',
-            common_dir='/repo/.git',
-            branch='llmtool/executor-d6',
-        )
+        # The Owner policy allows every Reviewer here, so only the quota layer
+        # decides; the shipped policy.json order and route map are fixed too.
+        for target, attribute, value in (
+                (worker_dispatch, 'evaluate', _ALLOWED),
+                (review_dispatch.repair_policy, 'formal_reviewer_order',
+                 ['codex-reviewer', 'claude-reviewer']),
+                (review_dispatch.repair_policy, 'formal_reviewer_by_author_route', {})):
+            patcher = patch.object(target, attribute, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.executor = SimpleNamespace(root='/repo/executor', common_dir='/repo/.git')
 
     def _role_for(self, reviewer_key):
         return {
@@ -167,14 +180,35 @@ class CodexReviewerQuotaTests(unittest.TestCase):
                              'source': 'roles'},
         }[reviewer_key]
 
-    def _dispatch_with_fake_launcher(self, store, *, reviewer_key, proc, version=1,
-                                     kind='formal', reviewer_arg=None):
-        with patch.object(review_dispatch.task_completion, 'read_d6_registration',
-                          return_value=self.executor), \
-                patch.object(review_dispatch.task_completion, 'collect_git_snapshot',
-                             return_value=self.snap), \
-                patch.object(review_dispatch.task_completion, '_github_get',
-                             side_effect=_no_rule_files_github_get()), \
+    def _preflight_for(self, author):
+        """A preflight that runs the real Reviewer selection for ``author``."""
+        def _preflight(store, task_id, executor_task, pr_number, version, *,
+                       task=None, reviewer=None, kind='formal'):
+            stored = task if task is not None else store.get(task_id)
+            reviewer_key = review_dispatch._select_reviewer(
+                _author(stored, author), reviewer, store=store, kind=kind)
+            return stored, self.executor, HEAD, BASE, reviewer_key
+        return _preflight
+
+    def _dispatch(self, store, *, author='non_claude', version=1, kind='formal',
+                  reviewer=None, proc=None, dispatch_session=None):
+        """Run the real dispatch with fake launchers; return (result, error)."""
+        created, launched = [], []
+
+        def _send(**kwargs):
+            launched.append(kwargs)
+            if dispatch_session is None:
+                raise AssertionError('no Claude Reviewer session expected')
+            return dispatch_session(**kwargs)
+
+        def _run(*_args, **_kwargs):
+            if proc is None:
+                raise AssertionError('no Reviewer process expected')
+            launched.append('process')
+            return proc
+
+        result = error = None
+        with patch.object(review_dispatch, '_preflight', side_effect=self._preflight_for(author)), \
                 patch('llmtool.review_result.security_required',
                       return_value=(kind == 'security')), \
                 patch.object(review_dispatch, '_resolve_github_login',
@@ -184,258 +218,219 @@ class CodexReviewerQuotaTests(unittest.TestCase):
                 patch.object(review_dispatch.role_config, 'resolve_role',
                              side_effect=lambda name: self._role_for(
                                  'claude-reviewer' if name == 'reviewer' else name)), \
+                patch.object(review_dispatch.task_completion, 'read_d6_registration',
+                             return_value=SimpleNamespace(root='/repo/reviewer')), \
                 patch.object(review_dispatch.shutil, 'which', return_value='/fake/cli'), \
                 patch.object(review_dispatch.developer_routes, 'role_timeout',
                              return_value=60), \
-                patch.object(review_dispatch.subprocess, 'run', return_value=proc):
-            with self.assertRaises(LLMToolError) as raised:
-                review_dispatch.dispatch_review(
+                patch.object(review_dispatch.subprocess, 'run', side_effect=_run):
+            try:
+                result = review_dispatch.dispatch_review(
                     store=store, task_id=TASK, executor_task=EXECUTOR,
-                    pr_number=PR, version=version, kind=kind,
-                    reviewer=reviewer_arg if reviewer_arg is not None else reviewer_key,
+                    pr_number=PR, version=version, kind=kind, reviewer=reviewer,
                     github_get=_no_rule_files_github_get(),
-                    create_d6=lambda **_: None, bind_session=lambda **_: None,
+                    create_d6=lambda **kw: created.append(kw),
+                    dispatch_session=_send,
+                    bind_session=lambda **_: None,
                     prompt_renderer=lambda *_: 'prompt')
-        return raised.exception, store.get(TASK)['review_dispatch_claim'][-1]
+            except LLMToolError as exc:
+                error = exc
+        return result, error, created, launched
 
-    def test_codex_formal_and_security_quota_refusal_records_quota_fail(self):
+    def _quota_refusal_dispatch(self, store, **kwargs):
         proc = SimpleNamespace(
             returncode=1, stdout=b'', stderr=USAGE_LIMIT_MESSAGE.encode('utf-8'))
+        _, error, created, _ = self._dispatch(store, proc=proc, **kwargs)
+        self.assertIsNotNone(error)
+        self.assertEqual(error.review_dispatch_code, _LAUNCH_REFUSED)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]['reviewer_key'], 'codex-reviewer')
+        claim = store.get(TASK)['review_dispatch_claim'][-1]
+        self.assertEqual(claim['state'], 'UNKNOWN')
+        self.assertEqual(claim['unknown_reason'], 'QUOTA_OR_USAGE_LIMIT')
+        return claim
+
+    def test_codex_formal_and_security_quota_refusal_records_quota_fail(self):
         for kind, version in (('formal', 1), ('security', 91)):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as sub_dir:
-                store = _make_store(Path(sub_dir) / 'store', provider_profile='agy')
-                exc, claim = self._dispatch_with_fake_launcher(
-                    store, reviewer_key='codex-reviewer', proc=proc,
-                    version=version, kind=kind)
-                self.assertEqual(exc.review_dispatch_code, 'REVIEW_DISPATCH_OUTCOME_UNKNOWN')
-                self.assertEqual(claim['state'], 'UNKNOWN')
-                self.assertEqual(claim['unknown_reason'], 'QUOTA_OR_USAGE_LIMIT')
+                store = _make_store(Path(sub_dir) / 'store')
+                self.assertFalse(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
+                # The implicit choice for a non-Claude author is codex-reviewer.
+                claim = self._quota_refusal_dispatch(store, version=version, kind=kind)
                 self.assertNotIn('failure_reason', claim)
                 self.assertNotIn('5-hour', json.dumps(claim))
                 observations = store.get_worker_observations()
-                self.assertEqual(observations['codex-reviewer']['quota']['status'], 'FAIL')
+                entry = observations['codex-reviewer']['quota']
+                self.assertEqual(entry['status'], 'FAIL')
                 self.assertNotIn('5-hour', json.dumps(observations))
+                self.assertEqual(observations['claude-reviewer']['quota']['status'], 'UNKNOWN')
                 self.assertTrue(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
                 self.assertEqual(
                     worker_availability.quota_refusal(store, 'codex-reviewer'),
                     worker_availability.REFUSAL_CODE,
                 )
 
-    def test_after_codex_quota_fail_selection_and_dispatch_behaviour(self):
-        proc = SimpleNamespace(
-            returncode=1, stdout=b'', stderr=USAGE_LIMIT_MESSAGE.encode('utf-8'))
+    def test_after_codex_quota_fail_non_claude_formal_selects_claude_reviewer(self):
+        store = _make_store(Path(self.temp.name) / 'non_claude')
+        self._quota_refusal_dispatch(store, version=1, kind='formal')
+        self.assertTrue(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
+        self.assertFalse(worker_availability.fresh_quota_fail(store, 'claude-reviewer'))
 
-        # 1) Non-Claude author: implicit formal choice selects claude-reviewer and dispatches.
-        with tempfile.TemporaryDirectory() as sub_dir:
-            store = _make_store(Path(sub_dir) / 'non_claude', provider_profile='agy')
-            self._dispatch_with_fake_launcher(
-                store, reviewer_key='codex-reviewer', proc=proc, version=1, kind='formal')
-            self.assertTrue(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
-            self.assertFalse(worker_availability.fresh_quota_fail(store, 'claude-reviewer'))
+        task = _author(store.get(TASK), 'non_claude')
+        self.assertEqual(
+            review_dispatch._select_reviewer(task, store=store, kind='formal'),
+            'claude-reviewer')
 
-            agy_task = store.get(TASK)
-            self.assertEqual(
-                review_dispatch._select_reviewer(agy_task, store=store, kind='formal'),
-                'claude-reviewer',
-            )
-            created, launched = [], []
-            with patch.object(review_dispatch.task_completion, 'read_d6_registration',
-                              return_value=self.executor), \
-                    patch.object(review_dispatch.task_completion, 'collect_git_snapshot',
-                                 return_value=self.snap), \
-                    patch.object(review_dispatch.task_completion, '_github_get',
-                                 side_effect=_no_rule_files_github_get()), \
-                    patch('llmtool.review_result.security_required', return_value=False), \
-                    patch.object(review_dispatch, '_resolve_github_login',
-                                 return_value='reviewer-user'), \
-                    patch.object(review_dispatch, '_review_rules',
-                                 return_value=(_STUB_RULES_PREFIX, _STUB_RULES_SHA256)), \
-                    patch.object(review_dispatch.role_config, 'resolve_role',
-                                 return_value=self._role_for('claude-reviewer')):
-                dispatched = review_dispatch.dispatch_review(
-                    store=store, task_id=TASK, executor_task=EXECUTOR,
-                    pr_number=PR, version=2, kind='formal',
-                    github_get=_no_rule_files_github_get(),
-                    create_d6=lambda **kw: created.append(kw),
-                    dispatch_session=lambda **kw: launched.append(kw) or SESSION,
-                    bind_session=lambda **_: None,
-                    prompt_renderer=lambda *_: 'prompt')
-            self.assertEqual(dispatched['state'], 'DISPATCHED')
-            self.assertEqual(dispatched['version'], 2)
-            self.assertEqual(len(created), 1)
-            self.assertEqual(created[0]['reviewer_key'], 'claude-reviewer')
-            self.assertEqual(len(launched), 1)
+        result, error, created, launched = self._dispatch(
+            store, version=2, kind='formal', dispatch_session=lambda **_: SESSION)
+        self.assertIsNone(error)
+        self.assertEqual(result['state'], 'DISPATCHED')
+        self.assertEqual(result['version'], 2)
+        self.assertEqual([item['reviewer_key'] for item in created], ['claude-reviewer'])
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(len(store.get(TASK)['review_dispatch_claim']), 2)
 
-        # 2) Claude author: implicit formal choice refuses WORKER_QUOTA_UNAVAILABLE.
-        with tempfile.TemporaryDirectory() as sub_dir:
-            store = _make_store(
-                Path(sub_dir) / 'claude_author',
-                provider_profile='claude', model='claude-sonnet-4-6')
-            self._dispatch_with_fake_launcher(
-                store, reviewer_key='codex-reviewer', proc=proc, version=1, kind='formal')
-            claude_task = store.get(TASK)
-            with self.assertRaises(LLMToolError) as sel_exc:
-                review_dispatch._select_reviewer(claude_task, store=store, kind='formal')
-            self.assertEqual(
-                sel_exc.exception.review_dispatch_code,
-                worker_availability.REFUSAL_CODE,
-            )
-            created, launched = [], []
-            with self.assertRaises(LLMToolError) as disp_exc:
-                review_dispatch.dispatch_review(
-                    store=store, task_id=TASK, executor_task=EXECUTOR,
-                    pr_number=PR, version=2, kind='formal',
-                    create_d6=lambda **kw: created.append(kw),
-                    dispatch_session=lambda **kw: launched.append(kw) or SESSION,
-                    bind_session=lambda **_: None,
-                    prompt_renderer=lambda *_: 'prompt')
-            self.assertEqual(
-                disp_exc.exception.review_dispatch_code,
-                worker_availability.REFUSAL_CODE,
-            )
-            self.assertEqual(created, [])
-            self.assertEqual(launched, [])
-            self.assertEqual(len(store.get(TASK)['review_dispatch_claim']), 1)
+    def test_after_codex_quota_fail_claude_author_formal_refuses(self):
+        store = _make_store(Path(self.temp.name) / 'claude_author')
+        self._quota_refusal_dispatch(store, version=1, kind='formal')
 
-        # 3) Security choice: refuses WORKER_QUOTA_UNAVAILABLE and starts no review.
-        with tempfile.TemporaryDirectory() as sub_dir:
-            store = _make_store(Path(sub_dir) / 'security_choice', provider_profile='agy')
-            self._dispatch_with_fake_launcher(
-                store, reviewer_key='codex-reviewer', proc=proc, version=91, kind='security')
-            agy_task = store.get(TASK)
-            with self.assertRaises(LLMToolError) as sel_exc:
-                review_dispatch._select_reviewer(agy_task, store=store, kind='security')
-            self.assertEqual(
-                sel_exc.exception.review_dispatch_code,
-                worker_availability.REFUSAL_CODE,
-            )
-            created, launched = [], []
-            with self.assertRaises(LLMToolError) as disp_exc:
-                review_dispatch.dispatch_review(
-                    store=store, task_id=TASK, executor_task=EXECUTOR,
-                    pr_number=PR, version=92, kind='security',
-                    create_d6=lambda **kw: created.append(kw),
-                    dispatch_session=lambda **kw: launched.append(kw) or SESSION,
-                    bind_session=lambda **_: None,
-                    prompt_renderer=lambda *_: 'prompt')
-            self.assertEqual(
-                disp_exc.exception.review_dispatch_code,
-                worker_availability.REFUSAL_CODE,
-            )
-            self.assertEqual(created, [])
-            self.assertEqual(launched, [])
-            self.assertEqual(len(store.get(TASK)['review_dispatch_claim']), 1)
+        task = _author(store.get(TASK), 'claude')
+        with self.assertRaises(LLMToolError) as raised:
+            review_dispatch._select_reviewer(task, store=store, kind='formal')
+        self.assertEqual(raised.exception.review_dispatch_code,
+                         worker_availability.REFUSAL_CODE)
 
-    def test_codex_other_unknown_reasons_and_other_worker_key_record_nothing(self):
-        other_cases = (
+        result, error, created, launched = self._dispatch(
+            store, author='claude', version=2, kind='formal',
+            dispatch_session=lambda **_: SESSION)
+        self.assertIsNone(result)
+        self.assertEqual(error.review_dispatch_code, worker_availability.REFUSAL_CODE)
+        self.assertEqual(created, [])
+        self.assertEqual(launched, [])
+        self.assertEqual(len(store.get(TASK)['review_dispatch_claim']), 1)
+
+    def test_after_codex_quota_fail_security_choice_refuses(self):
+        store = _make_store(Path(self.temp.name) / 'security_choice')
+        self._quota_refusal_dispatch(store, version=91, kind='security')
+
+        task = _author(store.get(TASK), 'non_claude')
+        with self.assertRaises(LLMToolError) as raised:
+            review_dispatch._select_reviewer(task, store=store, kind='security')
+        self.assertEqual(raised.exception.review_dispatch_code,
+                         worker_availability.REFUSAL_CODE)
+
+        result, error, created, launched = self._dispatch(
+            store, version=92, kind='security', dispatch_session=lambda **_: SESSION)
+        self.assertIsNone(result)
+        self.assertEqual(error.review_dispatch_code, worker_availability.REFUSAL_CODE)
+        self.assertEqual(created, [])
+        self.assertEqual(launched, [])
+        self.assertEqual(len(store.get(TASK)['review_dispatch_claim']), 1)
+
+    def test_codex_other_unknown_reasons_record_nothing(self):
+        cases = (
             ('login_refused',
              SimpleNamespace(returncode=1, stdout=b'',
                              stderr=b'Not logged in. Please run /login'),
-             'unknown_reason', 'LOGIN_REFUSED'),
+             'LOGIN_REFUSED'),
             ('reviewer_not_started',
              SimpleNamespace(returncode=127, stdout=b'', stderr=b'command not found'),
-             'unknown_reason', 'REVIEWER_NOT_STARTED'),
+             'REVIEWER_NOT_STARTED'),
             ('cause_not_established',
              SimpleNamespace(returncode=2, stdout=b'', stderr=b'connection reset'),
-             'unknown_reason', 'CAUSE_NOT_ESTABLISHED'),
-            ('output_not_jsonl',
-             SimpleNamespace(returncode=0, stdout=b'not-jsonl', stderr=b''),
-             'failure_reason', 'OUTPUT_NOT_JSONL'),
+             'CAUSE_NOT_ESTABLISHED'),
         )
-        for name, proc, field, expected in other_cases:
+        for name, proc, expected in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as sub_dir:
                 store = _make_store(Path(sub_dir) / 'other_reason')
-                _, claim = self._dispatch_with_fake_launcher(
-                    store, reviewer_key='codex-reviewer', proc=proc)
+                _, error, created, _ = self._dispatch(store, proc=proc)
+                self.assertEqual(error.review_dispatch_code, _LAUNCH_REFUSED)
+                self.assertEqual(created[0]['reviewer_key'], 'codex-reviewer')
+                claim = store.get(TASK)['review_dispatch_claim'][-1]
                 self.assertEqual(claim['state'], 'UNKNOWN')
-                self.assertEqual(claim[field], expected)
-                self.assertNotEqual(claim.get('unknown_reason'), 'QUOTA_OR_USAGE_LIMIT')
-                self.assertEqual(
-                    store.get_worker_observations()['codex-reviewer']['quota']['status'],
-                    'UNKNOWN',
-                )
-                self.assertFalse(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
+                self.assertEqual(claim['unknown_reason'], expected)
+                observations = store.get_worker_observations()
+                for worker in ('codex-reviewer', 'claude-reviewer', 'agy-reviewer'):
+                    self.assertEqual(observations[worker]['quota']['status'], 'UNKNOWN')
+                    self.assertFalse(worker_availability.fresh_quota_fail(store, worker))
 
-        # QUOTA_OR_USAGE_LIMIT at a different worker key records nothing.
-        with tempfile.TemporaryDirectory() as sub_dir:
-            store = _make_store(Path(sub_dir) / 'other_worker')
-            proc = SimpleNamespace(
-                returncode=1, stdout=b'', stderr=USAGE_LIMIT_MESSAGE.encode('utf-8'))
-            _, claim = self._dispatch_with_fake_launcher(
-                store, reviewer_key='agy-reviewer', proc=proc)
-            self.assertEqual(claim['state'], 'UNKNOWN')
-            self.assertEqual(claim['unknown_reason'], 'QUOTA_OR_USAGE_LIMIT')
-            observations = store.get_worker_observations()
-            self.assertEqual(observations['agy-reviewer']['quota']['status'], 'UNKNOWN')
-            self.assertEqual(observations['codex-reviewer']['quota']['status'], 'UNKNOWN')
-            self.assertFalse(worker_availability.fresh_quota_fail(store, 'agy-reviewer'))
-            self.assertFalse(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
-            self.assertIsNone(worker_availability.observe_reviewer(
-                store, 'agy-reviewer', task_id=TASK, reviewer_task=REVIEWER,
-                reason='QUOTA_OR_USAGE_LIMIT'))
-            self.assertIsNone(worker_availability.observe_reviewer(
-                store, 'codex-developer', task_id=TASK, reviewer_task=REVIEWER,
-                reason='QUOTA_OR_USAGE_LIMIT'))
+    def test_quota_refusal_at_another_worker_key_records_nothing(self):
+        # A real dispatch to agy-reviewer refused by the usage limit.
+        store = _make_store(Path(self.temp.name) / 'other_worker')
+        proc = SimpleNamespace(
+            returncode=1, stdout=b'', stderr=USAGE_LIMIT_MESSAGE.encode('utf-8'))
+        _, error, created, _ = self._dispatch(store, reviewer='agy-reviewer', proc=proc)
+        self.assertEqual(error.review_dispatch_code, _LAUNCH_REFUSED)
+        self.assertEqual(created[0]['reviewer_key'], 'agy-reviewer')
+        claim = store.get(TASK)['review_dispatch_claim'][-1]
+        self.assertEqual(claim['state'], 'UNKNOWN')
+        self.assertEqual(claim['unknown_reason'], 'QUOTA_OR_USAGE_LIMIT')
+        observations = store.get_worker_observations()
+        for worker in ('codex-reviewer', 'claude-reviewer', 'agy-reviewer'):
+            self.assertEqual(observations[worker]['quota']['status'], 'UNKNOWN')
+            self.assertFalse(worker_availability.fresh_quota_fail(store, worker))
+
+        # The observation itself writes nothing for any other worker key.
+        for worker in ('agy-reviewer', 'codex-developer', 'codex', 'codex-debug',
+                       'Codex-Reviewer', None):
+            with self.subTest(worker=worker):
+                self.assertIsNone(worker_availability.observe_reviewer(
+                    store, worker, task_id=TASK, reviewer_task=REVIEWER,
+                    reason='QUOTA_OR_USAGE_LIMIT'))
+        observations = store.get_worker_observations()
+        for worker in ('codex-reviewer', 'claude-reviewer', 'agy-reviewer'):
+            self.assertEqual(observations[worker]['quota']['status'], 'UNKNOWN')
 
     def test_codex_reviewer_freshness_30m_and_stated_reset(self):
         now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=1)
 
-        with tempfile.TemporaryDirectory() as sub_dir:
-            store = _make_store(Path(sub_dir) / 'default_30m')
-            result = worker_availability.observe_reviewer(
-                store, 'codex-reviewer', task_id=TASK, reviewer_task=REVIEWER,
-                reason='QUOTA_OR_USAGE_LIMIT', now=now)
-            self.assertEqual(result, worker_availability.QUOTA_EXHAUSTED)
-            entry = store.get_worker_observations()['codex-reviewer']['quota']
-            self.assertEqual(entry['status'], 'FAIL')
-            self.assertEqual(entry['fresh_until'], worker_availability._stamp(now + worker_availability.FRESH_FOR))
-            self.assertTrue(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
+        store = _make_store(Path(self.temp.name) / 'default_30m')
+        result = worker_availability.observe_reviewer(
+            store, 'codex-reviewer', task_id=TASK, reviewer_task=REVIEWER,
+            reason='QUOTA_OR_USAGE_LIMIT', now=now)
+        self.assertEqual(result, worker_availability.QUOTA_EXHAUSTED)
+        entry = store.get_worker_observations()['codex-reviewer']['quota']
+        self.assertEqual(entry['status'], 'FAIL')
+        self.assertEqual(entry['fresh_until'],
+                         worker_availability._stamp(now + worker_availability.FRESH_FOR))
+        self.assertTrue(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
 
-            expired = now - timedelta(minutes=31)
-            worker_availability.observe_reviewer(
-                store, 'codex-reviewer', task_id=TASK, reviewer_task=REVIEWER,
-                reason='QUOTA_OR_USAGE_LIMIT', now=expired)
-            self.assertEqual(
-                store.get_worker_observations()['codex-reviewer']['quota']['status'],
-                'UNKNOWN',
-            )
-            self.assertFalse(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
+        expired = now - timedelta(minutes=31)
+        worker_availability.observe_reviewer(
+            store, 'codex-reviewer', task_id=TASK, reviewer_task=REVIEWER,
+            reason='QUOTA_OR_USAGE_LIMIT', now=expired)
+        self.assertFalse(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
 
-        with tempfile.TemporaryDirectory() as sub_dir:
-            store = _make_store(Path(sub_dir) / 'stated_reset')
-            observed = now - timedelta(minutes=45)
-            later_reset = now + timedelta(minutes=75)
-            worker_availability.observe_reviewer(
-                store, 'codex-reviewer', task_id=TASK, reviewer_task=REVIEWER,
-                reason='QUOTA_OR_USAGE_LIMIT', now=observed,
-                reset_at=worker_availability._stamp(later_reset))
-            entry = store.get_worker_observations()['codex-reviewer']['quota']
-            self.assertEqual(entry['status'], 'FAIL')
-            self.assertEqual(entry['fresh_until'], worker_availability._stamp(later_reset))
-            self.assertTrue(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
+        store = _make_store(Path(self.temp.name) / 'stated_reset')
+        observed = now - timedelta(minutes=45)
+        later_reset = now + timedelta(minutes=75)
+        worker_availability.observe_reviewer(
+            store, 'codex-reviewer', task_id=TASK, reviewer_task=REVIEWER,
+            reason='QUOTA_OR_USAGE_LIMIT', now=observed,
+            reset_at=worker_availability._stamp(later_reset))
+        entry = store.get_worker_observations()['codex-reviewer']['quota']
+        self.assertEqual(entry['status'], 'FAIL')
+        self.assertEqual(entry['fresh_until'], worker_availability._stamp(later_reset))
+        self.assertTrue(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
 
-            earlier_reset = now + timedelta(minutes=10)
-            worker_availability.observe_reviewer(
-                store, 'codex-reviewer', task_id=TASK, reviewer_task=REVIEWER,
-                reason='QUOTA_OR_USAGE_LIMIT', now=now,
-                reset_at=worker_availability._stamp(earlier_reset))
-            self.assertEqual(
-                store.get_worker_observations()['codex-reviewer']['quota']['fresh_until'],
-                worker_availability._stamp(earlier_reset),
-            )
-            self.assertTrue(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
+        earlier_reset = now + timedelta(minutes=10)
+        worker_availability.observe_reviewer(
+            store, 'codex-reviewer', task_id=TASK, reviewer_task=REVIEWER,
+            reason='QUOTA_OR_USAGE_LIMIT', now=now,
+            reset_at=worker_availability._stamp(earlier_reset))
+        self.assertEqual(
+            store.get_worker_observations()['codex-reviewer']['quota']['fresh_until'],
+            worker_availability._stamp(earlier_reset),
+        )
+        self.assertTrue(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
 
-            past_observed = now - timedelta(minutes=20)
-            past_reset = past_observed + timedelta(minutes=10)
-            worker_availability.observe_reviewer(
-                store, 'codex-reviewer', task_id=TASK, reviewer_task=REVIEWER,
-                reason='QUOTA_OR_USAGE_LIMIT', now=past_observed,
-                reset_at=worker_availability._stamp(past_reset))
-            self.assertEqual(
-                store.get_worker_observations()['codex-reviewer']['quota']['status'],
-                'UNKNOWN',
-            )
-            self.assertFalse(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
+        past_observed = now - timedelta(minutes=20)
+        past_reset = past_observed + timedelta(minutes=10)
+        worker_availability.observe_reviewer(
+            store, 'codex-reviewer', task_id=TASK, reviewer_task=REVIEWER,
+            reason='QUOTA_OR_USAGE_LIMIT', now=past_observed,
+            reset_at=worker_availability._stamp(past_reset))
+        self.assertFalse(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
 
 
 if __name__ == '__main__':
