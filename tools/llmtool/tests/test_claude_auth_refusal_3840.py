@@ -10,9 +10,11 @@ recorded and gated as before. No provider reply text is kept. A structured
 PASS or quota FAIL never replaces a live auth hold (v91 F2), also when the
 auth refusal is recorded between its check and its write (v93 F1). The hold
 keeps the gate closed after its stored observation ages out (v93 F2). The
-refusal also records the hold as a marker in the worker's authentication
-layer, which no ordinary observation writes, so a first ordinary observation
-that raced the refusal into an empty store cannot release it either (v91 F1).
+refusal first records the hold as a marker in the worker's authentication
+layer, which no ordinary observation writes, and only then in the quota layer,
+so a first ordinary observation that raced the refusal into an empty store
+cannot release it either (v91 F1), not even between the refusal's two writes:
+no gate read after the marker's commit is ever open (v92 F1).
 
 The record cases drive the real path of test_claude_failure_evidence: a fake
 CLI process output through the real run_route, ClaudeRoute and
@@ -423,12 +425,12 @@ class AuthHoldGateTests(unittest.TestCase):
             self.assertEqual(wa.observe(store, {'task_id': TASK, 'developer': passed},
                                         now=self.now), wa.AVAILABLE)
             store.record_worker_observation.assert_not_called()
-            # The auth refusal itself is still written, then its marker.
+            # The auth refusal itself is still written: its marker first (v92 F1).
             record = {'task_id': TASK, 'developer': _developer(AUTH)}
             self.assertEqual(wa.observe(store, record, now=self.now), wa.QUOTA_EXHAUSTED)
         calls = store.record_worker_observation.call_args_list
         self.assertEqual([call.kwargs['layer'] for call in calls],
-                         [wa.QUOTA_LAYER, waq.AUTH_HOLD_LAYER])
+                         [waq.AUTH_HOLD_LAYER, wa.QUOTA_LAYER])
         for call in calls:
             self.assertEqual(call.kwargs['evidence_sha256'], waq.auth_hold_digest(WORKER))
 
@@ -459,25 +461,51 @@ class AuthHoldGateTests(unittest.TestCase):
         passed['execution']['provider_evidence'] = {'basis': 'CLI_USAGE', 'accepted': True}
         return passed
 
-    def race_ordinary_pass(self, prior_observed, *, quota_fail=False):
+    def race_ordinary_pass(self, prior_observed, *, quota_fail=False, pause_auth=False):
         """v93 F1: an auth refusal is recorded between the check and the write.
 
         A prior ordinary quota FAIL is stored at ``prior_observed``; with None
         the store has no quota observation at all (v91 F1). The first read of
         the ordinary observation returns that view, but before the observation
         writes, the auth refusal is recorded through the real observe path.
+
+        With ``pause_auth`` the auth refusal stops after its first committed
+        store write and before its second (v92 F1); the ordinary observation
+        then runs to its end from its earlier snapshot, and only then does the
+        auth refusal's second write go in. After every committed store write,
+        a view that holds an auth hold in either layer must refuse dispatch at
+        both gates; ``self.held_gates`` keeps what they returned.
         Returns the result, the statuses read and the quota entry.
         """
         if prior_observed is not None:
             self.observe('CLAUDE_QUOTA_EXHAUSTED', prior_observed)
         real_read = self.store.get_worker_observations
-        reads = []
-        injecting = []
+        real_write = self.store.record_worker_observation
+        reads, injecting, checking, auth_writes, paused = [], [], [], [], []
+        self.held_gates = []
+
+        def gates_after_commit():
+            checking.append(True)
+            try:
+                if waq.view_auth_held(real_read(), WORKER, wa.QUOTA_LAYER):
+                    self.held_gates.append(self.refusals())
+            finally:
+                checking.clear()
+
+        def write(**fields):
+            if injecting and fields['layer'] in (wa.QUOTA_LAYER, waq.AUTH_HOLD_LAYER):
+                auth_writes.append(fields['layer'])
+                if pause_auth and len(auth_writes) == 2:
+                    paused.append(fields)  # the auth refusal pauses here
+                    return None
+            result = real_write(**fields)
+            gates_after_commit()
+            return result
 
         def read():
             view = real_read()
-            if injecting:
-                return view  # a read made by the injected auth record itself
+            if injecting or checking:
+                return view  # a read of the injected auth record or a gate check
             reads.append(view[WORKER][wa.QUOTA_LAYER]['status'])
             if len(reads) == 1:
                 injecting.append(True)
@@ -489,8 +517,22 @@ class AuthHoldGateTests(unittest.TestCase):
 
         record = {'task_id': '5' * 32, 'state': 'PM_RESPONDED',
                   'developer': self.ordinary_developer(quota_fail)}
-        with mock.patch.object(self.store, 'get_worker_observations', side_effect=read):
+        with mock.patch.object(self.store, 'get_worker_observations', side_effect=read), \
+                mock.patch.object(self.store, 'record_worker_observation',
+                                  side_effect=write):
             result = wa.observe(self.store, record, now=self.now + timedelta(seconds=1))
+            # The auth refusal commits its marker before its quota copy.
+            self.assertEqual(auth_writes, [waq.AUTH_HOLD_LAYER, wa.QUOTA_LAYER])
+            if pause_auth:
+                self.assertEqual(len(paused), 1)
+                checking.append(True)
+                try:
+                    self.paused_state = (waq.live_auth_hold(self.store, WORKER),
+                                         wa.fresh_quota_fail(self.store, WORKER),
+                                         self.refusals(), self.quota())
+                finally:
+                    checking.clear()
+                write(**paused.pop())  # the auth refusal resumes
         return result, reads, self.quota()
 
     def assert_auth_hold(self, entry, observed):
@@ -498,6 +540,11 @@ class AuthHoldGateTests(unittest.TestCase):
         self.assertEqual(entry['observed_at'], wa._stamp(observed))
         self.assertEqual(entry['fresh_until'], wa._stamp(observed + wa.MAX_RESET_WINDOW))
         self.assertEqual(self.refusals(), (wa.REFUSAL_CODE, wa.REFUSAL_CODE))
+
+    def assert_gates_held_after_every_commit(self):
+        # From the auth refusal's first commit on, no gate read was ever open.
+        self.assertTrue(self.held_gates)
+        self.assertEqual(set(self.held_gates), {(wa.REFUSAL_CODE, wa.REFUSAL_CODE)})
 
     def test_an_auth_refusal_between_the_check_and_the_write_is_kept(self):
         # The prior entry is fresh: the guarded write expects its FAIL.
@@ -507,6 +554,7 @@ class AuthHoldGateTests(unittest.TestCase):
         self.assertEqual(reads, ['FAIL', 'FAIL'])
         self.assertEqual(held['status'], 'FAIL')
         self.assert_auth_hold(held, self.now)
+        self.assert_gates_held_after_every_commit()
 
     def test_an_auth_refusal_raced_over_an_aged_out_entry_is_kept(self):
         # The prior entry has aged out (the view reads UNKNOWN): every stored
@@ -515,11 +563,12 @@ class AuthHoldGateTests(unittest.TestCase):
         self.assertEqual(result, wa.AVAILABLE)
         self.assertEqual(reads, ['UNKNOWN', 'FAIL'])
         self.assert_auth_hold(held, self.now)
+        self.assert_gates_held_after_every_commit()
 
     def test_an_auth_refusal_raced_into_an_empty_store_is_kept(self):
-        # v91 F1: no quota observation exists, so the ordinary write cannot be
-        # guarded. The marker holds, and the raced quota copy is put back
-        # by a write guarded by the ordinary observation just written.
+        # v91 F1: no quota observation exists, so the store cannot guard the
+        # ordinary write. The marker, committed first, holds, and the raced
+        # quota copy is put back by a write guarded by the ordinary write.
         for quota_fail, status, result in ((False, 'PASS', wa.AVAILABLE),
                                            (True, 'FAIL', wa.QUOTA_EXHAUSTED)):
             with self.subTest(quota_fail=quota_fail):
@@ -532,6 +581,42 @@ class AuthHoldGateTests(unittest.TestCase):
                 self.assert_auth_hold(held, self.now)
                 self.assert_auth_hold(self.marker(), self.now)
                 self.assertTrue(waq.live_auth_hold(self.store, WORKER))
+                self.assert_gates_held_after_every_commit()
+
+    def test_an_ordinary_write_between_the_two_auth_writes_never_opens_the_gate(self):
+        # v92 F1: the ordinary observation read an empty store; the auth
+        # refusal then commits its first write and pauses before its second;
+        # the ordinary observation runs to its end from its empty snapshot.
+        for quota_fail, status, result in ((False, 'PASS', wa.AVAILABLE),
+                                           (True, 'FAIL', wa.QUOTA_EXHAUSTED)):
+            for copy_back in (True, False):
+                with self.subTest(quota_fail=quota_fail, copy_back=copy_back):
+                    self.new_store()
+                    with mock.patch.object(
+                            waq, 'raced_hold_copy',
+                            wraps=waq.raced_hold_copy if copy_back else
+                            (lambda *_args: None)):
+                        outcome, reads, held = self.race_ordinary_pass(
+                            None, quota_fail=quota_fail, pause_auth=True)
+                    self.assertEqual(outcome, result)
+                    self.assertEqual(reads, ['UNKNOWN', status])
+                    # Before the auth refusal resumed: held at both gates.
+                    live, fresh, refusals, paused_quota = self.paused_state
+                    self.assertTrue(live)
+                    self.assertTrue(fresh)
+                    self.assertEqual(refusals, (wa.REFUSAL_CODE, wa.REFUSAL_CODE))
+                    if copy_back:
+                        # The ordinary write's quota entry was turned into the hold.
+                        self.assertEqual(paused_quota['status'], 'FAIL')
+                        self.assertEqual(paused_quota['evidence_sha256'],
+                                         waq.auth_hold_digest(WORKER))
+                        self.assertEqual(paused_quota['observed_at'], wa._stamp(self.now))
+                    else:
+                        self.assertEqual(paused_quota['status'], status)
+                    self.assert_gates_held_after_every_commit()
+                    # After it resumed: both layers hold until a recovery.
+                    self.assert_auth_hold(held, self.now)
+                    self.assert_auth_hold(self.marker(), self.now)
 
     def test_the_marker_alone_holds_when_the_quota_copy_is_lost(self):
         # v91 F1: even if the copy back never happens, the raced ordinary

@@ -144,12 +144,12 @@ def is_auth_hold(entry, worker):
 
 # #3840: the Developer error codes whose quota-layer FAIL is an auth hold.
 AUTH_HOLD_CODES = frozenset((AUTH_REFUSAL_CODE,))
-# #3840 v91 F1: an auth refusal records its hold in the quota layer and then
-# again in this layer of the same worker, which no ordinary observation writes.
-# The store guards a write only over an existing entry (expected=), so a first
-# ordinary quota observation that raced the refusal can still replace the
-# quota-layer copy; this marker keeps the hold, and only a recorded recovery
-# clears it.
+# #3840 v91 F1, v92 F1: an auth refusal records its hold first in this layer of
+# the same worker, which no ordinary observation writes, and then in the quota
+# layer. The store guards a write only over an existing entry (expected=), so a
+# first ordinary quota observation that raced the refusal can still replace the
+# quota-layer copy; this marker, committed before that copy existed, keeps
+# every gate read held, and only a recorded recovery clears it.
 AUTH_HOLD_LAYER = 'authentication'
 _GUARD_FIELDS = ('status', 'observed_at', 'fresh_until', 'source', 'evidence_sha256')
 

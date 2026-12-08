@@ -62,9 +62,12 @@ def _guarded_write(store, entry, observation):
 
 
 def _write_unless_auth_hold(store, worker, observation):
-    """#3840 v93 F1: the hold check and the write are one guarded write. The
-    store cannot guard an absent entry; there the auth-layer marker keeps the
-    hold and a raced quota copy is put back (v91 F1). Whether it wrote."""
+    """#3840 v93 F1: the hold check and the write are one guarded write
+    (expected=) over an existing quota entry. The store's expected= cannot
+    guard an absent entry. There the hold check reads the marker too: an auth
+    refusal commits its marker before its quota copy (v92 F1), so a hold this
+    read missed is still held by that marker at every later gate read, and a
+    quota copy this write replaced is put back (v91 F1). Whether it wrote."""
     reader = getattr(store, 'get_worker_observations', None)
     if not callable(reader):
         store.record_worker_observation(**observation)
@@ -169,12 +172,17 @@ def observe(store, record, *, now=None, reset_at=None):
             worker_key=worker, layer=_m.QUOTA_LAYER, status=status,
             observed_at=_m._stamp(observed), fresh_until=_m._stamp(fresh_until),
             source='LOCAL_OBSERVATION', evidence_sha256=digest)
-        if auth_hold or worker not in AUTH_HOLD_WORKERS:
-            store.record_worker_observation(**observation)
-        if auth_hold:  # v91 F1: then the marker no ordinary write touches
+        if auth_hold:
+            # v92 F1: the marker first. That one store write records the hold
+            # in a layer no ordinary observation writes, so from its commit on
+            # every gate read is held, whatever an ordinary write that raced it
+            # does to the quota layer. The quota-layer copy follows.
             store.record_worker_observation(**dict(observation, layer=AUTH_HOLD_LAYER))
+            store.record_worker_observation(**observation)
         elif worker in AUTH_HOLD_WORKERS:
             _write_unless_auth_hold(store, worker, observation)
+        else:
+            store.record_worker_observation(**observation)
     route_result = _m._observe_route(store, record, worker, observed)
     return result if result is not None else route_result
 
