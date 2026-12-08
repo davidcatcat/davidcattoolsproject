@@ -261,5 +261,37 @@ class AdvanceDispatchesSecurityTests(unittest.TestCase):
                     self.real.get(TASK).get('review_dispatch_claim', []), [])
 
 
+class PlanAnswerReadsNoReviewKindTests(unittest.TestCase):
+    # A8: the #2680 guard. plan_advance.answer names the security review from
+    # security_review_version and the module constant; it reads no claim kind,
+    # version or verdict directly, so it is not a new reader.
+
+    def test_plan_answer_is_not_a_direct_review_reader(self):
+        try:
+            from tests.test_review_classify_guard_2680 import scan_source
+        except ImportError:
+            from test_review_classify_guard_2680 import scan_source
+        source = Path(task_advance.__file__).read_text(encoding='utf-8')
+        found = scan_source(source, task_advance.__file__)
+        self.assertNotIn('plan_advance.answer', found)
+        self.assertNotIn('plan_advance', found)
+
+    def test_plan_answer_keeps_a_result_without_security_version_formal(self):
+        result = {'step': 'DISPATCH_REVIEW', 'codes': [], 'review_kind': 'security'}
+        with mock.patch.object(task_advance, '_advance_step', return_value=result):
+            planned = task_advance.plan_advance(task_id=TASK, store=object())
+        self.assertEqual(planned['step'], 'DISPATCH_REVIEW')
+        self.assertNotIn('review_kind', planned)
+        self.assertNotIn('security_review_version', planned)
+
+    def test_plan_answer_names_the_security_version_it_is_given(self):
+        result = {'step': 'DISPATCH_REVIEW', 'codes': [],
+                  'review_kind': 'security', 'security_review_version': 92}
+        with mock.patch.object(task_advance, '_advance_step', return_value=result):
+            planned = task_advance.plan_advance(task_id=TASK, store=object())
+        self.assertEqual(planned['review_kind'], 'security')
+        self.assertEqual(planned['security_review_version'], 92)
+
+
 if __name__ == '__main__':
     unittest.main()

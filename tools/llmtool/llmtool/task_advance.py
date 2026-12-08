@@ -9981,9 +9981,11 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                    'codes': list(codes) if type(codes) is list else []}
         if type(result.get('redispatch')) is dict:
             planned['redispatch'] = dict(result['redispatch'])
-        if (result.get('review_kind') == review_classify.KIND_SECURITY and
-                type(result.get('security_review_version')) is int):
-            # #3880: the plan names the security review the real advance dispatches.
+        if type(result.get('security_review_version')) is int:
+            # #3880: the plan names the security review the real advance
+            # dispatches. Only that step sets security_review_version (always
+            # with the security kind), so the kind is written here from the
+            # module constant, never read back from the result (#2680 guard).
             planned['review_kind'] = review_classify.KIND_SECURITY
             planned['security_review_version'] = result['security_review_version']
         if ((COMPLETED_REVIEW_RESULT_UNRECORDABLE in planned['codes'] or
