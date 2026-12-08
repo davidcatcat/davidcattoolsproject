@@ -460,26 +460,49 @@ class FastForwardOverlapTests(_Base):
         self.assertEqual(repos.read(repos.canon, 'a.txt'), 'local edit\n')
 
     def test_concurrent_writer_mid_read_tree_dirty_tree_still_succeeds(self):
-        """Review #3768 v2 F1: a second writer arriving mid-read-tree waits and succeeds."""
+        """Review #3768 v2 F1, #3834: a second writer arriving mid-update waits and succeeds.
+
+        Writer A is paused, by events only, at two points of its update: right
+        before its tree update (its in-progress record exists) and right after
+        it (the tree holds the target, main has not moved, so the tree differs
+        from main). Writer B starts there and must block on the writer lock
+        until A is done, then both succeed. Nothing here writes to the working
+        tree on A's behalf: an earlier version rewrote a.txt to fake a partial
+        update, which left a stale index stat entry so that A's own real
+        read-tree refused "not uptodate" whenever a second boundary fell in
+        between (#3834). That was a test artefact, not product behaviour.
+        """
+        for pause in ('before read-tree', 'after read-tree'):
+            with self.subTest(pause):
+                self._overlap_mid_update(pause)
+
+    def _overlap_mid_update(self, pause):
         repos = self.repos()
         self.merge(repos, 'm1', self.FIRST)
         second = {'b.txt': 'b-m2\n', 'two.txt': 't2\n'}
         m2 = self.merge(repos, 'm2', second)
-        a_mid_read_tree = threading.Event()
+        a_paused = threading.Event()
         b_waiting_on_lock = threading.Event()
         outcome = {}
+        seen = {}
         orig_flock = fcntl.flock
 
+        def hold_until_b_waits():
+            seen['progress'] = os.listdir(task_advance._ff_progress_dir(repos.canon))
+            seen['tree_differs'] = repos.status() != ''
+            a_paused.set()
+            seen['b_waited'] = b_waiting_on_lock.wait(timeout=60)
+            # A still holds the writer lock, so B cannot have finished.
+            seen['b_done_early'] = 'b' in outcome
+
         def runner_a(root, args):
-            if args and args[0] == 'read-tree':
-                # Simulate read-tree having modified a working-tree file while
-                # .git/llmtool-ff-progress is active and read-tree has not finished.
-                repos.write(repos.canon, 'a.txt', 'partial-update\n')
-                a_mid_read_tree.set()
-                self.assertTrue(b_waiting_on_lock.wait(timeout=10),
-                                'writer B must reach the writer lock while A is mid-read-tree')
-                repos.write(repos.canon, 'a.txt', 'a0\n')
-            return repos.run(root, args)
+            first = args and args[0] == 'read-tree' and 'progress' not in seen
+            if first and pause == 'before read-tree':
+                hold_until_b_waits()
+            result = repos.run(root, args)
+            if first and pause == 'after read-tree':
+                hold_until_b_waits()
+            return result
 
         b_thread = threading.Thread(
             target=lambda: outcome.__setitem__('b', repos.fast_forward()))
@@ -493,16 +516,42 @@ class FastForwardOverlapTests(_Base):
             a_thread = threading.Thread(
                 target=lambda: outcome.__setitem__('a', repos.fast_forward(runner_a)))
             a_thread.start()
-            self.assertTrue(a_mid_read_tree.wait(timeout=10),
-                            'writer A must reach read-tree')
+            self.assertTrue(a_paused.wait(timeout=60), 'writer A must reach its tree update')
             b_thread.start()
-            a_thread.join(timeout=10)
-            b_thread.join(timeout=10)
+            a_thread.join(timeout=60)
+            b_thread.join(timeout=60)
         self.assertFalse(a_thread.is_alive())
         self.assertFalse(b_thread.is_alive())
+        self.assertTrue(seen['b_waited'],
+                        'writer B must reach the writer lock while A is mid-update')
+        self.assertFalse(seen['b_done_early'], 'writer B must wait for writer A')
+        self.assertEqual(len(seen['progress']), 1, 'A records its update before the tree update')
+        self.assertEqual(seen['tree_differs'], pause == 'after read-tree',
+                         'after its tree update, A leaves a tree that differs from main')
         self.assertIsNone(outcome.get('a'))
         self.assertIsNone(outcome.get('b'))
-        self.assert_at_origin_main(repos, m2, second, 'mid-read-tree overlap')
+        self.assert_at_origin_main(repos, m2, second, f'overlap {pause}')
+
+    def test_dirty_tree_with_a_matching_in_progress_record_still_refuses(self):
+        """#3834: a record of another writer's update never excuses a real local edit."""
+        for edit in ('unstaged', 'staged'):
+            with self.subTest(edit):
+                repos = self.repos()
+                target = repos.publish_c2()
+                folder = task_advance._ff_progress_dir(repos.canon)
+                os.makedirs(folder)
+                # A record exactly matching this update: from local main to target.
+                repos.write(folder, 'other', f'{repos.c1} {target}\n')
+                repos.write(repos.canon, 'b.txt', 'local edit\n')
+                if edit == 'staged':
+                    repos.git(repos.canon, 'add', 'b.txt')
+                status = repos.status()
+                before = repos.heads()
+                self.assertEqual(repos.fast_forward(), 'DIRTY')
+                self.assertEqual(repos.heads(), before)
+                self.assertEqual(repos.heads()['refs/heads/main'], repos.c1)
+                self.assertEqual(repos.read(repos.canon, 'b.txt'), 'local edit\n')
+                self.assertEqual(repos.status(), status)
 
     def test_writer_lock_acquisition_failure_refuses_without_running_git(self):
         """A symlink lock or OSError from open/flock must fail closed without running git."""
