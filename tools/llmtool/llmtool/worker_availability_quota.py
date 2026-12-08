@@ -83,6 +83,43 @@ def auth_failed(record):
     return codes is not None and type(code) is str and code in codes
 
 
+def _auth_hold_digest(worker, observed_at):
+    """#3840: the fixed evidence digest of an auth hold, recomputable from the
+    stored entry alone (worker key and observed_at), so a reader can tell an
+    auth hold from a quota FAIL without any provider text."""
+    return hashlib.sha256(json.dumps({
+        'hold': AUTH_FAILED, 'observed_at': observed_at, 'worker_key': worker,
+    }, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def is_auth_hold(entry, worker):
+    """#3840: True only for a fresh quota-layer FAIL that observe() wrote for an
+    auth refusal: LOCAL_OBSERVATION, held exactly AUTH_HOLD_FOR, and carrying
+    the auth hold digest for this worker and observed_at."""
+    if (type(entry) is not dict or entry.get('status') != 'FAIL' or
+            entry.get('source') != 'LOCAL_OBSERVATION'):
+        return False
+    observed = _m._parse_strict_utc(entry.get('observed_at'))
+    fresh_until = _m._parse_strict_utc(entry.get('fresh_until'))
+    if observed is None or fresh_until is None:
+        return False
+    return (fresh_until - observed == AUTH_HOLD_FOR and
+            entry.get('evidence_sha256') == _auth_hold_digest(worker, entry['observed_at']))
+
+
+def _auth_held(store, worker):
+    """Whether the worker's stored quota entry is a fresh auth hold. A missing
+    or unreadable reader is False (the dispatch gate reads it the same way)."""
+    reader = getattr(store, 'get_worker_observations', None)
+    if not callable(reader):
+        return False
+    try:
+        entry = reader()[worker][_m.QUOTA_LAYER]
+    except Exception:
+        return False
+    return is_auth_hold(entry, worker)
+
+
 def observe(store, record, *, now=None, reset_at=None):
     """Record one outcome as quota and route observations.
 
@@ -102,8 +139,12 @@ def observe(store, record, *, now=None, reset_at=None):
     #3840: a record with its route's exact auth refusal code (auth_failed)
     returns AUTH_FAILED and writes a FAIL fresh for AUTH_HOLD_FOR, so dispatch
     to the worker stays refused until record_owner_recovery records a PASS.
-    No provider text is read or written; the evidence digest names only the
-    Task, assignment, worker and fixed result.
+    No provider text is read or written; the auth evidence digest names only
+    the fixed hold, the worker and observed_at (is_auth_hold recomputes it).
+    While that hold is fresh, a later ordinary result for the worker (PASS,
+    quota or rate FAIL, for example from a run already in flight) writes no
+    quota observation, so only record_owner_recovery or a newer auth refusal
+    replaces the hold. The returned result is unchanged.
     """
     worker = _m.worker_key(record)
     auth = auth_failed(record)
@@ -112,17 +153,18 @@ def observe(store, record, *, now=None, reset_at=None):
         return None
     observed = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(
         microsecond=0)
-    if result is not None:
+    if result is not None and (auth or not _auth_held(store, worker)):
         status = 'PASS' if result == _m.AVAILABLE else 'FAIL'
         reset = _m._reset_time(reset_at, observed) if status == 'FAIL' and not auth else None
         fresh_until = (observed + AUTH_HOLD_FOR if auth else
                        reset if reset is not None else observed + _m.FRESH_FOR)
         developer = record['developer']
-        digest = hashlib.sha256(json.dumps({
-            'task_id': record.get('task_id'),
-            'assignment_id': developer.get('assignment_id'),
-            'worker_key': worker, 'result': result,
-        }, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+        digest = (_auth_hold_digest(worker, _m._stamp(observed)) if auth else
+                  hashlib.sha256(json.dumps({
+                      'task_id': record.get('task_id'),
+                      'assignment_id': developer.get('assignment_id'),
+                      'worker_key': worker, 'result': result,
+                  }, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest())
         store.record_worker_observation(
             worker_key=worker, layer=_m.QUOTA_LAYER, status=status,
             observed_at=_m._stamp(observed), fresh_until=_m._stamp(fresh_until),

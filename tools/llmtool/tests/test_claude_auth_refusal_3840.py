@@ -314,6 +314,80 @@ class AuthObservationTests(_StoreCase):
         self.assertEqual(self.quota()['fresh_until'], wa._stamp(self.now + wa.FRESH_FOR))
         self.assertEqual(self.gate(), wa.REFUSAL_CODE)
 
+    def available(self):
+        record = self.record(None)
+        record['developer']['state'] = 'DEVELOPER_RESPONDED'
+        record['developer']['execution'].update(
+            provider_evidence={'basis': 'CLI_USAGE', 'accepted': True},
+            usage_source='CLI_REPORTED')
+        record['developer']['usage'] = {'total_tokens': 10}
+        return record
+
+    def recover(self, minutes):
+        created = wa._stamp(self.now + timedelta(minutes=minutes))
+        url = f"https://github.com/{REPO['slug']}/issues/3840#issuecomment-7000002"
+        comment = {'html_url': url,
+                   'issue_url': f"https://api.github.com/repos/{REPO['slug']}/issues/3840",
+                   'created_at': created, 'updated_at': created,
+                   'body': MARKER + '\nThe login was renewed for ' + WORKER + '.'}
+        return wa.record_owner_recovery(self.store, WORKER, url,
+                                        now=self.now + timedelta(minutes=minutes),
+                                        github_get=lambda path: dict(comment))
+
+    def test_later_ordinary_results_keep_the_auth_hold_until_recovery(self):
+        # Review F2: runs already in flight finish after the auth refusal.
+        self.assertEqual(wa.classify(self.available()), wa.AVAILABLE)
+        wa.observe(self.store, self.record(AUTH), now=self.now)
+        held = self.quota()
+        self.assertTrue(waq.is_auth_hold(held, WORKER))
+        later = (self.available(), self.record('CLAUDE_QUOTA_EXHAUSTED'),
+                 self.record('CLAUDE_STATUS_FAILED'))
+        for offset, record in enumerate(later, start=1):
+            with self.subTest(code=record['developer']['error_code']):
+                # The returned classification is unchanged; only the write is held.
+                self.assertEqual(wa.observe(self.store, record,
+                                            now=self.now + timedelta(minutes=offset)),
+                                 wa.classify(record))
+                self.assertEqual(self.quota(), held)
+                self.assertEqual(self.gate(), wa.REFUSAL_CODE)
+        result, delegate = self.delegate_checked()
+        self.assertIsInstance(result, LLMToolError)
+        delegate.assert_not_called()
+        # A newer auth refusal replaces the hold with a newer one.
+        wa.observe(self.store, self.record(AUTH), now=self.now + timedelta(minutes=4))
+        self.assertEqual(self.quota()['observed_at'],
+                         wa._stamp(self.now + timedelta(minutes=4)))
+        self.assertTrue(waq.is_auth_hold(self.quota(), WORKER))
+        # Only the recovery command clears it; ordinary results then write again.
+        self.assertEqual(self.recover(5)['after']['status'], 'PASS')
+        self.assertFalse(waq.is_auth_hold(self.quota(), WORKER))
+        self.assertIsNone(self.gate())
+        wa.observe(self.store, self.record('CLAUDE_QUOTA_EXHAUSTED'),
+                   now=self.now + timedelta(minutes=6))
+        self.assertEqual(self.quota()['fresh_until'],
+                         wa._stamp(self.now + timedelta(minutes=6) + wa.FRESH_FOR))
+        self.assertFalse(waq.is_auth_hold(self.quota(), WORKER))
+
+    def test_a_quota_fail_is_never_read_as_an_auth_hold(self):
+        # Same hold length as an auth hold, but not the auth hold digest.
+        wa.observe(self.store, self.record('CLAUDE_QUOTA_EXHAUSTED'), now=self.now,
+                   reset_at=self.now + waq.AUTH_HOLD_FOR)
+        entry = self.quota()
+        self.assertEqual(entry['fresh_until'], wa._stamp(self.now + waq.AUTH_HOLD_FOR))
+        self.assertFalse(waq.is_auth_hold(entry, WORKER))
+        wa.observe(self.store, self.available(), now=self.now + timedelta(minutes=1))
+        self.assertEqual(self.quota()['status'], 'PASS')
+        for entry in (None, {}, {'status': 'PASS'}):
+            self.assertFalse(waq.is_auth_hold(entry, WORKER))
+
+    def test_unreadable_store_never_blocks_an_ordinary_write(self):
+        writes = []
+        store = SimpleNamespace(
+            get_worker_observations=mock.Mock(side_effect=LLMToolError('unreadable')),
+            record_worker_observation=lambda **kwargs: writes.append(kwargs))
+        self.assertEqual(wa.observe(store, self.available(), now=self.now), wa.AVAILABLE)
+        self.assertEqual([w['status'] for w in writes], ['PASS'])
+
     def test_lookalike_codes_and_other_routes_are_not_auth(self):
         for code in ('CLAUDE_AUTH_FAILED_RETRY', 'AUTH_FAILED', 'AGY_AUTH_FAILED', None):
             with self.subTest(code=code):
