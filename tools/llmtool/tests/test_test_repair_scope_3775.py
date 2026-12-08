@@ -351,5 +351,80 @@ class TestAdvanceStopTest(unittest.TestCase):
         self.assertEqual(review_repair.TEST_REPAIR_SCOPE_MISSING, CODE)
 
 
+D6 = {'root': 'd6-root-3775', 'result_head': HEAD}
+
+
+class TestAdvancePrecheckTest(unittest.TestCase):
+    """#3775 security v93 F1: advance judges the scope stop before its shortcuts."""
+
+    def precheck(self, harness, task, receipt, d6=D6):
+        return task_advance._test_repair_scope_precheck(task, EXECUTOR, d6, receipt)
+
+    def test_outside_module_stops_with_the_code_and_files(self):
+        task = _task()
+        harness = _Harness(self, task)
+        stop = self.precheck(harness, task, _receipt([OUTSIDE_TEST]))
+        self.assertIsNotNone(stop)
+        step, codes, result = stop
+        self.assertEqual(step, 'STOPPED')
+        self.assertEqual(codes, [CODE])
+        self.assertEqual(result['code'], CODE)
+        self.assertEqual(result['failing_test_files'], [OUTSIDE_TEST])
+        self.assertEqual(harness.tracked_calls, [('d6-root-3775', HEAD)])
+        # Nothing is claimed or counted.
+        self.assertEqual(harness.recorded, [])
+        self.assertEqual(harness.count_reads, [])
+        self.assertEqual(harness.store.get(TASK_ID)['review_repair_claims'], [])
+
+    def test_stop_names_at_most_eight_files(self):
+        outside = [f'tools/llmtool/tests/test_outside_{index}.py' for index in range(10)]
+        task = _task()
+        harness = _Harness(self, task, tracked=TRACKED + outside)
+        _, codes, result = self.precheck(harness, task, _receipt(outside))
+        self.assertEqual(codes, [CODE])
+        self.assertEqual(result['failing_test_files'], outside[:8])
+
+    def test_write_read_only_unusable_and_unmapped_modules_do_not_stop(self):
+        for failures in ([WRITE_TEST], [READ_TEST], [], ['', 7], ['not a module'],
+                         ['test_twice'], ['test_missing_3775']):
+            with self.subTest(failures=failures):
+                task = _task()
+                harness = _Harness(self, task)
+                self.assertIsNone(self.precheck(harness, task, _receipt(failures)))
+
+    def test_unreadable_tracked_files_do_not_stop(self):
+        task = _task()
+        harness = _Harness(self, task, tracked_error=OSError('ls-tree failed'))
+        self.assertIsNone(self.precheck(harness, task, _receipt([OUTSIDE_TEST])))
+
+    def test_live_claim_on_the_head_is_left_to_the_replay(self):
+        task = _task()
+        task['review_repair_claims'] = [{'head_sha': HEAD, 'state': 'DISPATCHED'}]
+        harness = _Harness(self, task)
+        self.assertIsNone(self.precheck(harness, task, _receipt([OUTSIDE_TEST])))
+        self.assertEqual(harness.tracked_calls, [])
+
+    def test_precheck_runs_before_the_same_failure_and_limit_shortcuts(self):
+        # The exhausted-count (TEST_FAIL_LIMIT_REACHED) and same-failure stops
+        # must not hide the scope stop: advance computes it first and only falls
+        # through to them when it is None.
+        source = inspect.getsource(task_advance)
+        precheck = source.index('scope_stop = _test_repair_scope_precheck(')
+        same = source.index('_same_out_of_write_remote_failure(\n', precheck)
+        scope_branch = source.index('if scope_stop is not None:\n', precheck)
+        same_branch = source.index('elif same_failure is not None:', precheck)
+        limit_branch = source.index(
+            "elif _test_family_used_up(record, number, d6['result_head'], store):", precheck)
+        self.assertLess(precheck, same)
+        self.assertLess(same, scope_branch)
+        self.assertLess(scope_branch, same_branch)
+        self.assertLess(same_branch, limit_branch)
+        self.assertLess(limit_branch - precheck, 2500)
+        self.assertIn('step, codes, result = scope_stop',
+                      source[scope_branch:scope_branch + 200])
+        self.assertIn('None if scope_stop is not None else',
+                      source[precheck:same])
+
+
 if __name__ == '__main__':
     unittest.main()

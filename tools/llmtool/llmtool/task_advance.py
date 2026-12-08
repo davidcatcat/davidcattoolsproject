@@ -2442,8 +2442,42 @@ def _test_repair_scope_stop(exc):
     The result names the failing test files the refusal carries (at most
     review_repair.TEST_REPAIR_SCOPE_MAX_PATHS) and the PM's next step.
     """
+    return _test_repair_scope_result(getattr(exc, 'review_repair_paths', None))
+
+
+def _test_repair_scope_precheck(record, executor_task, d6, failure_receipt):
+    """#3775 security v93 F1: the scope stop, judged before advance's shortcuts.
+
+    For a new test repair on a FAIL receipt, a failing test module in neither
+    the Task read nor write stops with TEST_REPAIR_SCOPE_MISSING before the
+    same-failure (#3319) and repair-limit (TEST_FAIL_LIMIT_REACHED) shortcuts,
+    so those older codes never hide it. A live repair claim on the head is left
+    to review_repair, which replays it before its own gate. Returns the
+    (step, codes, result) stop, or None when the repair path is unchanged.
+    """
+    head = d6.get('result_head') if type(d6) is dict else None
+    if type(record) is not dict or type(head) is not str or _live_repair_claim(record, head):
+        return None
+    try:
+        details, _extra_read = _remote_test_failure_details(
+            failure_receipt, executor_task, d6.get('root'))
+    except Exception:
+        # The receipt's own failing modules still decide (review_repair reads both).
+        details = None
+    try:
+        missing = review_repair.test_repair_scope_missing(
+            record, record.get('developer'), failure_receipt, details,
+            executor_task, head)
+    except Exception:
+        return None
+    if not missing:
+        return None
+    return _test_repair_scope_result(missing)
+
+
+def _test_repair_scope_result(raw):
+    """(step, codes, result) of a TEST_REPAIR_SCOPE_MISSING stop naming raw's files."""
     code = review_repair.TEST_REPAIR_SCOPE_MISSING
-    raw = getattr(exc, 'review_repair_paths', None)
     files = ([path for path in raw if type(path) is str and path]
              [:review_repair.TEST_REPAIR_SCOPE_MAX_PATHS]
              if type(raw) in (list, tuple) else [])
@@ -10545,17 +10579,28 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                         step, codes = 'REFUSED', ['REPAIR_CLAIM_UNAVAILABLE']
                 remote_status, _, failure_receipt = _remote_test_status(record, d6)
                 if step == 'REPAIR_REVIEW' and remote_status == 'FAIL':
+                    # #3775 security v93 F1: a failing test module in neither
+                    # read nor write stops first, before the same-failure and
+                    # repair-limit shortcuts below; nothing is claimed or counted.
+                    scope_stop = _test_repair_scope_precheck(
+                        record, executor_task, d6, failure_receipt)
                     # #3319: the same failing set outside write as after the last
                     # counted repair; no further counted repair is opened. It is
                     # judged before the repair-count limit, so the last counted
                     # repair's repeat still names the module set and next step.
-                    same_failure = _same_out_of_write_remote_failure(
+                    same_failure = (None if scope_stop is not None else
+                                    _same_out_of_write_remote_failure(
                         record, related, number, executor_task, d6, failure_receipt,
-                        profile=ci, github_get=get, job_log_fetch=ci_job_log_fetch)
+                        profile=ci, github_get=get, job_log_fetch=ci_job_log_fetch))
                     # #3560 slice S1 (R3): a stop on a hosted FAIL receipt names
                     # its backend; the EC2 stop results keep their keys.
                     failure_backend = selfdev_test_backend.attempt_backend(failure_receipt)
-                    if same_failure is not None:
+                    if scope_stop is not None:
+                        step, codes, result = scope_stop
+                        if (selfdev_test_backend.is_hosted_backend(failure_backend) or
+                                selfdev_test_backend.is_local_backend(failure_backend)):
+                            result = dict(result, backend=failure_backend)
+                    elif same_failure is not None:
                         # #3610: outside read gives its own code.
                         step, codes = 'STOPPED', [_same_failure_code(same_failure)]
                         result = same_failure

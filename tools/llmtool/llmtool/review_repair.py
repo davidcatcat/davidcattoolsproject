@@ -1333,33 +1333,34 @@ def _path_in_scope(path, scope):
     return False
 
 
-def _test_scope_gate(task, developer, receipt, details, executor_task, failed_head):
-    """#3775: refuse a test repair whose failing test module is in neither read nor write.
+def test_repair_scope_missing(task, developer, receipt, details, executor_task, failed_head):
+    """#3775: the failing test files of a FAIL receipt in neither read nor write.
 
     developer is the Task's own binding, before the repair adds failing modules
     to its read list. Each failing module of the receipt is mapped to the files
     tracked at the failed head; a module that maps to exactly one tracked test
-    file in neither read nor write refuses TEST_REPAIR_SCOPE_MISSING before any
-    claim or count, naming at most TEST_REPAIR_SCOPE_MAX_PATHS files. A file in
-    write, or in read only, keeps the repair (a production fix may make the
-    existing test pass). No usable module list, a module that maps to no file
-    or to several, an unreadable read or write list, or a D6 whose tracked files
-    cannot be read does not refuse; the repair proceeds unchanged.
+    file in neither read nor write is returned, in first-seen order, without a
+    cap. A file in write, or in read only, is not returned (a production fix may
+    make the existing test pass). No usable module list, a module that maps to
+    no file or to several, an unreadable read or write list, or a D6 whose
+    tracked files cannot be read gives an empty list. It reads only; task
+    advance also calls it before its same-failure and repair-limit shortcuts
+    (#3775 security v93 F1).
     """
     from . import read_scope_advice
     modules = _receipt_failing_modules(receipt, details)
     if not modules:
-        return
+        return []
     read_paths = developer.get('read_paths') if type(developer) is dict else None
     write_paths = developer.get('write_paths') if type(developer) is dict else None
     if (type(read_paths) is not list or type(write_paths) is not list or
             any(type(path) is not str for path in read_paths + write_paths)):
-        return
+        return []
     try:
         registration, _snapshot = _registered_d6(task, executor_task)
         tracked = read_scope_advice.git_tracked_files(registration.root, failed_head)
     except Exception:
-        return
+        return []
     tests = _tracked_test_files(tracked)
     missing = []
     for module in modules:
@@ -1369,6 +1370,18 @@ def _test_scope_gate(task, developer, receipt, details, executor_task, failed_he
         if _path_in_scope(path, write_paths) or _path_in_scope(path, read_paths):
             continue
         missing.append(path)
+    return missing
+
+
+def _test_scope_gate(task, developer, receipt, details, executor_task, failed_head):
+    """#3775: refuse a test repair whose failing test module is in neither read nor write.
+
+    The files come from test_repair_scope_missing; any refuses
+    TEST_REPAIR_SCOPE_MISSING before any claim or count, naming at most
+    TEST_REPAIR_SCOPE_MAX_PATHS files. None found: the repair proceeds unchanged.
+    """
+    missing = test_repair_scope_missing(
+        task, developer, receipt, details, executor_task, failed_head)
     if missing:
         error = LLMToolError('Review repair refused; details omitted')
         error.review_repair_code = TEST_REPAIR_SCOPE_MISSING
