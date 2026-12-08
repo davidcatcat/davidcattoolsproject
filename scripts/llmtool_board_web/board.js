@@ -602,6 +602,7 @@
       entry.fx = null;
     });
     first = false;
+    laneHeights();
     // Text being selected in the drawer is left alone: a redraw would drop the selection (copying).
     if (openId && cards[openId] && !selecting(drawer)) fillDetail(cards[openId].data);
   }
@@ -710,6 +711,31 @@
       col.scene.appendChild(sceneOf(c.key, list, visible));
     });
   }
+  // Owner 2026-12-09: in the office style the 阻塞 and 等外部 lanes are one card row
+  // high (the tallest card of the first row); the rest scrolls up and down.
+  var laneBoxes = Array.prototype.slice.call(document.querySelectorAll(".lane-scroll"));
+  function laneHeights() {
+    // The lane cards take the width of a column card (phone: the lane's width, in CSS).
+    var colCard = office ? document.querySelector(".col:not(.folded) .col-cards .card:not(.hidden)") : null;
+    var phone = window.matchMedia && window.matchMedia("(max-width: 600px)").matches;
+    var w = colCard && !phone ? colCard.offsetWidth : 0;
+    laneBoxes.forEach(function (box) {
+      box.style.gridTemplateColumns = w ? "repeat(auto-fill, " + w + "px)" : "";
+      if (!office) { box.style.maxHeight = ""; return; }
+      var shown = Array.prototype.filter.call(box.querySelectorAll(".card"), function (n) {
+        return !n.classList.contains("hidden") && n.offsetParent !== null;
+      });
+      if (!shown.length) { box.style.maxHeight = ""; return; }
+      var top = shown[0].offsetTop, bottom = 0;
+      shown.forEach(function (n) {
+        if (Math.abs(n.offsetTop - top) < 2) bottom = Math.max(bottom, n.offsetTop + n.offsetHeight);
+      });
+      // +6: the card's hard shadow and the box's bottom padding stay visible.
+      box.style.maxHeight = Math.max(60, bottom - top + 6) + "px";
+    });
+  }
+  window.addEventListener("resize", function () { laneHeights(); });
+
   // The look changed: every card is made again in the new layout, without the
   // move and change animations (nothing about the work changed).
   function restyle() {

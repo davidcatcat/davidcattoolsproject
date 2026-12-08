@@ -28,13 +28,15 @@
 <section id="blocked-lane" class="lane">
   <div class="lane-head"><span class="art office-only" data-art="mailbox"></span><span class="dot red"></span><i class="tag"></i><span class="name">阻塞</span><span class="lane-note office-only">要有人動手的單</span><span class="count" id="count-blocked">0</span></div>
   <div class="lane-empty" id="blocked-empty" hidden>✓ 目前沒有阻塞：沒有需要 PM 或 Owner 出手的工作</div>
+  <div class="lane-scroll">
   <div class="lane-cards asks-row" id="col-asks" hidden></div>
   <div class="lane-cards" id="col-blocked"></div>
+  </div>
 </section>
 <section id="external-lane" class="lane external">
   <div class="lane-head"><button id="external-fold" type="button" class="fold" aria-expanded="true">▾</button><span class="art office-only" data-art="sign"></span><span class="dot ext"></span><i class="tag"></i><span class="name">等外部</span><span class="lane-note">CI、EC2、AI 額度：會自己往下走，不需要處理</span><span class="count" id="count-external">0</span></div>
   <div class="lane-empty ext" id="external-empty" hidden>目前沒有在等外部的工作</div>
-  <div class="lane-cards" id="col-external"></div>
+  <div class="lane-scroll"><div class="lane-cards" id="col-external"></div></div>
 </section>
 <main id="board" class="board"></main>
 <footer class="foot" id="foot"></footer>
