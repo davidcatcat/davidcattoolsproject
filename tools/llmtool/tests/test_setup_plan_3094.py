@@ -164,6 +164,44 @@ class RefusalTests(unittest.TestCase):
             self.assertIsNone(step.plan)
             self.assertFalse(plan.appliable)
 
+    def test_a_real_registration_plan_keeps_its_input_refusal_code(self):
+        # The real registration planner raises PROJECT_INPUT_REQUIRED from the
+        # draft builder when a required config field is absent.  The composer
+        # must report that code unchanged, not replace it with its own.
+        root = tempfile.mkdtemp(prefix='setup-plan-3094-')
+        self.addCleanup(shutil.rmtree, str(root), ignore_errors=True)
+        config = Path(root) / 'register.json'
+        config.write_bytes(b'{}')
+        os.chmod(config, 0o600)
+        plan = setup_plan.build_setup_plan(
+            home=str(root), env={},
+            project_register={'key': 'example',
+                              'config_path': str(config)})
+        step = plan.steps[2]
+        self.assertEqual(step.status, setup_plan.STATUS_REFUSED)
+        self.assertEqual(step.code, 'PROJECT_INPUT_REQUIRED')
+        self.assertIsNone(step.plan)
+        self.assertIsNone(step.plan_digest)
+        self.assertFalse(plan.appliable)
+
+    def test_a_delegated_registration_refusal_code_is_kept_unchanged(self):
+        # Codes raised through the shared TrustError class by modules the
+        # registration planner calls are part of its fixed refusal surface.
+        for code in ('PROJECT_INPUT_REQUIRED', 'PROJECT_IDENTITY_STALE'):
+            with self.subTest(code=code), patch.object(
+                    setup_plan.project_register_plan, 'build_register_plan',
+                    side_effect=setup_plan.project_register_plan.TrustError(
+                        code)):
+                plan = setup_plan.build_setup_plan(
+                    home='/nonexistent/setup-plan-home', env={},
+                    project_register={'key': 'example',
+                                      'config_path': '/nonexistent/cfg'})
+            step = plan.steps[2]
+            self.assertEqual(step.status, setup_plan.STATUS_REFUSED)
+            self.assertEqual(step.code, code)
+            self.assertIsNone(step.plan)
+            self.assertFalse(plan.appliable)
+
     def test_a_non_trust_register_code_is_still_replaced(self):
         sentinel = 'PRIVATE_VALUE'
         with patch.object(
@@ -413,6 +451,12 @@ class CombinedDigestTests(unittest.TestCase):
                     'TRUST_ANCESTOR_INVALID'),
                 setup_plan.project_register_plan.TrustError(
                     'TRUST_HOME_INVALID'),
+                'project_error'),
+            'project register delegated': (
+                setup_plan.project_register_plan.TrustError(
+                    'PROJECT_INPUT_REQUIRED'),
+                setup_plan.project_register_plan.TrustError(
+                    'PROJECT_IDENTITY_STALE'),
                 'project_error'),
         }
         for label, (code, other_code, keyword) in cases.items():

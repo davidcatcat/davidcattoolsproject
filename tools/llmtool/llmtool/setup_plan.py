@@ -96,6 +96,18 @@ def _declared_codes(module):
 
 _PROJECT_REGISTER_CODES = _declared_codes(project_register_plan)
 
+#: Fixed refusal codes the registration planner's call chain raises through the
+#: shared ``TrustError`` class from modules other than ``project_register_plan``.
+#: ``project_register_plan`` declares only the codes it raises itself, and the
+#: exception class belongs to ``llmtool.trust``, so these delegated codes are
+#: listed as a closed set.  They are never inferred from an exception message,
+#: an input value or an arbitrary ``PROJECT_`` prefix; anything else stays
+#: ``SETUP_PLAN_FAILED``.
+_PROJECT_REGISTER_DELEGATED_CODES = frozenset((
+    'PROJECT_INPUT_REQUIRED',   # draft builder: missing config field
+    'PROJECT_IDENTITY_STALE',   # project_identity: mutation preflight
+))
+
 
 def _is_operation_refusal(error):
     """Return True only for a refusal type defined by an llmtool operation."""
@@ -108,7 +120,8 @@ def _code_of(error, codes, module_codes=False):
 
     An operation's own code is kept unchanged only when the exception is a
     refusal type defined by an llmtool operation and its code is one that
-    operation declares.  A trust refusal keeps its own fixed ``TRUST_`` code
+    operation declares (or one of the closed delegated codes supplied by the
+    caller).  A trust refusal keeps its own fixed ``TRUST_`` code
     even though ``llmtool.trust`` declares those codes as plain literals.  Any
     other exception, and any other identifier (for example a value carried in
     from an input document or a file), becomes ``SETUP_PLAN_FAILED`` so no
@@ -287,9 +300,12 @@ def _project_register_step(request, home):
         return SetupStep(STEP_PROJECT_REGISTER, STATUS_PLANNED, plan,
                          plan.plan_digest)
     except Exception as error:
-        return _refused(STEP_PROJECT_REGISTER,
-                        _code_of(error, _PROJECT_REGISTER_CODES,
-                                 module_codes=True))
+        return _refused(
+            STEP_PROJECT_REGISTER,
+            _code_of(
+                error,
+                _PROJECT_REGISTER_CODES | _PROJECT_REGISTER_DELEGATED_CODES,
+                module_codes=True))
 
 
 def _combined_digest(steps):
