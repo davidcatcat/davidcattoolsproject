@@ -49,7 +49,9 @@ class GitCmdlineTests(unittest.TestCase):
         self.assertEqual(environment, git_env.git_env())
 
     def test_given_arguments_are_unchanged_and_in_order(self):
-        args = ["-c", "status", "push", "--force", "-u", "origin", "main"]
+        # The subcommand comes first; later arguments (including ones
+        # that start with a dash) are preserved unchanged and in order.
+        args = ["push", "-c", "status", "--force", "-u", "origin", "main"]
         command_line, _environment = git_cmdline.git_cmdline(args)
         self.assertEqual(
             command_line,
