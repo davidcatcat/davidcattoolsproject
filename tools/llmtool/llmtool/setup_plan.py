@@ -51,6 +51,12 @@ STATUS_REFUSED = 'refused'
 #: keep their own code and never reach this value.
 SETUP_PLAN_FAILED = 'SETUP_PLAN_FAILED'
 
+#: ``llmtool.trust`` raises its fixed codes as plain string literals (for
+#: example ``TRUST_ANCESTOR_INVALID``) rather than declared constants, so they
+#: are recognised by that module's fixed namespace, never by a value.
+_TRUST_MODULE = 'llmtool.trust'
+_TRUST_CODE_PREFIX = 'TRUST_'
+
 _READY = 'ready'
 _NOT_READY = 'not-ready'
 _REQUIRED = 'required'
@@ -91,9 +97,11 @@ def _code_of(error, codes, module_codes=False):
 
     An operation's own code is kept unchanged only when the exception is a
     refusal type defined by an llmtool operation and its code is one that
-    operation declares.  Any other exception, and any other identifier (for
-    example a value carried in from an input document or a file), becomes
-    ``SETUP_PLAN_FAILED`` so no arbitrary text can reach a refusal.
+    operation declares.  A trust refusal keeps its own fixed ``TRUST_`` code
+    even though ``llmtool.trust`` declares those codes as plain literals.  Any
+    other exception, and any other identifier (for example a value carried in
+    from an input document or a file), becomes ``SETUP_PLAN_FAILED`` so no
+    arbitrary text can reach a refusal.
     """
     code = getattr(error, 'code', None)
     if (not _is_operation_refusal(error) or type(code) is not str or
@@ -102,6 +110,9 @@ def _code_of(error, codes, module_codes=False):
     if code in codes:
         return code
     if module_codes:
+        if (type(error).__module__ == _TRUST_MODULE and
+                code.startswith(_TRUST_CODE_PREFIX)):
+            return code
         module = sys.modules.get(type(error).__module__)
         if module is not None and code in _declared_codes(module):
             return code

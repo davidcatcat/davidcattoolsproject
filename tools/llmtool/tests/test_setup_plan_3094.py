@@ -146,6 +146,39 @@ class RefusalTests(unittest.TestCase):
         self.assertEqual(project_register.status, setup_plan.STATUS_PLANNED)
         self.assertFalse(plan.appliable)
 
+    def test_a_trust_literal_refusal_code_is_kept_unchanged(self):
+        # ``llmtool.trust`` raises its fixed codes as plain literals, not as
+        # declared constants.  The composer keeps them unchanged.
+        for code in ('TRUST_ANCESTOR_INVALID', 'TRUST_HOME_INVALID'):
+            with self.subTest(code=code), patch.object(
+                    setup_plan.project_register_plan, 'build_register_plan',
+                    side_effect=setup_plan.project_register_plan.TrustError(
+                        code)):
+                plan = setup_plan.build_setup_plan(
+                    home='/nonexistent/setup-plan-home', env={},
+                    project_register={'key': 'example',
+                                      'config_path': '/nonexistent/cfg'})
+            step = plan.steps[2]
+            self.assertEqual(step.status, setup_plan.STATUS_REFUSED)
+            self.assertEqual(step.code, code)
+            self.assertIsNone(step.plan)
+            self.assertFalse(plan.appliable)
+
+    def test_a_non_trust_register_code_is_still_replaced(self):
+        sentinel = 'PRIVATE_VALUE'
+        with patch.object(
+                setup_plan.project_register_plan, 'build_register_plan',
+                side_effect=setup_plan.project_register_plan.RegisterPlanError(
+                    sentinel)):
+            plan = setup_plan.build_setup_plan(
+                home='/nonexistent/setup-plan-home', env={},
+                project_register={'key': 'example',
+                                  'config_path': '/nonexistent/cfg'})
+        step = plan.steps[2]
+        self.assertEqual(step.status, setup_plan.STATUS_REFUSED)
+        self.assertEqual(step.code, setup_plan.SETUP_PLAN_FAILED)
+        self.assertNotIn(sentinel, repr(plan))
+
     def test_a_refused_readiness_step_also_blocks(self):
         def source():
             raise Refusal('RUNTIME_FAILED')
@@ -296,6 +329,12 @@ class CombinedDigestTests(unittest.TestCase):
                     'PLAN_CONFIG_INVALID'),
                 setup_plan.project_register_plan.RegisterPlanError(
                     'PROJECT_SELECTION_REQUIRED'),
+                'project_error'),
+            'project register trust literal': (
+                setup_plan.project_register_plan.TrustError(
+                    'TRUST_ANCESTOR_INVALID'),
+                setup_plan.project_register_plan.TrustError(
+                    'TRUST_HOME_INVALID'),
                 'project_error'),
         }
         for label, (code, other_code, keyword) in cases.items():
