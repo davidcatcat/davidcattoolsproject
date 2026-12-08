@@ -64,13 +64,24 @@ def _reject_duplicate_keys(pairs):
     return result
 
 
+def _reject_nonstandard_constant(name):
+    """Reject the nonstandard NaN/Infinity/-Infinity literals.
+
+    Those tokens are not valid JSON; ``json.loads`` accepts them by
+    default and turns them into floats, so a result object carrying one
+    would otherwise be classified from text that is not valid JSON.
+    """
+    raise ValueError("nonstandard JSON literal: %s" % name)
+
+
 def parse_account_signin_result(raw: Optional[str]) -> AccountSigninResult:
     """Read the sign-in facts from raw probe result text; never raises.
 
     ``raw`` is the final JSON result text of one minimal Claude CLI probe
     call, or ``None`` when the call produced no output. Inputs that do not
     yield the shape the Claude route reads -- text that is not one JSON
-    object, a missing or non-boolean ``is_error``, a missing or
+    object, a nonstandard numeric literal (NaN, Infinity), a missing or
+    non-boolean ``is_error``, a missing or
     non-string ``subtype``, a ``subtype`` that contradicts ``is_error``
     (``"success"`` is a good run), a duplicate key in the result object,
     or a non-integer ``api_error_status`` -- return an unreadable result.
@@ -79,12 +90,17 @@ def parse_account_signin_result(raw: Optional[str]) -> AccountSigninResult:
     if not isinstance(raw, str):
         return AccountSigninResult(is_error=None, auth_error=False)
     try:
-        result = json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
+        result = json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_nonstandard_constant,
+        )
         is_error = result["is_error"]
     except Exception:
         # Not valid JSON, not one JSON object at the top level, a
-        # duplicate key, no "is_error" key, or a decoder limit hit on
-        # very long or deeply nested text.
+        # nonstandard numeric literal, a duplicate key, no "is_error"
+        # key, or a decoder limit hit on very long or deeply nested
+        # text.
         return AccountSigninResult(is_error=None, auth_error=False)
     if type(is_error) is not bool:
         # is_error must be a real boolean; 0/1, strings and lists are not

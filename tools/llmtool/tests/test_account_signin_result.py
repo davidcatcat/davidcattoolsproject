@@ -188,6 +188,22 @@ class UnreadableTests(unittest.TestCase):
             '{"is_error": true, "is_error": false, "subtype": "success"}'
         )
 
+    def test_nan_literal_is_unreadable(self):
+        # NaN is not valid JSON; it must not turn a 401 status into an
+        # authentication error.
+        self._assert_unreadable(
+            '{"is_error": true, "subtype": "api_error", '
+            '"api_error_status": 401, "extra": NaN}'
+        )
+
+    def test_infinity_literals_are_unreadable(self):
+        for literal in ("Infinity", "-Infinity"):
+            with self.subTest(literal=literal):
+                self._assert_unreadable(
+                    '{"is_error": true, "subtype": "api_error", '
+                    '"api_error_status": 401, "extra": %s}' % literal
+                )
+
     def test_success_result_with_non_integer_status_is_unreadable(self):
         # A present non-integer api_error_status is checked even on a
         # success result; it must read as unreadable.
