@@ -104,8 +104,16 @@ def _make_store(root, *, provider_profile='agy', model='gemini-2.5-pro'):
         },
         'pm_assignment': None,
         'completion': {
+            'state': 'WAITING_REVIEW',
             'executor_task_id': EXECUTOR,
+            'reviewer_task_id': None,
             'evidence': {'common_dir': '/repo/.git'},
+            'missing_gates': [],
+            'pm_dispatch': 'NOT_STARTED',
+            'pm_response': None,
+            'pm_recommendation': None,
+            'pm_usage': None,
+            'pm_error_code': None,
         },
     }
     if provider_profile in ('agy', 'claude'):
