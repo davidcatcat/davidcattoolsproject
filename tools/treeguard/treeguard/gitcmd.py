@@ -80,26 +80,27 @@ def _refused(reason):
 def decide_git_command(subcommand, args=()):
     """Decide whether a Git subcommand and its arguments are allowed.
 
-    The checks, in order: the subcommand must be a string (bool is rejected),
-    must be non-empty, must sit on the allow-list, and every argument must be
-    a string (bool is rejected).  Each failure is refused with its stable
-    upper-case reason; an allowed decision echoes the subcommand and returns
-    the arguments as a list of strings, unchanged.  A request whose arguments
-    cannot even be listed is refused, not raised on: the decision layer
-    fails closed.
+    The checks, in order: the subcommand must be a plain ``str`` (exact
+    type; a ``str`` subclass could compare equal to an allowed name while
+    carrying other content, so it is refused), must be non-empty, must sit on
+    the allow-list; ``args`` must be a list or a tuple (a bare string would
+    otherwise be split into characters) and every argument must be a plain
+    ``str``.  Each failure is refused with its stable upper-case reason; an
+    allowed decision echoes the subcommand and returns the arguments as a new
+    list of strings, unchanged.  The decision layer fails closed: it refuses,
+    it never raises.
     """
-    if not isinstance(subcommand, str) or isinstance(subcommand, bool):
+    if type(subcommand) is not str:
         return _refused(REASON_SUBCOMMAND_NOT_A_STRING)
     if subcommand == '':
         return _refused(REASON_SUBCOMMAND_EMPTY)
     if subcommand not in GIT_SUBCOMMAND_ALLOW_LIST:
         return _refused(REASON_SUBCOMMAND_NOT_ALLOWED)
-    try:
-        argument_list = list(args)
-    except TypeError:
+    if type(args) not in (list, tuple):
         return _refused(REASON_ARGUMENT_NOT_A_STRING)
+    argument_list = list(args)
     for argument in argument_list:
-        if not isinstance(argument, str) or isinstance(argument, bool):
+        if type(argument) is not str:
             return _refused(REASON_ARGUMENT_NOT_A_STRING)
     return GitCommandDecision(
         allowed=True,

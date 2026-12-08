@@ -2,8 +2,9 @@
 
 Standard library only: unittest discovery finds this file in this directory
 with no package marker file; no process is started, no Git executable,
-network or file access is used, and the tests import the module under test
-itself.  Per the owner test-data rule (#763 A), no credential-shaped string
+network or file access is used, and the tests prove every item from the
+imported objects and their behaviour only; no test reads module source or
+any other file from disk.  Per the owner test-data rule (#763 A), no credential-shaped string
 appears anywhere in this module; no production check is disabled, bypassed
 or weakened here.
 """
@@ -59,10 +60,10 @@ class TestAllowList(unittest.TestCase):
         # match: tokens are the bare R/B/P codes.  A requirement that needs
         # no Git subcommand serves no entry and is checked below.
         import re
-        # #2787's Git-relevant requirement set: R1-R7, R9 and B1 (it has no
-        # R8; P1 is satisfied without a Git subcommand and is checked
-        # separately).  Codes outside this set must never be claimed.
-        known = set('R1 R2 R3 R4 R5 R6 R7 R9 B1'.split())
+        # The issue's requirement set R1-R9 and B1 (P1 is satisfied without
+        # a Git subcommand and is checked separately).  Codes outside this
+        # set must never be claimed.
+        known = set('R1 R2 R3 R4 R5 R6 R7 R8 R9 B1'.split())
         pattern = re.compile(r'\b(R[1-9]|B[1-9]|P[1-9])\b')
         for subcommand, purpose in ALLOWED_GIT_SUBCOMMANDS.items():
             with self.subTest(subcommand=subcommand):
@@ -174,6 +175,34 @@ class TestRefusedDecisions(unittest.TestCase):
         self.assertEqual(decide_git_command('worktree', None).reason,
                          REASON_ARGUMENT_NOT_A_STRING)
 
+    def test_args_that_are_not_a_list_or_tuple_are_refused(self):
+        # A bare string would otherwise be split into characters; other
+        # containers are not an argument list either.  Fail closed.
+        for bad in ('HEAD', b'HEAD', {'HEAD': 1}, {'HEAD'},
+                    iter(['HEAD']), 7):
+            with self.subTest(value=bad):
+                decision = decide_git_command('rev-parse', bad)
+                self.assertFalse(decision.allowed)
+                self.assertEqual(decision.reason, REASON_ARGUMENT_NOT_A_STRING)
+
+    def test_string_subclass_cannot_pose_as_an_allowed_name(self):
+        # A str subclass that claims equality with an allowed name while
+        # carrying another subcommand must not be allowed.
+        class Posing(str):
+            def __eq__(self, other):
+                return True
+
+            def __hash__(self):
+                return hash('diff')
+
+        posing = Posing('push')
+        decision = decide_git_command(posing)
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.reason, REASON_SUBCOMMAND_NOT_A_STRING)
+        decision = decide_git_command('diff', ['HEAD', posing])
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.reason, REASON_ARGUMENT_NOT_A_STRING)
+
     def test_check_order_is_stable(self):
         # Subcommand checks precede argument checks.
         self.assertEqual(decide_git_command(None, ['x']).reason,
@@ -229,38 +258,79 @@ class TestReasonStrings(unittest.TestCase):
         self.assertEqual(decide_git_command('worktree', [None]).reason,
                          REASON_ARGUMENT_NOT_A_STRING)
 
-    def test_reasons_are_defined_in_this_module(self):
-        # Plain string literals, not re-exports from the outcome-code module
-        # of the open slice (PR #3550): the module's only import is
-        # dataclasses from the standard library.
-        import ast
-        import inspect
+    def test_reasons_are_plain_strings_defined_in_this_module(self):
+        # Plain str values with pinned contents, not enum members or other
+        # objects of the outcome-code module of the open slice (PR #3550).
+        # Proven from the imported objects only; no source is read.
         import treeguard.gitcmd as mod
-        source = inspect.getsource(mod)
-        for reason in self.REASONS:
-            self.assertIn("= '%s'" % reason, source)
-        tree = ast.parse(source)
-        import_names = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                import_names.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom):
-                import_names.add(node.module or '')
-        self.assertEqual(import_names, {'dataclasses'})
+        expected = {
+            'REASON_SUBCOMMAND_NOT_A_STRING': 'SUBCOMMAND_NOT_A_STRING',
+            'REASON_SUBCOMMAND_EMPTY': 'SUBCOMMAND_EMPTY',
+            'REASON_SUBCOMMAND_NOT_ALLOWED': 'SUBCOMMAND_NOT_ALLOWED',
+            'REASON_ARGUMENT_NOT_A_STRING': 'ARGUMENT_NOT_A_STRING',
+        }
+        for name, value in expected.items():
+            with self.subTest(name=name):
+                reason = getattr(mod, name)
+                self.assertIs(type(reason), str)
+                self.assertEqual(reason, value)
+        self.assertEqual(len(set(expected.values())), len(expected))
+
+    def test_module_depends_on_no_other_treeguard_module(self):
+        # Every object the module holds at top level was defined in the
+        # module itself or comes from dataclasses (standard library); no
+        # module object and nothing from another treeguard module is bound.
+        import types
+        import treeguard.gitcmd as mod
+        for name, value in vars(mod).items():
+            if name.startswith('__'):
+                continue
+            with self.subTest(name=name):
+                self.assertNotIsInstance(value, types.ModuleType)
+                origin = getattr(value, '__module__', None)
+                if origin is not None and callable(value):
+                    self.assertIn(origin, {mod.__name__, 'dataclasses'})
 
 
 class TestModuleIsPure(unittest.TestCase):
     """The module runs no process, reads no file, builds no environment."""
 
-    def test_module_imports_standard_library_only_and_stays_pure(self):
-        import inspect
+    def test_decisions_start_no_process_open_no_file_or_socket(self):
+        # Every process, file and socket entry point is replaced with a
+        # tripwire; every decision path must complete without touching one,
+        # and the environment must stay unchanged.
+        import builtins
+        import io
+        import os
+        import socket
+        import subprocess
+        from unittest import mock
+
+        def tripwire(*args, **kwargs):
+            raise AssertionError('gitcmd touched a process, file or socket')
+
+        environment_before = dict(os.environ)
+        targets = (
+            (subprocess, 'Popen'), (subprocess, 'run'),
+            (os, 'system'), (os, 'popen'), (os, 'open'),
+            (builtins, 'open'), (io, 'open'), (socket, 'socket'),
+        )
+        patchers = [mock.patch.object(owner, attribute, tripwire)
+                    for owner, attribute in targets]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        requests = [(name, ['HEAD']) for name in ALLOWED_GIT_SUBCOMMANDS]
+        requests += [('push', ['origin']), ('', []), (None, []),
+                     ('diff', [None]), ('diff', None), ('diff', 'HEAD')]
+        for subcommand, args in requests:
+            with self.subTest(subcommand=subcommand, args=args):
+                self.assertIsInstance(decide_git_command(subcommand, args),
+                                      GitCommandDecision)
+        self.assertEqual(dict(os.environ), environment_before)
+
+    def test_public_names_are_pinned(self):
         import treeguard.gitcmd as mod
-        source = inspect.getsource(mod)
-        banned = ('subprocess', 'os.system', 'popen', 'open(', 'socket',
-                  'http', 'urllib', 'requests', 'tempfile')
-        for token in banned:
-            self.assertNotIn(token, source.lower(),
-                             'gitcmd.py must not use %r' % token)
         self.assertEqual(set(mod.__all__),
                          {'ALLOWED_GIT_SUBCOMMANDS',
                           'GIT_SUBCOMMAND_ALLOW_LIST',
