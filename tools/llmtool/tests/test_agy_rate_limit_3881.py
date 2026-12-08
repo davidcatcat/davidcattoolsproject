@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from llmtool import task_submission_cli as cli
 from llmtool import worker_availability, worker_availability_route
 from llmtool.developer_routes import base
 from llmtool.developer_routes.agy import (
@@ -70,6 +71,17 @@ class _Store:
 
     def get_worker_observations(self):
         return {}
+
+
+class _CaptureStore:
+    """Capture the exact Developer record the AGY refusal writer saves."""
+
+    def __init__(self):
+        self.saved_developer = None
+
+    def compare_and_update(self, task_id, *, expected, developer):
+        self.saved_developer = json.loads(json.dumps(developer))
+        return {'task_id': task_id, 'developer': developer}
 
 
 def _record(code, *, evidence=None, state='BLOCKED'):
@@ -158,6 +170,34 @@ class AgyRouteTests(unittest.TestCase):
                              repr(error.progress)))
         self.assertNotIn(sentinel, rendered)
         self.assertEqual(error.stderr_excerpt, '')
+
+    def test_free_text_refusal_persists_no_stderr_or_provider_text(self):
+        sentinel = 'UNTRUSTED-TEXT-3881'
+        cases = (
+            ('stderr', b'', ('quota ' + sentinel).encode()),
+            ('error field',
+             _agy_result(status='FAILED', error='rate limit ' + sentinel), b''),
+        )
+        for label, stdout, stderr in cases:
+            with self.subTest(source=label):
+                with self.assertRaises(RouteError) as caught:
+                    self.run_route(stdout, stderr=stderr)
+                error = caught.exception
+                self.assertEqual(error.code, AGY_QUOTA_TEXT_UNCONFIRMED)
+                rendered = ' '.join((error.code, repr(error.facts), str(error),
+                                     repr(error.progress), error.stderr_excerpt or ''))
+                self.assertNotIn(sentinel, rendered)
+                store = _CaptureStore()
+                cli._persist_agy_route_refusal(
+                    store, '1' * 32, {'provider_profile': 'agy'}, error, model=MODEL,
+                    result=None, owner_gate_denied=False,
+                    expected_developer={'provider_profile': 'agy'})
+                saved = store.saved_developer
+                self.assertIsNotNone(saved)
+                self.assertEqual(saved['error_code'], AGY_QUOTA_TEXT_UNCONFIRMED)
+                self.assertNotIn(sentinel, json.dumps(saved, sort_keys=True))
+                self.assertNotIn(sentinel, saved.get('stderr_excerpt') or '')
+                self.assertNotIn('provider_evidence', saved.get('execution') or {})
 
 
 class WorkerObservationTests(unittest.TestCase):
