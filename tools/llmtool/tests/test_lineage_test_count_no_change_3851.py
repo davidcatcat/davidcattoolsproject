@@ -195,7 +195,7 @@ class TestLineageTestCountNoChange(unittest.TestCase):
         }
         t3 = _advance_record(
             tid(3), continues=tid(2),
-            claims=[ec2_claim('pr-17-ec2', HEAD, pr=17, attempt=1, repair=r5, state='DISPATCHED')],
+            claims=[ec2_claim('pr-17-ec2', OLD_HEAD, pr=17, attempt=1, repair=r5, state='FAILED')],
         )
         store = DictStore(
             t1, t2, t3,
