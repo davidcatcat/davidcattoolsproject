@@ -36,6 +36,11 @@ CLI_SUBTYPES = {
 CLI_SUBTYPE_OTHER = 'OTHER'
 CLI_MAX_TURNS = 1_000_000
 CLI_MAX_DURATION_MS = 86_400_000
+# #3840: a failed CLI result whose structured api_error_status is one of these
+# is a refused login (expired, invalid or not allowed). Only that int field
+# decides; provider reply text never does.
+AUTH_ERROR_STATUSES = frozenset((401, 403))
+AUTH_FAILURE_CODE = 'CLAUDE_AUTH_FAILED'
 # #3000: metadata-only observation of out-of-scope Read, Glob and Grep calls.
 OUTSIDE_REPO_PLACEHOLDER = '[outside-repo]'
 MAX_OUTSIDE_READ_TARGETS = 64
@@ -111,6 +116,25 @@ def _is_quota_fallback(parsed):
         return dict(parsed) == _quota_fallback()
     except Exception:
         return False
+
+
+def _auth_refusal(parsed):
+    """#3840: the fixed auth refusal; the provider's reply text is withheld.
+
+    The reply of a refused login can name the account or its login state, so
+    the parsed summary and the raw result text are dropped in place (the
+    delegate keeps a reply only from raw "result"), and the stderr excerpt is
+    set to empty so run_route keeps no stderr tail. Structured fields (subtype,
+    is_error, turns, duration, exit code) stay as run evidence.
+    """
+    raw = parsed.get('raw')
+    if type(raw) is dict:
+        raw.pop('result', None)
+    if type(parsed) is dict:
+        parsed['summary'] = ''
+    error = RouteError(AUTH_FAILURE_CODE)
+    error.stderr_excerpt = ''
+    return error
 
 
 def _normalize_read_target(tool_name, tool_input, root):
@@ -470,6 +494,8 @@ class ClaudeRoute(DeveloperRoute):
             # fixed code is kept.
             if _is_quota_fallback(parsed):
                 raise RouteError('CLAUDE_QUOTA_EXHAUSTED')
+            if self.provider_auth_reported(parsed):
+                raise _auth_refusal(parsed)
             raise RouteError('CLAUDE_STATUS_FAILED')
 
     def provider_basis(self, parsed):
@@ -496,6 +522,18 @@ class ClaudeRoute(DeveloperRoute):
                 parsed.get('session_id') == raw['session_id'] and
                 type(raw.get('api_error_status')) is int and
                 raw['api_error_status'] == 429)
+
+    def provider_auth_reported(self, parsed):
+        """#3840: only a parsed Claude CLI JSON error result with api_error_status
+        401 or 403 (an int, never a bool or text). Result text, stderr and the
+        quota-fallback result (raw {}, no session) are never evidence."""
+        raw = parsed.get('raw')
+        return (type(raw) is dict and raw.get('type') == 'result' and
+                raw.get('is_error') is True and
+                _is_canonical_uuid(raw.get('session_id')) and
+                parsed.get('session_id') == raw['session_id'] and
+                type(raw.get('api_error_status')) is int and
+                raw['api_error_status'] in AUTH_ERROR_STATUSES)
 
     def quota_exhausted(self, parsed, stderr):
         if parsed.get('status') == 'DONE':

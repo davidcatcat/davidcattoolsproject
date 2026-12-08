@@ -5,7 +5,7 @@ Holds the quota classification constants and `classify()`, `observe()`,
 `fresh_quota_fail()`, and `quota_refusal()` from `worker_availability.py`.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
@@ -30,6 +30,13 @@ _ROUTE_CODES = {
 _LEGACY_USAGE_ROUTES = frozenset(('claude', 'opencode', 'gw-agent'))
 _TOKEN_FIELDS = ('total_tokens', 'prompt_tokens', 'completion_tokens',
                  'input_tokens', 'output_tokens')
+# #3840: the exact auth refusal code each route stores. It is not a quota
+# result (classify() is unchanged); observe() records it as a quota-layer FAIL
+# that holds until a recovery is recorded (record_owner_recovery), bounded
+# only by the store's longest observation window.
+AUTH_FAILED = 'AUTH_FAILED'
+_AUTH_CODES = {'claude': frozenset(('CLAUDE_AUTH_FAILED',))}
+AUTH_HOLD_FOR = _m.MAX_RESET_WINDOW - timedelta(hours=1)
 
 _REVIEWER_QUOTA_WORKERS = frozenset(('claude-reviewer',))
 _SLUG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$')
@@ -67,6 +74,15 @@ def classify(record):
     return None
 
 
+def auth_failed(record):
+    """#3840: True only when a Task record's Developer stores its route's exact
+    auth refusal code. No state, text or code family is read."""
+    profile, developer = _m._profile(record)
+    codes = _AUTH_CODES.get(profile)
+    code = developer.get('error_code') if type(developer) is dict else None
+    return codes is not None and type(code) is str and code in codes
+
+
 def observe(store, record, *, now=None, reset_at=None):
     """Record one outcome as quota and route observations.
 
@@ -82,17 +98,25 @@ def observe(store, record, *, now=None, reset_at=None):
     #2622: AGY and OpenCode also record their route-failure streak. A result
     that reached the route resets it; route-level failures increment it and
     pause at route_failure_pause_after. A pause is never cleared here.
+
+    #3840: a record with its route's exact auth refusal code (auth_failed)
+    returns AUTH_FAILED and writes a FAIL fresh for AUTH_HOLD_FOR, so dispatch
+    to the worker stays refused until record_owner_recovery records a PASS.
+    No provider text is read or written; the evidence digest names only the
+    Task, assignment, worker and fixed result.
     """
     worker = _m.worker_key(record)
-    result = _m.classify(record)
+    auth = auth_failed(record)
+    result = AUTH_FAILED if auth else _m.classify(record)
     if worker is None or worker in _m.NO_WRITE_WORKERS:
         return None
     observed = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(
         microsecond=0)
     if result is not None:
         status = 'PASS' if result == _m.AVAILABLE else 'FAIL'
-        reset = _m._reset_time(reset_at, observed) if status == 'FAIL' else None
-        fresh_until = reset if reset is not None else observed + _m.FRESH_FOR
+        reset = _m._reset_time(reset_at, observed) if status == 'FAIL' and not auth else None
+        fresh_until = (observed + AUTH_HOLD_FOR if auth else
+                       reset if reset is not None else observed + _m.FRESH_FOR)
         developer = record['developer']
         digest = hashlib.sha256(json.dumps({
             'task_id': record.get('task_id'),

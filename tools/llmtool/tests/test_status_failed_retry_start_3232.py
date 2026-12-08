@@ -1,7 +1,8 @@
 """#3232/#3242: task retry-start runs again a Claude run that failed before any work.
 
-A repair run the Claude CLI ended at once with an error (for example a 401
-expired login) is BLOCKED CLAUDE_STATUS_FAILED. It is not a start failure, a
+A repair run the Claude CLI ended at once with an error is BLOCKED
+CLAUDE_STATUS_FAILED (since #3840 a 401 or 403 login refusal is
+CLAUDE_AUTH_FAILED instead, admitted the same way). It is not a start failure, a
 no-change answer or an unknown outcome, so no command could launch the
 repair again. retry-start now admits it when the stored record proves the
 run did no work; the live D6 check 6 still applies. record_checks (task
@@ -79,8 +80,10 @@ class StatusFailureRetryChecksTests(unittest.TestCase):
                          start_failure.Verdict(False, 6))
 
     def test_other_post_spawn_codes_with_the_same_evidence_stay_refused(self):
+        # #3840: CLAUDE_AUTH_FAILED is admitted with the same evidence
+        # (test_claude_auth_refusal_3840), so it is not in this list.
         for code in sorted(start_failure.NEVER_START_FAILURE_CODES - {
-                'CLAUDE_STATUS_FAILED', 'CLAUDE_QUOTA_EXHAUSTED'}):
+                'CLAUDE_STATUS_FAILED', 'CLAUDE_AUTH_FAILED', 'CLAUDE_QUOTA_EXHAUSTED'}):
             with self.subTest(code=code):
                 self.assertEqual(start_failure.classify(status_failed_record(error_code=code),
                                                         pure.Probe()),
