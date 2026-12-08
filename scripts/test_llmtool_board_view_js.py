@@ -19,9 +19,10 @@ _RUNNER = r"""
 const fs = require("fs");
 const vm = require("vm");
 const box = {};
-vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), box);
+// node -e: the arguments start at process.argv[1] (no script path).
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), box);
 const V = box.BoardView;
-const cards = JSON.parse(process.argv[3]);
+const cards = JSON.parse(process.argv[2]);
 const out = {
   style: [null, "", "office", "plain", "dark", "PLAIN"].map(V.pickStyle),
   fold: [[0, false], [7, false], [8, false], [9, false], [9, true], [42, false], [42, true]]
