@@ -5910,6 +5910,53 @@ _UNREACHABLE_OUTCOME_CODES = frozenset(('SSH_UNAVAILABLE', 'SSH_FAILED'))
 # stayed pending; the wait names the explicit switch back to EC2.
 _HOSTED_UNAVAILABLE_STATUS = 'HOSTED_UNAVAILABLE'
 REMOTE_TEST_HOSTED_UNAVAILABLE = 'REMOTE_TEST_HOSTED_UNAVAILABLE'
+_HOSTED_WORKFLOW_DISABLED_STATUS = 'HOSTED_WORKFLOW_DISABLED'
+HOSTED_WORKFLOW_DISABLED = remote_test.HOSTED_WORKFLOW_DISABLED
+
+
+def _hosted_workflow_disabled_message():
+    """Return the fixed Owner-facing message for a disabled hosted workflow."""
+    return (
+        f'The GitHub-hosted test workflow ({remote_test._HOSTED_WORKFLOW_PATH}) is '
+        f'disabled on GitHub and must be enabled by the Owner before hosted '
+        f'remote tests can run.'
+    )
+
+
+def _latest_hosted_workflow_disabled_outcome(record, d6):
+    """Return the latest exact-head outcome if it is HOSTED_WORKFLOW_DISABLED, else None."""
+    head = d6.get('result_head') if type(d6) is dict else None
+    completion = record.get('completion') if type(record) is dict else None
+    executor_task = completion.get('executor_task_id') if type(completion) is dict else None
+    if type(head) is not str or type(executor_task) is not str:
+        return None
+    outcomes = record.get('remote_test_outcomes', [])
+    if type(outcomes) is not list:
+        return None
+    for outcome in reversed(outcomes):
+        if (type(outcome) is not dict or
+                outcome.get('executor_task') != executor_task or
+                outcome.get('sha') != head):
+            continue
+        if (outcome.get('result') == 'UNAVAILABLE' and
+                outcome.get('code') == HOSTED_WORKFLOW_DISABLED):
+            return outcome
+        return None
+    return None
+
+
+def _hosted_workflow_disabled_wait(record, d6, backend, remote_status, status_receipt):
+    """True when the latest hosted attempt on this head failed because the workflow is disabled."""
+    if not selfdev_test_backend.is_hosted_backend(backend):
+        return False
+    outcome = _latest_hosted_workflow_disabled_outcome(record, d6)
+    if outcome is None:
+        return False
+    if status_receipt is not None:
+        ended = _parse_stamp(status_receipt.get('ended_at') if type(status_receipt) is dict else None)
+        at = _parse_stamp(outcome.get('at'))
+        return ended is not None and at is not None and at > ended
+    return True
 
 
 def _remote_test_hosted_unavailable_count(record, d6):
@@ -6904,6 +6951,8 @@ def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=N
         reason = 'REMOTE_TEST_UNREACHABLE'
     elif remote_status == _HOSTED_UNAVAILABLE_STATUS:
         reason = REMOTE_TEST_HOSTED_UNAVAILABLE
+    elif remote_status == _HOSTED_WORKFLOW_DISABLED_STATUS:
+        reason = HOSTED_WORKFLOW_DISABLED
     else:
         reason = 'REMOTE_TEST_TIMEOUT'
     selected = selfdev_test_backend.DEFAULT_BACKEND if backend is None else backend
@@ -6924,6 +6973,9 @@ def _remote_test_waiting_result(task_id, number, d6, remote_status, *, backend=N
             selfdev_test_backend.is_hosted_backend(selected)):
         # No automatic failover: the wait only names the explicit setting change.
         result['instruction'] = selfdev_test_backend.switch_to_ec2_instruction()
+    elif (remote_status == _HOSTED_WORKFLOW_DISABLED_STATUS and
+            selfdev_test_backend.is_hosted_backend(selected)):
+        result['message'] = _hosted_workflow_disabled_message()
     return [reason, 'OWNER_NOTICE'], result
 
 
@@ -6939,6 +6991,12 @@ def _pre_review_action(record, d6, pr, related, result_head, docs_only=False,
     """
     remote_status, _, status_receipt = ((None, None, None) if docs_only else
                                         _remote_test_status(record, d6, extra_modules))
+    if (not docs_only and
+            _latest_hosted_workflow_disabled_outcome(record, d6) is not None and
+            _hosted_workflow_disabled_wait(
+                record, d6, selfdev_test_backend.read_setting()['backend'],
+                remote_status, status_receipt)):
+        return 'WAITING_OWNER'
     # #3560 slice S1 (R3): with the hosted backend selected, a run that could
     # not be confirmed as started or stayed pending is rerun once on this
     # commit, then waits like an unreachable EC2 runner. Nothing switches. The
@@ -9855,9 +9913,11 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             planned['next'] = result['next']
             planned['result'] = result.get('result')
         if (('REMOTE_TEST_UNREACHABLE' in planned['codes'] or
-                REMOTE_TEST_HOSTED_UNAVAILABLE in planned['codes']) and
+                REMOTE_TEST_HOSTED_UNAVAILABLE in planned['codes'] or
+                HOSTED_WORKFLOW_DISABLED in planned['codes']) and
                 type(result.get('next')) is str):
-            # #3560 slice S1: the stop/wait names the explicit switch instruction.
+            # #3560 slice S1, #3662: the stop/wait names the explicit switch
+            # instruction or disabled-workflow Owner message.
             planned['next'] = result['next']
             planned['result'] = result.get('result')
         if ('DEVELOPER_START_FAILED' in planned['codes'] and
@@ -10450,13 +10510,14 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 # outcome, never that older receipt.
                 hosted_unavailable = (hosted and code in
                                       selfdev_test_backend.HOSTED_UNAVAILABLE_CODES)
+                hosted_disabled = hosted and code == HOSTED_WORKFLOW_DISABLED
                 # #3560 slice S2 (R5): likewise a local attempt that ended
                 # without a receipt reports its own outcome, never an older
                 # receipt on the head.
                 local_no_receipt = local and not (
                     type(remote_result) is dict and
                     type(remote_result.get('receipt_digest')) is str)
-                summary = (None if hosted_unavailable or local_no_receipt else
+                summary = (None if hosted_unavailable or hosted_disabled or local_no_receipt else
                            _remote_test_receipt_summary(fresh_record, d6['result_head']))
                 if summary is not None:
                     result['remote_test'] = summary
@@ -10486,6 +10547,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                     instruction = selfdev_test_backend.switch_to_ec2_instruction()
                     result['instruction'] = instruction
                     review_unknown_next = instruction
+                elif hosted_disabled:
+                    message = _hosted_workflow_disabled_message()
+                    result['message'] = message
+                    review_unknown_next = message
             except Exception as exc:
                 ack_context['failed'] = True
                 codes.append(_refusal(exc, 'remote_test_code'))
@@ -11032,7 +11097,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             ack_context['failed'] = True
             return _advance_refused(task_id, exc.code)
         remote_status, _, status_receipt = _remote_test_status(record, d6)
-        if _hosted_unavailable_wait(record, d6, backend, remote_status, status_receipt):
+        if _hosted_workflow_disabled_wait(record, d6, backend, remote_status, status_receipt):
+            remote_status = _HOSTED_WORKFLOW_DISABLED_STATUS
+            ran_on = selfdev_test_backend.BACKEND_GITHUB_HOSTED
+        elif _hosted_unavailable_wait(record, d6, backend, remote_status, status_receipt):
             # #3560 slice S1 (R3): the hosted run could not start or stayed pending,
             # also when an older timeout or unreachable attempt is on the head.
             remote_status = _HOSTED_UNAVAILABLE_STATUS
@@ -11042,8 +11110,11 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         waiting_codes, result = _remote_test_waiting_result(
             task_id, number, d6, remote_status, backend=backend, attempt_backend=ran_on)
         codes.extend(waiting_codes)
-        if type(result) is dict and type(result.get('instruction')) is str:
-            review_unknown_next = result['instruction']
+        if type(result) is dict:
+            if type(result.get('instruction')) is str:
+                review_unknown_next = result['instruction']
+            elif type(result.get('message')) is str:
+                review_unknown_next = result['message']
     elif step == 'NEEDS_ATTENTION':
         remote_status, _, _ = _remote_test_status(record, d6)
         if remote_status == 'NOT_EXECUTED':
