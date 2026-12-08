@@ -553,19 +553,22 @@ class ReviewRepairTests(unittest.TestCase):
         comment = lambda _path: [_comment(version=2)]
         record['review_dispatch_claim'][0]['version'] = 2
         self.store.put(record)
-        with patch.object(review_repair, '_delegate_repair', return_value=0) as dispatch:
-            result = self.dispatch(auto=True, dispatch_adapter=None, github_get=comment)
-            dispatch.assert_called_once()
-        self.assertTrue(result['replayed'])
-        self.assertEqual(result['repair_task_id'], repair['task_id'])
-        self.assertEqual(self.store.get(TASK)['review_repair_claims'], [earlier, interrupted])
-
-        repair['developer']['dispatch_boundary'] = 'STARTING'
-        self.store.put(repair)
-        with patch.object(review_repair, '_delegate_repair') as dispatch:
-            self._assert_refused('REVIEW_REPAIR_PM_REQUIRED', auto=True, dispatch_adapter=None,
-                                 github_get=comment)
-            dispatch.assert_not_called()
+        expected = (f"llmtool task repair {TASK} --executor-task {EXECUTOR} "
+                    f"--pr {PR} --recover-claim {interrupted['repair_task_id']}")
+        for boundary in ('PREPARED', 'STARTING'):
+            with self.subTest(dispatch_boundary=boundary):
+                repair['developer']['dispatch_boundary'] = boundary
+                self.store.put(repair)
+                with patch.object(review_repair, '_delegate_repair') as dispatch:
+                    result = self.dispatch(auto=True, dispatch_adapter=None,
+                                           github_get=comment)
+                    dispatch.assert_not_called()
+                self.assertFalse(result['replayed'])
+                self.assertEqual(result['repair_task_id'], repair['task_id'])
+                self.assertEqual(result['next_action'], expected)
+                self.assertNotIn('task delegate', result['next_action'])
+                self.assertEqual(self.store.get(TASK)['review_repair_claims'],
+                                 [earlier, interrupted])
 
     def test_failed_claim_starts_a_new_repair_attempt(self):
         self.dispatch()

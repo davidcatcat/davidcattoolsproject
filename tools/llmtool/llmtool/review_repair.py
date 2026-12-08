@@ -1908,6 +1908,18 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
                     _refuse('REPAIR_GUIDANCE_MISMATCH')
             elif existing.get('state') == 'CLAIMED':
                 _refuse('REPAIR_GUIDANCE_MISMATCH')
+        if existing.get('state') == 'UNKNOWN':
+            # #3697 part B (review F1): an UNKNOWN claim leaves that state only
+            # through the documented recovery. A recorded replacement Developer,
+            # even one stopped at a PREPARED dispatch boundary, must not be
+            # delegated again; the next action is the same command task drive
+            # names for the claim.
+            return {'claim': existing, 'repair_task_id': existing.get('repair_task_id'),
+                    'replayed': False,
+                    'next_action': _replayed_next_action(
+                        claim=existing, task_id=task_id, executor_task=executor_task,
+                        repair_task_id=existing.get('repair_task_id'),
+                        packet_version=packet_version)}
         repair_developer = repair_task.get('developer') if type(repair_task) is dict else None
         history = (repair_developer.get('direct_handoffs') or []
                    if type(repair_developer) is dict else [])
