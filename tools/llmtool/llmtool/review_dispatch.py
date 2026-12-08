@@ -2517,6 +2517,26 @@ def _comment_verdict_version(body, binding_line, *, head=None,
     return int(raw_version)
 
 
+def _is_pure_ruling_comment(task_advance, comment, body):
+    """True only for a well-formed ruling comment that carries no verdict marker (#3795).
+
+    ``task_advance._is_ruling_comment`` must accept the comment, and no line
+    (split the same way as that reader) may carry a security_review_verdict
+    marker line. A ruling with such a marker line is a malformed mixed comment
+    (security v92 F1) and is never skipped by the verdict matcher, so it still
+    conflicts. Only a real marker line counts: free text that merely mentions
+    security_review_verdict is accepted by the ruling readers and the ruling
+    output parser, so it does not make the ruling malformed here (security v94
+    F1).
+    """
+    if not task_advance._is_ruling_comment(comment, body):
+        return False
+    for line in body.splitlines():
+        if _SECURITY_VERDICT_MARKER_LINE.match(line.strip()) is not None:
+            return False
+    return True
+
+
 def _find_posted_verdict(comments, login, text, binding_line, *, version=None, head=None,
                          kind=review_classify.KIND_FORMAL):
     """Return (exact comment, conflict, duplicate) from the expected login's comments.
@@ -2527,7 +2547,18 @@ def _find_posted_verdict(comments, login, text, binding_line, *, version=None, h
     be established) whose body differs is a conflict, not a match. Comments of
     a different verdict version are ignored. More than one exact match is a
     duplicate, never an already-posted verdict.
+
+    #3795: a well-formed dispute ruling comment carries the same binding line
+    but no verdict version. It is recognised exactly as the ruling reader in
+    task_advance recognises one (``_is_ruling_comment``) and is ignored here:
+    it neither matches nor conflicts. Rulings are matched by
+    ``_find_posted_ruling``. A malformed comment still conflicts, including a
+    mixed comment that also carries a security_review_verdict marker line
+    (security v92 F1).
     """
+    # task_advance imports this module at load time.
+    from . import task_advance
+
     target_version = (version if type(version) is int and not isinstance(version, bool) and
                       version >= 1 else None)
     match, conflict, duplicate = None, False, False
@@ -2544,6 +2575,8 @@ def _find_posted_verdict(comments, login, text, binding_line, *, version=None, h
             else:
                 duplicate = True
         else:
+            if _is_pure_ruling_comment(task_advance, comment, body):
+                continue
             comment_version = _comment_verdict_version(
                 body, binding_line, head=head, kind=kind)
             if (target_version is not None and comment_version is not None and
