@@ -136,7 +136,7 @@ def failure_excerpt(outputs,work,home):
     # #3811: a module that aborts prints no unittest report block, so keep the
     # filtered tail of its output instead of returning an empty excerpt. Report
     # blocks stay first so a module that prints one keeps its earlier excerpt.
-    tails=[]
+    module_tails=[]
     for offset in range(0,len(outputs),2):
         pair=outputs[offset:offset+2]
         found=[]
@@ -154,7 +154,29 @@ def failure_excerpt(outputs,work,home):
             lines=[]
             for output in pair:
                 lines.extend(output.decode("utf8","replace").splitlines())
-            tails.extend(tail_lines(lines))
+            module_tails.append(tail_lines(lines))
+    # #3811 F1: divide the excerpt budget across aborted modules so an early
+    # long tail cannot consume the whole excerpt and hide a later module's
+    # traceback. Each module keeps its newest lines, as tail_lines did.
+    tails=[]
+    nonempty=[tail for tail in module_tails if tail]
+    if len(nonempty)>1:
+        line_cap=max(1,40//len(nonempty)); byte_cap=max(1,4096//len(nonempty))
+        for tail in nonempty:
+            kept_tail=[]; size=0
+            for line in reversed(tail):
+                encoded=(line+"\n").encode("utf8")
+                if len(kept_tail)>=line_cap or size+len(encoded)>byte_cap:
+                    # #3811 F1: a module whose newest line alone exceeds its
+                    # share still keeps a bounded, filtered final line.
+                    if not kept_tail and size==0 and line_cap>0 and byte_cap>1:
+                        line=line.encode("utf8")[:byte_cap-1].decode("utf8","ignore")
+                        if line: kept_tail.append(line)
+                    break
+                kept_tail.append(line); size+=len(encoded)
+            kept_tail.reverse(); tails.extend(kept_tail)
+    else:
+        for tail in module_tails: tails.extend(tail)
     kept=[]; size=0
     for line in blocks+tails:
         encoded=(line+"\n").encode("utf8")

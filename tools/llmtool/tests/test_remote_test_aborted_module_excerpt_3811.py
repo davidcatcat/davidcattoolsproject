@@ -137,6 +137,30 @@ class AbortedModuleExcerptTests(unittest.TestCase):
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed['failure_excerpt'], excerpt)
 
+    def test_multiple_aborted_modules_each_keep_a_tail(self):
+        first = ('\n'.join(
+            f'first module detail {index:03d}' for index in range(60))
+            + '\nRuntimeError: first boom')
+        second = (
+            'Traceback (most recent call last):\n'
+            f'  File "{WORK}/tests/test_second_module.py", line 7, in <module>\n'
+            '    raise ValueError("second")\n'
+            'ValueError: second boom'
+        )
+        namespace = excerpt_namespace()
+        excerpt = namespace['failure_excerpt'](
+            [first.encode('utf-8'), b'', second.encode('utf-8'), b''], WORK, HOME)
+        self.assertIn('RuntimeError: first boom', excerpt)
+        self.assertIn('ValueError: second boom', excerpt)
+        self.assertIn(
+            '<REMOTE_WORKDIR>/tests/test_second_module.py', excerpt)
+        self.assertLessEqual(len(excerpt.splitlines()), 40)
+        self.assertLessEqual(len(excerpt.encode('utf-8')), 4096)
+        parsed = remote_test._validate_remote_receipt(
+            receipt_bytes(excerpt), sha=SHA, modules=(MODULE,))
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed['failure_excerpt'], excerpt)
+
     def test_unittest_report_block_excerpt_is_unchanged(self):
         output = (
             'FAIL: test_expected (test_remote_test.Case)\n'
