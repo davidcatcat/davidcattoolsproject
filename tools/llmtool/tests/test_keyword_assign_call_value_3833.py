@@ -48,6 +48,33 @@ def _new_file_diff(path, line):
     )
 
 
+def _later_diff(path, line):
+    """A modified-file hunk whose unchanged lines above it are not in the diff."""
+    return (
+        f'diff --git a/{path} b/{path}\n'
+        f'--- a/{path}\n'
+        f'+++ b/{path}\n'
+        '@@ -5,4 +5,5 @@\n'
+        ' def run():\n'
+        '     first = load(other)\n'
+        '     second = load(first)\n'
+        f'+{line}\n'
+        '     return second\n'
+    )
+
+
+_SOURCE = (
+    '"""Module."""\n'
+    '\n'
+    'import os\n'
+    '\n'
+    'def run():\n'
+    '    first = load(other)\n'
+    '    second = load(first)\n'
+    '    return second\n'
+)
+
+
 def _developer(artifact, path):
     return {
         'assignment_id': new_id(), 'selection_source': 'PM',
@@ -122,6 +149,17 @@ class PythonValueReleaseTests(unittest.TestCase):
         self.assertFalse(_store_refuses(artifact, 'src.py'))
         self.assertFalse(_route_refuses(artifact, 'src.py'))
 
+    def test_later_python_assignment_after_omitted_lines_is_admitted(self):
+        # F1: the hunk starts below line 1, so no pre-image supplies the lines
+        # above it. The store and the route must still reach the same decision.
+        line = f'{KW} = load_value(other)'
+        artifact = _later_diff('src.py', line)
+        self.assertTrue(_emitted_sensitive(line))
+        self.assertFalse(_store_refuses(artifact, 'src.py'))
+        self.assertFalse(_route_refuses(artifact, 'src.py'))
+        self.assertFalse(_strict_developer_output_rejection(
+            artifact, ['src.py'], sources=lambda path: _SOURCE))
+
     def test_literal_values_are_still_refused(self):
         cases = (
             ('string', f'{KW} = "x"'),
@@ -138,6 +176,11 @@ class PythonValueReleaseTests(unittest.TestCase):
         for path in ('pkg/mod.pyi', 'notes.txt', 'out/run.log'):
             with self.subTest(path=path):
                 artifact = _diff(path, f'{KW} = other')
+                self.assertTrue(_store_refuses(artifact, path))
+                self.assertTrue(_route_refuses(artifact, path))
+        for path in ('pkg/mod.pyi', 'notes.txt'):
+            with self.subTest(path=path, hunk='later'):
+                artifact = _later_diff(path, f'{KW} = other')
                 self.assertTrue(_store_refuses(artifact, path))
                 self.assertTrue(_route_refuses(artifact, path))
         # Text with no file type is judged by the unchanged shared screen.
@@ -157,6 +200,20 @@ class StoreAndRouteAgreementTests(unittest.TestCase):
         for name, path, line in cases:
             with self.subTest(case=name):
                 artifact = _diff(path, line)
+                self.assertEqual(_store_refuses(artifact, path),
+                                 _route_refuses(artifact, path))
+
+    def test_store_and_route_agree_after_omitted_lines(self):
+        cases = (
+            ('python call', 'src.py', f'{KW} = load_value(other)'),
+            ('python name', 'src.py', f'{PW} = other'),
+            ('python attribute', 'src.py', f'{SC} = config.value'),
+            ('stub bare name', 'pkg/mod.pyi', f'{KW} = other'),
+            ('plain text', 'notes.txt', f'{SC} = other'),
+        )
+        for name, path, line in cases:
+            with self.subTest(case=name):
+                artifact = _later_diff(path, line)
                 self.assertEqual(_store_refuses(artifact, path),
                                  _route_refuses(artifact, path))
 

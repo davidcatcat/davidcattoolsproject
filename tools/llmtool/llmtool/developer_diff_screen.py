@@ -30,8 +30,11 @@ cannot reach past its own line, so it cannot cover an added line. Unchanged
 lines come from the diff alone only when no unchanged line comes before the
 block's hunk (the file's first lines or a new file). Otherwise they come from
 the caller's pre-image source, and every context and removed line must match
-that source at its stated position. If those lines are unavailable or do not
-match, the match stays refused.
+that source at its stated position. If a promised source is unavailable or
+does not match, the match stays refused. When no source is available at all,
+the lines above the first hunk cannot be checked: the diff's own new-side
+fragment must still parse as code, and string text that only looks like an
+assignment is not released on that path.
 
 Fail closed: a malformed diff, an unknown file type, a block that does not
 parse, a prefix that is unknown or does not tokenize, any parser error, or any
@@ -205,10 +208,11 @@ def _old_lines(path, operation, sources):
 def _new_side_prefix(events, upto, old):
     """Rebuild the new-side lines before a block, or None if they are unknown.
 
-    ``old`` is the pre-image as lines. When it is None, only the diff's own
-    lines are available, so no unchanged line may precede any hunk.
+    ``old`` is the pre-image as lines. When it is None, lines above the first
+    hunk are unavailable, so the rebuild starts at that hunk and the caller is
+    told the prefix is incomplete.
     """
-    new, cursor = [], 0
+    new, cursor, incomplete = [], 0, False
     for kind, item in events[:upto]:
         if kind == '@':
             if item is None:
@@ -217,11 +221,17 @@ def _new_side_prefix(events, upto, old):
             if old_before < cursor:
                 return None
             if old_before > cursor:
-                if old is None or old_before > len(old):
-                    return None
-                new.extend(old[cursor:old_before])
-                cursor = old_before
-            if len(new) != new_before:
+                if old is None:
+                    # Without a pre-image the lines above this hunk are unknown.
+                    # Keep the lines the diff itself carries and report the gap.
+                    incomplete = True
+                    cursor = old_before
+                else:
+                    if old_before > len(old):
+                        return None
+                    new.extend(old[cursor:old_before])
+                    cursor = old_before
+            if not incomplete and len(new) != new_before:
                 return None
         elif kind in (' ', '-'):
             if old is not None and (cursor >= len(old) or old[cursor] != item):
@@ -233,7 +243,7 @@ def _new_side_prefix(events, upto, old):
             new.append(item)
         else:
             return None
-    return new
+    return new, incomplete
 
 
 def _opens_nothing(head, origins):
@@ -245,24 +255,52 @@ def _opens_nothing(head, origins):
     old = cache[path]
     if sources is not None and old is None and paths.get(path) != 'new':
         return False  # A source was promised for this file and is unavailable.
-    prefix = _new_side_prefix(events, upto, old)
-    if prefix is None:
+    result = _new_side_prefix(events, upto, old)
+    if result is None:
         return False
+    prefix, incomplete = result
     if not prefix:
-        return True
+        return not incomplete or _incomplete_prefix_ok(prefix, '')
     source = ''.join(line + '\n' for line in prefix)
     if '\r' in source or '\0' in source:
         return False
     stack = []
     state = _tokens_close(source, stack)
+    closers = ''
     if state is not False:
-        return state is True
-    if not stack:
+        safe = state is True
+    elif not stack:
         return False
-    # The prefix may end inside open brackets. Close them and tokenize again.
-    # A string still open would absorb the closers and still be unterminated.
-    closers = ''.join(_OPENERS[opener] for opener in reversed(stack))
-    return _tokens_close(source + closers + '\n', []) is True
+    else:
+        # The prefix may end inside open brackets. Close them and tokenize again.
+        # A string still open would absorb the closers and still be unterminated.
+        closers = ''.join(_OPENERS[opener] for opener in reversed(stack))
+        safe = _tokens_close(source + closers + '\n', []) is True
+    # When the pre-image is unavailable, the lines above the first hunk cannot
+    # be checked. The known fragment must still parse as code, so string text
+    # that happens to look like an assignment is not released on that path.
+    return safe and (not incomplete or _incomplete_prefix_ok(prefix, closers))
+
+
+def _incomplete_prefix_ok(prefix, closers):
+    """True when the known part of a prefix is code, not string text.
+
+    Only used when no pre-image is available. The common indentation is
+    removed so a fragment from inside a block parses on its own; open brackets
+    are closed first. Anything that does not parse keeps the shared refusal.
+    """
+    indents = [line[:len(line) - len(line.lstrip(' \t'))]
+               for line in prefix if line.strip(' \t')]
+    common = os.path.commonprefix(indents) if indents else ''
+    text = '\n'.join(line[len(common):] if line.strip(' \t') else ''
+                     for line in prefix)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            ast.parse(text + closers + '\n')
+    except Exception:
+        return False
+    return True
 
 
 def _tokens_close(source, stack):

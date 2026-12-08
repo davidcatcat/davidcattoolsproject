@@ -341,7 +341,9 @@ class UnchangedLinesTests(unittest.TestCase):
 
     def test_unavailable_unchanged_lines_keep_the_refusal(self):
         source = _module_source()
-        value = _insert_diff(source, 12, [f'    {KW} = load(first)'])
+        # A literal value stays refused whatever the pre-image is; the call and
+        # name forms are released by the .py rule even when no source is read.
+        value = _insert_diff(source, 12, [f'    {KW} = "{VALUE}"'])
         self.assertEqual(_strict_developer_output_rejection(value, [PY]), CODE)
 
         def missing(path):
