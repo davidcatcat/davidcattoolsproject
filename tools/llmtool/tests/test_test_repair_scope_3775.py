@@ -426,5 +426,174 @@ class TestAdvancePrecheckTest(unittest.TestCase):
                       source[precheck:same])
 
 
+# A hosted workflow job failure (#1502 WP-D D11): no receipt, a ci_failure.
+CHECK = 'hosted-job-3775'
+CHECK_RUN = 37750
+
+
+def _ci_failure(modules):
+    return {'head': HEAD, 'check_name': CHECK, 'check_run_id': CHECK_RUN,
+            'conclusion': 'failure', 'excerpt': '', 'failing_tests': [],
+            'failing_modules': list(modules), 'details_unavailable': True}
+
+
+class _CiHarness(_Harness):
+    """Runs review_repair.repair_review for one hosted job failure."""
+
+    def __init__(self, testcase, task, **kwargs):
+        super().__init__(testcase, task, **kwargs)
+        patch = mock.patch.object(review_repair, '_ci_repair_checks',
+                                  lambda value=None: (CHECK,))
+        patch.start()
+        testcase.addCleanup(patch.stop)
+
+    def run_ci(self, ci_failure):
+        with _Raises() as caught:
+            review_repair.repair_review(
+                store=self.store, task_id=TASK_ID, executor_task=EXECUTOR,
+                pr_number=PR, current_head=lambda task, executor: HEAD,
+                repair_task_recorder=self._recorder, ci_failure=ci_failure)
+        return caught
+
+
+class CiFailureScopeGateTest(unittest.TestCase):
+    """#3775 A3: the gate on a repair started from a hosted workflow job failure."""
+
+    assertStopped = TestRepairScopeGateTest.assertStopped
+    assertRepairStarted = TestRepairScopeGateTest.assertRepairStarted
+
+    def test_ci_module_in_neither_read_nor_write_refuses_before_claim_or_count(self):
+        harness = _CiHarness(self, _task())
+        caught = harness.run_ci(_ci_failure(['test_review_dispatch_classify_2680']))
+        self.assertStopped(caught, harness, [OUTSIDE_TEST])
+        self.assertEqual(harness.tracked_calls, [('d6-root-3775', HEAD)])
+
+    def test_ci_names_at_most_eight_files(self):
+        outside = [f'tools/llmtool/tests/test_outside_{index}.py' for index in range(10)]
+        harness = _CiHarness(self, _task(), tracked=TRACKED + outside)
+        caught = harness.run_ci(_ci_failure(outside))
+        self.assertStopped(caught, harness, outside[:8])
+
+    def test_ci_module_in_write_starts_the_repair(self):
+        harness = _CiHarness(self, _task())
+        self.assertRepairStarted(harness.run_ci(_ci_failure([WRITE_TEST])), harness)
+
+    def test_ci_module_in_read_only_starts_the_repair(self):
+        harness = _CiHarness(self, _task())
+        caught = harness.run_ci(_ci_failure([READ_TEST]))
+        self.assertRepairStarted(caught, harness)
+        self.assertNotIn(READ_TEST, harness.recorded[0]['developer']['write_paths'])
+
+    def test_ci_without_usable_or_mappable_modules_starts_the_repair(self):
+        for modules in ([], ['not a module'], ['test_twice'], ['test_missing_3775']):
+            with self.subTest(modules=modules):
+                harness = _CiHarness(self, _task())
+                self.assertRepairStarted(harness.run_ci(_ci_failure(modules)), harness)
+        failure = _ci_failure([])
+        del failure['failing_modules']
+        harness = _CiHarness(self, _task())
+        self.assertRepairStarted(harness.run_ci(failure), harness)
+
+    def test_ci_unreadable_tracked_files_start_the_repair(self):
+        harness = _CiHarness(self, _task(), tracked_error=OSError('ls-tree failed'))
+        self.assertRepairStarted(harness.run_ci(_ci_failure([OUTSIDE_TEST])), harness)
+
+
+class CiAdvanceStopTest(unittest.TestCase):
+    """#3775 A3: task advance stops a hosted job failure repair with the same step."""
+
+    def route(self, task, modules, *, invoke=None, same_failure=None, used_up=False):
+        run = {'name': CHECK, 'id': CHECK_RUN, 'conclusion': 'failure'}
+        calls = []
+
+        def default_invoke(**kwargs):
+            calls.append(kwargs)
+            return {'claim': 'started'}
+
+        patches = [
+            mock.patch.object(task_advance, '_default_ci_profile',
+                              lambda: types.SimpleNamespace(
+                                  macos_check='mac-check-3775',
+                                  linux_code_check='linux-check-3775')),
+            mock.patch.object(task_advance, '_ci_failure_overlap_status',
+                              lambda *args, **kwargs: (
+                                  task_advance.ci_failure_overlap.UNKNOWN, list(modules))),
+            mock.patch.object(task_advance, '_same_out_of_write_failure',
+                              lambda *args, **kwargs: same_failure),
+            mock.patch.object(task_advance, '_test_family_used_up',
+                              lambda *args, **kwargs: used_up),
+            mock.patch.object(task_advance, '_ci_failure_details',
+                              lambda *args, **kwargs: ('', [], list(modules), None, None, True)),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        value = task_advance._route_ci_failure(
+            store=_Store(task), record=task, task_id=TASK_ID, executor_task=EXECUTOR,
+            number=PR, d6=D6, related={}, run=run, fail_code='REQUIRED_CI_FAILED',
+            github_get=None, repair_review_call=invoke or default_invoke)
+        return value, calls
+
+    def assertScopeStop(self, value, files):
+        step, codes, result = value
+        self.assertEqual(step, 'STOPPED')
+        self.assertEqual(codes, [CODE])
+        self.assertEqual(result['code'], CODE)
+        self.assertEqual(result['failing_test_files'], files)
+        self.assertEqual(result['next_step'], task_advance.TEST_REPAIR_SCOPE_NEXT)
+        self.assertEqual((result['check'], result['check_run_id'], result['head']),
+                         (CHECK, CHECK_RUN, HEAD))
+
+    def test_outside_module_stops_before_any_repair_call(self):
+        task = _task()
+        harness = _Harness(self, task)
+        value, calls = self.route(task, ['test_review_dispatch_classify_2680'])
+        self.assertScopeStop(value, [OUTSIDE_TEST])
+        self.assertEqual(calls, [])
+        self.assertEqual(harness.recorded, [])
+        self.assertEqual(harness.count_reads, [])
+
+    def test_stop_comes_before_the_same_failure_and_limit_shortcuts(self):
+        task = _task()
+        _Harness(self, task)
+        value, calls = self.route(task, [OUTSIDE_TEST],
+                                  same_failure={'code': 'SAME_FAILURE'}, used_up=True)
+        self.assertScopeStop(value, [OUTSIDE_TEST])
+        self.assertEqual(calls, [])
+
+    def test_write_read_only_and_unmapped_modules_start_the_repair(self):
+        for modules in ([WRITE_TEST], [READ_TEST], [], ['test_twice'], ['test_missing_3775']):
+            with self.subTest(modules=modules):
+                task = _task()
+                _Harness(self, task)
+                value, calls = self.route(task, modules)
+                self.assertEqual(value, ('CI_FAILED', [], {'claim': 'started'}))
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]['ci_failure']['failing_modules'], modules)
+
+    def test_repair_refusal_becomes_the_same_stopped_step(self):
+        # The precheck finds nothing (tracked files unreadable here), and
+        # review_repair's own gate refuses: advance stops with the same step.
+        task = _task()
+        _Harness(self, task, tracked_error=OSError('ls-tree failed'))
+
+        def refuse(**kwargs):
+            error = LLMToolError('Review repair refused; details omitted')
+            error.review_repair_code = CODE
+            error.review_repair_paths = (OUTSIDE_TEST,)
+            raise error
+
+        value, _calls = self.route(task, [OUTSIDE_TEST], invoke=refuse)
+        self.assertScopeStop(value, [OUTSIDE_TEST])
+
+    def test_live_claim_on_the_head_is_left_to_the_replay(self):
+        task = _task()
+        task['review_repair_claims'] = [{'head_sha': HEAD, 'state': 'DISPATCHED'}]
+        harness = _Harness(self, task)
+        self.assertIsNone(task_advance._ci_test_repair_scope_precheck(
+            task, EXECUTOR, D6, [OUTSIDE_TEST], {'name': CHECK, 'id': CHECK_RUN}))
+        self.assertEqual(harness.tracked_calls, [])
+
+
 if __name__ == '__main__':
     unittest.main()

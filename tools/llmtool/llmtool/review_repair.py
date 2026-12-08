@@ -1373,6 +1373,18 @@ def test_repair_scope_missing(task, developer, receipt, details, executor_task, 
     return missing
 
 
+def ci_failure_scope_details(ci_failure):
+    """#3775: the failing modules of a hosted workflow job failure, as repair details.
+
+    A CI failure has no receipt; its failing_modules list is read the way a
+    receipt's repair details are. No usable list gives None (no refusal).
+    """
+    modules = ci_failure.get('failing_modules') if type(ci_failure) is dict else None
+    if type(modules) is not list:
+        return None
+    return {'failing_modules': list(modules)}
+
+
 def _test_scope_gate(task, developer, receipt, details, executor_task, failed_head):
     """#3775: refuse a test repair whose failing test module is in neither read nor write.
 
@@ -2124,6 +2136,12 @@ def repair_review(*, store, task_id, executor_task, pr_number, family=None, gith
             # before any count is read or claim written, for a PM spec correction.
             _test_scope_gate(task, scope_developer, remote_test_receipt,
                              remote_test_details, executor_task, packet['failed_head'])
+        elif ci_failure is not None:
+            # #3775: the same stop for a hosted workflow job failure, on the
+            # failing modules of the validated ci_failure.
+            _test_scope_gate(task, scope_developer, None,
+                             ci_failure_scope_details(ci_failure),
+                             executor_task, packet['failed_head'])
         if auto and not test_failure:
             # Checked only here, under the chain lock, on a fresh read of this
             # Task: a claim committed since the first read is seen.

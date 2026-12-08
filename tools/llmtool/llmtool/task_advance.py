@@ -2475,6 +2475,41 @@ def _test_repair_scope_precheck(record, executor_task, d6, failure_receipt):
     return _test_repair_scope_result(missing)
 
 
+def _ci_test_repair_scope_precheck(record, executor_task, d6, failing_modules, run):
+    """#3775: the scope stop for a hosted workflow job failure, before the shortcuts.
+
+    failing_modules are the failing test modules advance read from the failed
+    check. As for a FAIL receipt, a module that maps to exactly one tracked test
+    file in neither the Task read nor write stops with TEST_REPAIR_SCOPE_MISSING
+    before the same-failure and repair-limit shortcuts; a live repair claim on
+    the head is left to review_repair's replay. Returns the (step, codes,
+    result) stop naming the check, or None when the repair path is unchanged.
+    """
+    head = d6.get('result_head') if type(d6) is dict else None
+    if (type(record) is not dict or type(head) is not str or
+            type(failing_modules) is not list or not failing_modules or
+            _live_repair_claim(record, head)):
+        return None
+    try:
+        missing = review_repair.test_repair_scope_missing(
+            record, record.get('developer'), None,
+            review_repair.ci_failure_scope_details({'failing_modules': failing_modules}),
+            executor_task, head)
+    except Exception:
+        return None
+    if not missing:
+        return None
+    return _ci_test_repair_scope_result(_test_repair_scope_result(missing), run, head)
+
+
+def _ci_test_repair_scope_result(stop, run, head):
+    """A CI TEST_REPAIR_SCOPE_MISSING stop whose result also names the check and head."""
+    step, codes, result = stop
+    if type(run) is dict:
+        result = dict(result, check=run.get('name'), check_run_id=run.get('id'), head=head)
+    return step, codes, result
+
+
 def _test_repair_scope_result(raw):
     """(step, codes, result) of a TEST_REPAIR_SCOPE_MISSING stop naming raw's files."""
     code = review_repair.TEST_REPAIR_SCOPE_MISSING
@@ -2878,6 +2913,12 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
                     ),
                 },
             )
+        # #3775: a failing test module in neither read nor write stops before the
+        # same-failure and repair-limit shortcuts below; nothing is claimed or counted.
+        scope_stop = _ci_test_repair_scope_precheck(
+            record, executor_task, d6, failing_modules, run)
+        if scope_stop is not None:
+            return scope_stop
         # #3319: the same failing set outside write as after the last counted repair.
         # The earlier failure may be on this check, the other CI check, or an EC2 or
         # hosted remote-test receipt, so all three are read. It is judged before the
@@ -2944,6 +2985,10 @@ def _route_ci_failure(*, store, record, task_id, executor_task, number, d6, rela
         code = _refusal(exc, 'review_repair_code')
         if code == 'REPAIR_LIMIT_REACHED':
             return 'STOPPED', ['TEST_FAIL_LIMIT_REACHED'], None
+        if code == review_repair.TEST_REPAIR_SCOPE_MISSING:
+            # #3775: a failing test module in neither read nor write; nothing
+            # was claimed or counted.
+            return _ci_test_repair_scope_result(_test_repair_scope_stop(exc), run, head)
         return 'CI_FAILED', [fail_code, code], None
     # No codes: task drive goes on to WAITING_REPAIR like the EC2 repair path.
     return 'CI_FAILED', [], result
