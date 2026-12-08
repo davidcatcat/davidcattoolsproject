@@ -49,6 +49,21 @@ class AccountSigninResult:
         return self.is_error is not None
 
 
+def _reject_duplicate_keys(pairs):
+    """Build a mapping from JSON object pairs, rejecting duplicate keys.
+
+    The Claude route rejects a result object that repeats a key because
+    the surviving value is ambiguous; ``json.loads`` would otherwise keep
+    the last one silently.
+    """
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key: %r" % (key,))
+        result[key] = value
+    return result
+
+
 def parse_account_signin_result(raw: Optional[str]) -> AccountSigninResult:
     """Read the sign-in facts from raw probe result text; never raises.
 
@@ -57,19 +72,19 @@ def parse_account_signin_result(raw: Optional[str]) -> AccountSigninResult:
     yield the shape the Claude route reads -- text that is not one JSON
     object, a missing or non-boolean ``is_error``, a missing or
     non-string ``subtype``, a ``subtype`` that contradicts ``is_error``
-    (``"success"`` is a good run), or a non-integer ``api_error_status``
-    on an error -- return an unreadable result. The facts are never
-    guessed.
+    (``"success"`` is a good run), a duplicate key in the result object,
+    or a non-integer ``api_error_status`` -- return an unreadable result.
+    The facts are never guessed.
     """
     if not isinstance(raw, str):
         return AccountSigninResult(is_error=None, auth_error=False)
     try:
-        result = json.loads(raw)
+        result = json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
         is_error = result["is_error"]
     except Exception:
-        # Not valid JSON, not one JSON object at the top level, no
-        # "is_error" key, or a decoder limit hit on very long or deeply
-        # nested text.
+        # Not valid JSON, not one JSON object at the top level, a
+        # duplicate key, no "is_error" key, or a decoder limit hit on
+        # very long or deeply nested text.
         return AccountSigninResult(is_error=None, auth_error=False)
     if type(is_error) is not bool:
         # is_error must be a real boolean; 0/1, strings and lists are not
@@ -80,29 +95,32 @@ def parse_account_signin_result(raw: Optional[str]) -> AccountSigninResult:
         # A missing or non-string subtype is not the shape the Claude
         # route reads; do not guess.
         return AccountSigninResult(is_error=None, auth_error=False)
+    if "api_error_status" in result:
+        status = result["api_error_status"]
+        if type(status) is not int:
+            # A present but non-integer api_error_status (null, string,
+            # float, boolean) is not the shape the Claude route reads; do
+            # not guess. This applies to a success result too.
+            return AccountSigninResult(is_error=None, auth_error=False)
+    else:
+        status = None
     if is_error is False:
         if subtype != "success":
             # A non-error result reporting any other subtype is a
             # contradictory shape the route classifies as an error; do
             # not guess.
             return AccountSigninResult(is_error=None, auth_error=False)
-        # A success result reads as no error; api_error_status does not
-        # apply to one.
+        # A success result reads as no error; a well-typed status does
+        # not make it an authentication error.
         return AccountSigninResult(is_error=False, auth_error=False)
     if subtype == "success":
         # An error result reporting the "success" subtype (a good run)
         # is a contradictory shape; do not guess.
         return AccountSigninResult(is_error=None, auth_error=False)
-    if "api_error_status" not in result:
+    if status is None:
         # An error whose result object has no status field at all reads
         # as an error that is not an authentication error.
         return AccountSigninResult(is_error=True, auth_error=False)
-    status = result["api_error_status"]
-    if type(status) is not int:
-        # A present but non-integer api_error_status (null, string,
-        # float, boolean) is not the shape the Claude route reads; do
-        # not guess.
-        return AccountSigninResult(is_error=None, auth_error=False)
     return AccountSigninResult(
         is_error=True, auth_error=status in _AUTH_ERROR_STATUSES
     )

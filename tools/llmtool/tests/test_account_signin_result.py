@@ -181,6 +181,21 @@ class UnreadableTests(unittest.TestCase):
                         "api_error_status": 401})
         )
 
+    def test_duplicate_key_is_unreadable(self):
+        # The route rejects a result object with a repeated key; the
+        # ambiguous value must not be classified.
+        self._assert_unreadable(
+            '{"is_error": true, "is_error": false, "subtype": "success"}'
+        )
+
+    def test_success_result_with_non_integer_status_is_unreadable(self):
+        # A present non-integer api_error_status is checked even on a
+        # success result; it must read as unreadable.
+        self._assert_unreadable(
+            json.dumps({"is_error": False, "subtype": "success",
+                        "api_error_status": "401"})
+        )
+
     def test_non_boolean_is_error_string_is_unreadable(self):
         self._assert_unreadable(
             json.dumps({"is_error": "false", "subtype": "success"})
