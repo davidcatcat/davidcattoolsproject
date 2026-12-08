@@ -6128,6 +6128,26 @@ def _agy_blocked_run_ended(developer):
 _D6_UNSET = object()
 
 
+def _d6_clean_at_head(head, d6, record):
+    """True when d6 (or the live D6 read from record) is clean at head."""
+    if d6 is _D6_UNSET:
+        # The record-only read must still check the live D6, never trust the
+        # record's own fields alone.
+        completion = record.get('completion') if type(record) is dict else None
+        executor_task = (completion.get('executor_task_id')
+                         if type(completion) is dict else None)
+        if type(executor_task) is not str:
+            return False
+        try:
+            d6 = _d6_snapshot(record, executor_task)
+        except Exception:
+            return False
+    if type(d6) is not dict:
+        return False
+    return (d6.get('dirty') is False and d6.get('state') != 'DIRTY' and
+            d6.get('result_head') == head and d6.get('recorded_result_head') == head)
+
+
 def _agy_exit_nonzero_run_ended(developer, d6=_D6_UNSET, record=None):
     """#3794: True only for an AGY non-zero exit whose run ended and left nothing.
 
@@ -6165,22 +6185,48 @@ def _agy_exit_nonzero_run_ended(developer, d6=_D6_UNSET, record=None):
     head = developer.get('source_sha')
     if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
         return False
-    if d6 is _D6_UNSET:
-        # The record-only read must still check the live D6, never trust the
-        # record's own fields alone.
-        completion = record.get('completion') if type(record) is dict else None
-        executor_task = (completion.get('executor_task_id')
-                         if type(completion) is dict else None)
-        if type(executor_task) is not str:
-            return False
-        try:
-            d6 = _d6_snapshot(record, executor_task)
-        except Exception:
-            return False
-    if type(d6) is not dict:
+    return _d6_clean_at_head(head, d6, record)
+
+
+def _claude_quota_partial_run_ended(developer, d6=_D6_UNSET, record=None):
+    """#3828: True only for a Claude quota stop after partial work with a clean D6.
+
+    When a Claude Developer run hits CLAUDE_QUOTA_EXHAUSTED after changing
+    files, it records state BLOCKED with error_code CLAUDE_QUOTA_EXHAUSTED,
+    no artifact, execution status BLOCKED with cleanup CONFIRMED, and
+    progress with state QUOTA_EXHAUSTED and non-empty changed_files. Unlike
+    a no-change quota stop (which passes start_failure.retry_checks), this
+    run did work and cannot use task retry-start. Once the live D6 is clean
+    at the run's claim head (source_sha, with both observed and recorded
+    result heads on that head), it derives BLOCKED so advance offers
+    REPAIR_RETRY and the manual review repair retry admits it. A dirty or
+    moved D6, missing or unconfirmed cleanup, a committed result, a no-change
+    quota stop, or another route keeps its former outcome.
+    """
+    if (type(developer) is not dict or developer.get('provider_profile') != 'claude' or
+            developer.get('state') != 'BLOCKED' or
+            developer.get('error_code') != 'CLAUDE_QUOTA_EXHAUSTED'):
         return False
-    return (d6.get('dirty') is False and d6.get('state') != 'DIRTY' and
-            d6.get('result_head') == head and d6.get('recorded_result_head') == head)
+    if developer.get('artifact') is not None or developer.get('artifact_sha256') is not None:
+        return False
+    execution = developer.get('execution')
+    if (type(execution) is not dict or
+            execution.get('status') != 'BLOCKED' or
+            execution.get('cleanup_status') != 'CONFIRMED'):
+        return False
+    head = developer.get('source_sha')
+    if type(head) is not str or re.fullmatch(r'[0-9a-f]{40}', head) is None:
+        return False
+    progress = developer.get('progress')
+    if (type(progress) is not dict or
+            progress.get('state') != 'QUOTA_EXHAUSTED' or
+            progress.get('head_sha') != head):
+        return False
+    changed = progress.get('changed_files')
+    if (type(changed) is not list or not changed or
+            any(type(path) is not str or not path for path in changed)):
+        return False
+    return _d6_clean_at_head(head, d6, record)
 
 
 def _empty_direct_diff(developer):
@@ -6229,6 +6275,8 @@ def derive_repair_state(repair_record, *, d6=_D6_UNSET):
     if _agy_blocked_run_ended(developer):
         return 'BLOCKED'
     if _agy_exit_nonzero_run_ended(developer, d6, repair_record):
+        return 'BLOCKED'
+    if _claude_quota_partial_run_ended(developer, d6, repair_record):
         return 'BLOCKED'
     profile = developer.get('provider_profile') if type(developer) is dict else None
     route_check = _START_FAILURE_ROUTE_CHECKS.get(profile)
