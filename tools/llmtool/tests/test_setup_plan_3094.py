@@ -113,7 +113,7 @@ class FixedOrderTests(unittest.TestCase):
                 setup_plan.doctor, 'collect_doctor_components',
                 return_value=[component()]):
             plan = setup_plan.build_setup_plan(
-                home='/nonexistent/setup-plan-home', env={}, readiness=True)
+                home=str(Path.home()), env=dict(os.environ), readiness=True)
         step = plan.steps[0]
         self.assertEqual(step.status, setup_plan.STATUS_PLANNED)
         self.assertEqual(step.plan.components, (component(),))
@@ -258,9 +258,73 @@ class RefusalTests(unittest.TestCase):
 
 
 class ReadinessContextTests(unittest.TestCase):
+    def _build(self, *, home, env, **overrides):
+        values = dict(home=home, env=env, readiness=True)
+        values.update(overrides)
+        with patch.object(
+                setup_plan.doctor, 'collect_doctor_components',
+                return_value=[component()]) as collect:
+            return setup_plan.build_setup_plan(**values), collect
+
+    def test_automatic_readiness_uses_only_the_ambient_context(self):
+        plan, collect = self._build(
+            home=str(Path.home()), env=dict(os.environ))
+        collect.assert_called_once_with()
+        step = plan.steps[0]
+        self.assertEqual(step.status, setup_plan.STATUS_PLANNED)
+        self.assertEqual(step.plan.components, (component(),))
+
+    def test_a_different_home_refuses_without_collecting(self):
+        home = os.path.join(str(Path.home()), 'setup-plan-3094-other-home')
+        plan, collect = self._build(home=home, env=dict(os.environ))
+        collect.assert_not_called()
+        step = plan.steps[0]
+        self.assertEqual(step.status, setup_plan.STATUS_REFUSED)
+        self.assertEqual(step.code, setup_plan.SETUP_PLAN_FAILED)
+        self.assertIsNone(step.plan)
+        self.assertFalse(plan.appliable)
+        self.assertNotIn(home, repr(plan))
+
+    def test_a_different_environment_path_refuses_without_collecting(self):
+        env = dict(os.environ)
+        env['PATH'] = os.path.join(str(Path.home()),
+                                   'setup-plan-3094-bin')
+        plan, collect = self._build(home=str(Path.home()), env=env)
+        collect.assert_not_called()
+        step = plan.steps[0]
+        self.assertEqual(step.status, setup_plan.STATUS_REFUSED)
+        self.assertEqual(step.code, setup_plan.SETUP_PLAN_FAILED)
+        self.assertFalse(plan.appliable)
+        self.assertNotIn(env['PATH'], repr(plan))
+
+    def test_a_context_refusal_keeps_the_other_steps_and_blocks(self):
+        home = os.path.join(str(Path.home()), 'setup-plan-3094-other-home')
+        with patch.object(
+                setup_plan.user_config_plan, 'build_user_config_plan',
+                side_effect=fake_user_config()), patch.object(
+                setup_plan.project_register_plan, 'build_register_plan',
+                side_effect=fake_register()):
+            refused = setup_plan.build_setup_plan(
+                home=home, env=dict(os.environ), readiness=True,
+                user_config=b'{}',
+                project_register={'key': 'example',
+                                  'config_path': '/nonexistent/cfg'})
+            not_requested = setup_plan.build_setup_plan(
+                home=home, env=dict(os.environ), readiness=False,
+                user_config=b'{}',
+                project_register={'key': 'example',
+                                  'config_path': '/nonexistent/cfg'})
+        readiness, user_config, project_register = refused.steps
+        self.assertEqual(readiness.status, setup_plan.STATUS_REFUSED)
+        self.assertEqual(readiness.code, setup_plan.SETUP_PLAN_FAILED)
+        self.assertEqual(user_config.status, setup_plan.STATUS_PLANNED)
+        self.assertEqual(project_register.status, setup_plan.STATUS_PLANNED)
+        self.assertFalse(refused.appliable)
+        self.assertNotEqual(refused.plan_digest, not_requested.plan_digest)
+
     def test_readiness_leaves_the_process_environment_unchanged(self):
         marker = 'SETUP_PLAN_3094_MARKER'
-        keys = (marker, 'HOME', 'USERPROFILE')
+        keys = (marker, 'HOME', 'USERPROFILE', 'PATH')
         missing = object()
         before = {key: os.environ.get(key, missing) for key in keys}
         seen = {}
@@ -270,19 +334,33 @@ class ReadinessContextTests(unittest.TestCase):
                 {key: os.environ.get(key, missing) for key in keys})
             return [component()]
 
-        home = '/nonexistent/setup-plan-home'
+        home = str(Path.home())
         with patch.object(
                 setup_plan.doctor, 'collect_doctor_components',
                 side_effect=collect):
             plan = setup_plan.build_setup_plan(
-                home=home,
-                env={marker: 'marker-value', 'HOME': home,
-                     'USERPROFILE': home},
-                readiness=True)
+                home=home, env=dict(os.environ), readiness=True)
         self.assertEqual(seen, before)
         self.assertEqual(
             {key: os.environ.get(key, missing) for key in keys}, before)
         self.assertEqual(plan.steps[0].status, setup_plan.STATUS_PLANNED)
+
+    def test_a_context_refusal_leaves_the_process_environment_unchanged(self):
+        marker = 'SETUP_PLAN_3094_MARKER'
+        keys = (marker, 'HOME', 'USERPROFILE', 'PATH')
+        missing = object()
+        before = {key: os.environ.get(key, missing) for key in keys}
+        with patch.object(
+                setup_plan.doctor, 'collect_doctor_components',
+                return_value=[component()]) as collect:
+            plan = setup_plan.build_setup_plan(
+                home=os.path.join(str(Path.home()),
+                                  'setup-plan-3094-other-home'),
+                env=dict(os.environ), readiness=True)
+        collect.assert_not_called()
+        self.assertEqual(
+            {key: os.environ.get(key, missing) for key in keys}, before)
+        self.assertEqual(plan.steps[0].status, setup_plan.STATUS_REFUSED)
 
 
 class CombinedDigestTests(unittest.TestCase):
@@ -378,6 +456,20 @@ class NoWritesTests(unittest.TestCase):
                 home=str(root), env=env, user_config=user_config_input())
         self.assertEqual(list(root.iterdir()), before)
         self.assertFalse((root / 'xdg').exists())
+        step = plan.steps[1]
+        self.assertEqual(step.status, setup_plan.STATUS_PLANNED)
+        self.assertEqual(step.plan_digest, step.plan.plan_digest)
+
+    def test_real_user_config_plan_creates_no_directory(self):
+        root = Path(tempfile.mkdtemp(prefix='setup-plan-3094-'))
+        self.addCleanup(shutil.rmtree, str(root), ignore_errors=True)
+        config_dir = root / 'xdg'
+        env = {'XDG_CONFIG_HOME': str(config_dir)}
+        self.assertFalse(config_dir.exists())
+        plan = setup_plan.build_setup_plan(
+            home=str(root), env=env, user_config=user_config_input())
+        self.assertFalse(config_dir.exists())
+        self.assertEqual(list(root.iterdir()), [])
         step = plan.steps[1]
         self.assertEqual(step.status, setup_plan.STATUS_PLANNED)
         self.assertEqual(step.plan_digest, step.plan.plan_digest)

@@ -1,8 +1,8 @@
 """Read-only plan of the setup wizard: readiness, user config and registration.
 
 Issue #3094 (A13.4 setup wizard), S-1 first slice.  ``build_setup_plan``
-composes the plan forms that already exist on ``main`` and adds no rule of its
-own:
+composes the plan forms that already exist on ``main`` and restates none of
+their rules:
 
 * readiness comes from ``doctor.collect_doctor_components`` (or any caller
   supplied equivalent returning the same component mappings);
@@ -13,16 +13,24 @@ own:
 
 Every operation is optional.  Omitting its input reports the step as not
 requested.  A requested operation either contributes its own plan and digest,
-or its own refusal code unchanged.  The steps are always reported in the fixed
-order of ``STEP_ORDER``, so one refused step never hides the others.
+or its own refusal code unchanged.  Automatic readiness that cannot be bound
+to the supplied context is the one exception: it is refused with the
+composition's fixed ``SETUP_PLAN_FAILED`` code.  The steps are always reported
+in the fixed order of ``STEP_ORDER``, so one refused step never hides the
+others.
 
 The result is appliable only when no requested step refused and, when
 readiness is requested, no required readiness component failed.
 
 The whole result carries one combined digest over the ordered step names and
-their plan digests or refusal codes.  Nothing is written: no file, directory,
-lock or process is created by this module, and the process environment is left
-unchanged.  There is no apply form, no command registration and no prompt.
+their plan digests or refusal codes.  Nothing is written: no file, directory
+or lock is created by this module, and the process environment is left
+unchanged.  Automatic readiness delegates to the existing doctor checks, which
+may start a subprocess (the optional GitHub CLI check); this module starts no
+process of its own.  Automatic readiness is reported only when the supplied
+home and environment are the ambient context those checks read; otherwise the
+step is refused rather than describing a different context.  There is no apply
+form, no command registration and no prompt.
 """
 
 from __future__ import annotations
@@ -31,6 +39,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import json
+import os
+from pathlib import Path
 import sys
 
 from . import doctor, project_register_plan, user_config_plan
@@ -47,7 +57,8 @@ STATUS_NOT_REQUESTED = 'not-requested'
 STATUS_PLANNED = 'planned'
 STATUS_REFUSED = 'refused'
 
-#: Fixed code for an unexpected fault in this composition.  Operation refusals
+#: Fixed code for an unexpected fault in this composition or for automatic
+#: readiness that cannot be bound to the supplied context.  Operation refusals
 #: keep their own code and never reach this value.
 SETUP_PLAN_FAILED = 'SETUP_PLAN_FAILED'
 
@@ -202,10 +213,35 @@ def _readiness_plan(source):
     return ReadinessPlan(components, overall, _sha256(payload))
 
 
-def _readiness_step(source):
-    # The readiness plan is the existing doctor collection.  It takes no
-    # caller context, so this module never changes the process environment
-    # for it; the supplied home and env belong to the other operations.
+def _matches_ambient_context(home, env):
+    """Return True when ``home`` and ``env`` are the context doctor reads.
+
+    ``doctor.collect_doctor_components`` takes no context parameters: it reads
+    ``Path.home()`` and the process environment (``PATH`` for executable
+    lookup and the inherited environment of the GitHub CLI subprocess).
+    Automatic readiness is therefore offered only when the caller supplies
+    exactly that ambient context.  Any other context, or one that cannot be
+    compared, gives a readiness refusal rather than a plan for a different
+    context.
+    """
+    if not isinstance(env, Mapping):
+        return False
+    try:
+        requested_home = os.path.normpath(os.fspath(home))
+        ambient_home = os.path.normpath(os.fspath(Path.home()))
+        supplied_env = dict(env)
+        ambient_env = dict(os.environ)
+    except Exception:
+        return False
+    return requested_home == ambient_home and supplied_env == ambient_env
+
+
+def _readiness_step(source, *, context_matches=True):
+    # A caller-supplied source is an explicit observation the caller binds to
+    # the requested context.  Automatic doctor collection is ambient, so it is
+    # used only when the supplied context matches what doctor will read.
+    if not context_matches:
+        return _refused(STEP_READINESS, SETUP_PLAN_FAILED)
     try:
         plan = _readiness_plan(source)
         return SetupStep(STEP_READINESS, STATUS_PLANNED, plan, plan.plan_digest)
@@ -276,27 +312,36 @@ def build_setup_plan(*, home, env, readiness=None, user_config=None,
                      project_register=None):
     """Return the ordered setup plan, or a per-step refusal, writing nothing.
 
-    ``readiness`` is ``True`` to use ``doctor.collect_doctor_components``, a
-    callable returning the readiness component mappings, or such an iterable
-    directly.  ``user_config`` is the input document bytes for
-    ``user_config_plan.build_user_config_plan``.  ``project_register`` is a
-    mapping with ``key`` and ``config_path`` (any other keys are passed as
-    keyword arguments to ``project_register_plan.build_register_plan``) or a
-    ``(key, config_path)`` pair.  Each argument is optional; omitting it
-    reports that step as not requested.
+    ``readiness`` is ``True`` to use ``doctor.collect_doctor_components`` (only
+    when ``home`` and ``env`` are the ambient context those checks read; any
+    other context is refused), a callable returning the readiness component
+    mappings, or such an iterable directly.  ``user_config`` is the input
+    document bytes for ``user_config_plan.build_user_config_plan``.
+    ``project_register`` is a mapping with ``key`` and ``config_path`` (any
+    other keys are passed as keyword arguments to
+    ``project_register_plan.build_register_plan``) or a ``(key, config_path)``
+    pair.  Each argument is optional; omitting it reports that step as not
+    requested.
 
     ``home`` is passed to the user-config and registration plans, and ``env``
-    to the user-config plan.  Readiness is the existing doctor collection,
-    which takes no caller context; this module does not change the process
-    environment for it.  The result is appliable only when no requested step
-    refused and no required readiness component failed.  Every requested step
-    is reported, even when another one refused.
+    to the user-config plan.  Automatic readiness is the existing doctor
+    collection, which reads ``Path.home()`` and the process environment; this
+    module does not change that environment, so automatic readiness is used
+    only when ``home`` and ``env`` are exactly that ambient context.  A
+    different context, or one that cannot be compared, refuses the readiness
+    step with ``SETUP_PLAN_FAILED``.  A caller-supplied readiness callable or
+    iterable is an observation the caller binds to the requested context.  The
+    result is appliable only when no requested step refused and no required
+    readiness component failed.  Every requested step is reported, even when
+    another one refused.
     """
     steps = []
     if readiness is None or readiness is False:
         steps.append(_not_requested(STEP_READINESS))
     elif readiness is True:
-        steps.append(_readiness_step(doctor.collect_doctor_components))
+        steps.append(_readiness_step(
+            doctor.collect_doctor_components,
+            context_matches=_matches_ambient_context(home, env)))
     else:
         steps.append(_readiness_step(readiness))
     if user_config is None:
