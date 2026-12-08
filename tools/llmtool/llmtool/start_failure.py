@@ -117,7 +117,7 @@ AUTH_REFUSAL_CODE = 'CLAUDE_AUTH_REFUSED'
 _STATUS_FAILURE_RETRY_CODES = frozenset((STATUS_FAILURE_CODE, AUTH_REFUSAL_CODE))
 # #3840: the worker whose login refusal is held in the quota layer until a
 # recorded recovery. worker_availability_quota does every store read and write;
-# auth_hold_digest and is_auth_hold below are pure checks on one entry.
+# the auth-hold helpers below are pure checks on values it read.
 AUTH_HOLD_WORKERS = frozenset(('claude-developer',))
 
 
@@ -140,6 +140,73 @@ def is_auth_hold(entry, worker):
             entry.get('evidence_sha256') == auth_hold_digest(worker) and
             entry.get('status') in ('FAIL', 'UNKNOWN') and
             _valid_utc_seconds(entry.get('observed_at')))
+
+
+# #3840: the Developer error codes whose quota-layer FAIL is an auth hold.
+AUTH_HOLD_CODES = frozenset((AUTH_REFUSAL_CODE,))
+# #3840 v91 F1: an auth refusal records its hold in the quota layer and then
+# again in this layer of the same worker, which no ordinary observation writes.
+# The store guards a write only over an existing entry (expected=), so a first
+# ordinary quota observation that raced the refusal can still replace the
+# quota-layer copy; this marker keeps the hold, and only a recorded recovery
+# clears it.
+AUTH_HOLD_LAYER = 'authentication'
+_GUARD_FIELDS = ('status', 'observed_at', 'fresh_until', 'source', 'evidence_sha256')
+
+
+def _view_entry(view, worker, layer):
+    try:
+        entry = view[worker][layer]
+    except Exception:
+        return None
+    return entry if type(entry) is dict else None
+
+
+def auth_hold_marker(view, worker):
+    """The held auth-layer marker of one store view, else None (#3840 v91 F1)."""
+    entry = _view_entry(view, worker, AUTH_HOLD_LAYER)
+    return entry if is_auth_hold(entry, worker) else None
+
+
+def view_auth_held(view, worker, quota_layer):
+    """Whether one store view holds an auth hold in either layer; never raises."""
+    return (is_auth_hold(_view_entry(view, worker, quota_layer), worker) or
+            auth_hold_marker(view, worker) is not None)
+
+
+def guard_expectations(entry):
+    """The store ``expected=`` values for one write guarded by a view entry.
+
+    The view turns an aged-out entry's status into UNKNOWN, so each stored
+    status is tried for it; any other entry gives exactly one value.
+    """
+    status = entry.get('status')
+    statuses = (status,) if status != 'UNKNOWN' else ('PASS', 'FAIL', 'UNKNOWN')
+    return [dict({name: entry.get(name) for name in _GUARD_FIELDS}, status=stored)
+            for stored in statuses]
+
+
+def raced_hold_copy(view, worker, quota_layer, written):
+    """(entry, observation) that copies a raced auth hold back, else None.
+
+    ``written`` is the ordinary quota observation just written to an entry
+    that was absent. Only when the view holds the auth-layer marker and the
+    quota entry is still exactly ``written`` does this return the read entry
+    (to guard the write) and ``written`` turned into the marker's FAIL.
+    """
+    marker = auth_hold_marker(view, worker)
+    entry = _view_entry(view, worker, quota_layer)
+    if marker is None or entry is None or any(
+            entry.get(name) != written.get(name) for name in _GUARD_FIELDS[1:]):
+        return None
+    hold = {name: marker[name] for name in _GUARD_FIELDS[1:]}
+    return entry, dict(written, status='FAIL', **hold)
+
+
+def availability_changed(exc):
+    """Whether a store error is its expected-observation refusal."""
+    return (str(exc) == 'WORKER_AVAILABILITY_CHANGED' or
+            getattr(exc, 'task_store_error_code', None) == 'WORKER_AVAILABILITY_CHANGED')
 
 # #2367 P0-B: the quota stop each progress-recording route writes (AGY and
 # Claude; task_store gates 'progress' to these two profiles), and the exact

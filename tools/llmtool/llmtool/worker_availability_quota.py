@@ -7,14 +7,14 @@ import re
 
 from . import worker_availability as _m
 from .errors import LLMToolError
-from .start_failure import (AUTH_HOLD_WORKERS, AUTH_REFUSAL_CODE, auth_hold_digest,
-                            is_auth_hold as _is_auth_hold)
+from .start_failure import (
+    AUTH_HOLD_CODES, AUTH_HOLD_LAYER, AUTH_HOLD_WORKERS, auth_hold_digest,
+    auth_hold_marker, availability_changed as _availability_changed,
+    guard_expectations, is_auth_hold as _is_auth_hold, raced_hold_copy, view_auth_held)
 
 _BASES = {'claude': 'CLI_USAGE', 'opencode': 'STEP_USAGE', 'agy': 'AGY_STATUS',
           'gw-agent': 'GATEWAY_USAGE'}
 _CONDITIONS = frozenset((_m.QUOTA_EXHAUSTED, _m.RATE_LIMITED))
-# #3840: a login refusal FAIL holds until record_owner_recovery (v93 F2).
-AUTH_HOLD_CODES = frozenset((AUTH_REFUSAL_CODE,))
 
 
 def _digest(fields):
@@ -36,32 +36,35 @@ def _entry(view, worker, layer=None):
 
 
 def live_auth_hold(store, worker):
-    """Whether the quota layer holds an auth hold; a failing reader is a hold."""
-    if worker not in AUTH_HOLD_WORKERS:
-        return False
+    """Whether either layer holds an auth hold; a failing reader is a hold."""
     reader = getattr(store, 'get_worker_observations', None)
-    if not callable(reader):
+    if worker not in AUTH_HOLD_WORKERS or not callable(reader):
         return False
     try:
-        view = reader()
+        return view_auth_held(reader(), worker, _m.QUOTA_LAYER)
     except Exception:
         return True
-    return _is_auth_hold(_entry(view, worker), worker)
 
 
-def _availability_changed(exc):
-    return (str(exc) == 'WORKER_AVAILABILITY_CHANGED' or
-            getattr(exc, 'task_store_error_code', None) == 'WORKER_AVAILABILITY_CHANGED')
-
-
-_GUARD_FIELDS = ('status', 'observed_at', 'fresh_until', 'source', 'evidence_sha256')
 _GUARD_READS = 3
 
 
+def _guarded_write(store, entry, observation):
+    """One write guarded by the entry read (expected=); whether it wrote."""
+    for expected in guard_expectations(entry):
+        try:
+            store.record_worker_observation(expected=expected, **observation)
+            return True
+        except LLMToolError as exc:
+            if not _availability_changed(exc):
+                raise
+    return False
+
+
 def _write_unless_auth_hold(store, worker, observation):
-    """#3840 v93 F1: the hold check and the write are one write guarded by the
-    entry read (``expected``); an aged-out entry reads UNKNOWN, so each stored
-    status is tried. Returns whether it wrote."""
+    """#3840 v93 F1: the hold check and the write are one guarded write. The
+    store cannot guard an absent entry; there the auth-layer marker keeps the
+    hold and a raced quota copy is put back (v91 F1). Whether it wrote."""
     reader = getattr(store, 'get_worker_observations', None)
     if not callable(reader):
         store.record_worker_observation(**observation)
@@ -72,22 +75,20 @@ def _write_unless_auth_hold(store, worker, observation):
         except Exception:
             return False
         entry = _entry(view, worker)
-        if _is_auth_hold(entry, worker):
+        if type(entry) is not dict or view_auth_held(view, worker, _m.QUOTA_LAYER):
             return False
-        if type(entry) is not dict or entry.get('observed_at') is None:
-            store.record_worker_observation(**observation)
-            return True
-        status = entry.get('status')
-        statuses = (status,) if status != 'UNKNOWN' else ('PASS', 'FAIL', 'UNKNOWN')
-        for stored_status in statuses:
-            expected = {name: entry.get(name) for name in _GUARD_FIELDS}
-            expected['status'] = stored_status
-            try:
-                store.record_worker_observation(expected=expected, **observation)
+        if entry.get('observed_at') is not None:
+            if _guarded_write(store, entry, observation):
                 return True
-            except LLMToolError as exc:
-                if not _availability_changed(exc):
-                    raise
+            continue
+        store.record_worker_observation(**observation)
+        try:
+            copy = raced_hold_copy(reader(), worker, _m.QUOTA_LAYER, observation)
+            if copy is not None:
+                _guarded_write(store, *copy)
+        except Exception:
+            pass  # the marker alone still holds the gate
+        return True
     return False
 
 
@@ -170,7 +171,9 @@ def observe(store, record, *, now=None, reset_at=None):
             source='LOCAL_OBSERVATION', evidence_sha256=digest)
         if auth_hold or worker not in AUTH_HOLD_WORKERS:
             store.record_worker_observation(**observation)
-        else:
+        if auth_hold:  # v91 F1: then the marker no ordinary write touches
+            store.record_worker_observation(**dict(observation, layer=AUTH_HOLD_LAYER))
+        elif worker in AUTH_HOLD_WORKERS:
             _write_unless_auth_hold(store, worker, observation)
     route_result = _m._observe_route(store, record, worker, observed)
     return result if result is not None else route_result
@@ -234,11 +237,11 @@ def record_owner_recovery(store, worker, owner_relay_url, *, now=None, github_ge
     if worker not in observations:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_WORKER_INVALID')
     before = observations[worker][_m.QUOTA_LAYER]
-    # #3840 v93 F2: an aged-out auth hold reads UNKNOWN but is stored as FAIL.
-    held = _is_auth_hold(before, worker)
-    if before.get('status') != 'FAIL' and not held:
+    # #3840: an aged-out auth hold or its marker still holds (v93 F2, v91 F1).
+    marker = auth_hold_marker(observations, worker)
+    held = before.get('status') == 'FAIL' or _is_auth_hold(before, worker)
+    if not held and marker is None:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_NO_FAIL')
-    expected = dict(before, status='FAIL') if held else before
 
     if github_get is None:
         from . import task_completion
@@ -264,24 +267,23 @@ def record_owner_recovery(store, worker, owner_relay_url, *, now=None, github_ge
         raise LLMToolError('WORKER_QUOTA_RECOVERY_UNAVAILABLE')
     if comment['updated_at'] != comment['created_at']:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_EDITED')
-    fail_observed_dt = _m._parse_strict_utc(before.get('observed_at'))
-    if fail_observed_dt is None or created_at_dt <= fail_observed_dt:
+    failed = [_m._parse_strict_utc(item.get('observed_at')) for item in
+              ([before] if held else []) + ([marker] if marker is not None else [])]
+    if None in failed or created_at_dt <= max(failed):
         raise LLMToolError('WORKER_QUOTA_RECOVERY_STALE')
 
     current_time = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(
         microsecond=0)
     evidence_sha256 = hashlib.sha256(owner_relay_url.encode('utf-8')).hexdigest()
-    try:
-        store.record_worker_observation(
-            worker_key=worker, layer=_m.QUOTA_LAYER, status='PASS',
-            observed_at=_m._stamp(current_time),
-            fresh_until=_m._stamp(current_time + _m.FRESH_FOR),
-            source='AUTHORIZED_OPERATION', evidence_sha256=evidence_sha256,
-            expected=expected)
-    except LLMToolError as exc:
-        if _availability_changed(exc):
-            raise LLMToolError('WORKER_QUOTA_RECOVERY_CHANGED') from None
-        raise
+    fields = dict(status='PASS', observed_at=_m._stamp(current_time),
+                  fresh_until=_m._stamp(current_time + _m.FRESH_FOR),
+                  source='AUTHORIZED_OPERATION', evidence_sha256=evidence_sha256)
+    writes = [(dict(before, status='FAIL') if held else before, _m.QUOTA_LAYER)]
+    if marker is not None:  # v91 F1: cleared last, so it holds the gate till then
+        writes.append((dict(marker, status='FAIL'), AUTH_HOLD_LAYER))
+    for entry, layer in writes:
+        if not _guarded_write(store, entry, dict(fields, worker_key=worker, layer=layer)):
+            raise LLMToolError('WORKER_QUOTA_RECOVERY_CHANGED')
     after = store.get_worker_observations()[worker][_m.QUOTA_LAYER]
     return {'worker': worker, 'owner_relay_url': owner_relay_url,
             'evidence_sha256': evidence_sha256, 'before': before, 'after': after}
@@ -304,12 +306,12 @@ def _fresh_availability(store, worker):
         entry = _entry(view, route_worker, _m.ROUTE_FAILURE_LAYER)
         paused = bool(_m._route_pause_count(
             route_worker, entry if type(entry) is dict else None))
+    # #3840: an auth hold in either layer stays a FAIL after it ages out.
+    quota_fail = view_auth_held(view, worker, _m.QUOTA_LAYER)
     try:
-        entry = view[worker][_m.QUOTA_LAYER]
-        # #3840 v93 F2: an auth hold stays a FAIL after it ages out.
-        quota_fail = entry['status'] == 'FAIL' or _is_auth_hold(entry, worker)
+        quota_fail = quota_fail or view[worker][_m.QUOTA_LAYER]['status'] == 'FAIL'
     except Exception:
-        quota_fail = False
+        pass
     return paused, quota_fail
 
 

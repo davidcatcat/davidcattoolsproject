@@ -9,7 +9,10 @@ recorded and gated as before. No provider reply text is kept. A structured
 401/403 wins over quota words in the reply or stderr (v91 F1), and an ordinary
 PASS or quota FAIL never replaces a live auth hold (v91 F2), also when the
 auth refusal is recorded between its check and its write (v93 F1). The hold
-keeps the gate closed after its stored observation ages out (v93 F2).
+keeps the gate closed after its stored observation ages out (v93 F2). The
+refusal also records the hold as a marker in the worker's authentication
+layer, which no ordinary observation writes, so a first ordinary observation
+that raced the refusal into an empty store cannot release it either (v91 F1).
 
 The record cases drive the real path of test_claude_failure_evidence: a fake
 CLI process output through the real run_route, ClaudeRoute and
@@ -286,12 +289,15 @@ def _comment(created):
 class AuthHoldGateTests(unittest.TestCase):
     """The worker quota gate refuses after an auth record until a recovery."""
 
-    def setUp(self):
+    def new_store(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve() / 'tasks'
         os.mkdir(root, 0o700)
         self.store = task_store.TaskStore(root)
+
+    def setUp(self):
+        self.new_store()
         for patcher in (
                 mock.patch.object(worker_dispatch, 'evaluate', return_value=ALLOWED),
                 mock.patch.object(task_completion, '_trusted_slug', return_value=SLUG)):
@@ -305,6 +311,9 @@ class AuthHoldGateTests(unittest.TestCase):
 
     def quota(self):
         return self.store.get_worker_observations()[WORKER][wa.QUOTA_LAYER]
+
+    def marker(self):
+        return self.store.get_worker_observations()[WORKER][waq.AUTH_HOLD_LAYER]
 
     def refusals(self):
         return (wa.quota_refusal(self.store, WORKER),
@@ -329,6 +338,10 @@ class AuthHoldGateTests(unittest.TestCase):
         self.assertEqual((result['before']['status'], result['after']['status']),
                          ('FAIL', 'PASS'))
         self.assertEqual(self.quota()['source'], 'AUTHORIZED_OPERATION')
+        # v91 F1: the recovery also clears the authentication-layer marker.
+        self.assertEqual((self.marker()['status'], self.marker()['source']),
+                         ('PASS', 'AUTHORIZED_OPERATION'))
+        self.assertFalse(waq.live_auth_hold(self.store, WORKER))
         self.assertEqual(self.refusals(), (None, None))
 
     def test_observation_keeps_no_reply_text(self):
@@ -340,6 +353,10 @@ class AuthHoldGateTests(unittest.TestCase):
             separators=(',', ':')).encode('utf-8')).hexdigest()
         self.assertEqual(entry['evidence_sha256'], expected)
         self.assertEqual(entry['evidence_sha256'], waq.auth_hold_digest(WORKER))
+        # v91 F1: the marker is the same fixed record in the authentication layer.
+        self.assertEqual(waq.AUTH_HOLD_LAYER, 'authentication')
+        self.assertEqual(self.marker(), entry)
+        self.assertNotIn(PROSE, json.dumps(self.store.get_worker_observations()))
 
     def observe_ordinary(self, now):
         """A later PASS and a later quota FAIL of another claude Task."""
@@ -406,22 +423,53 @@ class AuthHoldGateTests(unittest.TestCase):
             self.assertEqual(wa.observe(store, {'task_id': TASK, 'developer': passed},
                                         now=self.now), wa.AVAILABLE)
             store.record_worker_observation.assert_not_called()
-            # The auth refusal itself is still written.
+            # The auth refusal itself is still written, then its marker.
             record = {'task_id': TASK, 'developer': _developer(AUTH)}
             self.assertEqual(wa.observe(store, record, now=self.now), wa.QUOTA_EXHAUSTED)
-        store.record_worker_observation.assert_called_once()
-        self.assertEqual(store.record_worker_observation.call_args.kwargs['evidence_sha256'],
-                         waq.auth_hold_digest(WORKER))
+        calls = store.record_worker_observation.call_args_list
+        self.assertEqual([call.kwargs['layer'] for call in calls],
+                         [wa.QUOTA_LAYER, waq.AUTH_HOLD_LAYER])
+        for call in calls:
+            self.assertEqual(call.kwargs['evidence_sha256'], waq.auth_hold_digest(WORKER))
 
-    def race_ordinary_pass(self, prior_observed):
+    def test_a_malformed_view_is_not_overwritten_by_an_ordinary_observation(self):
+        # v91 F1: a view without the worker's entry is not read as absence.
+        store = mock.Mock(spec=['get_worker_observations', 'record_worker_observation'])
+        store.get_worker_observations.return_value = {}
+        passed = _developer(None, state='DEVELOPER_RESPONDED')
+        passed['execution']['provider_evidence'] = {'basis': 'CLI_USAGE', 'accepted': True}
+        with mock.patch.object(wa, '_observe_route', return_value=None):
+            self.assertEqual(wa.observe(store, {'task_id': TASK, 'developer': passed},
+                                        now=self.now), wa.AVAILABLE)
+        store.record_worker_observation.assert_not_called()
+
+    def test_a_first_ordinary_observation_is_still_written(self):
+        # With no competing auth refusal an empty store takes the first write.
+        self.assertEqual(self.observe_ordinary(self.now), [wa.AVAILABLE, wa.QUOTA_EXHAUSTED])
+        entry = self.quota()
+        self.assertEqual((entry['status'], entry['source']), ('FAIL', 'LOCAL_OBSERVATION'))
+        self.assertEqual(self.marker()['status'], 'UNKNOWN')
+        self.assertIsNone(self.marker()['observed_at'])
+        self.assertFalse(waq.live_auth_hold(self.store, WORKER))
+
+    def ordinary_developer(self, quota_fail):
+        if quota_fail:
+            return _developer('CLAUDE_QUOTA_EXHAUSTED', assignment_id='3' * 32)
+        passed = _developer(None, assignment_id='3' * 32, state='DEVELOPER_RESPONDED')
+        passed['execution']['provider_evidence'] = {'basis': 'CLI_USAGE', 'accepted': True}
+        return passed
+
+    def race_ordinary_pass(self, prior_observed, *, quota_fail=False):
         """v93 F1: an auth refusal is recorded between the check and the write.
 
-        A prior ordinary quota FAIL is stored at ``prior_observed``. The first
-        read of the ordinary observation returns that view, but before the
-        observation writes, the auth refusal is recorded through the real
-        observe path. Returns the result, the read count and the held entry.
+        A prior ordinary quota FAIL is stored at ``prior_observed``; with None
+        the store has no quota observation at all (v91 F1). The first read of
+        the ordinary observation returns that view, but before the observation
+        writes, the auth refusal is recorded through the real observe path.
+        Returns the result, the statuses read and the quota entry.
         """
-        self.observe('CLAUDE_QUOTA_EXHAUSTED', prior_observed)
+        if prior_observed is not None:
+            self.observe('CLAUDE_QUOTA_EXHAUSTED', prior_observed)
         real_read = self.store.get_worker_observations
         reads = []
         injecting = []
@@ -439,9 +487,8 @@ class AuthHoldGateTests(unittest.TestCase):
                     injecting.clear()
             return view
 
-        passed = _developer(None, assignment_id='3' * 32, state='DEVELOPER_RESPONDED')
-        passed['execution']['provider_evidence'] = {'basis': 'CLI_USAGE', 'accepted': True}
-        record = {'task_id': '5' * 32, 'state': 'PM_RESPONDED', 'developer': passed}
+        record = {'task_id': '5' * 32, 'state': 'PM_RESPONDED',
+                  'developer': self.ordinary_developer(quota_fail)}
         with mock.patch.object(self.store, 'get_worker_observations', side_effect=read):
             result = wa.observe(self.store, record, now=self.now + timedelta(seconds=1))
         return result, reads, self.quota()
@@ -468,6 +515,66 @@ class AuthHoldGateTests(unittest.TestCase):
         self.assertEqual(result, wa.AVAILABLE)
         self.assertEqual(reads, ['UNKNOWN', 'FAIL'])
         self.assert_auth_hold(held, self.now)
+
+    def test_an_auth_refusal_raced_into_an_empty_store_is_kept(self):
+        # v91 F1: no quota observation exists, so the ordinary write cannot be
+        # guarded. The marker holds, and the raced quota copy is put back
+        # by a write guarded by the ordinary observation just written.
+        for quota_fail, status, result in ((False, 'PASS', wa.AVAILABLE),
+                                           (True, 'FAIL', wa.QUOTA_EXHAUSTED)):
+            with self.subTest(quota_fail=quota_fail):
+                self.new_store()
+                outcome, reads, held = self.race_ordinary_pass(None, quota_fail=quota_fail)
+                self.assertEqual(outcome, result)
+                # The check read absence; the read after the write saw its own write.
+                self.assertEqual(reads, ['UNKNOWN', status])
+                self.assertEqual(held['status'], 'FAIL')
+                self.assert_auth_hold(held, self.now)
+                self.assert_auth_hold(self.marker(), self.now)
+                self.assertTrue(waq.live_auth_hold(self.store, WORKER))
+
+    def test_the_marker_alone_holds_when_the_quota_copy_is_lost(self):
+        # v91 F1: even if the copy back never happens, the raced ordinary
+        # observation never reopens dispatch; only the recovery does.
+        for quota_fail in (False, True):
+            with self.subTest(quota_fail=quota_fail):
+                self.new_store()
+                with mock.patch.object(waq, 'raced_hold_copy', return_value=None):
+                    self.race_ordinary_pass(None, quota_fail=quota_fail)
+                entry = self.quota()
+                self.assertNotEqual(entry['evidence_sha256'], waq.auth_hold_digest(WORKER))
+                self.assertEqual(entry['source'], 'LOCAL_OBSERVATION')
+                self.assert_auth_hold(self.marker(), self.now)
+                self.assertTrue(waq.live_auth_hold(self.store, WORKER))
+                self.assertTrue(wa.fresh_quota_fail(self.store, WORKER))
+                # Later ordinary observations write nothing while the marker holds.
+                self.observe_ordinary(self.now + timedelta(seconds=5))
+                self.assertEqual(self.quota(), entry)
+                self.assertEqual(self.refusals(), (wa.REFUSAL_CODE, wa.REFUSAL_CODE))
+                # The existing recovery command releases it, marker included.
+                github_get = mock.Mock(return_value=_comment(
+                    wa._stamp(self.now + timedelta(seconds=20))))
+                result = wa.record_owner_recovery(
+                    self.store, WORKER, RELAY_URL,
+                    now=self.now + timedelta(seconds=30), github_get=github_get)
+                self.assertEqual(result['after']['status'], 'PASS')
+                self.assertEqual(self.marker()['status'], 'PASS')
+                self.assertFalse(waq.live_auth_hold(self.store, WORKER))
+                self.assertEqual(self.refusals(), (None, None))
+
+    def test_a_recovery_older_than_the_marker_is_stale(self):
+        # The recovery comment must follow the auth refusal the marker holds.
+        with mock.patch.object(waq, 'raced_hold_copy', return_value=None):
+            self.race_ordinary_pass(None)
+        github_get = mock.Mock(return_value=_comment(
+            wa._stamp(self.now - timedelta(seconds=30))))
+        with self.assertRaises(LLMToolError) as raised:
+            wa.record_owner_recovery(self.store, WORKER, RELAY_URL,
+                                     now=self.now + timedelta(seconds=30),
+                                     github_get=github_get)
+        self.assertEqual(str(raised.exception), 'WORKER_QUOTA_RECOVERY_STALE')
+        self.assertTrue(waq.live_auth_hold(self.store, WORKER))
+        self.assertEqual(self.refusals(), (wa.REFUSAL_CODE, wa.REFUSAL_CODE))
 
     def test_the_hold_freshness_stays_within_the_store_maximum_age(self):
         self.observe(AUTH, self.now)
