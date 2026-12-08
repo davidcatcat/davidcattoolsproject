@@ -14,6 +14,7 @@ and removes.
 """
 
 import ast
+import gc
 import hashlib
 import collections
 import inspect
@@ -21,6 +22,7 @@ import os
 import sys
 import tempfile
 import unittest
+import weakref
 from collections import UserDict
 from pathlib import Path
 from unittest import mock
@@ -606,6 +608,9 @@ class WrongTypedDigestTests(unittest.TestCase):
             [('a',)], [['a']], [PlainStr('a')], None, 'None', 0, -0.0, 0.0,
             '', [], (), {}, cyclic, [[]], [cyclic],
             SameText(), SameText(), Tripwire(), Tripwire(),
+            float('nan'), float('nan'), [float('nan')], [float('nan')],
+            float('inf'), float('-inf'), 'nan', '\ud800', '\ud801',
+            PlainStr('x'), 1 + 0j, object(), object(),
         ]
         # An exact list of exact strings is a well-typed holder result, so
         # those values are wrong-typed only for the boolean fact.
@@ -614,6 +619,7 @@ class WrongTypedDigestTests(unittest.TestCase):
             if not (type(value) is list
                     and all(type(item) is str for item in value))]
         self.assertEqual(len(holder_values), len(values) - 2)
+        self.assertEqual(len({id(value) for value in values}), len(values))
         for name, candidates in (('identity_match', values),
                                  ('process_holder_result', holder_values)):
             with self.subTest(fact=name):
@@ -621,19 +627,164 @@ class WrongTypedDigestTests(unittest.TestCase):
                            for value in candidates]
                 self.assertEqual(len(set(digests)), len(candidates))
 
-    def test_deep_and_self_containing_values_are_refused_with_a_digest(self):
-        deep = 'leaf'
-        for _ in range(500):
-            deep = [deep]
-        other = 'leaf'
-        for _ in range(500):
-            other = [other]
-        self.assertNotEqual(self._refused_digest('identity_match', deep),
-                            self._refused_digest('identity_match', other))
+    @staticmethod
+    def _nested(leaf, depth):
+        value = leaf
+        for _ in range(depth):
+            value = [value]
+        return value
+
+    def test_deep_values_are_encoded_by_content_at_any_depth(self):
+        # Two separately built but equal deep values are equal facts, and
+        # a deep value with a different leaf is a different fact; nesting
+        # far beyond the interpreter recursion limit is still encoded.
+        for depth in (500, sys.getrecursionlimit() * 20):
+            with self.subTest(depth=depth):
+                deep = self._nested('leaf', depth)
+                same = self._nested('leaf', depth)
+                other = self._nested('leaf-2', depth)
+                self.assertEqual(self._refused_digest('identity_match', deep),
+                                 self._refused_digest('identity_match', same))
+                self.assertNotEqual(
+                    self._refused_digest('identity_match', deep),
+                    self._refused_digest('identity_match', other))
+                self.assertNotEqual(
+                    self._refused_digest('identity_match', deep),
+                    self._refused_digest('identity_match',
+                                         self._nested('leaf', depth + 1)))
+
+    def test_shared_subtrees_are_encoded_once(self):
+        # A value whose tree form has 2**200 leaves but only 200 distinct
+        # nodes finishes, and equals a separately built equal value.
+        def doubled(leaf):
+            value = [leaf]
+            for _ in range(200):
+                value = [value, value]
+            return value
+        self.assertEqual(
+            self._refused_digest('identity_match', doubled('leaf')),
+            self._refused_digest('identity_match', doubled('leaf')))
+        self.assertNotEqual(
+            self._refused_digest('identity_match', doubled('leaf')),
+            self._refused_digest('identity_match', doubled('leaf-2')))
+
+    def test_self_containing_values_are_refused_with_a_digest(self):
         cyclic = {}
         cyclic['self'] = cyclic
         self.assertEqual(self._refused_digest('worktree_clean', cyclic),
                          self._refused_digest('worktree_clean', cyclic))
+        twin = {}
+        twin['self'] = twin
+        self.assertEqual(self._refused_digest('worktree_clean', cyclic),
+                         self._refused_digest('worktree_clean', twin))
+        other = {}
+        other['other'] = other
+        self.assertNotEqual(self._refused_digest('worktree_clean', cyclic),
+                            self._refused_digest('worktree_clean', other))
+
+
+class NanDigestTests(unittest.TestCase):
+    """NaN facts follow Python mapping equality: by identity (F1)."""
+
+    def _digest(self, value):
+        result = evaluate_retire_plan(one_wrong_type('identity_match', value))
+        self.assertEqual(result.refusal_reasons,
+                         ['FACT_WRONG_TYPE_IDENTITY_MATCH'])
+        return result.digest
+
+    def test_distinct_nan_objects_never_collide(self):
+        first, second = float('nan'), float('nan')
+        self.assertIsNot(first, second)
+        self.assertEqual(first.hex(), second.hex())
+        # Python itself treats these as different mapping values.
+        self.assertNotEqual({'k': first}, {'k': second})
+        self.assertNotEqual(self._digest(first), self._digest(second))
+        self.assertNotEqual(self._digest([first]), self._digest([second]))
+        self.assertNotEqual(self._digest({'k': first}),
+                            self._digest({'k': second}))
+
+    def test_the_same_nan_object_always_gives_the_same_digest(self):
+        value = float('nan')
+        self.assertEqual({'k': value}, {'k': value})
+        self.assertEqual(self._digest(value), self._digest(value))
+        self.assertEqual(self._digest([value, 1]), self._digest([value, 1]))
+
+    def test_nan_never_collides_with_other_floats(self):
+        digests = {self._digest(value) for value in (
+            float('nan'), float('inf'), float('-inf'), 0.0, -0.0, 'nan')}
+        self.assertEqual(len(digests), 6)
+
+
+_OPAQUE_ENTRIES = evaluate_retire_plan.__globals__['_OPAQUE_ENTRIES']
+
+
+def _fresh_nan():
+    """A new NaN float object on every call."""
+    return float('nan')
+
+
+class OpaqueRegistryBoundTests(unittest.TestCase):
+    """Opaque values are not retained after release (F2), the same live
+    object keeps its digest, and a released object's digest is never
+    handed to a later object (A8)."""
+
+    FACTORIES = (
+        ('weakly referenceable', SameText),
+        ('str subclass', lambda: PlainStr('x')),
+        ('nan float', _fresh_nan),
+        ('plain object', object),
+    )
+
+    def _settled_size(self):
+        gc.collect()
+        evaluate_retire_plan(clean_facts())
+        return len(_OPAQUE_ENTRIES)
+
+    def test_released_opaque_values_are_not_retained(self):
+        for label, factory in self.FACTORIES:
+            with self.subTest(kind=label):
+                before = self._settled_size()
+                for _ in range(300):
+                    evaluate_retire_plan(
+                        one_wrong_type('identity_match', factory()))
+                    evaluate_retire_plan(one_wrong_type(
+                        'process_holder_result', ['worker', factory()]))
+                self.assertEqual(self._settled_size(), before)
+
+    def test_registry_does_not_keep_weakly_referenceable_values_alive(self):
+        value = SameText()
+        probe = weakref.ref(value)
+        evaluate_retire_plan(one_wrong_type('identity_match', value))
+        del value
+        gc.collect()
+        self.assertIsNone(probe())
+
+    def test_live_value_keeps_its_digest_across_other_evaluations(self):
+        for label, factory in self.FACTORIES:
+            with self.subTest(kind=label):
+                held = factory()
+                first = evaluate_retire_plan(
+                    one_wrong_type('identity_match', held)).digest
+                for _ in range(50):
+                    evaluate_retire_plan(
+                        one_wrong_type('identity_match', factory()))
+                gc.collect()
+                self.assertEqual(
+                    evaluate_retire_plan(
+                        one_wrong_type('identity_match', held)).digest,
+                    first)
+
+    def test_released_values_never_share_a_digest_with_later_values(self):
+        # Each object is released before the next is made, so later
+        # objects commonly reuse an earlier address; every digest must
+        # still be distinct.
+        for label, factory in self.FACTORIES:
+            with self.subTest(kind=label):
+                digests = []
+                for _ in range(200):
+                    digests.append(evaluate_retire_plan(
+                        one_wrong_type('identity_match', factory())).digest)
+                self.assertEqual(len(set(digests)), len(digests))
 
 
 class NoMethodCallTests(unittest.TestCase):
@@ -785,9 +936,10 @@ class DependencyTests(unittest.TestCase):
         # Fallback for interpreters before 3.10: builtins plus the
         # standard-library modules these two files import.
         return set(sys.builtin_module_names) | {
-            'ast', 'collections', 'contextlib', 'dataclasses', 'hashlib',
-            'importlib', 'inspect', 'itertools', 'json', 'os', 'pathlib',
+            'ast', 'collections', 'contextlib', 'dataclasses', 'gc',
+            'hashlib', 'importlib', 'inspect', 'itertools', 'os', 'pathlib',
             'subprocess', 'sys', 'tempfile', 'threading', 'unittest',
+            'weakref',
         }
 
     def test_module_imports_only_the_standard_library(self):
