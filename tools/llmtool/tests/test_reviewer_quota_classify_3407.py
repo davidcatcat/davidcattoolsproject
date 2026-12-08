@@ -222,7 +222,8 @@ class ClaudeReviewerQuotaClassifyTests(unittest.TestCase):
         observations = store.get_worker_observations()
         self.assertEqual(observations['claude-reviewer']['quota']['status'], 'UNKNOWN')
         self.assertEqual(observations['codex-reviewer']['quota']['status'], 'UNKNOWN')
-        self.assertEqual(observations['agy-reviewer']['quota']['status'], 'UNKNOWN')
+        # agy-reviewer is not a worker-availability key; nothing is kept for it.
+        self.assertNotIn('agy-reviewer', observations)
         for worker in ('claude-reviewer', 'codex-reviewer'):
             self.assertEqual(
                 worker_availability.observe_reviewer(

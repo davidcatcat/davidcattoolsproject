@@ -278,10 +278,11 @@ class CodexReviewerQuotaTests(unittest.TestCase):
                 self.assertNotIn('5-hour', json.dumps(observations))
                 self.assertEqual(observations['claude-reviewer']['quota']['status'], 'UNKNOWN')
                 self.assertTrue(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
-                self.assertEqual(
-                    worker_availability.quota_refusal(store, 'codex-reviewer'),
-                    worker_availability.REFUSAL_CODE,
-                )
+                with self._policy_allows_reviewers():
+                    self.assertEqual(
+                        worker_availability.quota_refusal(store, 'codex-reviewer'),
+                        worker_availability.REFUSAL_CODE,
+                    )
 
     def test_after_codex_quota_fail_non_claude_formal_selects_claude_reviewer(self):
         store = _make_store(Path(self.temp.name) / 'non_claude')
@@ -360,10 +361,7 @@ class CodexReviewerQuotaTests(unittest.TestCase):
                 claim = store.get(TASK)['review_dispatch_claim'][-1]
                 self.assertEqual(claim['state'], 'UNKNOWN')
                 self.assertEqual(claim['unknown_reason'], expected)
-                observations = store.get_worker_observations()
-                for worker in ('codex-reviewer', 'claude-reviewer', 'agy-reviewer'):
-                    self.assertEqual(observations[worker]['quota']['status'], 'UNKNOWN')
-                    self.assertFalse(worker_availability.fresh_quota_fail(store, worker))
+                self._assert_no_reviewer_quota(store)
 
     def test_quota_refusal_at_another_worker_key_records_nothing(self):
         # A real dispatch to agy-reviewer refused by the usage limit.
@@ -376,10 +374,7 @@ class CodexReviewerQuotaTests(unittest.TestCase):
         claim = store.get(TASK)['review_dispatch_claim'][-1]
         self.assertEqual(claim['state'], 'UNKNOWN')
         self.assertEqual(claim['unknown_reason'], 'QUOTA_OR_USAGE_LIMIT')
-        observations = store.get_worker_observations()
-        for worker in ('codex-reviewer', 'claude-reviewer', 'agy-reviewer'):
-            self.assertEqual(observations[worker]['quota']['status'], 'UNKNOWN')
-            self.assertFalse(worker_availability.fresh_quota_fail(store, worker))
+        self._assert_no_reviewer_quota(store)
 
         # The observation itself writes nothing for any other worker key.
         for worker in ('agy-reviewer', 'codex-developer', 'codex', 'codex-debug',
@@ -388,9 +383,40 @@ class CodexReviewerQuotaTests(unittest.TestCase):
                 self.assertIsNone(worker_availability.observe_reviewer(
                     store, worker, task_id=TASK, reviewer_task=REVIEWER,
                     reason='QUOTA_OR_USAGE_LIMIT'))
+        self._assert_no_reviewer_quota(store)
+        self.assertEqual(
+            store.get_worker_observations()['codex-developer']['quota']['status'], 'UNKNOWN')
+
+    def _assert_no_reviewer_quota(self, store):
+        """No Reviewer quota observation exists; agy-reviewer has no store key."""
         observations = store.get_worker_observations()
-        for worker in ('codex-reviewer', 'claude-reviewer', 'agy-reviewer'):
+        self.assertNotIn('agy-reviewer', observations)
+        for worker in ('codex-reviewer', 'claude-reviewer'):
             self.assertEqual(observations[worker]['quota']['status'], 'UNKNOWN')
+            self.assertFalse(worker_availability.fresh_quota_fail(store, worker))
+        self.assertFalse(worker_availability.fresh_quota_fail(store, 'agy-reviewer'))
+
+    def test_store_accepts_codex_reviewer_and_refuses_unknown_worker_key(self):
+        store = _make_store(Path(self.temp.name) / 'store_keys')
+        self.assertIn('codex-reviewer', task_store.WORKER_KEYS)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        valid = dict(layer='quota', status='FAIL',
+                     observed_at=worker_availability._stamp(now - timedelta(seconds=1)),
+                     fresh_until=worker_availability._stamp(now + timedelta(minutes=30)),
+                     source='LOCAL_OBSERVATION',
+                     evidence_sha256=hashlib.sha256(b'bounded local evidence').hexdigest())
+        view = store.record_worker_observation(worker_key='codex-reviewer', **valid)
+        self.assertEqual(view['codex-reviewer']['quota']['status'], 'FAIL')
+        self.assertTrue(worker_availability.fresh_quota_fail(store, 'codex-reviewer'))
+        for worker in ('agy-reviewer', 'unknown-worker', 'Codex-Reviewer'):
+            with self.subTest(worker=worker):
+                with self.assertRaises(LLMToolError) as raised:
+                    store.record_worker_observation(worker_key=worker, **valid)
+                self.assertIn('WORKER_AVAILABILITY_INVALID', str(raised.exception))
+        observations = store.get_worker_observations()
+        self.assertNotIn('agy-reviewer', observations)
+        self.assertNotIn('unknown-worker', observations)
+        self.assertEqual(observations['claude-reviewer']['quota']['status'], 'UNKNOWN')
 
     def test_codex_reviewer_freshness_30m_and_stated_reset(self):
         now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=1)

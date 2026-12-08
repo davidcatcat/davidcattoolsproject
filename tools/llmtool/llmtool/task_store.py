@@ -942,9 +942,11 @@ _TASK_STORE_CONTENTION_ERRNOS = frozenset(
     if value is not None)
 # #1816: gw-agent is a worker key; 'quota' holds Developer outcome observations
 # (worker_availability.observe). company-gw stays readable but is never written.
+# #3407/#3826: claude-reviewer and codex-reviewer hold formal Reviewer quota
+# observations (worker_availability.observe_reviewer).
 WORKER_KEYS = frozenset((
     'codex-developer', 'claude-developer', 'opencode-developer', 'agy',
-    'company-gw', 'gw-agent', 'claude-reviewer',
+    'company-gw', 'gw-agent', 'claude-reviewer', 'codex-reviewer',
 ))
 WORKER_LAYERS = frozenset((
     'runtime', 'endpoint', 'authentication', 'inference', 'task_acceptance', 'quota',
