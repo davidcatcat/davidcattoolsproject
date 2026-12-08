@@ -2,15 +2,19 @@
 """GUI terminal host (#3416): the shell sessions behind the GUI Terminal page.
 
 Owner request 2026-12-04: several interactive terminals in the browser.
-Owner 2026-12-04 (option C): a terminal lives only as long as its page, like a
-macOS Terminal window; closing or reloading the page ends it, so nothing keeps
-using the machine unseen.
+Owner 2026-12-04 (option C) had a terminal live only as long as its page.
+Owner 2026-12-08 replaced that: the browser itself sometimes dropped the page
+connection (a sleeping tab), and every terminal in it ended with the programs
+in it. Now a terminal whose last page left is kept for DETACH_KEEP seconds (60
+minutes, the Owner's figure); a page that comes back within that time attaches
+to it again and gets the output it missed (up to KEEP_BYTES). A terminal ends
+when the page closes it (the "close" request), when its shell leaves, or when
+no page has been attached for DETACH_KEEP seconds.
 
 This small process owns the sessions. Each session is a pseudo-terminal running
-the user's login shell with a minimal environment. A session ends when its page
-connection ends, or when no page attaches within ATTACH_GRACE seconds of its
-creation. The host itself exits after IDLE_EXIT seconds without sessions; the
-board starts it again on demand.
+the user's login shell with a minimal environment. A session no page attaches
+to within ATTACH_GRACE seconds of its creation is ended. The host itself exits
+after IDLE_EXIT seconds without sessions; the board starts it again on demand.
 
 How a session ends (#3447, Owner 2026-12-05): as a real terminal does, by a
 hang-up. The host closes its end of the pseudo-terminal. The system then
@@ -60,8 +64,9 @@ import time
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".local", "state", "llmtool", "gui-term")
 SOCKET_NAME = "host.sock"
 LOCK_NAME = "host.lock"
-EARLY_BYTES = 64 << 10              # output before the page attaches (the first prompt)
+KEEP_BYTES = 256 << 10              # output kept while no page is attached (the newest bytes)
 ATTACH_GRACE = 30.0                  # a session no page attached to by then is ended
+DETACH_KEEP = 3600.0                 # Owner 2026-12-08: a session without a page is kept this long
 IDLE_EXIT = 60.0                     # the host exits after this long without sessions
 HANGUP_WAIT = 3.0                    # after the hang-up, how long the shell may take to leave
 KILL_WAIT = 5.0                      # after the kill of a shell that stayed, how long to wait
@@ -206,6 +211,7 @@ class Session:
         self.buffer = bytearray()
         self.clients: set = set()
         self.attached = False
+        self.detached_at = None              # when the last page left (None: a page is attached, or none ever was)
         self.alive = True
         self.exit_code = None
         self.closing = False
@@ -282,9 +288,9 @@ class Session:
             if not data:
                 break                            # the shell left, or no program holds the terminal
             with self.lock:
-                if not self.attached:
+                if not self.clients:             # no page now: keep the newest output for the next one
                     self.buffer += data
-                    del self.buffer[:-EARLY_BYTES]
+                    del self.buffer[:-KEEP_BYTES]
                 clients = list(self.clients)
             for client in clients:
                 client.send(frame(b"d", data))
@@ -349,22 +355,46 @@ class Session:
                 return False
             time.sleep(0.05)
 
-    def attach(self, client) -> None:
-        """Send the output from before the first attach (the prompt), then every new byte."""
+    def attach(self, client) -> bool:
+        """Send the output kept while no page was attached, then every new byte.
+        True when a page had been attached before (a return, not the first attach)."""
         with self.lock:
+            again = self.attached
             client.send(frame(b"d", bytes(self.buffer)))
             self.buffer = bytearray()
             self.attached = True
+            self.detached_at = None
             if self.alive:
                 self.clients.add(client)
             else:
                 client.send(frame(b"x", str(self.exit_code).encode()))
+        return again
 
     def detach(self, client) -> bool:
-        """True when no page is attached any more."""
+        """True when no page is attached any more; the time is kept for Host.reap."""
         with self.lock:
             self.clients.discard(client)
+            if not self.clients and self.detached_at is None:
+                self.detached_at = time.time()
             return not self.clients
+
+    def redraw(self) -> None:
+        """Make a full-screen program draw its screen again for a page that came
+        back: the size goes one row smaller and back, so it gets the size-change
+        signal twice. Bytes it drew while no page was there may be cut off."""
+        with self.io:
+            if self.gone:
+                return
+            try:
+                rows, cols, _, _ = struct.unpack(
+                    "HHHH", fcntl.ioctl(self.fd, termios.TIOCGWINSZ, b"\0" * 8))
+            except OSError:
+                return
+        if rows < 3:
+            return
+        self.resize(cols, rows - 1)
+        time.sleep(0.1)
+        self.resize(cols, rows)
 
     def close(self) -> None:
         """Ask for the end and return at once; the pump thread does the hang-up."""
@@ -468,11 +498,15 @@ class Host:
                 self.empty_since = time.monotonic()
 
     def reap(self, now: float | None = None) -> bool:
-        """End sessions no page attached to in time; True when the host may exit."""
+        """End sessions no page attached to in time, sessions without a page for
+        DETACH_KEEP seconds, and ended sessions no page is attached to any more;
+        True when the host may exit."""
         now = time.time() if now is None else now
         with self.lock:
             late = [s.id for s in self.sessions.values()
-                    if not s.attached and now - s.created > ATTACH_GRACE]
+                    if (not s.attached and now - s.created > ATTACH_GRACE)
+                    or (s.detached_at is not None
+                        and (now - s.detached_at > DETACH_KEEP or not s.alive))]
         for session_id in late:
             try:
                 self.close(session_id)
@@ -524,13 +558,14 @@ def handle(host: Host, sock: socket.socket) -> None:
 
 
 def _attached(session: Session, sock: socket.socket, host: Host | None = None) -> None:
-    """Copy frames until the page goes; then the session ends with it (Owner option C)."""
+    """Copy frames until the page goes. The session stays (Owner 2026-12-08):
+    Host.reap ends it after DETACH_KEEP seconds without a page."""
     sock.settimeout(None)
     client = Client(sock)
-    session.attach(client)
+    if session.attach(client):
+        session.redraw()
     # Blocking both ways: a page that stops reading (a sleeping browser tab)
-    # only pauses the shell's output, like a real terminal; it is never cut
-    # off, since under option C a lost connection ends the terminal.
+    # only pauses the shell's output, like a real terminal; it is never cut off.
     try:
         while not client.dead:
             kind, payload = read_frame(sock)
@@ -542,11 +577,7 @@ def _attached(session: Session, sock: socket.socket, host: Host | None = None) -
     except (EOFError, OSError, ValueError):
         pass
     finally:
-        if session.detach(client) and host is not None:
-            try:
-                host.close(session.id)
-            except KeyError:
-                pass
+        session.detach(client)
 
 
 # ---------------------------------------------------------------------------

@@ -12,10 +12,12 @@ secret page token:
   (cross-site WebSocket hijacking, CSRF);
 * the page keeps a strict Content-Security-Policy: scripts only from this server.
 
-The routes are only those the page calls: ``term-new``, ``term-rename`` and
-``term-ws`` (#3664). The page ends a terminal by closing its WebSocket, so
-there is no close route, and it keeps its own tab list, so there is no list
-route.
+The routes are only those the page calls: ``term-new``, ``term-rename``,
+``term-list``, ``term-close`` and ``term-ws``. Since the Owner's change of
+2026-12-08 a terminal outlives a lost page connection for an hour, so the page
+asks for the list to attach again after a reload or a drop (``term-list``) and
+ends a terminal by name when its tab is closed (``term-close``). Both are POSTs
+and so need the page's own Origin, like the other two.
 
 WebSocket (RFC 6455) is the small server side the page needs: masked client
 frames, fragmentation, ping/pong and close; no extensions.
@@ -177,11 +179,12 @@ def _ask(payload: dict, state_dir: str) -> dict:
         return term.request(payload, state_dir)
 
 
-POST_OPS = {"term-new": "new", "term-rename": "rename"}   # the POST routes and their host request
+POST_OPS = {"term-new": "new", "term-rename": "rename",     # the POST routes and their host request
+            "term-list": "list", "term-close": "close"}
 
 
 def post(handler, name: str, state_dir: str = term.STATE_DIR) -> None:
-    """term-new, term-rename: a small JSON body, same-origin only."""
+    """term-new, term-rename, term-list, term-close: a small JSON body, same-origin only."""
     if not same_origin(handler):
         handler._send_reply(403, b"Forbidden\n")
         return
