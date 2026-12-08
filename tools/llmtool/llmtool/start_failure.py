@@ -115,6 +115,31 @@ STATUS_FAILURE_MAX_TURNS = 1
 # that set keeps its #3232 meaning; record_checks still refuses it (check 2).
 AUTH_REFUSAL_CODE = 'CLAUDE_AUTH_REFUSED'
 _STATUS_FAILURE_RETRY_CODES = frozenset((STATUS_FAILURE_CODE, AUTH_REFUSAL_CODE))
+# #3840: the worker whose login refusal is held in the quota layer until a
+# recorded recovery. worker_availability_quota does every store read and write;
+# auth_hold_digest and is_auth_hold below are pure checks on one entry.
+AUTH_HOLD_WORKERS = frozenset(('claude-developer',))
+
+
+def auth_hold_digest(worker):
+    """#3840: the fixed evidence digest of an auth-hold FAIL (no Task text)."""
+    return hashlib.sha256(json.dumps(
+        {'hold': AUTH_REFUSAL_CODE, 'worker_key': worker}, sort_keys=True,
+        separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def is_auth_hold(entry, worker):
+    """Whether one quota-layer view entry is a recorded auth hold (#3840).
+
+    v93 F2: the store view turns an aged-out entry's status into UNKNOWN but
+    keeps its observed_at and evidence_sha256. Only an auth refusal FAIL ever
+    carries auth_hold_digest(), so an aged-out one still holds until a
+    recovery (or a newer auth refusal) replaces it.
+    """
+    return (worker in AUTH_HOLD_WORKERS and type(entry) is dict and
+            entry.get('evidence_sha256') == auth_hold_digest(worker) and
+            entry.get('status') in ('FAIL', 'UNKNOWN') and
+            _valid_utc_seconds(entry.get('observed_at')))
 
 # #2367 P0-B: the quota stop each progress-recording route writes (AGY and
 # Claude; task_store gates 'progress' to these two profiles), and the exact

@@ -7,15 +7,14 @@ import re
 
 from . import worker_availability as _m
 from .errors import LLMToolError
+from .start_failure import (AUTH_HOLD_WORKERS, AUTH_REFUSAL_CODE, auth_hold_digest,
+                            is_auth_hold as _is_auth_hold)
 
 _BASES = {'claude': 'CLI_USAGE', 'opencode': 'STEP_USAGE', 'agy': 'AGY_STATUS',
           'gw-agent': 'GATEWAY_USAGE'}
 _CONDITIONS = frozenset((_m.QUOTA_EXHAUSTED, _m.RATE_LIMITED))
-# Exact codes each route stores; no prefix or suffix matching.
-# #3840: a Claude login refusal is a FAIL held until record_owner_recovery,
-# also after its stored freshness (_auth_hold_window) ages out (v93 F2).
-AUTH_HOLD_CODES = frozenset(('CLAUDE_AUTH_REFUSED',))
-AUTH_HOLD_WORKERS = frozenset(('claude-developer',))
+# #3840: a login refusal FAIL holds until record_owner_recovery (v93 F2).
+AUTH_HOLD_CODES = frozenset((AUTH_REFUSAL_CODE,))
 
 
 def _digest(fields):
@@ -23,31 +22,17 @@ def _digest(fields):
         fields, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def auth_hold_digest(worker):
-    """#3840: fixed digest marking an auth-hold FAIL (no Task text)."""
-    return _digest({'hold': 'CLAUDE_AUTH_REFUSED', 'worker_key': worker})
-
-
 def _auth_hold_window():
-    """#3840 v93 F2: the hold's stored freshness, computed here within the
-    TaskStore maximum observation age (fresh_until - observed_at); the store is
-    never relied on to clamp it."""
+    """#3840 v93 F2: hold freshness within the store's maximum age, set here."""
     from .task_store import WORKER_AVAILABILITY_MAX_AGE_DAYS
     return min(_m.MAX_RESET_WINDOW, timedelta(days=WORKER_AVAILABILITY_MAX_AGE_DAYS))
 
 
-def _is_auth_hold(entry, worker):
-    """Whether one quota-layer view entry is a recorded auth hold.
-
-    #3840 v93 F2: the store view turns an aged-out entry's status into UNKNOWN
-    but keeps its observed_at and evidence_sha256. Only an auth refusal FAIL
-    ever carries auth_hold_digest(), so an aged-out one still holds; only
-    record_owner_recovery (or a newer auth refusal) replaces it.
-    """
-    return (worker in AUTH_HOLD_WORKERS and type(entry) is dict and
-            entry.get('evidence_sha256') == auth_hold_digest(worker) and
-            entry.get('status') in ('FAIL', 'UNKNOWN') and
-            _m._parse_strict_utc(entry.get('observed_at')) is not None)
+def _entry(view, worker, layer=None):
+    try:
+        return view[worker][layer or _m.QUOTA_LAYER]
+    except Exception:
+        return None
 
 
 def live_auth_hold(store, worker):
@@ -61,11 +46,7 @@ def live_auth_hold(store, worker):
         view = reader()
     except Exception:
         return True
-    try:
-        entry = view[worker][_m.QUOTA_LAYER]
-    except Exception:
-        return False
-    return _is_auth_hold(entry, worker)
+    return _is_auth_hold(_entry(view, worker), worker)
 
 
 def _availability_changed(exc):
@@ -78,18 +59,9 @@ _GUARD_READS = 3
 
 
 def _write_unless_auth_hold(store, worker, observation):
-    """#3840 v93 F1: write an ordinary quota observation of an auth-hold worker.
-
-    The hold check and the write are one guarded write: the write carries the
-    entry just read as the store's ``expected`` condition, so an auth refusal
-    recorded after the read makes the store refuse it (WORKER_AVAILABILITY_
-    CHANGED) and the next read sees the hold and writes nothing. The view
-    reports an aged-out entry's status as UNKNOWN, so for that entry each
-    stored status is tried; the other four fields still bind the exact entry.
-    A failing reader writes nothing. A store without a reader, or with no
-    stored entry, is written as before: the store has no create-if-absent
-    condition. Returns whether the observation was written.
-    """
+    """#3840 v93 F1: the hold check and the write are one write guarded by the
+    entry read (``expected``); an aged-out entry reads UNKNOWN, so each stored
+    status is tried. Returns whether it wrote."""
     reader = getattr(store, 'get_worker_observations', None)
     if not callable(reader):
         store.record_worker_observation(**observation)
@@ -99,10 +71,7 @@ def _write_unless_auth_hold(store, worker, observation):
             view = reader()
         except Exception:
             return False
-        try:
-            entry = view[worker][_m.QUOTA_LAYER]
-        except Exception:
-            entry = None
+        entry = _entry(view, worker)
         if _is_auth_hold(entry, worker):
             return False
         if type(entry) is not dict or entry.get('observed_at') is None:
@@ -131,8 +100,7 @@ _ROUTE_CODES = {
     'opencode': {'OPENCODE_FREE_LIMIT': _m.QUOTA_EXHAUSTED,
                  'OPENCODE_RATE_LIMITED': _m.RATE_LIMITED},
 }
-# Legacy proof (records without provider_evidence): CLI_REPORTED usage with
-# tokens > 0, for these routes only. Every legacy AGY record gives None.
+# Legacy proof (no provider_evidence): CLI_REPORTED usage with tokens > 0.
 _LEGACY_USAGE_ROUTES = frozenset(('claude', 'opencode', 'gw-agent'))
 _TOKEN_FIELDS = ('total_tokens', 'prompt_tokens', 'completion_tokens',
                  'input_tokens', 'output_tokens')
@@ -174,27 +142,7 @@ def classify(record):
 
 
 def observe(store, record, *, now=None, reset_at=None):
-    """Record one outcome as quota and route observations.
-
-    Returns the quota result (AVAILABLE, QUOTA_EXHAUSTED or RATE_LIMITED), else
-    the route outcome ('PAUSE', 'COUNT', 'RESET', 'PAUSED') or None.
-
-    FAIL for QUOTA_EXHAUSTED/RATE_LIMITED, PASS for AVAILABLE, nothing for None.
-    fresh_until is reset for a FAIL with a valid provider reset (earlier or
-    later than FRESH_FOR, within MAX_RESET_WINDOW), else observed + FRESH_FOR
-    (30 min). PASS stays observed + FRESH_FOR. PAUSED codex-developer and
-    retired company-gw are never written.
-
-    #3840: a Claude auth refusal FAIL carries auth_hold_digest() and a stored
-    freshness of _auth_hold_window(). It holds dispatch until
-    record_owner_recovery clears it, also after it ages out (v93 F2). An
-    ordinary PASS or FAIL never replaces it: its write is guarded against the
-    entry it checked (v93 F1, _write_unless_auth_hold).
-
-    #2622: AGY and OpenCode also record their route-failure streak. A result
-    that reached the route resets it; route-level failures increment it and
-    pause at route_failure_pause_after. A pause is never cleared here.
-    """
+    """Record one outcome as quota and route observations (#2622, #3840)."""
     worker = _m.worker_key(record)
     result = _m.classify(record)
     if worker is None or worker in _m.NO_WRITE_WORKERS:
@@ -212,11 +160,9 @@ def observe(store, record, *, now=None, reset_at=None):
             reset = observed + _auth_hold_window()
             digest = auth_hold_digest(worker)
         else:
-            digest = _digest({
-                'task_id': record.get('task_id'),
-                'assignment_id': developer.get('assignment_id'),
-                'worker_key': worker, 'result': result,
-            })
+            digest = _digest({'task_id': record.get('task_id'), 'worker_key': worker,
+                              'assignment_id': developer.get('assignment_id'),
+                              'result': result})
         fresh_until = reset if reset is not None else observed + _m.FRESH_FOR
         observation = dict(
             worker_key=worker, layer=_m.QUOTA_LAYER, status=status,
@@ -232,22 +178,15 @@ def observe(store, record, *, now=None, reset_at=None):
 
 def observe_reviewer(store, worker, *, task_id=None, reviewer_task=None,
                      reason=None, now=None, reset_at=None):
-    """Record a quota-layer FAIL for an eligible Reviewer (#3407, #3826).
-
-    Only for ``reason == 'QUOTA_OR_USAGE_LIMIT'``. Never stores CLI text.
-    """
+    """Quota FAIL for an eligible Reviewer on QUOTA_OR_USAGE_LIMIT (#3407, #3826)."""
     if (type(worker) is not str or worker not in _m._REVIEWER_QUOTA_WORKERS or
             worker in _m.NO_WRITE_WORKERS or reason != 'QUOTA_OR_USAGE_LIMIT'):
         return None
     observed = _m._utc_now(now)
     reset = _m._reset_time(reset_at, observed)
     fresh_until = reset if reset is not None else observed + _m.FRESH_FOR
-    digest = _digest({
-        'task_id': task_id,
-        'reviewer_task': reviewer_task,
-        'worker_key': worker,
-        'result': _m.QUOTA_EXHAUSTED,
-    })
+    digest = _digest({'task_id': task_id, 'reviewer_task': reviewer_task,
+                      'worker_key': worker, 'result': _m.QUOTA_EXHAUSTED})
     store.record_worker_observation(
         worker_key=worker, layer=_m.QUOTA_LAYER, status='FAIL',
         observed_at=_m._stamp(observed), fresh_until=_m._stamp(fresh_until),
@@ -256,9 +195,8 @@ def observe_reviewer(store, worker, *, task_id=None, reviewer_task=None,
 
 
 def _relay_url_re(slug):
-    return re.compile(
-        r'https://github\.com/' + re.escape(slug) + r'/issues/([1-9][0-9]*)#issuecomment-([1-9][0-9]*)'
-    )
+    return re.compile(r'https://github\.com/' + re.escape(slug) +
+                      r'/issues/([1-9][0-9]*)#issuecomment-([1-9][0-9]*)')
 
 
 def _parse_strict_utc(value):
@@ -274,12 +212,7 @@ def _parse_strict_utc(value):
 
 
 def record_owner_recovery(store, worker, owner_relay_url, *, now=None, github_get=None):
-    """Record an Owner recovery observation clearing a worker quota refusal.
-
-    Records an AUTHORIZED_OPERATION PASS in the quota layer, verified against
-    an Owner relay comment URL. Never touches worker-dispatch.json or PAUSED.
-    The marker check is an accident guard, not proof of authorship (#926/S2).
-    """
+    """Record an Owner-relayed PASS clearing a quota FAIL (marker: #926/S2)."""
     if worker not in _m.worker_dispatch.WORKERS or worker in _m.NO_WRITE_WORKERS:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_WORKER_INVALID')
     if not isinstance(owner_relay_url, str):
@@ -301,8 +234,7 @@ def record_owner_recovery(store, worker, owner_relay_url, *, now=None, github_ge
     if worker not in observations:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_WORKER_INVALID')
     before = observations[worker][_m.QUOTA_LAYER]
-    # #3840 v93 F2: an aged-out auth hold reads UNKNOWN but is stored as FAIL
-    # and still holds; it is recovered against its stored status.
+    # #3840 v93 F2: an aged-out auth hold reads UNKNOWN but is stored as FAIL.
     held = _is_auth_hold(before, worker)
     if before.get('status') != 'FAIL' and not held:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_NO_FAIL')
@@ -311,40 +243,27 @@ def record_owner_recovery(store, worker, owner_relay_url, *, now=None, github_ge
     if github_get is None:
         from . import task_completion
         github_get = task_completion._github_get
-
     try:
         comment = github_get(f'issues/comments/{comment_id}')
     except Exception:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_UNAVAILABLE') from None
-
-    if not isinstance(comment, dict):
+    if not isinstance(comment, dict) or any(
+            not isinstance(comment.get(field), str)
+            for field in ('body', 'html_url', 'issue_url', 'created_at', 'updated_at')):
         raise LLMToolError('WORKER_QUOTA_RECOVERY_UNAVAILABLE')
-
-    for field in ('body', 'html_url', 'issue_url', 'created_at', 'updated_at'):
-        if not isinstance(comment.get(field), str):
-            raise LLMToolError('WORKER_QUOTA_RECOVERY_UNAVAILABLE')
-
-    if comment['html_url'] != owner_relay_url:
+    if (comment['html_url'] != owner_relay_url or comment['issue_url'] !=
+            'https://api.github.com/repos/' + slug + '/issues/' + issue_number):
         raise LLMToolError('WORKER_QUOTA_RECOVERY_REF_INVALID')
-
-    if comment['issue_url'] != 'https://api.github.com/repos/' + slug + '/issues/' + issue_number:
-        raise LLMToolError('WORKER_QUOTA_RECOVERY_REF_INVALID')
-
     if _m._OWNER_RECOVERY_MARKER not in comment['body'].splitlines():
         raise LLMToolError('WORKER_QUOTA_RECOVERY_MARKER')
-
     worker_pattern = r'(?<![A-Za-z0-9_-])' + re.escape(worker) + r'(?![A-Za-z0-9_-])'
     if not re.search(worker_pattern, comment['body']):
         raise LLMToolError('WORKER_QUOTA_RECOVERY_WORKER_MISSING')
-
     created_at_dt = _m._parse_strict_utc(comment['created_at'])
-    updated_at_dt = _m._parse_strict_utc(comment['updated_at'])
-    if created_at_dt is None or updated_at_dt is None:
+    if created_at_dt is None or _m._parse_strict_utc(comment['updated_at']) is None:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_UNAVAILABLE')
-
     if comment['updated_at'] != comment['created_at']:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_EDITED')
-
     fail_observed_dt = _m._parse_strict_utc(before.get('observed_at'))
     if fail_observed_dt is None or created_at_dt <= fail_observed_dt:
         raise LLMToolError('WORKER_QUOTA_RECOVERY_STALE')
@@ -364,20 +283,12 @@ def record_owner_recovery(store, worker, owner_relay_url, *, now=None, github_ge
             raise LLMToolError('WORKER_QUOTA_RECOVERY_CHANGED') from None
         raise
     after = store.get_worker_observations()[worker][_m.QUOTA_LAYER]
-    return {
-        'worker': worker,
-        'owner_relay_url': owner_relay_url,
-        'evidence_sha256': evidence_sha256,
-        'before': before,
-        'after': after,
-    }
+    return {'worker': worker, 'owner_relay_url': owner_relay_url,
+            'evidence_sha256': evidence_sha256, 'before': before, 'after': after}
 
 
 def _fresh_availability(store, worker):
-    """One read of the route and quota layers: (paused, quota_fail).
-
-    A missing or unreadable reader is (False, False); it never refuses.
-    """
+    """(paused, quota_fail) from one read; an unreadable view never refuses."""
     if type(worker) is not str or worker in _m.NO_WRITE_WORKERS:
         return False, False
     reader = getattr(store, 'get_worker_observations', None)
@@ -390,10 +301,7 @@ def _fresh_availability(store, worker):
     paused = False
     route_worker = {'opencode': 'opencode-developer'}.get(worker, worker)
     if route_worker in _m.ROUTE_PAUSE_WORKERS:
-        try:
-            entry = view[route_worker][_m.ROUTE_FAILURE_LAYER]
-        except Exception:
-            entry = None
+        entry = _entry(view, route_worker, _m.ROUTE_FAILURE_LAYER)
         paused = bool(_m._route_pause_count(
             route_worker, entry if type(entry) is dict else None))
     try:
@@ -406,11 +314,7 @@ def _fresh_availability(store, worker):
 
 
 def fresh_quota_fail(store, worker):
-    """Whether the worker's quota layer holds a fresh FAIL; refuses a paused route.
-
-    Unreadable observations never refuse. #2622: a paused AGY or OpenCode
-    route raises, so the message names the PM resume step.
-    """
+    """Whether the quota layer holds a fresh FAIL; a paused route raises (#2622)."""
     paused, quota_fail = _m._fresh_availability(store, worker)
     if paused:
         error = LLMToolError(_m.route_pause_message(worker))
@@ -421,11 +325,7 @@ def fresh_quota_fail(store, worker):
 
 
 def quota_hold_until(store, worker):
-    """Return when a fresh quota FAIL hold ends (UTC Z timestamp), else None.
-
-    Reads only the stored quota observation's ``fresh_until`` field and reports
-    nothing about whether the end time was stated by the provider.
-    """
+    """The stored ``fresh_until`` (UTC Z) of a fresh quota FAIL, else None."""
     if type(worker) is not str or worker in _m.NO_WRITE_WORKERS:
         return None
     reader = getattr(store, 'get_worker_observations', None)
@@ -443,12 +343,7 @@ def quota_hold_until(store, worker):
 
 
 def quota_refusal(store, worker, *, owner_assignment_ref=None, policy_task_id=None):
-    """REFUSAL_CODE on a fresh quota FAIL, a pause refusal message on a pause.
-
-    None when the Owner policy refuses the worker, so the route's own Owner
-    refusal is reported. The pause message starts with
-    ROUTE_PAUSE_REFUSAL_CODE and names the resume command.
-    """
+    """REFUSAL_CODE on a quota FAIL, a pause message on a pause, else None."""
     paused, quota_fail = _m._fresh_availability(store, worker)
     if not paused and not quota_fail:
         return None
