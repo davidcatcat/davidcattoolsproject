@@ -394,8 +394,11 @@ class RegisterPlanRefusalPathsTests(unittest.TestCase):
         self.assert_plan_refusal_in_declared_set(
             "demo", self.config_path, "TRUST_TOOL_INVALID"
         )
+        outside_tasks = self.home / "outside_tasks"
+        outside_tasks.mkdir()
+        outside_tasks.chmod(0o755)
         self.write_config(self.config(
-            tasks_root=str(self.home / "outside_tasks"),
+            tasks_root=str(outside_tasks),
         ))
         self.assert_plan_refusal_in_declared_set(
             "demo", self.config_path, "TRUST_PATHS_OVERLAP"
